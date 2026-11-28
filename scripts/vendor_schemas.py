@@ -3,7 +3,8 @@
 
 * Kubernetes core: yannh/kubernetes-json-schema ``<version>/_definitions.json`` (generated from the upstream OpenAPI).
   We make it *strict* (additionalProperties: false on every object that declares properties, unless it preserves
-  unknown fields) so typos like ``imagePullPolice`` are caught, and strip descriptions to keep the wheel small. Written
+  unknown fields) so typos like ``imagePullPolice`` are caught, and strip the `description` annotations (never a field
+  of that name) to keep the wheel small. Written
   as plain JSON in parts under PART_LIMIT bytes, one definition per line, so every file stays readable text (the Claude
   plugin directory reads files up to 256 KiB and holds compressed or larger ones for review).
 * CRDs (OpenShift, OVN-K, StackRox, Gateway API): JSON schemas listed in CRD_SOURCES.
@@ -142,27 +143,92 @@ def fetch(url: str) -> bytes:
         return bytes(resp.read())
 
 
-def strictify(node: Any) -> Any:
+#: Keywords whose value maps a NAME to a schema. Its keys are field names, never annotations: dropping every
+#: mapping key called `description` took the field of that name out of JSONSchemaProps, ExternalDocumentation,
+#: CustomResourceColumnDefinition and PriorityClass, and the strict `additionalProperties: false` beside it then
+#: refused the field on every CustomResourceDefinition that documents itself (G448).
+_NAME_MAPS = frozenset({"properties", "definitions", "patternProperties"})
+#: Keywords whose value is DATA, not a schema: a default of `{description: x}` is somebody's value.
+_DATA = frozenset({"default", "enum", "example", "const"})
+
+
+def strictify(node: Any, _names: bool = False) -> Any:
+    """``node`` without its `description` annotations and closed to unknown fields.
+
+    ``node`` is a schema (or the file that holds them under `definitions`); ``_names`` is true for the value of a
+    `_NAME_MAPS` keyword, whose keys are all kept and which is never itself closed.
+    """
     if isinstance(node, dict):
-        out = {k: strictify(v) for k, v in node.items() if k not in {"description"}}
+        out = {
+            k: v if k in _DATA and not _names else strictify(v, not _names and k in _NAME_MAPS)
+            for k, v in node.items()
+            if _names or k != "description"
+        }
         if (
-            "properties" in out
+            not _names
+            and "properties" in out
             and "additionalProperties" not in out
             and not out.get("x-kubernetes-preserve-unknown-fields")
         ):
             out["additionalProperties"] = False
         return out
     if isinstance(node, list):
-        return [strictify(x) for x in node]
+        return [strictify(x, _names) for x in node]
     return node
 
 
-def strip_descriptions(node: Any) -> Any:
+def strip_descriptions(node: Any, _names: bool = False) -> Any:
+    """``node`` without its `description` annotations; a FIELD called `description` stays (see `_NAME_MAPS`)."""
     if isinstance(node, dict):
-        return {k: strip_descriptions(v) for k, v in node.items() if k != "description"}
+        return {
+            k: v if k in _DATA and not _names else strip_descriptions(v, not _names and k in _NAME_MAPS)
+            for k, v in node.items()
+            if _names or k != "description"
+        }
     if isinstance(node, list):
-        return [strip_descriptions(x) for x in node]
+        return [strip_descriptions(x, _names) for x in node]
     return node
+
+
+APIEXT = "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1."
+#: The types a JSONSchemaProps reaches, which the non-strict decoder below therefore reads too.
+_NESTED = ("JSONSchemaProps", "ExternalDocumentation", "ValidationRule")
+NESTED_SUFFIX = ".nested"
+
+
+def nested_schema_types(definitions: dict[str, Any]) -> None:
+    """Give `items`, `additionalProperties`, `additionalItems` and `dependencies` of a CRD schema a type (G448).
+
+    Upstream publishes JSONSchemaPropsOrArray, JSONSchemaPropsOrBool and JSONSchemaPropsOrStringArray as `{}`,
+    because each has an `UnmarshalJSON` of its own (apiextensions/v1/marshal.go) and OpenAPI cannot say "a schema
+    or a boolean". So everything below `items` was accepted unread. What that decoder does is known: it reads a
+    JSONSchemaProps with a NON-strict `json.Unmarshal`, so a value of the wrong type is refused and an unknown
+    field is dropped without an error, all the way down. These definitions say exactly that: the same types as
+    JSONSchemaProps, without `additionalProperties: false`, under a name of their own.
+    """
+
+    def relaxed(node: Any) -> Any:
+        if isinstance(node, dict):
+            out = {k: relaxed(v) for k, v in node.items() if not (k == "additionalProperties" and v is False)}
+            ref = out.get("$ref")
+            if isinstance(ref, str) and ref.rpartition(".")[2] in _NESTED and ref.startswith("#/definitions/" + APIEXT):
+                out["$ref"] = ref + NESTED_SUFFIX
+            return out
+        if isinstance(node, list):
+            return [relaxed(x) for x in node]
+        return node
+
+    for name in _NESTED:
+        definitions[APIEXT + name + NESTED_SUFFIX] = relaxed(definitions[APIEXT + name])
+    schema = {"$ref": "#/definitions/" + APIEXT + "JSONSchemaProps" + NESTED_SUFFIX}
+    for name, other in (
+        ("JSONSchemaPropsOrBool", {"type": "boolean"}),
+        ("JSONSchemaPropsOrArray", {"type": "array", "items": schema}),
+        ("JSONSchemaPropsOrStringArray", {"type": "array", "items": {"type": "string"}}),
+    ):
+        if definitions[APIEXT + name] != {}:
+            raise RuntimeError(f"{name} is no longer published as an empty schema; read it before replacing it")
+        definitions[APIEXT + name] = {"anyOf": [schema, other]}
 
 
 def write_definition_parts(definitions: dict[str, Any], k8s: str, out: Path = OUT) -> list[Path]:
@@ -240,6 +306,7 @@ def main() -> int:
     raw = fetch(url)
     defs = json.loads(raw)
     strict = strictify(defs)
+    nested_schema_types(strict["definitions"])
     for target in write_definition_parts(strict["definitions"], args.k8s):
         provenance["files"].append(
             {
@@ -247,7 +314,8 @@ def main() -> int:
                 "source": url,
                 "sha256Upstream": hashlib.sha256(raw).hexdigest(),
                 "license": "Apache-2.0 (yannh/kubernetes-json-schema); generated from kubernetes/kubernetes OpenAPI",
-                "transform": "strict additionalProperties=false; descriptions removed; split into parts",
+                "transform": "strict additionalProperties=false; description annotations removed; CRD schema types "
+                "given to items/additionalProperties/additionalItems/dependencies (non-strict); split into parts",
             }
         )
         print(f"wrote {target} ({target.stat().st_size} bytes)")

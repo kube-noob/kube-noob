@@ -21,6 +21,7 @@ from kube_noob.audit.argv import (
 )
 from kube_noob.audit.controls import controls_for
 from kube_noob.audit.model import Finding, Severity, Stage
+from kube_noob.audit.names import judge as judge_name
 from kube_noob.audit.podspec import (
     EMBEDDED_POD_SPEC_GROUPS,
     EMBEDDED_POD_SPEC_PATHS,
@@ -652,8 +653,6 @@ def rule(
     return deco
 
 
-DNS1123_SUBDOMAIN = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z")
-
 # =====================================================================================================
 # ingress-nginx (kubernetes/ingress-nginx): CVE signatures and retirement
 # =====================================================================================================
@@ -1124,29 +1123,24 @@ def _v008(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
 
 @rule(
     "KN-V009",
-    "metadata.name is not a valid DNS-1123 name",
+    "metadata.name is not a valid name for its kind",
     Stage.VALIDATE,
     "schema",
     Severity.HIGH,
-    "Use lowercase alphanumerics, '-' and '.', starting and ending with an alphanumeric, max 253 chars "
-    "(63 for Services, Namespaces and labels).",
-    "The API server rejects invalid object names.",
+    "Use a name the API server accepts for this kind: for most, lowercase alphanumerics, '-' and '.', starting "
+    "and ending with an alphanumeric, max 253 chars (63 and no '.' for Services, Namespaces and StatefulSets).",
+    "The API server rejects invalid object names; which names are invalid depends on the kind (audit/names.py).",
     subjects=(ANY_OBJECT,),
 )
 def _v009(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.docs:
-        name = d.name
-        if not name:
+        if not d.name:
             continue
-        label_only = d.kind in {"Service", "Namespace", "Project"}  # DNS label (Service: DNS-1035, must start a-z)
-        limit = 63 if label_only else 253
-        if (
-            len(name) > limit
-            or not DNS1123_SUBDOMAIN.match(name)
-            or (label_only and "." in name)
-            or (d.kind == "Service" and not name[0].isalpha())
-        ):
-            yield r.finding(d, ("metadata", "name"), f"'{name}' is not a valid name for {d.kind} (limit {limit}).")
+        why, unjudged = judge_name(d)
+        if why:
+            yield r.finding(d, ("metadata", "name"), f"'{d.name}' is not a valid name for {d.kind}: {why}.")
+        elif unjudged:
+            ctx.cannot_decide(r.rule_id, unjudged, d.ref())
 
 
 #: The kinds whose selector apps/v1 requires to match their own template: what KN-V010 is about, and all it is

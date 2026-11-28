@@ -23,6 +23,18 @@ from kube_noob.yamlio import Document, PathT, fmt_path
 
 SCHEMA_K8S_VERSION = "v1.35.0"
 MAX_ERRORS_PER_DOC = 20
+#: What a CustomResourceDefinition's own schema was and was not held to (G448). The bundled schema knows the
+#: fields of a JSONSchemaProps and their types, which is what `kubectl apply --validate=strict` checks; the rest
+#: of what the API server decides about a CRD schema is code, not schema, and nothing here runs it. Said once
+#: per run, with a count, so that "no KN-V007 on this CRD" is not read as "the API server will accept it".
+CRD_SCHEMA_NOTE = (
+    "{n} CustomResourceDefinition{s} with an openAPIV3Schema: the field names and value types of the schema were "
+    "checked, and the rest of what the API server decides about a CRD schema was not judged -- the "
+    "structural-schema rules (a type on every node, what may stand under anyOf/oneOf/not), CEL validation "
+    "rules and their cost, whether a default is valid for its own schema, and list-type and map-key "
+    "constraints. An unknown field below items, additionalProperties, additionalItems or dependencies is not "
+    "reported either: the API server drops it there without an error."
+)
 
 
 @dataclass(frozen=True)
@@ -83,11 +95,40 @@ def _drop_nulls(node: Any) -> Any:
     return node
 
 
+def _narrowed(err: ValidationError) -> ValidationError:
+    """The error inside an `anyOf` that says what is wrong, when one branch got further than the others.
+
+    `items: {type: 5}` fails "a schema, or a list of schemas" as a whole, and the report of that is the entire
+    value under a path that stops at `items`. The schema branch read down to `type` before it failed, so that is
+    the error worth a line. When no branch got past the value itself -- `items: "strings"` -- there is nothing
+    narrower to say and the error stays, with a fixed phrase for its message (`_message`).
+    """
+    while err.validator == "anyOf" and err.context:
+        depth = len(err.absolute_path)
+        deeper = [e for e in err.context if len(e.absolute_path) > depth]
+        if not deeper:
+            break
+        err = max(deeper, key=lambda e: len(e.absolute_path))  # the first of the deepest: `max` keeps order
+    return err
+
+
+def _is_crd_with_schema(d: Document) -> bool:
+    if d.kind != "CustomResourceDefinition" or not d.api_version.startswith("apiextensions.k8s.io/"):
+        return False
+    versions = d.data.get("spec", {}).get("versions") if isinstance(d.data.get("spec"), dict) else None
+    return isinstance(versions, list) and any(
+        isinstance(v, dict) and isinstance(v.get("schema"), dict) and "openAPIV3Schema" in v["schema"] for v in versions
+    )
+
+
 def _message(err: ValidationError) -> str:
     if err.validator == "additionalProperties":
         return f"unknown field: {err.message.split('(')[-1].rstrip(')')}" if "(" in err.message else err.message
     if err.validator == "oneOf":
         return f"value {err.instance!r} has the wrong type"
+    if err.validator == "anyOf" and any("$ref" in branch for branch in err.validator_value):
+        # jsonschema's own message is the whole value's repr; a CRD schema can be a megabyte.
+        return "the value is not one of the shapes this field takes (a schema, or the boolean or list it allows)"
     return str(err.message)
 
 
@@ -152,9 +193,11 @@ def validate_documents(docs: list[Document]) -> tuple[list[Finding], list[str]]:
     """Return schema findings and notes about kinds that could not be schema-checked."""
     findings: list[Finding] = []
     notes: list[str] = []
+    crds = 0
     for d in docs:
         if not isinstance(d.data, dict) or not d.kind or not d.api_version:
             continue
+        crds += _is_crd_with_schema(d)
         group, _, version = d.api_version.rpartition("/")
         validator = _validator_for(group, version, d.kind)
         if validator is None:
@@ -163,7 +206,9 @@ def validate_documents(docs: list[Document]) -> tuple[list[Finding], list[str]]:
             what = sanitize.one_line(f"{d.api_version} {d.kind} ({d.ref()})")[:200]
             notes.append(f"No bundled schema for {what}; structural checks skipped.")
             continue
-        errors = sorted(validator.iter_errors(_drop_nulls(d.data)), key=lambda e: list(e.absolute_path))
+        errors = sorted(
+            (_narrowed(e) for e in validator.iter_errors(_drop_nulls(d.data))), key=lambda e: list(e.absolute_path)
+        )
         # Only what is SHOWN counts as reported: an error past the cap is in no finding.
         key_reported = {
             tuple(e.absolute_path)
@@ -196,4 +241,6 @@ def validate_documents(docs: list[Document]) -> tuple[list[Finding], list[str]]:
         findings.extend(_no_regular_container(d, key_reported))
         if len(errors) > MAX_ERRORS_PER_DOC:
             notes.append(f"{d.ref()}: {len(errors) - MAX_ERRORS_PER_DOC} more schema errors not shown.")
+    if crds:
+        notes.append(CRD_SCHEMA_NOTE.format(n=crds, s="" if crds == 1 else "s"))
     return findings, notes
