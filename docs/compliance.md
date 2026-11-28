@@ -157,7 +157,7 @@ Claude on Google Vertex AI with Assured Workloads, or a model you host inside th
 | KN-V005 | API removed in the target Kubernetes version | CM-3(2), SA-22 |
 | KN-V006 | Deprecated API in the target Kubernetes version | SA-22 |
 | KN-V008 | DeploymentConfig is deprecated | SA-22 |
-| KN-V009 | metadata.name is not a valid DNS-1123 name | CM-3(2), CM-6 |
+| KN-V009 | metadata.name is not a valid name for its kind | CM-3(2), CM-6 |
 | KN-V010 | Workload selector does not match its pod template labels | CM-3(2), CM-6 |
 | KN-V011 | Service selects no pods in this bundle | CM-3(2), CM-6 |
 | KN-V012 | Service targetPort name is not declared by the selected containers | CM-3(2), CM-6 |
