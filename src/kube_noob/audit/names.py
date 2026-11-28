@@ -190,6 +190,24 @@ def _storage_version(name: str, _o: Any) -> str | None:
     return None
 
 
+def _user(name: str, _o: Any) -> str | None:
+    # openshift/apiserver-library-go pkg/apivalidation ValidateUserName
+    if why := path_segment(name):
+        return why
+    if ":" in name and not name.startswith("b64:"):
+        return 'a user name that contains ":" must begin with "b64:"'
+    return 'it may not be "~"' if name == "~" else None
+
+
+def _group(name: str, _o: Any) -> str | None:
+    # openshift/apiserver-library-go pkg/apivalidation ValidateGroupName
+    if why := path_segment(name):
+        return why
+    if ":" in name:
+        return 'it may not contain ":"'
+    return 'it may not be "~"' if name == "~" else None
+
+
 RBAC_KINDS: tuple[str, ...] = ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding")
 
 #: (API group, kind) -> the name rule, for every kind whose rule is not the default DNS-1123 subdomain.
@@ -215,19 +233,18 @@ RULES: dict[tuple[str, str], NameRule] = {
     ("image.openshift.io", "ImageStream"): _image_stream,
     ("user.openshift.io", "Identity"): _identity,
     ("user.openshift.io", "UserIdentityMapping"): _identity,
+    ("user.openshift.io", "User"): _user,
+    ("user.openshift.io", "Group"): _group,
     ("oauth.openshift.io", "OAuthAccessToken"): _token,
     ("oauth.openshift.io", "OAuthAuthorizeToken"): _token,
     ("oauth.openshift.io", "OAuthClientAuthorization"): _client_authorization,
 }
 
-#: Kinds whose name the API server judges with a function this module does not carry: `ValidateUserName` and
-#: `ValidateGroupName` (openshift/apiserver-library-go, not read), `ValidateClusterTrustBundleName` (a signer
-#: prefix), and a token that only an aggregated server names. None is a DNS subdomain -- a User is
-#: `alice@example.com` -- so the default would be a false finding, and silence would be a pass nobody gave.
+#: Kinds whose name the API server judges with a function this module does not carry:
+#: `ValidateClusterTrustBundleName` (a signer prefix), and a token that only an aggregated server names. Neither
+#: is a DNS subdomain, so the default would be a false finding, and silence would be a pass nobody gave.
 FLOOR_ONLY: frozenset[tuple[str, str]] = frozenset(
     {
-        ("user.openshift.io", "User"),
-        ("user.openshift.io", "Group"),
         ("certificates.k8s.io", "ClusterTrustBundle"),
         ("oauth.openshift.io", "UserOAuthAccessToken"),
     }
