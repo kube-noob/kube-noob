@@ -74,6 +74,10 @@ charts:
     appVersion: "0.24.0"
     versionSource: "repository index (kubernetes-sigs/external-dns, branch gh-pages), entry created 2026-11-19"
     values: defaults
+    fallback:
+      reason: "since 1.24 the chart's values schema requires policy and its defaults leave it unset on purpose; upsert-only is the value that never deletes a record"
+      set:
+        - policy=upsert-only
 
   - id: kube-prometheus-stack
     category: monitoring
@@ -111,9 +115,12 @@ charts:
     versionSource: "repository index (grafana/helm-charts, branch gh-pages), entry created 2026-11-19"
     values: defaults
     fallback:
-      reason: "the loki chart has refused to render without a schema config since 6.0; useTestSchema is the switch its own error message names"
+      reason: "the loki chart has refused to render without a schema config since 6.0, and since 7.x without object-storage bucket names; useTestSchema and the three bucket names are what its own error messages ask for"
       set:
         - loki.useTestSchema=true
+        - loki.storage.bucketNames.chunks=chunks
+        - loki.storage.bucketNames.ruler=ruler
+        - loki.storage.bucketNames.admin=admin
 
   - id: fluent-bit
     category: logging
