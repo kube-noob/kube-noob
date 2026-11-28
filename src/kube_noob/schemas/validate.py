@@ -113,7 +113,8 @@ def _narrowed(err: ValidationError) -> ValidationError:
 
 
 def _is_crd_with_schema(d: Document) -> bool:
-    if d.kind != "CustomResourceDefinition" or not d.api_version.startswith("apiextensions.k8s.io/"):
+    group, slash, _ = d.api_version.partition("/")
+    if d.kind != "CustomResourceDefinition" or not slash or group != "apiextensions.k8s.io":
         return False
     versions = d.data.get("spec", {}).get("versions") if isinstance(d.data.get("spec"), dict) else None
     return isinstance(versions, list) and any(
