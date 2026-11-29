@@ -575,8 +575,22 @@ def _checks(
         "(c.image.matches(r'^([^@]*/)?[^/@]*:[^/@]*(@.*)?$') && "
         "!c.image.matches(r'^([^@]*/)?[^/@:]*:latest(@.*)?$')))"
     )
+    # `podspec.env_value_is_a_location`, in CEL: a path at or under one of the container's own mounts, or the name
+    # of a Secret or ConfigMap one of the pod's volumes mounts, is where a credential is and not the credential.
+    below = "(m.mountPath.endsWith('/') ? m.mountPath : m.mountPath + '/')"
+    mounted = (
+        "(has(c.volumeMounts) && c.volumeMounts.exists(m, has(m.mountPath) && m.mountPath != '' && "
+        "m.mountPath != '/' && (e.value == m.mountPath || e.value + '/' == m.mountPath || "
+        f"e.value.startsWith({below}))))"
+    )
+    volume_name = (
+        "(has(variables.podSpec.volumes) && variables.podSpec.volumes.exists(v, "
+        "(has(v.secret) && has(v.secret.secretName) && v.secret.secretName == e.value) || "
+        "(has(v.configMap) && has(v.configMap.name) && v.configMap.name == e.value)))"
+    )
     env_ok = (
         f"(!has(c.env) || c.env.all(e, !has(e.value) || e.value.matches({_raw(_REFERENCE)}) || "
+        f"{mounted} || {volume_name} || "
         f"!((has(e.name) && e.name.matches({_raw(_SENSITIVE_ENV)})) || e.value.matches({_raw(_EMBEDDED_SECRET)}))))"
     )
     probe = "c.livenessProbe"

@@ -716,6 +716,45 @@ def scc_refused_ids(pod: PodTemplate) -> Iterator[tuple[PathT, str]]:
             yield (*c.path, "securityContext", "runAsUser"), f"Container '{c.name}' sets runAsUser: {uid}"
 
 
+def mounted_under(mount_path: object, value: str) -> bool:
+    """Whether ``value`` is the path a volume is mounted at, or a path below it. Stated once, in terms the
+    generated admission policy can state too (`generate/policies.py`), so the two cannot disagree."""
+    if not isinstance(mount_path, str) or mount_path in ("", "/"):
+        return False  # everything is under the root, so a mount there shows nothing
+    below = mount_path if mount_path.endswith("/") else mount_path + "/"
+    return value == mount_path or value + "/" == mount_path or value.startswith(below)
+
+
+def env_value_is_a_location(pod: PodTemplate, c: ContainerRef, value: str) -> bool:
+    """Whether a literal env value is, on the pod's own evidence, WHERE a credential is and not the credential.
+
+    KN-S013 reads the variable's name, and a name that says SECRET, TOKEN or CREDENTIALS is as often the name of
+    a setting that points at one. All six of the rule's findings on the Helm benchmark of 2026-11-28 were that
+    (G451): velero's four `*_CREDENTIALS*` variables and jenkins' `SECRETS` are a path under a volume the same
+    container mounts, and eck-operator's `WEBHOOK_SECRET` is the `secretName` of the pod's own volume. Two
+    shapes are read, each proved by the pod spec itself and by nothing a credential could look like by chance:
+
+    * the value is a `mountPath` of one of THIS container's `volumeMounts`, or a path below one;
+    * the value is the name of a Secret or ConfigMap that one of the pod's `volumes` mounts.
+
+    Anything else under a credential's name is still a literal: a path nothing mounts, a name nothing mounts,
+    `true`, a number. Those may well be harmless, and this does not guess that they are.
+    """
+    mounts = c.container.get("volumeMounts")
+    for m in mounts if isinstance(mounts, list) else []:
+        if isinstance(m, dict) and mounted_under(m.get("mountPath"), value):
+            return True
+    volumes = pod.spec.get("volumes")
+    for v in volumes if isinstance(volumes, list) else []:
+        if not isinstance(v, dict):
+            continue
+        for source, key in (("secret", "secretName"), ("configMap", "name")):
+            named = v[source].get(key) if isinstance(v.get(source), dict) else None
+            if isinstance(named, str) and named == value:  # an empty value never reaches here
+                return True
+    return False
+
+
 def selector_matches(selector: dict[str, Any] | None, labels: dict[str, str]) -> bool:
     """Evaluate a LabelSelector (matchLabels + matchExpressions)."""
     if selector is None:

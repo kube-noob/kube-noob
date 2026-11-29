@@ -33,6 +33,7 @@ from kube_noob.audit.podspec import (
     PodTemplate,
     containers,
     effective_security,
+    env_value_is_a_location,
     has_reader,
     pdb_allows_no_disruption,
     pod_template,
@@ -2728,10 +2729,12 @@ def _s012(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=(WORKLOAD_SUBJECT,),
 )
 def _s013(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
-    for d, _pt, c in _containers(ctx):
+    for d, pt, c in _containers(ctx):
         for i, e in enumerate(c.container.get("env") or []):
             if not isinstance(e, dict) or not isinstance(e.get("value"), str) or _is_reference(e["value"]):
                 continue
+            if env_value_is_a_location(pt, c, e["value"]):
+                continue  # a path under the container's own mount, or a mounted object's name (G451)
             if SENSITIVE_ENV.search(str(e.get("name", ""))):
                 yield r.finding(
                     d, (*c.path, "env", i, "value"), f"Container '{c.name}' sets {e['name']} as a literal value."

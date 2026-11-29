@@ -1,4 +1,4 @@
-"""A high finding names something the API server does, and nothing it does not (G449, G450).
+"""A high finding names something the API server does, and nothing it does not (G449, G450, G451).
 
 The Helm benchmark of 2026-11-28 (25 public charts, OpenShift 4.22) is to be shown to the charts' maintainers.
 G448 removed two rules that fired on valid objects. This is the same reading for the high and critical rules that
@@ -43,6 +43,17 @@ request in its own namespace, whatever kind its roleRef is.
 | the same, beside a binding the rules refused to read            | high                   | high, undetermined     |
 | `secrets` or `pods` in an API group that is not theirs          | reported               | -                      |
 | a rule with no readable `apiGroups`                             | reported               | reported               |
+
+**KN-S013 (G451).** All six findings on the benchmark were a file path or an object's name.
+
+| the env value, under a name like `*_SECRET` or `*_CREDENTIALS`      | before  | after   |
+|---------------------------------------------------------------------|---------|---------|
+| a credential (`hunter2`), a URL with a password in it               | KN-S013 | KN-S013 |
+| a path at or under one of the same container's `volumeMounts`       | KN-S013 | -       |
+| a path no mount holds, a sibling of a mount, a mount at `/`         | KN-S013 | KN-S013 |
+| a path under another container's mount                              | KN-S013 | KN-S013 |
+| the name of a Secret or ConfigMap one of the pod's volumes mounts   | KN-S013 | -       |
+| a name no volume mounts, a volume's own name                        | KN-S013 | KN-S013 |
 """
 
 from __future__ import annotations
@@ -521,6 +532,111 @@ def test_the_verbs_that_escalate_are_reported_whatever_else_the_rule_says() -> N
     assert _s017(_role("Role", rule)) == [("HIGH", "Grants ['bind', 'escalate'].")]
 
 
+# -- KN-S013: a path and a name are where a credential is, not the credential (G451) ---------------------------------
+
+
+def _env_pod(
+    env: dict[str, str], mounts: dict[str, str] | None = None, volumes: list[dict[str, Any]] | None = None
+) -> str:
+    container: dict[str, Any] = {
+        "name": "app",
+        "image": "registry.example.com/app:1",
+        "env": [{"name": k, "value": v} for k, v in env.items()],
+    }
+    if mounts:
+        container["volumeMounts"] = [{"name": n, "mountPath": p} for n, p in mounts.items()]
+    spec: dict[str, Any] = {"containers": [container]}
+    if volumes is not None:
+        spec["volumes"] = volumes
+    doc = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "app", "namespace": "shop"}, "spec": spec}
+    return yaml.safe_dump(doc)
+
+
+def _s013(manifests: str) -> list[str]:
+    return [msg for _sev, _path, msg in _found(manifests, "KN-S013")]
+
+
+SECRET_VOLUME = [{"name": "creds", "secret": {"secretName": "cloud-credentials"}}]
+
+
+def test_a_credential_written_into_the_manifest_is_still_a_finding() -> None:
+    assert _s013(_env_pod({"DB_PASSWORD": "hunter2"})) == ["Container 'app' sets DB_PASSWORD as a literal value."]
+    # and beside a mount and a Secret volume that have nothing to do with it
+    assert len(_s013(_env_pod({"DB_PASSWORD": "hunter2"}, {"creds": "/credentials"}, SECRET_VOLUME))) == 1
+    assert len(_s013(_env_pod({"DATABASE_URL": "postgres://app:hunter2@db.shop.svc:5432/app"}))) == 1
+
+
+@pytest.mark.parametrize("value", ["/credentials/cloud", "/credentials", "/credentials/a/b/key.json"])
+def test_a_path_under_one_of_the_container_s_own_mounts_is_where_the_credential_is(value: str) -> None:
+    """velero 12.2.5: AWS_SHARED_CREDENTIALS_FILE, GOOGLE_APPLICATION_CREDENTIALS, AZURE_CREDENTIALS_FILE and
+    ALIBABA_CLOUD_CREDENTIALS_FILE are all `/credentials/cloud`, and the Secret is mounted at `/credentials`.
+    jenkins 5.14.0: SECRETS is `/run/secrets/additional`, a projected volume's mount path."""
+    for name in ("AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "SECRETS"):
+        assert _s013(_env_pod({name: value}, {"creds": "/credentials"}, SECRET_VOLUME)) == []
+        assert _s013(_env_pod({name: value}, {"creds": "/credentials/"}, SECRET_VOLUME)) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "mount"),
+    [
+        ("/credentials-old/cloud", "/credentials"),  # a sibling that only starts with the same letters
+        ("/credential", "/credentials"),
+        ("/etc/app/password", "/credentials"),
+        ("credentials/cloud", "/credentials"),
+        ("/anything/at/all", "/"),  # everything is under the root: a mount there shows nothing
+        ("/anything", ""),
+        ("hunter2", "/credentials"),
+    ],
+)
+def test_a_value_no_mount_of_the_container_holds_is_still_a_literal(value: str, mount: str) -> None:
+    assert len(_s013(_env_pod({"API_TOKEN": value}, {"creds": mount}, SECRET_VOLUME))) == 1
+
+
+def test_another_container_s_mount_is_not_this_container_s() -> None:
+    doc = yaml.safe_load(_env_pod({"API_TOKEN": "/credentials/cloud"}, None, SECRET_VOLUME))
+    doc["spec"]["containers"].append(
+        {
+            "name": "side",
+            "image": "registry.example.com/side:1",
+            "volumeMounts": [{"name": "creds", "mountPath": "/credentials"}],
+        }
+    )
+    assert _s013(yaml.safe_dump(doc)) == ["Container 'app' sets API_TOKEN as a literal value."]
+
+
+def test_the_name_of_a_secret_or_configmap_the_pod_mounts_is_a_name() -> None:
+    """eck-operator 3.5.0: WEBHOOK_SECRET is `elastic-operator-webhook-cert`, the `secretName` of the pod's own
+    `cert` volume."""
+    assert _s013(_env_pod({"WEBHOOK_SECRET": "cloud-credentials"}, None, SECRET_VOLUME)) == []
+    config = [{"name": "conf", "configMap": {"name": "token-settings"}}]
+    assert _s013(_env_pod({"TOKEN_CONFIG": "token-settings"}, None, config)) == []
+
+
+@pytest.mark.parametrize(
+    "volumes",
+    [
+        None,
+        [],
+        [{"name": "creds", "secret": {"secretName": "another"}}],
+        [{"name": "creds", "secret": {"secretName": ""}}],
+        [{"name": "cloud-credentials", "emptyDir": {}}],  # the volume's own name is not an object's name
+        [{"name": "creds", "secret": "cloud-credentials"}],
+        ["cloud-credentials"],
+    ],
+)
+def test_a_value_that_is_no_mounted_object_s_name_is_still_a_literal(volumes: Any) -> None:
+    assert len(_s013(_env_pod({"WEBHOOK_SECRET": "cloud-credentials"}, None, volumes))) == 1
+
+
+def test_a_reference_shaped_value_does_not_excuse_a_credential_embedded_elsewhere() -> None:
+    env = {
+        "SECRETS": "/credentials/cloud",
+        "DB_PASSWORD": "hunter2",
+        "REPO": "https://bot:hunter2@git.example.com/r.git",
+    }
+    assert len(_s013(_env_pod(env, {"creds": "/credentials"}, SECRET_VOLUME))) == 2
+
+
 # -- the generated admission policy reads each of these the way the audit does ----------------------------------------
 
 
@@ -565,3 +681,28 @@ def test_the_admission_policy_reads_resource_names_and_api_groups_as_the_audit_d
     assert _agree("KN-S017", _role("ClusterRole", _grant(["jobs"], ["create"], groups=("apps",)))) is False
     assert _agree("KN-S017", _role("Role", _grant(["nodes/proxy"], ["get"], groups=("example.com",)))) is False
     assert _agree("KN-S017", _role("Role", _grant(["roles"], ["bind"], groups=("example.com",)))) is True
+
+
+def test_the_admission_policy_reads_a_location_as_the_audit_does() -> None:
+    assert _agree("KN-S013", _env_pod({"DB_PASSWORD": "hunter2"}, {"creds": "/credentials"}, SECRET_VOLUME)) is True
+    for mount in ("/credentials", "/credentials/"):
+        for value in ("/credentials", "/credentials/cloud", "/credentials/"):
+            assert _agree("KN-S013", _env_pod({"API_TOKEN": value}, {"creds": mount}, SECRET_VOLUME)) is False
+    for value, mount in (("/credentials-old/x", "/credentials"), ("/x", "/"), ("/credential", "/credentials")):
+        assert _agree("KN-S013", _env_pod({"API_TOKEN": value}, {"creds": mount}, SECRET_VOLUME)) is True
+    assert _agree("KN-S013", _env_pod({"WEBHOOK_SECRET": "cloud-credentials"}, None, SECRET_VOLUME)) is False
+    assert (
+        _agree("KN-S013", _env_pod({"WEBHOOK_SECRET": "cloud-credentials"}, None, [{"name": "c", "emptyDir": {}}]))
+        is True
+    )
+    config = [{"name": "conf", "configMap": {"name": "token-settings"}}]
+    assert _agree("KN-S013", _env_pod({"TOKEN_CONFIG": "token-settings"}, None, config)) is False
+    other = yaml.safe_load(_env_pod({"API_TOKEN": "/credentials/cloud"}, None, SECRET_VOLUME))
+    other["spec"]["containers"].append(
+        {
+            "name": "side",
+            "image": "registry.example.com/side:1",
+            "volumeMounts": [{"name": "creds", "mountPath": "/credentials"}],
+        }
+    )
+    assert _agree("KN-S013", yaml.safe_dump(other)) is True
