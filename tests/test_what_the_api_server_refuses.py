@@ -1,4 +1,4 @@
-"""A high finding names something the API server does, and nothing it does not (G449, G450, G451, G452).
+"""A high finding names something the API server does, and nothing it does not (G449, G450, G451, G452, G453).
 
 The Helm benchmark of 2026-11-28 (25 public charts, OpenShift 4.22) is to be shown to the charts' maintainers.
 G448 removed two rules that fired on valid objects. This is the same reading for the high and critical rules that
@@ -71,6 +71,17 @@ request in its own namespace, whatever kind its roleRef is.
 |----------------------------------------------------------------|------------------------|--------------------------|
 | `*` in verbs or apiGroups, or in resources of a built-in group | high                   | high                     |
 | `*` in resources only, every group an operator's own           | high                   | medium, names the groups |
+
+**KN-C017 (G453).** A Secret the chart's own install Job creates is not one "nothing in this bundle" makes.
+
+| the Secret a pod names, where the bundle defines other Secrets      | before  | after      |
+|---------------------------------------------------------------------|---------|------------|
+| nothing in the input accounts for it                                | KN-C017 | KN-C017    |
+| a Role there grants `create` on Secrets and names it                | KN-C017 | not judged |
+| a ClusterRole does                                                  | KN-C017 | not judged |
+| a Role names it and cannot create, or creates only by name          | KN-C017 | KN-C017    |
+| the Role is in another namespace, or about another group's secrets  | KN-C017 | KN-C017    |
+| a kind called Role under an API group that is not RBAC's           | KN-C017 | KN-C017    |
 """
 
 from __future__ import annotations
@@ -301,9 +312,10 @@ def test_the_benchmark_s_own_list_renders_for_the_platform_it_audits_for() -> No
     hb = _hb()
     charts = hb.load_charts(ROOT / "bench" / "charts.yaml")
     assert charts.platform == "openshift"
-    for wanted in ("security.openshift.io/v1", "route.openshift.io/v1"):
-        assert wanted in charts.api_versions
-        assert any(v.startswith(wanted + "/") for v in charts.api_versions), "helm also matches group/version/Kind"
+    served = set(charts.api_versions)
+    # each group as helm matches it: group/version, and group/version/Kind
+    assert {"security.openshift.io/v1", "security.openshift.io/v1/SecurityContextConstraints"} <= served
+    assert {"route.openshift.io/v1", "route.openshift.io/v1/Route"} <= served
 
 
 def test_the_report_says_which_api_versions_the_render_was_given(tmp_path: Path) -> None:
@@ -808,6 +820,92 @@ def test_a_resource_wildcard_in_a_group_that_is_not_an_operator_s_stays_high(gro
     if groups is not None:
         rule["apiGroups"] = groups
     assert [sev for sev, _ in _wild("ClusterRole", **rule)] == ["HIGH"]
+
+
+# -- KN-C017: a Secret the bundle's own Job creates is not one "nothing in this bundle" makes (G453) ----------------
+
+
+def _wired(secret: str, *extra: dict[str, Any]) -> str:
+    """A Deployment that reads `secret`, beside another Secret the bundle does define, so the kind is judged."""
+    pod = yaml.safe_load(_pod("", ""))
+    pod["spec"]["template"]["spec"]["containers"][0]["env"] = [
+        {"name": "KEY", "valueFrom": {"secretKeyRef": {"name": secret, "key": "auth"}}}
+    ]
+    defined = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "defined", "namespace": "shop"},
+        "data": {"a": "eA=="},
+    }
+    return "---\n".join(yaml.safe_dump(d) for d in (pod, defined, *extra))
+
+
+def _secret_role(kind: str, *rules: dict[str, Any], namespace: str = "shop") -> dict[str, Any]:
+    meta = {"name": "secret-init"} | ({"namespace": namespace} if kind == "Role" else {})
+    return {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "metadata": meta, "rules": list(rules)}
+
+
+CREATE = _grant(["secrets"], ["create"])
+GET_NAMED = _grant(["secrets"], ["get"], names=["redis-password"])
+
+
+def _c017(manifests: str) -> tuple[list[str], str]:
+    report = analyze(manifests, platform="openshift", version="4.22")
+    found = [f.message for f in report.findings if f.rule_id == "KN-C017"]
+    return found, str(report.as_dict()["notEvaluated"].get("KN-C017", ""))
+
+
+def test_a_secret_nothing_in_the_bundle_accounts_for_is_still_a_finding() -> None:
+    found, _ = _c017(_wired("redis-password"))
+    assert len(found) == 1 and "Pod names the Secret 'redis-password'" in found[0]
+    # a Role about other Secrets, or one that cannot create any, accounts for nothing
+    for role in (
+        _secret_role("Role", CREATE, _grant(["secrets"], ["get"], names=["another"])),
+        _secret_role("Role", GET_NAMED),
+        _secret_role("Role", GET_NAMED, _grant(["secrets"], ["get", "list", "update", "delete"])),
+        _secret_role("Role", GET_NAMED, _grant(["configmaps"], ["create"])),
+        _secret_role("Role", GET_NAMED, _grant(["secrets"], ["create"], groups=("example.com",))),
+        _secret_role("Role", CREATE, GET_NAMED, namespace="elsewhere"),
+        # some other API group's kind called Role is not RBAC, and grants nothing
+        _secret_role("Role", CREATE, GET_NAMED) | {"apiVersion": "rbac.example.com/v1"},
+    ):
+        found, _ = _c017(_wired("redis-password", role))
+        assert len(found) == 1, role
+
+
+def test_a_bundle_with_no_role_is_not_one_the_rule_went_without() -> None:
+    """Role and ClusterRole are read as producers, not as context: their absence is not recorded against the
+    rule, exactly as no Service is not."""
+    report = analyze(_wired("defined"), platform="openshift", version="4.22").as_dict()
+
+    def without(node: Any) -> list[dict[str, Any]]:
+        if isinstance(node, dict):
+            here = node.get("rulesEvaluatedWithout")
+            return list(here) if isinstance(here, list) else [r for v in node.values() for r in without(v)]
+        return [r for v in node for r in without(v)] if isinstance(node, list) else []
+
+    (row,) = [r for r in without(report) if r["ruleId"] == "KN-C017"]
+    assert row["absent"] == ["ConfigMap", "PersistentVolumeClaim", "ServiceAccount"]
+
+
+@pytest.mark.parametrize("kind", ["Role", "ClusterRole"])
+def test_a_secret_the_bundle_s_own_role_creates_and_names_is_not_judged_and_the_record_says_why(kind: str) -> None:
+    """argo-cd 10.20.0: four pods read `argocd-redis`, which the chart's `redis-secret-init` Job writes under a
+    Role that grants `create` on Secrets and `get` on `argocd-redis`. kube-prometheus-stack 94.2.0: the operator
+    mounts the certificate its `admission-create` Job writes under the same shape of Role. Both were high
+    findings that said nothing in the bundle defines it."""
+    found, why = _c017(_wired("redis-password", _secret_role(kind, CREATE, GET_NAMED)))
+    assert found == []
+    assert "not judged: the Secret 'redis-password' in namespace shop" in why
+    assert "a Role in this input lets its holder create Secrets and names this one" in why
+
+
+def test_a_create_narrowed_to_a_name_creates_nothing() -> None:
+    """A create request carries no name, so RBAC never matches it against `resourceNames`: a Role whose only
+    grant on Secrets is `*` on one name can read and change that Secret and cannot make it."""
+    both = _grant(["secrets"], ["*"], names=["redis-password"])
+    found, _ = _c017(_wired("redis-password", _secret_role("Role", both)))
+    assert len(found) == 1
 
 
 # -- the generated admission policy reads each of these the way the audit does ----------------------------------------

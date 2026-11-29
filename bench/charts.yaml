@@ -40,8 +40,10 @@ kubeVersion: "1.35.0"
 # `.Capabilities.APIVersions.Has "security.openshift.io/v1"` before it drops a fixed UID (redis-ha, external-secrets),
 # ships a SecurityContextConstraints (minio) or renders a Route was rendered as it installs on a cluster that is
 # not OpenShift, and then audited for OpenShift. Each group is given as helm matches it, with and without the
-# kind. These are the three a chart in this list, or the ones it was built from, asks for; every OpenShift 4
-# cluster serves them, none is an optional capability.
+# kind. `security.openshift.io` is the one the charts in this list ask for today; `route` and `config` are the
+# two others a chart commonly asks for. Every OpenShift 4 cluster serves all three, none is an optional
+# capability, and of the 24 charts rendered from source on 2026-11-29 only redis-ha, external-secrets and minio
+# rendered differently with them.
 apiVersions:
   - security.openshift.io/v1
   - security.openshift.io/v1/SecurityContextConstraints
