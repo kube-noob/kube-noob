@@ -61,6 +61,8 @@ from kube_noob.audit.podspec import (
     declared_volume_names,
     operator_builds_the_pod,
 )
+from kube_noob.audit.rbacscope import named_only, rules_of
+from kube_noob.audit.rbacscope import names as rule_names
 from kube_noob.audit.rules import (
     ANY_OBJECT,
     APISERVICE_GROUP,
@@ -1224,6 +1226,10 @@ _PRODUCER_GROUPS: dict[str, frozenset[str | None]] = {
     "Kustomization": frozenset({"kustomize.config.k8s.io"}),
     "Service": frozenset({"", None}),
     "StatefulSet": frozenset({"apps", None}),
+    # Read for the Secret a Role's holder creates and names (G453). A producer and not `context=`, for the
+    # reason above: a bundle with no Role is not one this rule went without.
+    "Role": frozenset({"rbac.authorization.k8s.io"}),
+    "ClusterRole": frozenset({"rbac.authorization.k8s.io"}),
 }
 #: Which rule reads which of them: the per-rule declaration, as `context=` is for the kinds a rule audits beside.
 PRODUCER_KINDS_READ: dict[str, frozenset[str]] = {"KN-C017": frozenset(_PRODUCER_GROUPS)}
@@ -1287,7 +1293,34 @@ def _produced(ctx: AuditContext) -> _Produced:
     for d in _producer_docs(ctx, "StatefulSet"):
         if d.name:
             out.claim_prefixes.setdefault(ctx.ns(d), set()).update(f"{t}-{d.name}-" for t in _generated_claim_names(d))
+    # A Secret something the bundle RUNS creates (G453). A chart that makes a certificate or a password at
+    # install time ships a Job, and a Role for it that grants `create` on Secrets and names the one Secret in
+    # `resourceNames` (a create cannot be restricted by name, so the name is on the rule beside it). The name is
+    # then one the bundle's own RBAC says a workload of the bundle writes: not dangling, and not proved to
+    # exist either, so it is not judged and the record says why. argo-cd's `argocd-redis` and
+    # kube-prometheus-stack's admission certificate were four and one high findings for exactly this.
+    roles, cluster_roles = _producer_docs(ctx, "Role"), _producer_docs(ctx, "ClusterRole")
+    for d, where in [(d, ctx.ns(d)) for d in roles] + [(d, _ANY_NAMESPACE) for d in cluster_roles]:
+        granted = [rr for _i, rr in rules_of(d) if rule_names(rr, "secrets")]
+        # A create carries no name, so a rule narrowed by `resourceNames` authorises none (`rbacscope`).
+        if not any(_verbs(rr) & {"create", "*"} and not named_only(rr) for rr in granted):
+            continue
+        for rr in granted:
+            listed = rr.get("resourceNames")
+            for name in listed if isinstance(listed, list) else []:
+                if isinstance(name, str) and name:
+                    out.hedges.append(("Secret", where, name, _MADE_AT_RUN_TIME))
     return out
+
+
+_MADE_AT_RUN_TIME = (
+    "a Role in this input lets its holder create Secrets and names this one, so something the bundle runs creates it"
+)
+
+
+def _verbs(rr: dict[str, Any]) -> set[str]:
+    verbs = rr.get("verbs")
+    return {str(v) for v in verbs} if isinstance(verbs, list) else set()
 
 
 #: Where a ConfigMap and a Secret keep their keys. `stringData` is merged into `data` on write.

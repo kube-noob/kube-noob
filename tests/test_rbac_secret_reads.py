@@ -53,7 +53,7 @@ def test_every_content_returning_verb_is_treated_as_one(verb: str) -> None:
 def test_a_get_narrowed_to_named_secrets_is_not_an_escalation_path() -> None:
     """The one thing a security rule must not do is tell someone their correct configuration is a defect."""
     assert _s017(_role(["get"], ["my-app-tls"])) == []
-    assert _s017(_role(["get", "watch"], ["my-app-tls"])), "but a watch beside it still is"
+    assert _s017(_role(["get", "watch"], ["my-app-tls"])) == [], "and a watch on the same names is the same grant"
 
 
 def test_an_unrestricted_get_is_still_reported() -> None:
@@ -62,14 +62,16 @@ def test_an_unrestricted_get_is_still_reported() -> None:
     assert found and found[0][0] is Severity.LOW
 
 
-def test_list_is_reported_whatever_resource_names_says() -> None:
-    """Whether `resourceNames` narrows a LIST request is a question about the authorizer that this project has
-    not verified against the published reference. The conservative reading is right whichever way it falls, and
-    resting a verdict on an unverified fact is the mistake G229 and G231 record."""
-    with_names = _s017(_role(["list"], ["my-app-tls"]))
-    without = _s017(_role(["list"]))
-    assert with_names and without
-    assert with_names[0][0] is without[0][0]
+def test_a_list_narrowed_by_resource_names_is_the_named_secrets_and_no_other() -> None:
+    """G240 left this open -- "whether `resourceNames` narrows a LIST request is a question about the authorizer
+    that this project has not verified" -- and reported the grant as every Secret in the namespace. It is verified
+    now (G450): the API server gives a list the name of its `metadata.name` field selector, and RBAC refuses any
+    name the rule does not list, the empty name of an unrestricted list included (kubernetes v1.35.0
+    `requestinfo.go` and `ResourceNameMatches`). A `resourceNames` that restricts nothing is still every Secret."""
+    assert _s017(_role(["list"], ["my-app-tls"])) == []
+    assert _s017(_role(["list"]))[0][0] is Severity.MEDIUM
+    assert _s017(_role(["list"], []))[0][0] is Severity.MEDIUM
+    assert _s017(_role(["list"], [""]))[0][0] is Severity.MEDIUM
 
 
 def test_a_cluster_role_outranks_a_role_for_the_same_verbs() -> None:

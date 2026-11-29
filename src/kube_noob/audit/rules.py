@@ -33,11 +33,13 @@ from kube_noob.audit.podspec import (
     PodTemplate,
     containers,
     effective_security,
+    env_value_is_a_location,
     has_reader,
     pdb_allows_no_disruption,
     pod_template,
     pod_templates,
     replicas,
+    scc_refused_ids,
     selector_decides,
     selector_matches,
     unread_pod_specs,
@@ -45,6 +47,7 @@ from kube_noob.audit.podspec import (
 )
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.audit.rbac_legacy import OPENSHIFT_RBAC_GROUP, legacy_rbac
+from kube_noob.audit.rbacscope import bound_where, escalation_paths, webhooks_that_fail_open, wildcard_grants
 from kube_noob.catalog import (
     ADDON_GROUPS_ON_VANILLA,
     KIND_API_VERSIONS,
@@ -2351,26 +2354,8 @@ def _s004(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
         ctx.not_applicable(r.rule_id, "the restricted-v2 SCC that this rule reads against is OpenShift's")
         return
     for d, pt in ctx.workloads():
-        psc = pt.spec.get("securityContext")
-        if isinstance(psc, dict):
-            for f in ("runAsUser", "fsGroup"):
-                if isinstance(psc.get(f), int) and psc[f] != 0:
-                    yield r.finding(
-                        d,
-                        (*pt.path, "securityContext", f),
-                        f"Pod sets {f}: {psc[f]}; restricted-v2 will reject IDs outside the namespace range.",
-                    )
-        for c in containers(pt):
-            csc = c.container.get("securityContext")
-            if isinstance(csc, dict):
-                for f in ("runAsUser",):
-                    if isinstance(csc.get(f), int) and csc[f] != 0:
-                        yield r.finding(
-                            d,
-                            (*c.path, "securityContext", f),
-                            f"Container '{c.name}' sets {f}: "
-                            f"{csc[f]}; restricted-v2 will reject IDs outside the namespace range.",
-                        )
+        for path, what in scc_refused_ids(pt):
+            yield r.finding(d, path, f"{what}; restricted-v2 will reject IDs outside the namespace range.")
 
 
 @rule(
@@ -2743,10 +2728,12 @@ def _s012(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=(WORKLOAD_SUBJECT,),
 )
 def _s013(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
-    for d, _pt, c in _containers(ctx):
+    for d, pt, c in _containers(ctx):
         for i, e in enumerate(c.container.get("env") or []):
             if not isinstance(e, dict) or not isinstance(e.get("value"), str) or _is_reference(e["value"]):
                 continue
+            if env_value_is_a_location(pt, c, e["value"]):
+                continue  # a path under the container's own mount, or a mounted object's name (G451)
             if SENSITIVE_ENV.search(str(e.get("name", ""))):
                 yield r.finding(
                     d, (*c.path, "env", i, "value"), f"Container '{c.name}' sets {e['name']} as a literal value."
@@ -2810,11 +2797,6 @@ def _s014(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
         yield r.finding(d, pt.path, f"Pod automounts the token of ServiceAccount '{sa}'.")
 
 
-def _rules_of(d: Document) -> list[tuple[int, dict[str, Any]]]:
-    rules = d.data.get("rules") if isinstance(d.data, dict) else None
-    return [(i, x) for i, x in enumerate(rules or []) if isinstance(x, dict)]
-
-
 @rule(
     "KN-S015",
     "RBAC wildcard grants",
@@ -2822,16 +2804,15 @@ def _rules_of(d: Document) -> list[tuple[int, dict[str, Any]]]:
     "rbac",
     Severity.HIGH,
     "Enumerate the exact apiGroups, resources and verbs needed.",
-    "Wildcards grant every current and future resource/verb, including secrets and escalation paths.",
+    "Wildcards grant every current and future resource/verb, including secrets and escalation paths. Medium "
+    "where the wildcard is every resource of an operator's own API group, which reaches neither.",
     ("k8s-rbac-good-practices",),
     subjects=(("ClusterRole", "Role"),),
 )
 def _s015(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("Role", "ClusterRole"):
-        for i, rr in _rules_of(d):
-            wild = [k for k in ("verbs", "resources", "apiGroups") if "*" in (rr.get(k) or [])]
-            if wild:
-                yield r.finding(d, ("rules", i), f"Rule uses '*' in {', '.join(wild)}.")
+        for at, message, severity in wildcard_grants(d):
+            yield r.finding(d, at, message, severity=severity)
 
 
 def binding_subjects(d: Document) -> tuple[list[tuple[PathT, dict[str, Any]]], str]:
@@ -2883,33 +2864,6 @@ def _s016(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
             yield r.finding(d, ("roleRef", "name"), f"{d.kind} grants cluster-admin to {who}.", severity=sev)
 
 
-ESCALATION_VERBS = frozenset({"escalate", "bind", "impersonate"})
-
-
-WORKLOAD_RESOURCES = frozenset(
-    {
-        "pods",
-        "deployments",
-        "replicasets",
-        "statefulsets",
-        "daemonsets",
-        "jobs",
-        "cronjobs",
-        "replicationcontrollers",
-        "deploymentconfigs",
-    }
-)
-
-
-WRITE_VERBS = frozenset({"create", "patch", "update", "*"})
-
-
-def _writes(rr: dict[str, Any], resource: str) -> bool:
-    return resource in {str(x) for x in rr.get("resources") or []} and bool(
-        {str(v) for v in rr.get("verbs") or []} & WRITE_VERBS
-    )
-
-
 @rule(
     "KN-S017",
     "RBAC privilege-escalation paths",
@@ -2925,85 +2879,17 @@ def _writes(rr: dict[str, Any], resource: str) -> bool:
     "v1.37.0) let a namespace user create pods in other namespaces.",
     ("k8s-rbac-good-practices", "k8s-cve-2026-2270", "k8s-rbac-bootstrap-policy"),
     subjects=(("ClusterRole", "Role"),),
+    context=("ClusterRoleBinding", "RoleBinding"),
 )
 def _s017(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    bindings = ctx.by_kind("ClusterRoleBinding", "RoleBinding")
     for d in ctx.by_kind("Role", "ClusterRole"):
-        role_rules = _rules_of(d)
-        writes_sts = any(_writes(x, "statefulsets") for _, x in role_rules)
-        for i, rr in role_rules:
-            if _writes(rr, "controllerrevisions"):
-                pair = (
-                    "this role also writes StatefulSets, the pair CVE-2026-2270 needs"
-                    if writes_sts
-                    else "with write access to StatefulSets from any role, this is CVE-2026-2270"
-                )
-                yield r.finding(
-                    d,
-                    ("rules", i, "resources"),
-                    f"Can write ControllerRevisions: {pair} (kube-controller-manager up to v1.34.11, v1.35.8, v1.36.4 "
-                    "and v1.37.0; fixed in v1.34.12, v1.35.9, v1.36.5 and v1.37.1), which lets a namespace user "
-                    "create pods in other namespaces. Only controllers need to write ControllerRevisions.",
-                    severity=Severity.HIGH if writes_sts else Severity.MEDIUM,
-                )
-        for i, rr in role_rules:
-            verbs = {str(v) for v in rr.get("verbs") or []}
-            resources = {str(x) for x in rr.get("resources") or []}
-            if verbs & ESCALATION_VERBS:
-                yield r.finding(d, ("rules", i, "verbs"), f"Grants {sorted(verbs & ESCALATION_VERBS)}.")
-            if "secrets" in resources and verbs & {"get", "list", "watch", "*"}:
-                # `list` and `watch` return the Secrets' CONTENTS, so one grant hands over every value in scope;
-                # a `get` hands over the ones whose names the holder already knows. All three external reviews
-                # of this catalogue asked for that distinction and it was not being made: a namespaced `list`
-                # was reported at LOW, the same as a `get` (G240).
-                #
-                # The severity does NOT depend on `resourceNames` for `list` and `watch`, deliberately. Whether
-                # `resourceNames` narrows a list request is a question about the authorizer that this project
-                # has not verified against the published reference, so the rule takes the conservative reading
-                # in which it does not -- which is right whichever way that falls, instead of resting on it.
-                values = bool(verbs & {"list", "watch", "*"})
-                names = [str(n) for n in (rr.get("resourceNames") or [])]
-                if not values and names:
-                    # `get` restricted to named Secrets is the least-privilege pattern the upstream RBAC guidance
-                    # recommends. Reporting it as an escalation path told people their correct configuration was
-                    # a defect, which is the one thing a security rule must not do.
-                    continue
-                if values:
-                    sev = Severity.HIGH if d.kind == "ClusterRole" else Severity.MEDIUM
-                    scope = (
-                        "every Secret in the cluster" if d.kind == "ClusterRole" else "every Secret in the namespace"
-                    )
-                    message = (
-                        f"{d.kind} grants {sorted(verbs & {'list', 'watch', '*'})} on Secrets, which returns their "
-                        f"contents: this hands over the values of {scope}, not only the names."
-                    )
-                else:
-                    sev = Severity.HIGH if d.kind == "ClusterRole" else Severity.LOW
-                    message = f"{d.kind} can read Secrets."
-                yield r.finding(d, ("rules", i, "resources"), message, severity=sev)
-            if resources & {"pods/exec", "pods/attach"} and verbs & {"create", "*"}:
-                yield r.finding(d, ("rules", i, "resources"), "Grants exec/attach into pods.", severity=Severity.MEDIUM)
-            if "nodes/proxy" in resources:
-                yield r.finding(d, ("rules", i, "resources"), "Grants nodes/proxy (kubelet API access).")
-            # Kubernetes RBAC good practices, "Workload creation" and "Persistent volume creation":
-            # https://github.com/kubernetes/website/blob/main/content/en/docs/concepts/security/rbac-good-practices.md
-            if resources & WORKLOAD_RESOURCES and verbs & {"create", "patch", "update", "*"}:
-                sev = Severity.HIGH if d.kind == "ClusterRole" else Severity.MEDIUM
-                yield r.finding(
-                    d,
-                    ("rules", i, "resources"),
-                    f"Can create or change {', '.join(sorted(resources & WORKLOAD_RESOURCES))}: their pods can run as "
-                    "any ServiceAccount in the namespace and mount its Secrets and volumes.",
-                    severity=sev,
-                )
-            if "pods/ephemeralcontainers" in resources and verbs & {"patch", "update", "*"}:
-                yield r.finding(
-                    d,
-                    ("rules", i, "resources"),
-                    "Can add ephemeral containers to running pods: code runs in the pod, like exec.",
-                    severity=Severity.MEDIUM,
-                )
-            if "persistentvolumes" in resources and verbs & {"create", "*"}:
-                yield r.finding(d, ("rules", i, "resources"), "Can create PersistentVolumes, including hostPath.")
+        scope = ("role", "") if d.kind == "Role" else bound_where(d, bindings, ctx.partial_bundle)
+        # A lower rating rests on having read every binding, so one that was refused is asked about first.
+        if scope[0] == "namespaces" and ctx.cannot_judge_absence(r.rule_id, "ClusterRoleBinding", "RoleBinding"):
+            scope = ("unread", "a binding in this input could not be read")
+        for at, message, severity in escalation_paths(d, *scope):
+            yield r.finding(d, at, message, severity=severity)
 
 
 @rule(
@@ -4181,39 +4067,17 @@ def _n014(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     "cannot stall the whole cluster.",
     "failurePolicy: Ignore means the API server admits the object when the webhook cannot be reached. The "
     "control appears to be in place and is silently not applied whenever the service is down, upgrading or "
-    "unreachable, which is also when a bad object is most likely to be admitted. The API default is Fail, so "
-    "Ignore is a decision rather than an oversight.",
+    "unreachable, which is also when a bad object is most likely to be admitted. The default is Fail under "
+    "admissionregistration.k8s.io/v1, so Ignore there is a decision rather than an oversight; v1beta1 defaulted "
+    "to Ignore. High where the webhook admits built-in objects, medium where it admits only an operator's own "
+    "custom resources, whose validation is what is skipped.",
     ("k8s-admission-webhook-failure-policy",),
     subjects=(("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration"),),
 )
 def _s030(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
-        hooks = d.data.get("webhooks")
-        if not isinstance(hooks, list):
-            continue
-        for i, hook in enumerate(hooks):
-            if not isinstance(hook, dict):
-                continue
-            policy = hook.get("failurePolicy")
-            if policy is None or policy == "Fail":
-                continue  # absent means Fail, which is the safe default
-            name = str(hook.get("name") or f"webhooks[{i}]")
-            if policy != "Ignore":
-                # Invalid is not the safe default. The API server refuses the object, so the control the
-                # manifest describes does not exist at all -- the same stance selectors take (G185).
-                yield r.finding(
-                    d,
-                    ("webhooks", i, "failurePolicy"),
-                    f"Webhook '{name}' sets failurePolicy: {policy!r}, which is neither Fail nor Ignore. The API "
-                    "server refuses this object, so the check it describes is not running at all.",
-                )
-                continue
-            yield r.finding(
-                d,
-                ("webhooks", i, "failurePolicy"),
-                f"Webhook '{name}' sets failurePolicy: Ignore, so the object is admitted whenever this webhook "
-                "cannot be reached and the check it performs is skipped without rejecting anything.",
-            )
+        for at, message, severity in webhooks_that_fail_open(d):
+            yield r.finding(d, at, message, severity=severity)
 
 
 # =====================================================================================================

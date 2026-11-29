@@ -38,6 +38,7 @@ import yaml
 
 from kube_noob import __version__
 from kube_noob.audit.exceptions import Checked
+from kube_noob.audit.rbacscope import ESCALATION_VERBS, RESOURCE_GROUPS, WORKLOAD_RESOURCES
 from kube_noob.audit.rules import (
     COMMAND_META,
     CONFIGMAP_CREDENTIAL_KEY,
@@ -45,7 +46,6 @@ from kube_noob.audit.rules import (
     CREDENTIAL_FLAG_NAME,
     CSI_SUBDIR_TRAVERSAL,
     EMBEDDED_CREDENTIAL,
-    ESCALATION_VERBS,
     EVERYONE_SUBJECTS,
     INGRESS_NGINX_ANNOTATION_PREFIX,
     INGRESS_NGINX_CLASS,
@@ -56,7 +56,6 @@ from kube_noob.audit.rules import (
     RBAC_DEFAULTS_LABEL,
     RULES,
     SENSITIVE_ENV,
-    WORKLOAD_RESOURCES,
     Rule,
     ingress_nginx_vulnerable_tag_regex,
 )
@@ -239,17 +238,36 @@ def _any_of(lst: str, values: Iterable[str]) -> str:
     return f"{lst}.exists(x, x in {_quoted(sorted(values))})"
 
 
+def _names(resources: Iterable[str]) -> str:
+    """The rule names one of ``resources`` in an API group that serves it: `rbacscope.names`, in CEL (G450).
+
+    A rule with no `apiGroups`, or an empty one, is read as naming the resource, as the audit reads it.
+    """
+    by_groups: dict[frozenset[str], list[str]] = {}
+    for resource in resources:
+        by_groups.setdefault(RESOURCE_GROUPS[resource], []).append(resource)
+    parts = [
+        f"({_any_of(_RESOURCES, rs)} && r.apiGroups.exists(g, g in {_quoted(sorted(groups | {'*'}))}))"
+        for groups, rs in sorted(by_groups.items(), key=lambda kv: sorted(kv[1]))
+    ]
+    return (
+        f"((!has(r.apiGroups) || size(r.apiGroups) == 0) ? {_any_of(_RESOURCES, resources)} : ({' || '.join(parts)}))"
+    )
+
+
+# `resourceNames` confines get, list and watch to the Secrets it names (`rbacscope.named_only`).
+_NAMED_ONLY = "(has(r.resourceNames) && size(r.resourceNames) > 0 && r.resourceNames.all(n, n != ''))"
 _S017 = " || ".join(
     f"({c})"
     for c in (
         _any_of(_VERBS, ESCALATION_VERBS),
-        f"'secrets' in {_RESOURCES} && {_any_of(_VERBS, ('get', 'list', 'watch', '*'))}",
-        f"{_any_of(_RESOURCES, ('pods/exec', 'pods/attach'))} && {_any_of(_VERBS, ('create', '*'))}",
-        f"'nodes/proxy' in {_RESOURCES}",
-        f"{_any_of(_RESOURCES, WORKLOAD_RESOURCES)} && {_any_of(_VERBS, ('create', 'patch', 'update', '*'))}",
-        f"'pods/ephemeralcontainers' in {_RESOURCES} && {_any_of(_VERBS, ('patch', 'update', '*'))}",
-        f"'persistentvolumes' in {_RESOURCES} && {_any_of(_VERBS, ('create', '*'))}",
-        f"'controllerrevisions' in {_RESOURCES} && {_any_of(_VERBS, ('create', 'patch', 'update', '*'))}",
+        f"{_names(('secrets',))} && {_any_of(_VERBS, ('get', 'list', 'watch', '*'))} && !{_NAMED_ONLY}",
+        f"{_names(('pods/exec', 'pods/attach'))} && {_any_of(_VERBS, ('create', '*'))}",
+        _names(("nodes/proxy",)),
+        f"{_names(WORKLOAD_RESOURCES)} && {_any_of(_VERBS, ('create', 'patch', 'update', '*'))}",
+        f"{_names(('pods/ephemeralcontainers',))} && {_any_of(_VERBS, ('patch', 'update', '*'))}",
+        f"{_names(('persistentvolumes',))} && {_any_of(_VERBS, ('create', '*'))}",
+        f"{_names(('controllerrevisions',))} && {_any_of(_VERBS, ('create', 'patch', 'update', '*'))}",
     )
 )
 _SCC_FLAGS = (
@@ -557,8 +575,22 @@ def _checks(
         "(c.image.matches(r'^([^@]*/)?[^/@]*:[^/@]*(@.*)?$') && "
         "!c.image.matches(r'^([^@]*/)?[^/@:]*:latest(@.*)?$')))"
     )
+    # `podspec.env_value_is_a_location`, in CEL: a path at or under one of the container's own mounts, or the name
+    # of a Secret or ConfigMap one of the pod's volumes mounts, is where a credential is and not the credential.
+    below = "(m.mountPath.endsWith('/') ? m.mountPath : m.mountPath + '/')"
+    mounted = (
+        "(has(c.volumeMounts) && c.volumeMounts.exists(m, has(m.mountPath) && m.mountPath != '' && "
+        "m.mountPath != '/' && (e.value == m.mountPath || e.value + '/' == m.mountPath || "
+        f"e.value.startsWith({below}))))"
+    )
+    volume_name = (
+        "(has(variables.podSpec.volumes) && variables.podSpec.volumes.exists(v, "
+        "(has(v.secret) && has(v.secret.secretName) && v.secret.secretName == e.value) || "
+        "(has(v.configMap) && has(v.configMap.name) && v.configMap.name == e.value)))"
+    )
     env_ok = (
         f"(!has(c.env) || c.env.all(e, !has(e.value) || e.value.matches({_raw(_REFERENCE)}) || "
+        f"{mounted} || {volume_name} || "
         f"!((has(e.name) && e.name.matches({_raw(_SENSITIVE_ENV)})) || e.value.matches({_raw(_EMBEDDED_SECRET)}))))"
     )
     probe = "c.livenessProbe"
@@ -584,7 +616,10 @@ def _checks(
             "KN-S004",
             _POD_KINDS,
             (
-                "!(has(variables.podSC.runAsUser) && variables.podSC.runAsUser != 0)",
+                # SCC admission reads the pod's runAsUser only through a container that sets none of its own
+                # (`podspec.scc_refused_ids`, G449), so one every container overrides is not what is refused.
+                "!(has(variables.podSC.runAsUser) && variables.podSC.runAsUser != 0 && "
+                f"(size(variables.containers) == 0 || variables.containers.exists(c, !({_sc('runAsUser')}))))",
                 "!(has(variables.podSC.fsGroup) && variables.podSC.fsGroup != 0)",
                 f"variables.containers.all(c, !({_sc('runAsUser')} && c.securityContext.runAsUser != 0))",
             ),

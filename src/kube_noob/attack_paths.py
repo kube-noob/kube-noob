@@ -61,11 +61,10 @@ from kube_noob.audit.podspec import (
 )
 from kube_noob.audit.rbac_legacy import OPENSHIFT_RBAC_GROUP as _OPENSHIFT_RBAC_GROUP
 from kube_noob.audit.rbac_legacy import legacy_rbac as _legacy_rbac
+from kube_noob.audit.rbacscope import ESCALATION_VERBS, WORKLOAD_RESOURCES
 from kube_noob.audit.rules import (
     DANGEROUS_CAPS,
-    ESCALATION_VERBS,
     INTERNAL_LB_ANNOTATIONS,
-    WORKLOAD_RESOURCES,
     takes_over_node,
 )
 from kube_noob.yamlio import PathT
