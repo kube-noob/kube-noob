@@ -1,4 +1,4 @@
-"""A high finding names something the API server does, and nothing it does not (G449).
+"""A high finding names something the API server does, and nothing it does not (G449, G450).
 
 The Helm benchmark of 2026-11-28 (25 public charts, OpenShift 4.22) is to be shown to the charts' maintainers.
 G448 removed two rules that fired on valid objects. This is the same reading for the high and critical rules that
@@ -26,6 +26,23 @@ And the render: `helm template` knows no API but the built-in ones unless it is 
 `.Capabilities.APIVersions.Has "security.openshift.io/v1"` and drops its fixed IDs on OpenShift was audited as it
 installs on another cluster. redis-ha 4.39.0 and external-secrets 2.15.0 do exactly that; rendered with the API
 versions OpenShift serves they have no KN-S004 finding (7 and 3 before).
+
+**KN-S017 (G450).** `requestinfo.go` gives a list or watch the name of its `metadata.name` field selector, and
+`ResourceNameMatches` (`pkg/apis/rbac/v1/evaluation_helpers.go`) refuses a request with no name when the rule
+carries `resourceNames`. `VisitRulesFor` (`pkg/registry/rbac/validation/rule.go`) reads a RoleBinding only for a
+request in its own namespace, whatever kind its roleRef is.
+
+| the role                                                        | before                 | after                  |
+|-----------------------------------------------------------------|------------------------|------------------------|
+| Role, `list` on secrets                                         | medium, "every Secret" | the same               |
+| Role, `list` on secrets with `resourceNames`                    | medium, "every Secret" | -                      |
+| Role, `get` on secrets with `resourceNames`                     | -                      | -                      |
+| ClusterRole, `list` on secrets, bound by a ClusterRoleBinding   | high, "in the cluster" | the same               |
+| ClusterRole, `list` on secrets, bound only by RoleBindings      | high, "in the cluster" | medium, the namespaces |
+| ClusterRole, `list` on secrets, bound by nothing in the bundle  | high, "in the cluster" | high, "where bound"    |
+| the same, beside a binding the rules refused to read            | high                   | high, undetermined     |
+| `secrets` or `pods` in an API group that is not theirs          | reported               | -                      |
+| a rule with no readable `apiGroups`                             | reported               | reported               |
 """
 
 from __future__ import annotations
@@ -271,3 +288,280 @@ def test_the_report_says_which_api_versions_the_render_was_given(tmp_path: Path)
     # and one that was given none says nothing about them
     plain = hb.build(hb.load_charts(_chart_list(tmp_path)), tmp_path / "nothing-rendered", "2026-11-29")
     assert plain["apiVersions"] == [] and "--api-versions" not in hb.markdown(plain)
+
+
+# -- KN-S017: what the authorizer grants (G450) ------------------------------------------------------------------------
+
+
+def _role(kind: str, *rules: dict[str, Any], name: str = "operator", labels: dict[str, str] | None = None) -> str:
+    meta: dict[str, Any] = {"name": name}
+    if kind == "Role":
+        meta["namespace"] = "shop"
+    if labels:
+        meta["labels"] = labels
+    return yaml.safe_dump(
+        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "metadata": meta, "rules": list(rules)}
+    )
+
+
+def _binding(kind: str, namespace: str = "shop", role: str = "operator", role_kind: str = "ClusterRole") -> str:
+    meta = {"name": f"bind-{namespace}"} | ({"namespace": namespace} if kind == "RoleBinding" else {})
+    doc = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": kind,
+        "metadata": meta,
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": role_kind, "name": role},
+        "subjects": [{"kind": "ServiceAccount", "name": "operator", "namespace": "shop"}],
+    }
+    return yaml.safe_dump(doc)
+
+
+def _grant(resources: list[str], verbs: list[str], groups: Any = ("",), names: Any = None) -> dict[str, Any]:
+    rule: dict[str, Any] = {"resources": resources, "verbs": verbs}
+    if groups is not None:
+        rule["apiGroups"] = list(groups) if isinstance(groups, tuple) else groups
+    if names is not None:
+        rule["resourceNames"] = names
+    return rule
+
+
+def _s017(*docs: str, **kwargs: Any) -> list[tuple[str, str]]:
+    return [(sev, msg) for sev, _path, msg in _found("---\n".join(docs), "KN-S017", **kwargs)]
+
+
+LIST_SECRETS = _grant(["secrets"], ["get", "list", "watch"])
+
+
+@pytest.mark.parametrize(
+    "verbs",
+    [["list"], ["watch"], ["get", "list", "watch", "update"], ["*"], ["delete", "get", "list", "update", "watch"]],
+)
+def test_a_list_narrowed_to_named_secrets_hands_over_those_secrets_and_no_other(verbs: list[str]) -> None:
+    """cert-manager's `webhook:dynamic-serving` Role and kyverno's `cleanup-controller` Role, as the benchmark
+    rendered them: each was reported as handing over every Secret in the namespace."""
+    assert _s017(_role("Role", _grant(["secrets"], verbs, names=["webhook-ca"]))) == []
+    assert (
+        _s017(_role("ClusterRole", _grant(["secrets"], verbs, names=["webhook-ca"])), _binding("ClusterRoleBinding"))
+        == []
+    )
+
+
+@pytest.mark.parametrize("names", [[], [""], ["webhook-ca", ""], "webhook-ca", [7], {"webhook-ca": True}])
+def test_resource_names_that_restrict_nothing_leave_the_list_what_it_was(names: Any) -> None:
+    """An empty list restricts nothing, and the empty name is the one an unrestricted list carries."""
+    found = _s017(_role("Role", _grant(["secrets"], ["list"], names=names)))
+    assert [sev for sev, _ in found] == ["MEDIUM"]
+    assert "every Secret in the namespace" in found[0][1]
+
+
+def test_an_unrestricted_list_in_a_role_is_reported_in_the_words_it_always_was() -> None:
+    assert _s017(_role("Role", LIST_SECRETS)) == [
+        (
+            "MEDIUM",
+            "Role grants ['list', 'watch'] on Secrets, which returns their contents: this hands over the values of "
+            "every Secret in the namespace, not only the names.",
+        )
+    ]
+
+
+def test_a_clusterrole_a_clusterrolebinding_binds_is_every_secret_in_the_cluster() -> None:
+    assert _s017(_role("ClusterRole", LIST_SECRETS), _binding("ClusterRoleBinding")) == [
+        (
+            "HIGH",
+            "ClusterRole grants ['list', 'watch'] on Secrets, which returns their contents: this hands over the values "
+            "of every Secret in the cluster, not only the names.",
+        )
+    ]
+
+
+def test_a_clusterrole_only_rolebindings_bind_is_a_grant_in_their_namespaces() -> None:
+    """strimzi's `strimzi-cluster-operator-namespaced` and `strimzi-entity-operator`, bound by RoleBindings in the
+    watched namespace and by no ClusterRoleBinding: four high findings said "every Secret in the cluster"."""
+    ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS), _binding("RoleBinding"))
+    assert sev == "MEDIUM"
+    assert "every Secret in namespace shop" in msg and "every Secret in the cluster, not only" not in msg
+    assert "Only a RoleBinding binds it in this input" in msg
+    ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS), _binding("RoleBinding"), _binding("RoleBinding", "pay"))
+    assert sev == "MEDIUM" and "every Secret in namespaces pay, shop" in msg
+
+
+def test_a_clusterrole_bound_both_ways_is_bound_cluster_wide() -> None:
+    for order in (("RoleBinding", "ClusterRoleBinding"), ("ClusterRoleBinding", "RoleBinding")):
+        ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS), *(_binding(kind) for kind in order))
+        assert sev == "HIGH" and "every Secret in the cluster, not only the names." in msg
+
+
+def test_a_clusterrole_nothing_binds_is_not_rated_lower_and_does_not_claim_the_cluster() -> None:
+    ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS))
+    assert sev == "HIGH"
+    assert "under a ClusterRoleBinding this hands over the values of every Secret in the cluster" in msg
+    assert msg.endswith("Where it is bound was not read: nothing in this input binds it.")
+
+
+def test_a_binding_to_another_role_binds_nothing_here() -> None:
+    others = (
+        _binding("RoleBinding", role="another"),
+        _binding("RoleBinding", role_kind="Role"),  # a Role of the same name, not this ClusterRole
+        _binding("ClusterRoleBinding", role="another"),
+    )
+    for other in others:
+        ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS), other)
+        assert sev == "HIGH" and "nothing in this input binds it" in msg, other
+
+
+@pytest.mark.parametrize(
+    ("extra", "kwargs", "why"),
+    [
+        ({"labels": {"rbac.authorization.k8s.io/aggregate-to-edit": "true"}}, {}, "aggregated into other roles"),
+        ({}, {"partial_bundle": True}, "only part of the cluster's objects was passed"),
+    ],
+)
+def test_a_rolebinding_is_not_the_whole_of_it_when_the_role_can_be_bound_unseen(
+    extra: dict[str, Any], kwargs: dict[str, Any], why: str
+) -> None:
+    ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS, **extra), _binding("RoleBinding"), **kwargs)
+    assert sev == "HIGH" and why in msg
+
+
+def test_a_label_that_only_looks_like_aggregation_is_not_one() -> None:
+    labels = {"example.com/aggregate-to-edit": "true", "rbac.authorization.k8s.io/other": "true"}
+    ((sev, _msg),) = _s017(_role("ClusterRole", LIST_SECRETS, labels=labels), _binding("RoleBinding"))
+    assert sev == "MEDIUM"
+
+
+def test_a_binding_that_does_not_say_what_it_binds_may_bind_this() -> None:
+    broken = yaml.safe_dump(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "broken"},
+            "roleRef": "operator",
+        }
+    )
+    ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS), _binding("RoleBinding"), broken)
+    assert sev == "HIGH" and "a binding in this input does not name its role" in msg
+
+
+def test_a_rolebinding_of_another_api_group_is_not_read_as_the_whole_of_it() -> None:
+    legacy = yaml.safe_load(_binding("RoleBinding"))
+    legacy["apiVersion"] = "authorization.openshift.io/v1"
+    legacy["roleRef"] = {"name": "operator"}
+    ((sev, msg),) = _s017(_role("ClusterRole", LIST_SECRETS), yaml.safe_dump(legacy))
+    assert sev == "HIGH" and "a RoleBinding of another API group names it" in msg
+
+
+def test_a_binding_the_rules_refused_to_read_is_not_an_absent_one() -> None:
+    """A ClusterRoleBinding under a group the rules do not read is in the input and unread. Reporting the
+    namespaced scope beside it would be a lower rating resting on an object nothing looked at."""
+    refused = yaml.safe_load(_binding("ClusterRoleBinding"))
+    refused["apiVersion"] = "rbac.example.com/v1"
+    docs = (_role("ClusterRole", LIST_SECRETS), _binding("RoleBinding"), yaml.safe_dump(refused))
+    ((sev, msg),) = _s017(*docs)
+    assert sev == "HIGH" and "a binding in this input could not be read" in msg
+    report = analyze("---\n".join(docs), platform="openshift", version="4.22").as_dict()
+    assert report["summary"]["verdict"] == "undetermined"
+    # with nothing to lower, the refused binding is not this rule's question
+    assert [sev for sev, _ in _s017(_role("ClusterRole", LIST_SECRETS), yaml.safe_dump(refused))] == ["HIGH"]
+
+
+def test_workload_creation_and_a_bare_get_follow_the_same_reading() -> None:
+    pods = _grant(["pods"], ["create"])
+    get = _grant(["secrets"], ["get"])
+    assert [sev for sev, _ in _s017(_role("ClusterRole", pods, get), _binding("ClusterRoleBinding"))] == [
+        "HIGH",
+        "HIGH",
+    ]
+    assert [sev for sev, _ in _s017(_role("ClusterRole", pods, get))] == ["HIGH", "HIGH"]
+    namespaced = _s017(_role("ClusterRole", pods, get), _binding("RoleBinding"))
+    assert [sev for sev, _ in namespaced] == ["MEDIUM", "LOW"]
+    assert all(
+        msg.endswith("Only a RoleBinding binds this ClusterRole in this input, in namespace shop.")
+        for _, msg in namespaced
+    )
+    assert [(sev, msg) for sev, msg in _s017(_role("Role", pods, get))] == [
+        (
+            "MEDIUM",
+            "Can create or change pods: their pods can run as any ServiceAccount in the namespace and mount its "
+            "Secrets and volumes.",
+        ),
+        ("LOW", "Role can read Secrets."),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("resource", "verbs", "group"),
+    [
+        ("pods", ["create"], "metrics.k8s.io"),
+        ("secrets", ["list"], "example.com"),
+        ("deployments", ["patch"], "example.com"),
+        ("jobs", ["create"], "apps"),
+        ("pods/exec", ["create"], "example.com"),
+        ("nodes/proxy", ["get"], "example.com"),
+        ("persistentvolumes", ["create"], "example.com"),
+        ("pods/ephemeralcontainers", ["patch"], "example.com"),
+        ("controllerrevisions", ["update"], "example.com"),
+    ],
+)
+def test_a_resource_of_another_api_group_is_not_the_built_in_one(resource: str, verbs: list[str], group: str) -> None:
+    assert _s017(_role("Role", _grant([resource], verbs, groups=(group,)))) == []
+    served = {"pods": "", "secrets": "", "deployments": "apps", "jobs": "batch", "controllerrevisions": "apps"}
+    own = served.get(resource, "")
+    assert len(_s017(_role("Role", _grant([resource], verbs, groups=(group, own))))) == 1
+    assert len(_s017(_role("Role", _grant([resource], verbs, groups=("*",))))) == 1
+
+
+@pytest.mark.parametrize("groups", [None, [], "", {"": True}])
+def test_a_rule_whose_api_groups_cannot_be_read_is_still_a_grant(groups: Any) -> None:
+    assert len(_s017(_role("Role", _grant(["secrets"], ["list"], groups=groups)))) == 1
+    assert len(_s017(_role("Role", _grant(["pods"], ["create"], groups=groups)))) == 1
+
+
+def test_the_verbs_that_escalate_are_reported_whatever_else_the_rule_says() -> None:
+    rule = _grant(["roles"], ["bind", "escalate"], groups=("rbac.authorization.k8s.io",), names=["admin"])
+    assert _s017(_role("Role", rule)) == [("HIGH", "Grants ['bind', 'escalate'].")]
+
+
+# -- the generated admission policy reads each of these the way the audit does ----------------------------------------
+
+
+def _policy_refuses(rule_id: str, manifest: str) -> bool:
+    from kube_noob.generate import policies as pol
+    from tests.policy_cel import failures
+
+    check = pol.checks_for("openshift", "4.22", ())[rule_id]
+    policy = pol.documents(check, "vap", "enforce", "openshift")[0]
+    return bool(failures(policy, yaml.safe_load(manifest)))
+
+
+def _agree(rule_id: str, manifest: str) -> bool:
+    """What both say about one object; the test fails here when they differ."""
+    audit = bool(_found(manifest, rule_id))
+    assert _policy_refuses(rule_id, manifest) is audit, f"{rule_id}: the policy and the audit differ on\n{manifest}"
+    return audit
+
+
+def test_the_admission_policy_reads_a_pod_level_uid_as_the_audit_does() -> None:
+    assert _agree("KN-S004", _pod("{runAsUser: 1000}", "")) is True
+    assert _agree("KN-S004", _pod("{runAsUser: 1000}", "{runAsUser: 0}", "")) is True
+    # every container sets its own, and root is KN-S003's: nothing here is KN-S004's to refuse
+    assert _agree("KN-S004", _pod("{runAsUser: 1000}", "{runAsUser: 0}", init="{runAsUser: 0}")) is False
+    assert _agree("KN-S004", _pod("{runAsUser: 1000, fsGroup: 1000}", "{runAsUser: 0}")) is True
+    assert _agree("KN-S004", _pod("", "")) is False
+    assert _agree("KN-S004", _pod("{runAsUser: 1000}")) is True, "no container to override it"
+
+
+def test_the_admission_policy_reads_resource_names_and_api_groups_as_the_audit_does() -> None:
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"]))) is True
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["get", "list", "watch"], names=["tls"]))) is False
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"], names=[""]))) is True
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"], names=[]))) is True
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"], groups=("example.com",)))) is False
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"], groups=("example.com", "*")))) is True
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"], groups=None))) is True
+    assert _agree("KN-S017", _role("Role", _grant(["secrets"], ["list"], groups=[]))) is True
+    assert _agree("KN-S017", _role("ClusterRole", _grant(["pods"], ["create"], groups=("metrics.k8s.io",)))) is False
+    assert _agree("KN-S017", _role("ClusterRole", _grant(["pods", "jobs"], ["create"], groups=("batch",)))) is True
+    assert _agree("KN-S017", _role("ClusterRole", _grant(["deployments"], ["patch"], groups=("extensions",)))) is True
+    assert _agree("KN-S017", _role("ClusterRole", _grant(["jobs"], ["create"], groups=("apps",)))) is False
+    assert _agree("KN-S017", _role("Role", _grant(["nodes/proxy"], ["get"], groups=("example.com",)))) is False
+    assert _agree("KN-S017", _role("Role", _grant(["roles"], ["bind"], groups=("example.com",)))) is True
