@@ -47,8 +47,7 @@ from kube_noob.audit.podspec import (
 )
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.audit.rbac_legacy import OPENSHIFT_RBAC_GROUP, legacy_rbac
-from kube_noob.audit.rbacscope import bound_where, escalation_paths
-from kube_noob.audit.rbacscope import rules_of as _rules_of
+from kube_noob.audit.rbacscope import bound_where, escalation_paths, webhooks_that_fail_open, wildcard_grants
 from kube_noob.catalog import (
     ADDON_GROUPS_ON_VANILLA,
     KIND_API_VERSIONS,
@@ -2805,16 +2804,15 @@ def _s014(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     "rbac",
     Severity.HIGH,
     "Enumerate the exact apiGroups, resources and verbs needed.",
-    "Wildcards grant every current and future resource/verb, including secrets and escalation paths.",
+    "Wildcards grant every current and future resource/verb, including secrets and escalation paths. Medium "
+    "where the wildcard is every resource of an operator's own API group, which reaches neither.",
     ("k8s-rbac-good-practices",),
     subjects=(("ClusterRole", "Role"),),
 )
 def _s015(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("Role", "ClusterRole"):
-        for i, rr in _rules_of(d):
-            wild = [k for k in ("verbs", "resources", "apiGroups") if "*" in (rr.get(k) or [])]
-            if wild:
-                yield r.finding(d, ("rules", i), f"Rule uses '*' in {', '.join(wild)}.")
+        for at, message, severity in wildcard_grants(d):
+            yield r.finding(d, at, message, severity=severity)
 
 
 def binding_subjects(d: Document) -> tuple[list[tuple[PathT, dict[str, Any]]], str]:
@@ -4069,39 +4067,17 @@ def _n014(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     "cannot stall the whole cluster.",
     "failurePolicy: Ignore means the API server admits the object when the webhook cannot be reached. The "
     "control appears to be in place and is silently not applied whenever the service is down, upgrading or "
-    "unreachable, which is also when a bad object is most likely to be admitted. The API default is Fail, so "
-    "Ignore is a decision rather than an oversight.",
+    "unreachable, which is also when a bad object is most likely to be admitted. The default is Fail under "
+    "admissionregistration.k8s.io/v1, so Ignore there is a decision rather than an oversight; v1beta1 defaulted "
+    "to Ignore. High where the webhook admits built-in objects, medium where it admits only an operator's own "
+    "custom resources, whose validation is what is skipped.",
     ("k8s-admission-webhook-failure-policy",),
     subjects=(("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration"),),
 )
 def _s030(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
-        hooks = d.data.get("webhooks")
-        if not isinstance(hooks, list):
-            continue
-        for i, hook in enumerate(hooks):
-            if not isinstance(hook, dict):
-                continue
-            policy = hook.get("failurePolicy")
-            if policy is None or policy == "Fail":
-                continue  # absent means Fail, which is the safe default
-            name = str(hook.get("name") or f"webhooks[{i}]")
-            if policy != "Ignore":
-                # Invalid is not the safe default. The API server refuses the object, so the control the
-                # manifest describes does not exist at all -- the same stance selectors take (G185).
-                yield r.finding(
-                    d,
-                    ("webhooks", i, "failurePolicy"),
-                    f"Webhook '{name}' sets failurePolicy: {policy!r}, which is neither Fail nor Ignore. The API "
-                    "server refuses this object, so the check it describes is not running at all.",
-                )
-                continue
-            yield r.finding(
-                d,
-                ("webhooks", i, "failurePolicy"),
-                f"Webhook '{name}' sets failurePolicy: Ignore, so the object is admitted whenever this webhook "
-                "cannot be reached and the check it performs is skipped without rejecting anything.",
-            )
+        for at, message, severity in webhooks_that_fail_open(d):
+            yield r.finding(d, at, message, severity=severity)
 
 
 # =====================================================================================================

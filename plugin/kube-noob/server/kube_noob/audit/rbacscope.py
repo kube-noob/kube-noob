@@ -237,3 +237,108 @@ def escalation_paths(d: Document, scope: str, where: str) -> Iterator[Found]:
             )
         if names(rr, "persistentvolumes") and verbs & {"create", "*"}:
             yield at, "Can create PersistentVolumes, including hostPath.", None
+
+
+def operator_groups_only(groups: object) -> list[str]:
+    """The API groups a rule names, when every one of them is an operator's own; otherwise nothing.
+
+    "An operator's own" is decided by what the name cannot be: the core group, the wildcard, a group with no dot
+    (`apps`, `batch`, `policy`), and anything under `k8s.io`, `kubernetes.io` or `openshift.io`, where the
+    platform's own APIs live. That keeps a few CustomResourceDefinition groups on the built-in side
+    (`gateway.networking.k8s.io`), which is the side that is rated higher. A list this cannot read names nothing.
+    """
+    if not isinstance(groups, list):
+        return []
+    for group in groups:
+        if not isinstance(group, str) or "." not in group:
+            return []
+        if group.split(".")[-2:] in (
+            ["k8s", "io"],
+            ["kubernetes", "io"],
+            ["openshift", "io"],
+        ):
+            return []
+    return sorted(set(groups))
+
+
+def wildcard_grants(d: Document) -> Iterator[Found]:
+    """KN-S015's findings on one Role or ClusterRole.
+
+    The rule is high because a wildcard reaches Secrets and the escalation verbs. `resources: ['*']` in an
+    operator's own API group reaches neither: it is every kind of that operator, and it is reported as that.
+    """
+    for i, rr in rules_of(d):
+        wild = [k for k in ("verbs", "resources", "apiGroups") if "*" in (rr.get(k) or [])]
+        own = operator_groups_only(rr.get("apiGroups")) if wild == ["resources"] else []
+        if own:
+            yield (
+                ("rules", i),
+                f"Rule uses '*' in resources, within {', '.join(own)}: every current and future resource of "
+                f"{'that API group' if len(own) == 1 else 'those API groups'}, and none of the cluster's own.",
+                Severity.MEDIUM,
+            )
+        elif wild:
+            yield ("rules", i), f"Rule uses '*' in {', '.join(wild)}.", None
+
+
+def webhooks_that_fail_open(d: Document) -> Iterator[Found]:
+    """KN-S030's findings on one ValidatingWebhookConfiguration or MutatingWebhookConfiguration.
+
+    `failurePolicy` absent is Fail under `admissionregistration.k8s.io/v1` and Ignore under `v1beta1`
+    (`SetDefaults_ValidatingWebhook` and `SetDefaults_MutatingWebhook` in kubernetes
+    `pkg/apis/admissionregistration/{v1,v1beta1}/defaults.go`), so the version decides what an absent one means.
+    A mutating webhook checks nothing, so what fails open is its change. And a webhook whose every rule names
+    only an operator's own API groups admits that operator's custom resources: failing open skips their
+    validation, which is not the gate on the cluster's own objects that the rule is high for.
+    """
+    hooks = d.data.get("webhooks")
+    if not isinstance(hooks, list):
+        return
+    group, _, version = d.api_version.rpartition("/")
+    ignores_by_default = group == "admissionregistration.k8s.io" and version == "v1beta1"
+    for i, hook in enumerate(hooks):
+        if not isinstance(hook, dict):
+            continue
+        policy = hook.get("failurePolicy")
+        if policy == "Fail" or (policy is None and not ignores_by_default):
+            continue  # absent means Fail under v1, which is the safe default
+        name = str(hook.get("name") or f"webhooks[{i}]")
+        at = ("webhooks", i, "failurePolicy") if policy is not None else ("webhooks", i)
+        if policy not in (None, "Ignore"):
+            # Invalid is not the safe default. The API server refuses the object, so the control the
+            # manifest describes does not exist at all -- the same stance selectors take (G185).
+            yield (
+                at,
+                f"Webhook '{name}' sets failurePolicy: {policy!r}, which is neither Fail nor Ignore. The API "
+                "server refuses this object, so the check it describes is not running at all.",
+                None,
+            )
+            continue
+        rules = hook.get("rules")
+        own: set[str] = set()
+        for rule in rules if isinstance(rules, list) else []:
+            named = operator_groups_only(rule.get("apiGroups")) if isinstance(rule, dict) else []
+            if not named:
+                own = set()
+                break
+            own.update(named)
+        how = (
+            "sets failurePolicy: Ignore"
+            if policy is not None
+            else "sets no failurePolicy, which admissionregistration.k8s.io/v1beta1 defaults to Ignore (v1 "
+            "defaults it to Fail)"
+        )
+        what = (
+            "the change it makes is left out without rejecting anything"
+            if d.kind == "MutatingWebhookConfiguration"
+            else "the check it performs is skipped without rejecting anything"
+        )
+        message = (
+            f"Webhook '{name}' {how}, so the object is admitted whenever this webhook cannot be reached and {what}."
+        )
+        if own:
+            message += (
+                f" It admits only objects of {', '.join(sorted(own))}: what is skipped is the validation of those "
+                "custom resources, not a gate on the cluster's own objects."
+            )
+        yield at, message, Severity.MEDIUM if own else None

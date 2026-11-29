@@ -1,4 +1,4 @@
-"""A high finding names something the API server does, and nothing it does not (G449, G450, G451).
+"""A high finding names something the API server does, and nothing it does not (G449, G450, G451, G452).
 
 The Helm benchmark of 2026-11-28 (25 public charts, OpenShift 4.22) is to be shown to the charts' maintainers.
 G448 removed two rules that fired on valid objects. This is the same reading for the high and critical rules that
@@ -54,6 +54,23 @@ request in its own namespace, whatever kind its roleRef is.
 | a path under another container's mount                              | KN-S013 | KN-S013 |
 | the name of a Secret or ConfigMap one of the pod's volumes mounts   | KN-S013 | -       |
 | a name no volume mounts, a volume's own name                        | KN-S013 | KN-S013 |
+
+**KN-S030 and KN-S015 (G452).** `SetDefaults_ValidatingWebhook` sets Fail under `admissionregistration.k8s.io/v1`
+(kubernetes v1.35.0) and Ignore under `v1beta1` (v1.21.0).
+
+| the webhook                                                    | before                 | after                    |
+|----------------------------------------------------------------|------------------------|--------------------------|
+| `failurePolicy: Fail`, or absent under v1                      | -                      | -                        |
+| absent under v1beta1                                           | -                      | KN-S030                  |
+| `Ignore`, rules reach a built-in group, `*`, or cannot be read | high                   | high                     |
+| `Ignore`, every rule names only an operator's own API groups   | high                   | medium, names the groups |
+| `Ignore` on a mutating webhook                                 | "the check is skipped" | "the change is left out" |
+| neither Fail nor Ignore                                        | high                   | high                     |
+
+| the RBAC rule                                                  | before                 | after                    |
+|----------------------------------------------------------------|------------------------|--------------------------|
+| `*` in verbs or apiGroups, or in resources of a built-in group | high                   | high                     |
+| `*` in resources only, every group an operator's own           | high                   | medium, names the groups |
 """
 
 from __future__ import annotations
@@ -635,6 +652,162 @@ def test_a_reference_shaped_value_does_not_excuse_a_credential_embedded_elsewher
         "REPO": "https://bot:hunter2@git.example.com/r.git",
     }
     assert len(_s013(_env_pod(env, {"creds": "/credentials"}, SECRET_VOLUME))) == 2
+
+
+# -- KN-S030 and KN-S015: what the finding reaches (G452) -------------------------------------------------------------
+
+
+def _webhook(
+    policy: str | None,
+    groups: Any = ("",),
+    kind: str = "ValidatingWebhookConfiguration",
+    version: str = "v1",
+    rules: Any = "from groups",
+) -> str:
+    hook: dict[str, Any] = {
+        "name": "check.example.com",
+        "admissionReviewVersions": ["v1"],
+        "sideEffects": "None",
+        "clientConfig": {"service": {"name": "hook", "namespace": "ops"}},
+    }
+    if rules == "from groups":
+        rules = [{"apiGroups": list(groups), "apiVersions": ["*"], "operations": ["CREATE"], "resources": ["*"]}]
+    if rules is not None:
+        hook["rules"] = rules
+    if policy is not None:
+        hook["failurePolicy"] = policy
+    doc = {
+        "apiVersion": f"admissionregistration.k8s.io/{version}",
+        "kind": kind,
+        "metadata": {"name": "hook"},
+        "webhooks": [hook],
+    }
+    return yaml.safe_dump(doc)
+
+
+def _s030(manifests: str, platform: str = "openshift") -> list[tuple[str, str]]:
+    return [(sev, msg) for sev, _path, msg in _found(manifests, "KN-S030", platform=platform)]
+
+
+def test_a_webhook_that_fails_closed_is_not_a_finding() -> None:
+    assert _s030(_webhook("Fail")) == []
+    assert _s030(_webhook(None)) == [], "admissionregistration.k8s.io/v1 defaults failurePolicy to Fail"
+    assert _s030(_webhook("Fail", version="v1beta1")) == []
+
+
+def test_a_gate_on_built_in_objects_that_fails_open_is_high_in_the_words_it_always_was() -> None:
+    assert _s030(_webhook("Ignore")) == [
+        (
+            "HIGH",
+            "Webhook 'check.example.com' sets failurePolicy: Ignore, so the object is admitted whenever this webhook "
+            "cannot be reached and the check it performs is skipped without rejecting anything.",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        ("",),
+        ("*",),
+        ("apps",),
+        ("rbac.authorization.k8s.io",),
+        ("route.openshift.io",),
+        ("node.kubernetes.io",),
+        ("example.com", ""),
+    ],
+)
+def test_a_webhook_that_reaches_a_built_in_group_stays_high(groups: tuple[str, ...]) -> None:
+    assert [sev for sev, _ in _s030(_webhook("Ignore", groups))] == ["HIGH"]
+
+
+@pytest.mark.parametrize(
+    "rules", [None, [], "all", [{"operations": ["CREATE"]}], [{"apiGroups": "example.com"}], ["x"]]
+)
+def test_a_webhook_whose_rules_cannot_be_read_stays_high(rules: Any) -> None:
+    assert [sev for sev, _ in _s030(_webhook("Ignore", rules=rules))] == ["HIGH"]
+
+
+def test_one_rule_on_a_built_in_group_is_enough_to_stay_high() -> None:
+    def rule(group: str) -> dict[str, Any]:
+        return {"apiGroups": [group], "apiVersions": ["*"], "operations": ["CREATE"], "resources": ["*"]}
+
+    for rules in ([rule("example.com"), rule("")], [rule(""), rule("example.com")], [rule("example.com"), "x"]):
+        ((sev, msg),) = _s030(_webhook("Ignore", rules=rules))
+        assert sev == "HIGH" and "custom resources" not in msg
+    ((sev, _),) = _s030(_webhook("Ignore", rules=[rule("example.com"), rule("operator.example.org")]))
+    assert sev == "MEDIUM"
+
+
+def test_a_webhook_that_admits_only_an_operator_s_own_kinds_is_not_a_gate_on_the_cluster() -> None:
+    """eck-operator 3.5.0 (16 webhooks, each on one `*.k8s.elastic.co` group) and kube-prometheus-stack 94.2.0
+    (3, on `monitoring.coreos.com`): what fails open is the validation of that operator's own custom resources."""
+    ((sev, msg),) = _s030(_webhook("Ignore", ("agent.k8s.elastic.co", "monitoring.coreos.com")))
+    assert sev == "MEDIUM"
+    assert msg.startswith("Webhook 'check.example.com' sets failurePolicy: Ignore, so the object is admitted whenever")
+    assert msg.endswith(
+        "It admits only objects of agent.k8s.elastic.co, monitoring.coreos.com: what is skipped is the validation of "
+        "those custom resources, not a gate on the cluster's own objects."
+    )
+
+
+def test_a_mutating_webhook_that_fails_open_leaves_its_change_out_and_says_so() -> None:
+    """vault 0.34.1's agent injector: nothing is checked, so nothing is 'skipped without rejecting'."""
+    ((sev, msg),) = _s030(_webhook("Ignore", kind="MutatingWebhookConfiguration"))
+    assert sev == "HIGH"
+    assert "the change it makes is left out" in msg and "the check it performs" not in msg
+
+
+def test_v1beta1_defaults_an_absent_failure_policy_to_ignore() -> None:
+    """`SetDefaults_ValidatingWebhook` in kubernetes v1.21.0 `pkg/apis/admissionregistration/v1beta1/defaults.go`
+    sets Ignore, where v1 sets Fail: an absent field was read as the safe default under both."""
+    ((sev, msg),) = _s030(_webhook(None, version="v1beta1"), platform="kubernetes")
+    assert sev == "HIGH"
+    assert "sets no failurePolicy, which admissionregistration.k8s.io/v1beta1 defaults to Ignore" in msg
+    ((sev, _),) = _s030(_webhook(None, ("example.com",), version="v1beta1"), platform="kubernetes")
+    assert sev == "MEDIUM"
+
+
+def test_a_failure_policy_that_is_neither_is_still_the_object_the_api_server_refuses() -> None:
+    ((sev, msg),) = _s030(_webhook("ignore", ("example.com",)))
+    assert sev == "HIGH" and "which is neither Fail nor Ignore" in msg
+
+
+def _wild(kind: str, **rule: Any) -> list[tuple[str, str]]:
+    return [(sev, msg) for sev, _path, msg in _found(_role(kind, rule), "KN-S015")]
+
+
+def test_a_wildcard_is_reported_in_the_words_it_always_was() -> None:
+    assert _wild("ClusterRole", apiGroups=["*"], resources=["*"], verbs=["*"]) == [
+        ("HIGH", "Rule uses '*' in verbs, resources, apiGroups.")
+    ]
+    assert _wild("Role", apiGroups=[""], resources=["*"], verbs=["get"]) == [("HIGH", "Rule uses '*' in resources.")]
+    assert _wild("Role", apiGroups=["example.com"], resources=["widgets"], verbs=["*"]) == [
+        ("HIGH", "Rule uses '*' in verbs.")
+    ]
+    assert _wild("Role", apiGroups=["example.com"], resources=["*"], verbs=["*"]) == [
+        ("HIGH", "Rule uses '*' in verbs, resources.")
+    ]
+
+
+def test_every_resource_of_an_operator_s_own_group_is_not_every_resource() -> None:
+    """kyverno 3.10.0's `migrate-resources` ClusterRole: get, list and update on `*` in `kyverno.io`. The rule's
+    reason is that a wildcard reaches Secrets and the escalation verbs, and this one reaches neither."""
+    assert _wild("ClusterRole", apiGroups=["kyverno.io", "policies.kyverno.io"], resources=["*"], verbs=["get"]) == [
+        (
+            "MEDIUM",
+            "Rule uses '*' in resources, within kyverno.io, policies.kyverno.io: every current and future resource "
+            "of those API groups, and none of the cluster's own.",
+        )
+    ]
+
+
+@pytest.mark.parametrize("groups", [[""], ["apps"], ["example.com", "*"], ["storage.k8s.io"], [], None, "example.com"])
+def test_a_resource_wildcard_in_a_group_that_is_not_an_operator_s_stays_high(groups: Any) -> None:
+    rule: dict[str, Any] = {"resources": ["*"], "verbs": ["get"]}
+    if groups is not None:
+        rule["apiGroups"] = groups
+    assert [sev for sev, _ in _wild("ClusterRole", **rule)] == ["HIGH"]
 
 
 # -- the generated admission policy reads each of these the way the audit does ----------------------------------------
