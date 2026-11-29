@@ -672,6 +672,50 @@ def effective_security(pod: PodTemplate, c: ContainerRef, field: str) -> Any:
     return None
 
 
+def _fixed_id(security_context: object, field: str) -> int | None:
+    """A non-zero numeric ID a securityContext fixes. A boolean is not one (YAML's `true` is an `int` in Python,
+    and the schema finding names it), and 0 is KN-S003's: root is refused for being root before any range is read."""
+    value = security_context.get(field) if isinstance(security_context, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value != 0 else None
+
+
+def scc_refused_ids(pod: PodTemplate) -> Iterator[tuple[PathT, str]]:
+    """The fixed IDs in a pod spec that OpenShift's restricted-v2 SCC refuses, each with its path and who set it.
+
+    Read from openshift/apiserver-library-go `pkg/securitycontextconstraints/sccmatching/provider.go` (G449):
+
+    * `ValidatePodSecurityContext` holds the pod's `fsGroup` to the namespace's range (fsGroup: MustRunAs,
+      `group/mustrunas.go`: "%d is not an allowed group"). A pod that sets none is given one, not refused.
+    * `ValidateContainerSecurityContext` holds each container's EFFECTIVE `runAsUser` to the UID range
+      (runAsUser: MustRunAsRange, `user/mustrunasrange.go`), where effective is the container's own value, and
+      the pod's only when the container has none. Nothing validates the pod's `runAsUser` by itself, so one that
+      every container overrides is a value admission never reads: reporting it was one finding more than the
+      refusals a pod has. With no container to read, or one that sets none, the pod's value is the one refused.
+    * `runAsGroup` has no strategy in an SCC, and restricted-v2's `supplementalGroups` is RunAsAny.
+
+    Whether a fixed ID falls inside the namespace's range is not in a manifest; ranges are allocated from
+    1000000000 upwards, so an image's own UID does not.
+    """
+    pod_sc = pod.spec.get("securityContext")
+    fs_group = _fixed_id(pod_sc, "fsGroup")
+    pod_uid = _fixed_id(pod_sc, "runAsUser")
+    members = list(containers(pod))
+    own = [_fixed_id(c.container.get("securityContext"), "runAsUser") for c in members]
+    inherits = not members or any(
+        not isinstance(c.container.get("securityContext"), dict)
+        or not isinstance(c.container["securityContext"].get("runAsUser"), int)
+        or isinstance(c.container["securityContext"].get("runAsUser"), bool)
+        for c in members
+    )
+    if pod_uid is not None and inherits:
+        yield (*pod.path, "securityContext", "runAsUser"), f"Pod sets runAsUser: {pod_uid}"
+    if fs_group is not None:
+        yield (*pod.path, "securityContext", "fsGroup"), f"Pod sets fsGroup: {fs_group}"
+    for c, uid in zip(members, own, strict=True):
+        if uid is not None:
+            yield (*c.path, "securityContext", "runAsUser"), f"Container '{c.name}' sets runAsUser: {uid}"
+
+
 def selector_matches(selector: dict[str, Any] | None, labels: dict[str, str]) -> bool:
     """Evaluate a LabelSelector (matchLabels + matchExpressions)."""
     if selector is None:

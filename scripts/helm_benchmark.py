@@ -119,6 +119,8 @@ RESTRICTED_V2_RULES = {
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 _VERSION = re.compile(r"v?\d+\.\d+\.\d+\Z")
 _SET = re.compile(r"[\w.\[\]-]+=\S+\Z")
+# What `helm template --api-versions` takes: group/version or group/version/Kind, and `v1` for the core group.
+_API_VERSION = re.compile(r"(?:[a-z0-9][a-z0-9.-]*/)?v[a-z0-9]+(?:/[A-Za-z][A-Za-z0-9]*)?\Z")
 _NO_SCHEMA = re.compile(r"No bundled schema for (?P<api>\S+) (?P<kind>\S+) \(")
 
 
@@ -147,6 +149,8 @@ class ChartList:
     release: str
     namespace: str
     charts: tuple[Chart, ...]
+    # What the platform serves beyond the built-in APIs, passed to `helm template --api-versions` (G449).
+    api_versions: tuple[str, ...] = ()
 
 
 def load_charts(path: Path) -> ChartList:
@@ -209,7 +213,18 @@ def load_charts(path: Path) -> ChartList:
     for key in ("platform", "platformVersion", "kubeVersion", "release", "namespace"):
         if not isinstance(spec.get(key), str) or not re.match(r"[\w.-]+\Z", spec[key]):
             raise ChartListError(f"{path}: `{key}` must be a quoted string")
+    api_versions = spec.get("apiVersions", [])
+    if "apiVersions" in spec and (
+        not isinstance(api_versions, list)
+        or not api_versions
+        or not all(isinstance(v, str) and _API_VERSION.match(v) for v in api_versions)
+    ):
+        raise ChartListError(
+            f"{path}: `apiVersions` must be a list of group/version or group/version/Kind strings; each is "
+            "passed to `helm template --api-versions` as it is"
+        )
     return ChartList(
+        api_versions=tuple(api_versions),
         platform=spec["platform"],
         platform_version=spec["platformVersion"],
         kube_version=spec["kubeVersion"],
@@ -286,6 +301,11 @@ def render(charts: ChartList, out: Path, helm: str) -> int:
             for label, sets in attempts:
                 template = [helm, "template", charts.release, str(archives[0]), "--namespace", charts.namespace]
                 template += ["--kube-version", charts.kube_version]
+                # helm knows the built-in APIs and nothing else unless it is told, so a chart that asks
+                # `.Capabilities.APIVersions.Has "security.openshift.io/v1"` before it drops a fixed UID was
+                # rendered as it installs on a cluster that is not OpenShift, and audited for OpenShift (G449).
+                for api_version in charts.api_versions:
+                    template += ["--api-versions", api_version]
                 for item in sets:
                     template += ["--set", item]
                 code, stdout, stderr = _run(template, HELM_TIMEOUT)
@@ -590,6 +610,7 @@ def build(charts: ChartList, out: Path, date: str | None) -> dict[str, Any]:
         "platform": charts.platform,
         "platformVersion": charts.platform_version,
         "kubeVersion": charts.kube_version,
+        "apiVersions": list(charts.api_versions),
         "kubeNoobVersions": sorted({str(r["kubeNoobVersion"]) for r in rows if r["kubeNoobVersion"]}),
         "helmVersions": sorted(
             {str(r["render"]["helmVersion"]) for r in rows if r["render"] and r["render"].get("helmVersion")}
@@ -659,11 +680,19 @@ def markdown(data: dict[str, Any]) -> str:
         "are in the JSON file beside this one. -->"
     )
     add("")
+    served = "".join(f" --api-versions {v}" for v in data.get("apiVersions") or [])
     add(
         f"{when} with {versions} and helm {helm}. Each chart was rendered at the pinned version below with its "
-        f"default values (`helm template --kube-version {data['kubeVersion']}`) and the output was audited with "
-        f"`{audit_command}`."
+        f"default values (`helm template --kube-version {data['kubeVersion']}{served}`) and the output was audited "
+        f"with `{audit_command}`."
     )
+    if served:
+        add("")
+        add(
+            "`--api-versions` tells helm which APIs the platform serves beyond the built-in ones, so a chart that "
+            "asks for OpenShift's before it drops a fixed UID, ships a SecurityContextConstraints or renders a "
+            "Route is audited as it installs there and not as it installs on another cluster."
+        )
     add("")
     add(
         f"**{audited} of {totals['charts']} charts were audited.** A chart that could not be pulled, did not "
@@ -712,10 +741,12 @@ def markdown(data: dict[str, Any]) -> str:
         )
         add("")
         add(
-            "It is at least that many, and it is a reading of manifests, not an admission result. A chart may "
-            "ship or document a grant of a broader SCC to its ServiceAccount, in which case the pod is admitted "
-            "under that SCC; KN-S004 reports a fixed UID or fsGroup, which is refused unless the namespace's "
-            "range contains it, and OpenShift allocates those ranges from 1000000000 upwards by default. Rules "
+            "It is at least that many, and it is a reading of manifests rendered with default values, not an "
+            "admission result. A chart may ship or document a grant of a broader SCC to its ServiceAccount, in "
+            "which case the pod is admitted under that SCC, or a value that turns its fixed IDs off for "
+            "OpenShift, which the defaults do not set; KN-S004 reports a fixed UID or fsGroup, which is refused "
+            "unless the namespace's range contains it, and OpenShift allocates those ranges from 1000000000 "
+            "upwards by default. Rules "
             "that fire on a field restricted-v2 fills in for the pod (KN-S002, KN-S006, KN-S008) are not counted."
         )
         add("")

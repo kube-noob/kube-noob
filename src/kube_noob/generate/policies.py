@@ -584,7 +584,10 @@ def _checks(
             "KN-S004",
             _POD_KINDS,
             (
-                "!(has(variables.podSC.runAsUser) && variables.podSC.runAsUser != 0)",
+                # SCC admission reads the pod's runAsUser only through a container that sets none of its own
+                # (`podspec.scc_refused_ids`, G449), so one every container overrides is not what is refused.
+                "!(has(variables.podSC.runAsUser) && variables.podSC.runAsUser != 0 && "
+                f"(size(variables.containers) == 0 || variables.containers.exists(c, !({_sc('runAsUser')}))))",
                 "!(has(variables.podSC.fsGroup) && variables.podSC.fsGroup != 0)",
                 f"variables.containers.all(c, !({_sc('runAsUser')} && c.securityContext.runAsUser != 0))",
             ),

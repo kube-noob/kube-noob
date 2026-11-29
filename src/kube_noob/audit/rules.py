@@ -38,6 +38,7 @@ from kube_noob.audit.podspec import (
     pod_template,
     pod_templates,
     replicas,
+    scc_refused_ids,
     selector_decides,
     selector_matches,
     unread_pod_specs,
@@ -2351,26 +2352,8 @@ def _s004(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
         ctx.not_applicable(r.rule_id, "the restricted-v2 SCC that this rule reads against is OpenShift's")
         return
     for d, pt in ctx.workloads():
-        psc = pt.spec.get("securityContext")
-        if isinstance(psc, dict):
-            for f in ("runAsUser", "fsGroup"):
-                if isinstance(psc.get(f), int) and psc[f] != 0:
-                    yield r.finding(
-                        d,
-                        (*pt.path, "securityContext", f),
-                        f"Pod sets {f}: {psc[f]}; restricted-v2 will reject IDs outside the namespace range.",
-                    )
-        for c in containers(pt):
-            csc = c.container.get("securityContext")
-            if isinstance(csc, dict):
-                for f in ("runAsUser",):
-                    if isinstance(csc.get(f), int) and csc[f] != 0:
-                        yield r.finding(
-                            d,
-                            (*c.path, "securityContext", f),
-                            f"Container '{c.name}' sets {f}: "
-                            f"{csc[f]}; restricted-v2 will reject IDs outside the namespace range.",
-                        )
+        for path, what in scc_refused_ids(pt):
+            yield r.finding(d, path, f"{what}; restricted-v2 will reject IDs outside the namespace range.")
 
 
 @rule(
