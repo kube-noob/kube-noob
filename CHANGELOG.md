@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0 - 2026-11-29
+
 - **KN-C017 reported a Secret that the chart's own install Job creates as one nothing in the bundle defines (G453).** Where a Role in the input grants `create` on Secrets and names the Secret in `resourceNames`, the name is no longer a high finding: it is recorded as not judged, with that reason. All five KN-C017 findings on the Helm benchmark were this (argo-cd's `argocd-redis`, four times, and kube-prometheus-stack's admission certificate).
 - **KN-S030 passed a `v1beta1` webhook with no `failurePolicy`, which that version defaults to Ignore (G452).** It is now reported. A webhook that fails open and admits only an operator's own custom resources (eck-operator's 16, kube-prometheus-stack's 3) is medium and says what is skipped; one that reaches built-in objects stays high, and a mutating one says its change is left out instead of "the check is skipped". KN-S015 rates `resources: ['*']` inside an operator's own API group as medium and names the group, where it said the wildcard reaches Secrets.
 - **KN-S013 reported where a credential is as the credential (G451).** An env value that is a path under one of the container's own volume mounts (`AWS_SHARED_CREDENTIALS_FILE: /credentials/cloud`), or the name of a Secret or ConfigMap the pod mounts (`WEBHOOK_SECRET: elastic-operator-webhook-cert`), is no longer a high finding. All six KN-S013 findings on the Helm benchmark were one of the two (velero 4, jenkins 1, eck-operator 1). A literal credential, a path nothing mounts and a name nothing mounts are reported as before.
