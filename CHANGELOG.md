@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The Claude directory refused `kube-noob-skills` 0.12.0 for what its own text said (G454).** Two runs on the same files gave two DP_TAG_BOUNCE findings. "Plugin text adds a server the plugin does not declare": the README and two skills pointed the user at `kube-noob@kube-noob`, whose engine is a local MCP server that only a Verified organization's plugin may bring. "A statement is missing or doesn't match": the README said the skills never turn on cluster access while kube-debugging handed out `kube-noob bundle ... --cluster-enabled`, said every command runs with `KUBE_NOOB_LEARNING_ENABLED=false` while `learning profile` runs without it, and called the plugin "Markdown and one image" though it also ships a manifest and a licence. The pointer and the cluster command are gone, the exception is stated, and the README and manifest list what the plugin is made of. `tests/test_the_listing_says_only_what_the_plugin_does.py` refuses each of these.
+
 ## 0.12.0 - 2026-11-29
 
 - **KN-C017 reported a Secret that the chart's own install Job creates as one nothing in the bundle defines (G453).** Where a Role in the input grants `create` on Secrets and names the Secret in `resourceNames`, the name is no longer a high finding: it is recorded as not judged, with that reason. All five KN-C017 findings on the Helm benchmark were this (argo-cd's `argocd-redis`, four times, and kube-prometheus-stack's admission certificate).
