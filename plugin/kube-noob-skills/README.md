@@ -16,7 +16,7 @@ general model most often gets wrong about these platforms.
 
 ## What this plugin contains, runs, reads and writes
 
-This plugin is Markdown and one image. **There is no MCP server here, no script, no hook and no bundled code**, and it
+This plugin is Markdown files, this manifest, a licence file and one icon. **There is no MCP server here, no script, no hook and no bundled code**, and it
 downloads nothing. The checks are done by the kube-noob command-line tool, which you install yourself (below). The
 skills tell Claude to run it through Claude Code's Bash tool, under your own permission settings: you are asked before
 each command unless you have already allowed such commands without asking. The plugin changes no permission setting and
@@ -30,8 +30,9 @@ pre-approves no command.
 - **How kube-noob runs.** Every command runs as
   `KUBE_NOOB_FOR_MODEL=1 KUBE_NOOB_LEARNING_ENABLED=false kube-noob <command> ... --format json`, with the output
   written to that folder. The first variable makes kube-noob clean text from your input that is shaped like
-  instructions before Claude reads it; the second stops it counting rule ids in its data folder. The skills never turn
-  on kube-noob's cluster access, web lookups or model calls.
+  instructions before Claude reads it; the second stops it counting rule ids in its data folder. The one exception is
+  `learning profile`, which runs without the second variable because saving your platform is what you asked for. The
+  skills never turn on kube-noob's cluster access, web lookups or model calls, and never hand you a command that does.
 - **What it reads.** The files in that folder; and, when you point at them, a chart folder (`helm-audit ./mychart`,
   which runs your installed `helm template`), a rendered chart (`helm template` run by Claude, with your approval), a
   Containerfile and its build context (`build audit`), a must-gather folder (`must-gather analyze`), SARIF files and a
@@ -53,13 +54,6 @@ pipx install 'kube-noob>=0.9.3'
 The skills need kube-noob 0.9.3 or later, and say so when they meet an older one. pipx installs it
 from PyPI. Homebrew, uv and the container image are in
 [the install guide](https://github.com/kube-noob/kube-noob/blob/main/docs/install.md).
-
-The full `kube-noob` plugin, from the project's own marketplace, gives Claude the same engine as MCP tools instead of
-shell commands:
-
-```
-/plugin install kube-noob@kube-noob
-```
 
 ## Licence and privacy
 

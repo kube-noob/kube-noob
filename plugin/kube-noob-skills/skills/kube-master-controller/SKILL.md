@@ -219,5 +219,4 @@ kubectl diff -f manifests.yaml
 ## What this skill cannot do
 
 It cannot reach a live cluster, look anything up on the web, or write into a team's memory repository: this plugin
-keeps kube-noob offline. When kube-noob is not installed it checks nothing at all, and says so. The full `kube-noob`
-plugin from the project's own marketplace runs the same steps as tools.
+keeps kube-noob offline. When kube-noob is not installed it checks nothing at all, and says so.

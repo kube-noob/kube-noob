@@ -219,13 +219,6 @@ oc get events -n NS --sort-by=.lastTimestamp
 oc logs POD -n NS --previous
 ```
 
-A redacted bundle from the live cluster is the user's decision, because it turns on cluster access (read-only, and it
-never reads Secrets):
-
-```
-kube-noob bundle deployment/NAME -n NS --cluster-enabled
-```
-
 ## What each symptom usually means
 
 This table is knowledge. Use it to explain what kube-noob found, or, with no engine, as reasoning labelled not checked
@@ -255,5 +248,4 @@ each with its impact stated, and ask for approval. Never apply anything.
 ## What this skill cannot do
 
 It cannot read the live cluster, check reachability against the running cluster, or propose an entry into a team's
-memory repository: this plugin keeps kube-noob offline and writes into no repository. The full `kube-noob` plugin from
-the project's own marketplace can do those when the user turns them on.
+memory repository: this plugin keeps kube-noob offline and writes into no repository.
