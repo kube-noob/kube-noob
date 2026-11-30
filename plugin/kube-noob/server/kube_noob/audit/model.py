@@ -149,6 +149,11 @@ class Report:
     # finding this view withheld was counted clean, so `--min-severity high` could turn a bundle with a
     # privileged container into a clean compliance record (G199).
     fired_rules: list[str] = field(default_factory=list)
+    # The findings `min_severity` withheld from this view. They are still findings: the score is computed over
+    # them and `findings` together, and the exit code reads them, so a display filter cannot turn two high
+    # findings into a score of 100 and exit 0 (`--min-severity critical`, G455). `as_dict` carries their counts
+    # as `summary.belowMinSeverity`, and only when there are any, so an unfiltered report is byte-identical.
+    withheld: list[Finding] = field(default_factory=list)
     # Rule -> why it reached no verdict at all on this input, whatever the cause: the stage was not requested,
     # the rule declined on every object it had (the summary of `declined`, which keeps the per-object detail),
     # or none of the kinds it reads were in the input ("no Service in the input") -- a rule about a kind that is
@@ -191,12 +196,20 @@ class Report:
             out[f.severity.name.lower()] += 1
         return out
 
+    def withheld_counts(self) -> dict[str, int]:
+        """Severity -> how many findings the display filter withheld, the non-zero ones only (G455)."""
+        out: dict[str, int] = {}
+        for f in sorted(self.withheld, key=lambda f: f.severity, reverse=True):
+            name = f.severity.name.lower()
+            out[name] = out.get(name, 0) + 1
+        return out
+
     def score(self) -> float:
         """0..100 posture score over the findings. Deterministic; used by the learning grader and the training
         reward, which ask for it by name. The REPORT withholds it while anything was not read: see
         `undetermined`."""
         weights = {Severity.CRITICAL: 25.0, Severity.HIGH: 10.0, Severity.MEDIUM: 4.0, Severity.LOW: 1.0}
-        penalty = sum(weights.get(f.severity, 0.0) for f in self.findings)
+        penalty = sum(weights.get(f.severity, 0.0) for f in [*self.findings, *self.withheld])
         return max(0.0, 100.0 - penalty)
 
     def undetermined(self) -> str | None:
@@ -253,6 +266,7 @@ class Report:
                 # `scoreWithheld` said it a second way).
                 "score": None if (why := self.undetermined()) else round(self.score(), 1),
                 **({"verdict": "undetermined", "verdictReason": why} if why else {}),
+                **({"belowMinSeverity": below} if (below := self.withheld_counts()) else {}),
             },
             "assumptions": self.assumptions,
             "notAudited": list(self.not_audited),

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`--min-severity` changed the score and the exit code, not only what was shown (G455). This changes an exit 0 to exit 1 for a run that filtered out findings at or above `--fail-on`.** On examples/insecure-deployment.yaml the score was 51.0 unfiltered and 100.0 at `--min-severity critical`, which also exited 0 with two high findings under the default `--fail-on high`. The score is now computed over every finding, the exit code reads the withheld ones against `--fail-on`, and `summary.belowMinSeverity` says how many of each severity the view withheld (present only when it withheld any; the default `low` withholds `info` findings, which weigh nothing in the score).
+
 ## 0.12.0 - 2026-11-29
 
 - **KN-C017 reported a Secret that the chart's own install Job creates as one nothing in the bundle defines (G453).** Where a Role in the input grants `create` on Secrets and names the Secret in `resourceNames`, the name is no longer a high finding: it is recorded as not judged, with that reason. All five KN-C017 findings on the Helm benchmark were this (argo-cd's `argocd-redis`, four times, and kube-prometheus-stack's admission certificate).
