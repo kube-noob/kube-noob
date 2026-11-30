@@ -1425,6 +1425,10 @@ class Toolkit:
         if review is not None:
             kept, excepted, used = self._split_excepted(review, r.findings)
             r.findings = kept
+            # A withheld finding an exception accepts is accepted there too, or the score of a filtered view
+            # would charge for a finding the unfiltered view does not (G455). It is not listed: it is not shown.
+            r.withheld, _, used_withheld = self._split_excepted(review, r.withheld)
+            used |= used_withheld
             # A `notAudited:` entry accepts an object the rules did not read: the row stays listed, marked, and
             # no longer makes the verdict undetermined (review 5, item 4). Before `as_dict`, which reads it.
             used |= exc.accept_not_audited(review, r.not_audited)

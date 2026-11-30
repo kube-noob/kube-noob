@@ -279,7 +279,12 @@ def audit_exit_code(report: dict[str, Any], fail_on: str) -> int:
     if fail_on == "never":
         return 0
     limit = Severity.parse(fail_on)
-    return 1 if any(Severity.parse(f["severity"]) >= limit for f in report["findings"]) else 0
+    if any(Severity.parse(f["severity"]) >= limit for f in report["findings"]):
+        return 1
+    # `--min-severity` chose what was shown, not what was found: two high findings withheld from a
+    # `--min-severity critical` view still fail `--fail-on high` (G455).
+    below = (report.get("summary") or {}).get("belowMinSeverity") or {}
+    return 1 if any(n and Severity.parse(sev) >= limit for sev, n in below.items()) else 0
 
 
 def gate_exit_code(report: dict[str, Any]) -> int:
