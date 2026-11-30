@@ -1,0 +1,5055 @@
+{
+  "apiVersions": [
+    "security.openshift.io/v1",
+    "security.openshift.io/v1/SecurityContextConstraints",
+    "route.openshift.io/v1",
+    "route.openshift.io/v1/Route",
+    "config.openshift.io/v1",
+    "config.openshift.io/v1/ClusterVersion"
+  ],
+  "benchmark": "helm-charts-openshift",
+  "charts": [
+    {
+      "appVersion": "v3.6.3",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "argo-cd/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "gitops",
+      "chart": "argo-cd",
+      "detail": "",
+      "documents": 58,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 8,
+          "info": 0,
+          "low": 11,
+          "medium": 41
+        },
+        "total": 60
+      },
+      "id": "argo-cd",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 35,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-C017",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N009",
+          "KN-N011",
+          "KN-N014",
+          "KN-S019",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 1,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "argo-cd",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "argo-cd",
+            "--repo",
+            "https://argoproj.github.io/argo-helm",
+            "--version",
+            "10.20.0",
+            "--destination",
+            "argo-cd/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "argo-cd/pulled/argo-cd-10.20.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://argoproj.github.io/argo-helm",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 6,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-S015",
+          "severity": "high",
+          "title": "RBAC wildcard grants"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 10,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 10,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "10.20.0",
+      "versionSource": "repository index (argoproj/argo-helm, branch gh-pages), entry created 2026-11-25"
+    },
+    {
+      "appVersion": "v1.21.3",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "cert-manager/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "certificates",
+      "chart": "cert-manager",
+      "detail": "",
+      "documents": 44,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 8,
+          "info": 0,
+          "low": 5,
+          "medium": 15
+        },
+        "total": 28
+      },
+      "id": "cert-manager",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 44,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N010",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S026",
+          "KN-S027",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "cert-manager",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "cert-manager",
+            "--repo",
+            "https://charts.jetstack.io",
+            "--version",
+            "v1.21.3",
+            "--destination",
+            "cert-manager/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "cert-manager/pulled/cert-manager-v1.21.3.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://charts.jetstack.io",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 8,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C001",
+          "severity": "medium",
+          "title": "No readiness probe"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "v1.21.3",
+      "versionSource": "Artifact Hub (cert-manager/cert-manager) lists 1.21.3; tag v1.21.3 exists in cert-manager/cert-manager"
+    },
+    {
+      "appVersion": "1.30.2",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "cloudnative-pg/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "database",
+      "chart": "cloudnative-pg",
+      "detail": "",
+      "documents": 22,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 5,
+          "info": 0,
+          "low": 1,
+          "medium": 5
+        },
+        "total": 11
+      },
+      "id": "cloudnative-pg",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 42,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 1,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "cloudnative-pg",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "cloudnative-pg",
+            "--repo",
+            "https://cloudnative-pg.github.io/charts",
+            "--version",
+            "0.29.2",
+            "--destination",
+            "cloudnative-pg/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "cloudnative-pg/pulled/cloudnative-pg-0.29.2.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://cloudnative-pg.github.io/charts",
+      "score": 29.0,
+      "topRules": [
+        {
+          "count": 5,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "0.29.2",
+      "versionSource": "repository index (cloudnative-pg/charts, branch gh-pages), entry created 2026-11-17"
+    },
+    {
+      "appVersion": "3.5.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "eck-operator/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "database",
+      "chart": "eck-operator",
+      "detail": "",
+      "documents": 22,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 3,
+          "info": 0,
+          "low": 3,
+          "medium": 19
+        },
+        "total": 25
+      },
+      "id": "eck-operator",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 37,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S019",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 1,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "eck-operator",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "eck-operator",
+            "--repo",
+            "https://helm.elastic.co",
+            "--version",
+            "3.5.0",
+            "--destination",
+            "eck-operator/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "eck-operator/pulled/eck-operator-3.5.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://helm.elastic.co",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 3,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 16,
+          "ruleId": "KN-S030",
+          "severity": "medium",
+          "title": "Admission webhook fails open"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C001",
+          "severity": "medium",
+          "title": "No readiness probe"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "3.5.0",
+      "versionSource": "Artifact Hub (elastic/eck-operator); Chart.yaml at tag v3.5.0 of elastic/cloud-on-k8s agrees"
+    },
+    {
+      "appVersion": "0.24.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "external-dns/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "dns",
+      "chart": "external-dns",
+      "detail": "",
+      "documents": 5,
+      "fallbackReason": "since 1.24 the chart's values schema requires policy and its defaults leave it unset on purpose; upsert-only is the value that never deletes a record",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 2,
+          "info": 0,
+          "low": 1,
+          "medium": 4
+        },
+        "total": 7
+      },
+      "id": "external-dns",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 45,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N010",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S026",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "external-dns",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "external-dns",
+            "--repo",
+            "https://kubernetes-sigs.github.io/external-dns/",
+            "--version",
+            "1.24.0",
+            "--destination",
+            "external-dns/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "external-dns/pulled/external-dns-1.24.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 1,
+            "set": [],
+            "stderr": "Error: values don't meet the specifications of the schema(s) in the following chart(s):\nexternal-dns:\n- at '': missing property 'policy'",
+            "values": "defaults"
+          },
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "external-dns/pulled/external-dns-1.24.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion",
+              "--set",
+              "policy=upsert-only"
+            ],
+            "exitCode": 0,
+            "set": [
+              "policy=upsert-only"
+            ],
+            "stderr": "",
+            "values": "fallback"
+          }
+        ]
+      },
+      "repo": "https://kubernetes-sigs.github.io/external-dns/",
+      "score": 63.0,
+      "topRules": [
+        {
+          "count": 2,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        }
+      ],
+      "valuesUsed": "fallback: policy=upsert-only",
+      "verdict": "findings",
+      "version": "1.24.0",
+      "versionSource": "repository index (kubernetes-sigs/external-dns, branch gh-pages), entry created 2026-11-19"
+    },
+    {
+      "appVersion": "v2.15.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "external-secrets/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "secrets",
+      "chart": "external-secrets",
+      "detail": "",
+      "documents": 44,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 2,
+          "info": 0,
+          "low": 6,
+          "medium": 11
+        },
+        "total": 19
+      },
+      "id": "external-secrets",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 41,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N010",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S019",
+          "KN-S026",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 1,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "external-secrets",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "external-secrets",
+            "--repo",
+            "https://charts.external-secrets.io",
+            "--version",
+            "2.15.0",
+            "--destination",
+            "external-secrets/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "external-secrets/pulled/external-secrets-2.15.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://charts.external-secrets.io",
+      "score": 30.0,
+      "topRules": [
+        {
+          "count": 2,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C001",
+          "severity": "medium",
+          "title": "No readiness probe"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "2.15.0",
+      "versionSource": "repository index (external-secrets/external-secrets, branch gh-pages), entry created 2026-11-10"
+    },
+    {
+      "appVersion": "5.1.3",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "fluent-bit/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "logging",
+      "chart": "fluent-bit",
+      "detail": "",
+      "documents": 7,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 3,
+          "info": 0,
+          "low": 10,
+          "medium": 6
+        },
+        "total": 19
+      },
+      "id": "fluent-bit",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 46,
+        "notEvaluatedRules": [
+          "KN-C007",
+          "KN-C008",
+          "KN-C009",
+          "KN-C010",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "fluent-bit",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "fluent-bit",
+            "--repo",
+            "https://fluent.github.io/helm-charts",
+            "--version",
+            "0.58.3",
+            "--destination",
+            "fluent-bit/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "fluent-bit/pulled/fluent-bit-0.58.3.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://fluent.github.io/helm-charts",
+      "score": 36.0,
+      "topRules": [
+        {
+          "count": 3,
+          "ruleId": "KN-S010",
+          "severity": "high",
+          "title": "hostPath volume"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S012",
+          "severity": "medium",
+          "title": "Mutable image reference"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "0.58.3",
+      "versionSource": "repository index (fluent/helm-charts, branch gh-pages), entry created 2026-10-01"
+    },
+    {
+      "appVersion": "19.6.1",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "gitlab-runner/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "ci",
+      "chart": "gitlab-runner",
+      "detail": "",
+      "documents": 2,
+      "fallbackReason": "a runner has no default GitLab to register with; the URL is a reserved example name and no token is set",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 3,
+          "info": 0,
+          "low": 3,
+          "medium": 4
+        },
+        "total": 10
+      },
+      "id": "gitlab-runner",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 53,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N004",
+          "KN-N005",
+          "KN-N006",
+          "KN-N007",
+          "KN-N008",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S015",
+          "KN-S016",
+          "KN-S017",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S028",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V011",
+          "KN-V012",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V023",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "gitlab-runner",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "gitlab-runner",
+            "--repo",
+            "https://charts.gitlab.io",
+            "--version",
+            "0.95.1",
+            "--destination",
+            "gitlab-runner/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "gitlab-runner/pulled/gitlab-runner-0.95.1.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://charts.gitlab.io",
+      "score": 51.0,
+      "topRules": [
+        {
+          "count": 2,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S026",
+          "severity": "high",
+          "title": "Credential stored in a ConfigMap"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "0.95.1",
+      "versionSource": "Artifact Hub (gitlab/gitlab-runner), version dated 2026-11-25"
+    },
+    {
+      "appVersion": "13.3.2",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "grafana/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "monitoring",
+      "chart": "grafana",
+      "detail": "",
+      "documents": 10,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 3,
+          "info": 0,
+          "low": 2,
+          "medium": 8
+        },
+        "total": 13
+      },
+      "id": "grafana",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 40,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S019",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "grafana",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "grafana",
+            "--repo",
+            "https://grafana-community.github.io/helm-charts",
+            "--version",
+            "14.6.1",
+            "--destination",
+            "grafana/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "grafana/pulled/grafana-14.6.1.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://grafana-community.github.io/helm-charts",
+      "score": 36.0,
+      "topRules": [
+        {
+          "count": 3,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C003",
+          "severity": "medium",
+          "title": "Liveness probe is aggressive"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "14.6.1",
+      "versionSource": "repository index (grafana-community/helm-charts, branch gh-pages), entry created 2026-11-26"
+    },
+    {
+      "appVersion": "2.15.4",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "harbor/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "registry",
+      "chart": "harbor",
+      "detail": "",
+      "documents": 31,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 14,
+          "info": 0,
+          "low": 9,
+          "medium": 37
+        },
+        "total": 60
+      },
+      "id": "harbor",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 36,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N006",
+          "KN-N007",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S015",
+          "KN-S016",
+          "KN-S017",
+          "KN-S019",
+          "KN-S028",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "harbor",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "harbor",
+            "--repo",
+            "https://helm.goharbor.io",
+            "--version",
+            "1.19.4",
+            "--destination",
+            "harbor/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "harbor/pulled/harbor-1.19.4.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://helm.goharbor.io",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 14,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 8,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 8,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 7,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 7,
+          "ruleId": "KN-S018",
+          "severity": "medium",
+          "title": "Secret material committed in manifests"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "1.19.4",
+      "versionSource": "Artifact Hub (harbor/harbor); Chart.yaml at tag v1.19.4 of goharbor/harbor-helm agrees"
+    },
+    {
+      "appVersion": "1.15.1",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "ingress-nginx/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "ingress",
+      "chart": "ingress-nginx",
+      "detail": "",
+      "documents": 18,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 4,
+          "info": 0,
+          "low": 5,
+          "medium": 10
+        },
+        "total": 19
+      },
+      "id": "ingress-nginx",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 43,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-C017",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "ingress-nginx",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "ingress-nginx",
+            "--repo",
+            "https://kubernetes.github.io/ingress-nginx",
+            "--version",
+            "4.15.1",
+            "--destination",
+            "ingress-nginx/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "ingress-nginx/pulled/ingress-nginx-4.15.1.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://kubernetes.github.io/ingress-nginx",
+      "score": 15.0,
+      "topRules": [
+        {
+          "count": 3,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "4.15.1",
+      "versionSource": "repository index (kubernetes/ingress-nginx, branch gh-pages), entry created 2026-03-19"
+    },
+    {
+      "appVersion": "2.580.3",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "jenkins/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "ci",
+      "chart": "jenkins",
+      "detail": "",
+      "documents": 14,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 4,
+          "info": 0,
+          "low": 11,
+          "medium": 15
+        },
+        "total": 30
+      },
+      "id": "jenkins",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 37,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S019",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "jenkins",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "jenkins",
+            "--repo",
+            "https://charts.jenkins.io",
+            "--version",
+            "5.14.0",
+            "--destination",
+            "jenkins/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "jenkins/pulled/jenkins-5.14.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://charts.jenkins.io",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 4,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-S017",
+          "severity": "medium",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C001",
+          "severity": "medium",
+          "title": "No readiness probe"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "5.14.0",
+      "versionSource": "repository index (jenkinsci/helm-charts, branch gh-pages), entry created 2026-11-27"
+    },
+    {
+      "appVersion": "26.8.1",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "keycloakx/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "identity",
+      "chart": "keycloakx",
+      "detail": "",
+      "documents": 4,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 2,
+          "info": 0,
+          "low": 5,
+          "medium": 4
+        },
+        "total": 11
+      },
+      "id": "keycloakx",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 46,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N010",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S015",
+          "KN-S016",
+          "KN-S017",
+          "KN-S018",
+          "KN-S019",
+          "KN-S026",
+          "KN-S027",
+          "KN-S028",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "keycloakx",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "keycloakx",
+            "--repo",
+            "https://codecentric.github.io/helm-charts",
+            "--version",
+            "7.4.0",
+            "--destination",
+            "keycloakx/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "keycloakx/pulled/keycloakx-7.4.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://codecentric.github.io/helm-charts",
+      "score": 59.0,
+      "topRules": [
+        {
+          "count": 2,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "7.4.0",
+      "versionSource": "repository index (codecentric/helm-charts, branch gh-pages), entry created 2026-10-14"
+    },
+    {
+      "appVersion": "v0.95.2",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "kube-prometheus-stack/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "monitoring",
+      "chart": "kube-prometheus-stack",
+      "detail": "",
+      "documents": 126,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 2,
+          "high": 18,
+          "info": 0,
+          "low": 8,
+          "medium": 33
+        },
+        "total": 61
+      },
+      "id": "kube-prometheus-stack",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [
+          {
+            "apiVersion": "monitoring.coreos.com/v1",
+            "kind": "Alertmanager",
+            "objects": 1
+          },
+          {
+            "apiVersion": "monitoring.coreos.com/v1",
+            "kind": "Prometheus",
+            "objects": 1
+          },
+          {
+            "apiVersion": "monitoring.coreos.com/v1",
+            "kind": "PrometheusRule",
+            "objects": 35
+          },
+          {
+            "apiVersion": "monitoring.coreos.com/v1",
+            "kind": "ServiceMonitor",
+            "objects": 13
+          }
+        ],
+        "notAudited": [],
+        "notEvaluated": 41,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-C017",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S019",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V012",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "kube-prometheus-stack",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "kube-prometheus-stack",
+            "--repo",
+            "https://prometheus-community.github.io/helm-charts",
+            "--version",
+            "94.2.0",
+            "--destination",
+            "kube-prometheus-stack/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "kube-prometheus-stack/pulled/kube-prometheus-stack-94.2.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://prometheus-community.github.io/helm-charts",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 3,
+          "ruleId": "KN-S010",
+          "severity": "critical",
+          "title": "hostPath volume"
+        },
+        {
+          "count": 11,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-S009",
+          "severity": "high",
+          "title": "Host namespaces shared"
+        },
+        {
+          "count": 9,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "94.2.0",
+      "versionSource": "repository index (prometheus-community/helm-charts, branch gh-pages), entry created 2026-11-27"
+    },
+    {
+      "appVersion": "v1.20.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "kyverno/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "policy",
+      "chart": "kyverno",
+      "detail": "3 rules not evaluated in full: KN-C007, KN-C008, KN-C010",
+      "documents": 84,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 14,
+          "info": 0,
+          "low": 15,
+          "medium": 9
+        },
+        "total": 38
+      },
+      "id": "kyverno",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 46,
+        "notEvaluatedRules": [
+          "KN-C007",
+          "KN-C008",
+          "KN-C009",
+          "KN-C010",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 4,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "kyverno",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "kyverno",
+            "--repo",
+            "https://kyverno.github.io/kyverno/",
+            "--version",
+            "3.10.0",
+            "--destination",
+            "kyverno/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "kyverno/pulled/kyverno-3.10.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://kyverno.github.io/kyverno/",
+      "score": null,
+      "topRules": [
+        {
+          "count": 14,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 4,
+          "ruleId": "KN-S017",
+          "severity": "medium",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C001",
+          "severity": "medium",
+          "title": "No readiness probe"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-S015",
+          "severity": "medium",
+          "title": "RBAC wildcard grants"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "undetermined",
+      "version": "3.10.0",
+      "versionSource": "repository index (kyverno/kyverno, branch gh-pages), entry created 2026-11-11"
+    },
+    {
+      "appVersion": "3.6.20",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "loki/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "logging",
+      "chart": "loki",
+      "detail": "",
+      "documents": 30,
+      "fallbackReason": "the loki chart has refused to render without a schema config since 6.0, and since 7.x without object-storage bucket names; useTestSchema and the three bucket names are what its own error messages ask for",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 15,
+          "info": 0,
+          "low": 28,
+          "medium": 24
+        },
+        "total": 67
+      },
+      "id": "loki",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 39,
+        "notEvaluatedRules": [
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "loki",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "loki",
+            "--repo",
+            "https://grafana.github.io/helm-charts",
+            "--version",
+            "7.7.0",
+            "--destination",
+            "loki/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "loki/pulled/loki-7.7.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 1,
+            "set": [],
+            "stderr": "Error: execution error at (loki/templates/write/statefulset-write.yaml:50:28): Please define loki.storage.bucketNames.chunks\n\nUse --debug flag to render out invalid YAML",
+            "values": "defaults"
+          },
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "loki/pulled/loki-7.7.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion",
+              "--set",
+              "loki.useTestSchema=true",
+              "--set",
+              "loki.storage.bucketNames.chunks=chunks",
+              "--set",
+              "loki.storage.bucketNames.ruler=ruler",
+              "--set",
+              "loki.storage.bucketNames.admin=admin"
+            ],
+            "exitCode": 0,
+            "set": [
+              "loki.useTestSchema=true",
+              "loki.storage.bucketNames.chunks=chunks",
+              "loki.storage.bucketNames.ruler=ruler",
+              "loki.storage.bucketNames.admin=admin"
+            ],
+            "stderr": "",
+            "values": "fallback"
+          }
+        ]
+      },
+      "repo": "https://grafana.github.io/helm-charts",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 14,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 9,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 9,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "fallback: loki.useTestSchema=true loki.storage.bucketNames.chunks=chunks loki.storage.bucketNames.ruler=ruler loki.storage.bucketNames.admin=admin",
+      "verdict": "findings",
+      "version": "7.7.0",
+      "versionSource": "repository index (grafana/helm-charts, branch gh-pages), entry created 2026-11-19"
+    },
+    {
+      "appVersion": "0.9.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "metrics-server/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "monitoring",
+      "chart": "metrics-server",
+      "detail": "",
+      "documents": 9,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 1,
+          "info": 0,
+          "low": 1,
+          "medium": 4
+        },
+        "total": 6
+      },
+      "id": "metrics-server",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 44,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N010",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S026",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "metrics-server",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "metrics-server",
+            "--repo",
+            "https://kubernetes-sigs.github.io/metrics-server/",
+            "--version",
+            "3.14.0",
+            "--destination",
+            "metrics-server/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "metrics-server/pulled/metrics-server-3.14.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://kubernetes-sigs.github.io/metrics-server/",
+      "score": 73.0,
+      "topRules": [
+        {
+          "count": 1,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S037",
+          "severity": "medium",
+          "title": "APIService does not verify the extension API server it forwards to"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "3.14.0",
+      "versionSource": "repository index (kubernetes-sigs/metrics-server, branch gh-pages), entry created 2026-08-19"
+    },
+    {
+      "appVersion": "RELEASE.2024-12-18T13-15-44Z",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "minio/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "storage",
+      "chart": "minio",
+      "detail": "",
+      "documents": 9,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 4,
+          "info": 0,
+          "low": 13,
+          "medium": 7
+        },
+        "total": 24
+      },
+      "id": "minio",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 40,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S015",
+          "KN-S016",
+          "KN-S017",
+          "KN-S028",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "minio",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "minio",
+            "--repo",
+            "https://charts.min.io/",
+            "--version",
+            "5.4.0",
+            "--destination",
+            "minio/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "minio/pulled/minio-5.4.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://charts.min.io/",
+      "score": 19.0,
+      "topRules": [
+        {
+          "count": 2,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S019",
+          "severity": "high",
+          "title": "Permissive SecurityContextConstraints"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-V007",
+          "severity": "high",
+          "title": "Schema validation error"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "5.4.0",
+      "versionSource": "Artifact Hub (minio-official/minio); index.yaml on branch master of minio/minio agrees, entry created 2025-01-02"
+    },
+    {
+      "appVersion": "0.165.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "opentelemetry-collector/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 0,
+        "stderr": ""
+      },
+      "category": "observability",
+      "chart": "opentelemetry-collector",
+      "detail": "",
+      "documents": 4,
+      "fallbackReason": "the chart has no default for `mode` or `image.repository` and fails until both are set",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 5,
+          "medium": 4
+        },
+        "total": 9
+      },
+      "id": "opentelemetry-collector",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 47,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S015",
+          "KN-S016",
+          "KN-S017",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S028",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "opentelemetry-collector",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "opentelemetry-collector",
+            "--repo",
+            "https://open-telemetry.github.io/opentelemetry-helm-charts",
+            "--version",
+            "0.183.2",
+            "--destination",
+            "opentelemetry-collector/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "opentelemetry-collector/pulled/opentelemetry-collector-0.183.2.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 1,
+            "set": [],
+            "stderr": "Error: execution error at (opentelemetry-collector/templates/NOTES.txt:2:3): [ERROR] 'image.repository' must be set. See https://github.com/open-telemetry/opentelemetry-helm-charts/blob/main/charts/opentelemetry-collector/UPGRADING.md for instructions.\n\nUse --debug flag to render out invalid YAML",
+            "values": "defaults"
+          },
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "opentelemetry-collector/pulled/opentelemetry-collector-0.183.2.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion",
+              "--set",
+              "mode=deployment",
+              "--set",
+              "image.repository=otel/opentelemetry-collector-k8s"
+            ],
+            "exitCode": 0,
+            "set": [
+              "mode=deployment",
+              "image.repository=otel/opentelemetry-collector-k8s"
+            ],
+            "stderr": "",
+            "values": "fallback"
+          }
+        ]
+      },
+      "repo": "https://open-telemetry.github.io/opentelemetry-helm-charts",
+      "score": 79.0,
+      "topRules": [
+        {
+          "count": 1,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S002",
+          "severity": "low",
+          "title": "Privilege escalation not disabled"
+        }
+      ],
+      "valuesUsed": "fallback: mode=deployment image.repository=otel/opentelemetry-collector-k8s",
+      "verdict": "findings",
+      "version": "0.183.2",
+      "versionSource": "repository index (open-telemetry/opentelemetry-helm-charts, branch gh-pages), entry created 2026-11-24"
+    },
+    {
+      "appVersion": "8.8.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "redis-ha/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 0,
+        "stderr": ""
+      },
+      "category": "database",
+      "chart": "redis-ha",
+      "detail": "",
+      "documents": 11,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 7,
+          "medium": 17
+        },
+        "total": 24
+      },
+      "id": "redis-ha",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 41,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V012",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "redis-ha",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "redis-ha",
+            "--repo",
+            "https://dandydeveloper.github.io/charts",
+            "--version",
+            "4.39.0",
+            "--destination",
+            "redis-ha/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "redis-ha/pulled/redis-ha-4.39.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://dandydeveloper.github.io/charts",
+      "score": 25.0,
+      "topRules": [
+        {
+          "count": 5,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 5,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C003",
+          "severity": "medium",
+          "title": "Liveness probe is aggressive"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-V011",
+          "severity": "medium",
+          "title": "Service selects no pods in this bundle"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "4.39.0",
+      "versionSource": "repository index (DandyDeveloper/charts, branch gh-pages), entry created 2026-06-15"
+    },
+    {
+      "appVersion": "0.41.2",
+      "audit": null,
+      "category": "secrets",
+      "chart": "sealed-secrets",
+      "detail": "helm exit 1: Error: looks like \"https://bitnami-labs.github.io/sealed-secrets\" is not a valid chart repository or cannot be reached: failed to fetch https://bitnami-labs....",
+      "documents": null,
+      "fallbackReason": "",
+      "findings": null,
+      "id": "sealed-secrets",
+      "kubeNoobVersion": null,
+      "notRead": null,
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "sealed-secrets",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "sealed-secrets",
+            "--repo",
+            "https://bitnami-labs.github.io/sealed-secrets",
+            "--version",
+            "2.22.0",
+            "--destination",
+            "sealed-secrets/pulled"
+          ],
+          "exitCode": 1,
+          "stderr": "Error: looks like \"https://bitnami-labs.github.io/sealed-secrets\" is not a valid chart repository or cannot be reached: failed to fetch https://bitnami-labs.github.io/sealed-secrets/index.yaml : 404 Not Found"
+        },
+        "template": []
+      },
+      "repo": "https://bitnami-labs.github.io/sealed-secrets",
+      "score": null,
+      "topRules": [],
+      "valuesUsed": "none: no render",
+      "verdict": "pull failed",
+      "version": "2.22.0",
+      "versionSource": "repository index (bitnami-labs/sealed-secrets, branch gh-pages), entry created 2026-10-26"
+    },
+    {
+      "appVersion": "1.3.1",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "strimzi-kafka-operator/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 0,
+        "stderr": ""
+      },
+      "category": "messaging",
+      "chart": "strimzi-kafka-operator",
+      "detail": "",
+      "documents": 17,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 0,
+          "info": 0,
+          "low": 0,
+          "medium": 6
+        },
+        "total": 6
+      },
+      "id": "strimzi-kafka-operator",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 49,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N004",
+          "KN-N005",
+          "KN-N006",
+          "KN-N007",
+          "KN-N008",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V011",
+          "KN-V012",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V023",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "strimzi-kafka-operator",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "strimzi-kafka-operator",
+            "--repo",
+            "https://strimzi.io/charts/",
+            "--version",
+            "1.3.1",
+            "--destination",
+            "strimzi-kafka-operator/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "strimzi-kafka-operator/pulled/strimzi-kafka-operator-helm-3-chart-1.3.1.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://strimzi.io/charts/",
+      "score": 76.0,
+      "topRules": [
+        {
+          "count": 4,
+          "ruleId": "KN-S017",
+          "severity": "medium",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-N001",
+          "severity": "medium",
+          "title": "Namespace has workloads but no NetworkPolicy"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "1.3.1",
+      "versionSource": "repository index (strimzi/strimzi.github.io, branch main, charts/index.yaml), entry created 2026-11-04"
+    },
+    {
+      "appVersion": "v3.8.0",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "traefik/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "ingress",
+      "chart": "traefik",
+      "detail": "",
+      "documents": 6,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 2,
+          "info": 0,
+          "low": 1,
+          "medium": 5
+        },
+        "total": 8
+      },
+      "id": "traefik",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 45,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N010",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S026",
+          "KN-S027",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "traefik",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "traefik",
+            "--repo",
+            "https://traefik.github.io/charts",
+            "--version",
+            "43.0.0",
+            "--destination",
+            "traefik/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "traefik/pulled/traefik-43.0.0.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://traefik.github.io/charts",
+      "score": 59.0,
+      "topRules": [
+        {
+          "count": 1,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S017",
+          "severity": "high",
+          "title": "RBAC privilege-escalation paths"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "43.0.0",
+      "versionSource": "Artifact Hub (traefik/traefik); Chart.yaml at tag v43.0.0 of traefik/traefik-helm-chart agrees"
+    },
+    {
+      "appVersion": "2.0.4",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "vault/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "secrets",
+      "chart": "vault",
+      "detail": "",
+      "documents": 13,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 0,
+          "high": 5,
+          "info": 0,
+          "low": 13,
+          "medium": 10
+        },
+        "total": 28
+      },
+      "id": "vault",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [],
+        "notAudited": [],
+        "notEvaluated": 39,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C013",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S018",
+          "KN-S019",
+          "KN-S027",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "vault",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "vault",
+            "--repo",
+            "https://helm.releases.hashicorp.com",
+            "--version",
+            "0.34.1",
+            "--destination",
+            "vault/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "vault/pulled/vault-0.34.1.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://helm.releases.hashicorp.com",
+      "score": 0.0,
+      "topRules": [
+        {
+          "count": 4,
+          "ruleId": "KN-S004",
+          "severity": "high",
+          "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S030",
+          "severity": "high",
+          "title": "Admission webhook fails open"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 3,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "0.34.1",
+      "versionSource": "Artifact Hub (hashicorp/vault), its newest; tag v0.34.1 exists in hashicorp/vault-helm"
+    },
+    {
+      "appVersion": "1.18.2",
+      "audit": {
+        "command": [
+          "kube-noob",
+          "audit",
+          "-f",
+          "velero/rendered",
+          "--platform",
+          "openshift",
+          "--version",
+          "4.22",
+          "--format",
+          "json"
+        ],
+        "exitCode": 1,
+        "stderr": ""
+      },
+      "category": "backup",
+      "chart": "velero",
+      "detail": "",
+      "documents": 14,
+      "fallbackReason": "",
+      "findings": {
+        "bySeverity": {
+          "critical": 1,
+          "high": 1,
+          "info": 0,
+          "low": 10,
+          "medium": 6
+        },
+        "total": 18
+      },
+      "id": "velero",
+      "kubeNoobVersion": "0.12.0",
+      "notRead": {
+        "noSchema": [
+          {
+            "apiVersion": "velero.io/v1",
+            "kind": "BackupStorageLocation",
+            "objects": 1
+          },
+          {
+            "apiVersion": "velero.io/v1",
+            "kind": "VolumeSnapshotLocation",
+            "objects": 1
+          }
+        ],
+        "notAudited": [],
+        "notEvaluated": 40,
+        "notEvaluatedRules": [
+          "KN-C009",
+          "KN-C012",
+          "KN-C014",
+          "KN-C016",
+          "KN-N002",
+          "KN-N003",
+          "KN-N006",
+          "KN-N007",
+          "KN-N009",
+          "KN-N011",
+          "KN-N012",
+          "KN-N013",
+          "KN-N014",
+          "KN-S019",
+          "KN-S030",
+          "KN-S031",
+          "KN-S032",
+          "KN-S033",
+          "KN-S034",
+          "KN-S035",
+          "KN-S036",
+          "KN-S037",
+          "KN-S038",
+          "KN-S039",
+          "KN-S040",
+          "KN-S041",
+          "KN-ST001",
+          "KN-ST002",
+          "KN-ST003",
+          "KN-ST004",
+          "KN-ST005",
+          "KN-ST006",
+          "KN-V003",
+          "KN-V008",
+          "KN-V015",
+          "KN-V016",
+          "KN-V017",
+          "KN-V024",
+          "KN-V025",
+          "KN-V027"
+        ],
+        "otherAssumptions": 0,
+        "unreadable": 0
+      },
+      "render": {
+        "helmVersion": "v4.3.2+g8346aaa",
+        "id": "velero",
+        "pull": {
+          "command": [
+            "helm",
+            "pull",
+            "velero",
+            "--repo",
+            "https://vmware-tanzu.github.io/helm-charts",
+            "--version",
+            "12.2.5",
+            "--destination",
+            "velero/pulled"
+          ],
+          "exitCode": 0,
+          "stderr": ""
+        },
+        "template": [
+          {
+            "command": [
+              "helm",
+              "template",
+              "bench",
+              "velero/pulled/velero-12.2.5.tgz",
+              "--namespace",
+              "bench",
+              "--kube-version",
+              "1.35.0",
+              "--api-versions",
+              "security.openshift.io/v1",
+              "--api-versions",
+              "security.openshift.io/v1/SecurityContextConstraints",
+              "--api-versions",
+              "route.openshift.io/v1",
+              "--api-versions",
+              "route.openshift.io/v1/Route",
+              "--api-versions",
+              "config.openshift.io/v1",
+              "--api-versions",
+              "config.openshift.io/v1/ClusterVersion"
+            ],
+            "exitCode": 0,
+            "set": [],
+            "stderr": "",
+            "values": "defaults"
+          }
+        ]
+      },
+      "repo": "https://vmware-tanzu.github.io/helm-charts",
+      "score": 31.0,
+      "topRules": [
+        {
+          "count": 1,
+          "ruleId": "KN-S016",
+          "severity": "critical",
+          "title": "Binding to cluster-admin"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-S015",
+          "severity": "high",
+          "title": "RBAC wildcard grants"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C004",
+          "severity": "medium",
+          "title": "Missing CPU/memory requests"
+        },
+        {
+          "count": 2,
+          "ruleId": "KN-C005",
+          "severity": "medium",
+          "title": "Missing memory limit"
+        },
+        {
+          "count": 1,
+          "ruleId": "KN-C007",
+          "severity": "medium",
+          "title": "Single replica"
+        }
+      ],
+      "valuesUsed": "defaults",
+      "verdict": "findings",
+      "version": "12.2.5",
+      "versionSource": "repository index (vmware-tanzu/helm-charts, branch gh-pages), entry created 2026-11-12"
+    }
+  ],
+  "date": "2026-11-30",
+  "helmVersions": [
+    "v4.3.2+g8346aaa"
+  ],
+  "kubeNoobVersions": [
+    "0.12.0"
+  ],
+  "kubeVersion": "1.35.0",
+  "notAuditedKinds": [],
+  "platform": "openshift",
+  "platformVersion": "4.22",
+  "restrictedV2": {
+    "audited": 24,
+    "byChart": {
+      "argo-cd": [
+        "KN-S004"
+      ],
+      "cloudnative-pg": [
+        "KN-S004"
+      ],
+      "external-dns": [
+        "KN-S004"
+      ],
+      "fluent-bit": [
+        "KN-S010"
+      ],
+      "gitlab-runner": [
+        "KN-S004"
+      ],
+      "grafana": [
+        "KN-S004"
+      ],
+      "harbor": [
+        "KN-S004"
+      ],
+      "ingress-nginx": [
+        "KN-S004"
+      ],
+      "jenkins": [
+        "KN-S004"
+      ],
+      "keycloakx": [
+        "KN-S004"
+      ],
+      "kube-prometheus-stack": [
+        "KN-S004",
+        "KN-S009",
+        "KN-S010"
+      ],
+      "kyverno": [
+        "KN-S004"
+      ],
+      "loki": [
+        "KN-S004"
+      ],
+      "metrics-server": [
+        "KN-S004"
+      ],
+      "minio": [
+        "KN-S004"
+      ],
+      "traefik": [
+        "KN-S004"
+      ],
+      "vault": [
+        "KN-S004"
+      ]
+    },
+    "byRule": {
+      "KN-S001": 0,
+      "KN-S004": 16,
+      "KN-S005": 0,
+      "KN-S009": 1,
+      "KN-S010": 2,
+      "KN-S011": 0
+    },
+    "chartIds": [
+      "argo-cd",
+      "cloudnative-pg",
+      "external-dns",
+      "fluent-bit",
+      "gitlab-runner",
+      "grafana",
+      "harbor",
+      "ingress-nginx",
+      "jenkins",
+      "keycloakx",
+      "kube-prometheus-stack",
+      "kyverno",
+      "loki",
+      "metrics-server",
+      "minio",
+      "traefik",
+      "vault"
+    ],
+    "notDetermined": [
+      "sealed-secrets"
+    ],
+    "readInPart": [],
+    "rules": [
+      "KN-S001",
+      "KN-S004",
+      "KN-S005",
+      "KN-S009",
+      "KN-S010",
+      "KN-S011"
+    ]
+  },
+  "rules": [
+    {
+      "chartIds": [
+        "cert-manager",
+        "cloudnative-pg",
+        "eck-operator",
+        "external-dns",
+        "external-secrets",
+        "fluent-bit",
+        "gitlab-runner",
+        "grafana",
+        "harbor",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "kube-prometheus-stack",
+        "kyverno",
+        "loki",
+        "metrics-server",
+        "minio",
+        "opentelemetry-collector",
+        "redis-ha",
+        "strimzi-kafka-operator",
+        "traefik",
+        "vault",
+        "velero"
+      ],
+      "charts": 23,
+      "exampleChart": "cert-manager",
+      "findings": 23,
+      "ruleId": "KN-N001",
+      "severity": "medium",
+      "title": "Namespace has workloads but no NetworkPolicy"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "cloudnative-pg",
+        "eck-operator",
+        "external-dns",
+        "external-secrets",
+        "fluent-bit",
+        "gitlab-runner",
+        "grafana",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "kube-prometheus-stack",
+        "kyverno",
+        "loki",
+        "metrics-server",
+        "minio",
+        "opentelemetry-collector",
+        "redis-ha",
+        "traefik",
+        "vault",
+        "velero"
+      ],
+      "charts": 22,
+      "exampleChart": "kyverno",
+      "findings": 65,
+      "ruleId": "KN-S014",
+      "severity": "low",
+      "title": "ServiceAccount token automounted"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "cloudnative-pg",
+        "external-dns",
+        "external-secrets",
+        "fluent-bit",
+        "gitlab-runner",
+        "grafana",
+        "harbor",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "kube-prometheus-stack",
+        "loki",
+        "metrics-server",
+        "minio",
+        "opentelemetry-collector",
+        "redis-ha",
+        "traefik",
+        "vault",
+        "velero"
+      ],
+      "charts": 21,
+      "exampleChart": "argo-cd",
+      "findings": 73,
+      "ruleId": "KN-C005",
+      "severity": "medium",
+      "title": "Missing memory limit"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "cloudnative-pg",
+        "external-dns",
+        "external-secrets",
+        "fluent-bit",
+        "gitlab-runner",
+        "grafana",
+        "harbor",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "kube-prometheus-stack",
+        "loki",
+        "minio",
+        "opentelemetry-collector",
+        "redis-ha",
+        "traefik",
+        "vault",
+        "velero"
+      ],
+      "charts": 20,
+      "exampleChart": "argo-cd",
+      "findings": 71,
+      "ruleId": "KN-C004",
+      "severity": "medium",
+      "title": "Missing CPU/memory requests"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "cloudnative-pg",
+        "eck-operator",
+        "external-dns",
+        "external-secrets",
+        "gitlab-runner",
+        "grafana",
+        "harbor",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "kube-prometheus-stack",
+        "loki",
+        "metrics-server",
+        "opentelemetry-collector",
+        "strimzi-kafka-operator",
+        "traefik",
+        "vault",
+        "velero"
+      ],
+      "charts": 20,
+      "exampleChart": "argo-cd",
+      "findings": 41,
+      "ruleId": "KN-C007",
+      "severity": "medium",
+      "title": "Single replica"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cloudnative-pg",
+        "external-dns",
+        "gitlab-runner",
+        "grafana",
+        "harbor",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "kube-prometheus-stack",
+        "kyverno",
+        "loki",
+        "metrics-server",
+        "minio",
+        "traefik",
+        "vault"
+      ],
+      "charts": 16,
+      "exampleChart": "harbor",
+      "findings": 81,
+      "ruleId": "KN-S004",
+      "severity": "high",
+      "title": "Fixed UID/fsGroup conflicts with OpenShift restricted-v2 SCC"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "cloudnative-pg",
+        "eck-operator",
+        "external-secrets",
+        "ingress-nginx",
+        "jenkins",
+        "kube-prometheus-stack",
+        "kyverno",
+        "loki",
+        "strimzi-kafka-operator",
+        "traefik"
+      ],
+      "charts": 12,
+      "exampleChart": "cert-manager",
+      "findings": 43,
+      "ruleId": "KN-S017",
+      "severity": "high",
+      "title": "RBAC privilege-escalation paths"
+    },
+    {
+      "chartIds": [
+        "fluent-bit",
+        "gitlab-runner",
+        "harbor",
+        "ingress-nginx",
+        "jenkins",
+        "keycloakx",
+        "loki",
+        "minio",
+        "opentelemetry-collector",
+        "redis-ha",
+        "vault",
+        "velero"
+      ],
+      "charts": 12,
+      "exampleChart": "harbor",
+      "findings": 30,
+      "ruleId": "KN-S007",
+      "severity": "low",
+      "title": "Writable root filesystem"
+    },
+    {
+      "chartIds": [
+        "eck-operator",
+        "fluent-bit",
+        "gitlab-runner",
+        "jenkins",
+        "keycloakx",
+        "loki",
+        "minio",
+        "opentelemetry-collector",
+        "vault",
+        "velero"
+      ],
+      "charts": 10,
+      "exampleChart": "loki",
+      "findings": 26,
+      "ruleId": "KN-S008",
+      "severity": "low",
+      "title": "Seccomp profile not set to RuntimeDefault"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "eck-operator",
+        "external-secrets",
+        "jenkins",
+        "kube-prometheus-stack",
+        "kyverno",
+        "loki",
+        "minio",
+        "vault"
+      ],
+      "charts": 10,
+      "exampleChart": "loki",
+      "findings": 23,
+      "ruleId": "KN-C002",
+      "severity": "low",
+      "title": "No liveness probe"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "cert-manager",
+        "eck-operator",
+        "external-secrets",
+        "jenkins",
+        "kube-prometheus-stack",
+        "kyverno",
+        "loki",
+        "minio"
+      ],
+      "charts": 9,
+      "exampleChart": "argo-cd",
+      "findings": 15,
+      "ruleId": "KN-C001",
+      "severity": "medium",
+      "title": "No readiness probe"
+    },
+    {
+      "chartIds": [
+        "fluent-bit",
+        "jenkins",
+        "keycloakx",
+        "loki",
+        "minio",
+        "opentelemetry-collector",
+        "vault",
+        "velero"
+      ],
+      "charts": 8,
+      "exampleChart": "fluent-bit",
+      "findings": 13,
+      "ruleId": "KN-S006",
+      "severity": "low",
+      "title": "Capabilities not dropped"
+    },
+    {
+      "chartIds": [
+        "fluent-bit",
+        "jenkins",
+        "keycloakx",
+        "loki",
+        "minio",
+        "opentelemetry-collector",
+        "vault",
+        "velero"
+      ],
+      "charts": 8,
+      "exampleChart": "fluent-bit",
+      "findings": 12,
+      "ruleId": "KN-S002",
+      "severity": "low",
+      "title": "Privilege escalation not disabled"
+    },
+    {
+      "chartIds": [
+        "grafana",
+        "harbor",
+        "jenkins",
+        "kube-prometheus-stack",
+        "minio"
+      ],
+      "charts": 5,
+      "exampleChart": "harbor",
+      "findings": 12,
+      "ruleId": "KN-S018",
+      "severity": "medium",
+      "title": "Secret material committed in manifests"
+    },
+    {
+      "chartIds": [
+        "cert-manager",
+        "grafana",
+        "kube-prometheus-stack",
+        "redis-ha",
+        "vault"
+      ],
+      "charts": 5,
+      "exampleChart": "redis-ha",
+      "findings": 7,
+      "ruleId": "KN-C003",
+      "severity": "medium",
+      "title": "Liveness probe is aggressive"
+    },
+    {
+      "chartIds": [
+        "eck-operator",
+        "kube-prometheus-stack",
+        "vault"
+      ],
+      "charts": 3,
+      "exampleChart": "eck-operator",
+      "findings": 20,
+      "ruleId": "KN-S030",
+      "severity": "medium",
+      "title": "Admission webhook fails open"
+    },
+    {
+      "chartIds": [
+        "argo-cd",
+        "kyverno",
+        "velero"
+      ],
+      "charts": 3,
+      "exampleChart": "argo-cd",
+      "findings": 7,
+      "ruleId": "KN-S015",
+      "severity": "high",
+      "title": "RBAC wildcard grants"
+    },
+    {
+      "chartIds": [
+        "fluent-bit",
+        "kube-prometheus-stack"
+      ],
+      "charts": 2,
+      "exampleChart": "fluent-bit",
+      "findings": 6,
+      "ruleId": "KN-S010",
+      "severity": "high",
+      "title": "hostPath volume"
+    },
+    {
+      "chartIds": [
+        "kube-prometheus-stack",
+        "redis-ha"
+      ],
+      "charts": 2,
+      "exampleChart": "redis-ha",
+      "findings": 5,
+      "ruleId": "KN-V011",
+      "severity": "medium",
+      "title": "Service selects no pods in this bundle"
+    },
+    {
+      "chartIds": [
+        "harbor",
+        "jenkins"
+      ],
+      "charts": 2,
+      "exampleChart": "harbor",
+      "findings": 4,
+      "ruleId": "KN-V027",
+      "severity": "medium",
+      "title": "StatefulSet names a governing Service that is not headless"
+    },
+    {
+      "chartIds": [
+        "minio",
+        "redis-ha"
+      ],
+      "charts": 2,
+      "exampleChart": "minio",
+      "findings": 2,
+      "ruleId": "KN-C008",
+      "severity": "low",
+      "title": "No PodDisruptionBudget"
+    },
+    {
+      "chartIds": [
+        "ingress-nginx",
+        "traefik"
+      ],
+      "charts": 2,
+      "exampleChart": "ingress-nginx",
+      "findings": 2,
+      "ruleId": "KN-N004",
+      "severity": "medium",
+      "title": "LoadBalancer Service open to the internet"
+    },
+    {
+      "chartIds": [
+        "fluent-bit",
+        "loki"
+      ],
+      "charts": 2,
+      "exampleChart": "fluent-bit",
+      "findings": 2,
+      "ruleId": "KN-S012",
+      "severity": "medium",
+      "title": "Mutable image reference"
+    },
+    {
+      "chartIds": [
+        "harbor",
+        "ingress-nginx"
+      ],
+      "charts": 2,
+      "exampleChart": "harbor",
+      "findings": 2,
+      "ruleId": "KN-V019",
+      "severity": "medium",
+      "title": "Ingress targets the retired ingress-nginx"
+    },
+    {
+      "chartIds": [
+        "argo-cd"
+      ],
+      "charts": 1,
+      "exampleChart": "argo-cd",
+      "findings": 5,
+      "ruleId": "KN-N007",
+      "severity": "medium",
+      "title": "NetworkPolicy allows all ingress"
+    },
+    {
+      "chartIds": [
+        "kube-prometheus-stack"
+      ],
+      "charts": 1,
+      "exampleChart": "kube-prometheus-stack",
+      "findings": 2,
+      "ruleId": "KN-S009",
+      "severity": "high",
+      "title": "Host namespaces shared"
+    },
+    {
+      "chartIds": [
+        "harbor"
+      ],
+      "charts": 1,
+      "exampleChart": "harbor",
+      "findings": 2,
+      "ruleId": "KN-ST002",
+      "severity": "medium",
+      "title": "ReadWriteOnce volume shared by a rolling Deployment"
+    },
+    {
+      "chartIds": [
+        "minio"
+      ],
+      "charts": 1,
+      "exampleChart": "minio",
+      "findings": 1,
+      "ruleId": "KN-C010",
+      "severity": "low",
+      "title": "Replicas not spread across zones/nodes"
+    },
+    {
+      "chartIds": [
+        "velero"
+      ],
+      "charts": 1,
+      "exampleChart": "velero",
+      "findings": 1,
+      "ruleId": "KN-S016",
+      "severity": "critical",
+      "title": "Binding to cluster-admin"
+    },
+    {
+      "chartIds": [
+        "minio"
+      ],
+      "charts": 1,
+      "exampleChart": "minio",
+      "findings": 1,
+      "ruleId": "KN-S019",
+      "severity": "high",
+      "title": "Permissive SecurityContextConstraints"
+    },
+    {
+      "chartIds": [
+        "gitlab-runner"
+      ],
+      "charts": 1,
+      "exampleChart": "gitlab-runner",
+      "findings": 1,
+      "ruleId": "KN-S026",
+      "severity": "high",
+      "title": "Credential stored in a ConfigMap"
+    },
+    {
+      "chartIds": [
+        "kube-prometheus-stack"
+      ],
+      "charts": 1,
+      "exampleChart": "kube-prometheus-stack",
+      "findings": 1,
+      "ruleId": "KN-S027",
+      "severity": "medium",
+      "title": "Legacy ServiceAccount token Secret"
+    },
+    {
+      "chartIds": [
+        "metrics-server"
+      ],
+      "charts": 1,
+      "exampleChart": "metrics-server",
+      "findings": 1,
+      "ruleId": "KN-S037",
+      "severity": "medium",
+      "title": "APIService does not verify the extension API server it forwards to"
+    },
+    {
+      "chartIds": [
+        "minio"
+      ],
+      "charts": 1,
+      "exampleChart": "minio",
+      "findings": 1,
+      "ruleId": "KN-V007",
+      "severity": "high",
+      "title": "Schema validation error"
+    }
+  ],
+  "totals": {
+    "audited": 24,
+    "byVerdict": {
+      "findings": 23,
+      "pull failed": 1,
+      "undetermined": 1
+    },
+    "charts": 25
+  }
+}
