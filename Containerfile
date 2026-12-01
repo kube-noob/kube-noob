@@ -1,7 +1,9 @@
 # kube-noob container image (OpenShift restricted-v2 compatible: non-root, arbitrary UID, group 0 writable dirs).
 # Build:  docker build -f Containerfile -t kube-noob:dev .
 # CI resolves BASE_IMAGE to an immutable digest at build time and records it in the SLSA provenance.
-ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-312:latest
+# The default is the digest the last release resolved, so a local build is reproducible and KN-B001 passes on
+# kube-noob's own image (G457). Release workflows still resolve the current tag and pass it with --build-arg.
+ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-312@sha256:5a0471c98fc10017d011c16b7615cd1d7f157d796f89eb4900ca0dc6c87384cf
 
 FROM ${BASE_IMAGE} AS build
 USER 0
