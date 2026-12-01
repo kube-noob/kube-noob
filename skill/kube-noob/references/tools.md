@@ -40,7 +40,7 @@ Audit manifests. Full deterministic audit: security, network exposure, storage a
 - `min_severity` (string): Hide findings below this severity.
 - `partial_bundle` (boolean): Set when these documents are only part of a namespace (one file, a diff, staged changes). Rules that fire because another object is absent -- no NetworkPolicy selects this workload, no PodDisruptionBudget, a StorageClass not declared here -- are then not evaluated, because from a partial bundle they cannot tell a real gap from an object you did not pass. The report says so in its assumptions.
 - `platform` (string): Target platform.
-- `stages` (array)
+- `stages` (array): Stages to run. Without `audit` no audit rule runs, and the result is `verdict: undetermined` with a null score rather than a clean 100.
 - `version` (null/string): Platform version, e.g. '4.22' (OCP) or '1.35'.
 
 ## build_diagnose

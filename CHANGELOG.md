@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Two clean results on a privileged Pod that read less than they were given (G461).** `audit -f app.yaml -f cm.yaml` read only cm.yaml and exited 0; a command that reads one input now exits 2 on a second `-f` (a directory still reads every file in it). The `audit_manifests` tool with `stages` that leave out `audit` returned score 100.0 with no rule run; that run is now `verdict: undetermined` with a null score.
+
 - **kube-noob's own images now pass its own KN-B001, and a refused registry token no longer fails CI (G457).** The three Containerfiles default `BASE_IMAGE` to the digest the last release resolved instead of `:latest` (release builds still resolve the current tag), and every CI build from a Red Hat base first pulls it through `scripts/ci_pull_base.sh`, which retries four times and then fails. Two jobs failed on 2026-11-30 on `brew.registry.redhat.io ... 401 Unauthorized` alone.
 
 - **`--min-severity` changed the score and the exit code, not only what was shown (G455). This changes an exit 0 to exit 1 for a run that filtered out findings at or above `--fail-on`.** On examples/insecure-deployment.yaml the score was 51.0 unfiltered and 100.0 at `--min-severity critical`, which also exited 0 with two high findings under the default `--fail-on high`. The score is now computed over every finding, the exit code reads the withheld ones against `--fail-on`, and `summary.belowMinSeverity` says how many of each severity the view withheld (present only when it withheld any; the default `low` withholds `info` findings, which weigh nothing in the score).
