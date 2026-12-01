@@ -39,6 +39,7 @@ openssl rand -base64 32 > "$work/wrong.key"
 mkdir -p "$work/ctx/dist/seed"
 kube-noob corpus seal "$work/jira-snapshot.tgz" -o "$work/ctx/dist/seed/jira-snapshot.tgz.enc" --key-file "$work/seed.key"
 cp Containerfile.seed "$work/ctx/"
+bash scripts/ci_pull_base.sh Containerfile.seed
 docker build -q -f "$work/ctx/Containerfile.seed" -t kn-seed:ci "$work/ctx"
 kind load docker-image kn-seed:ci --name "$cluster"
 

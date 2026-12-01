@@ -8,7 +8,9 @@
 #         docker build -f Containerfile.seed --build-arg SEED=jira-snapshot.tgz.enc -t <private-registry>/kube-noob-db-jira:<date> .
 # No org.opencontainers.image.source label on purpose: GHCR links a labelled package to its repository and can make
 # it as visible as the repository.
-ARG BASE_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
+# The default is the digest the last release resolved, so a local build is reproducible and KN-B001 passes on
+# kube-noob's own image (G457). Release workflows still resolve the current tag and pass it with --build-arg.
+ARG BASE_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal@sha256:08d4c70f1baf6537a0728656cf7942d561e74a35916509d205b6519861266352
 
 FROM ${BASE_IMAGE}
 ARG SEED=jira-snapshot.tgz.enc
