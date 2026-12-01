@@ -339,7 +339,9 @@ jobs:
           work=$(mktemp -d)
           head="-----BEGIN OPEN""SSH PRIVATE KEY-----"
           printf '%s\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----\n' "$head" > "$work/id_rsa"
-          printf 'FROM registry.access.redhat.com/ubi9/ubi-minimal:latest\nCOPY id_rsa /root/.ssh/id_rsa\nRUN rm /root/.ssh/id_rsa\nUSER 1001\n' > "$work/Containerfile"
+          ubi_base=$(sed -n 's/^ARG BASE_IMAGE=//p' Containerfile.db)
+          bash scripts/ci_pull_base.sh "$ubi_base"
+          printf 'FROM %s\nCOPY id_rsa /root/.ssh/id_rsa\nRUN rm /root/.ssh/id_rsa\nUSER 1001\n' "$ubi_base" > "$work/Containerfile"
           docker build -q -t kn-planted:1 -f "$work/Containerfile" "$work"
           mkdir "$work/layout"
           docker save kn-planted:1 | tar -x -C "$work/layout"
@@ -932,7 +934,9 @@ jobs:
           grep -q "Red Hat Security Data" dist/kube-noob-db/ATTRIBUTION.md
       - name: Build both images
         run: |
+          bash scripts/ci_pull_base.sh Containerfile.db Containerfile
           docker build -f Containerfile.db -t kube-noob-db:ci .
+          bash scripts/ci_pull_base.sh Containerfile
           docker build -f Containerfile -t kube-noob:ci .
           [ "$(docker image inspect kube-noob-db:ci --format '{{.Config.User}}')" = "1001" ]
           docker run --rm --user 1001:0 kube-noob-db:ci cat /kube-noob-db/ATTRIBUTION.md > /dev/null \
@@ -1015,6 +1019,7 @@ jobs:
             || { sed 's/^/::error title=migrated dry-run::/' /tmp/migrated.out; exit 1; }
       - name: Build image and load into kind
         run: |
+          bash scripts/ci_pull_base.sh Containerfile
           docker build -f Containerfile -t kube-noob:ci .
           kind load docker-image kube-noob:ci --name kn
       - name: The image answers from a local Red Hat Jira copy (SQLite FTS5 present)
@@ -1248,6 +1253,7 @@ jobs:
           "
       - name: Build the image the Tekton Task and the GitLab template run
         run: |
+          bash scripts/ci_pull_base.sh Containerfile
           docker build -f Containerfile -t kube-noob:ci .
           docker tag kube-noob:ci "ghcr.io/kube-noob/kube-noob:$(python -c 'import re;print(re.search(r"__version__ = \"([^\"]+)\"", open("src/kube_noob/__init__.py").read()).group(1))')"
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
@@ -1359,6 +1365,7 @@ jobs:
           kubectl_version: v1.33.12
       - name: Build image and load into kind
         run: |
+          bash scripts/ci_pull_base.sh Containerfile
           docker build -f Containerfile -t kube-noob:ci .
           kind load docker-image kube-noob:ci --name kn
       - name: Serving certificate from a CA made here (openssl; the CA key never leaves the runner)
