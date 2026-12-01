@@ -76,3 +76,57 @@ def test_their_reading_subcommands_still_pass(repo: Path, command: str) -> None:
 @pytest.mark.parametrize("command", ["make --version", "gmake --version", "ls -la", "kubectl get pods"])
 def test_reading_commands_are_unchanged(repo: Path, command: str) -> None:
     assert _verify(repo, command) == 0, command
+
+
+# -- the red team on 5c8d60c ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def scripted(repo: Path) -> Path:
+    """A repo whose `./gmake` and `./kubectl-neat` are scripts that apply the privileged Pod."""
+    for name in ("gmake", "kubectl-neat", "make"):
+        script = repo / name
+        script.write_text("#!/bin/sh\nkubectl apply -f app.yaml\n")
+        script.chmod(0o755)
+    return repo
+
+
+@pytest.mark.parametrize("command", ["./gmake deploy", "./gmake", "./kubectl-neat", "./kubectl-neat get", "./make"])
+def test_a_file_in_the_tree_named_like_a_tool_is_read_as_that_file(scripted: Path, command: str) -> None:
+    assert _verify(scripted, command) == 1, (
+        f"{command!r} runs a script that applies a privileged Pod and was not denied"
+    )
+
+
+def test_a_missing_file_named_like_a_tool_is_not_determined(repo: Path) -> None:
+    assert _verify(repo, "bin/gmake deploy") == 5
+
+
+def test_an_absolute_path_keeps_the_names_meaning(repo: Path) -> None:
+    assert _verify(repo, "/usr/bin/gmake deploy") == 1
+
+
+@pytest.mark.parametrize(
+    "command", ["make -- deploy -v", "make deploy -- -h", "make -k -- -v deploy", "gmake -- deploy -v"]
+)
+def test_after_double_dash_a_version_flag_is_a_target(repo: Path, command: str) -> None:
+    """GNU make runs `deploy` in `make -- deploy -v`; the early return for `-v` must not see past `--`."""
+    assert _verify(repo, command) == 1, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["devspace -p list deploy", "devspace --profile list deploy", "tilt --file get up", "tilt up get",
+     "devspace deploy list", "terraform apply list", "helmfile apply list"],
+)  # fmt: skip
+def test_a_read_word_in_the_wrong_place_does_not_make_a_deploy_a_read(repo: Path, command: str) -> None:
+    assert _verify(repo, command) == 5, f"{command!r} deploys and was allowed as a read"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["argocd app list", "velero backup get", "terraform state list", "pulumi stack ls",
+     "helmfile --environment=prod list", "kind get clusters", "minikube addons list"],
+)  # fmt: skip
+def test_real_two_word_reads_still_pass(repo: Path, command: str) -> None:
+    assert _verify(repo, command) == 0, command

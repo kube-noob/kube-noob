@@ -998,6 +998,12 @@ def _unwrap(cmd: Command, line: Line, depth: int, read_script: ScriptReader | No
             line.opaque.append(f"the command word {_show(first.raw)} is a quoted kube command")
             return
         tool = program(first.text)
+        if (tool == "make" or _PLUGIN_BINARY.fullmatch(tool)) and "/" in first.text and not first.text.startswith("/"):
+            # A file in the working tree named like make or a kubectl plugin is that file, read below as a path to a
+            # program: `./gmake deploy` and `./kubectl-neat`, each a script running `kubectl apply`, were allowed
+            # once the name alone was mapped (G458 red team). An absolute path outside the tree keeps the name's
+            # meaning (`/usr/bin/gmake deploy` is make).
+            tool = first.text
         if tool in _WRAPPERS:
             if tool == "command" and len(cmd.words) > 1 and cmd.words[1].text in {"-v", "-V"}:
                 return  # `command -v kubectl` asks where it is
@@ -1257,11 +1263,28 @@ def _make(cmd: Command, line: Line, depth: int, read_script: ScriptReader | None
     variables: dict[str, str] = {}
     evals: list[str] = []
     i = 0
+    ended = False  # after `--` every word is a target or a variable, never an option (G458 red team)
     while i < len(words):
         w = words[i]
         t = w.text
         nxt = words[i + 1].text if i + 1 < len(words) else None
         value: str | None
+        if t == "--" and not ended:
+            ended = True
+            i += 1
+            continue
+        if ended and not _ASSIGN.match(t):
+            targets.append(t)
+            i += 1
+            continue
+        if ended:
+            k, v = t.split("=", 1)
+            variables[k.rstrip(":+?")] = v
+            if w.dynamic:
+                line.opaque.append(f"make is given the variable {_show(k)} with a value only known when the line runs")
+                return
+            i += 1
+            continue
         if t.startswith("--") and "=" in t:
             name, value = t.split("=", 1)
             took = 1
