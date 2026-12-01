@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The G457 image checks could not fail, and the seed image never refreshed its base (G460).** The KN-B001 test read `id` where findings carry `ruleId`; the build test matched only `docker build`; the pull helper read the first `ARG BASE_IMAGE` where Docker uses the last. The tests now fail on each of those mutations, `scripts/ci_pull_base.sh --resolve` resolves a digest with retries for release, db-image and the seed image, and the seed image is built from a freshly resolved base.
+
 - **kube-noob's own images now pass its own KN-B001, and a refused registry token no longer fails CI (G457).** The three Containerfiles default `BASE_IMAGE` to the digest the last release resolved instead of `:latest` (release builds still resolve the current tag), and every CI build from a Red Hat base first pulls it through `scripts/ci_pull_base.sh`, which retries four times and then fails. Two jobs failed on 2026-11-30 on `brew.registry.redhat.io ... 401 Unauthorized` alone.
 
 - **`--min-severity` changed the score and the exit code, not only what was shown (G455). This changes an exit 0 to exit 1 for a run that filtered out findings at or above `--fail-on`.** On examples/insecure-deployment.yaml the score was 51.0 unfiltered and 100.0 at `--min-severity critical`, which also exited 0 with two high findings under the default `--fail-on high`. The score is now computed over every finding, the exit code reads the withheld ones against `--fail-on`, and `summary.belowMinSeverity` says how many of each severity the view withheld (present only when it withheld any; the default `low` withholds `info` findings, which weigh nothing in the score).

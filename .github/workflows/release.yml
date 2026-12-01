@@ -155,9 +155,8 @@ jobs:
         run: |
           set -euo pipefail
           src=registry.access.redhat.com/ubi9/python-312:latest
-          d=$(docker buildx imagetools inspect "$src" --format '{{json .Manifest}}' | jq -r .digest)
-          case "$d" in sha256:*) ;; *) echo "::error::could not resolve digest for $src"; exit 1;; esac
-          echo "ref=registry.access.redhat.com/ubi9/python-312@${d}" >> "$GITHUB_OUTPUT"
+          ref=$(bash scripts/ci_pull_base.sh --resolve "$src")
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
