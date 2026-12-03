@@ -41,6 +41,11 @@ MAX_SCRIPT_BYTES = 256 * 1024
 #: (kubernetes.io/docs/reference/kubectl/quick-reference/, "alias k=kubectl"); ``kubecolor`` passes its
 #: arguments to kubectl.
 KUBE_TOOLS = frozenset({"kubectl", "oc", "helm", "kustomize", "kubecolor", "k"})
+#: Names make is installed under. Each runs the Makefile's recipes as shell lines, so each is read as make: before
+#: G458 `make deploy` was denied and `gmake deploy`, on the same Makefile, was allowed.
+MAKE_NAMES = frozenset({"make", "gmake", "bmake", "pmake", "remake", "mingw32-make"})
+#: A kubectl or oc plugin run by its own binary name, `kubectl-argo-rollouts` for `kubectl argo rollouts` (G458).
+_PLUGIN_BINARY = re.compile(r"(kubectl|oc)-([a-z][a-z0-9_]*(?:-[a-z0-9_]+)*)", re.IGNORECASE)
 _KUBE_NAME = re.compile(r"(kubectl|oc|helm|kustomize|kubecolor)[-_.]?v?\d+(?:\.\d+)*", re.IGNORECASE)
 #: A kube tool named anywhere in a word. ``k`` is left out: a single letter inside an argument is not evidence.
 MENTION = re.compile(r"(?<![\w.-])(kubectl|oc|helm|kustomize|kubecolor)(?:[-_.]?v?\d+(?:\.\d+)*)?(?:\.exe)?(?![\w-])")
@@ -199,6 +204,9 @@ DEPLOYERS: dict[str, frozenset[str]] = {
     "eksctl": frozenset({"get", "version", "info", "help", "utils"}),
     "ansible-playbook": frozenset({"--check", "--syntax-check", "--list-tasks", "--list-hosts"}),
     "kustomize-controller": frozenset(),
+    # Dev-loop tools that build and deploy to the current context, like `skaffold run` (G458).
+    "tilt": frozenset({"version", "help", "get", "describe", "logs", "dump", "doctor", "completion", "explain"}),
+    "devspace": frozenset({"version", "help", "list", "print", "analyze", "logs", "completion"}),
     # Tools that create, change or delete whole clusters. Reading subcommands pass (and `list`/`get` one level down,
     # `k3d cluster list`); the rest is not determined, by name.
     "kind": frozenset({"get", "version", "help", "export", "completion", "build"}),
@@ -326,6 +334,8 @@ def program(word: str) -> str:
     low = base.lower()
     if low in KUBE_TOOLS:
         return low
+    if low in MAKE_NAMES:
+        return "make"  # gmake, bmake, ... run the same Makefile's recipes as make (G458)
     if low in {"microk8s.kubectl", "microk8s.helm", "microk8s.helm3"}:
         return "kubectl" if low.endswith("kubectl") else "helm"
     m = _KUBE_NAME.fullmatch(base)
@@ -988,6 +998,12 @@ def _unwrap(cmd: Command, line: Line, depth: int, read_script: ScriptReader | No
             line.opaque.append(f"the command word {_show(first.raw)} is a quoted kube command")
             return
         tool = program(first.text)
+        if (tool == "make" or _PLUGIN_BINARY.fullmatch(tool)) and "/" in first.text and not first.text.startswith("/"):
+            # A file in the working tree named like make or a kubectl plugin is that file, read below as a path to a
+            # program: `./gmake deploy` and `./kubectl-neat`, each a script running `kubectl apply`, were allowed
+            # once the name alone was mapped (G458 red team). An absolute path outside the tree keeps the name's
+            # meaning (`/usr/bin/gmake deploy` is make).
+            tool = first.text
         if tool in _WRAPPERS:
             if tool == "command" and len(cmd.words) > 1 and cmd.words[1].text in {"-v", "-V"}:
                 return  # `command -v kubectl` asks where it is
@@ -1082,6 +1098,15 @@ def _unwrap(cmd: Command, line: Line, depth: int, read_script: ScriptReader | No
                     _nested(cmd.words[1].text, cmd, line, depth, read_script, "trap")
             line.commands.append(cmd)
             return
+        plugin = None if tool in KUBE_TOOLS else _PLUGIN_BINARY.fullmatch(tool)
+        if plugin:
+            # kubectl runs `kubectl foo bar` by exec'ing `kubectl-foo-bar` (dashes are word breaks, an underscore
+            # stands for a dash), so the binary run directly is the plugin: read it as kubectl would (G458).
+            host, name = plugin.group(1).lower(), plugin.group(2).lower()
+            plugin_words = [Word(n.replace("_", "-"), False, n) for n in name.split("-")]
+            cmd.words = [Word(host, False, host), *plugin_words, *cmd.words[1:]]
+            cmd.via.append(first.text)
+            continue
         if tool in {"microk8s", "k3s"} and len(cmd.words) > 1 and program(cmd.words[1].text) in KUBE_TOOLS:
             _drop(cmd, 1, tool)  # `microk8s kubectl ...`, `k3s kubectl ...` run the bundled kubectl
             continue
@@ -1238,11 +1263,28 @@ def _make(cmd: Command, line: Line, depth: int, read_script: ScriptReader | None
     variables: dict[str, str] = {}
     evals: list[str] = []
     i = 0
+    ended = False  # after `--` every word is a target or a variable, never an option (G458 red team)
     while i < len(words):
         w = words[i]
         t = w.text
         nxt = words[i + 1].text if i + 1 < len(words) else None
         value: str | None
+        if t == "--" and not ended:
+            ended = True
+            i += 1
+            continue
+        if ended and not _ASSIGN.match(t):
+            targets.append(t)
+            i += 1
+            continue
+        if ended:
+            k, v = t.split("=", 1)
+            variables[k.rstrip(":+?")] = v
+            if w.dynamic:
+                line.opaque.append(f"make is given the variable {_show(k)} with a value only known when the line runs")
+                return
+            i += 1
+            continue
         if t.startswith("--") and "=" in t:
             name, value = t.split("=", 1)
             took = 1
@@ -1255,6 +1297,8 @@ def _make(cmd: Command, line: Line, depth: int, read_script: ScriptReader | None
         elif t in {"-j", "-l", "--jobs", "--load-average"} and nxt is not None and nxt.replace(".", "").isdigit():
             i += 2
             continue
+        elif t in {"-v", "--version", "-h", "--help"}:
+            return  # make prints its version or usage and reads no Makefile (G458)
         elif t.startswith("-"):
             i += 1
             continue
