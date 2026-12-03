@@ -1773,6 +1773,13 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         _tprint(assess.render_text(out, top=a.top))
     else:
         _emit(out, fmt)
+    # An inventory its own author calls incomplete is not a clean one at any threshold, so --fail-on cannot lower
+    # this, as it cannot for an undetermined audit (G466).
+    open_ = out.get("incomplete") or []
+    for w in open_:
+        print(f"undetermined: {sanitize.one_line(w)}", file=sys.stderr)
+    if open_:
+        return 1
     if a.fail_on == "never":
         return 0
     from kube_noob.vuln.reports import SEVERITY_RANK, gating_severity

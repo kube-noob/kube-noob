@@ -892,6 +892,9 @@ def run(
         default_namespace=default_namespace,
     )
     findings.extend(vulns["findings"])
+    # A scanner report whose inventory its author calls incomplete is evidence the gate does not have: the gate is
+    # incomplete, never passed, as it is for an undetermined audit (G466).
+    failures.extend(f"the vulnerability report is undetermined: {why}" for why in vulns["incomplete"])
     if vulns["failing"]:
         failures.append(
             f"{vulns['failing']} vulnerability finding(s) at {fail_on} or above that are fixable or known exploited"
@@ -938,7 +941,7 @@ def run(
         # ... or a file that could not be read at all, which is the same missing evidence (G340). Decided HERE and
         # not in a renderer: `verdict_word`, the Markdown headline, the HTML masthead and the annotations all read
         # this key, and seven renderers taught one at a time is how the eighth was missed.
-        "incomplete": "undetermined" in coverage or bool(blocking) or bool(unread_open),
+        "incomplete": "undetermined" in coverage or bool(blocking) or bool(unread_open) or bool(vulns["incomplete"]),
         "failures": failures,
         "files": [s.uri for s in sources],
         "skipped": skipped,
@@ -1115,7 +1118,7 @@ def _vulnerabilities(
     """Scanner findings as gate findings: VEX applied, KEV marked, ranked against the manifests. A finding fails the
     gate at ``fail_on`` only when it is fixable or known exploited (an unfixable finding is reported, not blocked)."""
     if not reports:
-        return {"findings": [], "failing": 0, "summary": None}
+        return {"findings": [], "failing": 0, "summary": None, "incomplete": []}
     from kube_noob.attack_paths import Inventory as PathInventory
     from kube_noob.attack_paths import workload_reach
     from kube_noob.vuln import assess
@@ -1189,7 +1192,7 @@ def _vulnerabilities(
         # A name two different objects carry: each copy placed with its own images and rights (G273).
         "ambiguous": list(out["ranking"].get("ambiguous") or []),
     }
-    return {"findings": findings, "failing": failing, "summary": summary}
+    return {"findings": findings, "failing": failing, "summary": summary, "incomplete": out.get("incomplete") or []}
 
 
 # -- output formats ----------------------------------------------------------------------------------------------
