@@ -228,7 +228,13 @@ class AuditIn(ManifestsIn):
     min_severity: Literal["info", "low", "medium", "high", "critical"] = Field(
         "low", description="Hide findings below this severity."
     )
-    stages: list[StageName] = Field(default_factory=lambda: list(ALL_STAGE_NAMES))
+    stages: list[StageName] = Field(
+        default_factory=lambda: list(ALL_STAGE_NAMES),
+        description=(
+            "Stages to run. Without `audit` no audit rule runs, and the result is `verdict: undetermined` with a "
+            "null score rather than a clean 100."
+        ),
+    )
     partial_bundle: bool = Field(
         False,
         description="Set when these documents are only part of a namespace (one file, a diff, staged changes). "
@@ -287,6 +293,13 @@ class VerifyReceiptIn(_In):
 
 class FixIn(ManifestsIn):
     harden: bool = Field(True, description="Apply securityContext hardening (restricted profile).")
+    partial_bundle: bool = Field(
+        False,
+        description=(
+            "The manifests are part of a namespace, not all of it: score the result the way `audit` scores one "
+            "file, without the rules that fire on an absent object (no NetworkPolicy, no PodDisruptionBudget)."
+        ),
+    )
 
 
 class ProtocolIn(_In):
@@ -1418,6 +1431,8 @@ class Toolkit:
             cni=p.cni,
             allowed_registries=self._allowed_registries(),
         )
+        if Stage.AUDIT not in stages:
+            r.audit_not_requested = tuple(s.value for s in sorted(stages, key=lambda s: s.value))
         excepted: list[dict[str, Any]] = []
         review = exc.review(p.exceptions) if p.exceptions else None
         kept: list[Any] = []
@@ -1606,7 +1621,9 @@ class Toolkit:
         refuse_if_not_manifests(p.manifests)
         k8s = k8s_version_for(p.platform, p.version)
         res = fix_manifests(p.manifests, platform=p.platform, k8s_version=k8s, harden=p.harden)
-        after = analyze(res.yaml(), p.platform, p.version)
+        # Scored the way `audit` scores the same input: `fix -f FILE` reported 59.0 for a file `audit -f` then
+        # scored 63.0, because only audit knew one file is part of a namespace (G459).
+        after = analyze(res.yaml(), p.platform, p.version, partial_bundle=p.partial_bundle)
         return {
             "manifests": res.yaml(),
             "changes": [c.as_dict() for c in res.changes],

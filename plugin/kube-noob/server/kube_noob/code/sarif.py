@@ -185,6 +185,11 @@ class SarifReport:
     excluded: list[dict[str, Any]]
     quality: list[CodeFinding]
     notes: list[str]
+    #: Why these results are not the whole assessment, one line per run and reason: a run that says it did not
+    #: finish, an invocation that does not say whether it did, results the tool left undecided (`kind` review or
+    #: open, or a kind SARIF does not define), and failing results with no file location. Empty when the results
+    #: can be read as everything the tools found (G465).
+    incomplete: list[str] = field(default_factory=list)
 
 
 # -- reading ---------------------------------------------------------------------------------------------------------
@@ -399,6 +404,40 @@ def _fingerprint(result: dict[str, Any], tool: str, rule_id: str, loc: Location,
     return "kube-noob:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+#: Result kinds that say the tool decided and nothing failed. `fail` is a finding; every other kind -- `review`,
+#: `open`, or one SARIF 2.1.0 does not define -- is a result the tool did not decide, and is not a pass (G465).
+_DECIDED_KINDS = frozenset({"pass", "notApplicable", "informational"})
+
+
+def _run_failed(run: dict[str, Any], tool: str) -> str:
+    """Why a run's invocations say it did not finish, or "" when none does.
+
+    SARIF makes `invocations` optional and most tools omit it, so a run with none is read as its results say.
+    Where an invocation IS present, `executionSuccessful` is required by the format: false says the tool stopped,
+    and anything other than true or false is a shape this reader does not recognise, which is never read as
+    success.
+    """
+    for inv in (_dict(i) for i in _list(run.get("invocations"))):
+        ok = inv.get("executionSuccessful")
+        if ok is True:
+            continue
+        code = _int(inv.get("exitCode"))
+        errors = [
+            _s(_dict(n.get("message")).get("text"), 200)
+            for n in (_dict(x) for x in _list(inv.get("toolExecutionNotifications")))
+            if _s(n.get("level"), 20) == "error"
+        ]
+        said = "says it did not finish" if ok is False else "does not say whether it finished (executionSuccessful)"
+        detail = "".join(
+            [f", exit code {code}" if code is not None else "", f": {errors[0]}" if errors and errors[0] else ""]
+        )
+        return (
+            f"{tool}: the run {said}{detail}, so its results are not everything the tool would have found and finding "
+            "nothing in them is not a pass"
+        )
+    return ""
+
+
 def parse(
     data: str | bytes,
     where: str = "SARIF",
@@ -435,15 +474,21 @@ def parse(
         results = _list(run.get("results"))
         if len(results) > MAX_RESULTS:
             raise SarifError(f"{where}: more than {MAX_RESULTS} results in a run of {tool}")
+        if failed := _run_failed(run, tool):
+            out.incomplete.append(failed)
         unplaced = 0
         unresolved = 0
+        undecided = 0
         for raw_result in results:
             result = _dict(raw_result)
             rule = _dict(_rule_for(result, lists, by_id))
             rule_id = _s(result.get("ruleId") or _dict(result.get("rule")).get("id") or rule.get("id"), 200)
+            kind = _s(result.get("kind"), 30) or "fail"
+            if kind != "fail" and kind not in _DECIDED_KINDS:
+                undecided += 1
             loc = _location(result, run, bases, root_list)
             if loc is None:
-                unplaced += 1
+                unplaced += int(kind == "fail")
                 continue
             if not loc.resolved:
                 unresolved += 1
@@ -476,7 +521,6 @@ def parse(
                 tags=tuple(tags[:20]),
                 sources=[{"tool": tool, "ruleId": rule_id, "severity": sev}],
             )
-            kind = _s(result.get("kind"), 30) or "fail"
             suppressed = _suppressed(result)
             baseline = _s(result.get("baselineState"), 20)
             reason = ""
@@ -495,7 +539,14 @@ def parse(
             else:
                 out.quality.append(finding)
         if unplaced:
-            out.notes.append(f"{tool}: {unplaced} results without a file location are not read")
+            # A failing result the reader could not place is a finding it did not read: not a note beside a clean
+            # report (G465).
+            out.incomplete.append(f"{tool}: {unplaced} failing results without a file location were not read")
+        if undecided:
+            out.incomplete.append(
+                f"{tool}: {undecided} results the tool left undecided (kind review, open or one SARIF does not "
+                "define), which are neither findings nor passes"
+            )
         if unresolved:
             out.notes.append(
                 f"{tool}: {unresolved} results name files outside the source root; pass --source-root with the "

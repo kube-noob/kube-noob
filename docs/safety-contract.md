@@ -310,6 +310,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_VisibleStream.workflow_command` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_VisibleStream.write` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_alerts` calls `sanitize.result`
+- `kube_noob/cli.py` `_code_cmd` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_dispatch` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_error_line` calls `sanitize.clean`
 - `kube_noob/cli.py` `_memory` calls `sanitize.defuse_workflow_commands`
@@ -360,6 +361,7 @@ Where it is applied (found in the code):
 - `kube_noob/memory/model.py` `Command._one_clean_line` calls `sanitize.has_invisible`
 - `kube_noob/memory/replay.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/ingest.py` `Bundle.skip` calls `sanitize.visible`
+- `kube_noob/mustgather/ingest.py` `_from_tar` calls `sanitize.visible`
 - `kube_noob/mustgather/ingest.py` `_meta` calls `sanitize.visible`
 - `kube_noob/mustgather/ingest.py` `_visit` calls `sanitize.has_invisible`
 - `kube_noob/mustgather/report.py` `case_draft` calls `sanitize.visible_lines`
