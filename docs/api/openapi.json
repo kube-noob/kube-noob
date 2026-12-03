@@ -120,6 +120,7 @@
       "type": "string"
      },
      "stages": {
+      "description": "Stages to run. Without `audit` no audit rule runs, and the result is `verdict: undetermined` with a null score rather than a clean 100.",
       "items": {
        "enum": [
         "validate",
