@@ -909,6 +909,9 @@ def run(
         )
         failures.append(f"{code['failing']} code finding(s) at {fail_on} or above {where}")
     failures.extend(code["errors"])
+    # A scan that says it did not finish, or left results undecided, is evidence the gate does not have: the gate
+    # is incomplete, never passed, as it is for an undetermined audit (G465).
+    failures.extend(f"the code scan is undetermined: {why}" for why in code["incomplete"])
     order = {s: i for i, s in enumerate(SEVERITIES)}
     findings.sort(key=lambda r: (-order[r["severity"]], r["uri"], r.get("line") or 0, r["ruleId"]))
     counts = {s: sum(1 for r in findings if r["severity"] == s) for s in reversed(SEVERITIES)}
@@ -938,7 +941,7 @@ def run(
         # ... or a file that could not be read at all, which is the same missing evidence (G340). Decided HERE and
         # not in a renderer: `verdict_word`, the Markdown headline, the HTML masthead and the annotations all read
         # this key, and seven renderers taught one at a time is how the eighth was missed.
-        "incomplete": "undetermined" in coverage or bool(blocking) or bool(unread_open),
+        "incomplete": "undetermined" in coverage or bool(blocking) or bool(unread_open) or bool(code["incomplete"]),
         "failures": failures,
         "files": [s.uri for s in sources],
         "skipped": skipped,
@@ -1022,7 +1025,7 @@ def _code_findings(
     known fails closed: a path outside the source root, a path that is no file of the repository, or a Containerfile
     that could not be read as a build."""
     if not reports:
-        return {"findings": [], "failing": 0, "errors": [], "summary": None}
+        return {"findings": [], "failing": 0, "errors": [], "summary": None, "incomplete": []}
     from kube_noob.code import sarif, ship
 
     errors: list[str] = []
@@ -1096,7 +1099,8 @@ def _code_findings(
         "shippingUnknown": unknown_count if given else None,
         "notes": list(dict.fromkeys(n for r in parsed for n in r.notes))[:20],
     }
-    return {"findings": findings, "failing": failing, "errors": errors, "summary": summary}
+    incomplete = list(dict.fromkeys(n for r in parsed for n in r.incomplete))
+    return {"findings": findings, "failing": failing, "errors": errors, "summary": summary, "incomplete": incomplete}
 
 
 _VULN_SEVERITY = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "negligible": "info"}

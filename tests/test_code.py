@@ -215,7 +215,7 @@ def test_paths_bases_and_traversal() -> None:
     assert ("x/z.py", True) in paths, "a base that names itself stops"
     assert ("../../etc/passwd", False) in paths and ("/elsewhere/q.py", False) in paths
     assert ("https://example.com/x.py", False) in paths and ("a b.py", True) in paths
-    assert any("without a file location" in n for n in rep.notes)
+    assert any("without a file location" in n for n in rep.incomplete)
 
 
 def test_hostile_sarif(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1878,7 +1878,10 @@ def _code_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     why = assess.failing(out, a.fail_on)
     for w in why:
         print(f"fail: {w}", file=sys.stderr)
-    return 1 if why else 0
+    open_ = assess.undetermined(out)
+    for w in open_:
+        print(f"undetermined: {sanitize.one_line(w)}", file=sys.stderr)
+    return 1 if why or open_ else 0
 
 
 def _admission_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
