@@ -64,6 +64,8 @@ _OLM_OBJECT = re.compile(
     r"(?:clusterserviceversions|subscriptions|installplans|operatorgroups)(?:\.(?:ya?ml|json)|/[^/]+\.(?:ya?ml|json))\Z"
 )
 MAX_SKIPPED_PATHS = 20_000
+#: Duplicated archive paths named in the refusal; the rest are counted (G462).
+MAX_DUPLICATES_SHOWN = 10
 
 
 def secret_like(path: str) -> bool:
@@ -287,6 +289,11 @@ def _from_tar(path: Path, bundle: Bundle) -> None:
     except (tarfile.TarError, OSError, EOFError) as exc:
         raise MustGatherError(f"{path.name}: not a tar archive ({type(exc).__name__})") from exc
     metas: list[tuple[str, bytes]] = []
+    # A tar keeps every copy of a name; a reader that keeps the last hides the first. A pool reported paused in the
+    # first copy vanished from the report when a benign second copy followed (G462). Names are compared after
+    # `_clean`, so `a/./b.yaml` and `a/b.yaml` are one path, and a link counts as a copy too.
+    seen: set[str] = set()
+    twice: list[str] = []
     with tf:
         try:
             for member in tf:
@@ -295,6 +302,11 @@ def _from_tar(path: Path, bundle: Bundle) -> None:
                     continue
                 if member.isdir():
                     continue
+                if name in seen:
+                    if name not in twice:
+                        twice.append(name)
+                    continue
+                seen.add(name)
                 if member.issym() or member.islnk():
                     bundle.skip("link (never followed)", name)
                     bundle.listed += 1
@@ -317,6 +329,17 @@ def _from_tar(path: Path, bundle: Bundle) -> None:
             if isinstance(exc, MustGatherError):
                 raise
             raise MustGatherError(f"{path.name}: the archive is damaged ({type(exc).__name__}: {exc})"[:300]) from exc
+    if twice:
+        # The end of a path names the object; a must-gather's image directory alone runs past 100 characters.
+        tail = [sanitize.visible(n, replacement="?") for n in twice[:MAX_DUPLICATES_SHOWN]]
+        shown = ", ".join(n if len(n) <= 120 else "..." + n[-117:] for n in tail)
+        more = f" and {len(twice) - MAX_DUPLICATES_SHOWN} more" if len(twice) > MAX_DUPLICATES_SHOWN else ""
+        raise MustGatherError(
+            f"{path.name}: {len(twice)} {'paths appear' if len(twice) != 1 else 'path appears'} more than once "
+            "in the archive "
+            f"({shown}{more}). A tar keeps every copy and kube-noob cannot tell which one the collector meant, so it "
+            "reads none of them; collect the must-gather again"
+        )
     for name, data in metas:
         _meta(bundle, name, data)
 
