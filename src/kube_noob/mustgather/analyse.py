@@ -187,6 +187,9 @@ class Analysis:
     coverage: dict[str, dict[str, Any]] = field(default_factory=dict)
     unparsed: list[dict[str, str]] = field(default_factory=list)
     signals: list[Signal] = field(default_factory=list)
+    #: Objects collected more than once with different content, one row each: `object`, `analyser`, and every
+    #: `path` it was read from in path order. Each copy was analysed; which one is current is not known (G288).
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
 
     def counts(self) -> dict[str, int]:
         c = Counter(f.severity for f in self.findings)
@@ -208,7 +211,8 @@ class Analysis:
             "analysersExpected": len(ANALYSERS),
             "notCollected": missing,
             "unreadableFiles": len(self.unparsed),
-            "complete": not missing and not self.unparsed,
+            **({"conflictingObjects": len(self.conflicts)} if self.conflicts else {}),
+            "complete": not missing and not self.unparsed and not self.conflicts,
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -219,6 +223,7 @@ class Analysis:
             "findings": [f.as_dict() for f in self.findings],
             "coverage": [{"analyser": a, **self.coverage[a]} for a in ANALYSERS if a in self.coverage],
             "unparsed": self.unparsed,
+            "conflicts": self.conflicts,
             "signals": [s.as_dict() for s in self.signals],
         }
 
@@ -424,10 +429,50 @@ def _route(path: str) -> tuple[str, str, str] | None:
     return (*hit, ns) if hit else None
 
 
-def _collect(bundle: Bundle, loader: _Loader) -> tuple[dict[str, dict[tuple[str, str], _Obj]], Counter[str]]:
-    """Objects per analyser bucket, keyed (namespace, name); the first file (in path order) wins when several
-    gather images collected the same object."""
+#: Fields that change on every read of an unchanged object, so two collections of it differ there and nowhere else.
+_PER_READ_METADATA = ("resourceVersion", "managedFields")
+_PER_READ_CONDITION = ("lastHeartbeatTime", "lastProbeTime")
+
+#: At most this many differing copies of one object are kept and analysed; the conflict row still names every path.
+MAX_COPIES = 8
+
+
+def _comparable(doc: dict[str, Any]) -> Any:
+    """The object without what every read changes: `metadata.resourceVersion` and `managedFields`, and the heartbeat
+    and probe times of each status condition. Two copies equal here are one object read twice (G288)."""
+    meta = {k: v for k, v in _d(doc.get("metadata")).items() if k not in _PER_READ_METADATA}
+    status = _d(doc.get("status"))
+    if isinstance(status.get("conditions"), list):
+        status = {
+            **status,
+            "conditions": [
+                {k: v for k, v in c.items() if k not in _PER_READ_CONDITION} if isinstance(c, dict) else c
+                for c in status["conditions"]
+            ],
+        }
+    return {**doc, "metadata": meta, **({"status": status} if "status" in doc else {})}
+
+
+@dataclass
+class _Collected:
+    objects: dict[str, dict[tuple[str, str], _Obj]]
+    files: Counter[str]
+    #: Per bucket and key: the copies that differ from the first one, in path order.
+    others: dict[str, dict[tuple[str, str], list[_Obj]]]
+    conflicts: list[dict[str, Any]]
+
+
+def _collect(bundle: Bundle, loader: _Loader) -> _Collected:
+    """Objects per analyser bucket, keyed (namespace, name).
+
+    Several gather images can collect the same object. A copy equal to the first one (`_comparable`) is the same
+    object read twice and adds nothing. A copy that DIFFERS was dropped before G288, so which state the report
+    showed was decided by the images' names: a Node Ready in one directory and NotReady in the next was reported
+    Ready. Every differing copy is now kept under `others` for the analysers, and the object is a conflict.
+    """
     objects: dict[str, dict[tuple[str, str], _Obj]] = {}
+    others: dict[str, dict[tuple[str, str], list[_Obj]]] = {}
+    paths: dict[tuple[str, tuple[str, str]], tuple[str, list[str]]] = {}
     files: Counter[str] = Counter()
     for path in sorted(bundle.files):
         routed = _route(path)
@@ -445,7 +490,24 @@ def _collect(bundle: Bundle, loader: _Loader) -> tuple[dict[str, dict[tuple[str,
                 key = (ns if isinstance(ns, str) else path_ns, name)
                 if key not in store:
                     store[key] = _Obj(path, obj)
-    return objects, files
+                    paths[(bucket, key)] = (kind, [path])
+                    continue
+                seen = [store[key], *others.get(bucket, {}).get(key, [])]
+                if any(_comparable(o.doc) == _comparable(obj) for o in seen):
+                    continue
+                listed = paths[(bucket, key)][1]
+                if path not in listed:
+                    listed.append(path)
+                if len(seen) < MAX_COPIES:
+                    others.setdefault(bucket, {}).setdefault(key, []).append(_Obj(path, obj))
+    conflicts = []
+    for (bucket, (ns, name)), (kind, where) in sorted(paths.items()):
+        if (ns, name) in others.get(bucket, {}):
+            shown = f"{_text(ns, 63)}/" if ns else ""
+            conflicts.append(
+                {"object": f"{kind}/{shown}{_text(name, 253)}", "analyser": bucket, "paths": where[: MAX_COPIES * 4]}
+            )
+    return _Collected(objects, files, others, conflicts)
 
 
 def _logs(bundle: Bundle) -> dict[tuple[str, str, str], list[str]]:
@@ -1153,11 +1215,54 @@ def _etcd(bundle: Bundle, logs: dict[tuple[str, str, str], list[str]], out: list
 # ------------------------------------------------------------------------------------------------------- main ----
 
 
+def _other_copies(
+    others: dict[str, dict[tuple[str, str], list[_Obj]]],
+    bundle: Bundle,
+    logs: dict[tuple[str, str, str], list[str]],
+    updating: bool,
+    found: list[Finding],
+) -> list[Finding]:
+    """The findings of every differing copy that the first copies did not already raise (G288).
+
+    Each analyser runs once per layer of copies (the second copy of every object, then the third...) with a cluster
+    record of its own that is thrown away: the first copy in path order still sets the version, platform and
+    counts, so a second ClusterVersion cannot change what the report says the cluster runs. A finding equal on
+    analyser, severity, object, title and reason to one already raised is the same finding, and is not repeated.
+    """
+    run: dict[str, Any] = {
+        "clusterversion": lambda o, out: _clusterversion(o, out, {}),
+        "clusteroperators": lambda o, out: _clusteroperators(o, out, {}, updating),
+        "nodes": lambda o, out: _nodes(o, out, {}),
+        "machineconfigpools": _machineconfigpools,
+        "olm": lambda o, out: _olm(o, out, {}),
+        "pods": lambda o, out: _pods(o, out, bundle, logs),
+        "events": _events,
+    }
+    have = {(f.analyser, f.severity, f.object, f.title, f.reason) for f in found}
+    extra: list[Finding] = []
+    for bucket, copies in sorted(others.items()):
+        analyser = run.get(bucket)
+        if analyser is None:
+            continue
+        depth = max(len(v) for v in copies.values())
+        for layer in range(depth):
+            objs = {key: v[layer] for key, v in copies.items() if layer < len(v)}
+            out: list[Finding] = []
+            analyser(objs, out)
+            for f in out:
+                ident = (f.analyser, f.severity, f.object, f.title, f.reason)
+                if ident not in have:
+                    have.add(ident)
+                    extra.append(f)
+    return extra
+
+
 def analyse(bundle: Bundle) -> Analysis:
     """Run every analyser over a bundle opened by ``ingest.open_bundle``. Deterministic: the same bundle gives the
     same findings in the same order."""
     loader = _Loader(bundle)
-    objects, files = _collect(bundle, loader)
+    collected = _collect(bundle, loader)
+    objects, files = collected.objects, collected.files
     logs = _logs(bundle)
     cluster: dict[str, Any] = {}
     raw: list[Finding] = []
@@ -1171,8 +1276,9 @@ def analyse(bundle: Bundle) -> Analysis:
     _events(objects.get("events", {}), raw)
     etcd_logs = _etcd(bundle, logs, raw)
     files["etcd"] = etcd_logs
+    raw += _other_copies(collected.others, bundle, logs, updating, raw)
 
-    analysis = Analysis(cluster=cluster, unparsed=loader.unparsed)
+    analysis = Analysis(cluster=cluster, unparsed=loader.unparsed, conflicts=collected.conflicts)
     per: Counter[str] = Counter()
     dropped: Counter[str] = Counter()
     for f in sorted(raw, key=Finding.key):
@@ -1248,6 +1354,13 @@ def render_text(analysis: Analysis) -> str:
         lines.append("not collected: " + ", ".join(missing))
     for u in analysis.unparsed[:5]:
         lines.append(f"not read: {u['path']} ({u['reason']})")
+    for row in analysis.conflicts[:5]:
+        lines.append(
+            f"conflict: {row['object']} was collected {len(row['paths'])} times with different content "
+            f"({', '.join(row['paths'][:3])}); every copy was analysed and which is current is not known"
+        )
+    if len(analysis.conflicts) > 5:
+        lines.append(f"conflict: and {len(analysis.conflicts) - 5} more objects")
     if len(analysis.unparsed) > 5:
         lines.append(f"not read: and {len(analysis.unparsed) - 5} more")
     c = analysis.completeness()

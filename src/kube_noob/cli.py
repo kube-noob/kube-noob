@@ -4167,9 +4167,11 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         # file, a clarification, and a refused input. 5 means the run itself is not trustworthy enough to act on.
         if getattr(a, "require_complete", False) and not analysis.completeness()["complete"]:
             c = analysis.completeness()
+            conflicting = c.get("conflictingObjects", 0)
             print(
                 f"refusing a clean verdict: {c['analysersRead']} of {c['analysersExpected']} analysers had data and "
-                f"{c['unreadableFiles']} file(s) could not be read",
+                f"{c['unreadableFiles']} file(s) could not be read"
+                + (f", and {conflicting} object(s) were collected twice in conflict" if conflicting else ""),
                 file=sys.stderr,
             )
             return 5

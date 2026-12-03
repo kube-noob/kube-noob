@@ -150,6 +150,7 @@ def build(
         "nextSteps": steps,
         "coverage": a["coverage"],
         "unparsed": a["unparsed"],
+        "conflicts": a["conflicts"],
         "skipped": bundle.as_dict()["skipped"],
         "signals": a["signals"],
         "knowledge": knowledge,
@@ -321,6 +322,11 @@ def markdown(r: dict[str, Any]) -> str:
         lines.append(f"| {cov['analyser']} | {cov['files']} | {cov['objects']} | {cov['findings']} | {_md(note)} |")
     extra = [f"- Skipped {s['count']}: {_md(s['reason'])}" for s in r["skipped"]]
     extra += [f"- Not read: `{_md(u['path'])}` ({_md(u['reason'])})" for u in r["unparsed"][:20]]
+    extra += [
+        f"- Collected {len(c['paths'])} times with different content, every copy analysed: `{_md(c['object'])}` "
+        f"({', '.join(f'`{_md(p)}`' for p in c['paths'][:3])})"
+        for c in r.get("conflicts", [])[:20]
+    ]
     if extra:
         lines += ["", *extra]
     if r["signals"]:
