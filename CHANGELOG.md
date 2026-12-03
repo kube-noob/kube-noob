@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **CI: the admission scaling test no longer fails on one noisy sample (G463).** It compares the fastest of three runs at each size, after a 0.09 s sample on a shared runner failed a dependency bump that changed no code.
+
 - **A must-gather archive that carries the same path twice is refused (G462).** The last copy used to replace the first silently, so a MachineConfigPool shown paused in the first copy disappeared from the report when a benign copy followed. `must-gather analyze` (and every reader of a must-gather) now exits 2 and names the duplicated paths.
 
 - **Two clean results on a privileged Pod that read less than they were given (G461).** `audit -f app.yaml -f cm.yaml` read only cm.yaml and exited 0; a command that reads one input now exits 2 on a second `-f` (a directory still reads every file in it). The `audit_manifests` tool with `stages` that leave out `audit` returned score 100.0 with no rule run; that run is now `verdict: undetermined` with a null score.
