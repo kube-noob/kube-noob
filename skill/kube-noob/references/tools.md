@@ -132,6 +132,7 @@ Apply safe mechanical fixes. Migrates removed APIs, fixes wrong API groups, hard
 
 - `harden` (boolean): Apply securityContext hardening (restricted profile).
 - `manifests`* (string): One or more YAML documents (Kubernetes/OpenShift objects).
+- `partial_bundle` (boolean): The manifests are part of a namespace, not all of it: score the result the way `audit` scores one file, without the rules that fire on an absent object (no NetworkPolicy, no PodDisruptionBudget).
 - `platform` (string): Target platform.
 - `version` (null/string): Platform version, e.g. '4.22' (OCP) or '1.35'.
 

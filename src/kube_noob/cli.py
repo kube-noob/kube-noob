@@ -3811,7 +3811,15 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         from kube_noob.audit.fixer import FixRefused
 
         try:
-            res = kit.fix(tk.FixIn(manifests=text, platform=platform, version=a.pversion, harden=not a.no_harden))
+            res = kit.fix(
+                tk.FixIn(
+                    manifests=text,
+                    platform=platform,
+                    version=a.pversion,
+                    harden=not a.no_harden,
+                    partial_bundle=_partial_input(a),
+                )
+            )
         except FixRefused as exc:
             # Nothing written and nothing printed as output: a file the API server refuses (a key twice) is not
             # one to rewrite last-wins, and a wrapper that merged or lost an `items` occurrence is not one to

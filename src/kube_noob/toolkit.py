@@ -293,6 +293,13 @@ class VerifyReceiptIn(_In):
 
 class FixIn(ManifestsIn):
     harden: bool = Field(True, description="Apply securityContext hardening (restricted profile).")
+    partial_bundle: bool = Field(
+        False,
+        description=(
+            "The manifests are part of a namespace, not all of it: score the result the way `audit` scores one "
+            "file, without the rules that fire on an absent object (no NetworkPolicy, no PodDisruptionBudget)."
+        ),
+    )
 
 
 class ProtocolIn(_In):
@@ -1614,7 +1621,9 @@ class Toolkit:
         refuse_if_not_manifests(p.manifests)
         k8s = k8s_version_for(p.platform, p.version)
         res = fix_manifests(p.manifests, platform=p.platform, k8s_version=k8s, harden=p.harden)
-        after = analyze(res.yaml(), p.platform, p.version)
+        # Scored the way `audit` scores the same input: `fix -f FILE` reported 59.0 for a file `audit -f` then
+        # scored 63.0, because only audit knew one file is part of a namespace (G459).
+        after = analyze(res.yaml(), p.platform, p.version, partial_bundle=p.partial_bundle)
         return {
             "manifests": res.yaml(),
             "changes": [c.as_dict() for c in res.changes],
