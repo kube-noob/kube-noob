@@ -1001,6 +1001,21 @@ def _entry(out: _Read, cmd: shell.Command, tool: str, cls: str) -> str:
     return "«" + shown.replace("«", "‹").replace("»", "›") + "»"
 
 
+_READ_VERBS = frozenset({"list", "ls", "get", "describe", "status", "show", "version", "info"})
+#: The nouns under which a deployer's second word may be a read verb. A tool not listed has none.
+_READ_PARENTS: dict[str, frozenset[str]] = {
+    "argocd": frozenset({"app", "appset", "cluster", "proj", "repo", "repocreds", "account", "cert", "gpg"}),
+    "velero": frozenset({"backup", "restore", "schedule", "plugin", "backup-location", "snapshot-location", "repo"}),
+    "k3d": frozenset({"cluster", "node", "registry"}),
+    "minikube": frozenset({"profile", "addons", "service", "node"}),
+    "pulumi": frozenset({"stack", "config", "plugin"}),
+    "terraform": frozenset({"state", "workspace"}),
+    "tofu": frozenset({"state", "workspace"}),
+    "kapp": frozenset({"app"}),
+    "crossplane": frozenset({"beta"}),
+}
+
+
 def _deployer(
     cmd: shell.Command,
     tool: str,
@@ -1016,10 +1031,16 @@ def _deployer(
     positional = [a for a in args if not a.startswith("-")]
     sub = positional[0] if positional else ""
     second = positional[1] if len(positional) > 1 else ""
-    if (
+    # A flag before the subcommand may take the next word as its value, so the word read as the subcommand may be
+    # that value: `devspace -p list deploy` deploys with profile `list` (G458 red team). Only `--flag=value` is safe.
+    before = args[: args.index(sub)] if sub in args else args
+    ambiguous = any(a.startswith("-") and "=" not in a for a in before)
+    if not ambiguous and (
         sub in shell.DEPLOYERS[tool]
         or (tool == "ansible-playbook" and set(args) & shell.DEPLOYERS[tool])
-        or second in {"list", "ls", "get", "describe", "status", "show", "version", "info"}
+        # `argocd app list`, `velero backup get`: a read verb under a noun this tool has. Any first word used to do,
+        # so `tilt up get` and `terraform apply list` passed as reads (G458 red team).
+        or (sub in _READ_PARENTS.get(tool, frozenset()) and second in _READ_VERBS)
     ):
         _entry(out, cmd, tool, "read-only")
         return
