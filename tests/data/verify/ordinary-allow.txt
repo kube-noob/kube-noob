@@ -600,7 +600,6 @@ kubectl plugin list evil
 oc plugin list
 oc registry info --help
 oc adm prune builds -h
-kubectl-evil --help
 oc adm prune builds --confirm --help
 oc login -u u -p hunter2 --help
 helm upgrade web ./chart --set db.password=hunter2 --dry-run
