@@ -82,9 +82,8 @@ jobs:
         run: |
           set -euo pipefail
           src=registry.access.redhat.com/ubi9/ubi-minimal:latest
-          d=$(docker buildx imagetools inspect "$src" --format '{{json .Manifest}}' | jq -r .digest)
-          case "$d" in sha256:*) ;; *) echo "::error::could not resolve digest for $src"; exit 1;; esac
-          echo "ref=registry.access.redhat.com/ubi9/ubi-minimal@${d}" >> "$GITHUB_OUTPUT"
+          ref=$(bash scripts/ci_pull_base.sh --resolve "$src")
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
           echo "built=$(jq -r .builtAt bundle.json)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -165,9 +164,8 @@ jobs:
         run: |
           set -euo pipefail
           src=registry.access.redhat.com/ubi9/ubi-minimal:latest
-          d=$(docker buildx imagetools inspect "$src" --format '{{json .Manifest}}' | jq -r .digest)
-          case "$d" in sha256:*) ;; *) echo "::error::could not resolve digest for $src"; exit 1;; esac
-          echo "ref=registry.access.redhat.com/ubi9/ubi-minimal@${d}" >> "$GITHUB_OUTPUT"
+          ref=$(bash scripts/ci_pull_base.sh --resolve "$src")
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
           built=$(jq -r .builtAt bundle.json)
           echo "built=${built}" >> "$GITHUB_OUTPUT"
           echo "day=$(echo "$built" | cut -c1-10)" >> "$GITHUB_OUTPUT"

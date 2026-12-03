@@ -205,3 +205,58 @@ def test_cli_json(mg: object, capsys: pytest.CaptureFixture[str]) -> None:
     out = json.loads(capsys.readouterr().out)
     assert out["kind"] == "tar" and out["gatherRoots"][0]["version"] == "openshift/must-gather 4.20.3"
     assert {s["reason"] for s in out["skipped"]} == {"Secret data (never read)", "nested archive (not opened)"}
+
+
+# -- G462: a path the archive carries twice -------------------------------------------------------------------------
+
+POOL = "mg/img/cluster-scoped-resources/machineconfiguration.openshift.io/machineconfigpools/worker.yaml"
+_POOL_HEAD = b"apiVersion: machineconfiguration.openshift.io/v1\nkind: MachineConfigPool\nmetadata: {name: worker}\n"
+PAUSED = _POOL_HEAD + b"spec: {paused: true}\n"
+RUNNING = _POOL_HEAD + b"spec: {paused: false}\n"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(PAUSED, RUNNING), (RUNNING, PAUSED), (PAUSED, PAUSED)],
+    ids=["paused-then-running", "running-then-paused", "identical"],
+)
+def test_a_path_carried_twice_refuses_the_archive(tmp_path: Path, first: bytes, second: bytes) -> None:
+    """A tar keeps every copy of a name, and a reader that takes the last one hides the first: a pool reported
+    paused in the first copy vanished from the report when a benign copy followed (G462). Even identical copies
+    are refused, because the reader cannot know which copy the collector meant."""
+    path = _tar(tmp_path / "dup.tgz", [(_file(GOOD), b"kind: Node\n"), (_file(POOL), first), (_file(POOL), second)])
+    with pytest.raises(ingest.MustGatherError, match="more than once") as exc:
+        ingest.open_bundle(path)
+    assert "machineconfigpools/worker.yaml" in str(exc.value) and "1 path appears" in str(exc.value)
+    assert main(["must-gather", "analyze", str(path)]) == 2
+
+
+def test_two_spellings_of_one_path_are_the_same_path(tmp_path: Path) -> None:
+    dotted = POOL.replace("/machineconfigpools/", "/./machineconfigpools/")
+    path = _tar(tmp_path / "dup.tgz", [(_file(POOL), PAUSED), (_file(dotted), RUNNING)])
+    with pytest.raises(ingest.MustGatherError, match="more than once"):
+        ingest.open_bundle(path)
+
+
+def test_a_link_beside_a_file_of_the_same_name_is_refused(tmp_path: Path) -> None:
+    sym = _file(POOL)
+    sym.type, sym.linkname = tarfile.SYMTYPE, "/etc/shadow"
+    path = _tar(tmp_path / "dup.tgz", [(_file(POOL), PAUSED), (sym, None)])
+    with pytest.raises(ingest.MustGatherError, match="more than once"):
+        ingest.open_bundle(path)
+
+
+def test_every_duplicated_path_is_named_up_to_a_limit(tmp_path: Path) -> None:
+    members = []
+    for i in range(30):
+        name = f"mg/img/namespaces/ns/core/pods/p{i}.yaml"
+        members += [(_file(name), b"kind: Pod\n"), (_file(name), b"kind: Pod\n")]
+    path = _tar(tmp_path / "dup.tgz", members)
+    with pytest.raises(ingest.MustGatherError, match="30 paths") as exc:
+        ingest.open_bundle(path)
+    assert "p0.yaml" in str(exc.value) and "and 20 more" in str(exc.value)
+
+
+def test_a_single_copy_of_each_path_still_reads(tmp_path: Path) -> None:
+    path = _tar(tmp_path / "ok.tgz", [(_file(GOOD), b"kind: Node\n"), (_file(POOL), PAUSED)])
+    assert POOL.removeprefix("mg/") in {p.removeprefix("mg/") for p in ingest.open_bundle(path).files}
