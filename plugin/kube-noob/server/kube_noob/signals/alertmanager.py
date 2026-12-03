@@ -339,6 +339,10 @@ class Split:
     alerts: tuple[Alert, ...]
     #: Items of the payload's alert list that are not alerts kube-noob can read, by reason, and alerts past MAX_ALERTS.
     not_read: dict[str, int]
+    #: How many alerts Alertmanager left out of this webhook call (`truncatedAlerts`, set when the receiver's
+    #: `max_alerts` cut the group): 0 when it says none or does not say, None when the value is not a whole number
+    #: this reader recognises, which is never read as zero (G467).
+    truncated: int | None = 0
 
 
 def split(text: str, transform: Callable[[str], str] | None = None) -> Split | None:
@@ -388,7 +392,11 @@ def split(text: str, transform: Callable[[str], str] | None = None) -> Split | N
                 version_from=found[1] if found else None,
             )
         )
-    return Split(payload, tuple(out), not_read)
+    raw = doc.get("truncatedAlerts") if isinstance(doc, dict) else None
+    truncated: int | None = 0
+    if raw is not None:
+        truncated = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+    return Split(payload, tuple(out), not_read, truncated)
 
 
 def compact(text: str, limit: int = MAX_TEXT) -> str | None:

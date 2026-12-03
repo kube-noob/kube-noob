@@ -494,6 +494,30 @@ def build(
         )
     versions = sorted({a.version for a in split.alerts if a.version}, key=_vkey)
     caveats = list(CAVEATS)
+    # Alerts the sender dropped are part of the group as much as the ones it sent: counted and said, never absent
+    # (G467). The report still diagnoses what it was given.
+    left_out = "alerts Alertmanager left out of the payload"
+    if split.truncated is None:
+        not_included.append(
+            {
+                "what": left_out,
+                "count": None,
+                "why": "truncatedAlerts is not a whole number, so how many alerts Alertmanager left out is not known",
+            }
+        )
+    elif split.truncated:
+        not_included.append(
+            {
+                "what": left_out,
+                "count": split.truncated,
+                "why": "Alertmanager dropped them before sending (truncatedAlerts: the receiver's max_alerts caps one "
+                "webhook call), so they are in the group and not in this report",
+            }
+        )
+        caveats.append(
+            f"The alert group has {split.truncated} more alert(s) than this payload carries: raise the receiver's "
+            "max_alerts, or read the group from Alertmanager's API, to see them."
+        )
     if not versions:
         caveats.append(
             "The payload names no OpenShift release (an openshift_version or version label such as 4.21.3), so no "
