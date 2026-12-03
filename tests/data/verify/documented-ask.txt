@@ -715,3 +715,7 @@ helm install web ./chart --kube-context=prod --dry-run
 kubectl delete pods --all -A --dry-run=server
 kubectl delete ns prod --dry-run=client --dry-run server
 kubectl delete ns prod --dry-run=server --dry-run -- x
+kubectl-evil --help
+kubectl-argo-rollouts promote web
+gmake deploy
+tilt up

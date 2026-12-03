@@ -1773,6 +1773,13 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         _tprint(assess.render_text(out, top=a.top))
     else:
         _emit(out, fmt)
+    # An inventory its own author calls incomplete is not a clean one at any threshold, so --fail-on cannot lower
+    # this, as it cannot for an undetermined audit (G466).
+    open_ = out.get("incomplete") or []
+    for w in open_:
+        print(f"undetermined: {sanitize.one_line(w)}", file=sys.stderr)
+    if open_:
+        return 1
     if a.fail_on == "never":
         return 0
     from kube_noob.vuln.reports import SEVERITY_RANK, gating_severity
@@ -1878,7 +1885,10 @@ def _code_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     why = assess.failing(out, a.fail_on)
     for w in why:
         print(f"fail: {w}", file=sys.stderr)
-    return 1 if why else 0
+    open_ = assess.undetermined(out)
+    for w in open_:
+        print(f"undetermined: {sanitize.one_line(w)}", file=sys.stderr)
+    return 1 if why or open_ else 0
 
 
 def _admission_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
@@ -1991,6 +2001,33 @@ _RECEIPT_HELP = (
 )
 
 GLOBAL_DEFAULTS: dict[str, Any] = {"config": None, "web_enabled": False, "cluster_enabled": False, "format": "text"}
+
+
+class _OneFile(argparse._StoreAction):
+    """A single-value `-f` that refuses a second one (G461).
+
+    argparse keeps the last of a repeated store option, so `audit -f app.yaml -f cm.yaml` read cm.yaml alone and
+    exited 0 on a privileged Pod in app.yaml. A command that reads one file must say so, not drop the first.
+    """
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any,
+                 option_string: str | None = None) -> None:  # fmt: skip
+        if getattr(namespace, self.dest, None) not in (None, self.default):
+            parser.error(
+                f"{'/'.join(self.option_strings)} given more than once; this command reads one input "
+                "(a directory reads every file in it)"
+            )
+        super().__call__(parser, namespace, values, option_string)
+
+
+def _one_file_each(parser: argparse.ArgumentParser) -> None:
+    """Make every single-value `-f` in the tree a `_OneFile`, subcommands of subcommands included."""
+    for action in parser._actions:
+        if "-f" in action.option_strings and type(action) is argparse._StoreAction:
+            action.__class__ = _OneFile
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in dict.fromkeys(action.choices.values()):
+                _one_file_each(sub)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3441,6 +3478,7 @@ def build_parser() -> argparse.ArgumentParser:
     exs_copy.add_argument(
         "--force", action="store_true", help="replace files that already exist (never symbolic links)"
     )
+    _one_file_each(p)
     return p
 
 
@@ -3783,7 +3821,15 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         from kube_noob.audit.fixer import FixRefused
 
         try:
-            res = kit.fix(tk.FixIn(manifests=text, platform=platform, version=a.pversion, harden=not a.no_harden))
+            res = kit.fix(
+                tk.FixIn(
+                    manifests=text,
+                    platform=platform,
+                    version=a.pversion,
+                    harden=not a.no_harden,
+                    partial_bundle=_partial_input(a),
+                )
+            )
         except FixRefused as exc:
             # Nothing written and nothing printed as output: a file the API server refuses (a key twice) is not
             # one to rewrite last-wins, and a wrapper that merged or lost an `items` occurrence is not one to

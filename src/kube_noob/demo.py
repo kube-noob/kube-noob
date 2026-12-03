@@ -70,7 +70,10 @@ def _audit(kit: Any, emit: Emit, work: Path) -> None:
         "Audit a Deployment that works on a laptop but not on OpenShift",
         "kube-noob audit -f examples/insecure-deployment.yaml --platform openshift --version 4.22",
     )
-    rep = kit.audit(tk.AuditIn(manifests=text, platform="openshift", version="4.22"))
+    # partial_bundle=True because the command printed above names one file, and `audit -f FILE` treats one file as
+    # part of a namespace (`cli._partial_input`). Without it the demo showed 37.0 and medium=7 where the printed
+    # command gives 41.0 and medium=6 (G459).
+    rep = kit.audit(tk.AuditIn(manifests=text, platform="openshift", version="4.22", partial_bundle=True))
     c = rep["summary"]["counts"]
     emit(f"score {_score(rep['summary'])} | high={c['high']} medium={c['medium']} low={c['low']}")
     for f in [f for f in rep["findings"] if f["severity"] in {"critical", "high"}][:3]:
@@ -79,9 +82,9 @@ def _audit(kit: Any, emit: Emit, work: Path) -> None:
     _step(
         emit,
         "Apply the safe mechanical fixes and re-audit",
-        "kube-noob fix -f examples/insecure-deployment.yaml --platform openshift -o fixed.yaml",
+        "kube-noob fix -f examples/insecure-deployment.yaml --platform openshift --version 4.22 -o fixed.yaml",
     )
-    fixed = kit.fix(tk.FixIn(manifests=text, platform="openshift", version="4.22"))
+    fixed = kit.fix(tk.FixIn(manifests=text, platform="openshift", version="4.22", partial_bundle=True))
     emit(f"{len(fixed['changes'])} changes applied; score {_score(rep['summary'])} -> {_score(fixed['after'])}")
     for ch in fixed["changes"][:4]:
         emit(f"  + {ch['path']}: {ch['reason']}")

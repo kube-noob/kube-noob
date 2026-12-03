@@ -188,6 +188,22 @@ def analyze(
             f"{f' and {len(supplied) - 5} more' if len(supplied) > 5 else ''}. The ServingRuntime or operator "
             "that supplies the image decides what actually runs."
         )
+    for d in docs:
+        if d.continues:
+            # One page of a longer list (G464). The objects on the page were audited above and their findings
+            # stand; the list itself is the object that was not read in full, so it takes the same row every
+            # unread object takes, and the verdict is undetermined until the whole list is given.
+            wrapper = d.from_list or (str(d.data.get("kind")) if isinstance(d.data, dict) else "List")
+            report.not_audited.append(
+                {
+                    "object": sanitize.one_line(f"{wrapper} at line {d.continues_line}")[:120],
+                    "kind": sanitize.one_line(wrapper)[:63],
+                    "apiGroup": sanitize.one_line(api_group(d.api_version))[:253],
+                    "why": d.continues,
+                    "line": d.continues_line,
+                }
+            )
+            report.assumptions.append(f"{report.not_audited[-1]['object']}: {d.continues}.")
     for d, why in ctx.not_audited():
         # An object the rules did not read: a kind they know under an apiVersion they refuse (not a string, not
         # shaped like an API, or a group the kind is not known under), a `kind` that is not a kind name, or a pod

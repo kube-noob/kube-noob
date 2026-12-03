@@ -154,6 +154,10 @@ class Report:
     # findings into a score of 100 and exit 0 (`--min-severity critical`, G455). `as_dict` carries their counts
     # as `summary.belowMinSeverity`, and only when there are any, so an unfiltered report is byte-identical.
     withheld: list[Finding] = field(default_factory=list)
+    # Set by a caller that ran the stages it was asked for and the audit stage was not among them: no audit rule
+    # ran, so a score of 100 and empty counts describe nothing (`audit_manifests` with `stages: ["validate"]`
+    # returned score 100.0 on a privileged Pod, G461). Holds the stages that did run, for the reason text.
+    audit_not_requested: tuple[str, ...] | None = None
     # Rule -> why it reached no verdict at all on this input, whatever the cause: the stage was not requested,
     # the rule declined on every object it had (the summary of `declined`, which keeps the per-object detail),
     # or none of the kinds it reads were in the input ("no Service in the input") -- a rule about a kind that is
@@ -233,6 +237,10 @@ class Report:
         """
         heads: list[str] = []
         details: list[str] = []
+        if self.audit_not_requested is not None:
+            heads.append("the audit stage was not requested")
+            ran = ", ".join(self.audit_not_requested) or "none"
+            details.append(f"stages run: {ran}; no audit rule ran, so nothing here is clean")
         # A rule whose every decline names an object an exception ACCEPTED is covered by that same reviewed
         # decision, and no longer withholds the score. Without this, G281's accept path died against G272's
         # new channel: the owner accepted "this Knative Service is not audited", the row went quiet, and the
