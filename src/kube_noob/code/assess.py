@@ -196,6 +196,7 @@ def assess(
     excluded = [e for s in sarifs for e in s.excluded]
     quality = [f for s in sarifs for f in s.quality]
     notes = [n for s in sarifs for n in s.notes]
+    incomplete = list(dict.fromkeys(n for s in sarifs for n in s.incomplete))
     shipped_rows: list[dict[str, Any]] = []
     not_shipped: list[dict[str, Any]] = []
     unknown = 0
@@ -276,9 +277,21 @@ def assess(
         "images": images,
         "notes": list(dict.fromkeys(notes)),
     }
+    if incomplete:
+        # The same two words `audit` uses for a report that is not a verdict (G465): present only when it is not,
+        # so a report that reached one is unchanged.
+        out["verdict"] = "undetermined"
+        out["incomplete"] = incomplete
     if include_quality:
         out["quality"]["findings"] = [f.as_dict() for f in quality[:500]]
     return out
+
+
+def undetermined(out: dict[str, Any]) -> list[str]:
+    """Why the report is not a verdict: the `incomplete` lines, or none. The CLI exits 1 for any of them whatever
+    ``--fail-on`` says, as `audit` does for an undetermined report: no threshold makes an unfinished scan clean
+    (G465)."""
+    return list(out.get("incomplete") or [])
 
 
 def failing(out: dict[str, Any], fail_on: str) -> list[str]:
@@ -321,6 +334,7 @@ def render_text(out: dict[str, Any], top: int = 20) -> str:
         f"{c['results']} results from {', '.join(out['tools']) or 'no tool'}: {c['findings']} security findings "
         f"({c['mergedAcrossTools']} merged across tools), {c['excluded']} excluded, {c['quality']} lint or quality",
     ]
+    lines.extend(f"undetermined: {visible(n)}" for n in undetermined(out))
     if c["shipped"] is not None:
         unknown = f", {c['shippingUnknown']} whose shipping is not known" if c.get("shippingUnknown") else ""
         lines.append(f"{c['shipped']} in shipped code, {c['notShipped']} in files no image ships{unknown}")

@@ -40,6 +40,7 @@ MAX_BYTES = 64_000_000
 MAX_FINDINGS = 200_000
 MAX_PACKAGES = 200_000
 MAX_DEPTH = 12  # nested CycloneDX components
+MAX_INCOMPLETE_SHOWN = 10  # composition lines named before the rest are counted (G466)
 _CVE = re.compile(r"^CVE-\d{4}-\d{4,7}\Z", re.I)
 _VULN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{2,79}\Z")
 _RECOMMEND = re.compile(r"Upgrade (\S+) to version ([^;]+)")
@@ -386,6 +387,9 @@ class ScanReport:
     sbom: bool  # True when the document lists packages but no vulnerabilities
     own_vex: list[dict[str, Any]] = field(default_factory=list)  # the document's own VEX (CycloneDX analysis)
     notes: list[str] = field(default_factory=list)
+    #: Why this document cannot show that what it does not list is clean: a CycloneDX composition its author
+    #: declared other than complete. Empty when the document makes no such statement (G466).
+    incomplete: list[str] = field(default_factory=list)
 
 
 def distro_id(value: Any) -> str:
@@ -638,13 +642,76 @@ def _cdx_image(doc: dict[str, Any]) -> ImageInfo:
     return ImageInfo(names, digests, props.get("aquasecurity:trivy:ImageID", ""))
 
 
+#: The `aggregate` values CycloneDX 1.4-1.6 define. Only `complete` says the inventory is whole; the rest, and any
+#: value not in this set, leave it partial or unknown (G466).
+_CDX_AGGREGATES = frozenset(
+    {
+        "complete",
+        "incomplete",
+        "incomplete_first_party_only",
+        "incomplete_first_party_proprietary_only",
+        "incomplete_first_party_opensource_only",
+        "incomplete_third_party_only",
+        "incomplete_third_party_proprietary_only",
+        "incomplete_third_party_opensource_only",
+        "unknown",
+        "not_specified",
+    }
+)
+
+
+def _cdx_incomplete(doc: dict[str, Any], where: str) -> list[str]:
+    """One line per composition the document's author did not declare complete.
+
+    No `compositions` is no claim, and is read as before: most scanners write none. Where the producer does make
+    one, anything but `complete` -- an `incomplete*` value, `unknown`, `not_specified`, a missing or unrecognised
+    value, a `compositions` that is not a list -- says the components and vulnerabilities listed are not all
+    there are, so finding none among them is not a pass.
+    """
+    if "compositions" not in doc:
+        return []
+    raw = doc.get("compositions")
+    if not isinstance(raw, list):
+        return [f"{where}: compositions is not a list, so how complete the inventory is cannot be read"]
+    out: list[str] = []
+    for i, entry in enumerate(raw):
+        comp = _dict(entry)
+        aggregate = comp.get("aggregate")
+        if aggregate == "complete":
+            continue
+        if isinstance(aggregate, str) and aggregate in _CDX_AGGREGATES:
+            said = f"aggregate {aggregate}"
+        elif aggregate is None:
+            said = "no aggregate"
+        else:
+            said = f"an aggregate CycloneDX does not define ({_s(aggregate, 60)})"
+        covers = [
+            f"{n} {key if n != 1 else one}"
+            for key, one in (
+                ("assemblies", "assembly"),
+                ("dependencies", "dependency"),
+                ("vulnerabilities", "vulnerability"),
+            )
+            if (n := len(_list(comp.get(key))))
+        ]
+        scope = f", for {', '.join(covers)}" if covers else ""
+        out.append(
+            f"{where}: compositions[{i}] has {said}{scope}: its author does not say the inventory is complete, so "
+            "no vulnerability among what it lists is not a pass for what it leaves out"
+        )
+    if len(out) > MAX_INCOMPLETE_SHOWN:
+        out = [*out[:MAX_INCOMPLETE_SHOWN], f"{where}: and {len(out) - MAX_INCOMPLETE_SHOWN} more compositions"]
+    return out
+
+
 def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
     paths_by_ref: dict[str, tuple[str, ...]] = {}
     by_ref, packages, distro = _cdx_components(doc, where, paths_by_ref)
     image = _cdx_image(doc)
     image.distro = distro or _distro_from_purls(packages)
+    incomplete = _cdx_incomplete(doc, where)
     if "vulnerabilities" not in doc:
-        return ScanReport("cyclonedx", image, [], packages, sbom=True)
+        return ScanReport("cyclonedx", image, [], packages, sbom=True, incomplete=incomplete)
     findings = _Findings()
     excluded: list[dict[str, Any]] = []
     for raw in _list(doc.get("vulnerabilities")):
@@ -717,7 +784,7 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 )
                 continue
             _add(findings, finding, where)
-    return ScanReport("cyclonedx", image, findings, packages, sbom=False, own_vex=excluded)
+    return ScanReport("cyclonedx", image, findings, packages, sbom=False, own_vex=excluded, incomplete=incomplete)
 
 
 # -- SPDX ------------------------------------------------------------------------------------------------------------

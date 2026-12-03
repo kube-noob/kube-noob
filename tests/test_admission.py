@@ -400,11 +400,16 @@ def test_a_padded_object_does_not_outrun_the_webhooks_timeout() -> None:
     # at 5.44 s on one shared 3.11 runner, on a release commit, while 3.12, 3.13 and 3.14 passed the same
     # code (G263). Both halves of a ratio run back to back on the same machine, so a slow runner slows both
     # and the verdict stays about the code.
-    small, _ = took(750)
+    # Each size is the fastest of three runs (G463). One 750-container run took 0.09 s on a shared 3.14 runner and
+    # the 3,000 run 0.76 s, a ratio of 8.4 on #176, a dependency bump that touched no code: at a tenth of a second
+    # a scheduler pause is a large share of one sample. The minimum is the run least disturbed by the machine,
+    # which is what a ratio about the code needs; a quadratic path is slow in every run, so it still fails.
+    small = min(took(750)[0] for _ in range(3))
     with bounds.bounded(
-        bounds.NO_HANG, honest_seconds=HONEST_PADDED_3000, guards="3,000 padded containers through review"
+        bounds.NO_HANG, honest_seconds=3 * HONEST_PADDED_3000, guards="3 x 3,000 padded containers through review"
     ):
-        elapsed, out = took(3000)
+        runs = [took(3000) for _ in range(3)]
+    elapsed, out = min(runs, key=lambda r: r[0])
     assert elapsed < small * 8, (
         f"{elapsed:.2f}s for 3,000 against {small:.2f}s for 750 -- growing faster than linear "
         f"(quadratic would be about 16x, linear about 4x)"

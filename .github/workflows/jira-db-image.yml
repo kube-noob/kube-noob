@@ -136,8 +136,10 @@ jobs:
           registry="${IMAGE%%/*}"
           printf '%s' "$REG_PASS" | docker login "$registry" -u "$REG_USER" --password-stdin
           day=$(date -u +%Y-%m-%d)
-          bash scripts/ci_pull_base.sh Containerfile.seed
-          docker build -f Containerfile.seed --build-arg "SEED=${SEED}" --build-arg "BUILT_AT=$(date -u +%FT%TZ)" \
+          base=$(bash scripts/ci_pull_base.sh --resolve registry.access.redhat.com/ubi9/ubi-minimal:latest)
+          bash scripts/ci_pull_base.sh "$base"
+          docker build -f Containerfile.seed --build-arg "BASE_IMAGE=${base}" --build-arg "SEED=${SEED}" \
+            --build-arg "BUILT_AT=$(date -u +%FT%TZ)" \
             -t "${IMAGE}:${day}" .
           docker push "${IMAGE}:${day}"
           ref=$(docker image inspect "${IMAGE}:${day}" --format '{{index .RepoDigests 0}}')

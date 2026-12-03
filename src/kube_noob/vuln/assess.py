@@ -199,6 +199,7 @@ def assess(
                 "outsideVex": outside,
                 "noStatement": unmatched,
                 "notes": sorted(set(img_notes + [n for r in img.reports for n in r.notes])),
+                **({"incomplete": inc} if (inc := [n for r in img.reports for n in r.incomplete]) else {}),
             }
         )
     kev_hits = 0
@@ -211,7 +212,7 @@ def assess(
             rows.append({**f.as_dict(), "image": info.label})
     ranked = ranking.rank(all_kept, reach, kev, top=top)
     by_sev = Counter(r["severity"] for r in rows)
-    return {
+    out: dict[str, Any] = {
         "images": images_out,
         "counts": {
             "reported": reported,
@@ -228,6 +229,17 @@ def assess(
         "ranking": ranked,
         "notes": notes,
     }
+    if incomplete := undetermined_reasons(images_out):
+        # The words `audit` uses for a report that is not a verdict, present only when it is not (G466).
+        out["verdict"] = "undetermined"
+        out["incomplete"] = incomplete
+    return out
+
+
+def undetermined_reasons(images: list[dict[str, Any]]) -> list[str]:
+    """Why an assessment is not a verdict: every image's `incomplete` lines, in order, once each. The CLI exits 1
+    for any of them whatever ``--fail-on`` says, as `audit` does for an undetermined report (G466)."""
+    return list(dict.fromkeys(n for img in images for n in img.get("incomplete") or []))
 
 
 def summary_for_workloads(out: dict[str, Any]) -> dict[str, str]:
@@ -247,6 +259,7 @@ def render_text(out: dict[str, Any], top: int = 10) -> str:
         f"({', '.join(f'{v} {k}' for k, v in c['bySeverity'].items() if v)}); {c['fixable']} fixable, "
         f"{c['knownExploited']} known exploited",
     ]
+    lines.extend(f"undetermined: {visible(n)}" for n in out.get("incomplete") or [])
     for img in out["images"]:
         lines.append(
             f"  {img['image']['name']} [{', '.join(img['formats'])}]: {img['findings']} findings, "
