@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Two clean results on a privileged Pod that read less than they were given (G461).** `audit -f app.yaml -f cm.yaml` read only cm.yaml and exited 0; a command that reads one input now exits 2 on a second `-f` (a directory still reads every file in it). The `audit_manifests` tool with `stages` that leave out `audit` returned score 100.0 with no rule run; that run is now `verdict: undetermined` with a null score.
+
 - **The G457 image checks could not fail, and the seed image never refreshed its base (G460).** The KN-B001 test read `id` where findings carry `ruleId`; the build test matched only `docker build`; the pull helper read the first `ARG BASE_IMAGE` where Docker uses the last. The tests now fail on each of those mutations, `scripts/ci_pull_base.sh --resolve` resolves a digest with retries for release, db-image and the seed image, and the seed image is built from a freshly resolved base.
 
 - **The audit demo showed 37.0 (medium=7) for a command that gives 41.0 (medium=6), and `fix -f FILE` scored its result 59.0 where `audit -f` on the file it wrote gives 63.0 (G459).** Both scored one file as if it were a whole namespace. `fix` now takes `partial_bundle` as `audit` does (the CLI sets it from `-f`), the demo passes it, and its printed `fix` command carries the `--version` it uses. The homepage figure and the release GIFs follow from the demo.

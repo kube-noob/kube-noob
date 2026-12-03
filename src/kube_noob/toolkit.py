@@ -228,7 +228,13 @@ class AuditIn(ManifestsIn):
     min_severity: Literal["info", "low", "medium", "high", "critical"] = Field(
         "low", description="Hide findings below this severity."
     )
-    stages: list[StageName] = Field(default_factory=lambda: list(ALL_STAGE_NAMES))
+    stages: list[StageName] = Field(
+        default_factory=lambda: list(ALL_STAGE_NAMES),
+        description=(
+            "Stages to run. Without `audit` no audit rule runs, and the result is `verdict: undetermined` with a "
+            "null score rather than a clean 100."
+        ),
+    )
     partial_bundle: bool = Field(
         False,
         description="Set when these documents are only part of a namespace (one file, a diff, staged changes). "
@@ -1425,6 +1431,8 @@ class Toolkit:
             cni=p.cni,
             allowed_registries=self._allowed_registries(),
         )
+        if Stage.AUDIT not in stages:
+            r.audit_not_requested = tuple(s.value for s in sorted(stages, key=lambda s: s.value))
         excepted: list[dict[str, Any]] = []
         review = exc.review(p.exceptions) if p.exceptions else None
         kept: list[Any] = []
