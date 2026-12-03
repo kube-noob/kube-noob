@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A list that continues on the server audited as the whole list (G464). This changes an exit 0 to exit 1 for a saved page of a longer list.** `kubectl get -o yaml --chunk-size=N`, a client paging with `limit`, and a list saved straight from the API carry `metadata.continue` (and usually `metadata.remainingItemCount`) on every page but the last. The reader opened `items` and dropped that metadata, so a `PodList` holding the first of 42 pods scored 100.0 and exited 0, exactly as the whole list did. The objects on the page are still audited and their findings stand; the list itself is now a `notAudited` row naming the list and its line, so the verdict is undetermined (exit 1 from `audit` and `gate`). A token that is not a string, or a count that is not a whole number, is read as "more pages". An empty token, a null token and `remainingItemCount: 0` are the last page and change nothing.
 - **CI: the admission scaling test no longer fails on one noisy sample (G463).** It compares the fastest of three runs at each size, after a 0.09 s sample on a shared runner failed a dependency bump that changed no code.
 
 - **A must-gather archive that carries the same path twice is refused (G462).** The last copy used to replace the first silently, so a MachineConfigPool shown paused in the first copy disappeared from the report when a benign copy followed. `must-gather analyze` (and every reader of a must-gather) now exits 2 and names the duplicated paths.

@@ -55,6 +55,14 @@ class Document:
     #: The same notes for this document's OWN `items` occurrences, when it was not opened (every sequence
     #: occurrence was empty): `(path, line, note)`.
     refused_keys: list[tuple[PathT, int, str]] = field(default_factory=list, repr=False, compare=False)
+    #: Why the LIST this document came from (or this list wrapper itself, when it was not opened) is one page of
+    #: a longer list: its `metadata.continue` or `metadata.remainingItemCount` says the server holds more. Carried
+    #: by the first document opened from the list, so the audit names the list once; "" when it is complete. The
+    #: wrapper's metadata is otherwise dropped when `items` is opened, and the first page then audited exactly as
+    #: the whole collection did (G464).
+    continues: str = field(default="", repr=False, compare=False)
+    #: The line of the list wrapper `continues` is about, for the `notAudited` row and its SARIF location.
+    continues_line: int = field(default=0, repr=False, compare=False)
 
     def line_for(self, path: PathT) -> int:
         """Best line for a path: exact match, else nearest existing ancestor, else doc start."""
@@ -333,6 +341,40 @@ def is_empty_list(data: object) -> bool:
     return is_list_kind(data) and isinstance(data, dict) and (data["items"] is None or data["items"] == [])
 
 
+def continuation(data: object) -> str:
+    """Why a list wrapper is one page of a longer list, or "" when nothing says more is left on the server.
+
+    The API server sets `metadata.continue` to an opaque token, and usually `metadata.remainingItemCount` to how
+    many objects are left, on every page but the last; the last page carries an empty token or none. A token that
+    is not a string, or a count that is not a whole number, is a shape this reader does not recognise, and an
+    unrecognised shape is read as "more pages", never as "complete" (G464).
+    """
+    if not is_list_kind(data) or not isinstance(data, dict):
+        return ""
+    meta = data.get("metadata")
+    if not isinstance(meta, dict):
+        return ""
+    token = meta.get("continue")
+    left = meta.get("remainingItemCount")
+    reasons: list[str] = []
+    if token is not None and token != "":
+        reasons.append("metadata.continue is set" if isinstance(token, str) else "metadata.continue is not a string")
+    if left is not None:
+        if isinstance(left, bool) or not isinstance(left, int):
+            reasons.append("metadata.remainingItemCount is not a whole number")
+        elif left > 0:
+            reasons.append(f"metadata.remainingItemCount says {left} more")
+        elif left < 0:
+            reasons.append("metadata.remainingItemCount is negative")
+    if not reasons:
+        return ""
+    return (
+        f"this {data.get('kind')} is one page of a longer list ({'; '.join(reasons)}): the objects on later pages "
+        "were not given, so no verdict about the collection is reached. Save the whole list (kubectl get without "
+        "--chunk-size, or follow every continue token) and audit that"
+    )
+
+
 def _open_list(d: Document, first_index: int) -> list[Document]:
     """One document per item of a list document, each with its own slice of the line map.
 
@@ -393,6 +435,8 @@ def _open_list(d: Document, first_index: int) -> list[Document]:
                 refused_keys=refused_by_item.get(i, []),
                 from_list=kind,
                 wrapper_duplicate_keys=wrapper_dups if not out else [],
+                continues=continuation(d.data) if not out else "",
+                continues_line=d.start_line,
             )
         )
     return out
@@ -426,6 +470,9 @@ def _flatten_lists(docs: list[Document]) -> list[Document]:
             # Nested lists open in place, ahead of what follows; a list item of a list goes back to the front.
             queue[0:0] = opened
             continue
+        if not d.continues:
+            d.continues = continuation(d.data)
+            d.continues_line = d.start_line
         d.index = len(out)
         out.append(d)
         if len(out) > MAX_DOCUMENTS:
