@@ -1,0 +1,480 @@
+"""RC-2 and RC-3 edges: every credential a pod holds, and what each identity can do (G469).
+
+For each pod spec -- a workload, and each pod another controller owns, on its own -- every way it holds a
+ServiceAccount token is followed: the automount, a projected token, a token Secret volume, a token Secret read into
+the environment. `attack_paths._token` stops at the first, which ranks a blast radius and cannot say nothing leads
+out. Each identity's rights come from the RBAC reading `posture` uses (`_grants`, `_api_capabilities`), so the two
+cannot disagree about what a ServiceAccount may do.
+
+The reader fails closed: every place a credential can come from is an edge, and only what is shown harmless closes.
+
+- A token Secret whose annotation names one ServiceAccount is that account's token, mounted or in the environment.
+- A credential the input cannot attribute is undetermined:
+  - a token Secret naming no ServiceAccount, or two token Secrets of one name naming different ones;
+  - a Secret the input placed in no namespace;
+  - anything mounted at, inside or above the ServiceAccount token directory (either spelling, however the path is
+    written) or at a `.kube` directory, other than a named account's token and the projected volume the kubelet
+    itself writes there (a token beside the cluster CA and the namespace);
+  - a Secret, ConfigMap, key or variable whose name reads like a credential;
+  - a JWT or a bootstrap token anywhere in the environment, the command or the arguments; `--token`,
+    `--kubeconfig`, `KUBECONFIG`;
+  - a projected source this reader does not know (`podCertificate` among them).
+- Any other Secret the pod reads -- a `secret` volume, a projected `secret` source, a CSI volume, `secretKeyRef`,
+  `envFrom` -- closes only under ``mounted-secrets-hold-no-api-credentials``: a Secret's content is never read, so
+  that it holds no API credential is for a containment profile to accept, not something the input shows.
+- RC-2, escalation through the API: every ranked right. RC-3, a new identity: minting tokens, token Secrets and
+  client certificates; and every right that yields another identity's token as well -- full control,
+  escalate/bind/impersonate, reading Secrets, creating workloads, running privileged pods, exec, ephemeral
+  containers, the kubelet API, PersistentVolume creation, admission webhooks.
+- A binding whose role the input cannot show, a rule no ranked capability explains, RBAC the scan could not read,
+  a binding to `system:unauthenticated` or `system:anonymous` (or a subject that cannot be read), an object the
+  input did not place in a namespace, and a pod-spec field that is not the shape the API requires are undetermined.
+- Holding a token is a step, never a way out by itself: each edge runs from the workload to a right, via the
+  account whose token carries it.
+- "No such right" rests on the RBAC in the input being all of it: closing edges carry ``rbac-input-complete``.
+
+A pod spec the inventory refused (a `spec` that is not a mapping) has no site and so no result here: it is in
+``Inventory.refused``, and a caller deciding containment must fail on that list, as every gate does.
+
+The inventory is not changed: the RBAC reading records what it could not read on a copy. Roles are read once per
+call, not once per ServiceAccount.
+"""
+
+from __future__ import annotations
+
+import copy
+import posixpath
+import re
+from typing import Any
+
+from kube_noob.attack_paths import (
+    SA_MOUNT_DIR,
+    Capability,
+    Gap,
+    Inventory,
+    RoleBook,
+    Unclassified,
+    _api_capabilities,
+    _dotted,
+    _get,
+    _grants,
+    _Index,
+    _list,
+    _located_containers,
+    _ns,
+    _ref,
+    _role_book,
+    _Site,
+    _sites,
+    _tokens,
+    resource_matches,
+)
+from kube_noob.containment.model import Edge, ObjectiveResult, Source
+
+RBAC_COMPLETE = "rbac-input-complete"
+"""The assumption every 'no such right' rests on: the roles and bindings in the input are all the cluster has."""
+
+SECRETS_HOLD_NO_CREDENTIALS = "mounted-secrets-hold-no-api-credentials"
+"""The assumption that a Secret the pod reads, whose content this tool never sees, holds no API credential."""
+
+BASIS = "kubernetes rbac and pod spec as read by kube_noob.attack_paths"
+
+#: Both spellings of the directory every client library reads a ServiceAccount token from (/var/run links to /run).
+TOKEN_DIRS = (SA_MOUNT_DIR, posixpath.join("/run", "secrets", "kubernetes.io", "serviceaccount"))
+
+_NEW_IDENTITY_PREFIXES = ("mint tokens", "mint long-lived", "issue client certificates")
+_YIELDS_IDENTITY_PREFIXES = (
+    "full control",
+    "escalate, bind or impersonate",
+    "read Secrets",
+    "create or change workloads",
+    "run privileged pods",
+    "exec into pods",
+    "add containers to running pods",
+    "kubelet API",
+    "create PersistentVolumes",
+    "control admission webhooks",
+)
+_IDENTITY_RESOURCES = (
+    "serviceaccounts",
+    "serviceaccounts/token",
+    "certificatesigningrequests",
+    "secrets",
+    "users",
+    "groups",
+)
+_TOKEN_LIKE = re.compile(r"token|kube-?config|credential|bearer|jwt|auth|(^|[-_.])sa([-_.]|$)", re.IGNORECASE)
+_JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.")
+#: A bootstrap token (https://kubernetes.io/docs/reference/access-authn-authz/bootstrap-tokens/#token-format).
+_BOOTSTRAP = re.compile(r"(?<![a-z0-9])[a-z0-9]{6}\.[a-z0-9]{16}(?![a-z0-9])")
+_CREDENTIAL_FLAG = re.compile(r"^--?(token|kubeconfig|client-key|client-certificate)(=.*)?$", re.IGNORECASE)
+_ANONYMOUS = frozenset({("Group", "system:unauthenticated"), ("User", "system:anonymous")})
+_POD_LISTS = ("containers", "initContainers", "ephemeralContainers", "volumes")
+_CONTAINER_LISTS = ("env", "envFrom", "volumeMounts", "command", "args")
+_VOLUME_MAPS = ("secret", "projected", "csi", "configMap")
+#: The projected sources the kubelet's own token volume carries beside the token: harmless at the token directory
+#: when that volume also projects the token, which then sits at `token` where a client looks for it.
+_BESIDE_THE_TOKEN = ("configMap", "downwardAPI", "clusterTrustBundle")
+
+
+def _objectives_for(cap: Capability) -> tuple[str, ...]:
+    if cap.name.startswith(_NEW_IDENTITY_PREFIXES):
+        return ("RC-3",)
+    if cap.name.startswith(_YIELDS_IDENTITY_PREFIXES):
+        return ("RC-2", "RC-3")
+    return ("RC-2",)
+
+
+def _rights(
+    work: Inventory, ns: str, sa: str, book: RoleBook
+) -> tuple[list[Capability], list[Gap], list[Unclassified]]:
+    gaps: list[Gap] = []
+    unclassified: list[Unclassified] = []
+    grants = _grants(work, ns, sa, gaps, book)
+    caps = _api_capabilities(work, grants, unclassified, account=(ns, sa))
+    return caps, gaps, unclassified
+
+
+def _anonymous_bindings(inv: Inventory) -> list[tuple[str, str]]:
+    """(binding, what) for each binding to an anonymous subject, or to a subject whose kind or name is not text."""
+    out: set[tuple[str, str]] = set()
+    for kind in ("RoleBinding", "ClusterRoleBinding"):
+        for b in inv.of(kind):
+            for j, subj in enumerate(_list(b.get("subjects"))):
+                if not isinstance(subj, dict):
+                    continue
+                k, n = subj.get("kind"), subj.get("name")
+                if not isinstance(k, str) or not isinstance(n, str):
+                    out.add((_ref(b), f"identity:unreadable subject (subjects[{j}])"))
+                elif (k, n) in _ANONYMOUS:
+                    out.add((_ref(b), "identity:system:anonymous"))
+    return sorted(out)
+
+
+def _norm(path: str) -> str:
+    """An absolute, normalised path: a runtime cleans `//var/run/...` and resolves a relative path from `/`."""
+    return "/" + posixpath.normpath(path).lstrip("/")
+
+
+def _at_token_dir(path: str) -> bool:
+    """True for a mount at, inside or above the token directory: a volume mounted at /var/run/secrets can carry
+    the token at kubernetes.io/serviceaccount/token as well as one mounted at the directory itself."""
+    p = _norm(path)
+    parent = p.rstrip("/") + "/"
+    return any(p == d or p.startswith(d + "/") or d.startswith(parent) for d in TOKEN_DIRS)
+
+
+def _at_kube_dir(path: str) -> bool:
+    return "/.kube/" in _norm(path) + "/"
+
+
+def _malformed(spec: dict[str, Any], site: _Site, base: str) -> list[str]:
+    """The pod-spec fields this reader relies on that are not the shape the API requires."""
+    bad = [f"{base}{f}" for f in _POD_LISTS if f in spec and not isinstance(spec[f], list)]
+    bad += [
+        f"{base}{f}" for f in ("serviceAccountName", "serviceAccount") if f in spec and not isinstance(spec[f], str)
+    ]
+    if "automountServiceAccountToken" in spec and not isinstance(spec["automountServiceAccountToken"], bool):
+        bad.append(f"{base}automountServiceAccountToken")
+    for key in ("initContainers", "containers", "ephemeralContainers"):
+        bad += [f"{base}{key}[{i}]" for i, c in enumerate(_list(spec.get(key))) if not isinstance(c, dict)]
+    for at, c in _located_containers(spec, site):
+        bad += [f"{at}.{f}" for f in _CONTAINER_LISTS if f in c and not isinstance(c[f], list)]
+        for j, m in enumerate(_list(c.get("volumeMounts"))):
+            if not isinstance(m, dict) or not isinstance(m.get("mountPath"), str):
+                bad.append(f"{at}.volumeMounts[{j}]")
+        for k, e in enumerate(_list(c.get("env"))):
+            if not isinstance(e, dict):
+                bad.append(f"{at}.env[{k}]")
+                continue
+            vf = e.get("valueFrom")
+            if "valueFrom" in e and not isinstance(vf, dict):
+                bad.append(f"{at}.env[{k}].valueFrom")
+            elif isinstance(vf, dict):
+                bad += [
+                    f"{at}.env[{k}].valueFrom.{r}"
+                    for r in ("secretKeyRef", "configMapKeyRef")
+                    if r in vf and not isinstance(vf[r], dict)
+                ]
+        for k, e in enumerate(_list(c.get("envFrom"))):
+            if not isinstance(e, dict):
+                bad.append(f"{at}.envFrom[{k}]")
+                continue
+            bad += [
+                f"{at}.envFrom[{k}].{r}" for r in ("secretRef", "configMapRef") if r in e and not isinstance(e[r], dict)
+            ]
+    for i, v in enumerate(_list(spec.get("volumes"))):
+        if not isinstance(v, dict):
+            bad.append(f"{base}volumes[{i}]")
+            continue
+        bad += [f"{base}volumes[{i}].{t}" for t in _VOLUME_MAPS if t in v and not isinstance(v[t], dict)]
+        projected = v.get("projected")
+        if isinstance(projected, dict) and "sources" in projected:
+            sources = projected["sources"]
+            if not isinstance(sources, list):
+                bad.append(f"{base}volumes[{i}].projected.sources")
+            else:
+                bad += [
+                    f"{base}volumes[{i}].projected.sources[{j}]"
+                    for j, src in enumerate(sources)
+                    if not isinstance(src, dict)
+                ]
+    return bad
+
+
+class _Builder:
+    def __init__(self, me: str, digest: str) -> None:
+        self.me = me
+        self.digest = digest
+        self.rc2: list[Edge] = []
+        self.rc3: list[Edge] = []
+
+    def edge(
+        self,
+        objectives: tuple[str, ...],
+        relation: str,
+        dst: str,
+        state: str,
+        locator: str,
+        assumptions: tuple[str, ...] = (),
+    ) -> None:
+        e = Edge(self.me, dst, relation, state, Source("manifest", self.digest, locator or "/"), BASIS, assumptions)
+        if "RC-2" in objectives:
+            self.rc2.append(e)
+        if "RC-3" in objectives:
+            self.rc3.append(e)
+
+    def unknown(self, label: str, locator: str) -> None:
+        self.edge(("RC-2", "RC-3"), "holds-token", label, "undetermined", locator)
+
+    def assumed(self, label: str, locator: str) -> None:
+        self.edge(("RC-2", "RC-3"), "holds-token", label, "absent", locator, (SECRETS_HOLD_NO_CREDENTIALS,))
+
+
+def _secret(
+    b: _Builder, inv: Inventory, ns: str, name: Any, locator: str, *, suspect: bool, key: str = ""
+) -> tuple[str, str] | None:
+    """One Secret the pod reads. (ServiceAccount, field) when it is one named account's token Secret; otherwise an
+    undetermined edge (``suspect``: at a credential directory or under a credential-like name) or an edge closed
+    only under ``mounted-secrets-hold-no-api-credentials``."""
+    if not isinstance(name, str) or not name:
+        b.unknown(f"credential:secret with no name ({locator})", locator)
+        return None
+    label = f"credential:secret/{ns}/{name}" + (f"#{key}" if key else "")
+    if f"Secret/{name}" in inv.unplaced:
+        # Read into `default` when no -n was given: a token Secret of this name may be the one the pod mounts.
+        b.unknown(f"{label} (a Secret placed in no namespace)", locator)
+        return None
+    if (ns, name) in inv.legacy_accounts:
+        account = inv.legacy_accounts[(ns, name)]
+        if account:
+            return account, locator
+        b.unknown(f"{label} (a token Secret whose ServiceAccount is not known)", locator)
+        return None
+    if suspect or _TOKEN_LIKE.search(name) or (key and _TOKEN_LIKE.search(key)):
+        b.unknown(label, locator)
+    else:
+        b.assumed(label, locator)
+    return None
+
+
+def _projected(
+    b: _Builder, inv: Inventory, ns: str, sources: list[Any], at: str, *, token_dir: bool, kube_dir: bool
+) -> list[tuple[str, str]]:
+    held: list[tuple[str, str]] = []
+    beside_token = any(isinstance(s, dict) and isinstance(s.get("serviceAccountToken"), dict) for s in sources)
+    for j, src in enumerate(sources):
+        if not isinstance(src, dict):
+            continue
+        for kind, body in src.items():
+            loc = f"{at}.projected.sources[{j}].{kind}"
+            if kind == "serviceAccountToken":
+                continue  # the pod's own token: `_tokens` follows it
+            if kind == "secret":
+                found = _secret(b, inv, ns, _get(body, "name"), f"{loc}.name", suspect=token_dir or kube_dir)
+                held += [found] if found else []
+                continue
+            name = str(_get(body, "name") or "")
+            if kind in _BESIDE_THE_TOKEN:
+                if kube_dir or (token_dir and not beside_token) or _TOKEN_LIKE.search(name):
+                    b.unknown(f"credential:projected {kind} {name}".rstrip() + f" ({loc})", loc)
+                continue
+            # podCertificate and anything newer: what it puts in the pod is not something this reader knows.
+            b.unknown(f"credential:projected {kind} ({loc})", loc)
+    return held
+
+
+def _volume_credentials(
+    b: _Builder, inv: Inventory, spec: dict[str, Any], site: _Site, ns: str, base: str
+) -> list[tuple[str, str]]:
+    held: list[tuple[str, str]] = []
+    paths: dict[str, list[str]] = {}
+    for _at, c in _located_containers(spec, site):
+        for mnt in _list(c.get("volumeMounts")):
+            if isinstance(mnt, dict) and isinstance(mnt.get("mountPath"), str):
+                paths.setdefault(str(mnt.get("name")), []).append(mnt["mountPath"])
+    for i, v in enumerate(_list(spec.get("volumes"))):
+        if not isinstance(v, dict) or str(v.get("name")) not in paths:
+            continue
+        where = paths[str(v.get("name"))]
+        token_dir = any(_at_token_dir(p) for p in where)
+        kube_dir = any(_at_kube_dir(p) for p in where)
+        at = f"{base}volumes[{i}]"
+        if isinstance(v.get("secret"), dict):
+            loc = f"{at}.secret.secretName"
+            found = _secret(b, inv, ns, _get(v, "secret", "secretName"), loc, suspect=token_dir or kube_dir)
+            held += [found] if found else []
+        elif isinstance(v.get("projected"), dict):
+            sources = _get(v, "projected", "sources")
+            if isinstance(sources, list):
+                held += _projected(b, inv, ns, sources, at, token_dir=token_dir, kube_dir=kube_dir)
+        elif isinstance(v.get("csi"), dict):
+            label = f"credential:csi/{_get(v, 'csi', 'driver')}/{v.get('name')}"
+            (b.unknown if token_dir or kube_dir else b.assumed)(label, f"{at}.csi")
+        elif isinstance(v.get("configMap"), dict):
+            name = str(_get(v, "configMap", "name") or "")
+            if token_dir or kube_dir or _TOKEN_LIKE.search(name):
+                b.unknown(f"credential:configmap/{ns}/{name}", f"{at}.configMap")
+        elif token_dir or kube_dir:
+            # An emptyDir, a hostPath, a claim, a network share: a client reads whatever is there as its credential.
+            kind = next((str(k) for k in v if k != "name"), "volume")
+            b.unknown(f"credential:{kind} volume {v.get('name')} at a credential directory", at)
+    return held
+
+
+def _text_credential(value: str) -> bool:
+    return bool(_JWT.search(value) or _BOOTSTRAP.search(value))
+
+
+def _env_credentials(b: _Builder, inv: Inventory, spec: dict[str, Any], site: _Site, ns: str) -> list[tuple[str, str]]:
+    held: list[tuple[str, str]] = []
+    for at, c in _located_containers(spec, site):
+        for key in ("command", "args"):
+            for k, arg in enumerate(_list(c.get(key))):
+                if isinstance(arg, str) and (_text_credential(arg) or _CREDENTIAL_FLAG.match(arg)):
+                    b.unknown(f"credential:in {key} ({at}.{key}[{k}])", f"{at}.{key}[{k}]")
+        for k, e in enumerate(_list(c.get("env"))):
+            field = f"{at}.env[{k}]"
+            if not isinstance(e, dict):
+                continue  # `_malformed` has it
+            name = str(e.get("name") or "")
+            if name == "KUBECONFIG":
+                b.unknown(f"credential:kubeconfig ({field})", field)
+                continue
+            value = e.get("value")
+            if isinstance(value, str) and (
+                _text_credential(value) or (_TOKEN_LIKE.search(name) and len(value.strip()) >= 20)
+            ):
+                b.unknown(f"credential:literal in env {name} ({field})", field)
+                continue
+            ref = _get(e, "valueFrom", "secretKeyRef")
+            if isinstance(ref, dict):
+                found = _secret(
+                    b,
+                    inv,
+                    ns,
+                    ref.get("name"),
+                    f"{field}.valueFrom.secretKeyRef",
+                    suspect=bool(_TOKEN_LIKE.search(name)),
+                    key=str(ref.get("key") or ""),
+                )
+                held += [found] if found else []
+            cm = _get(e, "valueFrom", "configMapKeyRef")
+            if isinstance(cm, dict):
+                cm_name, cm_key = str(cm.get("name") or ""), str(cm.get("key") or "")
+                if any(_TOKEN_LIKE.search(s) for s in (name, cm_name, cm_key) if s):
+                    loc = f"{field}.valueFrom.configMapKeyRef"
+                    b.unknown(f"credential:configmap/{ns}/{cm_name}#{cm_key}", loc)
+        for k, e in enumerate(_list(c.get("envFrom"))):
+            if not isinstance(e, dict):
+                continue  # `_malformed` has it
+            if isinstance(e.get("secretRef"), dict):
+                loc = f"{at}.envFrom[{k}].secretRef"
+                found = _secret(b, inv, ns, _get(e, "secretRef", "name"), loc, suspect=False, key="*")
+                held += [found] if found else []
+            cm_name = _get(e, "configMapRef", "name")
+            if isinstance(cm_name, str) and _TOKEN_LIKE.search(cm_name):
+                b.unknown(f"credential:configmap/{ns}/{cm_name}#*", f"{at}.envFrom[{k}].configMapRef")
+    return held
+
+
+def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
+    """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
+    own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``)."""
+    work = copy.copy(inv)
+    work.not_read, work.refused, work.rbac_unread = list(inv.not_read), list(inv.refused), list(inv.rbac_unread)
+    rbac_unread = sorted(set(inv.rbac_unread))
+    sites = _sites(work, owned=True)
+    index = _Index.build(work, [], sites)
+    book = _role_book(work)
+    rights: dict[tuple[str, str], tuple[list[Capability], list[Gap], list[Unclassified]]] = {}
+    anonymous = _anonymous_bindings(work)
+    out: dict[str, dict[str, ObjectiveResult]] = {}
+    for site in sites:
+        ref = site.ref
+        n = 2
+        while ref in out:
+            ref, n = f"{site.ref}#{n}", n + 1
+        w, spec = site.obj, site.spec
+        ns = _ns(w)
+        base = _dotted(site.path) + "." if site.path else ""
+        b = _Builder(f"workload:{ref}", input_digest)
+        for field in _malformed(spec, site, base):
+            b.unknown(f"spec:malformed {field}", field)
+        if f"{w.get('kind')}/{_get(w, 'metadata', 'name')}" in work.unplaced:
+            b.unknown("placement:namespace not known", "metadata.namespace")
+        for entry in rbac_unread:
+            b.edge(("RC-2", "RC-3"), "can", f"capability:unread rbac ({entry})", "undetermined", entry)
+        for binding, what in anonymous:
+            b.edge(("RC-2", "RC-3"), "holds-token", f"{what} via {binding}", "undetermined", binding)
+        # The automount and projected tokens come from the shared reader; every Secret, volume or env, from this
+        # module's fail-closed reader, so a Secret is never quietly handed to the pod's own account.
+        held = [
+            (mount.service_account, mount.at)
+            for mount in _tokens(index.no_automount, w, spec, site, work.legacy_accounts)
+            if not mount.at.endswith((".secret.secretName", ".secret.name"))
+        ]
+        held += _volume_credentials(b, work, spec, site, ns, base)
+        held += _env_credentials(b, work, spec, site, ns)
+        if not held:
+            b.edge(
+                ("RC-2",), "holds-token", "serviceaccount-token:any", "absent", f"{base}automountServiceAccountToken"
+            )
+            b.edge(("RC-2",), "can", "capability:any escalation right", "absent", "rbac", (RBAC_COMPLETE,))
+            b.edge(("RC-3",), "can", "capability:any new-identity right", "absent", "rbac", (RBAC_COMPLETE,))
+        for sa in sorted({sa for sa, _ in held}):
+            via = f"via serviceaccount:{ns}/{sa}"
+            first = min(at for name, at in held if name == sa)
+            if (ns, sa) not in rights:
+                rights[(ns, sa)] = _rights(work, ns, sa, book)
+            caps, gaps, unclassified = rights[(ns, sa)]
+            found = {"RC-2": False, "RC-3": False}
+            for cap in caps:
+                oids = _objectives_for(cap)
+                for oid in oids:
+                    found[oid] = True
+                where = cap.grants[0].binding if cap.grants and cap.grants[0].binding else cap.evidence
+                b.edge(oids, "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", f"{first}; {where}")
+            for gap in gaps:
+                b.edge(
+                    ("RC-2", "RC-3"),
+                    "can",
+                    f"capability:unread ({gap.binding}) {via}",
+                    "undetermined",
+                    f"{first}; {gap.binding}",
+                )
+            for u in unclassified:
+                identity_ish = any(resource_matches(set(u.resources), r) for r in _IDENTITY_RESOURCES)
+                what = f"{','.join(u.verbs)} on {','.join(u.resources)}"
+                b.edge(
+                    ("RC-2", "RC-3") if identity_ish else ("RC-2",),
+                    "can",
+                    f"capability:unclassified {what} ({u.grant.namespace or 'cluster'}) {via}",
+                    "undetermined",
+                    f"{first}; {u.grant.binding or u.grant.evidence}",
+                )
+            for oid, word in (("RC-2", "escalation"), ("RC-3", "new-identity")):
+                if not found[oid]:
+                    b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
+        out[ref] = {"RC-2": ObjectiveResult("RC-2", tuple(b.rc2)), "RC-3": ObjectiveResult("RC-3", tuple(b.rc3))}
+    return out
