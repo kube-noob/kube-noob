@@ -565,8 +565,13 @@ class Inventory:
         if k == "Secret":
             self.dropped_unread += 1  # never analysed, never echoed
             if obj.get("type") == LEGACY_SA_TYPE:
-                account = _get(obj, "metadata", "annotations", "kubernetes.io/service-account.name")
-                self.legacy_accounts[(_ns(obj), _name(obj))] = str(account or "")
+                account = str(_get(obj, "metadata", "annotations", "kubernetes.io/service-account.name") or "")
+                key = (_ns(obj), _name(obj))
+                # Two token Secrets of one name naming different accounts: whose token the pod mounts is not known,
+                # and the last one read must not decide it (G469 red team, H2). "" is the unattributed token.
+                if key in self.legacy_accounts and self.legacy_accounts[key] != account:
+                    account = ""
+                self.legacy_accounts[key] = account
             else:
                 self.other_secrets.add((_ns(obj), _name(obj)))
             return
@@ -1683,11 +1688,14 @@ def _malformed_rule(rule: Any) -> str | None:
     return f"{', '.join(bad)} {'is' if len(bad) == 1 else 'are'} not a list" if bad else None
 
 
-def _grants(inv: Inventory, sa_ns: str, sa: str, gaps: list[Gap] | None = None) -> list[Grant]:
+def _grants(
+    inv: Inventory, sa_ns: str, sa: str, gaps: list[Gap] | None = None, book: RoleBook | None = None
+) -> list[Grant]:
     """Every RBAC rule that applies to the ServiceAccount. ``gaps`` collects the bindings that name it, or may name
     it, whose rules the input cannot show in full: a role not in it, an aggregated or duplicated role, a stand-in for a
-    built-in, or a field that is not the shape the API requires (G273)."""
-    book = _role_book(inv)
+    built-in, or a field that is not the shape the API requires (G273). ``book``: the inventory's roles, read once by
+    a caller that asks for many accounts -- rebuilt per account it made containment quadratic (G469 red team, M4)."""
+    book = book if book is not None else _role_book(inv)
     out: list[Grant] = []
 
     def gap(b: dict[str, Any], who: str, at: str, role_ref: str, reason: str, *, unread: bool = False) -> None:
@@ -2318,6 +2326,19 @@ def _legacy_mount(
     base: str,
     legacy_accounts: dict[tuple[str, str], str],
 ) -> Mount | None:
+    """The first legacy token Secret mount (see ``_legacy_mounts``), or None."""
+    return next(_legacy_mounts(spec, site, ns, sa, who, base, legacy_accounts), None)
+
+
+def _legacy_mounts(
+    spec: dict[str, Any],
+    site: _Site | None,
+    ns: str,
+    sa: str,
+    who: str,
+    base: str,
+    legacy_accounts: dict[tuple[str, str], str],
+) -> Iterator[Mount]:
     """A legacy token Secret mounted as a volume: a Secret of type service-account-token (its annotation names the
     account), or any Secret volume at the token path. Before 1.24 every account had one; they can still be made by
     hand (https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/
@@ -2337,7 +2358,7 @@ def _legacy_mount(
             name = _get(src, "secret", "name")
             if isinstance(name, str) and (ns, name) in legacy_accounts:
                 account = legacy_accounts[(ns, name)] or sa
-                return Mount(
+                yield Mount(
                     account,
                     f"{who}; volume {v.get('name')} projects Secret {name}, a service-account-token Secret of "
                     f"ServiceAccount {account}",
@@ -2350,14 +2371,15 @@ def _legacy_mount(
         at_token_dir = SA_MOUNT_DIR in paths[str(v.get("name"))]
         if (ns, secret) in legacy_accounts:
             account = legacy_accounts[(ns, secret)] or sa
-            return Mount(
+            yield Mount(
                 account,
                 f"{who}; volume {v.get('name')} mounts Secret {secret}, a service-account-token Secret of "
                 f"ServiceAccount {account}",
                 at,
             )
+            continue
         if at_token_dir:
-            return Mount(
+            yield Mount(
                 sa,
                 f"{who}; volume {v.get('name')} mounts Secret {secret} at {SA_MOUNT_DIR}",
                 at,
@@ -2366,7 +2388,6 @@ def _legacy_mount(
                     f"holds is not known; ServiceAccount {sa}'s rights are listed"
                 ),
             )
-    return None
 
 
 def _token(
@@ -2376,14 +2397,28 @@ def _token(
     site: _Site | None = None,
     legacy_accounts: dict[tuple[str, str], str] | None = None,
 ) -> Mount | None:
-    """The token mount when the pod has one, else None. ``no_automount``: the ServiceAccounts that turn automount
-    off, by (namespace, name).
+    """The first way the pod holds a token (see ``_tokens``), or None. ``posture`` follows this one; containment
+    follows them all (G469)."""
+    return next(iter(_tokens(no_automount, w, spec, site, legacy_accounts)), None)
 
-    Two ways in: the automounted token, and a projected volume with a `serviceAccountToken` source mounted by a
+
+def _tokens(
+    no_automount: set[tuple[str, str]],
+    w: dict[str, Any],
+    spec: dict[str, Any],
+    site: _Site | None = None,
+    legacy_accounts: dict[tuple[str, str], str] | None = None,
+) -> list[Mount]:
+    """Every way the pod holds a ServiceAccount token, the one ``_token`` returns first. ``no_automount``: the
+    ServiceAccounts that turn automount off, by (namespace, name).
+
+    Three ways in: the automounted token; a projected volume with a `serviceAccountToken` source mounted by a
     container -- which `automountServiceAccountToken: false` does not touch
     (https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/
-    #serviceaccount-token-volume-projection). Reading only the first said "no token, no API rights" for a pod that
-    holds its account's token at a path of its choosing (G273)."""
+    #serviceaccount-token-volume-projection); and a token Secret mounted as a volume. Reading only the first said
+    "no token, no API rights" for a pod that holds its account's token at a path of its choosing (G273), and
+    stopping at the first said the same of a pod that automounts a powerless account beside a mounted cluster-admin
+    token Secret (G469)."""
     base = _dotted(site.path) + "." if site is not None and site.path else ""
     named_by = next((f for f in ("serviceAccountName", "serviceAccount") if spec.get(f)), None)
     sa = str(spec.get(named_by) if named_by else "default")
@@ -2391,9 +2426,10 @@ def _token(
     sa_at = f"{base}{named_by or 'serviceAccountName'}"
     pod_flag = spec.get("automountServiceAccountToken")
     automount = pod_flag is not False and not (pod_flag is not True and (_ns(w), sa) in no_automount)
+    out: list[Mount] = []
     if automount:
         how = "automountServiceAccountToken=true" if pod_flag is True else "token mounted (automount not turned off)"
-        return Mount(sa, f"{who}; {how}", sa_at)
+        out.append(Mount(sa, f"{who}; {how}", sa_at))
     mounted = {
         str(m.get("name"))
         for _at, c in _located_containers(spec, site)
@@ -2407,15 +2443,19 @@ def _token(
             tok = _get(src, "serviceAccountToken")
             if isinstance(tok, dict):
                 audience = str(tok.get("audience") or "")
-                return Mount(
-                    sa,
-                    f"{who}; volume {v.get('name')} projects its token (projected.sources[{j}].serviceAccountToken"
-                    + (f", audience {audience}" if audience else "")
-                    + ") although automount is off",
-                    f"{base}volumes[{i}].projected.sources[{j}].serviceAccountToken",
-                    audience,
+                out.append(
+                    Mount(
+                        sa,
+                        f"{who}; volume {v.get('name')} projects its token (projected.sources[{j}]"
+                        ".serviceAccountToken"
+                        + (f", audience {audience}" if audience else "")
+                        + (") although automount is off" if not automount else ")"),
+                        f"{base}volumes[{i}].projected.sources[{j}].serviceAccountToken",
+                        audience,
+                    )
                 )
-    return _legacy_mount(spec, site, _ns(w), sa, who, base, legacy_accounts or {})
+    out.extend(_legacy_mounts(spec, site, _ns(w), sa, who, base, legacy_accounts or {}))
+    return out
 
 
 # --- the scan ----------------------------------------------------------------------------------------------------
