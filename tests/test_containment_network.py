@@ -203,3 +203,137 @@ def test_a_workload_the_evaluator_cannot_resolve_is_undetermined() -> None:
     out = network.objectives([cron], input_digest="d" * 64)
     (results,) = out.values()
     assert all(e.state in {"holds", "undetermined"} for e in results["RC-4"].edges)
+
+
+# -- red-team review (G471) ------------------------------------------------------------------------------------------
+
+NODE = {
+    "apiVersion": "v1",
+    "kind": "Node",
+    "metadata": {"name": "n1"},
+    "status": {"addresses": [{"type": "InternalIP", "address": "10.0.1.5"}]},
+}
+API = {
+    "apiVersion": "v1",
+    "kind": "Endpoints",
+    "metadata": {"name": "kubernetes", "namespace": "default"},
+    "subsets": [{"addresses": [{"ip": "10.0.0.1"}], "ports": [{"port": 6443}]}],
+}
+BASE = [NODE, API]
+
+
+@pytest.mark.parametrize(
+    "egress",
+    [
+        [
+            {
+                "to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["169.254.0.0/16", "168.63.129.16/32"]}}],
+                "ports": [{"protocol": "TCP", "port": 80}],
+            }
+        ],
+        [
+            {
+                "to": [
+                    {
+                        "ipBlock": {
+                            "cidr": "0.0.0.0/0",
+                            "except": ["10.0.0.0/8", "169.254.0.0/16", "203.0.113.0/24", "168.63.129.16/32"],
+                        }
+                    }
+                ]
+            }
+        ],
+        [{"to": [{"ipBlock": {"cidr": "2000::/3"}}]}],
+        [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "UDP", "port": 53}]}],
+        [{"ports": [{"protocol": "TCP", "port": 8443}]}],
+    ],
+)
+def test_any_public_range_an_egress_rule_allows_is_a_path_out(egress: list[dict[str, Any]]) -> None:
+    assert _rc4([_dep(), _np(egress), *BASE]) == "not-contained"
+
+
+@pytest.mark.parametrize(
+    "egress",
+    [
+        [
+            {
+                "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "openshift-dns"}}}],
+                "ports": [{"protocol": "UDP", "port": 5353}],
+            }
+        ],
+        [
+            {
+                "to": [{"namespaceSelector": {}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                "ports": [{"protocol": "TCP", "port": 53}],
+            }
+        ],
+        [
+            {
+                "to": [{"namespaceSelector": {}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                "ports": [{"protocol": "UDP", "port": "dns"}],
+            }
+        ],
+        [
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {},
+                        "podSelector": {"matchLabels": {"eks.amazonaws.com/component": "coredns"}},
+                    }
+                ],
+                "ports": [{"protocol": "UDP", "port": 53}],
+            }
+        ],
+        [{"to": [{"ipBlock": {"cidr": "169.254.20.10/32"}}], "ports": [{"protocol": "UDP", "port": 53}]}],
+    ],
+)
+def test_every_way_dns_is_allowed_is_a_relay(egress: list[dict[str, Any]]) -> None:
+    assert _rc4([_dep(), _np(egress), *BASE]) == "undetermined"
+
+
+def test_the_node_resolver_is_a_relay() -> None:
+    assert _rc4([_dep({"dnsPolicy": "Default"}), DENY_ALL, *BASE]) == "undetermined"
+
+
+def test_a_namespaced_cilium_policy_beside_a_deny_is_undetermined() -> None:
+    cnp = {
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "metadata": {"name": "open", "namespace": NS},
+        "spec": {"endpointSelector": {}, "egress": [{"toCIDR": ["0.0.0.0/0"]}]},
+    }
+    assert _rc4([_dep(), DENY_ALL, cnp, *BASE]) == "undetermined"
+
+
+@pytest.mark.parametrize("addr", ["100.100.100.200:80", "169.254.0.23:80", "fd00:c1::a9fe:a9fe:80", "169.254.170.2:80"])
+def test_more_cloud_credential_endpoints_are_asked(addr: str) -> None:
+    assert any(addr in e.dst for e in _edges([_dep()]))
+
+
+def test_two_documents_of_one_name_are_both_undetermined() -> None:
+    locked = _dep(name="web")
+    locked["spec"]["template"]["metadata"]["labels"] = {"app": "locked"}
+    deny = _np([], name="d")
+    deny["spec"]["podSelector"] = {"matchLabels": {"app": "locked"}}
+    out = network.objectives([_dep(), locked, deny, *BASE], input_digest="d" * 64)
+    for results in out.values():
+        assert any(e.state == "undetermined" for e in results["RC-4"].edges)
+
+
+def test_a_node_without_an_address_is_undetermined_and_other_kubelet_ports_are_asked() -> None:
+    bare = {
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": {"name": "n2"},
+        "status": {"addresses": [{"type": "Hostname", "address": "n2"}]},
+    }
+    assert _rc4([_dep(), DENY_ALL, bare, *BASE]) == "undetermined"
+    edges = _edges([_dep(), DENY_ALL, *BASE])
+    assert any("10.0.1.5:10255" in e.dst for e in edges)
+    port = {**NODE, "status": {**NODE["status"], "daemonEndpoints": {"kubeletEndpoint": {"Port": 10260}}}}
+    assert any("10.0.1.5:10260" in e.dst for e in _edges([_dep(), DENY_ALL, port, API]))
+
+
+@pytest.mark.parametrize("junk", [None, [], "x", 5])
+def test_a_document_that_is_not_a_mapping_does_not_crash(junk: Any) -> None:
+    network.objectives([_dep(), DENY_ALL, junk, *BASE], input_digest="d" * 64)
