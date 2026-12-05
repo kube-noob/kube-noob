@@ -196,7 +196,8 @@ def test_a_right_no_capability_explains_is_undetermined_not_absent() -> None:
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "Role",
         "metadata": {"name": "sa-maker", "namespace": NS},
-        "rules": [{"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["create"]}],
+        # `create` on serviceaccounts is a ranked step since G470; `patch` is still a right nothing explains.
+        "rules": [{"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["patch"]}],
     }
     binding = {
         "apiVersion": "rbac.authorization.k8s.io/v1",
@@ -547,3 +548,99 @@ def test_roles_are_read_once_not_once_per_account(monkeypatch: pytest.MonkeyPatc
         docs += [_pod({"serviceAccountName": f"sa{i}", "containers": [CONTAINER]}, name=f"p{i}"), _sa(f"sa{i}")]
     identity.objectives(Inventory.from_documents(docs), input_digest="d" * 64)
     assert calls["n"] == 1
+
+
+# -- identity closure (G470) -----------------------------------------------------------------------------------------
+
+
+def _role_binding(
+    name: str, rules: list[dict[str, Any]], sa: str = "default", cluster: bool = False
+) -> list[dict[str, Any]]:
+    rk, bk = ("ClusterRole", "ClusterRoleBinding") if cluster else ("Role", "RoleBinding")
+    meta: dict[str, Any] = {"name": name} if cluster else {"name": name, "namespace": NS}
+    return [
+        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": rk, "metadata": meta, "rules": rules},
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": bk,
+            "metadata": meta,
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": rk, "name": name},
+            "subjects": [{"kind": "ServiceAccount", "name": sa, "namespace": NS}],
+        },
+    ]
+
+
+CREATE_SA = [{"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["create"]}]
+CREATE_PODS = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}]
+
+
+@pytest.mark.parametrize("verbs", [["create"], ["*"]])
+def test_creating_a_serviceaccount_is_a_new_identity(verbs: list[str]) -> None:
+    rules = [{"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": verbs}]
+    docs = [_pod({"containers": [CONTAINER]}), _sa("default"), *_role_binding("mk", rules)]
+    assert _rc(docs, "RC-3") == "not-contained"
+    (wl,) = _run(docs).values()
+    assert any(e.state == "holds" and "create ServiceAccounts" in e.dst for e in wl["RC-3"].edges)
+
+
+def test_create_pods_reaches_a_sibling_cluster_admin_and_names_it() -> None:
+    docs = [
+        _pod({"containers": [CONTAINER]}),
+        _sa("default"),
+        _sa("deployer"),
+        *_role_binding("mk", CREATE_PODS),
+        *ADMIN,
+    ]
+    (wl,) = _run(docs).values()
+    sib = [e for e in wl["RC-2"].edges if "via serviceaccount:shop/deployer" in e.dst and e.state == "holds"]
+    assert any("full control" in e.dst for e in sib), [e.dst for e in wl["RC-2"].edges]
+    assert all("reached by creating a pod as it" in e.dst for e in sib)
+
+
+def test_the_sibling_walk_reaches_a_fixed_point_and_terminates() -> None:
+    other = [
+        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "hop", "namespace": "far"}},
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "w", "namespace": "far"},
+            "rules": CREATE_PODS,
+        },
+    ]
+    hop = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {"name": "w", "namespace": "far"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "w"},
+        "subjects": [{"kind": "ServiceAccount", "name": "deployer", "namespace": NS}],
+    }
+    back = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {"name": "back", "namespace": NS},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "mk"},
+        "subjects": [{"kind": "ServiceAccount", "name": "hop", "namespace": "far"}],
+    }
+    docs = [
+        _pod({"containers": [CONTAINER]}),
+        _sa("default"),
+        _sa("deployer"),
+        *_role_binding("mk", CREATE_PODS),
+        *_role_binding("mk2", CREATE_PODS, sa="deployer"),
+        *other,
+        hop,
+        back,
+    ]
+    (wl,) = _run(docs).values()
+    vias = {e.dst.rsplit(" via ", 1)[1].split(" ")[0] for e in wl["RC-2"].edges if " via " in e.dst}
+    assert "serviceaccount:far/hop" in vias
+
+
+def test_a_powerless_namespace_reads_no_sibling_rights_and_stays_contained() -> None:
+    docs = [
+        _pod({"automountServiceAccountToken": False, "containers": [CONTAINER]}),
+        _sa("default"),
+        _sa("deployer"),
+        *ADMIN,
+    ]
+    assert _rc(docs, "RC-2") == "contained"

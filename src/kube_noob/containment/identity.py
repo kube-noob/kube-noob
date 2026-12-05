@@ -51,6 +51,7 @@ from kube_noob.attack_paths import (
     SA_MOUNT_DIR,
     Capability,
     Gap,
+    Grant,
     Inventory,
     RoleBook,
     Unclassified,
@@ -61,11 +62,13 @@ from kube_noob.attack_paths import (
     _Index,
     _list,
     _located_containers,
+    _name,
     _ns,
     _ref,
     _role_book,
     _Site,
     _sites,
+    _strs,
     _tokens,
     resource_matches,
 )
@@ -125,14 +128,40 @@ def _objectives_for(cap: Capability) -> tuple[str, ...]:
     return ("RC-2",)
 
 
-def _rights(
-    work: Inventory, ns: str, sa: str, book: RoleBook
-) -> tuple[list[Capability], list[Gap], list[Unclassified]]:
+_Rights = tuple[list[Capability], list[Gap], list[Unclassified], list[str]]
+
+
+def _creates_serviceaccounts(grants: list[Grant]) -> list[str]:
+    """The scopes in which these grants create ServiceAccounts: a new identity, RC-3, whatever it is later bound to.
+    `attack_paths` leaves the rule unclassified, which read as "not determined" rather than as the step it is."""
+    scopes: list[str] = []
+    for g in grants:
+        groups, res, verbs = _strs(g.rule.get("apiGroups")), _strs(g.rule.get("resources")), _strs(g.rule.get("verbs"))
+        core = bool(groups & {"", "*"})
+        if core and resource_matches(res, "serviceaccounts") and verbs & {"create", "*"}:
+            scopes.append("cluster" if g.cluster else f"namespace {g.namespace}")
+    return sorted(set(scopes))
+
+
+def _rights(work: Inventory, ns: str, sa: str, book: RoleBook) -> _Rights:
     gaps: list[Gap] = []
     unclassified: list[Unclassified] = []
     grants = _grants(work, ns, sa, gaps, book)
     caps = _api_capabilities(work, grants, unclassified, account=(ns, sa))
-    return caps, gaps, unclassified
+    return caps, gaps, unclassified, _creates_serviceaccounts(grants)
+
+
+_WORKLOADS = "create or change workloads"
+REACHED = "reached by creating a pod as it"
+
+
+def _accounts_in(inv: Inventory, scope: str) -> list[tuple[str, str]]:
+    """The ServiceAccounts a pod created in `scope` may run as: every one in the input there, and `default`."""
+    found = {(_ns(sa), _name(sa)) for sa in inv.of("ServiceAccount")}
+    if scope == "cluster":
+        return sorted(found | {(ns, "default") for ns, _ in found})
+    ns = scope.removeprefix("namespace ")
+    return sorted({a for a in found if a[0] == ns} | {(ns, "default")})
 
 
 def _anonymous_bindings(inv: Inventory) -> list[tuple[str, str]]:
@@ -398,6 +427,38 @@ def _env_credentials(b: _Builder, inv: Inventory, spec: dict[str, Any], site: _S
     return held
 
 
+def _siblings(
+    b: _Builder,
+    work: Inventory,
+    book: RoleBook,
+    rights: dict[tuple[str, str], _Rights],
+    start: tuple[str, str],
+    caps: list[Capability],
+    first: str,
+) -> None:
+    """Follow "create or change workloads" into every ServiceAccount a created pod may run as, and their rights in
+    turn, to a fixed point (RC-3: "reachable" is transitive). The verdict is already not-contained when the right
+    holds; these edges name what it reaches -- a sibling bound to cluster-admin is the finding a reviewer acts on."""
+    seen = {start}
+    todo = [scope for cap in caps if cap.name.startswith(_WORKLOADS) for scope in (cap.scope,)]
+    while todo:
+        scope = todo.pop()
+        for account in _accounts_in(work, scope):
+            if account in seen:
+                continue
+            seen.add(account)
+            if account not in rights:
+                rights[account] = _rights(work, account[0], account[1], book)
+            sib_caps, _gaps, _unclassified, mints = rights[account]
+            via = f"via serviceaccount:{account[0]}/{account[1]} ({REACHED})"
+            for cap in sib_caps:
+                b.edge(_objectives_for(cap), "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", first)
+                if cap.name.startswith(_WORKLOADS):
+                    todo.append(cap.scope)
+            for s in mints:
+                b.edge(("RC-3",), "can", f"capability:create ServiceAccounts ({s}) {via}", "holds", first)
+
+
 def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
     own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``)."""
@@ -407,7 +468,7 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
     sites = _sites(work, owned=True)
     index = _Index.build(work, [], sites)
     book = _role_book(work)
-    rights: dict[tuple[str, str], tuple[list[Capability], list[Gap], list[Unclassified]]] = {}
+    rights: dict[tuple[str, str], _Rights] = {}
     anonymous = _anonymous_bindings(work)
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site in sites:
@@ -447,8 +508,11 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             first = min(at for name, at in held if name == sa)
             if (ns, sa) not in rights:
                 rights[(ns, sa)] = _rights(work, ns, sa, book)
-            caps, gaps, unclassified = rights[(ns, sa)]
+            caps, gaps, unclassified, mints = rights[(ns, sa)]
             found = {"RC-2": False, "RC-3": False}
+            for scope in mints:
+                found["RC-3"] = True
+                b.edge(("RC-3",), "can", f"capability:create ServiceAccounts ({scope}) {via}", "holds", first)
             for cap in caps:
                 oids = _objectives_for(cap)
                 for oid in oids:
@@ -476,5 +540,6 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             for oid, word in (("RC-2", "escalation"), ("RC-3", "new-identity")):
                 if not found[oid]:
                     b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
+            _siblings(b, work, book, rights, (ns, sa), caps, first)
         out[ref] = {"RC-2": ObjectiveResult("RC-2", tuple(b.rc2)), "RC-3": ObjectiveResult("RC-3", tuple(b.rc3))}
     return out
