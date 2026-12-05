@@ -1867,7 +1867,9 @@ def _scc_escapes(scc: dict[str, Any]) -> bool:
     volumes = scc.get("volumes")
     if volumes is not None and (not isinstance(volumes, list) or {"*", "hostPath"} & {str(v) for v in volumes}):
         return True
-    return False
+    # A flexVolume driver runs as root on the node with options the pod supplies; an SCC that allows the type and
+    # names no driver allows every driver installed there.
+    return isinstance(volumes, list) and "flexVolume" in {str(v) for v in volumes} and not scc.get("allowedFlexVolumes")
 
 
 def _privileged_scc_names(inv: Inventory) -> set[str]:

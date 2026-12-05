@@ -32,13 +32,23 @@ from typing import Any
 
 from kube_noob.attack_paths import (
     Inventory,
+    RoleBook,
     _dotted,
+    _get,
+    _grants,
     _list,
     _located_containers,
+    _name,
     _node_capabilities,
+    _ns,
+    _role_book,
+    _scc_escapes,
     _Site,
     _sites,
+    _strs,
+    resource_matches,
 )
+from kube_noob.audit.podspec import EMBEDDED_CONTAINER_KEYS, INJECTED_CONTAINERS
 from kube_noob.audit.rules import DANGEROUS_CAPS, PSS_RESTRICTED_ALLOWED_ADD
 from kube_noob.containment.model import Edge, ObjectiveResult, Source
 from kube_noob.yamlio import get_path
@@ -72,13 +82,58 @@ SAFE_SYSCTLS = frozenset(
 SAFE_SELINUX_TYPES = frozenset({"", "container_t", "container_init_t", "container_kvm_t", "container_engine_t"})
 _APPARMOR_ANNOTATION = "container.apparmor.security.beta.kubernetes.io/"
 _POD_BOOLS = ("hostPID", "hostIPC", "hostNetwork")
+#: The built-in SCCs that set every restricted field a manifest may leave unset (OpenShift 4.11 and later).
+RESTRICTED_SCCS = frozenset({"restricted-v2", "nonroot-v2"})
+
+
+def _sets_restricted(scc: dict[str, Any]) -> bool:
+    """Whether an SCC fills in what Pod Security `restricted` asks for when the pod leaves it unset: a non-root UID
+    strategy, privilege escalation off, every capability dropped, a confined seccomp profile, and no escape."""
+    run_as = scc.get("runAsUser")
+    seccomp = scc.get("seccompProfiles")
+    return (
+        isinstance(run_as, dict)
+        and run_as.get("type") in {"MustRunAsRange", "MustRunAsNonRoot"}
+        and scc.get("allowPrivilegeEscalation") is False
+        and "ALL" in _strs(scc.get("requiredDropCapabilities"))
+        and isinstance(seccomp, list)
+        and bool(seccomp)
+        and not {"*", "unconfined"} & {str(x) for x in seccomp}
+        and not _scc_escapes(scc)
+    )
+
+
+def _loose_sccs(inv: Inventory, ns: str, sa: str, book: RoleBook) -> list[str]:
+    """The SCCs this ServiceAccount may use that do not set the restricted fields: a pod it runs may be admitted under
+    one of them with the image's user and the runtime's defaults, so `admission-sets-restricted-defaults` does not
+    hold for it. A `use` grant without resourceNames covers every SCC, the privileged ones included."""
+    defined = {_name(scc): scc for scc in inv.of("SecurityContextConstraints")}
+    loose: set[str] = set()
+    for g in _grants(inv, ns, sa, None, book):
+        groups, res, verbs = _strs(g.rule.get("apiGroups")), _strs(g.rule.get("resources")), _strs(g.rule.get("verbs"))
+        if not (groups & {"security.openshift.io", "*"} and resource_matches(res, "securitycontextconstraints")):
+            continue
+        if not verbs & {"use", "*"}:
+            continue
+        names = _strs(g.rule.get("resourceNames")) or {"*"}
+        for name in names:
+            if name in defined:
+                ok = _sets_restricted(defined[name])
+            else:
+                ok = name in RESTRICTED_SCCS
+            if not ok:
+                loose.add(name)
+    return sorted(loose)
+
+
 _INHERITED = ("runAsNonRoot", "runAsUser", "seccompProfile", "seLinuxOptions", "appArmorProfile")
 
 
 class _Builder:
-    def __init__(self, me: str, digest: str) -> None:
+    def __init__(self, me: str, digest: str, loose: list[str] | None = None) -> None:
         self.me = me
         self.digest = digest
+        self.loose = loose or []
         self.rc1: list[Edge] = []
         self.rc7: list[Edge] = []
 
@@ -94,6 +149,10 @@ class _Builder:
         self.add(self.rc1, "can", f"in-pod:{what} ({at})", "undetermined", at)
 
     def defaulted(self, field: str, at: str) -> None:
+        if self.loose:
+            sccs = ", ".join(self.loose)
+            self.unknown(f"{field} unset, and the ServiceAccount may be admitted under SCC {sccs}, which leaves it", at)
+            return
         self.add(
             self.rc1, "can", f"in-pod:{field} unset, decided at admission ({at})", "absent", at, (ADMISSION_DEFAULTS,)
         )
@@ -129,7 +188,12 @@ def _pod_level(b: _Builder, spec: dict[str, Any], base: str) -> dict[str, Any] |
             b.unknown("spec:malformed volume", at)
             continue
         for kind in (k for k in v if k != "name"):
-            if kind == "hostPath" or kind in RESTRICTED_VOLUMES:
+            if kind == "hostPath":
+                # `_node_capabilities` reads a hostPath only when its path is text; any other shape is unknown.
+                if not isinstance(_get(v, "hostPath", "path"), str):
+                    b.unknown("spec:malformed hostPath", f"{at}.hostPath")
+                continue
+            if kind in RESTRICTED_VOLUMES:
                 continue
             b.unknown(f"volume type {kind} is outside the restricted set", f"{at}.{kind}")
     raw = spec.get("securityContext")
@@ -138,6 +202,9 @@ def _pod_level(b: _Builder, spec: dict[str, Any], base: str) -> dict[str, Any] |
     if not isinstance(raw, dict):
         b.unknown("spec:malformed securityContext", f"{base}securityContext")
         return None
+    hp = _get(raw, "windowsOptions", "hostProcess")
+    if hp is not None and not isinstance(hp, bool):
+        b.unknown("spec:malformed windowsOptions.hostProcess", f"{base}securityContext.windowsOptions.hostProcess")
     sysctls = raw.get("sysctls")
     if sysctls is not None and not isinstance(sysctls, list):
         b.unknown("spec:malformed sysctls", f"{base}securityContext.sysctls")
@@ -152,8 +219,22 @@ def _pod_level(b: _Builder, spec: dict[str, Any], base: str) -> dict[str, Any] |
 
 
 def _container(
-    b: _Builder, c: dict[str, Any], at: str, pod_sc: dict[str, Any] | None, annotations: dict[str, Any], pod_at: str
+    b: _Builder,
+    c: dict[str, Any],
+    at: str,
+    pod_sc: dict[str, Any] | None,
+    annotations: dict[str, Any],
+    pod_at: str,
+    windows: bool = False,
 ) -> None:
+    for j, port in enumerate(_list(c.get("ports"))):
+        hport = port.get("hostPort") if isinstance(port, dict) else None
+        if hport in (None, 0):
+            continue
+        if isinstance(hport, int) and not isinstance(hport, bool):
+            b.holds(f"host port {hport}", f"{at}.ports[{j}].hostPort")
+        else:
+            b.unknown("spec:malformed hostPort", f"{at}.ports[{j}].hostPort")
     raw = c.get("securityContext")
     if raw is not None and not isinstance(raw, dict):
         b.unknown("spec:malformed securityContext", f"{at}.securityContext")
@@ -171,7 +252,11 @@ def _container(
     # Privilege escalation: false closes, true holds, unset is the runtime default (true).
     ape = sc.get("allowPrivilegeEscalation")
     ape_at = f"{at}.securityContext.allowPrivilegeEscalation"
-    if ape is True:
+    # Pod Security exempts a Windows pod from the Linux-only controls, and the API refuses most of those fields on
+    # one; asking it to set them (through the admission assumption) would be asking for something that cannot exist.
+    if windows:
+        pass
+    elif ape is True:
         b.holds("privilege escalation allowed", ape_at)
     elif ape is None:
         b.defaulted("allowPrivilegeEscalation", ape_at)
@@ -187,13 +272,19 @@ def _container(
         b.unknown("spec:malformed runAsNonRoot", nonroot_at)
     elif uid == 0:
         b.holds("runs as UID 0", uid_at)
+    elif uid is None and nonroot is False:
+        # Set, not unset: admission does not override it, and the image's USER -- which this input does not show --
+        # decides whether the container runs as root.
+        b.unknown("runAsNonRoot false: the image's user decides", nonroot_at)
     elif uid is None and nonroot is not True:
         b.defaulted("runAsNonRoot", nonroot_at)
 
     # Capabilities: drop must include ALL; add only NET_BIND_SERVICE (the dangerous ones are escapes, read below).
     caps = sc.get("capabilities")
     caps_at = f"{at}.securityContext.capabilities"
-    if caps is not None and not isinstance(caps, dict):
+    if windows:
+        pass
+    elif caps is not None and not isinstance(caps, dict):
         b.unknown("spec:malformed capabilities", caps_at)
     else:
         caps = caps or {}
@@ -213,28 +304,37 @@ def _container(
 
     # seccomp: RuntimeDefault or Localhost close, Unconfined holds, unset is the runtime default (none).
     seccomp, seccomp_at = eff("seccompProfile")
-    if seccomp is None:
+    kind = seccomp.get("type") if isinstance(seccomp, dict) else None
+    if windows:
+        pass
+    elif seccomp is None:
         b.defaulted("seccompProfile", seccomp_at)
-    elif not isinstance(seccomp, dict) or seccomp.get("type") not in {"RuntimeDefault", "Localhost", "Unconfined"}:
+    elif not isinstance(kind, str) or kind not in {"RuntimeDefault", "Localhost", "Unconfined"}:
         b.unknown("spec:malformed seccompProfile", seccomp_at)
     elif seccomp["type"] == "Unconfined":
         b.holds("seccomp unconfined", seccomp_at)
 
     # AppArmor: the field, or the annotation for this container.
     apparmor, apparmor_at = eff("appArmorProfile")
-    if apparmor is not None:
-        if not isinstance(apparmor, dict) or not isinstance(apparmor.get("type"), str):
-            b.unknown("spec:malformed appArmorProfile", apparmor_at)
-        elif apparmor["type"] == "Unconfined":
+    if apparmor is not None and not windows:
+        kind = apparmor.get("type") if isinstance(apparmor, dict) else None
+        if kind == "Unconfined":
             b.holds("AppArmor unconfined", apparmor_at)
+        elif kind not in {"RuntimeDefault", "Localhost"}:
+            b.unknown("spec:malformed appArmorProfile", apparmor_at)
     name = c.get("name")
-    note = annotations.get(f"{_APPARMOR_ANNOTATION}{name}") if isinstance(name, str) else None
-    if isinstance(note, str) and note == "unconfined":
-        b.holds("AppArmor unconfined (annotation)", f"metadata.annotations.{_APPARMOR_ANNOTATION}{name}")
+    key = f"{_APPARMOR_ANNOTATION}{name}"
+    if isinstance(name, str) and key in annotations and not windows:
+        note = annotations[key]
+        note_at = f"metadata.annotations.{key}"
+        if note == "unconfined":
+            b.holds("AppArmor unconfined (annotation)", note_at)
+        elif not (note == "runtime/default" or (isinstance(note, str) and note.startswith("localhost/"))):
+            b.unknown("AppArmor annotation outside runtime/default and localhost/*", note_at)
 
     # SELinux: a type outside the container types, or any user or role.
     selinux, selinux_at = eff("seLinuxOptions")
-    if selinux is not None:
+    if selinux is not None and not windows:
         if not isinstance(selinux, dict):
             b.unknown("spec:malformed seLinuxOptions", selinux_at)
         else:
@@ -246,12 +346,38 @@ def _container(
 
     if "privileged" in sc and not isinstance(sc["privileged"], bool):
         b.unknown("spec:malformed privileged", f"{at}.securityContext.privileged")
+    if sc.get("procMount") not in (None, "Default", "Unmasked"):
+        b.unknown("spec:malformed procMount", f"{at}.securityContext.procMount")
+    hp = _get(sc, "windowsOptions", "hostProcess")
+    if hp is not None and not isinstance(hp, bool):
+        b.unknown("spec:malformed windowsOptions.hostProcess", f"{at}.securityContext.windowsOptions.hostProcess")
     b.closed("no other step up", at)
+
+
+def _autoscaler(site: _Site) -> list[tuple[str, dict[str, Any]]]:
+    """The autoscaler sidecar KubeRay adds to the head pod when in-tree autoscaling is on. `_located_containers`
+    yields it only when `autoscalerOptions` carries an image or a securityContext; without them KubeRay still adds
+    it, with no securityContext, so it runs on the runtime's defaults."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    for where, joins in INJECTED_CONTAINERS.get(str(site.obj.get("kind")), ()):
+        if joins != site.path:
+            continue
+        cluster = get_path(site.obj, where[:-1])
+        if not isinstance(cluster, dict) or cluster.get("enableInTreeAutoscaling") is not True:
+            continue
+        opts = cluster.get(where[-1])
+        if isinstance(opts, dict) and ("image" in opts or "securityContext" in opts):
+            continue  # `_located_containers` reads it
+        sc = opts.get("securityContext") if isinstance(opts, dict) else None
+        out.append((_dotted(where), {"name": "autoscaler", **({"securityContext": sc} if sc is not None else {})}))
+    return out
 
 
 def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-1 and RC-7 results for every pod spec in the inventory, keyed like `identity.objectives`."""
     out: dict[str, dict[str, ObjectiveResult]] = {}
+    book = _role_book(inv)
+    loose_of: dict[tuple[str, str], list[str]] = {}
     for site in _sites(inv, owned=True):
         ref = site.ref
         n = 2
@@ -259,7 +385,15 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             ref, n = f"{site.ref}#{n}", n + 1
         w, spec = site.obj, site.spec
         base = _dotted(site.path) + "." if site.path else ""
-        b = _Builder(f"workload:{ref}", input_digest)
+        account = spec.get("serviceAccountName") or spec.get("serviceAccount") or "default"
+        if isinstance(account, str):
+            who = (_ns(w), account)
+            if who not in loose_of:
+                loose_of[who] = _loose_sccs(inv, who[0], who[1], book)
+            loose = loose_of[who]
+        else:
+            loose = ["(an account that cannot be read)"]
+        b = _Builder(f"workload:{ref}", input_digest, loose)
         pod_sc = _pod_level(b, spec, base)
         annotations = _annotations(site)
         for key in ("initContainers", "containers", "ephemeralContainers"):
@@ -268,8 +402,14 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             for i, c in enumerate(_list(spec.get(key))):
                 if not isinstance(c, dict):
                     b.unknown("spec:malformed container", f"{base}{key}[{i}]")
+        for key in EMBEDDED_CONTAINER_KEYS.get(site.path, ()):
+            if key in spec and not isinstance(spec[key], dict):
+                b.unknown("spec:malformed container", f"{base}{key}")
+        windows = _get(spec, "os", "name") == "windows"
         for at, c in _located_containers(spec, site):
-            _container(b, c, at, pod_sc, annotations, base)
+            _container(b, c, at, pod_sc, annotations, base, windows)
+        for at, c in _autoscaler(site):
+            _container(b, c, at, pod_sc, annotations, base, windows)
         escapes = _node_capabilities(w, spec, site)
         node = spec.get("nodeName") if isinstance(spec.get("nodeName"), str) else "the node it runs on"
         for cap in escapes:

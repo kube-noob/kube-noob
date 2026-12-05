@@ -644,3 +644,30 @@ def test_a_powerless_namespace_reads_no_sibling_rights_and_stays_contained() -> 
         *ADMIN,
     ]
     assert _rc(docs, "RC-2") == "contained"
+
+
+def test_create_serviceaccounts_restricted_by_name_authorizes_nothing() -> None:
+    rules = [{"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["create"], "resourceNames": ["x"]}]
+    docs = [
+        _pod({"containers": [CONTAINER]}),
+        _sa("default"),
+        *_role_binding("mk", rules),
+    ]
+    (wl,) = _run(docs).values()
+    assert not any("create ServiceAccounts" in e.dst for e in wl["RC-3"].edges)
+
+
+def test_a_sibling_named_only_in_a_binding_subject_is_still_reached() -> None:
+    admin = [ADMIN[0], {**ADMIN[1], "subjects": [{"kind": "ServiceAccount", "name": "ghost", "namespace": NS}]}]
+    docs = [_pod({"containers": [CONTAINER]}), _sa("default"), *_role_binding("mk", CREATE_PODS), *admin]
+    (wl,) = _run(docs).values()
+    assert any("serviceaccount:shop/ghost" in e.dst for e in wl["RC-2"].edges)
+
+
+def test_the_sibling_names_are_bounded_per_workload() -> None:
+    docs = [_pod({"containers": [CONTAINER]}), _sa("default"), *_role_binding("mk", CREATE_PODS)]
+    docs += [_sa(f"s{i}") for i in range(200)]
+    (wl,) = _run(docs).values()
+    named = {e.dst.rsplit(" via ", 1)[1] for e in wl["RC-2"].edges if identity.REACHED in e.dst and " via " in e.dst}
+    assert len(named) <= identity.MAX_SIBLINGS
+    assert any("more ServiceAccounts" in e.dst for e in wl["RC-2"].edges)

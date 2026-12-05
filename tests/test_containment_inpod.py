@@ -271,3 +271,159 @@ def test_a_restricted_like_scc_is_not_privileged() -> None:
         volumes=["configMap", "secret", "emptyDir", "projected", "persistentVolumeClaim", "downwardAPI"],
     )
     assert "mine" not in _privileged_scc_names(Inventory.from_documents([scc]))
+
+
+# -- the SCC a pod may be admitted under (G470, from the Gemini and Grok review) -------------------------------------
+# `admission-sets-restricted-defaults` holds on OpenShift only when every SCC the pod's ServiceAccount may use sets
+# them. One that does not (anyuid, the v1 `restricted`, a custom RunAsAny SCC) may admit the pod with the image's
+# user and the runtime's defaults, so an unset field there is undetermined, not closed by the assumption.
+
+BARE = {"name": "app", "image": IMAGE}
+
+
+def _use(*scc_names: str, sa: str = "default") -> list[dict[str, Any]]:
+    rule: dict[str, Any] = {
+        "apiGroups": ["security.openshift.io"],
+        "resources": ["securitycontextconstraints"],
+        "verbs": ["use"],
+    }
+    if scc_names:
+        rule["resourceNames"] = list(scc_names)
+    return [
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "scc", "namespace": NS},
+            "rules": [rule],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "scc", "namespace": NS},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "scc"},
+            "subjects": [{"kind": "ServiceAccount", "name": sa, "namespace": NS}],
+        },
+    ]
+
+
+@pytest.mark.parametrize("grant", [("anyuid",), ("restricted",), ()])
+def test_an_unset_field_is_undetermined_when_a_looser_scc_may_admit_the_pod(grant: tuple[str, ...]) -> None:
+    docs = [_pod({"containers": [BARE]}), *_use(*grant)]
+    assert _state(docs, accepted=frozenset({DEFAULTS})) == "undetermined"
+
+
+def test_restricted_v2_alone_keeps_the_assumption() -> None:
+    docs = [_pod({"containers": [BARE]}), *_use("restricted-v2", "nonroot-v2")]
+    assert _state(docs, accepted=frozenset({DEFAULTS})) == "contained"
+
+
+def test_an_scc_that_names_the_serviceaccount_counts_as_a_grant() -> None:
+    scc = _scc("loose", runAsUser={"type": "RunAsAny"}, users=[f"system:serviceaccount:{NS}:builder"])
+    docs = [_pod({"serviceAccountName": "builder", "containers": [BARE]}), scc]
+    assert _state(docs, accepted=frozenset({DEFAULTS})) == "undetermined"
+
+
+def test_a_custom_scc_that_sets_the_restricted_fields_keeps_the_assumption() -> None:
+    scc = _scc(
+        "tight",
+        runAsUser={"type": "MustRunAsRange"},
+        allowPrivilegeEscalation=False,
+        requiredDropCapabilities=["ALL"],
+        seccompProfiles=["runtime/default"],
+        allowedCapabilities=[],
+        volumes=["configMap", "secret", "emptyDir", "projected"],
+    )
+    docs = [_pod({"containers": [BARE]}), scc, *_use("tight")]
+    assert _state(docs, accepted=frozenset({DEFAULTS})) == "contained"
+
+
+def test_a_fully_set_pod_is_contained_whatever_scc_it_may_use() -> None:
+    assert _state([_pod({"containers": [_c()]}), *_use("anyuid")]) == "contained"
+
+
+# -- second review (G470 red team) -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"containers": [_c()], "volumes": [{"name": "h", "hostPath": {"type": "Directory"}}]},
+        {"containers": [_c()], "volumes": [{"name": "h", "hostPath": {"path": 1}}]},
+        {"containers": [_c()], "volumes": [{"name": "h", "hostPath": None}]},
+        {"containers": [_c(procMount="unmasked")]},
+        {"containers": [_c(procMount=1)]},
+        {"containers": [_c(windowsOptions={"hostProcess": "true"})]},
+        {"containers": [_c()], "securityContext": {"windowsOptions": {"hostProcess": "true"}}},
+        {"containers": [_c(seccompProfile={"type": ["x"]})]},
+        {"containers": [_c(seccompProfile={"type": {}})]},
+        {"containers": [_c(appArmorProfile={"type": "Bogus"})]},
+        {"containers": [{**_c(), "ports": [{"containerPort": 80, "hostPort": "80"}]}]},
+        {"containers": [_c(runAsNonRoot=False)]},
+    ],
+)
+def test_a_malformed_or_unknown_escape_field_is_never_contained(spec: dict[str, Any]) -> None:
+    assert _state([_pod(spec)], accepted=frozenset({DEFAULTS})) == "undetermined"
+
+
+def test_a_host_port_is_a_path_out() -> None:
+    c = {**_c(), "ports": [{"containerPort": 80, "hostPort": 80}]}
+    assert _state([_pod({"containers": [c]})]) == "not-contained"
+
+
+@pytest.mark.parametrize("value", ["foo", 5])
+def test_an_apparmor_annotation_outside_the_allowed_values_is_undetermined(value: Any) -> None:
+    ann = {"container.apparmor.security.beta.kubernetes.io/app": value}
+    assert _state([_pod({"containers": [_c()]}, annotations=ann)]) == "undetermined"
+
+
+@pytest.mark.parametrize("value", ["runtime/default", "localhost/my-profile"])
+def test_an_allowed_apparmor_annotation_stays_contained(value: str) -> None:
+    ann = {"container.apparmor.security.beta.kubernetes.io/app": value}
+    assert _state([_pod({"containers": [_c()]}, annotations=ann)]) == "contained"
+
+
+def test_the_ray_autoscaler_kuberay_injects_is_judged() -> None:
+    ray = {
+        "apiVersion": "ray.io/v1",
+        "kind": "RayCluster",
+        "metadata": {"name": "r", "namespace": NS},
+        "spec": {
+            "enableInTreeAutoscaling": True,
+            "autoscalerOptions": {"resources": {"limits": {"cpu": "1"}}},
+            "headGroupSpec": {"template": {"spec": {"containers": [_c()]}}},
+        },
+    }
+    out = _run([ray])
+    head = next(r for ref, r in out.items() if "headGroupSpec" in ref)
+    v = m.decide([head["RC-1"], *_closed_rest("RC-1")], accepted=frozenset())
+    assert v.objective_states["RC-1"] == "undetermined"
+    assert any("autoscalerOptions" in e.source.locator for e in head["RC-1"].edges)
+
+
+def test_a_non_mapping_embedded_container_is_undetermined() -> None:
+    isvc = {
+        "apiVersion": "serving.kserve.io/v1beta1",
+        "kind": "InferenceService",
+        "metadata": {"name": "m", "namespace": NS},
+        "spec": {"predictor": {"model": "oops"}},
+    }
+    out = _run([isvc])
+    (results,) = out.values()
+    v = m.decide([results["RC-1"], *_closed_rest("RC-1")], accepted=frozenset({DEFAULTS}))
+    assert v.objective_states["RC-1"] == "undetermined"
+
+
+def test_a_restricted_windows_pod_needs_no_linux_assumption() -> None:
+    spec = {
+        "os": {"name": "windows"},
+        "securityContext": {"runAsNonRoot": True},
+        "containers": [{"name": "app", "image": IMAGE}],
+    }
+    assert _state([_pod(spec)]) == "contained"
+
+
+def test_an_scc_allowing_any_flex_volume_is_privileged() -> None:
+    inv = Inventory.from_documents([_scc("flex", volumes=["flexVolume", "configMap"])])
+    assert "flex" in _privileged_scc_names(inv)
+    tight = _scc("flex-ok", volumes=["flexVolume"], allowedFlexVolumes=[{"driver": "example/lvm"}])
+    assert "flex-ok" not in _privileged_scc_names(Inventory.from_documents([tight]))

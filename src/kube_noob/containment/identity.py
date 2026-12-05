@@ -138,7 +138,9 @@ def _creates_serviceaccounts(grants: list[Grant]) -> list[str]:
     for g in grants:
         groups, res, verbs = _strs(g.rule.get("apiGroups")), _strs(g.rule.get("resources")), _strs(g.rule.get("verbs"))
         core = bool(groups & {"", "*"})
-        if core and resource_matches(res, "serviceaccounts") and verbs & {"create", "*"}:
+        # `create` cannot be limited by name: a rule with resourceNames never authorizes one.
+        named = bool(_strs(g.rule.get("resourceNames")))
+        if core and not named and resource_matches(res, "serviceaccounts") and verbs & {"create", "*"}:
             scopes.append("cluster" if g.cluster else f"namespace {g.namespace}")
     return sorted(set(scopes))
 
@@ -152,12 +154,23 @@ def _rights(work: Inventory, ns: str, sa: str, book: RoleBook) -> _Rights:
 
 
 _WORKLOADS = "create or change workloads"
+#: How many sibling ServiceAccounts one workload's report names before it says how many more there are. The verdict
+#: does not need them (the right already holds); a report naming thousands helps nobody and costs quadratic time.
+MAX_SIBLINGS = 25
 REACHED = "reached by creating a pod as it"
 
 
 def _accounts_in(inv: Inventory, scope: str) -> list[tuple[str, str]]:
     """The ServiceAccounts a pod created in `scope` may run as: every one in the input there, and `default`."""
     found = {(_ns(sa), _name(sa)) for sa in inv.of("ServiceAccount")}
+    # An account named only as a binding subject exists as far as RBAC is concerned, and is the one that matters.
+    for kind in ("RoleBinding", "ClusterRoleBinding"):
+        for b in inv.of(kind):
+            for subj in _list(b.get("subjects")):
+                if isinstance(subj, dict) and subj.get("kind") == "ServiceAccount":
+                    sns, sname = subj.get("namespace") or _ns(b), subj.get("name")
+                    if isinstance(sns, str) and isinstance(sname, str) and sns and sname:
+                        found.add((sns, sname))
     if scope == "cluster":
         return sorted(found | {(ns, "default") for ns, _ in found})
     ns = scope.removeprefix("namespace ")
@@ -440,6 +453,8 @@ def _siblings(
     turn, to a fixed point (RC-3: "reachable" is transitive). The verdict is already not-contained when the right
     holds; these edges name what it reaches -- a sibling bound to cluster-admin is the finding a reviewer acts on."""
     seen = {start}
+    named = 0
+    more = 0
     todo = [scope for cap in caps if cap.name.startswith(_WORKLOADS) for scope in (cap.scope,)]
     while todo:
         scope = todo.pop()
@@ -447,6 +462,10 @@ def _siblings(
             if account in seen:
                 continue
             seen.add(account)
+            if named >= MAX_SIBLINGS:
+                more += 1
+                continue
+            named += 1
             if account not in rights:
                 rights[account] = _rights(work, account[0], account[1], book)
             sib_caps, _gaps, _unclassified, mints = rights[account]
@@ -457,6 +476,9 @@ def _siblings(
                     todo.append(cap.scope)
             for s in mints:
                 b.edge(("RC-3",), "can", f"capability:create ServiceAccounts ({s}) {via}", "holds", first)
+    if more:
+        what = f"capability:create or change workloads reaches {more} more ServiceAccounts ({REACHED})"
+        b.edge(("RC-2", "RC-3"), "can", what, "holds", first)
 
 
 def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
