@@ -2449,7 +2449,7 @@ def _tokens(
                         f"{who}; volume {v.get('name')} projects its token (projected.sources[{j}]"
                         ".serviceAccountToken"
                         + (f", audience {audience}" if audience else "")
-                        + (") although automount is off" if not automount else ")"),
+                        + (")" if automount else ") although automount is off"),
                         f"{base}volumes[{i}].projected.sources[{j}].serviceAccountToken",
                         audience,
                     )

@@ -107,7 +107,7 @@ _TOKEN_LIKE = re.compile(r"token|kube-?config|credential|bearer|jwt|auth|(^|[-_.
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.")
 #: A bootstrap token (https://kubernetes.io/docs/reference/access-authn-authz/bootstrap-tokens/#token-format).
 _BOOTSTRAP = re.compile(r"(?<![a-z0-9])[a-z0-9]{6}\.[a-z0-9]{16}(?![a-z0-9])")
-_CREDENTIAL_FLAG = re.compile(r"^--?(token|kubeconfig|client-key|client-certificate)(=.*)?$", re.IGNORECASE)
+_CREDENTIAL_FLAG = re.compile(r"^--?(token|kubeconfig|client-key|client-certificate)(=.*)?\Z", re.IGNORECASE)
 _ANONYMOUS = frozenset({("Group", "system:unauthenticated"), ("User", "system:anonymous")})
 _POD_LISTS = ("containers", "initContainers", "ephemeralContainers", "volumes")
 _CONTAINER_LISTS = ("env", "envFrom", "volumeMounts", "command", "args")
