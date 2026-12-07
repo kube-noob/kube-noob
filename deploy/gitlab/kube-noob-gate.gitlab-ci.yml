@@ -8,7 +8,8 @@
 # Findings show in the merge request (code quality report); SARIF and the Markdown summary are kept as artifacts.
 # A later job reads the verdict from the dotenv report: KUBE_NOOB_RESULT (the exit code by name: passed, failed,
 # config-error, clarification, internal-error, evidence-incomplete), KUBE_NOOB_EXIT, KUBE_NOOB_EVIDENCE (complete,
-# incomplete, not-run) and KUBE_NOOB_BECAUSE. With KUBE_NOOB_FAIL_ON=never or allow_failure, gate on the evidence.
+# incomplete, not-run), KUBE_NOOB_BECAUSE and KUBE_NOOB_AUDIT (the manifest audit's own verdict: passed, failed,
+# undetermined, not-run; only passed is a pass). With KUBE_NOOB_FAIL_ON=never or allow_failure, gate on the evidence.
 # The one case with no dotenv: the job directory is not writable, which the preamble refuses with exit 2 before any
 # report or variable can be written; a later job then sees KUBE_NOOB_* unset, and `needs` on this job sees the failure.
 .kube-noob-gate:
@@ -64,15 +65,18 @@
       #   KN_TRUST_REPORT_VEX KN_SARIF_REPORTS KN_PLATFORM KN_VERSION KN_EXCEPTIONS KN_FAIL_ON KN_ANNOTATIONS
       # Files it writes: KN_SARIF KN_SUMMARY KN_REPORT (the JSON report) KN_CODEQUALITY (GitLab), scratch in KN_WORK.
       # Status, to every sink that is set, the same words in each:
-      #   GITHUB_OUTPUT        result= exit-code= evidence= because=
+      #   GITHUB_OUTPUT        result= exit-code= evidence= because= audit=
       #   GITHUB_STEP_SUMMARY  the headline, then the gate's own summary
-      #   KN_DOTENV            KUBE_NOOB_RESULT KUBE_NOOB_EXIT KUBE_NOOB_EVIDENCE KUBE_NOOB_BECAUSE (GitLab dotenv report)
-      #   KN_RESULT_PATH KN_EXIT_PATH KN_EVIDENCE_PATH KN_BECAUSE_PATH KN_COUNTS_PATH (Tekton results)
+      #   KN_DOTENV            KUBE_NOOB_RESULT KUBE_NOOB_EXIT KUBE_NOOB_EVIDENCE KUBE_NOOB_BECAUSE KUBE_NOOB_AUDIT (GitLab dotenv)
+      #   KN_RESULT_PATH KN_EXIT_PATH KN_EVIDENCE_PATH KN_BECAUSE_PATH KN_AUDIT_PATH KN_COUNTS_PATH (Tekton results)
       # result is the exit code's name and nothing else: 0 passed, 1 failed, 2 config-error, 3 clarification,
       # 4 internal-error, 5 evidence-incomplete; any other code is internal-error with its number in exit-code.
       # evidence is read from the report: complete, incomplete (with because) or not-run -- a report that is missing,
       # is not JSON or has no notRun list is not-run, never complete. Merge status is not evidence status: a gate
       # that exits 0 with checks not run says "merge: allowed · evidence: incomplete", never "passed" (G291).
+      # audit is the manifest audit's own verdict, the report's auditVerdict: passed, failed, undetermined or not-run.
+      # It is apart from evidence, which is incomplete on every run given no scanner report or SARIF. No report, or an
+      # exit other than 0, 1 and 5, is not-run; a value that is missing, unknown or contradicted is undetermined (G473).
       set -e
       if [ -z "$KN_PLATFORM" ]; then KN_PLATFORM=kubernetes; fi
       if [ -z "$KN_FAIL_ON" ]; then KN_FAIL_ON=high; fi
@@ -105,6 +109,7 @@
       result=internal-error
       evidence=not-run
       because="the gate report could not be read"
+      audit=not-run
       counts="{}"
       if ! { rm -rf "$status" && mkdir -p "$status"; } 2>/dev/null; then
         # A work directory that cannot be created is a configuration error (2), not findings (1): the gate is not run,
@@ -159,6 +164,7 @@
       except OSError:
           text = ""
       gaps = []
+      audit = "not-run"
       if not text.strip():
           evidence, because, counts = "not-run", "the gate wrote no report", {}
       else:
@@ -203,6 +209,14 @@
               evidence = "incomplete" if gaps else "complete"
               because = "; ".join(gaps)
               counts = rep.get("counts") if isinstance(rep.get("counts"), dict) else {}
+              # Read, never worked out here, and only the four words: anything else is not a verdict.
+              audit = rep.get("auditVerdict")
+              if audit not in ("passed", "failed", "undetermined", "not-run") or rep.get("undetermined") is not None:
+                  audit = "undetermined"
+      if rc not in ("0", "1", "5"):
+          audit = "not-run"
+      elif rc == "5" and audit == "passed":
+          audit = "undetermined"
       if rc == "5" and evidence == "complete":
           # The gate said 5; the report cannot overrule it (review finding 8).
           evidence, because = "incomplete", "the gate exited 5 (evidence incomplete)"
@@ -210,14 +224,15 @@
       if len(because) > CUT:
           because = because[:CUT] + " … (+%d chars)" % (len(because) - CUT)
       because = escape(because)
-      for name, value in (("evidence", evidence), ("because", because), ("counts", json.dumps(counts, sort_keys=True))):
+      for name, value in (("evidence", evidence), ("because", because), ("audit", audit), ("counts", json.dumps(counts, sort_keys=True))):
           with open(out + "/" + name, "w", encoding="utf-8") as f:
               f.write(value + "\n")
       ' "$KN_REPORT" "$status" "$rc" 2>/dev/null \
           && read -r evidence < "$status/evidence" \
           && read -r because < "$status/because" \
+          && read -r audit < "$status/audit" \
           && read -r counts < "$status/counts" \
-          || { evidence=not-run; because="the gate report could not be read"; counts="{}"; }
+          || { evidence=not-run; because="the gate report could not be read"; audit=not-run; counts="{}"; }
       fi
       if [ "$rc" = 0 ]; then
         headline="## kube-noob gate: merge allowed · evidence: $evidence"
@@ -253,16 +268,18 @@
         if [ -n "$GITHUB_STEP_SUMMARY" ]; then printf '%s\n\n' "$headline" >> "$GITHUB_STEP_SUMMARY"; fi
       fi
       if [ -n "$GITHUB_OUTPUT" ]; then
-        printf 'result=%s\nexit-code=%s\nevidence=%s\nbecause=%s\n' "$result" "$rc" "$evidence" "$because" >> "$GITHUB_OUTPUT"
+        printf 'result=%s\nexit-code=%s\nevidence=%s\nbecause=%s\naudit=%s\n' \
+          "$result" "$rc" "$evidence" "$because" "$audit" >> "$GITHUB_OUTPUT"
       fi
       if [ -n "$KN_DOTENV" ]; then
-        printf 'KUBE_NOOB_RESULT=%s\nKUBE_NOOB_EXIT=%s\nKUBE_NOOB_EVIDENCE=%s\nKUBE_NOOB_BECAUSE=%s\n' \
-          "$result" "$rc" "$evidence" "$because" > "$KN_DOTENV"
+        printf 'KUBE_NOOB_RESULT=%s\nKUBE_NOOB_EXIT=%s\nKUBE_NOOB_EVIDENCE=%s\nKUBE_NOOB_BECAUSE=%s\nKUBE_NOOB_AUDIT=%s\n' \
+          "$result" "$rc" "$evidence" "$because" "$audit" > "$KN_DOTENV"
       fi
       if [ -n "$KN_RESULT_PATH" ]; then printf '%s' "$result" > "$KN_RESULT_PATH"; fi
       if [ -n "$KN_EXIT_PATH" ]; then printf '%s' "$rc" > "$KN_EXIT_PATH"; fi
       if [ -n "$KN_EVIDENCE_PATH" ]; then printf '%s' "$evidence" > "$KN_EVIDENCE_PATH"; fi
       if [ -n "$KN_BECAUSE_PATH" ]; then printf '%s' "$because" > "$KN_BECAUSE_PATH"; fi
+      if [ -n "$KN_AUDIT_PATH" ]; then printf '%s' "$audit" > "$KN_AUDIT_PATH"; fi
       if [ -n "$KN_COUNTS_PATH" ]; then printf '%s' "$counts" > "$KN_COUNTS_PATH"; fi
       exit "$rc"
   artifacts:

@@ -286,8 +286,12 @@ CASES: dict[str, tuple[set[str], dict[str, str], bool]] = {
         {"KN-V010": "no apps DaemonSet, Deployment", "KN-C001": "no apps DaemonSet, apps Deployment", **NO_POD_SPEC},
         False,
     ),
-    "no-pod-template": (set(), NO_POD_SPEC, False),
-    "containers-empty": (set(), {}, False),
+    "no-pod-template": (set(), {**NO_POD_SPEC, "KN-C001": "no container in the input"}, False),
+    "containers-empty": (
+        set(),
+        dict.fromkeys(("KN-C001", *NO_POD_SPEC), "no container in the input"),
+        False,
+    ),
 }
 
 CHANGES: dict[str, Callable[[dict], object]] = {
@@ -326,7 +330,7 @@ def test_the_measurement_table_still_holds(case: str) -> None:
         assert words in reasons.get(rule, ""), (rule, reasons.get(rule))
     assert not ({r for r in reasons if r in WATCHED} - set(expect_reason)), reasons
     if case == "containers-empty":
-        # No rule a hop names reads it; the schema stage does, since G431, and that is what stops the walk.
+        # The rules about containers judged none (G456); the schema stage refuses it (G431).
         said = [f["message"] for f in report["findings"] if f["ruleId"] == "KN-V007"]
         assert len(said) == 1 and "no regular container" in said[0], report["findings"]
 
