@@ -15,7 +15,7 @@
 .kube-noob-gate:
   stage: test
   image:
-    name: ghcr.io/kube-noob/kube-noob:0.12.0
+    name: ghcr.io/kube-noob/kube-noob:0.13.0
     entrypoint: [""]
   variables:
     KUBE_NOOB_PATHS: "."
