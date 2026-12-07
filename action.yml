@@ -97,11 +97,18 @@ outputs:
       complete, incomplete or not-run, read from the gate's report: incomplete when a check did not run (no
       Containerfile, no scanner report, no SARIF, an unreadable file) or the audit reached no verdict (an object
       the rules did not read, a rule that declined); not-run when there is no report to read (exit 2, 3 or 4).
-      With fail-on never or continue-on-error, this is the output to gate on.
+      With fail-on never or continue-on-error, this is the output to gate on. It is incomplete on every run given
+      only manifests; the audit output is the manifests' own verdict.
     value: ${{ steps.gate.outputs.evidence }}
   because:
     description: Why the evidence is incomplete or not-run, as one line; empty when complete.
     value: ${{ steps.gate.outputs.because }}
+  audit:
+    description: >-
+      The manifest audit's own verdict at fail-on, apart from the checks you did not ask for: passed, failed,
+      undetermined (something in the input was not read, or the report does not state a verdict this action knows)
+      or not-run (no manifests, or no report). Gate on audit == 'passed', never on audit != 'failed'.
+    value: ${{ steps.gate.outputs.audit }}
   sarif:
     description: The SARIF file written.
     value: ${{ inputs.sarif }}
@@ -146,7 +153,7 @@ runs:
         KN_WORK: ${{ runner.temp }}
         KN_SUMMARY: ${{ runner.temp }}/kube-noob-summary.md
         KN_REPORT: ${{ runner.temp }}/kube-noob-gate.json
-      # One script for the action, the Tekton Task and the GitLab template; it writes result, exit-code, evidence
-      # and because to GITHUB_OUTPUT for every exit code, and the headline plus the gate's summary to the step
+      # One script for the action, the Tekton Task and the GitLab template; it writes result, exit-code, evidence,
+      # because and audit to GITHUB_OUTPUT for every exit code, and the headline plus the gate's summary to the step
       # summary (G291).
       run: sh "$GITHUB_ACTION_PATH/scripts/ci/gate.sh"

@@ -1062,6 +1062,8 @@ def _v004(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=(ANY_OBJECT,),
 )
 def _v005(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    if not any(_evidence.api_removals_tracked(d) for d in ctx.docs):
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_TRACKED_API)
     for d in ctx.docs:
         rem = removed_api(d.api_version, d.kind, ctx.k8s_version)
         if rem:
@@ -1087,6 +1089,8 @@ def _v005(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=(ANY_OBJECT,),
 )
 def _v006(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    if not any(_evidence.api_removals_tracked(d) for d in ctx.docs):
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_TRACKED_API)
     for d in ctx.docs:
         dep = deprecated_api(d.api_version, d.kind, ctx.k8s_version)
         if dep:
@@ -2063,6 +2067,7 @@ def platform_owned_namespace(ctx: AuditContext, name: str) -> bool:
 )
 def _s032(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     seen: set[str] = set()
+    judged = False
     for d in ctx.by_kind("Namespace"):
         name = get_path(d.data, ("metadata", "name"))
         if not isinstance(name, str) or not name:
@@ -2072,6 +2077,7 @@ def _s032(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
         seen.add(name)
         labels = get_path(d.data, ("metadata", "labels"))
         level = labels.get(PSA_ENFORCE_LABEL) if isinstance(labels, dict) else None
+        judged = judged or level is not None or not ctx.is_openshift
         if level is not None and not (isinstance(level, str) and level in PSA_LEVELS):
             # The enum is exactly the three lowercase strings, so `Privileged` is not a level. Reporting
             # nothing here made the rule QUIETER about a namespace that looks privileged than about one with
@@ -2110,6 +2116,8 @@ def _s032(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
             "these manifests show. Set the label to say what this namespace enforces rather than inheriting "
             "an answer the repository cannot see.",
         )
+    if not judged:
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_OWN_LEVEL)
 
 
 DANGEROUS_CAPS = frozenset(
@@ -2811,6 +2819,8 @@ def _s014(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
 )
 def _s015(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("Role", "ClusterRole"):
+        if _evidence.grants_aggregated(d):
+            ctx.nothing_to_judge(r.rule_id, _evidence.AGGREGATED_ROLE)
         for at, message, severity in wildcard_grants(d):
             yield r.finding(d, at, message, severity=severity)
 
@@ -2884,6 +2894,8 @@ def _s016(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
 def _s017(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     bindings = ctx.by_kind("ClusterRoleBinding", "RoleBinding")
     for d in ctx.by_kind("Role", "ClusterRole"):
+        if _evidence.grants_aggregated(d):
+            ctx.nothing_to_judge(r.rule_id, _evidence.AGGREGATED_ROLE)
         scope = ("role", "") if d.kind == "Role" else bound_where(d, bindings, ctx.partial_bundle)
         # A lower rating rests on having read every binding, so one that was refused is asked about first.
         if scope[0] == "namespaces" and ctx.cannot_judge_absence(r.rule_id, "ClusterRoleBinding", "RoleBinding"):
@@ -2908,6 +2920,7 @@ def _s018(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("Secret"):
         if isinstance(d.data, dict) and (d.data.get("data") or d.data.get("stringData")):
             if d.data.get("type") == "kubernetes.io/service-account-token":
+                ctx.nothing_to_judge(r.rule_id, _evidence.KEPT_FOR_S027)
                 continue
             yield r.finding(
                 d, ("data",) if d.data.get("data") else ("stringData",), "Secret contains inline key material."
@@ -3152,6 +3165,8 @@ def _s024(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
             continue
         version = ingress_nginx_version(image)
         if version is None:
+            if is_ingress_nginx_image(image):
+                ctx.nothing_to_judge(r.rule_id, _evidence.NGINX_RELEASE_UNSTATED)
             continue
         hits = [a for a in INGRESS_NGINX_ADVISORIES if a.affects(version)]
         if not hits:
@@ -3273,9 +3288,10 @@ _CM_LINE = re.compile(CONFIGMAP_CREDENTIAL_LINE)
 )
 def _s026(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("ConfigMap"):
-        data = d.data.get("data") if isinstance(d.data, dict) else None
-        if not isinstance(data, dict):
-            continue
+        # A `data` that is not a mapping raises: the rule could not read it, which is not clean (G276, G456).
+        data = shape.mapping(d.data.get("data"), "data")
+        if shape.mapping(d.data.get("binaryData"), "binaryData"):
+            ctx.nothing_to_judge(r.rule_id, _evidence.BINARY_DATA)
         for key in sorted(data, key=str):
             value = "" if data[key] is None else str(data[key])
             if _CM_KEY.match(str(key)) and not _is_reference(value):
@@ -3352,10 +3368,13 @@ RBAC_DEFAULTS_LABEL = ("kubernetes.io/bootstrapping", "rbac-defaults")
 )
 def _s028(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     key, value = RBAC_DEFAULTS_LABEL
+    judged = False
     for d in ctx.by_kind("RoleBinding", "ClusterRoleBinding"):
         labels = get_path(d.data, ("metadata", "labels"))
         if d.name.startswith("system:") or (isinstance(labels, dict) and labels.get(key) == value):
             continue
+        judged = True
+        shape.sequence(d.data.get("subjects"), "subjects")
         role = get_path(d.data, ("roleRef", "name"))
         listed, note = binding_subjects(d)
         if not listed and note:
@@ -3376,6 +3395,8 @@ def _s028(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
                 f"{s.get('kind')} {s.get('name')}: {who}.",
                 severity=sev,
             )
+    if not judged:
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_OWN_BINDING)
 
 
 # =====================================================================================================
@@ -3581,8 +3602,13 @@ def _n006(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=("NetworkPolicy",),
 )
 def _n007(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    judged = False
     for d in ctx.by_kind("NetworkPolicy"):
-        for i, rule_ in enumerate(get_path(d.data, ("spec", "ingress")) or []):
+        spec = shape.mapping(d.data.get("spec"), "spec")
+        rules = shape.sequence(spec.get("ingress"), "spec.ingress")
+        # A policy for egress alone says nothing about who may reach the pod, which is all this rule reads (G456).
+        judged = judged or bool(rules) or "Ingress" in policy_types(spec)
+        for i, rule_ in enumerate(rules):
             if not isinstance(rule_, dict):
                 continue
             peers = rule_.get("from")
@@ -3616,6 +3642,8 @@ def _n007(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
                         ("spec", "ingress", i, "from", j, "namespaceSelector"),
                         "namespaceSelector: {} without a podSelector admits every pod in every namespace.",
                     )
+    if not judged:
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_INGRESS_POLICY)
 
 
 @rule(
@@ -3693,6 +3721,8 @@ def _annotation_cves(short: str) -> str:
     subjects=("Ingress",),
 )
 def _n009(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    if not any(_nginx_may_serve(ctx, d) for d in ctx.by_kind("Ingress")):
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_NGINX_INGRESS)
     for d in ctx.by_kind("Ingress"):
         ann = get_path(d.data, ("metadata", "annotations"))
         if not isinstance(ann, dict):
@@ -3755,10 +3785,14 @@ def _n009(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=("ConfigMap",),
 )
 def _n010(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    judged = False
     for d in ctx.by_kind("ConfigMap"):
-        data = d.data.get("data") if isinstance(d.data, dict) else None
-        if not isinstance(data, dict):
-            continue
+        data = shape.mapping(d.data.get("data"), "data")
+        # The controller's own ConfigMap: by a key only it reads, or by the label its chart and its static
+        # manifests carry. Any other ConfigMap configures something else, and says nothing about SI-2 (G456).
+        labels = get_path(d.data, ("metadata", "labels"))
+        labelled = isinstance(labels, dict) and labels.get("app.kubernetes.io/name") == "ingress-nginx"
+        judged = judged or labelled or any(k in data for k in INGRESS_NGINX_CONFIGMAP_KEYS)
         for key, (unsafe, default, allows) in INGRESS_NGINX_CONFIGMAP_KEYS.items():
             value = data.get(key)
             if value is None or str(value).strip().lower() != unsafe:
@@ -3775,6 +3809,8 @@ def _n010(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
                 f"{allows}; {cve}. Set it back to the default.",
                 severity=Severity.HIGH if key != "strict-validate-path-type" else Severity.MEDIUM,
             )
+    if not judged:
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_NGINX_CONFIGMAP)
 
 
 def ingress_targets_nginx(d: Document) -> bool:
@@ -3798,6 +3834,12 @@ def ingress_names_no_class(d: Document) -> bool:
     )
 
 
+def _nginx_may_serve(ctx: AuditContext, d: Document) -> bool:
+    """Whether KN-N009 and KN-N011 judge this Ingress: it names ingress-nginx, or no class where that may be the
+    default. Another controller's Ingress is not their subject (G456)."""
+    return ingress_targets_nginx(d) or (ingress_names_no_class(d) and not ctx.is_openshift)
+
+
 @rule(
     "KN-N011",
     "Ingress path type ImplementationSpecific on ingress-nginx",
@@ -3817,16 +3859,17 @@ def ingress_names_no_class(d: Document) -> bool:
     subjects=("Ingress",),
 )
 def _n011(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
-    for d in ctx.by_kind("Ingress"):
+    served = [d for d in ctx.by_kind("Ingress") if _nginx_may_serve(ctx, d)]
+    if not served:
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_NGINX_INGRESS)
+    for d in served:
         if ingress_targets_nginx(d):
             sev, who = Severity.HIGH, "ingress-nginx serves this Ingress"
-        elif ingress_names_no_class(d) and not ctx.is_openshift:
+        else:
             sev = Severity.LOW
             who = (
                 "the Ingress names no class, so the cluster's default IngressClass serves it (if that is ingress-nginx)"
             )
-        else:
-            continue
         for i, rule_ in enumerate(get_path(d.data, ("spec", "rules")) or []):
             paths = get_path(rule_, ("http", "paths")) if isinstance(rule_, dict) else None
             for j, p in enumerate(paths if isinstance(paths, list) else []):
@@ -3865,6 +3908,8 @@ def _n012(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d, pt in ctx.workloads():
         by_ns.setdefault(ctx.ns(d), []).append(pt)
     unread = _unread_workloads_by_ns(ctx)
+    if not any(by_ns.get(ctx.ns(d)) for d in ctx.by_kind("NetworkPolicy")):
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_POD_BESIDE_POLICY)
     for d in ctx.by_kind("NetworkPolicy"):
         sel = get_path(d.data, ("spec", "podSelector"))
         pods = by_ns.get(ctx.ns(d))
@@ -4076,6 +4121,7 @@ def _n014(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
 )
 def _s030(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
+        shape.sequence(d.data.get("webhooks"), "webhooks")
         for at, message, severity in webhooks_that_fail_open(d):
             yield r.finding(d, at, message, severity=severity)
 
@@ -4251,6 +4297,8 @@ def _st003(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d in ctx.by_kind("StorageClass"):
         p = PROVISIONERS.get(str(d.data.get("provisioner")))
         mode = d.data.get("volumeBindingMode", "Immediate")
+        if p is None and mode == "Immediate":
+            ctx.nothing_to_judge(r.rule_id, _evidence.UNKNOWN_PROVISIONER)
         if p and p.zonal and mode == "Immediate":
             yield r.finding(d, ("volumeBindingMode",), f"{p.name} is zonal but volumeBindingMode is Immediate.")
 
@@ -4267,6 +4315,8 @@ def _st003(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     subjects=("StorageClass",),
 )
 def _st004(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    if not any(d.data.get("provisioner") == "efs.csi.aws.com" for d in ctx.by_kind("StorageClass")):
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_EFS_CLASS)
     for d in ctx.by_kind("StorageClass"):
         if d.data.get("provisioner") != "efs.csi.aws.com":
             continue
@@ -4323,6 +4373,7 @@ CSI_SUBDIR_TRAVERSAL: dict[str, tuple[str, str, str]] = {
     subjects=("PersistentVolume",),
 )
 def _st006(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
+    judged = False
     for d in ctx.by_kind("PersistentVolume"):
         local = get_path(d.data, ("spec", "local", "path"))
         if isinstance(local, str) and _COMMAND_META.search(local):
@@ -4335,6 +4386,7 @@ def _st006(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
             )
         csi = get_path(d.data, ("spec", "csi"))
         hit = CSI_SUBDIR_TRAVERSAL.get(str(csi.get("driver"))) if isinstance(csi, dict) else None
+        judged = judged or isinstance(local, str) or hit is not None
         if hit is None or not isinstance(csi, dict):
             continue
         cve, project, fixed = hit
@@ -4351,6 +4403,8 @@ def _st006(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
                     f"before {fixed}) deleted directories outside the share through such a subDir. Remove the "
                     "traversal and upgrade the driver.",
                 )
+    if not judged:
+        ctx.nothing_to_judge(r.rule_id, _evidence.NO_JUDGED_VOLUME)
 
 
 # =====================================================================================================
@@ -4927,6 +4981,9 @@ def _s035(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
         return
     spec = d.data.get("spec") if isinstance(d.data, dict) else None
     audit = spec.get("audit") if isinstance(spec, dict) else None
+    if not _evidence.audit_stated(audit):
+        # `profile: none` or `audit: "None"` is not the Default it would otherwise be read as (G456).
+        ctx.cannot_decide(r.rule_id, _evidence.AUDIT_UNREADABLE, d.ref())
     if not isinstance(audit, dict):
         return  # the default is Default; an absent audit block is not an absent profile
     if str(audit.get("profile", "")) == AUDIT_PROFILE_NONE:
@@ -5102,6 +5159,8 @@ def run_rules(ctx: AuditContext, stages: set[Stage] | None = None, evaluated: li
                 ctx.unreadable_shapes[r.rule_id] = (
                     f"{type(exc).__name__}; evaluated without {', '.join(names[:10])}{more}"
                 )
+        if not produced:
+            _evidence.needs_a_container(ctx, r)
         # Before `_check_partners`, which composes the note from what this loop records.
         #
         # `absent_subjects` is `rulesEvaluatedWithout` in the control summary, the FedRAMP KSI record, OSCAL,

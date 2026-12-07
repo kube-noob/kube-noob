@@ -78,8 +78,9 @@ def test_no_pod_in_the_input_is_not_pod_security_clean() -> None:
     assert "KN-S001" not in rep.evaluated_rules, "the privileged-container rule was recorded as evaluated with no pod"
     assert "KN-N004" not in rep.evaluated_rules, "the NodePort rule was recorded as evaluated with no Service"
     assert "KN-S015" not in rep.evaluated_rules, "the wildcard-RBAC rule was recorded as evaluated with no Role"
+    assert "KN-N010" not in rep.evaluated_rules, "this is not the ingress-nginx controller's ConfigMap (G456)"
     # The rules whose subject IS in the input still run: the ConfigMap rules and the per-document validations.
-    assert {"KN-S026", "KN-N010", "KN-V001", "KN-V002", "KN-V014"} <= set(rep.evaluated_rules)
+    assert {"KN-S026", "KN-V001", "KN-V002", "KN-V014"} <= set(rep.evaluated_rules)
 
 
 def test_the_reason_names_the_absent_kind() -> None:

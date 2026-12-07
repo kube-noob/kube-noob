@@ -35,16 +35,20 @@ false explanation, which is the G368 defect one layer down.
 
 from __future__ import annotations
 
-from kube_noob.audit.podspec import EMBEDDED_POD_SPEC_PATHS, POD_SPEC_PATHS, REPLICATED_KINDS, replicas
+from kube_noob import shape
+from kube_noob.audit import detection
+from kube_noob.audit.podspec import EMBEDDED_POD_SPEC_PATHS, POD_SPEC_PATHS, REPLICATED_KINDS, containers, replicas
 from kube_noob.audit.rules import (
     ANY_OBJECT,
     RULES,
     WORKLOAD_SUBJECT,
     AuditContext,
+    Rule,
     object_unreadable,
     refusal,
     refused_summary,
 )
+from kube_noob.catalog import KNOWN_API_GROUPS, REMOVED_APIS, api_group
 from kube_noob.yamlio import Document
 
 # Why KN-V011 and KN-V012 reached no verdict about a Service they were GIVEN (G404). Both rules walked past three
@@ -66,6 +70,90 @@ NO_PODS_IN_NAMESPACE = (
 NO_PODS_SELECTED = (
     "a Service here selects no pod template in this input, so there are no containers to read its targetPort against"
 )
+
+# What a rule says when its kind is here and nothing of that kind is what the rule judges (G456). A rule counted as
+# evaluated and clean whenever an object of its declared kind was in the input, so KN-N010, which judges one
+# controller's ConfigMap, made every ConfigMap evidence for SI-2 and the OSCAL document said `satisfied`.
+#
+# Two sorts, and the wording is what tells them apart (`oscal._is_absent_subject`). "no ... in the input" is scope:
+# the object is outside the rule's question, and a control its other rules DID judge keeps its answer. Any other
+# wording is a gap: the object is what the rule reads, and what the rule needs is not stated or not readable there.
+NO_NGINX_CONFIGMAP = "no ingress-nginx controller ConfigMap in the input"
+NO_NGINX_INGRESS = "no Ingress that ingress-nginx serves in the input"
+NO_OWN_BINDING = "no RoleBinding or ClusterRoleBinding besides the cluster's own defaults in the input"
+NO_OWN_LEVEL = "no Namespace whose Pod Security level is set by its manifest in the input"
+NO_INGRESS_POLICY = "no NetworkPolicy that governs ingress in the input"
+NO_POD_BESIDE_POLICY = "no pod spec in the namespace of a NetworkPolicy in the input"
+NO_EFS_CLASS = "no EFS StorageClass in the input"
+NO_JUDGED_VOLUME = "no PersistentVolume that is local or of a CSI driver with a published path traversal in the input"
+NO_TRACKED_API = "no object of an API group whose removals are tracked in the input"
+NO_CONTAINER = "no container in the input"
+KEPT_FOR_S027 = "a Secret here holds a ServiceAccount token, which KN-S027 reports and this rule does not judge"
+NGINX_RELEASE_UNSTATED = "an ingress-nginx image here states no release in its tag, so its advisories are not known"
+BINARY_DATA = "a ConfigMap here has binaryData, which is not decoded, so what it holds was not read"
+UNKNOWN_PROVISIONER = "a StorageClass here names a provisioner whose volumes are not known to be zonal or not"
+AGGREGATED_ROLE = "a ClusterRole here is aggregated, so its grants come from the roles its selectors match"
+AUDIT_UNREADABLE = "spec.audit holds a value openshift/api does not define, so what the API server records is not known"
+
+
+#: The reasons above that put a rule's question outside this input. A reader that asks "did anything read this?"
+#: (the mechanism walk) may pass over these when another rule did; a program compares the phrase, never parses it.
+OUTSIDE_THE_QUESTION = frozenset(
+    {
+        NO_NGINX_CONFIGMAP,
+        NO_NGINX_INGRESS,
+        NO_OWN_BINDING,
+        NO_OWN_LEVEL,
+        NO_INGRESS_POLICY,
+        NO_POD_BESIDE_POLICY,
+        NO_EFS_CLASS,
+        NO_JUDGED_VOLUME,
+        NO_TRACKED_API,
+    }
+)
+
+_TRACKED_GROUPS = KNOWN_API_GROUPS | {api_group(x.group_version) for x in REMOVED_APIS}
+
+
+def api_removals_tracked(d: Document) -> bool:
+    """Whether KN-V005 and KN-V006 know this object's API. A bundle of somebody's custom resources alone is in no
+    table of removals, so it is not shown to be supported (SA-22)."""
+    return api_group(d.api_version) in _TRACKED_GROUPS
+
+
+def grants_aggregated(d: Document) -> bool:
+    """Whether the grants of this role are somewhere else: an aggregated ClusterRole's `rules` are overwritten by
+    the control plane. A `rules` that is not a list raises, and the rule is then not evaluated (G276)."""
+    shape.sequence(d.data.get("rules"), "rules")
+    return d.kind == "ClusterRole" and bool(d.data.get("aggregationRule"))
+
+
+def audit_stated(audit: object) -> bool:
+    """Whether an APIServer's `spec.audit` is one KN-S035 can read: absent, or every profile in it is defined."""
+    if audit is None:
+        return True
+    if not isinstance(audit, dict):
+        return False
+    custom = audit.get("customRules")
+    entries = [] if custom is None else custom
+    if not isinstance(entries, list) or not all(isinstance(x, dict) for x in entries):
+        return False
+    stated = [p for p in (audit.get("profile"), *(x.get("profile") for x in entries)) if p not in (None, "")]
+    return all(isinstance(p, str) and p in detection.PROFILES for p in stated)
+
+
+#: The rules whose declared subject is a workload kind rather than "pod spec" and that read only its containers.
+_CONTAINER_RULES = frozenset({"KN-C001", "KN-C002", "KN-C003"})
+
+
+def needs_a_container(ctx: AuditContext, r: Rule) -> None:
+    """A pod spec with no container (`spec: {}`, `containers: []`) runs nothing, so a pod rule that found nothing
+    there judged nothing. Asked only when the rule found nothing, so no finding is affected."""
+    if (WORKLOAD_SUBJECT,) not in r.subjects and r.rule_id not in _CONTAINER_RULES:
+        return
+    if not any(True for _, pt in ctx.workloads() for _c in containers(pt)):
+        ctx.nothing_to_judge(r.rule_id, NO_CONTAINER)
+
 
 UNKNOWN_REPLICAS = "spec.replicas is not an integer, so how many replicas this workload declares is not known"
 
