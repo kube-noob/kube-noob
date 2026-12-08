@@ -885,13 +885,14 @@ the source workspace and `params: [{name: paths, value: k8s}]`. GitLab: include
 `deploy/gitlab/kube-noob-gate.gitlab-ci.yml` and extend `.kube-noob-gate` with `KUBE_NOOB_PATHS`; findings show in
 the merge request through the code quality report.
 
-All three wrappers run the same shell (`scripts/ci/gate.sh`) and report the same four things, for every exit code
+All three wrappers run the same shell (`scripts/ci/gate.sh`) and report the same five things, for every exit code
 the gate has, never leaving one unset: `result` is the exit code by name (`passed`, `failed`, `config-error`,
 `clarification`, `internal-error`, `evidence-incomplete`; any other code is `internal-error`), `exit-code` is the
 number, `evidence` is `complete`, `incomplete` or `not-run` as read from the gate's report (a check that did not run,
-an unreadable file; `not-run` when the gate wrote no report), and `because` says why. On GitHub they are the action's
-outputs; in GitLab a later job reads `KUBE_NOOB_RESULT`, `KUBE_NOOB_EXIT`, `KUBE_NOOB_EVIDENCE` and
-`KUBE_NOOB_BECAUSE` from the dotenv report; in Tekton they are the Task's results. Merge status is not evidence
+an unreadable file; `not-run` when the gate wrote no report), `because` says why, and `audit` is the manifest
+audit's own verdict (`passed`, `failed`, `undetermined` or `not-run`; see below). On GitHub they are the action's
+outputs; in GitLab a later job reads `KUBE_NOOB_RESULT`, `KUBE_NOOB_EXIT`, `KUBE_NOOB_EVIDENCE`,
+`KUBE_NOOB_BECAUSE` and `KUBE_NOOB_AUDIT` from the dotenv report; in Tekton they are the Task's results. Merge status is not evidence
 status: a gate at `fail-on: never`, or a step under `continue-on-error`, exits 0 with `evidence: incomplete` when
 no scanner report or SARIF was given, and its summary reads "merge allowed · evidence: incomplete (…)" rather than
 "passed". A workflow that must not merge on a gate that could not read its inputs gates on **both**:
@@ -903,6 +904,12 @@ alone is not enough and the paragraph above says why: a gate at `fail-on: never`
 check never ran, and a gate written to the old advice merges it. One that rolls the gate out non-blocking gates
 on `result` only and watches `evidence` -- that is the case the old sentence described, and it is the only one it
 was right for (G367).
+
+A workflow that gives the gate manifests and nothing else has `evidence: incomplete` on every run, so it cannot gate
+on that. `audit` is what the audit of the manifests said, whatever other checks ran: `passed` and `failed` at
+`fail-on`, `undetermined` when a file or an object was not read, `not-run` when no manifest was audited or there is
+no report. A value the wrapper does not know, or a kube-noob too old to state one, is `undetermined`. Gate on
+`audit == 'passed'`; at `fail-on: never` it answers only that everything was read (G473).
 
 ### Which tests are flaky, and which steps got slower?
 

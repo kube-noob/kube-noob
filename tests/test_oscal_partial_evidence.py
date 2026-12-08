@@ -93,8 +93,9 @@ def test_the_excluded_partial_controls_are_named_with_their_counts() -> None:
     # Thirty-two with KN-V026 and KN-V027: the one pod spec here was refused, and there is no StatefulSet, G434.)
     assert "CM-6 (6 clean, 32 not evaluated)" in remarks
     # KN-V024 is a CM-3(2) rule as well (the validation controls), so that tally moved by the same one: 9 to 10,
-    # KN-V025 moved it to 11, and KN-V026 and KN-V027 to 13.
-    assert "CM-3(2) (7 clean, 13 not evaluated)" in remarks
+    # KN-V025 moved it to 11, and KN-V026 and KN-V027 to 13. KN-V005 made it 14 and one fewer clean: it tracks
+    # removals in no group called apps.k8s.io, so it judged nothing here (G456).
+    assert "CM-3(2) (6 clean, 14 not evaluated)" in remarks
 
 
 def test_a_rule_whose_subject_is_absent_is_scope_and_not_a_gap() -> None:

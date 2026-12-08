@@ -170,7 +170,8 @@ def test_the_mirrored_egress_shapes_are_in_no_rule_and_that_is_pinned(case: str)
     report = _report(WORKLOAD, _policy(policyTypes=["Egress"], egress=EGRESS[case]))
     network = sorted({f["ruleId"] for f in report["findings"] if f["ruleId"].startswith("KN-N")})
     assert network == (["KN-N013"] if case == "deny-all" else []), report["findings"]
-    assert "KN-N007" not in (report.get("notEvaluated") or {}), "it read the policy, and egress is not its subject"
+    # Egress is not its subject, so on a policy for egress alone it judged nothing, and says so (G456).
+    assert report["notEvaluated"]["KN-N007"] == "no NetworkPolicy that governs ingress in the input"
 
 
 def test_the_rule_says_in_its_own_words_that_it_reads_ingress_only() -> None:

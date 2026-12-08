@@ -142,3 +142,80 @@ def test_the_document_is_valid_sarif_and_stable() -> None:
     doc = gate.sarif_of_gate(rep)
     jsonschema.validate(doc, json.loads(SCHEMA.read_text(encoding="utf-8")))
     assert json.dumps(doc, sort_keys=True) == json.dumps(gate.sarif_of_gate(rep), sort_keys=True)
+
+
+# --- where the undetermined result points (G472) ----------------------------------------------------------------
+
+READABLE = "apiVersion: v1\nkind: ServiceAccount\nmetadata: {name: ok, namespace: prod}\n"
+REFUSED = "apiVersion: apps.example/v1\nkind: Deployment\nmetadata: {name: web, namespace: prod}\nspec: {}\n"
+#: KN-C007 declines on this object by name: the replica count is not an integer.
+DECLINED = PRIVILEGED.replace("replicas: 1", 'replicas: "1"')
+#: Two authorities for one API server: KN-S035 declines on the bundle and names no single object.
+BUNDLE_DECLINE = "apiVersion: config.openshift.io/v1\nkind: APIServer\nmetadata: {name: other}\nspec: {}\n"
+
+
+def _undetermined_at(rep: dict[str, Any]) -> list[tuple[str, int | None]]:
+    (row,) = [r for r in gate.sarif_of_gate(rep)["runs"][0]["results"] if r["ruleId"] == "kube-noob/undetermined"]
+    places = [loc["physicalLocation"] for loc in row["locations"]]
+    return [(p["artifactLocation"]["uri"], (p.get("region") or {}).get("startLine")) for p in places]
+
+
+def test_the_undetermined_result_points_at_the_object_nothing_read() -> None:
+    """Code scanning does not display a result with no location, so the one result that says the gate reached no
+    verdict was the one nobody saw."""
+    second = READABLE + "---\n" + REFUSED
+    for sources in (
+        [("a.yaml", second)],
+        [("z.yaml", READABLE), ("a.yaml", second)],
+        [("a.yaml", second), ("z", READABLE)],
+    ):
+        rep = gate.run([gate.Source(u, t) for u, t in sources], fail_on="never")
+        assert _undetermined_at(rep) == [("a.yaml", 5)], sources
+
+
+def test_the_undetermined_result_points_at_the_object_a_rule_declined_on() -> None:
+    rep = gate.run([gate.Source("sa.yaml", READABLE), gate.Source("web.yaml", "\n" + DECLINED)], fail_on="never")
+    assert "undetermined" in rep
+    assert _undetermined_at(rep) == [("web.yaml", 2)]
+
+
+def test_an_object_that_is_there_twice_is_not_given_one_of_its_two_lines() -> None:
+    rep = gate.run([gate.Source("a.yaml", DECLINED), gate.Source("b.yaml", DECLINED)], fail_on="never")
+    assert _undetermined_at(rep) == [("a.yaml", None), ("b.yaml", None)]
+
+
+def test_a_decline_about_the_whole_bundle_points_at_every_file_that_was_read_and_invents_none() -> None:
+    sources = [gate.Source("a.yaml", READABLE), gate.Source("b.yaml", BUNDLE_DECLINE)]
+    rep = gate.run(sources, fail_on="never", platform="openshift", version="4.20")
+    assert "undetermined" in rep
+    assert _undetermined_at(rep) == [("a.yaml", None), ("b.yaml", None)]
+    one = gate.run(sources[1:], fail_on="never", platform="openshift", version="4.20")
+    assert _undetermined_at(one) == [("b.yaml", None)]
+
+
+def test_an_unread_file_is_where_the_undetermined_result_points(tmp_path: Path) -> None:
+    (tmp_path / "good.yaml").write_text(READABLE, encoding="utf-8")
+    (tmp_path / "bad.yaml").write_text("apiVersion: v1\nkind: [\n", encoding="utf-8")
+    rep = gate.run(gate.collect([str(tmp_path)], None), fail_on="never")
+    assert [u.rsplit("/", 1)[-1] for u, _ in _undetermined_at(rep)] == ["bad.yaml"]
+    (tmp_path / "bad.yaml").write_text("apiversion: v1\nkind: Pod\nmetadata: {name: a}\n", encoding="utf-8")
+    rep = gate.run(gate.collect([str(tmp_path)], None), fail_on="never")
+    assert [u.rsplit("/", 1)[-1] for u, _ in _undetermined_at(rep)] == ["bad.yaml"]
+
+
+def test_a_chart_with_no_line_to_give_points_at_a_file_the_chart_has() -> None:
+    chart = gate.Source("charts/a/(rendered)", BUNDLE_DECLINE, chart="charts/a")
+    rep = gate.run([chart], fail_on="never", platform="openshift", version="4.20")
+    assert _undetermined_at(rep) == [("charts/a/Chart.yaml", None)]
+    rep = gate.run([gate.Source("charts/a/(rendered)", REFUSED, chart="charts/a")], fail_on="never")
+    assert _undetermined_at(rep) == [("charts/a/Chart.yaml", None)], "a line of helm's output is a line of no file"
+    located = "# Source: a/templates/web.yaml\n" + REFUSED
+    rep = gate.run([gate.Source("charts/a/(rendered)", located, chart="charts/a")], fail_on="never")
+    assert _undetermined_at(rep) == [("charts/a/templates/web.yaml", None)]
+
+
+def test_every_result_of_an_undetermined_gate_has_a_location_and_validates() -> None:
+    doc = _doc(READABLE + "---\n" + REFUSED)
+    jsonschema.validate(doc, json.loads(SCHEMA.read_text(encoding="utf-8")))
+    assert all(r.get("locations") for r in doc["runs"][0]["results"])
+    assert doc == _doc(READABLE + "---\n" + REFUSED)
