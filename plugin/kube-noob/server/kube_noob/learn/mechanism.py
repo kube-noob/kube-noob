@@ -88,6 +88,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from kube_noob import sanitize
+from kube_noob.audit.evidence import OUTSIDE_THE_QUESTION
 from kube_noob.audit.rules import UNREAD_REASONS, WORKLOAD_KINDS
 
 #: A hop whose evidence a manifest cannot hold (a veth pair, an overlay hop). Marked in the curriculum, never
@@ -364,6 +365,11 @@ def walk(lesson: dict[str, Any], report: dict[str, Any], partial_bundle: bool = 
             continue
 
         blind = [r for r in step.rules if r in unevaluated]
+        if len(blind) < len(step.rules) and not any(r in by_rule for r in step.rules):
+            # Another rule of this hop read its object, so a rule whose question is about a different variety of
+            # it (KN-N009 about ingress-nginx, on a Traefik Ingress) leaves nothing unread (G456). Where EVERY rule
+            # is like that, nothing read the hop and it stays `cannot judge`.
+            blind = [r for r in blind if unevaluated[r] not in OUTSIDE_THE_QUESTION]
         if blind and not any(r in by_rule for r in step.rules):
             # Every rule this hop rests on reached no verdict, so the hop has nothing behind it. A rule that
             # fired is a verdict, so a hop with one of those is still judged.

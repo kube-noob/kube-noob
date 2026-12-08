@@ -63,6 +63,7 @@ def _report(**over: object) -> dict[str, object]:
         "counts": {"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0},
         "unreadable": [],
         "notRun": [],
+        "auditVerdict": "passed",
     }
     base.update(over)
     return base
@@ -94,6 +95,7 @@ def _run(
         "result": tmp_path / "tekton-result",
         "exit": tmp_path / "tekton-exit",
         "evidence": tmp_path / "tekton-evidence",
+        "audit": tmp_path / "tekton-audit",
         "because": tmp_path / "tekton-because",
         "counts": tmp_path / "tekton-counts",
         "args": tmp_path / "stub-args",
@@ -120,6 +122,7 @@ def _run(
         "KN_RESULT_PATH": str(sinks["result"]),
         "KN_EXIT_PATH": str(sinks["exit"]),
         "KN_EVIDENCE_PATH": str(sinks["evidence"]),
+        "KN_AUDIT_PATH": str(sinks["audit"]),
         "KN_BECAUSE_PATH": str(sinks["because"]),
         "KN_COUNTS_PATH": str(sinks["counts"]),
     }
@@ -128,17 +131,22 @@ def _run(
     return proc, sinks
 
 
+TEKTON_RESULTS = ("result", "exit", "evidence", "because", "audit", "counts")
+
+
 def _outputs(sinks: dict[str, Path]) -> dict[str, str]:
     """GITHUB_OUTPUT, the dotenv and the Tekton result files, which must all say the same thing."""
     gh = dict(line.split("=", 1) for line in sinks["github_output"].read_text(encoding="utf-8").splitlines())
     dotenv = dict(line.split("=", 1) for line in sinks["dotenv"].read_text(encoding="utf-8").splitlines())
-    tekton = {k: sinks[k].read_text(encoding="utf-8") for k in ("result", "exit", "evidence", "because", "counts")}
+    tekton = {k: sinks[k].read_text(encoding="utf-8") for k in TEKTON_RESULTS}
     assert dotenv == {
         "KUBE_NOOB_RESULT": gh["result"],
         "KUBE_NOOB_EXIT": gh["exit-code"],
         "KUBE_NOOB_EVIDENCE": gh["evidence"],
         "KUBE_NOOB_BECAUSE": gh["because"],
+        "KUBE_NOOB_AUDIT": gh["audit"],
     }
+    assert tekton["audit"] == gh["audit"]
     assert tekton["result"] == gh["result"] and tekton["exit"] == gh["exit-code"]
     assert tekton["evidence"] == gh["evidence"] and tekton["because"] == gh["because"]
     return gh
@@ -161,7 +169,7 @@ def test_every_exit_code_names_its_result_and_nothing_is_left_unset(tmp_path: Pa
     assert proc.returncode == rc, proc.stderr
     out = _outputs(sinks)
     assert out["result"] == RESULTS[rc] and out["exit-code"] == str(rc)
-    assert set(out) == {"result", "exit-code", "evidence", "because"}
+    assert set(out) == {"result", "exit-code", "evidence", "because", "audit"}
     if rc in (0, 1):
         assert out["evidence"] == "complete" and out["because"] == ""
     elif rc == 5:
@@ -180,6 +188,7 @@ def test_a_code_the_contract_does_not_name_is_an_internal_error_with_its_number(
         "exit-code": "137",
         "evidence": "not-run",
         "because": "the gate wrote no report",
+        "audit": "not-run",
     }
 
 
@@ -190,10 +199,11 @@ def test_the_bytes_of_every_sink_for_a_pass_whose_evidence_is_incomplete(tmp_pat
     assert proc.returncode == 0, proc.stderr
     because = "Containerfile audit: pass a build file with --containerfile; code checks: pass SARIF"
     assert sinks["github_output"].read_text(encoding="utf-8") == (
-        f"result=passed\nexit-code=0\nevidence=incomplete\nbecause={because}\n"
+        f"result=passed\nexit-code=0\nevidence=incomplete\nbecause={because}\naudit=passed\n"
     )
     assert sinks["dotenv"].read_text(encoding="utf-8") == (
         f"KUBE_NOOB_RESULT=passed\nKUBE_NOOB_EXIT=0\nKUBE_NOOB_EVIDENCE=incomplete\nKUBE_NOOB_BECAUSE={because}\n"
+        "KUBE_NOOB_AUDIT=passed\n"
     )
     assert sinks["result"].read_text() == "passed" and sinks["exit"].read_text() == "0"
     assert sinks["evidence"].read_text() == "incomplete" and sinks["because"].read_text() == because
@@ -271,6 +281,7 @@ def test_a_report_the_helper_cannot_read_still_sets_every_output(tmp_path: Path)
         "exit-code": "0",
         "evidence": "not-run",
         "because": "the gate report could not be read",
+        "audit": "not-run",
     }
     assert sinks["counts"].read_text() == "{}"
     assert "passed" not in sinks["step_summary"].read_text(encoding="utf-8")
@@ -282,7 +293,7 @@ def test_an_input_derived_reason_cannot_forge_an_output_or_a_workflow_command(tm
     report = _report(unreadable=[{"file": hostile, "why": "x"}])
     proc, sinks = _run(tmp_path, 5, report)
     gh = sinks["github_output"].read_text(encoding="utf-8")
-    assert gh.count("\n") == 4 and sum(1 for line in gh.splitlines() if line.startswith("result=")) == 1, gh
+    assert gh.count("\n") == 5 and sum(1 for line in gh.splitlines() if line.startswith("result=")) == 1, gh
     out = _outputs(sinks)
     assert "::" not in out["because"] and alm not in out["because"] and shy not in out["because"]
     assert out["because"] == "k8s/a : :set-output name=result: :failed result=failed .yaml could not be read"
@@ -329,7 +340,7 @@ def test_the_arguments_the_action_used_to_build_are_the_ones_the_script_builds(t
 
 def test_a_sink_that_is_not_configured_is_simply_not_written(tmp_path: Path) -> None:
     off = ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "KN_DOTENV", "KN_RESULT_PATH", "KN_EXIT_PATH")
-    off += ("KN_EVIDENCE_PATH", "KN_BECAUSE_PATH", "KN_COUNTS_PATH")
+    off += ("KN_EVIDENCE_PATH", "KN_AUDIT_PATH", "KN_BECAUSE_PATH", "KN_COUNTS_PATH")
     proc, sinks = _run(tmp_path, 1, _report(passed=False), env=dict.fromkeys(off, ""))
     assert proc.returncode == 1
     assert not any(sinks[k].exists() for k in ("github_output", "step_summary", "dotenv", "result", "counts"))
@@ -345,8 +356,8 @@ def test_the_github_action_calls_the_script_and_declares_every_output() -> None:
     assert gate["run"].strip() == 'sh "$GITHUB_ACTION_PATH/scripts/ci/gate.sh"'
     assert {"KN_WORK", "KN_SARIF", "KN_SUMMARY", "KN_REPORT", "KN_ANNOTATIONS"} <= set(gate["env"])
     outs = action["outputs"]
-    assert set(outs) == {"result", "exit-code", "evidence", "because", "sarif"}
-    for name in ("result", "exit-code", "evidence", "because"):
+    assert set(outs) == {"result", "exit-code", "evidence", "because", "audit", "sarif"}
+    for name in ("result", "exit-code", "evidence", "because", "audit"):
         assert outs[name]["value"] == f"${{{{ steps.gate.outputs.{name} }}}}"
     assert "config-error" in outs["result"]["description"] and "evidence-incomplete" in outs["result"]["description"]
     assert "not-run" in outs["evidence"]["description"]
@@ -360,9 +371,16 @@ def test_the_tekton_task_and_the_gitlab_template_carry_the_script_verbatim() -> 
     proc = _sync("--check")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     task = yaml.safe_load((ROOT / "deploy" / "tekton" / "kube-noob-gate.yaml").read_text(encoding="utf-8"))
-    assert {r["name"] for r in task["spec"]["results"]} == {"result", "exit-code", "evidence", "because", "counts"}
+    assert {r["name"] for r in task["spec"]["results"]} == {
+        "result",
+        "exit-code",
+        "evidence",
+        "because",
+        "audit",
+        "counts",
+    }
     step = task["spec"]["steps"][0]["script"]
-    for name in ("result", "exit-code", "evidence", "because", "counts"):
+    for name in ("result", "exit-code", "evidence", "because", "audit", "counts"):
         assert f"$(results.{name}.path)" in step
     gl = yaml.safe_load((ROOT / "deploy" / "gitlab" / "kube-noob-gate.gitlab-ci.yml").read_text(encoding="utf-8"))
     job = gl[".kube-noob-gate"]
@@ -495,6 +513,7 @@ def test_exit_5_is_never_beside_complete_evidence(tmp_path: Path) -> None:
         "exit-code": "5",
         "evidence": "incomplete",
         "because": "the gate exited 5 (evidence incomplete)",
+        "audit": "undetermined",
     }
 
 
@@ -518,3 +537,125 @@ def test_an_unwritable_work_directory_is_a_configuration_error_with_outputs(tmp_
     assert "KN_WORK" in out["because"] and "work" in out["because"]
     assert "config-error (exit 2)" in proc.stdout and "passed" not in proc.stdout
     assert not (tmp_path / "stub-args").exists(), "the gate was not run"
+
+
+# --- the audit's own verdict, apart from the optional evidence (G473) --------------------------------------------
+
+
+@pytest.mark.parametrize("verdict", ["passed", "failed", "undetermined", "not-run"])
+def test_the_audit_output_is_the_audits_own_verdict_beside_optional_evidence_nobody_supplied(
+    tmp_path: Path, verdict: str
+) -> None:
+    """`evidence` is incomplete on every manifests-only run, so it could not tell a caller what the audit said."""
+    report = _report(notRun=["code checks: pass SARIF"], auditVerdict=verdict)
+    _, sinks = _run(tmp_path, 0 if verdict == "passed" else 1, report)
+    out = _outputs(sinks)
+    assert out["evidence"] == "incomplete" and out["audit"] == verdict
+
+
+_NO_KEY = {k: v for k, v in _report().items() if k != "auditVerdict"}
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        _NO_KEY,  # a kube-noob older than the key: the Tekton and GitLab images are pinned by version
+        *(
+            {**_NO_KEY, "auditVerdict": v}
+            for v in (None, True, "", "Passed", "passed ", "ok", ["passed"], {"passed": 1}, "passed\naudit=passed")
+        ),
+        # A key that contradicts the report around it.
+        _report(undetermined="1 object not audited"),
+        _report(undetermined=""),
+    ],
+)
+def test_an_audit_verdict_that_is_missing_unknown_or_contradicted_is_never_a_pass(
+    tmp_path: Path, report: dict[str, object]
+) -> None:
+    for rc in (0, 1, 5):
+        _, sinks = _run(tmp_path, rc, report)
+        assert _outputs(sinks)["audit"] == "undetermined"
+
+
+@pytest.mark.parametrize("report", ["", "not json", "[]", "{}", '{"notRun": "all", "auditVerdict": "passed"}'])
+def test_no_report_is_no_audit(tmp_path: Path, report: str) -> None:
+    _, sinks = _run(tmp_path, 0, report)
+    assert _outputs(sinks)["audit"] == "not-run"
+
+
+@pytest.mark.parametrize("rc", [2, 3, 4, 137])
+def test_a_gate_that_did_not_finish_audited_nothing_whatever_it_printed(tmp_path: Path, rc: int) -> None:
+    printing = STUB.replace("  0|1|5)", f"  0|1|5|{rc})")
+    bin_dir = tmp_path / "other"
+    bin_dir.mkdir()
+    (bin_dir / "kube-noob").write_text(printing, encoding="utf-8")
+    (bin_dir / "kube-noob").chmod(0o755)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    _, sinks = _run(tmp_path, rc, _report(), env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    assert _outputs(sinks)["audit"] == "not-run"
+
+
+def test_exit_5_is_never_beside_a_passed_audit(tmp_path: Path) -> None:
+    _, sinks = _run(tmp_path, 5, _report())
+    assert _outputs(sinks)["audit"] == "undetermined"
+
+
+def test_a_helper_that_cannot_run_leaves_no_passed_audit(tmp_path: Path) -> None:
+    _, sinks = _run(tmp_path, 0, _report(), python_ok=False)
+    assert _outputs(sinks)["audit"] == "not-run"
+
+
+def test_an_unwritable_work_directory_audited_nothing(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("", encoding="utf-8")
+    _, sinks = _run(tmp_path, 0, _report(), env={"KN_WORK": str(blocker / "work")})
+    assert _outputs(sinks)["audit"] == "not-run"
+
+
+def test_the_gate_states_the_audits_own_verdict_and_not_the_other_checks(tmp_path: Path) -> None:
+    from kube_noob import gate
+
+    clean = "apiVersion: v1\nkind: ServiceAccount\nmetadata: {name: a, namespace: prod}\n"
+    bad = (
+        "apiVersion: v1\nkind: Pod\nmetadata: {name: a, namespace: prod}\n"
+        "spec: {containers: [{name: c, image: x, securityContext: {privileged: true}}]}\n"
+    )
+    refused = "apiVersion: apps.example/v1\nkind: Deployment\nmetadata: {name: web}\nspec: {}\n"
+
+    def verdict(*texts: str, **kw: object) -> str:
+        sources = [gate.Source(f"{i}.yaml", t) for i, t in enumerate(texts)]
+        return str(gate.run(sources, **kw)["auditVerdict"])  # type: ignore[arg-type]
+
+    assert verdict(clean) == "passed"
+    assert verdict(bad) == "failed"
+    assert verdict(bad, fail_on="never") == "passed", "at fail-on, which is the caller's threshold"
+    assert verdict(refused) == verdict(clean, refused, fail_on="never") == verdict(bad, refused) == "undetermined"
+    # A Containerfile finding fails the gate and is not the audit of the manifests.
+    build = ("Containerfile", "FROM registry.example.com/a:latest\nUSER root\n")
+    rep = gate.run([gate.Source("a.yaml", clean)], fail_on="low", containerfiles=[build])
+    assert rep["passed"] is False and rep["auditVerdict"] == "passed"
+    assert gate.run([], containerfiles=[build])["auditVerdict"] == "not-run"
+
+
+def test_a_file_the_gate_could_not_read_leaves_the_audit_undetermined(tmp_path: Path) -> None:
+    from kube_noob import gate
+
+    (tmp_path / "a.yaml").write_text("apiVersion: v1\nkind: ServiceAccount\nmetadata: {name: a}\n", encoding="utf-8")
+    for text in ("apiVersion: v1\nkind: [\n", "apiversion: v1\nkind: Pod\nmetadata: {name: a}\n"):
+        (tmp_path / "b.yaml").write_text(text, encoding="utf-8")
+        assert gate.run(gate.collect([str(tmp_path)], None))["auditVerdict"] == "undetermined"
+    (tmp_path / "b.yaml").write_text("apiVersion: v1\nkind: [\n", encoding="utf-8")
+    accepted = gate.run(gate.collect([str(tmp_path)], None), skip_unreadable=True)
+    assert accepted["auditVerdict"] == "passed", "the caller accepted the gap, and it stays named in `unreadable`"
+
+
+def test_an_expired_exception_list_is_not_a_passed_audit() -> None:
+    from kube_noob import gate
+
+    clean = "apiVersion: v1\nkind: ServiceAccount\nmetadata: {name: a, namespace: prod}\n"
+    expired = (
+        "apiVersion: kube-noob.io/v1\nkind: ExceptionList\nexceptions:\n"
+        "- {id: E1, rule: KN-S001, scope: {namespace: prod}, owner: me, reason: a reason, expires: 2020-01-01}\n"
+    )
+    rep = gate.run([gate.Source("a.yaml", clean)], exceptions=expired)
+    assert rep["passed"] is False and rep["auditVerdict"] == "failed"
