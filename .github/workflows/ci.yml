@@ -1221,6 +1221,7 @@ jobs:
           BAD_EXIT: ${{ steps.bad.outputs.exit-code }}
           GOOD_EVIDENCE: ${{ steps.good.outputs.evidence }}
           GOOD_BECAUSE: ${{ steps.good.outputs.because }}
+          GOOD_AUDIT: ${{ steps.good.outputs.audit }}
         run: |
           set -euo pipefail
           test "$GOOD" = passed || { echo "::error title=gate action::our chart: $GOOD"; exit 1; }
@@ -1229,6 +1230,8 @@ jobs:
           # merge-allowed but evidence-incomplete, with the reason beside it.
           test "$GOOD_EXIT" = 0 && test "$BAD_EXIT" = 1 || { echo "::error title=gate action::exit-code outputs: $GOOD_EXIT $BAD_EXIT"; exit 1; }
           test "$GOOD_EVIDENCE" = incomplete || { echo "::error title=gate action::evidence on our chart: $GOOD_EVIDENCE"; exit 1; }
+          # G473: the audit's own verdict, apart from the checks that did not run.
+          test "$GOOD_AUDIT" = passed || { echo "::error title=gate action::audit on our chart: $GOOD_AUDIT"; exit 1; }
           case "$GOOD_BECAUSE" in *"vulnerability checks"*"code checks"*) ;; *) echo "::error title=gate action::because: $GOOD_BECAUSE"; exit 1 ;; esac
           test "$VULN" = failed || { echo "::error title=gate action::scanner report: $VULN"; exit 1; }
           test "$CODE" = failed || { echo "::error title=gate action::SARIF input: $CODE"; exit 1; }

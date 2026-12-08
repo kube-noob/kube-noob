@@ -28,13 +28,15 @@ from kube_noob import __version__, limits, sanitize
 from kube_noob.audit.controls import coverage_line, grouped_reasons
 from kube_noob.audit.model import (
     SKIP_UNREADABLE,
+    Report,
     Severity,
+    blocked_manifests,
     incomplete_reason,
     open_not_audited,
     open_unread,
     unread_rows,
 )
-from kube_noob.yamlio import json_document
+from kube_noob.yamlio import json_document, load_documents
 
 MAX_FILES = 2_000
 #: Bytes of manifest text in all the files of one run: the command line's limit (`kube_noob.limits`).
@@ -460,6 +462,10 @@ def unrendered_reason(path: Path, text: str) -> str | None:
     return None
 
 
+#: What the uri of a rendered chart ends with: the text is helm's output, which is in no file.
+RENDERED_SUFFIX = "/(rendered)"
+
+
 def render(
     charts: list[str],
     values: list[str],
@@ -474,7 +480,7 @@ def render(
     out = []
     for chart in charts:
         text = render_chart(chart, values, namespace=namespace, release="kube-noob-gate", kube_version=kube_version)
-        out.append(Source(f"{chart.rstrip('/')}/(rendered)", text, chart=chart.rstrip("/")))
+        out.append(Source(chart.rstrip("/") + RENDERED_SUFFIX, text, chart=chart.rstrip("/")))
     return out
 
 
@@ -777,6 +783,7 @@ def run(
     # compliance document built from the gate could therefore only ever say not-satisfied (G201).
     coverage: dict[str, Any] = {}
     assumptions: list[str] = []
+    audit_failed = False
     if sources:
         report = analyze(combined, platform, version, cni=cni)
         # What the audit declined or could not read inside the files it was given (a pod spec in a kind with no
@@ -842,6 +849,10 @@ def run(
             # ONE key for the reason: `verdict_word`, the Markdown headline, the HTML masthead and the SARIF
             # invocation all read `incomplete`, which is this key being present.
             **({"undetermined": undetermined} if undetermined else {}),
+            # Where, when it is known: the SARIF result that states it needs a location to be shown (G472).
+            **(
+                {"undeterminedAt": at} if undetermined and (at := _undetermined_at(report, sources, chart_path)) else {}
+            ),
             "controlSummary": control_summary(
                 kept_rules,
                 excepted_rules or None,
@@ -856,6 +867,16 @@ def run(
         }
         if review is not None and not review.summary()["gate"]:
             failures.append("the exception list has expired or refused entries (kube-noob exceptions check)")
+            audit_failed = True
+    # What the audit of the manifests found, before the Containerfile, vulnerability and code checks add theirs.
+    if fail_on != "never":
+        audit_failed = audit_failed or any(Severity.parse(r["severity"]) >= Severity.parse(fail_on) for r in findings)
+    if not sources and not blocking and not unread_open:
+        audit_verdict = "not-run"
+    elif "undetermined" in coverage or blocking or unread_open:
+        audit_verdict = "undetermined"
+    else:
+        audit_verdict = "failed" if audit_failed else "passed"
     for uri, text in containerfiles:
         from kube_noob.build import containerfile as cf
         from kube_noob.build import image
@@ -937,6 +958,10 @@ def run(
         "version": version,
         "failOn": fail_on,
         "passed": not failures,
+        # The manifest audit's own word at `fail_on`: passed, failed, undetermined or not-run. `passed` above and
+        # `notRun` below also answer for the checks the caller did not ask for, so a manifests-only pipeline could
+        # not read the audit apart from its missing optional evidence (G473). `scripts/ci/gate.sh` reads this.
+        "auditVerdict": audit_verdict,
         # True while the audit under the gate reached no verdict (`undetermined` says why): then `passed` is
         # false and the headline says "incomplete", not "failed" (G272).
         # ... or a file the walk declined to read: that is evidence the gate does not have, exactly as an
@@ -1231,6 +1256,56 @@ def _located_row(row: dict[str, Any], sources: list[Source], chart_path: str | N
     out["uri"] = uri
     if local is not None:
         out["line"] = local
+    return out
+
+
+def _undetermined_at(report: Report, sources: list[Source], chart_path: str | None) -> dict[str, Any] | None:
+    """The file and line of the first object that left the audit undetermined, or None when no one object did.
+
+    An object nothing read carries its own line. A rule that declined names its object, whose line is looked up in
+    the input; an object that is there twice has two lines and is given neither.
+    """
+    rows = [r["line"] for r in open_not_audited(report.not_audited) if isinstance(r.get("line"), int)]
+    line: int | None = rows[0] if rows else None
+    if line is None and report.declined:
+        starts: dict[str, list[int]] = {}
+        for d in load_documents(_combine(sources)):
+            starts.setdefault(d.ref(), []).append(d.start_line)
+        accepted = {r.get("object") for r in report.not_audited if r.get("acceptedBy")}
+        named = [e["resource"] for rid in sorted(report.declined) for e in report.declined[rid]["entries"]]
+        line = next((starts[n][0] for n in named if n not in accepted and len(starts.get(n, ())) == 1), None)
+    if line is None:
+        return None
+    uri, local = _where(sources, line, chart_path)
+    return {"uri": uri, **({"line": local} if local is not None else {})}
+
+
+#: How many files the undetermined result points at when no one object is the reason.
+MAX_UNDETERMINED_LOCATIONS = 100
+
+
+def _undetermined_locations(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Where `kube-noob/undetermined` points: code scanning does not display a result with no location (G472).
+
+    The object that left the audit undetermined; else the files that were not read; else every file that was,
+    because a decline about the whole input belongs to no one of them. Never a path that is not one of those.
+    """
+    at = report.get("undeterminedAt")
+    if isinstance(at, dict) and at.get("uri"):
+        places = [at]
+    elif report.get("undetermined"):
+        places = [{"uri": str(u)} for u in report.get("files") or [] if u]
+    else:
+        places = [{"uri": str(s["file"])} for s in blocked_manifests(report)]
+        places += [{"uri": u["path"]} for u in open_unread(report) if u["path"]]
+    out: list[dict[str, Any]] = []
+    for place in places[:MAX_UNDETERMINED_LOCATIONS]:
+        uri = str(place["uri"])
+        line = place.get("line")
+        if uri.endswith(RENDERED_SUFFIX):  # helm's output is in no file, and its lines are lines of none
+            uri, line = uri.removesuffix(RENDERED_SUFFIX) + "/Chart.yaml", None
+        region = {"region": {"startLine": line}} if isinstance(line, int) else {}
+        out.append({"physicalLocation": {"artifactLocation": _artifact(uri), **region}})
     return out
 
 
@@ -1967,12 +2042,14 @@ def sarif_of_gate(report: dict[str, Any]) -> dict[str, Any]:
                 "defaultConfiguration": {"level": "note"},
             }
         )
+        locations = _undetermined_locations(report)
         run["results"].append(
             {
                 "ruleId": "kube-noob/undetermined",
                 "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
                 "level": "note",
                 "message": {"text": f"gate incomplete: {undetermined}"},
+                **({"locations": locations} if locations else {}),
             }
         )
     return out
