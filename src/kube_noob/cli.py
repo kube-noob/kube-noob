@@ -5100,6 +5100,9 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("--collected-at says when the manifests were collected, for --audit-log to count from")
     log = None
     if a.audit_log:
+        for f in a.audit_log:
+            if not Path(f).is_file():
+                raise ConfigError(f"--audit-log names one file of audit events: {f}")
         with contextlib.ExitStack() as files:
             opened = [files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.audit_log]
             log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)

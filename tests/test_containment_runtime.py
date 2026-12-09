@@ -50,8 +50,13 @@ def _event(
 QUIET = _event("get", "configmaps", "x", at=T2)
 
 
+#: A real log began before the review: every list of events below starts with this one, so that the case is about its
+#: own events and not about a log that starts late (which has a test of its own).
+OPENING = _event("get", "configmaps", "x", at="2026-12-08T09:59:00Z") | {"auditID": "opening"}
+
+
 def _run(events: list[Doc] | str, docs: list[Doc] | None = None, since: str | None = T0) -> Doc:
-    text = events if isinstance(events, str) else "\n".join(json.dumps(e) for e in events)
+    text = events if isinstance(events, str) else "\n".join(json.dumps(e) for e in [OPENING, *events])
     log = runtime.read(text.splitlines(), since=since)
     given = copy.deepcopy(docs if docs is not None else [_dep(), *BASE])
     return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, log=log)
@@ -87,7 +92,7 @@ def test_a_log_in_which_nothing_relevant_happened_leaves_the_verdict_alone() -> 
                     "apiGroup": "networking.k8s.io",
                 },
             },
-            _event("patch", "deployments", "somebody-else", "apps"),
+            _event("patch", "deployments", "web", "apps") | {"requestURI": "/apis/apps/v1/x?dryRun=All"},
         ]
     )
     assert report["verdict"] == "contained", _web(report)["reasons"]
@@ -210,6 +215,134 @@ def test_without_a_log_the_report_does_not_claim_to_have_read_one() -> None:
     assert report["runtime"] is None
 
 
+# -- the second red team (G479) --------------------------------------------------------------------------------------
+
+EXEC = _event("create", "pods", "web-5d8f-x7k2q", sub="exec", code=101)
+
+
+def test_a_client_chosen_audit_id_hides_nothing() -> None:
+    """A client may set its own audit ID, so two events under one ID are two events."""
+    reused = {**_event("get", "configmaps", "x"), "auditID": "same"}
+    assert _run([reused, {**EXEC, "auditID": "same"}, QUIET])["verdict"] == "undetermined"
+    refused, allowed = {**EXEC, "auditID": "x", "responseStatus": {"code": 403}}, {**EXEC, "auditID": "x"}
+    assert _run([refused, allowed, QUIET])["verdict"] == "undetermined"
+
+
+def test_an_rbac_object_named_system_is_still_an_rbac_object() -> None:
+    write = _event("create", "clusterrolebindings", "system:evil", "rbac.authorization.k8s.io")
+    assert _run([write, QUIET])["verdict"] == "undetermined"
+    bootstrap = {**write, "user": {"username": "system:apiserver"}}
+    assert _run([bootstrap, QUIET])["verdict"] == "contained"
+
+
+def test_a_pod_created_by_hand_is_a_workload_nobody_reviewed_whatever_its_name() -> None:
+    for name in ("web-evil", "stranger"):
+        assert _run([_event("create", "pods", name), QUIET])["verdict"] == "undetermined", name
+
+
+@pytest.mark.parametrize(
+    "user",
+    ["system:serviceaccount:kube-system:tiller", "system:node:n1", "system:serviceaccount:openshift-infra:helper"],
+)
+def test_only_the_clusters_own_controllers_are_trusted_to_make_pods(user: str) -> None:
+    assert _run([_event("create", "pods", "web-5d8f-zzzzz", user=user), QUIET])["verdict"] == "undetermined"
+    assert _run([_event("patch", "deployments", "web", "apps", user=user), QUIET])["verdict"] == "undetermined"
+
+
+def test_a_command_run_before_the_input_was_collected_is_not_in_the_input() -> None:
+    """A Deployment's manifest carries no trace of an exec, so an earlier exec is not "already in" it."""
+    early = {**EXEC, "stageTimestamp": "2026-12-08T09:59:59Z"}
+    assert _run([early, QUIET])["verdict"] == "undetermined"
+
+
+def test_a_command_run_through_the_nodes_kubelet_proxy_is_somebody_inside() -> None:
+    proxied = _event("create", "nodes", "n1", sub="proxy", code=101) | {
+        "requestURI": "/api/v1/nodes/n1/proxy/exec/shop/web-5d8f-x7k2q/a?command=sh",
+        "objectRef": {"resource": "nodes", "name": "n1", "subresource": "proxy"},
+    }
+    report = _run([proxied, QUIET])
+    assert _web(report)["objectives"]["RC-1"] == "undetermined"
+
+
+def test_an_exec_into_a_pod_the_review_did_not_hold_refutes_that_it_held_them_all() -> None:
+    report = _run([_event("create", "pods", "stranger", sub="exec", code=101), QUIET])
+    assert report["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize("code", [500, 504, 0])
+def test_a_write_that_failed_on_the_server_may_still_have_happened(code: int) -> None:
+    write = _event("delete", "networkpolicies", "deny", "networking.k8s.io", code=code)
+    assert _run([write, QUIET])["verdict"] == "undetermined"
+
+
+def test_a_log_that_begins_after_the_input_was_collected_misses_the_time_between() -> None:
+    late = _event("get", "configmaps", "x", at="2026-12-08T12:00:00Z")
+    report = _run(json.dumps(late))
+    assert report["verdict"] == "undetermined"
+    assert any("begins after" in r for r in report["runtime"]["reasons"])
+
+
+def test_a_dry_run_changed_nothing() -> None:
+    """GitOps controllers dry-run every object on every interval; that is not a change."""
+    dry = _event("patch", "networkpolicies", "deny", "networking.k8s.io") | {
+        "requestURI": "/apis/networking.k8s.io/v1/namespaces/shop/networkpolicies/deny?dryRun=All&fieldManager=flux"
+    }
+    assert _run([dry, QUIET])["verdict"] == "contained"
+    real = {**dry, "requestURI": "/apis/networking.k8s.io/v1/namespaces/shop/networkpolicies/deny?dryRun=None"}
+    assert _run([real, QUIET])["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize("group", ["crd.antrea.io", "cilium.io"])
+def test_more_policy_kinds_are_policies(group: str) -> None:
+    for resource in ("networkpolicies", "ciliumcidrgroups", "clusternetworkpolicies"):
+        assert _run([_event("patch", resource, "x", group), QUIET])["verdict"] == "undetermined", resource
+
+
+def test_a_cloud_identity_association_written_since_is_a_change() -> None:
+    write = _event("create", "podidentityassociations", "x", "eks.services.k8s.aws")
+    assert _run([write, QUIET])["verdict"] == "undetermined"
+
+
+def test_an_impersonated_account_is_the_account() -> None:
+    reason = 'RBAC: allowed by RoleBinding "hidden/shop" of Role "r" to ServiceAccount "default/shop"'
+    used = _event("get", "secrets", "x", user="jane") | {
+        "impersonatedUser": {"username": SA},
+        "annotations": {"authorization.k8s.io/decision": "allow", "authorization.k8s.io/reason": reason},
+    }
+    assert _run([used, QUIET], HELD)["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize("bad", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+def test_a_time_at_the_edge_of_the_calendar_is_not_a_crash(bad: str) -> None:
+    assert _run([{**EXEC, "stageTimestamp": bad}, QUIET])["verdict"] == "undetermined"
+
+
+def test_a_directory_given_as_the_log_is_a_usage_error(tmp_path: Path) -> None:
+    from kube_noob.cli import main
+
+    argv = _files(tmp_path, json.dumps(QUIET))
+    assert main([*argv[:-1], str(tmp_path)]) == 2
+
+
+def test_many_events_for_many_workloads_finish(tmp_path: Path) -> None:
+    import time
+
+    docs = [*[_dep(f"w{i}") for i in range(300)], *BASE]
+    reads = [
+        _event("get", "configmaps", "x", user=SA) | {"auditID": f"r{i}", "user": {"username": SA, "extra": {}}}
+        for i in range(5000)
+    ]
+    writes = [
+        _event("create", "rolebindings", f"b{i}", "rbac.authorization.k8s.io") | {"auditID": f"w{i}"}
+        for i in range(300)
+    ]
+    started = time.monotonic()
+    report = _run([*reads, *writes, QUIET], docs)
+    elapsed = time.monotonic() - started
+    assert report["verdict"] == "undetermined"
+    assert elapsed < 60, elapsed
+
+
 # -- the log against an accepted assumption ---------------------------------------------------------------------------
 
 HELD = [_dep("web", {"automountServiceAccountToken": True}), *BASE]
@@ -318,10 +451,11 @@ def test_the_command_reads_the_log_and_exits_with_the_verdict(
 ) -> None:
     from kube_noob.cli import main
 
-    argv = _files(tmp_path, json.dumps(QUIET) + "\n")
+    argv = _files(tmp_path, json.dumps(OPENING) + "\n" + json.dumps(QUIET) + "\n")
     assert main([*argv, "--collected-at", T0]) == 0
-    assert "audit log: 1 event(s)" in capsys.readouterr().out
-    argv = _files(tmp_path, json.dumps(_event("delete", "networkpolicies", "deny", "networking.k8s.io")) + "\n")
+    assert "audit log: 2 event(s)" in capsys.readouterr().out
+    deleted = _event("delete", "networkpolicies", "deny", "networking.k8s.io")
+    argv = _files(tmp_path, json.dumps(OPENING) + "\n" + json.dumps(deleted) + "\n")
     assert main([*argv, "--collected-at", T0]) == 5
     assert "changed since: 'networkpolicies shop/deny'" in capsys.readouterr().out
 

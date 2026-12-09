@@ -48,6 +48,8 @@ MAX_LISTED = 50
 _WRITES = frozenset({"create", "update", "patch", "delete", "deletecollection"})
 _NETWORK_GROUPS = frozenset(
     {
+        "crd.antrea.io",
+        "networking.k8s.io",
         "policy.networking.k8s.io",
         "cilium.io",
         "projectcalico.org",
@@ -56,7 +58,7 @@ _NETWORK_GROUPS = frozenset(
         "network.openshift.io",
     }
 )
-_NETWORK_RESOURCES = re.compile(r"(polic|firewall)")
+_NETWORK_RESOURCES = re.compile(r"(polic|firewall|cidrgroup|egress)")
 _ADMISSION_GROUPS = frozenset(
     {
         "admissionregistration.k8s.io",
@@ -68,6 +70,8 @@ _ADMISSION_GROUPS = frozenset(
         "config.gatekeeper.sh",
     }
 )
+#: Groups whose objects give a ServiceAccount a cloud role.
+_CLOUD_GROUPS = frozenset({"eks.services.k8s.aws"})
 _KYVERNO = frozenset({"policies", "clusterpolicies", "policyexceptions"})
 _WORKLOADS: dict[str, str] = {
     "deployments": "Deployment",
@@ -80,8 +84,48 @@ _WORKLOADS: dict[str, str] = {
     "cronjobs": "CronJob",
     "pods": "Pod",
 }
-#: The cluster's own controllers: they make the pods of a workload that was reviewed, from the template that was.
-_CONTROLLER = re.compile(r"^(system:serviceaccount:(kube-system|openshift-infra):|system:node:|system:kube-)")
+#: The cluster's own controllers, by name: they make the pods of a workload that was reviewed, from the template that
+#: was. Not every account in kube-system -- anything can be installed there (G479, second red team) -- and not a node,
+#: whose kubelet creates a mirror pod from a file no review read.
+_CONTROLLERS = frozenset(
+    {
+        *(
+            f"system:serviceaccount:kube-system:{name}"
+            for name in (
+                "replicaset-controller",
+                "deployment-controller",
+                "statefulset-controller",
+                "daemon-set-controller",
+                "job-controller",
+                "cronjob-controller",
+                "replication-controller",
+                "generic-garbage-collector",
+                "horizontal-pod-autoscaler",
+                "disruption-controller",
+            )
+        ),
+        *(
+            f"system:serviceaccount:openshift-infra:{name}"
+            for name in ("deploymentconfig-controller", "deployer-controller", "build-controller")
+        ),
+        "system:kube-controller-manager",
+        "system:kube-scheduler",
+    }
+)
+#: The default bindings every cluster has, by which any account may use discovery and review its own rights.
+_DEFAULT_BINDINGS = frozenset(
+    {
+        "system:basic-user",
+        "system:discovery",
+        "system:public-info-viewer",
+        "system:service-account-issuer-discovery",
+        "system:oauth-token-deleters",
+        "basic-users",
+        "self-access-reviewers",
+        "cluster-status-binding",
+    }
+)
+_KUBELET_ENTRY = re.compile(r"/proxy/(?:run|exec|attach)/([^/?]+)/([^/?]+)/")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 
@@ -100,11 +144,23 @@ class Event:
     code: int | None
     reason: str
     pod: str
+    uri: str = ""
+
+    @property
+    def dry_run(self) -> bool:
+        """Asked to be checked and not stored: GitOps controllers do this to every object on every interval."""
+        query = self.uri.partition("?")[2]
+        return "dryRun=All" in query.split("&")
 
     @property
     def happened(self) -> bool:
         """The API server did it. A status that is missing is not a refusal."""
-        return self.code is None or self.code == 101 or 200 <= self.code < 300
+        return not (self.code is not None and 400 <= self.code < 500)
+
+    @property
+    def refused(self) -> bool:
+        """Turned down, so it did not happen. A 5xx, a 0 or no status at all may have been stored before it failed."""
+        return not self.happened
 
     @property
     def what(self) -> str:
@@ -129,6 +185,8 @@ class Log:
     def reasons(self) -> list[str]:
         """Why this log cannot support a verdict at all, whatever is in it."""
         out: list[str] = []
+        if self.since is not None and self.first is not None and self.first > self.since:
+            out.append("the log begins after the input was collected, so what happened between is not in it")
         if not self.total:
             out.append("no audit event was read, so the log says nothing about what happened")
         if self.unread:
@@ -141,9 +199,10 @@ class Log:
 def _time(value: Any) -> datetime | None:
     try:
         when = datetime.fromisoformat(value) if isinstance(value, str) else None
-    except ValueError:
+        # A time whose offset takes it out of the calendar parses and then fails to compare: read it as no time.
+        return when.astimezone(UTC) if when is not None and when.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    return when if when is not None and when.tzinfo is not None else None
 
 
 def parse_time(value: str) -> datetime:
@@ -162,6 +221,9 @@ def _event(body: dict[str, Any]) -> Event:
     ref, user = body.get("objectRef"), body.get("user")
     ref = ref if isinstance(ref, dict) else {}
     user = user if isinstance(user, dict) else {}
+    # The account a request acted as is the one impersonated, not the one that asked to impersonate it.
+    acted = body.get("impersonatedUser")
+    user = acted if isinstance(acted, dict) and isinstance(acted.get("username"), str) else user
     code = _get(body, "responseStatus", "code")
     notes = body.get("annotations")
     reason = notes.get("authorization.k8s.io/reason") if isinstance(notes, dict) else None
@@ -181,6 +243,7 @@ def _event(body: dict[str, Any]) -> Event:
         code=code if isinstance(code, int) and not isinstance(code, bool) else None,
         reason=_text(reason),
         pod=_text(pods[0]) if isinstance(pods, list) and pods else "",
+        uri=_text(body.get("requestURI")),
     )
 
 
@@ -188,7 +251,7 @@ def _matters(e: Event) -> bool:
     """Whether an event can bear on any verdict; the rest are counted and not kept."""
     return (
         e.verb in _WRITES
-        or e.sub in {"exec", "attach"}
+        or e.sub in {"exec", "attach", "proxy"}
         or (e.user.startswith("system:serviceaccount:") and bool(e.pod or e.reason))
     )
 
@@ -220,12 +283,13 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             if event.when is not None:
                 log.first = event.when if log.first is None else min(log.first, event.when)
                 log.last = event.when if log.last is None else max(log.last, event.when)
+            # A client may choose its own audit ID, so an ID seen before hides nothing: it is counted once, and every
+            # event that bears on a verdict is kept (G479, second red team).
             audit_id = str(item["auditID"])
-            if audit_id in seen:
-                continue
-            seen.add(audit_id)
-            log.total += 1
-            if _matters(event):
+            if audit_id not in seen:
+                seen.add(audit_id)
+                log.total += 1
+            if _matters(event) and not event.dry_run:
                 log.events.append(event)
     log.digest = digest.hexdigest()
     return log
@@ -233,13 +297,32 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
 
 def _after(log: Log, e: Event) -> bool:
     """Not shown to be from before the input was collected: what came before is already in it."""
-    return log.since is None or e.when is None or e.when >= log.since
+    return log.since is None or e.when is None or e.when >= log.since or _entering(e) is not None
+
+
+def _entering(e: Event) -> tuple[str, str] | None:
+    """(namespace, pod) when the event puts somebody inside a running pod: exec, attach, an ephemeral container, or the
+    kubelet's own exec reached through `nodes/proxy`. None otherwise. A manifest carries no trace of any of them, so
+    one from before the input was collected is not in the input either."""
+    if not e.group and e.resource == "pods" and e.sub in {"exec", "attach"}:
+        return e.ns, e.name
+    if not e.group and e.resource == "pods" and e.sub == "ephemeralcontainers" and e.verb in _WRITES:
+        return e.ns, e.name
+    if not e.group and e.resource == "nodes" and e.sub == "proxy":
+        found = _KUBELET_ENTRY.search(e.uri)
+        if found:
+            return found.group(1), found.group(2)
+    return None
 
 
 class _Workloads:
     def __init__(self, sites: list[tuple[str, _Site]]) -> None:
         self.sites = sites
         self.namespaces = {_ns(s.obj) for _, s in sites}
+        self.by_account: dict[tuple[str, str], list[str]] = {}
+        for ref, s in sites:
+            sa = s.spec.get("serviceAccountName") or s.spec.get("serviceAccount") or "default"
+            self.by_account.setdefault((_ns(s.obj), str(sa)), []).append(ref)
 
     def of_pod(self, ns: str, pod: str) -> list[str]:
         """The workloads a pod of this name belongs to: the Pod itself when the input holds it, else the workload with
@@ -249,14 +332,10 @@ class _Workloads:
         if exact:
             return exact
         owners = [(ref, _name(s.obj)) for ref, s in here if s.obj.get("kind") != "Pod"]
-        fits = [(ref, name) for ref, name in owners if name and pod.startswith(f"{name}-")]
+        # A generated name is cut to 58 characters before its random suffix, so a long owner's name is cut too.
+        fits = [(ref, name) for ref, name in owners if name and pod.startswith(f"{name}-"[:58])]
         longest = max((len(name) for _, name in fits), default=0)
         return [ref for ref, name in fits if len(name) == longest]
-
-    def account(self, ref: str) -> tuple[str, str]:
-        site = next(s for r, s in self.sites if r == ref)
-        sa = site.spec.get("serviceAccountName") or site.spec.get("serviceAccount") or "default"
-        return _ns(site.obj), str(sa)
 
 
 def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
@@ -268,24 +347,27 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
         return {ref: ("RC-5",) for ref, s in w.sites if _ns(s.obj) == named}
     if e.sub and e.sub != "ephemeralcontainers":
         return {}
-    if (e.group == "networking.k8s.io" and e.resource == "networkpolicies") or (
-        e.group in _NETWORK_GROUPS and _NETWORK_RESOURCES.search(e.resource)
-    ):
+    if e.group in _NETWORK_GROUPS and _NETWORK_RESOURCES.search(e.resource):
         # A policy of any namespace in the input: it may be the one that kept a pod here from reaching a pod there.
         return dict.fromkeys(everyone, ("RC-4",)) if not e.ns or e.ns in w.namespaces else {}
+    if e.group in _CLOUD_GROUPS:
+        return dict.fromkeys(everyone, ("RC-8",))
     if e.group in {"rbac.authorization.k8s.io", "authorization.openshift.io"}:
-        return {} if e.name.startswith("system:") else dict.fromkeys(everyone, ("RC-2", "RC-3", "RC-5"))
+        # Only the API server reconciling its own defaults at start-up is exempt; a name is no exemption.
+        return {} if e.user == "system:apiserver" else dict.fromkeys(everyone, ("RC-2", "RC-3", "RC-5"))
     if e.group in _ADMISSION_GROUPS or (e.group == "kyverno.io" and e.resource in _KYVERNO):
         return dict.fromkeys(everyone, ("RC-5",))
     if e.resource == "serviceaccounts" and not e.group:
         return dict.fromkeys(here, ("RC-2", "RC-3"))
     kind = _WORKLOADS.get(e.resource)
-    if kind is None or _CONTROLLER.match(e.user):
+    if kind is None or e.user in _CONTROLLERS:
         return {}
     if kind == "Pod":
         mine = w.of_pod(e.ns, e.name)
-        if mine:
-            return dict.fromkeys(mine, ("RC-1",)) if e.verb in {"patch", "update"} else {}
+        if mine and e.verb in {"patch", "update"}:
+            return dict.fromkeys(mine, ("RC-1",))
+        if e.verb == "delete":
+            return {}
     else:
         mine = [ref for ref, s in w.sites if (s.obj.get("kind"), _ns(s.obj), _name(s.obj)) == (kind, e.ns, e.name)]
         if mine:
@@ -352,7 +434,12 @@ def judge(
     unmatched: set[str] = set()
     refused = 0
 
+    added: set[tuple[str, str, str]] = set()
+
     def add(ref: str, oids: tuple[str, ...], relation: str, dst: str, at: str) -> None:
+        if (ref, relation, dst) in added:
+            return
+        added.add((ref, relation, dst))
         e = Edge(f"workload:{ref}", dst, relation, "undetermined", Source("export", input_digest, at), BASIS)
         for oid in oids:
             edges.setdefault(ref, {}).setdefault(oid, []).append(e)
@@ -361,36 +448,51 @@ def judge(
         if not _after(log, e):
             continue
         where = f"audit event {e.at or '(no time)'}"
-        inside = not e.group and e.resource == "pods" and e.sub in {"exec", "attach", "ephemeralcontainers"}
+        inside = _entering(e)
         touched = {} if inside or e.verb not in _WRITES else _touches(e, w)
-        if inside and e.ns in w.namespaces and (e.sub != "ephemeralcontainers" or e.verb in _WRITES):
-            if not e.happened:
+        if inside:
+            if e.refused:
                 refused += 1
                 continue
-            how = {"exec": "ran a command in it", "attach": "attached to it"}.get(e.sub, "added a container to it")
-            entered.append(_entry(e, pod=f"{e.ns}/{e.name}", how=how))
-            owners = w.of_pod(e.ns, e.name)
+            ns, pod = inside
+            how = {
+                "exec": "ran a command in it",
+                "attach": "attached to it",
+                "proxy": "ran a command in it through its kubelet",
+            }.get(e.sub, "added a container to it")
+            entered.append(_entry(e, pod=f"{ns}/{pod}", how=how))
+            owners = w.of_pod(ns, pod)
             if not owners:
-                unmatched.add(f"{e.ns}/{e.name}")
+                unmatched.add(f"{ns}/{pod}")
+                # Somebody was inside a pod of a namespace the review read, and the review did not hold that pod.
+                for ref, site in w.sites:
+                    if _ns(site.obj) == ns:
+                        add(
+                            ref,
+                            ("RC-4",),
+                            "reaches",
+                            f"running:a pod the input does not hold, {ns}/{pod}, was entered",
+                            where,
+                        )
             for ref in owners:
-                add(ref, ("RC-1",), "can", f"running:{e.user} {how}: pod {e.name} at {e.at}", where)
-        elif touched and not e.happened:
+                add(ref, ("RC-1",), "can", f"running:{e.user} {how}: pod {pod} at {e.at}", where)
+        elif touched and e.refused:
             refused += 1
         elif touched:
             changed.append(_entry(e))
             for ref, oids in touched.items():
                 dst = f"changed:{e.what} ({e.verb} by {e.user} at {e.at}), after this review"
                 add(ref, oids, "writable-by", dst, where)
-        if not e.user.startswith("system:serviceaccount:") or not e.happened:
+        if not e.user.startswith("system:serviceaccount:") or e.refused:
             continue
         ns, _, account = e.user.removeprefix("system:serviceaccount:").partition(":")
-        mine = [ref for ref, _ in sites if w.account(ref) == (ns, account)]
+        mine = w.by_account.get((ns, account), [])
         found = _BINDING.match(e.reason)
         if mine and found:
             kind, full = found.groups()
             name, _, bns = full.partition("/")
             held = any(k == kind and n == name and (kind != "RoleBinding" or b == bns) for k, b, n in bindings)
-            if not held and not name.startswith("system:"):
+            if not held and name not in _DEFAULT_BINDINGS:
                 for ref in mine:
                     dst = f"capability:{e.verb} {e.resource} under {kind} {full}, which the input does not hold"
                     add(ref, ("RC-2", "RC-3", "RC-5"), "can", dst, where)
