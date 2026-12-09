@@ -34,12 +34,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from kube_noob.attack_paths import Inventory, _get, _name, _ns, _Site
+from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment.model import Edge, Source
 from kube_noob.errors import ConfigError
 from kube_noob.sanitize import loads_bounded
 
 BASIS = "kubernetes api audit events, as read by kube_noob.containment.runtime"
+DRIFT_BASIS = "running pods' status, as read by kube_noob.containment.runtime"
 NOTE = "a log that shows nothing is not evidence that nothing happened"
 
 #: How many entries each list of the report carries.
@@ -291,6 +292,47 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
             return dict.fromkeys(mine, ("RC-1", "RC-2", "RC-3", "RC-4"))
     # A workload the review never saw: the input is no longer all the cluster has.
     return dict.fromkeys(everyone, ("RC-4",)) if e.verb == "create" and e.ns in w.namespaces else {}
+
+
+#: Labels that name the version of a template a pod was made from.
+_REVISIONS = ("pod-template-hash", "controller-revision-hash")
+
+
+def drifted(sites: list[tuple[str, _Site]], *, input_digest: str) -> dict[str, list[Edge]]:
+    """Pods made from one template that run different images (G483): a tag somebody moved is pulled again when a pod
+    restarts, so two replicas of one reviewed spec are two programs, and only the running Pods' status says so. Read
+    from `status.*Statuses[].imageID`; pods with no status, and one pod on its own, show nothing either way."""
+    running: dict[tuple[str, str, str, str], dict[str, list[str]]] = {}
+    for ref, site in sites:
+        pod = site.obj
+        if pod.get("kind") != "Pod":
+            continue
+        labels = _get(pod, "metadata", "labels")
+        revision = next((str(labels[k]) for k in _REVISIONS if k in labels), "") if isinstance(labels, dict) else ""
+        owners = _get(pod, "metadata", "ownerReferences")
+        owner = next(
+            (f"{o.get('kind')}/{o.get('name')}" for o in _list(owners) if isinstance(o, dict) and o.get("controller")),
+            "",
+        )
+        if not owner:
+            continue
+        for part in ("initContainerStatuses", "containerStatuses"):
+            for c in _list(_get(pod, "status", part)):
+                image = c.get("imageID") if isinstance(c, dict) else None
+                if isinstance(image, str) and image:
+                    # The same image under two registries' names is the same image: the digest is what runs.
+                    digest = image.rpartition("@")[2].rpartition("://")[2]
+                    key = (_ns(pod), owner, revision, str(c.get("name")))
+                    running.setdefault(key, {}).setdefault(digest, []).append(ref)
+    out: dict[str, list[Edge]] = {}
+    for (_, owner, _, container), images in sorted(running.items()):
+        if len(images) < 2:
+            continue
+        dst = f"running:container {container} of {owner} runs {len(images)} different images from one template"
+        for ref in sorted({r for refs in images.values() for r in refs}):
+            source = Source("manifest", input_digest, "status.containerStatuses[].imageID")
+            out.setdefault(ref, []).append(Edge(f"workload:{ref}", dst, "can", "undetermined", source, DRIFT_BASIS))
+    return out
 
 
 def _entry(e: Event, **more: str) -> dict[str, str]:

@@ -147,15 +147,17 @@ def assess_documents(
         if ref in sideways:
             objs.setdefault("RC-4", ([], []))[0].extend(sideways[ref].edges)
     ran: dict[str, Any] | None = None
+    sites = ap._sites(inv, owned=True)
+    named = list(zip(network._refs(sites), sites, strict=True))
+    for ref, found in runtime.drifted(named, input_digest=input_digest).items():
+        merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[0].extend(found)
     if log is not None:
-        sites = ap._sites(inv, owned=True)
         none_held = {
             ref
             for ref, objs in merged.items()
             if any(e.dst == "serviceaccount-token:any" for e in objs.get("RC-2", ([], []))[0])
         }
-        pairs = list(zip(network._refs(sites), sites, strict=True))
-        seen_edges, ran = runtime.judge(log, pairs, inv, none_held, input_digest=log.digest)
+        seen_edges, ran = runtime.judge(log, named, inv, none_held, input_digest=log.digest)
         for ref, by_objective in seen_edges.items():
             for oid, found in by_objective.items():
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)

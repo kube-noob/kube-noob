@@ -259,6 +259,40 @@ def test_an_account_the_review_says_no_pod_holds_and_the_log_says_a_pod_uses() -
     assert report["exitCode"] == 5
 
 
+# -- what runs is what was reviewed (G483) -----------------------------------------------------------------------------
+
+
+def _pod(name: str, image_id: str | None, revision: str = "5d8f", owner: str = "web-5d8f") -> Doc:
+    meta: Doc = {"name": name, "namespace": NS, "labels": {"app": "web", "pod-template-hash": revision}}
+    if owner:
+        meta["ownerReferences"] = [{"kind": "ReplicaSet", "name": owner, "controller": True}]
+    pod: Doc = {"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": _dep()["spec"]["template"]["spec"]}
+    if image_id:
+        pod["status"] = {"containerStatuses": [{"name": "a", "imageID": image_id}]}
+    return pod
+
+
+A, B = "registry.example.com/a@sha256:" + "a" * 64, "registry.example.com/a@sha256:" + "b" * 64
+
+
+@pytest.mark.parametrize(
+    ("pods", "verdict"),
+    [
+        ([_pod("w-1", A), _pod("w-2", B)], "undetermined"),
+        ([_pod("w-1", A), _pod("w-2", A)], "contained"),
+        ([_pod("w-1", A), _pod("w-2", A.replace("registry", "mirror"))], "contained"),
+        ([_pod("w-1", A), _pod("w-2", None)], "contained"),
+        ([_pod("w-1", A), _pod("w-2", B, "9c7a", "web-9c7a")], "contained"),  # a rollout: two templates
+        ([_pod("w-1", A, owner=""), _pod("w-2", B, owner="")], "contained"),  # nobody says they are one workload
+    ],
+)
+def test_two_pods_of_one_template_that_run_different_images_are_not_what_was_reviewed(
+    pods: list[Doc], verdict: str
+) -> None:
+    report = assess.assess_documents([*pods, *BASE], profile.Profile(ALL), input_digest="d" * 64)
+    assert report["verdict"] == verdict, [w["reasons"] for w in report["workloads"]]
+
+
 # -- the command ------------------------------------------------------------------------------------------------------
 
 
