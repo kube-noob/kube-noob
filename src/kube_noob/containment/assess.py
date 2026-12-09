@@ -269,7 +269,8 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append(f"  refused: {ran['refused']} attempt(s) the API server denied")
     for e in ran["tokenAway"][:10]:
         lines.append(
-            f"  token away from its pod: pod '{flat(e['pod'])}''s token used from {flat(e['from'])} at {flat(e['at'])}"
+            f"  token away from its pod: the token of pod '{flat(e['pod'])}' was used from {flat(e['from'])} "
+            f"at {flat(e['at'])}"
         )
     away_more = max(0, len(ran["tokenAway"]) - 10) + int(ran["tokenAwayWithheld"])
     if away_more:

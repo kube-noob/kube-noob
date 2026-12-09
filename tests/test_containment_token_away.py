@@ -196,3 +196,65 @@ def test_addresses_are_compared_as_addresses() -> None:
     pod["status"]["podIPs"].append({"ip": "fd00:0:0:1::7"})
     report = _run([HOME, _use(["fd00:0000:0000:0001:0000:0000:0000:0007"], n=2)], _docs(pod))
     assert report["verdict"] == "contained"
+
+
+# -- red team rt4 and fable1 (G487) ----------------------------------------------------------------------------------
+
+WORKER_IP = "10.244.2.5"
+
+
+def _worker() -> Doc:
+    pod = _pod("worker", uid="3c5e2b1a-0000-4000-8000-000000000002")
+    pod["status"].update({"podIP": WORKER_IP, "podIPs": [{"ip": WORKER_IP}]})
+    return pod
+
+
+def test_a_token_used_from_another_pods_own_address_is_decisive_without_any_home_request() -> None:
+    """rt4 F1: a pod that never calls the API, and its token used from another pod. No request came from its own
+    pod, so the check compared nothing and read contained, exit 0. A load balancer or NAT cannot produce another pod's
+    own address: any request from an address the input places shows that addresses are not hidden."""
+    report = _run([_use([WORKER_IP], n=2)], _docs(_pod(), _worker()))
+    assert report["verdict"] == "undetermined"
+    assert report["runtime"]["tokenAway"][0]["from"] == WORKER_IP
+
+
+def test_a_stolen_token_that_impersonates_somebody_is_still_compared() -> None:
+    """rt4 F2: the request authenticated with the pod's token, from elsewhere, and asked to act as another account.
+    The token that was presented is the authenticating user's, whoever it then acted as."""
+    acted = {"username": "system:serviceaccount:shop:other"}
+    report = _run([HOME, _use([OTHER], n=2, impersonatedUser=acted)])
+    assert report["verdict"] == "undetermined"
+    assert report["runtime"]["tokenAway"][0]["from"] == OTHER
+
+
+def test_an_ipv4_address_written_as_ipv6_is_the_same_address() -> None:
+    """rt4 F3: `::ffff:10.244.1.7` is the pod's own address, re-spelled by whatever processed the log."""
+    report = _run([HOME, _use([f"::ffff:{POD_IP}"], n=2)])
+    assert report["verdict"] == "contained"
+
+
+def test_a_refused_request_with_the_token_of_a_pod_said_to_hold_none_contradicts_the_review() -> None:
+    """fable1: the API server authenticates before it authorizes, so a 403 still shows the token was presented. The
+    static reading said the pod holds no token; that contradiction was skipped for a refused request."""
+    pod = _pod()
+    pod["spec"]["automountServiceAccountToken"] = False
+    refused = _use([POD_IP], n=2, responseStatus={"code": 403})
+    report = _run([refused], _docs(pod))
+    assert report["verdict"] in {"undetermined", "contradicted"}, _web(report)["reasons"]
+    # The negative control: no request at all leaves the static reading alone.
+    assert _run([], _docs(pod))["verdict"] == "contained"
+
+
+def test_the_text_names_the_pod_and_the_address() -> None:
+    lines = assess.render_text(_run([HOME, _use([OTHER], n=2)]))
+    assert f"the token of pod 'shop/web' was used from {OTHER}" in "\n".join(lines)
+
+
+def test_a_kubelet_on_its_node_shows_the_log_sees_addresses() -> None:
+    """rt4 A1c: the pod never calls the API; its node's kubelet does, from the node's address. That is enough to know
+    nothing hides where requests come from, so the token used from outside is caught."""
+    kubelet = {**OPENING, "auditID": "kubelet", "user": {"username": "system:node:n1"}, "sourceIPs": [NODE_IP]}
+    assert _run([kubelet, _use([OTHER], n=2)])["verdict"] == "undetermined"
+    # Behind a load balancer the kubelet's requests come from the balancer too: still nothing is compared.
+    hidden = {**kubelet, "sourceIPs": ["10.0.0.4"]}
+    assert _run([hidden, _use([OTHER], n=2)])["verdict"] == "contained"
