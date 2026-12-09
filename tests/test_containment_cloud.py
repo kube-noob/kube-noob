@@ -51,7 +51,7 @@ def _rc8(docs: list[dict[str, Any]]) -> str | None:
     "annotations",
     [
         {"eks.amazonaws.com/role-arn": "arn:aws:iam::123456789012:role/app"},
-        {"iam.gke.io/gcp-service-account": "app@proj.iam.gserviceaccount.com"},
+        {"iam.gke.io/gcp-service-account": "app@example.com"},
         {"azure.workload.identity/client-id": "00000000-0000-0000-0000-000000000000"},
     ],
 )

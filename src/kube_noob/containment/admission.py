@@ -20,14 +20,14 @@ MUTATION_PRESERVES = "admission-mutation-preserves-containment"
 """The assumption that no mutating admission object in the cluster changes a pod in a way that weakens containment."""
 
 BASIS = "admission objects in the input, as read by kube_noob.containment.admission"
-_GATEKEEPER_MUTATIONS = "mutations.gatekeeper.sh/"
+_GATEKEEPER_MUTATIONS = "mutations.gatekeeper.sh"
 
 
 def _mutators(docs: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
     """(Kind/name, namespace it is limited to or None for cluster-wide) for each object that may mutate a pod."""
     out: list[tuple[str, str | None]] = []
     for d in docs:
-        kind, api = d.get("kind"), str(d.get("apiVersion") or "")
+        kind, group = d.get("kind"), str(d.get("apiVersion") or "").partition("/")[0]
         name = str(_get(d, "metadata", "name") or "?")
         if kind == "MutatingWebhookConfiguration":
             hooks = d.get("webhooks")
@@ -36,12 +36,12 @@ def _mutators(docs: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
             out.append((f"{kind}/{name}", None))
         elif kind in {"MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"}:
             out.append((f"{kind}/{name}", None))
-        elif api.startswith("kyverno.io/") and kind in {"ClusterPolicy", "Policy"}:
+        elif group == "kyverno.io" and kind in {"ClusterPolicy", "Policy"}:
             rules = _get(d, "spec", "rules")
             if not isinstance(rules, list) or any(not isinstance(r, dict) or "mutate" in r for r in rules):
                 ns = _get(d, "metadata", "namespace") if kind == "Policy" else None
                 out.append((f"{kind}/{name}", str(ns) if ns else None))
-        elif api.startswith(_GATEKEEPER_MUTATIONS):
+        elif group == _GATEKEEPER_MUTATIONS:
             out.append((f"{kind}/{name}", None))
     return out
 

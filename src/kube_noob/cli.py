@@ -5081,7 +5081,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
-        report = assess.assess_text("\n---\n".join(_read(f).lstrip("\ufeff") for f in a.file), prof)
+        report = assess.assess_text("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof)
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     if a.format == "text":
