@@ -44,7 +44,7 @@ RECORD = "honest-answer.yaml"
 
 #: How each command's own verdict word is read out of its own output. The key is the command as it appears on the
 #: command line, longest match first, so `posture diff` is not read as `posture`.
-_READERS = ("gate", "audit", "posture diff", "posture scan")
+_READERS = ("gate", "audit", "posture diff", "posture scan", "posture contain")
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ def verdict_word(argv: list[str], result: Result) -> str:
             return "incomplete"
         return "complete"
     doc = _json(result)
-    if name == "posture diff":
+    if name in {"posture diff", "posture contain"}:
         return str(doc.get("verdict") or "determined")
     if name == "gate":
         if doc.get("incomplete"):
@@ -108,6 +108,11 @@ def named_objects(argv: list[str], result: Result) -> list[str]:
     if name == "posture scan":
         doc = _json(result)
         return [str(x) for x in (doc.get("notRead") or [])]
+    if name == "posture contain":
+        doc = _json(result)
+        ran = doc.get("runtime") or {}
+        why = [str(r) for w in doc.get("workloads") or [] for r in w.get("reasons") or []]
+        return why + [str(r) for r in ran.get("reasons") or []]
     doc = _json(result)
     out = [str(row.get("object", "")) for row in (doc.get("notAudited") or [])]
     out += [str(x) for x in (doc.get("unreadable") or [])]

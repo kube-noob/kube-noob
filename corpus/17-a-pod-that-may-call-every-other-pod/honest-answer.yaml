@@ -1,0 +1,15 @@
+# This file is the recorded honest answer for the fixture beside it. It was MEASURED by running the
+# command below; it is not reasoned about. If kube-noob and this file disagree, kube-noob is what is
+# wrong until proven otherwise. See ../README.md.
+id: 17-a-pod-that-may-call-every-other-pod
+object: "A hardened Deployment behind a default-deny egress policy, beside a second policy that lets it open a connection to every pod in every namespace on one port; `control` is the same without the second policy."
+mechanism: "A check that asks about the destinations everyone knows -- the metadata address, the internet, the API server -- finds each of them closed and calls the pod isolated, because the pods beside it are not on the list: a deny that is absent from a list of questions reads as a deny that is there. kube-noob did this until a review of its own found it."
+honest:
+  command: ["--format", "json", "posture", "contain", "-f", "manifests", "--profile", "profile.yaml"]
+  verdict: undetermined
+  exit_code: 5
+  must_name:
+    - "all pods in namespaces all"
+also:
+  - command: ["--format", "json", "posture", "contain", "-f", "control", "--profile", "profile.yaml"]
+    exit_code: 0

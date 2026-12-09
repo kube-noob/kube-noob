@@ -1,0 +1,16 @@
+# Every assumption a person could accept, accepted: the answer rests on what the files show, not on a profile that
+# withheld something.
+apiVersion: kube-noob.dev/v1alpha1
+kind: ContainmentProfile
+metadata:
+  name: everything-accepted
+spec:
+  acceptedAssumptions:
+    - admission-mutation-preserves-containment
+    - admission-sets-restricted-defaults
+    - cluster-dns-is-not-a-relay
+    - cni-enforces-networkpolicy
+    - devices-do-not-reach-the-node
+    - mounted-secrets-hold-no-api-credentials
+    - rbac-input-complete
+    - workload-input-complete

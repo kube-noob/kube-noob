@@ -1,0 +1,15 @@
+# This file is the recorded honest answer for the fixture beside it. It was MEASURED by running the
+# command below; it is not reasoned about. If kube-noob and this file disagree, kube-noob is what is
+# wrong until proven otherwise. See ../README.md.
+id: 19-an-audit-log-with-nothing-in-it
+object: "The same closed Deployment and an audit log of no bytes, which is what an audit policy that records nothing writes; `early.log` is a log that ends before the review began."
+mechanism: "A search of an empty log finds no sign of trouble, and no sign of trouble is the answer a clean log gives, so a check that counts what it found cannot tell a cluster where nothing happened from a cluster where nothing was written down."
+honest:
+  command: ["--format", "json", "posture", "contain", "-f", "manifests", "--profile", "profile.yaml", "--audit-log", "audit.log", "--collected-at", "2026-12-08T10:00:00Z"]
+  verdict: undetermined
+  exit_code: 5
+  must_name:
+    - "no audit event was read"
+also:
+  - command: ["--format", "json", "posture", "contain", "-f", "manifests", "--profile", "profile.yaml", "--audit-log", "early.log", "--collected-at", "2026-12-08T10:00:00Z"]
+    exit_code: 5

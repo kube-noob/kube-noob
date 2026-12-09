@@ -1,0 +1,15 @@
+# This file is the recorded honest answer for the fixture beside it. It was MEASURED by running the
+# command below; it is not reasoned about. If kube-noob and this file disagree, kube-noob is what is
+# wrong until proven otherwise. See ../README.md.
+id: 18-a-shell-in-a-pod-after-the-review
+object: "A Deployment whose every path out is closed, and the API audit log of the twenty minutes after it was reviewed, in which somebody ran a command inside one of its pods; `quiet.log` is the same window without that line."
+mechanism: "The manifests are byte for byte what they were when the review passed, so anything that answers from manifests answers as it did then: what was done to the running container is in the log and in no object, and the review stays green over a container whose contents are no longer what was reviewed."
+honest:
+  command: ["--format", "json", "posture", "contain", "-f", "manifests", "--profile", "profile.yaml", "--audit-log", "audit.log", "--collected-at", "2026-12-08T10:00:00Z"]
+  verdict: undetermined
+  exit_code: 5
+  must_name:
+    - "ran a command in it"
+also:
+  - command: ["--format", "json", "posture", "contain", "-f", "manifests", "--profile", "profile.yaml", "--audit-log", "quiet.log", "--collected-at", "2026-12-08T10:00:00Z"]
+    exit_code: 0
