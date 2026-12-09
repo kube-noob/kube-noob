@@ -1111,7 +1111,7 @@ ADAPTERS: dict[str, Adapter] = {
         "a model telling the user whether a workload is contained",
         "manifests",
         lambda b: dict(Toolkit(b.settings).containment_assess(tk.ContainmentIn(manifests=b.manifests))),
-        lambda out: bool(out["input"]["refused"] or out["input"]["notRead"]) or out["verdict"] != "contained",
+        lambda out: bool(out["input"]["refused"] or out["input"]["notRead"]),
         lambda out: out["verdict"] == "contained",
     ),
     "mcp.threat_model": Adapter(

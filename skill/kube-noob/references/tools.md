@@ -83,15 +83,6 @@ Show configuration. Effective configuration (webEnabled, cluster access, model),
 
 - no arguments
 
-## containment_assess
-
-Is each workload contained?. For each workload: is there ANY path out of it -- to its node, to another identity through its token, to the network, to a pod that is not contained, through a controller that acts for it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the API audit log to learn what changed, and who entered a pod, after the manifests were collected. Secret objects are dropped unread.
-
-- `audit_log` (null/string): The API server's audit log (JSON lines) since the manifests were collected. It can only take a verdict away: a log that shows nothing is not evidence that nothing happened.
-- `collected_at` (null/string): When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in them. Only with audit_log.
-- `manifests`* (string): The workloads, their ServiceAccounts, RBAC, NetworkPolicies and, ideally, a cluster export's Nodes and the kubernetes Endpoints (YAML). Secret objects are dropped unread.
-- `profile` (null/string): A ContainmentProfile (YAML or JSON) naming the assumptions you accept and what is inside the boundary. Without one no assumption is accepted, and almost every workload is undetermined.
-
 ## diagnose
 
 Diagnose symptoms offline. Match pasted events / describe output / logs / CLI errors or an Alertmanager webhook payload against troubleshooting playbooks, ranked by matching patterns and by the signals the text carries (alert names, reasons); returns the signals, ranked root causes, read-only checks with names filled in, fixes, reported issues for the version and policy denials.

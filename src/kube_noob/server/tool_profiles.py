@@ -79,6 +79,8 @@ _REVIEW = frozenset(
         "check_network_policy",
         "posture_scan",
         "posture_reach",
+        # Whether a workload is contained is a review verdict, read off the same manifests.
+        "containment_assess",
         "threat_model",
         "vuln_report",
         "containerfile_audit",

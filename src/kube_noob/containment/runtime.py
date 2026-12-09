@@ -145,6 +145,9 @@ class Event:
     reason: str
     pod: str
     uri: str = ""
+    #: Which request this is: its audit ID (which a client may choose) and when the API server received it (which it
+    #: may not). Every stage of one request carries both; a RequestReceived event is matched to its answer by them.
+    request: tuple[str, str] = ("", "")
 
     @property
     def dry_run(self) -> bool:
@@ -244,6 +247,7 @@ def _event(body: dict[str, Any]) -> Event:
         reason=_text(reason),
         pod=_text(pods[0]) if isinstance(pods, list) and pods else "",
         uri=_text(body.get("requestURI")),
+        request=(_text(body.get("auditID")), _text(body.get("requestReceivedTimestamp"))),
     )
 
 
@@ -297,13 +301,17 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
                 log.total += 1
             if _matters(event) and not event.dry_run:
                 log.events.append(event)
-    answered = {(e.at, e.what, e.user) for e in log.events}
-    refused = {(e.what, e.user) for e in log.events if e.refused}
+    # A request is matched to its own answer, never to another request on the same pod by the same user: any refused
+    # request (a 400 for a container that does not exist, earlier or later) used to erase a live session (rt3 F1).
+    answered = {(e.request, e.what, e.user) for e in log.events}
     for e in received:
-        # Received and answered later: the answer is in the log already. Received and refused: it did not happen.
-        if (e.what, e.user) not in refused and (e.at, e.what, e.user) not in answered:
+        # Received and answered later: the answer, kept or refused, is in the log already.
+        if (e.request, e.what, e.user) not in answered:
             log.events.append(e)
             log.total += 1
+            if e.when is not None:
+                log.first = e.when if log.first is None else min(log.first, e.when)
+                log.last = e.when if log.last is None else max(log.last, e.when)
     log.digest = digest.hexdigest()
     return log
 
@@ -386,7 +394,11 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
         if mine:
             return dict.fromkeys(mine, ("RC-1", "RC-2", "RC-3", "RC-4"))
     # A workload the review never saw, created or changed in a namespace it read: the input was not all there was.
-    return dict.fromkeys(everyone, ("RC-4",)) if e.verb != "delete" and e.ns in w.namespaces else {}
+    return (
+        dict.fromkeys(everyone, ("RC-4",))
+        if e.verb not in {"delete", "deletecollection"} and e.ns in w.namespaces
+        else {}
+    )
 
 
 #: Labels that name the version of a template a pod was made from.

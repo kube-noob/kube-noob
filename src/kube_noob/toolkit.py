@@ -694,6 +694,10 @@ class NamespaceCheckIn(_In):
 
 
 class ContainmentIn(_In):
+    # The report carries the digest of the manifests it read; stripped, it would not be the digest `posture contain`
+    # prints for the same file, and a receipt bound to one would not match the other (rt3 F2).
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False, populate_by_name=True)
+
     manifests: Annotated[str, Sized("manifests")] = Field(
         ...,
         min_length=1,
@@ -3033,19 +3037,6 @@ class Toolkit:
                 self.posture_scan,
             ),
             ToolSpec(
-                "containment_assess",
-                "Is each workload contained?",
-                "For each workload: is there ANY path out of it -- to its node, to another identity through its "
-                "token, to the network, to a pod that is not contained, through a controller that acts for it, or to "
-                "a cloud role? Every path is an edge that holds, is absent, or is undetermined, and every absent edge "
-                "names the assumption it rests on. Verdict: contained (0), not-contained (1) or undetermined (5), "
-                "with a ledger of what to cut, what to accept and what to supply. Give the API audit log to learn "
-                "what changed, and who entered a pod, after the manifests were collected. Secret objects are "
-                "dropped unread.",
-                ContainmentIn,
-                self.containment_assess,
-            ),
-            ToolSpec(
                 "posture_reach",
                 "Blast radius of one workload in manifests",
                 "If this workload is compromised, what can it reach? Its ServiceAccount, the bindings that name it "
@@ -3373,6 +3364,22 @@ class Toolkit:
                     open_world=True,
                 ),
             ]
+        if _has_module("kube_noob.containment.assess"):  # not in the Claude plugin: it names credential variables
+            s.append(
+                ToolSpec(
+                    "containment_assess",
+                    "Is each workload contained?",
+                    "For each workload: is there ANY path out of it -- to its node, to another identity through "
+                    "its token, to the network, to a pod that is not contained, through a controller that acts for "
+                    "it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and "
+                    "every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) "
+                    "or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the "
+                    "API audit log to learn what changed, and who entered a pod, after the manifests were "
+                    "collected. Secret objects are dropped unread.",
+                    ContainmentIn,
+                    self.containment_assess,
+                )
+            )
         if _has_module("kube_noob.code.ship"):  # not in the Claude plugin: it follows code into Containerfiles
             s.append(
                 ToolSpec(

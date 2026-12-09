@@ -13,6 +13,7 @@ G485).
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -108,27 +109,21 @@ def test_the_mcp_tool_and_the_command_give_one_answer(tmp_path: Any, capsys: pyt
     from kube_noob.toolkit import ContainmentIn, Toolkit
 
     docs = [*HELD, _dep("db", {"hostPID": True}), *_grant(_rule("pods/proxy", ["get"]))]
+    # The file ends in a newline, as a written file does: the tool must hash the same bytes the command read (rt3 F2;
+    # every other tool strips the whitespace around its arguments).
     text = yaml.safe_dump_all(docs)
+    assert text.endswith("\n")
     body = {"apiVersion": profile.API_VERSION, "kind": profile.KIND, "spec": {"acceptedAssumptions": sorted(ALL)}}
     prof = yaml.safe_dump(body)
     (tmp_path / "m.yaml").write_text(text)
     (tmp_path / "p.yaml").write_text(prof)
-    code = main(
-        [
-            "--format",
-            "json",
-            "posture",
-            "contain",
-            "-f",
-            str(tmp_path / "m.yaml"),
-            "--profile",
-            str(tmp_path / "p.yaml"),
-        ]
-    )
+    argv = ["--format", "json", "posture", "contain", "-f", str(tmp_path / "m.yaml"), "--profile"]
+    code = main([*argv, str(tmp_path / "p.yaml")])
     from_cli = json.loads(capsys.readouterr().out)
     from_tool = Toolkit(Settings()).containment_assess(ContainmentIn(manifests=text, profile=prof))
     assert from_tool == from_cli
-    assert code == from_tool["exitCode"] == 5
+    # db shares the node's process namespace: not contained, whatever the profile accepts.
+    assert code == from_tool["exitCode"] == 1
 
 
 def test_the_mcp_tool_refuses_a_time_with_no_log() -> None:
@@ -140,3 +135,16 @@ def test_the_mcp_tool_refuses_a_time_with_no_log() -> None:
         Toolkit(Settings()).containment_assess(
             ContainmentIn(manifests="kind: Pod", collected_at="2026-12-08T10:00:00Z")
         )
+
+
+def test_the_claude_plugin_does_not_offer_the_containment_tool() -> None:
+    """The identity reader names cloud credential variables, which the plugin directory refuses; the stdio server keeps
+    the tool, and the plugin registers it only where the containment package ships."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import sync_plugin_server
+
+    shipped = sync_plugin_server.plugin_modules()
+    assert "kube_noob.toolkit" in shipped
+    assert not {m for m in shipped if m.startswith("kube_noob.containment")}
