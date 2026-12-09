@@ -57,6 +57,10 @@ ADMISSION_DEFAULTS = "admission-sets-restricted-defaults"
 """The assumption that admission (an SCC such as restricted-v2, or a mutating policy) sets every restricted field the
 manifest leaves unset, so the runtime default -- which allows the step -- never applies."""
 
+DEVICES = "devices-do-not-reach-the-node"
+"""The assumption that a device a pod asks for (a GPU, an SR-IOV function, a claimed device) gives it no way to the
+node: what the device's driver exposes is in the plugin and the kernel, not in a manifest."""
+
 BASIS = "pod security standards restricted, as read by kube_noob.containment.inpod"
 
 #: The volume types Pod Security `restricted` allows (hostPath is an escape and read as one).
@@ -373,6 +377,22 @@ def _autoscaler(site: _Site) -> list[tuple[str, dict[str, Any]]]:
     return out
 
 
+def _devices(spec: dict[str, Any], site: _Site, base: str) -> list[tuple[str, str]]:
+    """(field, device) for each device the pod asks for: an extended resource (its name has a vendor's domain) and a
+    dynamic resource claim."""
+    out: list[tuple[str, str]] = []
+    for at, c in _located_containers(spec, site):
+        for part in ("limits", "requests"):
+            wanted = _get(c, "resources", part)
+            for name in wanted if isinstance(wanted, dict) else ():
+                domain, slash, _ = str(name).partition("/")
+                if slash and domain != "kubernetes.io" and not domain.endswith(".kubernetes.io"):
+                    out.append((f"{at}.resources.{part}", f"the device {name}"))
+    for i, claim in enumerate(_list(spec.get("resourceClaims"))):
+        out.append((f"{base}resourceClaims[{i}]", f"the device claim {_get(claim, 'name')}"))
+    return out
+
+
 def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-1 and RC-7 results for every pod spec in the inventory, keyed like `identity.objectives`."""
     out: dict[str, dict[str, ObjectiveResult]] = {}
@@ -406,6 +426,8 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             if key in spec and not isinstance(spec[key], dict):
                 b.unknown("spec:malformed container", f"{base}{key}")
         windows = _get(spec, "os", "name") == "windows"
+        for at, what in _devices(spec, site, base):
+            b.add(b.rc1, "escapes-to-node", f"node:through {what}", "absent", at, (DEVICES,))
         for at, c in _located_containers(spec, site):
             _container(b, c, at, pod_sc, annotations, base, windows)
         for at, c in _autoscaler(site):

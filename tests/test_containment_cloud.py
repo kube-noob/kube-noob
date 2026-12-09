@@ -67,8 +67,15 @@ def test_no_cloud_role_reads_no_rc8() -> None:
     assert _rc8([_pod(), _sa()]) is None
 
 
-def test_a_cloud_role_on_a_serviceaccount_the_pod_does_not_hold_is_not_read() -> None:
+def test_turning_automount_off_does_not_take_the_cloud_role_away() -> None:
+    """Inverted by the G478 red team: this asserted the opposite. The EKS and Azure webhooks project a token of their
+    own for the account the pod runs as, and neither consults `automountServiceAccountToken`."""
     docs = [_pod({"automountServiceAccountToken": False}), _sa({"eks.amazonaws.com/role-arn": "arn:aws:iam::1:role/x"})]
+    assert _rc8(docs) == "undetermined"
+
+
+def test_a_cloud_role_on_another_serviceaccount_is_not_read() -> None:
+    docs = [_pod(), _sa(), _sa({"eks.amazonaws.com/role-arn": "arn:aws:iam::1:role/x"}, "other")]
     assert _rc8(docs) is None
 
 

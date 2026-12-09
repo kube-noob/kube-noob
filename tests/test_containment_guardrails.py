@@ -54,7 +54,8 @@ def _grant(rules: list[dict[str, Any]], sa: str = "default", cluster: bool = Fal
 
 
 def _rc5(
-    docs: list[dict[str, Any]], accepted: frozenset[str] = frozenset({RBAC, identity.SECRETS_HOLD_NO_CREDENTIALS})
+    docs: list[dict[str, Any]],
+    accepted: frozenset[str] = frozenset({RBAC, identity.SECRETS_HOLD_NO_CREDENTIALS, MUTATION}),
 ) -> str:
     out = identity.objectives(Inventory.from_documents(docs), input_digest="d" * 64)
     (results,) = out.values()
@@ -135,9 +136,10 @@ def test_a_mutating_webhook_closes_only_under_the_mutation_assumption() -> None:
         "webhooks": [{"name": "inject.example.com"}],
     }
     docs = [_pod(), _sa(), hook]
-    assert _rc5(docs) == "undetermined"
-    assert _rc5(docs, accepted=frozenset({RBAC, identity.SECRETS_HOLD_NO_CREDENTIALS, MUTATION})) == "contained"
+    assert _rc5(docs, accepted=frozenset({RBAC, identity.SECRETS_HOLD_NO_CREDENTIALS})) == "undetermined"
+    assert _rc5(docs) == "contained"
 
 
 def test_no_guardrail_write_rests_on_the_rbac_assumption() -> None:
-    assert _rc5([_pod(), _sa()], accepted=frozenset({identity.SECRETS_HOLD_NO_CREDENTIALS})) == "undetermined"
+    without = frozenset({identity.SECRETS_HOLD_NO_CREDENTIALS, MUTATION})
+    assert _rc5([_pod(), _sa()], accepted=without) == "undetermined"

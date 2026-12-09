@@ -1905,6 +1905,7 @@ def reads_secrets(rule: dict[str, Any]) -> bool:
 _READ = frozenset({"get", "list", "watch"})
 _WRITE = ("create", "update", "patch", "delete", "deletecollection")
 _RBAC_OBJECTS = frozenset({"roles", "rolebindings", "clusterroles", "clusterrolebindings"})
+_RBAC_GROUPS = frozenset({"rbac.authorization.k8s.io", "authorization.openshift.io"})
 #: Requests that can grant more than a plain read or write, matched against wildcard resources: (group, resource,
 #: verbs, capability key or "" when no ranked capability covers it). A wildcard rule reading `*` is classified
 #: only when every one of these it covers is ranked.
@@ -1920,7 +1921,19 @@ _SENSITIVE: tuple[tuple[str, str, frozenset[str], str], ...] = (
     ("", "pods/ephemeralcontainers", frozenset({"patch", "update"}), "ephemeral"),
     ("", "serviceaccounts/token", frozenset({"create"}), "token"),
     ("certificates.k8s.io", "certificatesigningrequests/status", frozenset({"update", "patch"}), ""),
+    # Reads that hand over more than an object (G478): the namespace's pull Secrets
+    # (openshift-apiserver pkg/image/apiserver/registry/imagesecret), a virtual machine's console, a node's logs.
+    ("image.openshift.io", "imagestreams/secrets", _READ, ""),
+    ("subresources.kubevirt.io", "virtualmachineinstances/console", _READ, ""),
+    ("subresources.kubevirt.io", "virtualmachineinstances/vnc", _READ, ""),
+    ("", "nodes/log", _READ, ""),
 )
+#: Core status subresources whose write does more than report (G478). The pod and namespace status strategies reset
+#: `spec` and keep the caller's `metadata.labels` (pkg/registry/core/{pod,namespace}/strategy.go, v1.34.0), so a
+#: status write relabels a pod out of the NetworkPolicy that holds it or a namespace out of its Pod Security level;
+#: a Service's status names the addresses traffic is sent to it for (CVE-2020-8554); a node's status is what the
+#: scheduler and every reader of its addresses believe.
+_STATUS_THAT_ACTS = frozenset({"pods/status", "namespaces/status", "services/status", "nodes/status"})
 #: Writes this module knows grant nothing it would rank, each with why. Verified against the Kubernetes RBAC
 #: good-practices page (https://kubernetes.io/docs/concepts/security/rbac-good-practices/#privilege-escalation-risks,
 #: read 2026-11-12), whose escalation list none of them is on, and the default roles that hand them to everyone
@@ -2070,9 +2083,12 @@ def _concrete_open(
         return None
     if r in _HARMLESS_WRITE_GROUPS and any(_covers_group(groups, grp) for grp in _HARMLESS_WRITE_GROUPS[r]):
         return None
+    if core and r in _STATUS_THAT_ACTS:
+        return "a status write can change the labels or addresses other objects select by"
     if r.endswith("/status") and r != "certificatesigningrequests/status":
         return None
-    if r in _RBAC_OBJECTS:
+    if r in _RBAC_OBJECTS and groups <= _RBAC_GROUPS:
+        # In these groups only: `roles` in a cloud controller's group is that cloud's IAM role (G478).
         # Without escalate or bind the API refuses a role or binding carrying rights the caller lacks
         # (https://kubernetes.io/docs/reference/access-authn-authz/rbac/#privilege-escalation-prevention-and-bootstrapping).
         return None
@@ -2171,7 +2187,13 @@ def _api_capabilities(
                 named=bool(names),
             )
         impersonates = {r for r in res if not r.startswith(_EXTRAS_PREFIX)} if "impersonate" in verbs else set()
-        if verbs & {"escalate", "bind"} or impersonates or (any_verb and (any_res or res & _IDENTITY_RESOURCES)):
+        # Every verb includes escalate, bind and impersonate only on the resources those verbs apply to: roles in an
+        # RBAC group, and users, groups and ServiceAccounts in the core or user group. `tekton.dev/* [*]` is neither.
+        identity = bool(
+            ((any_res or res & {"roles", "clusterroles"}) and groups & {"*", *_RBAC_GROUPS})
+            or ((any_res or res & {"users", "groups", "serviceaccounts"}) and groups & {"*", "", "user.openshift.io"})
+        )
+        if verbs & {"escalate", "bind"} or impersonates or (any_verb and identity):
             add(
                 "escalate",
                 "escalate, bind or impersonate",

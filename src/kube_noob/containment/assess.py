@@ -22,7 +22,7 @@ import hashlib
 from typing import Any
 
 from kube_noob import attack_paths as ap
-from kube_noob.containment import admission, identity, inpod, network
+from kube_noob.containment import admission, identity, inpod, network, peers
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
 
@@ -62,18 +62,73 @@ def _ledger(edges: list[dict[str, Any]], accepted: frozenset[str]) -> dict[str, 
     return out
 
 
+#: Namespaced kinds the verdict rests on: one with no namespace may land beside any workload.
+_PLACED = {
+    "Role": ("RC-2", "RC-3", "RC-5"),
+    "RoleBinding": ("RC-2", "RC-3", "RC-5"),
+    "ServiceAccount": ("RC-2", "RC-3", "RC-5"),
+    "NetworkPolicy": ("RC-4",),
+}
+#: Kinds of which the API keeps one per name: two different ones in the input leave which of them is real unknown.
+_ONE_PER_NAME = {**_PLACED, "ClusterRole": _PLACED["Role"], "ClusterRoleBinding": _PLACED["Role"]}
+
+
+def _unsettled(data: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """objective -> why no workload's reading of it is settled: an object with no namespace, two different objects of
+    one name, a NetworkPolicy in a group no supported API server serves (G478)."""
+    out: dict[str, list[str]] = {}
+    seen: dict[tuple[str, str, str], str] = {}
+    for d in data:
+        kind, meta = str(d.get("kind")), d.get("metadata")
+        meta = meta if isinstance(meta, dict) else {}
+        name, ns = str(meta.get("name")), str(meta.get("namespace") or "")
+        if kind in _PLACED and not ns:
+            for o in _PLACED[kind]:
+                out.setdefault(o, []).append(
+                    f"{kind}/{name} names no namespace, so which pods it applies to is not known"
+                )
+        if kind == "NetworkPolicy" and str(d.get("apiVersion")) in {"extensions/v1beta1"}:
+            out.setdefault("RC-4", []).append(
+                f"{kind}/{name} is in {d['apiVersion']}, which no supported cluster serves"
+            )
+        if kind in _ONE_PER_NAME:
+            form = ap._canonical_form(d)
+            if seen.setdefault((kind, ns, name), form) != form:
+                for o in _ONE_PER_NAME[kind]:
+                    out.setdefault(o, []).append(
+                        f"two different objects are named {kind}/{ns}/{name}; a cluster keeps one"
+                    )
+    return out
+
+
+def _associated(data: list[dict[str, Any]]) -> frozenset[tuple[str, str]]:
+    """(namespace, ServiceAccount) of each EKS PodIdentityAssociation in the input."""
+    out: set[tuple[str, str]] = set()
+    for d in data:
+        spec = d.get("spec")
+        if d.get("kind") == "PodIdentityAssociation" and isinstance(spec, dict):
+            out.add((str(spec.get("namespace")), str(spec.get("serviceAccount"))))
+    return frozenset(out)
+
+
 def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> dict[str, Any]:
     """The containment report for parsed documents (dicts; anything else is ignored as the readers ignore it)."""
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
     readers = (
         inpod.objectives(inv, input_digest=input_digest),
-        identity.objectives(inv, input_digest=input_digest),
+        identity.objectives(inv, input_digest=input_digest, associated=_associated(data)),
         network.objectives(data, input_digest=input_digest, cni=prof.cni),
         admission.objectives(data, input_digest=input_digest),
     )
     # After the readers: they record on the inventory what they could not read (a binding to a Role not in it).
     refused, not_read = list(inv.refused), list(inv.not_read)
+    # A workload no pod spec was found in, and a document that is not an object, were dropped without a word: the
+    # bundle read `contained` beside a Pod nobody had looked at (G478).
+    for d in data:
+        if d.get("kind") in ap._WORKLOAD_KINDS and not ap._sites_of(d):
+            refused.append(f"{ap._ref(d)}: no pod spec in it could be read")
+    refused += [f"a document that is not an object ({type(d).__name__})" for d in docs if d and not isinstance(d, dict)]
     merged: dict[str, dict[str, tuple[list[Any], list[str]]]] = {}
     for reader in readers:
         for ref, results in reader.items():
@@ -81,6 +136,22 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
                 edges, unfollowed = merged.setdefault(ref, {}).setdefault(oid, ([], []))
                 edges.extend(r.edges)
                 unfollowed.extend(r.unfollowed)
+    unsettled = _unsettled(data)
+    sideways = peers.read(data, input_digest=input_digest, cni=prof.cni)
+    for ref, objs in merged.items():
+        for oid, why in unsettled.items():
+            objs.setdefault(oid, ([], []))[1].extend(why)
+        if ref in sideways:
+            objs.setdefault("RC-4", ([], []))[0].extend(sideways[ref].edges)
+    # A pod's own verdict first, then the pods beside it: one that can act on a pod that is not contained is not.
+    alone = {
+        ref: decide([ObjectiveResult(o, tuple(e), tuple(u)) for o, (e, u) in objs.items()], accepted=prof.closes).state
+        for ref, objs in merged.items()
+    }
+    held = peers.inside(alone, sideways, prof.closes)
+    for ref, objs in merged.items():
+        if ref in sideways:
+            objs["RC-4"][0].extend(peers.edges_for(ref, sideways[ref], held, input_digest=input_digest))
     by_ref = {
         ref: [ObjectiveResult(oid, tuple(e), tuple(u)) for oid, (e, u) in sorted(objs.items())]
         for ref, objs in merged.items()
@@ -90,7 +161,7 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
     )
     workloads: list[dict[str, Any]] = []
     for ref in sorted(by_ref):
-        v = decide(by_ref[ref], accepted=prof.accepted)
+        v = decide(by_ref[ref], accepted=prof.closes)
         body = v.as_dict()
         objectives = dict(body["objectives"])
         supplied = {r.objective for r in by_ref[ref]}
@@ -105,9 +176,10 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
                 "objectives": dict(sorted(objectives.items())),
                 "reasons": body["reasons"][:LEDGER_CAP],
                 "contradictions": body["contradictions"],
-                "ledger": _ledger(edges, prof.accepted),
+                "ledger": _ledger(edges, prof.closes),
             }
         )
+    rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
     states = [w["verdict"] for w in workloads]
     if not workloads or refused or not_read:
         states.append("undetermined")
@@ -116,7 +188,14 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
         "schema": SCHEMA,
         "verdict": state,
         "exitCode": EXIT_CODES[state],
-        "profile": {"name": prof.name, "accepted": sorted(prof.accepted), "cni": prof.cni},
+        "profile": {
+            "name": prof.name,
+            "accepted": sorted(prof.accepted),
+            "boundary": list(prof.boundary),
+            # An entry no edge rests on closed nothing: a misspelling must not read as an acceptance.
+            "boundaryUnused": [b for b in prof.boundary if f"{peers.BOUNDARY}{b}" not in rested],
+            "cni": prof.cni,
+        },
         "inputDigest": input_digest,
         "input": {"refused": refused[:LEDGER_CAP], "notRead": not_read[:LEDGER_CAP], "workloads": len(workloads)},
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
@@ -142,6 +221,10 @@ def render_text(report: dict[str, Any]) -> list[str]:
         f"containment: {report['verdict']} (exit {report['exitCode']}) for {report['input']['workloads']} workload(s)",
         "accepted assumptions: " + (", ".join(report["profile"]["accepted"]) or "none"),
     ]
+    if report["profile"]["boundary"]:
+        lines.append("declared inside the boundary: " + ", ".join(flat(b) for b in report["profile"]["boundary"]))
+    for entry in report["profile"]["boundaryUnused"]:
+        lines.append(f"boundary entry that matched nothing: '{flat(entry)}'")
     lines += [f"not evaluated: {flat(n)}" for n in report["notEvaluated"]]
     inp = report["input"]
     if inp["refused"] or inp["notRead"]:
@@ -155,7 +238,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
         for c in led["cut"][:10]:
             lines.append(f"  path out: {flat(c['path'])}  [change {flat(c['field'])}]")
         if led["accept"]:
-            lines.append("  accept in the profile, if true: " + ", ".join(led["accept"]))
+            lines.append("  accept in the profile, if true: " + ", ".join(flat(a) for a in led["accept"]))
         for s in led["supply"][:10]:
             lines.append(f"  not determined: {flat(s['path'])}  [{flat(s['field'])}]")
         more = len(led["cut"]) + len(led["supply"]) - min(10, len(led["cut"])) - min(10, len(led["supply"]))

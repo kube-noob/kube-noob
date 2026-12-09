@@ -1259,15 +1259,19 @@ from code running in each workload's pods, has every path out been followed, and
 pod itself (Pod Security `restricted`, init, ephemeral and injected containers included), every credential the pod
 holds and what each identity may do (escalation, and any route to a new identity, sibling ServiceAccounts walked to a
 fixed point), where its traffic can go (cloud credential endpoints in IPv4 and IPv6, the kubelet, the API server, the
-internet, DNS as a relay), and what an escape to the node would reach.
+internet, DNS as a relay), which other pods it can act on -- by a connection an egress rule allows, or a volume both
+mount -- and what an escape to the node would reach. A pod that may call a contained pod is still contained; one that
+may call a pod that is not, is undetermined, and the ledger names that pod.
 
 An edge closes only when the input shows it closed, or when it rests on an assumption the profile accepts -- the
 Roles in the input are all of them, no mounted Secret holds an API credential, admission sets the restricted fields a
-manifest leaves unset, the CNI enforces NetworkPolicy, no mutating admission object weakens a pod it changes.
+manifest leaves unset, the CNI enforces NetworkPolicy, no admission object weakens a pod it changes, the workloads in
+the input are all of them, the cluster resolver carries nothing out, a device gives no way to the node -- or when the
+profile's `boundary` names its destination as inside.
 Nothing else closes it: an assumption nobody accepted is an unknown, and an unknown never reads as a pass. Guardrails
 count as paths out too (RC-5): an identity the workload holds or reaches that can write a Namespace's Pod Security
 labels, a NetworkPolicy or admin tier, an admission policy or its binding, a webhook, a Kyverno or Gatekeeper policy,
-a Cilium or OpenShift egress policy, or an SCC can undo every other answer after deploy. A cloud role on a ServiceAccount the pod holds
+a Cilium or OpenShift egress policy, or an SCC can undo every other answer after deploy. A cloud role on a ServiceAccount the pod runs as
 (IRSA, ROSA STS, GKE or Azure Workload Identity) leads out of the cluster to whatever the role allows; that is in
 the cloud's IAM, not in any manifest, so it stays undetermined (RC-8) until that policy is supplied.
 
@@ -1277,6 +1281,7 @@ kind: ContainmentProfile
 metadata: {name: payments}
 spec:
   acceptedAssumptions: [rbac-input-complete, cni-enforces-networkpolicy]
+  boundary: [Deployment/payments/ledger, cidr 10.20.0.0/16]
   cni: calico
 ```
 

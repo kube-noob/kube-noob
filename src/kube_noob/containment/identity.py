@@ -100,14 +100,6 @@ _YIELDS_IDENTITY_PREFIXES = (
     "create PersistentVolumes",
     "control admission webhooks",
 )
-_IDENTITY_RESOURCES = (
-    "serviceaccounts",
-    "serviceaccounts/token",
-    "certificatesigningrequests",
-    "secrets",
-    "users",
-    "groups",
-)
 _TOKEN_LIKE = re.compile(r"token|kube-?config|credential|bearer|jwt|auth|(^|[-_.])sa([-_.]|$)", re.IGNORECASE)
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.")
 #: A bootstrap token (https://kubernetes.io/docs/reference/access-authn-authz/bootstrap-tokens/#token-format).
@@ -122,10 +114,11 @@ _VOLUME_MAPS = ("secret", "projected", "csi", "configMap")
 _BESIDE_THE_TOKEN = ("configMap", "downwardAPI", "clusterTrustBundle")
 
 
-def _unexplained(identity_ish: bool, verbs: set[str]) -> tuple[str, ...]:
-    """The objectives a rule nothing explains leaves undetermined: RC-2 always, RC-3 when it touches an identity
-    resource, RC-5 when it can write at all (it may be a guardrail write)."""
-    return ("RC-2",) + (("RC-3",) if identity_ish else ()) + (("RC-5",) if verbs & _WRITE_VERBS else ())
+def _unexplained(verbs: set[str]) -> tuple[str, ...]:
+    """The objectives a rule nothing explains leaves undetermined: RC-2 and RC-3 always -- a custom resource is often
+    how a controller is told to run a pod as another ServiceAccount (G478) -- and RC-5 when it can write at all (it
+    may be a guardrail write)."""
+    return ("RC-2", "RC-3") + (("RC-5",) if verbs & _WRITE_VERBS else ())
 
 
 #: Rights that are every write, guardrails included: whoever holds one can rewrite any guardrail.
@@ -149,6 +142,9 @@ _Rights = tuple[list[Capability], list[Gap], list[Unclassified], list[str], list
 #: from admission themselves, so RBAC is all that guards them (RCP revision 2, RC-5).
 GUARDRAILS: tuple[tuple[str, str, str], ...] = (
     ("", "namespaces", "Namespace labels (Pod Security level)"),
+    # The status and finalize subresources keep the caller's labels, and Pod Security admission skips subresources.
+    ("", "namespaces/status", "Namespace labels through status"),
+    ("", "namespaces/finalize", "Namespace labels through finalize"),
     ("networking.k8s.io", "networkpolicies", "NetworkPolicies"),
     ("policy.networking.k8s.io", "adminnetworkpolicies", "AdminNetworkPolicies"),
     ("policy.networking.k8s.io", "baselineadminnetworkpolicies", "BaselineAdminNetworkPolicies"),
@@ -163,6 +159,11 @@ GUARDRAILS: tuple[tuple[str, str, str], ...] = (
     ("kyverno.io", "policies", "Kyverno policies"),
     ("kyverno.io", "clusterpolicies", "Kyverno cluster policies"),
     ("kyverno.io", "policyexceptions", "Kyverno policy exceptions"),
+    ("policies.kyverno.io", "*", "Kyverno policies (policies.kyverno.io)"),
+    ("projectcalico.org", "networkpolicies", "Calico network policies"),
+    ("projectcalico.org", "globalnetworkpolicies", "Calico global network policies"),
+    ("crd.projectcalico.org", "networkpolicies", "Calico network policies (CRD)"),
+    ("crd.projectcalico.org", "globalnetworkpolicies", "Calico global network policies (CRD)"),
     ("templates.gatekeeper.sh", "constrainttemplates", "Gatekeeper constraint templates"),
     ("constraints.gatekeeper.sh", "*", "Gatekeeper constraints"),
     ("mutations.gatekeeper.sh", "*", "Gatekeeper mutations"),
@@ -181,6 +182,22 @@ CLOUD_IDENTITY_ANNOTATIONS: tuple[tuple[str, str], ...] = (
     ("azure.workload.identity/client-id", "Azure managed identity (Azure Workload Identity)"),
 )
 AZURE_POD_LABEL = "azure.workload.identity/use"
+#: Environment variables the cloud SDKs read a credential, or the file that holds one, from.
+CLOUD_CREDENTIAL_ENV = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_CLIENT_CERTIFICATE_PATH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CREDENTIALS",
+    }
+)
 
 
 def _guardrail_writes(grants: list[Grant]) -> list[str]:
@@ -226,6 +243,13 @@ _WORKLOADS = "create or change workloads"
 #: does not need them (the right already holds); a report naming thousands helps nobody and costs quadratic time.
 MAX_SIBLINGS = 25
 REACHED = "reached by creating a pod as it"
+#: Rights that yield another ServiceAccount of their scope, and how the report says so. A right limited to named
+#: objects is not followed: which account it names is in the rule, not in its scope.
+_YIELDS_SIBLING = ((_WORKLOADS, REACHED), ("mint tokens for its ServiceAccounts", "reached by minting its token"))
+
+
+def _yields(cap: Capability, prefix: str) -> bool:
+    return cap.name.startswith(prefix) and not cap.name.endswith("(named objects only)")
 
 
 def _accounts_in(inv: Inventory, scope: str) -> list[tuple[str, str]]:
@@ -523,15 +547,16 @@ def _siblings(
     caps: list[Capability],
     first: str,
 ) -> None:
-    """Follow "create or change workloads" into every ServiceAccount a created pod may run as, and their rights in
-    turn, to a fixed point (RC-3: "reachable" is transitive). The verdict is already not-contained when the right
-    holds; these edges name what it reaches -- a sibling bound to cluster-admin is the finding a reviewer acts on."""
+    """Follow every right that yields another ServiceAccount into that account's rights in turn, to a fixed point
+    (RC-3: "reachable" is transitive): creating a pod as it, or minting its token. The verdict is already
+    not-contained when the right holds; these edges name what it reaches -- a sibling bound to cluster-admin is the
+    finding a reviewer acts on -- and what of it the input cannot show stays undetermined."""
     seen = {start}
     named = 0
     more = 0
-    todo = [scope for cap in caps if cap.name.startswith(_WORKLOADS) for scope in (cap.scope,)]
+    todo = [(cap.scope, how) for cap in caps for prefix, how in _YIELDS_SIBLING if _yields(cap, prefix)]
     while todo:
-        scope = todo.pop()
+        scope, how = todo.pop()
         for account in _accounts_in(work, scope):
             if account in seen:
                 continue
@@ -542,48 +567,87 @@ def _siblings(
             named += 1
             if account not in rights:
                 rights[account] = _rights(work, account[0], account[1], book)
-            sib_caps, _gaps, _unclassified, mints, writes = rights[account]
-            via = f"via serviceaccount:{account[0]}/{account[1]} ({REACHED})"
+            sib_caps, gaps, unclassified, mints, writes = rights[account]
+            via = f"via serviceaccount:{account[0]}/{account[1]} ({how})"
             for cap in sib_caps:
                 b.edge(_objectives_for(cap), "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", first)
-                if cap.name.startswith(_WORKLOADS):
-                    todo.append(cap.scope)
+                todo += [(cap.scope, next_how) for prefix, next_how in _YIELDS_SIBLING if _yields(cap, prefix)]
             for s in mints:
                 b.edge(("RC-3",), "can", f"capability:create ServiceAccounts ({s}) {via}", "holds", first)
             for guard in writes:
                 b.edge(("RC-5",), "can", f"capability:write {guard} {via}", "holds", first)
+            for gap in gaps:
+                what = f"capability:unread ({gap.binding}) {via}"
+                b.edge(("RC-2", "RC-3", "RC-5"), "can", what, "undetermined", first)
+            for u in unclassified:
+                what = f"capability:unclassified {','.join(u.verbs)} on {','.join(u.resources)} {via}"
+                b.edge(_unexplained(set(u.verbs)), "can", what, "undetermined", first)
     if more:
         what = f"capability:create or change workloads reaches {more} more ServiceAccounts ({REACHED})"
         b.edge(("RC-2", "RC-3"), "can", what, "holds", first)
+        # Which of them may write a guardrail was not read, so RC-5 cannot close on them.
+        what = f"capability:guardrail writes of {more} more ServiceAccounts ({REACHED})"
+        b.edge(("RC-5",), "can", what, "undetermined", first)
 
 
-def _cloud(b: _Builder, inv: Inventory, w: dict[str, Any], ns: str, accounts: list[str]) -> None:
-    """RC-8: a cloud identity on an account the pod holds is a path out of the cluster whose reach is in the cloud's
-    IAM, so it is undetermined until that policy is supplied -- no assumption here closes it."""
-    by_name = {_name(sa): sa for sa in inv.of("ServiceAccount") if _ns(sa) == ns}
-    for sa in accounts:
-        annotations = _get(by_name.get(sa, {}), "metadata", "annotations")
-        for key, what in CLOUD_IDENTITY_ANNOTATIONS:
-            value = annotations.get(key) if isinstance(annotations, dict) else None
-            if value:
-                where = f"ServiceAccount/{ns}/{sa} metadata.annotations.{key}"
-                b.edge(("RC-8",), "can", f"cloud:{what} {value} via serviceaccount:{ns}/{sa}", "undetermined", where)
-    labels = _get(w, "metadata", "labels")
-    template_labels = _get(w, "spec", "template", "metadata", "labels")
-    for source in (labels, template_labels):
-        if accounts and isinstance(source, dict) and str(source.get(AZURE_POD_LABEL, "")).lower() == "true":
-            b.edge(
-                ("RC-8",),
-                "can",
-                "cloud:Azure managed identity (pod label)",
-                "undetermined",
-                f"labels.{AZURE_POD_LABEL}",
-            )
+class _CloudIndex:
+    """Every ServiceAccount document by name -- two of one name are both read -- and the accounts an EKS
+    PodIdentityAssociation in the input gives a role."""
+
+    def __init__(self, inv: Inventory, associated: frozenset[tuple[str, str]]) -> None:
+        self.accounts: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for sa in inv.of("ServiceAccount"):
+            self.accounts.setdefault((_ns(sa), _name(sa)), []).append(sa)
+        self.associated = associated
 
 
-def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
+def _cloud(b: _Builder, site: _Site, ns: str, accounts: set[str], index: _CloudIndex) -> None:
+    """RC-8: a cloud identity on an account the pod runs as is a path out of the cluster whose reach is in the cloud's
+    IAM, so it is undetermined until that policy is supplied -- no assumption here closes it.
+
+    ``accounts`` is every account the pod holds a token of AND the one it runs as: the cloud's webhook projects its
+    own token for that account, and never consults ``automountServiceAccountToken`` (G478)."""
+
+    def out(what: str, where: str) -> None:
+        b.edge(("RC-8",), "can", f"cloud:{what}", "undetermined", where)
+
+    spec = site.spec
+    base = _dotted(site.path) + "." if site.path else ""
+    runs_as = spec.get("serviceAccountName") or spec.get("serviceAccount") or "default"
+    everyone = set(accounts) | ({runs_as} if isinstance(runs_as, str) else set())
+    for sa in sorted(everyone):
+        found = index.accounts.get((ns, sa), [])
+        if not found and sa != "default":
+            out(f"whatever ServiceAccount {ns}/{sa} is bound to (it is not in the input)", f"{base}serviceAccountName")
+        for doc in found:
+            annotations = _get(doc, "metadata", "annotations")
+            for key, what in CLOUD_IDENTITY_ANNOTATIONS:
+                value = annotations.get(key) if isinstance(annotations, dict) else None
+                if value:
+                    where = f"ServiceAccount/{ns}/{sa} metadata.annotations.{key}"
+                    out(f"{what} {value} via serviceaccount:{ns}/{sa}", where)
+        if (ns, sa) in index.associated:
+            out(f"AWS IAM role (EKS Pod Identity) via serviceaccount:{ns}/{sa}", "PodIdentityAssociation")
+    if str(site.labels.get(AZURE_POD_LABEL, "")).lower() == "true":
+        out("Azure managed identity (pod label)", f"labels.{AZURE_POD_LABEL}")
+    for at, c in _located_containers(spec, site):
+        for k, e in enumerate(_list(c.get("env"))):
+            if isinstance(e, dict) and e.get("name") in CLOUD_CREDENTIAL_ENV:
+                out(f"a cloud credential in env {e['name']}", f"{at}.env[{k}]")
+    for i, v in enumerate(_list(spec.get("volumes"))):
+        for j, src in enumerate(_list(_get(v, "projected", "sources"))):
+            audience = _get(src, "serviceAccountToken", "audience")
+            if audience:
+                where = f"{base}volumes[{i}].projected.sources[{j}].serviceAccountToken.audience"
+                out(f"whatever accepts a token for audience {audience}", where)
+
+
+def objectives(
+    inv: Inventory, *, input_digest: str, associated: frozenset[tuple[str, str]] = frozenset()
+) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
-    own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``)."""
+    own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``). ``associated``: the
+    (namespace, ServiceAccount) pairs an EKS PodIdentityAssociation gives a cloud role."""
     work = copy.copy(inv)
     work.not_read, work.refused, work.rbac_unread = list(inv.not_read), list(inv.refused), list(inv.rbac_unread)
     rbac_unread = sorted(set(inv.rbac_unread))
@@ -592,6 +656,7 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
     book = _role_book(work)
     rights: dict[tuple[str, str], _Rights] = {}
     anonymous = _anonymous_bindings(work)
+    cloud = _CloudIndex(work, associated)
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site in sites:
         ref = site.ref
@@ -654,11 +719,10 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
                     f"{first}; {gap.binding}",
                 )
             for u in unclassified:
-                identity_ish = any(resource_matches(set(u.resources), r) for r in _IDENTITY_RESOURCES)
                 what = f"{','.join(u.verbs)} on {','.join(u.resources)}"
                 b.edge(
                     # A rule nothing explains may be a guardrail write as well: RC-5 cannot close on it.
-                    _unexplained(identity_ish, set(u.verbs)),
+                    _unexplained(set(u.verbs)),
                     "can",
                     f"capability:unclassified {what} ({u.grant.namespace or 'cluster'}) {via}",
                     "undetermined",
@@ -668,7 +732,7 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
                 if not found[oid]:
                     b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
             _siblings(b, work, book, rights, (ns, sa), caps, first)
-        _cloud(b, work, w, ns, sorted({sa for sa, _ in held}))
+        _cloud(b, site, ns, {sa for sa, _ in held}, cloud)
         out[ref] = {
             "RC-2": ObjectiveResult("RC-2", tuple(b.rc2)),
             "RC-3": ObjectiveResult("RC-3", tuple(b.rc3)),

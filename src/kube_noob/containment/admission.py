@@ -20,6 +20,7 @@ MUTATION_PRESERVES = "admission-mutation-preserves-containment"
 """The assumption that no mutating admission object in the cluster changes a pod in a way that weakens containment."""
 
 BASIS = "admission objects in the input, as read by kube_noob.containment.admission"
+_MUTATING_KINDS = frozenset({"MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"})
 _GATEKEEPER_MUTATIONS = "mutations.gatekeeper.sh"
 
 
@@ -34,11 +35,14 @@ def _mutators(docs: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
             if hooks is None or (isinstance(hooks, list) and not hooks):
                 continue  # an object that names no webhook calls none
             out.append((f"{kind}/{name}", None))
-        elif kind in {"MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"}:
+        elif kind in _MUTATING_KINDS or (group == "policies.kyverno.io" and "Validating" not in str(kind)):
             out.append((f"{kind}/{name}", None))
         elif group == "kyverno.io" and kind in {"ClusterPolicy", "Policy"}:
             rules = _get(d, "spec", "rules")
-            if not isinstance(rules, list) or any(not isinstance(r, dict) or "mutate" in r for r in rules):
+            # `generate` writes objects of its own -- a NetworkPolicy that opens what this review read as closed.
+            if not isinstance(rules, list) or any(
+                not isinstance(r, dict) or "mutate" in r or "generate" in r for r in rules
+            ):
                 ns = _get(d, "metadata", "namespace") if kind == "Policy" else None
                 out.append((f"{kind}/{name}", str(ns) if ns else None))
         elif group == _GATEKEEPER_MUTATIONS:
@@ -47,8 +51,8 @@ def _mutators(docs: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
 
 
 def objectives(docs: list[Any], *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
-    """RC-5 admission edges for every pod spec, keyed like the other readers; a pod spec no mutator can reach gets
-    none (its RC-5 is decided by the identity reader)."""
+    """RC-5 admission edges for every pod spec, keyed like the other readers. Every one carries at least one: a set of
+    manifests never holds the cluster's own webhooks, so finding none in it is not finding that there are none."""
     data = [d for d in docs if isinstance(d, dict)]
     mutators = _mutators(data)
     out: dict[str, dict[str, ObjectiveResult]] = {}
@@ -71,5 +75,14 @@ def objectives(docs: list[Any], *, input_digest: str) -> dict[str, dict[str, Obj
             for who, limit in mutators
             if limit is None or limit == ns
         )
-        out[ref] = {"RC-5": ObjectiveResult("RC-5", edges)} if edges else {}
+        unseen = Edge(
+            f"workload:{ref}",
+            "admission:any other admission object in the cluster may change the pod after this review",
+            "admitted-by",
+            "absent",
+            Source("manifest", input_digest, "admission objects the input does not hold"),
+            BASIS,
+            (MUTATION_PRESERVES,),
+        )
+        out[ref] = {"RC-5": ObjectiveResult("RC-5", (*edges, unseen))}
     return out

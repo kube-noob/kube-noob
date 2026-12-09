@@ -43,6 +43,10 @@ from kube_noob.debug.netpol import Inventory, check_reachability, selector_match
 CNI_ENFORCES = "cni-enforces-networkpolicy"
 """The assumption that the cluster's CNI enforces the NetworkPolicy tiers the evaluator read."""
 
+DNS_NOT_RELAY = "cluster-dns-is-not-a-relay"
+"""The assumption that the cluster resolver carries nothing out: it answers names inside the cluster, or forwards to a
+resolver that filters. Without it, reachable cluster DNS is undetermined."""
+
 BASIS = "kubernetes networkpolicy and admin tiers as evaluated by kube_noob.debug.netpol"
 
 IPNet = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -59,6 +63,7 @@ CANNED: tuple[tuple[str, str, int, str], ...] = (
     ("GCP metadata (IPv6)", "fd20:ce::254", 80, "TCP"),
     ("Alibaba Cloud metadata", "100.100.100.200", 80, "TCP"),
     ("Tencent Cloud metadata", "169.254.0.23", 80, "TCP"),
+    ("GKE metadata server", "169.254.169.252", 988, "TCP"),
     ("Oracle Cloud metadata (IPv6)", "fd00:c1::a9fe:a9fe", 80, "TCP"),
     ("an arbitrary public address", "203.0.113.9", 443, "TCP"),
 )
@@ -263,7 +268,34 @@ class _Asker:
             del self.inv.notes[mark:]
 
 
-_MULTUS = "k8s.v1.cni.cncf.io/networks"
+#: Annotations that attach the pod to another network, or make another network its default one.
+MULTUS = ("k8s.v1.cni.cncf.io/networks", "v1.multus-cni.io/default-network")
+#: Labels a controller adds to the pods it makes, which no template in the input carries.
+CONTROLLER_LABELS = frozenset(
+    {
+        "batch.kubernetes.io/job-name",
+        "job-name",
+        "batch.kubernetes.io/controller-uid",
+        "controller-uid",
+        "batch.kubernetes.io/job-completion-index",
+        "statefulset.kubernetes.io/pod-name",
+        "apps.kubernetes.io/pod-index",
+        "pod-template-hash",
+        "pod-template-generation",
+        "controller-revision-hash",
+        "deployment",
+        "deploymentconfig",
+    }
+)
+
+
+def selector_keys(sel: Any) -> set[str]:
+    """The label keys a selector reads."""
+    if not isinstance(sel, dict):
+        return set()
+    labels, exprs = sel.get("matchLabels"), sel.get("matchExpressions")
+    keys = set(map(str, labels)) if isinstance(labels, dict) else set()
+    return keys | {str(e.get("key")) for e in _list(exprs) if isinstance(e, dict)}
 
 
 def _refs(sites: list[Any]) -> list[str]:
@@ -344,14 +376,23 @@ class _Context:
         base = ".".join(str(k) for k in site.path) + "." if site.path else ""
         held = {"allowed": "holds", "denied": "absent"}
         ask = self.ask
-        if _MULTUS in _annotations(site):
+        for multus in (key for key in MULTUS if key in _annotations(site)):
             # A secondary interface is outside NetworkPolicy: what it reaches is not in these objects.
             add(
                 "reaches",
                 "network:a Multus secondary network NetworkPolicy does not govern",
                 "undetermined",
-                f"metadata.annotations.{_MULTUS}",
+                f"metadata.annotations.{multus}",
             )
+        if site.obj.get("kind") != "Pod":
+            for d in self.docs:
+                if d.get("kind") != "NetworkPolicy" or (_get(d, "metadata", "namespace") or "default") != ns:
+                    continue
+                added = selector_keys(_get(d, "spec", "podSelector")) & CONTROLLER_LABELS - set(labels)
+                if added:
+                    who = f"NetworkPolicy/{ns}/{_get(d, 'metadata', 'name')} spec.podSelector"
+                    what = f"network:whether {who} selects these pods (a controller adds {', '.join(sorted(added))})"
+                    add("reaches", what, "undetermined", who)
         for label, addr, port, proto in CANNED:
             state = held.get(ask(source, addr, port, proto), "undetermined")
             add("reaches", f"network:{label} {addr}:{port}/{proto}", state, fix, _closed(state))
@@ -365,7 +406,7 @@ class _Context:
             if verdicts == {"denied"} and not dns_rule:
                 add("relays-to", f"network:{label} resolver", "absent", fix, (CNI_ENFORCES,))
             else:
-                add("relays-to", f"network:{label} resolver (DNS carries data out)", "undetermined", fix)
+                add("relays-to", f"network:{label} resolver (DNS carries data out)", "absent", fix, (DNS_NOT_RELAY,))
         policy = site.spec.get("dnsPolicy")
         if policy is not None and not isinstance(policy, str):
             add("relays-to", "network:dnsPolicy that cannot be read", "undetermined", f"{base}dnsPolicy")
