@@ -269,6 +269,11 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in ran["unmatched"][:10]))
     if ran["refused"]:
         lines.append(f"  refused: {ran['refused']} attempt(s) the API server denied")
+    for e in ran["kubelet"][:10]:
+        lines.append(f"  on a node: '{flat(e['by'])}' {flat(e['how'])} on node '{flat(e['node'])}' at {flat(e['at'])}")
+    kubelet_more = max(0, len(ran["kubelet"]) - 10) + int(ran["kubeletWithheld"])
+    if kubelet_more:
+        lines.append(f"  and {kubelet_more} more requests that reached a node; --format json lists them")
     for e in ran["tokenAway"][:10]:
         lines.append(
             f"  token away from its pod: the token of pod '{flat(e['pod'])}' was used from {flat(e['from'])} "

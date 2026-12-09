@@ -34,6 +34,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote
 
 from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment.model import Edge, Source
@@ -127,7 +128,14 @@ _DEFAULT_BINDINGS = frozenset(
         "cluster-status-binding",
     }
 )
-_KUBELET_ENTRY = re.compile(r"/proxy/(?:run|exec|attach)/([^/?]+)/([^/?]+)/")
+#: The kubelet paths that put somebody inside a pod: a command, an attached terminal, or a copy of its memory
+#: (`/checkpoint` writes every page of the container's processes to the node's disk). Read from the decoded path.
+_KUBELET_ENTRY = re.compile(r"^(run|exec|attach|checkpoint)/([^/]+)/([^/]+)(?:/|$)")
+#: The kubelet paths that only report on it (G489). Every other path takes the verdict away for the pods on that node:
+#: an allowlist, because the kubelet's API grows and a reader that names only the dangerous paths passes the new ones.
+_KUBELET_HARMLESS = frozenset({"healthz", "metrics", "stats", "pods", "runningpods", "spec", "logs", "containerLogs"})
+#: The pod `kubectl debug node/<node>` creates: it shares the node's namespaces and mounts its root filesystem.
+_NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}$")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 _POD_UID = "authentication.kubernetes.io/pod-uid"
@@ -371,9 +379,50 @@ def _entering(e: Event) -> tuple[str, str] | None:
     if not e.group and e.resource == "pods" and e.sub == "ephemeralcontainers" and e.verb in _WRITES:
         return e.ns, e.name
     if not e.group and e.resource == "nodes" and e.sub == "proxy":
-        found = _KUBELET_ENTRY.search(e.uri)
+        found = _KUBELET_ENTRY.match(_kubelet_path(e))
         if found:
-            return found.group(1), found.group(2)
+            return found.group(2), found.group(3)
+    return None
+
+
+def _kubelet_path(e: Event) -> str:
+    """The kubelet path a `nodes/proxy` request named: after `/proxy/`, decoded, slashes collapsed, no query."""
+    path = e.uri.partition("?")[0].partition("/proxy")[2]
+    for _ in range(3):  # a path encoded twice is still that path
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    return re.sub(r"/+", "/", path.partition("?")[0]).strip("/")
+
+
+def _how(e: Event) -> str:
+    if e.resource == "nodes":
+        return (
+            "copied its memory to the node (the kubelet's checkpoint)"
+            if _kubelet_path(e).startswith("checkpoint/")
+            else "ran a command in it through its kubelet"
+        )
+    return {"exec": "ran a command in it", "attach": "attached to it"}.get(e.sub, "added a container to it")
+
+
+def _on_node(w: _Workloads, node: str) -> list[str]:
+    """The workloads that run, or may run, on this node: a Pod placed there, and every workload not placed at all."""
+    return [ref for ref, s in w.sites if str(s.spec.get("nodeName") or "") in {"", node}]
+
+
+def _reached(e: Event) -> tuple[str, str] | None:
+    """(node, what was done) for a request that reached a node's kubelet, or put a pod on the node with its
+    namespaces and root filesystem, other than entering one pod (G489)."""
+    if not e.group and e.resource == "nodes" and e.sub == "proxy":
+        path = _kubelet_path(e)
+        if path.partition("/")[0] in _KUBELET_HARMLESS:
+            return None
+        return e.name, f"called the kubelet's /{path[:120]}"
+    if not e.group and e.resource == "pods" and not e.sub and e.verb == "create":
+        found = _NODE_DEBUGGER.match(e.name)
+        if found:
+            return found.group(1), f"started a node debugging pod {e.ns}/{e.name}"
     return None
 
 
@@ -616,6 +665,7 @@ def judge(
     entered: list[dict[str, str]] = []
     unmatched: set[str] = set()
     refused = 0
+    kubelet: list[dict[str, str]] = []
 
     added: set[tuple[str, str, str]] = set()
 
@@ -638,16 +688,29 @@ def judge(
         where = f"audit event {e.at or '(no time)'}"
         inside = _entering(e)
         touched = {} if inside or e.verb not in _WRITES else _touches(e, w)
+        reached = None if inside or e.refused else _reached(e)
+        if reached:
+            node, what = reached
+            kubelet.append(_entry(e, node=node, how=what))
+            for ref in _on_node(w, node):
+                add(ref, ("RC-1",), "can", f"running:{e.user} {what} on node {node} at {e.at}", where)
+        minted = (
+            not e.group
+            and e.resource == "serviceaccounts"
+            and e.sub == "token"
+            and e.verb == "create"
+            and not e.refused
+            and not e.user.startswith("system:node:")
+        )
+        for ref in w.by_account.get((e.ns, e.name), []) if minted else []:
+            dst = f"running:a token for serviceaccount {e.ns}/{e.name} was minted for {e.user} at {e.at}"
+            add(ref, ("RC-2",), "can", dst, where)
         if inside:
             if e.refused:
                 refused += 1
                 continue
             ns, pod = inside
-            how = {
-                "exec": "ran a command in it",
-                "attach": "attached to it",
-                "proxy": "ran a command in it through its kubelet",
-            }.get(e.sub, "added a container to it")
+            how = _how(e)
             entered.append(_entry(e, pod=f"{ns}/{pod}", how=how))
             owners = w.of_pod(ns, pod)
             if not owners:
@@ -714,6 +777,8 @@ def judge(
         "enteredWithheld": max(0, len(entered) - MAX_LISTED),
         "unmatched": sorted(unmatched)[:MAX_LISTED],
         "refused": refused,
+        "kubelet": kubelet[:MAX_LISTED],
+        "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
         "tokenUse": _token_use(compared, other_uid, w),
