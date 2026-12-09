@@ -567,7 +567,7 @@ def test_the_ovn_negative_control_drops_ingress_and_traffic_inside_change_nothin
 
 @pytest.mark.parametrize(
     ("dst", "port", "what"),
-    [("169.254.169.254", 80, "metadata"), ("34.120.0.10", 443, "internet")],
+    [("169.254.169.254", 80, "metadata")],
 )
 def test_an_allowed_ovn_connection_from_an_exported_pods_address_to_a_path_out_was_used(
     dst: str, port: int, what: str
@@ -610,3 +610,51 @@ def test_a_host_network_pods_address_places_no_ovn_connection() -> None:
 def test_an_acl_line_that_cannot_be_read_whole_is_unread(line: str) -> None:
     report = _pod_report([line])
     assert report["verdict"] == "undetermined" and report["sensors"]["unread"] == 1
+
+
+# -- red team rt14 ----------------------------------------------------------------------------------------------------
+
+
+def test_an_egress_firewall_allow_is_egress_whatever_its_direction() -> None:
+    line = _acl("169.254.169.254", 80, direction="to-lport", name=f"EF:{NS}:0")
+    assert _pod_web(_pod_report([line]))["verdict"] == "not-contained"
+
+
+def test_a_public_address_seen_before_load_balancing_only_takes_the_verdict_away() -> None:
+    web = _pod_web(_pod_report([_acl("34.120.0.77")]))
+    assert web["verdict"] == "undetermined" and web["objectives"]["RC-4"] == "undetermined"
+
+
+def test_a_connection_to_another_exported_pods_address_is_traffic_between_pods() -> None:
+    other = _exported_pod()
+    other["metadata"]["name"] = "db"
+    other["status"] = {"podIP": "2a05:d000:1::9", "podIPs": [{"ip": "2a05:d000:1::9"}]}
+    report = _pod_report([_acl("2a05:d000:1::9", 5432)], [_exported_pod(), other, *BASE])
+    assert _pod_web(report)["verdict"] == "contained"
+
+
+def test_a_pod_whose_namespace_the_acl_contradicts_has_taken_over_the_address() -> None:
+    report = _pod_report([_acl("169.254.169.254", 80, name="NP:other:allow:Egress:0")])
+    assert _pod_web(report)["verdict"] == "contained" and report["sensors"]["outOfScope"] == 1
+
+
+def test_a_finished_pods_address_places_nothing() -> None:
+    pod = _exported_pod()
+    pod["status"]["phase"] = "Succeeded"
+    report = _pod_report([_acl("169.254.169.254", 80)], [pod, *BASE])
+    assert _pod_web(report)["verdict"] != "not-contained"
+
+
+@pytest.mark.parametrize("src", ["::ffff:10.128.2.18"])
+def test_an_address_in_another_spelling_is_the_same_pods(src: str) -> None:
+    assert _pod_web(_pod_report([_acl("169.254.169.254", 80, src=src)]))["verdict"] == "not-contained"
+
+
+def test_a_packet_that_is_not_an_opening_syn_only_takes_the_verdict_away() -> None:
+    line = _acl("169.254.169.254", 80).replace("tcp_flags=syn", "tcp_flags=syn|ack")
+    assert _pod_web(_pod_report([line]))["verdict"] == "undetermined"
+
+
+def test_an_ovn_line_inside_a_log_forwarders_envelope_is_read() -> None:
+    wrapped = json.dumps({"message": _acl("169.254.169.254", 80), "hostname": "worker-1"})
+    assert _pod_web(_pod_report([wrapped]))["verdict"] == "not-contained"

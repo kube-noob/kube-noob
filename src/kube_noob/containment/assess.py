@@ -328,9 +328,12 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
     for raw in sensors.flows:
         f = raw
         if not f.pod and f.src_ip:
-            # OVN names an address, not a pod: the pod is the one exported Pods give it, alone (G500).
-            placed = by_address.get(f.src_ip.strip().lower())
-            if placed is not None:
+            if f.dst_ip and runtime._address(f.dst_ip) in by_address:
+                continue  # to another pod's own address: traffic between pods, which the peers reader follows
+            # OVN names an address, not a pod: the pod is the one exported Pods give it, alone (G500). A NetworkPolicy
+            # ACL only acts on pods of its own namespace, so a pod of another one has taken over the address (rt14 F4).
+            placed = by_address.get(runtime._address(f.src_ip))
+            if placed is not None and (not f.ns or f.ns == placed[0]):
                 f = dataclasses.replace(raw, ns=placed[0], pod=placed[1])
             elif not f.ns:
                 placeless.append(f"{f.src_ip} reached {f.what}")
@@ -379,6 +382,8 @@ def _pod_by_address(named: list[tuple[str, Any]]) -> dict[str, tuple[str, str]]:
         status = pod.get("status")
         if pod.get("kind") != "Pod" or not isinstance(status, dict) or site.spec.get("hostNetwork") is True:
             continue
+        if status.get("phase") in {"Succeeded", "Failed"}:
+            continue  # finished: its address is free for the next pod (rt14 F4)
         found = {status.get("podIP")} | {
             x.get("ip")
             for x in status.get("podIPs") or []
@@ -386,7 +391,7 @@ def _pod_by_address(named: list[tuple[str, Any]]) -> dict[str, tuple[str, str]]:
         }
         for a in found:
             if isinstance(a, str) and a.strip():
-                seen.setdefault(a.strip().lower(), set()).add((ap._ns(pod), ap._name(pod)))
+                seen.setdefault(runtime._address(a), set()).add((ap._ns(pod), ap._name(pod)))
     return {a: next(iter(who)) for a, who in seen.items() if len(who) == 1}
 
 

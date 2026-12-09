@@ -111,6 +111,8 @@ class Flow:
     workload: str = ""
     #: The source address, when the log names no pod (OVN-Kubernetes): placed by the Pods the input exports (G500).
     src_ip: str = ""
+    #: The destination address alone, for a log that names no pod at either end (OVN).
+    dst_ip: str = ""
 
 
 class _Other:
@@ -360,7 +362,7 @@ def _gke(body: dict[str, Any]) -> Flow | bool | None:
 
 _OVN_NAME = re.compile(r'name="([^"]*)"')
 _OVN_WORD = re.compile(r'\b(verdict|direction)="?([A-Za-z-]+)"?')
-_OVN_FIELD = re.compile(r"\b(nw_src|nw_dst|ipv6_src|ipv6_dst|tp_dst)=([^,\s]+)")
+_OVN_FIELD = re.compile(r"\b(nw_src|nw_dst|ipv6_src|ipv6_dst|tp_dst|tcp_flags)=([^,\s]+)")
 #: An ACL a namespace owns names it: a NetworkPolicy's (`NP:<namespace>:...`) and an EgressFirewall's.
 _OVN_NAMESPACED = re.compile(r"^(?:NP|EF):([^:]+):")
 
@@ -380,7 +382,9 @@ def _ovn(text: str) -> Flow | bool | None:
     fields = dict(_OVN_FIELD.findall(text.partition(": ")[2] if ": " in text else text))
     if name is None or set(words) != {"verdict", "direction"}:
         return False
-    if words["verdict"] != "allow" or words["direction"] != "from-lport":
+    # An EgressFirewall's ACLs are to-lport and still about traffic leaving its namespace's pods (rt14 F1).
+    egress = words["direction"] == "from-lport" or name.group(1).startswith("EF:")
+    if words["verdict"] != "allow" or not egress:
         return None
     address = fields.get("nw_dst") or fields.get("ipv6_dst", "")
     src = fields.get("nw_src") or fields.get("ipv6_src", "")
@@ -393,11 +397,16 @@ def _ovn(text: str) -> Flow | bool | None:
     if _metadata(address, port):
         what = f"the cloud metadata endpoint {shown}"
     elif ip.is_global and not ip.is_multicast:
-        what = f"the internet, {shown}"
+        # A NetworkPolicy ACL sees the address before load balancing: a public address may be a LoadBalancer or
+        # external IP OVN delivers inside the cluster, so this takes the verdict away without proving it (rt14 F2).
+        what, sure = f"a public address, {shown} (or a load balancer in front of the cluster)", False
     elif port in KUBELET_PORTS:
         what, sure = f"a kubelet port on {shown}", False
     else:
         return None
+    flags = fields.get("tcp_flags")
+    if flags is not None and flags.lower() != "syn":
+        sure = False  # a stateless policy logs every packet: one that is not an opening SYN may be a reply (rt14 F6)
     owned = _OVN_NAMESPACED.match(name.group(1))
     return Flow(
         what,
@@ -409,6 +418,7 @@ def _ovn(text: str) -> Flow | bool | None:
         sensor="OVN",
         sure=sure,
         src_ip=src,
+        dst_ip=address,
     )
 
 
@@ -429,6 +439,9 @@ def read(lines: Iterable[str]) -> SensorLog:
         found: Alert | Flow | _Lost | _Other | bool | None = False
         if body is None:
             found = _ovn(text)
+        elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
+            message: str = body["message"]
+            body, found = None, _ovn(message)  # a log forwarder's envelope around an OVN line (rt14 F7)
         if isinstance(body, dict):
             found = _falco(body)
             if found is False:
