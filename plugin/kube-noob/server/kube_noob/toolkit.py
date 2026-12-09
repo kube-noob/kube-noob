@@ -727,6 +727,18 @@ class ContainmentIn(_In):
         "`hubble observe -o json`). "
         "Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing.",
     )
+    cloud_events: Annotated[str, Sized("cloud_events")] | None = Field(
+        None,
+        description='CloudTrail records (a trail file\'s {"Records": [...]}, a JSON array, or one record per line). '
+        "Each time a reviewed workload's ServiceAccount exchanged its token for an AWS role (IRSA, ROSA with STS, EKS "
+        "Pod Identity) puts that role on its RC-8. Needs cloud_cluster; a trail with no exchange improves nothing.",
+    )
+    cloud_cluster: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(
+        default_factory=list,
+        max_length=8,
+        description="This cluster as CloudTrail names it: the EKS cluster name or ARN, or its OIDC issuer or issuer "
+        "id. Only with cloud_events.",
+    )
     audit_policy: str | None = Field(
         None,
         max_length=200_000,
@@ -2145,7 +2157,16 @@ class Toolkit:
 
             # Lines are split on newlines only: splitlines() also splits inside a JSON string at U+2028 (rt8 F6).
             sensed = sensors.read(p.sensor_events.split("\n"))
-        out = assess.assess_text(p.manifests, prof, log=log, sensors=sensed)
+        if p.cloud_cluster and p.cloud_events is None:
+            raise ConfigError("cloud_cluster names this cluster for cloud_events; give the records too")
+        clouded = None
+        if p.cloud_events is not None:
+            from kube_noob.containment import cloud
+
+            clouded = cloud.read(p.cloud_events)
+        out = assess.assess_text(
+            p.manifests, prof, log=log, sensors=sensed, cloud=clouded, clusters=tuple(p.cloud_cluster)
+        )
         self._observe([f"contain:{out['verdict']}"])
         return out
 
