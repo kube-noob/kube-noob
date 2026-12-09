@@ -25,6 +25,7 @@ What holds the module up:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -264,6 +265,52 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
     )
 
 
+def _gke(body: dict[str, Any]) -> Flow | bool | None:
+    """A GKE Dataplane V2 network policy log record (G499): the node's `/var/log/network/policy_action.log`, or its
+    Cloud Logging export (`policy-action`), whose record is in `jsonPayload`. An egress connection the policy ALLOWED
+    from a pod to a destination that is a path out is one that was used, as a forwarded Hubble flow is. A denial is
+    the policy working, and changes nothing; so does traffic between pods (both ends carry pod fields) and a private
+    address that is not a pod (another VM, a load balancer). GKE drops records past 500 connections a second per
+    node, and writes none for what its NetworkLogging object does not log: a quiet file is never read as nothing."""
+    payload = body.get("jsonPayload")
+    record: dict[str, Any] = payload if isinstance(payload, dict) else body
+    conn = record.get("connection")
+    if not isinstance(conn, dict) or not isinstance(record.get("disposition"), str):
+        return False
+    if record["disposition"].lower() != "allow" or _text(conn.get("direction")).lower() != "egress":
+        return None
+    src, dest = record.get("src"), record.get("dest")
+    src = src if isinstance(src, dict) else {}
+    dest = dest if isinstance(dest, dict) else {}
+    if _text(dest.get("pod_name")):
+        return None  # pod to pod: the peers reader follows those
+    address = _text(dest.get("instance")) or _text(conn.get("dest_ip"))
+    raw_port = conn.get("dest_port")
+    port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) else None
+    shown = f"{address}:{port}" if port is not None else address
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    if address in METADATA:
+        what = f"the cloud metadata endpoint {shown}"
+    elif port in KUBELET_PORTS:
+        what = f"a node's kubelet, {shown}"
+    elif ip.is_global:
+        what = f"the internet, {shown}"
+    else:
+        return None
+    ns = _k8s(src.get("namespace")) or _k8s(src.get("pod_namespace"))
+    return Flow(
+        what,
+        ns,
+        _k8s(src.get("pod_name")),
+        shown,
+        _text(record.get("timestamp")) or _text(body.get("timestamp")),
+        _text(record.get("node_name")),
+    )
+
+
 def read(lines: Iterable[str]) -> SensorLog:
     """Falco and Tetragon JSON, one event per line. Blank lines are skipped; anything else is read or counted."""
     log = SensorLog()
@@ -285,6 +332,8 @@ def read(lines: Iterable[str]) -> SensorLog:
                 found = _tetragon(body)
             if found is False:
                 found = _hubble(body)
+            if found is False:
+                found = _gke(body)
         if found is False:
             log.unread += 1
         elif isinstance(found, Alert):
