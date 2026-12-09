@@ -346,6 +346,9 @@ ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
     ("src/kube_noob/build/containerfile.py", 'text.removeprefix("\\ufeff")'): (
         "drops a byte-order mark at the start of a Containerfile before it is parsed; one character, not a list"
     ),
+    ("src/kube_noob/cli.py", '_read(f).removeprefix("\\ufeff")'): (
+        "drops a byte-order mark at the start of each manifest before the files are joined; one character, not a list"
+    ),
 }
 
 
@@ -631,6 +634,7 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["-f", "M", "--fail-above", "30", "--require-complete"],
         ["--format", "json", "-f", "M", "--fail-above", "30"],
     ],
+    "posture contain": [["-f", "M"], ["--format", "yaml", "-f", "M"], ["--format", "json", "-f", "M"]],
     "posture snapshot": [["-f", "M", "-o", "OUT"]],
     "posture reach": [
         ["deployment/web", "-n", "shop", "-f", "A"],

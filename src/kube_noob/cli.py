@@ -2931,6 +2931,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit 5 when anything at all is under notRead, absent as well as refused; with --fail-above or on its own",
     )
 
+    pct = posub.add_parser(
+        "contain",
+        help="Containment verdict per workload: is every path out of its pods followed and closed (read-only)",
+        description="For each workload in the manifests: in the pod (RC-1, Pod Security restricted), through every "
+        "token it holds (RC-2 escalation, RC-3 a new identity), on the network (RC-4: cloud credential endpoints, "
+        "the kubelet, the API server, the internet, DNS as a relay) and after an escape to its node (RC-7). An edge "
+        "closes only when the input shows it closed or rests on an assumption the --profile accepts. RC-5: no "
+        "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
+        "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
+        "proven, 5 undetermined or contradicted, 4 the profile was refused. The report names, per workload, the "
+        "field to change for each path out and what to supply or accept for each undetermined one.",
+    )
+    pct.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
+    pct.add_argument(
+        "--profile",
+        default=None,
+        help="a ContainmentProfile (YAML or JSON) naming the assumptions you accept; without one, none are",
+    )
+
     prc = posub.add_parser(
         "reach",
         help="Blast radius: what one workload reaches if compromised, as text, a JSON graph or Mermaid",
@@ -5047,11 +5066,39 @@ def _posture_reach(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 0
 
 
+def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
+    from kube_noob import attack_paths as ap
+    from kube_noob.containment import assess, profile
+
+    if not a.file:
+        raise ConfigError("pass the manifests with -f (repeat for several)")
+    if a.profile == "-" and "-" in a.file:
+        raise ConfigError("standard input can carry the manifests or the profile, not both")
+    if a.file.count("-") > 1:
+        raise ConfigError("-f - names standard input once")
+    if a.profile and a.profile != "-" and Path(a.profile).is_dir():
+        raise ConfigError("--profile names one file, not a directory")
+    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+    try:
+        # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
+        report = assess.assess_text("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof)
+    except ap.ScanError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        for line in assess.render_text(report):
+            _tprint(line)
+    else:
+        _emit(report, fmt)
+    return int(report["exitCode"])
+
+
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import attack_paths as ap
 
     if a.posture_cmd in {"snapshot", "diff", "report"}:
         return _posture_drift(a, s, fmt)
+    if a.posture_cmd == "contain":
+        return _posture_contain(a, fmt)
     if a.posture_cmd == "reach":
         return _posture_reach(a, s, fmt)
 

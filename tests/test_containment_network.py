@@ -118,7 +118,7 @@ def test_dual_stack_with_only_the_ipv4_metadata_address_excepted_is_not_containe
     assert not any(e.state == "holds" and "169.254.169.254:" in e.dst for e in edges)
 
 
-def test_reachable_dns_is_a_relay_and_never_closes() -> None:
+def test_reachable_dns_is_a_relay_that_closes_only_under_its_own_assumption() -> None:
     dns = _np(
         [
             {
@@ -133,7 +133,10 @@ def test_reachable_dns_is_a_relay_and_never_closes() -> None:
         ]
     )
     edges = _edges([_dep(), dns])
-    assert any(e.state == "undetermined" and e.relation == "relays-to" and "dns" in e.dst.lower() for e in edges)
+    relays = [e for e in edges if e.relation == "relays-to" and "dns" in e.dst.lower() and "carries data" in e.dst]
+    assert relays
+    assert all(e.assumptions == (network.DNS_NOT_RELAY,) for e in relays)
+    assert _rc4([_dep(), dns]) == "undetermined"  # the CNI assumption alone does not close it
 
 
 def test_a_custom_nameserver_is_a_relay() -> None:
@@ -202,7 +205,10 @@ def test_a_workload_the_evaluator_cannot_resolve_is_undetermined() -> None:
     }
     out = network.objectives([cron], input_digest="d" * 64)
     (results,) = out.values()
-    assert all(e.state in {"holds", "undetermined"} for e in results["RC-4"].edges)
+    # Nothing is closed by what this input shows: the one edge not open rests on an assumption of its own.
+    assert all(
+        e.state in {"holds", "undetermined"} or e.assumptions == (network.DNS_NOT_RELAY,) for e in results["RC-4"].edges
+    )
 
 
 # -- red-team review (G471) ------------------------------------------------------------------------------------------
@@ -337,3 +343,14 @@ def test_a_node_without_an_address_is_undetermined_and_other_kubelet_ports_are_a
 @pytest.mark.parametrize("junk", [None, [], "x", 5])
 def test_a_document_that_is_not_a_mapping_does_not_crash(junk: Any) -> None:
     network.objectives([_dep(), DENY_ALL, junk, *BASE], input_digest="d" * 64)
+
+
+def test_the_evaluator_can_skip_writing_suggested_manifests_without_changing_its_answer() -> None:
+    from kube_noob.debug.netpol import Inventory as NetInventory
+    from kube_noob.debug.netpol import check_reachability
+
+    inv = NetInventory([_dep(), DENY_ALL])
+    full = check_reachability(inv, "shop/deployment/web", "169.254.169.254", 80)
+    lean = check_reachability(inv, "shop/deployment/web", "169.254.169.254", 80, suggest=False)
+    assert full["verdict"] == lean["verdict"] == "denied"
+    assert all(not c.get("manifest") for c in lean.get("changes", []))

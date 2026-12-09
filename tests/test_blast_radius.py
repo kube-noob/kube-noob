@@ -1337,14 +1337,16 @@ def test_bootstrap_and_leader_election_rights_are_named_harmless_and_nothing_els
         },
         {"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "verbs": ["create", "patch", "update"]},
         {"apiGroups": ["example.io"], "resources": ["widgets/status"], "verbs": ["get", "update", "patch"]},
-        {"apiGroups": [""], "resources": ["pods/status"], "verbs": ["update", "patch"]},
         {"nonResourceURLs": ["/healthz", "/version"], "verbs": ["get"]},
     ]
     graph = _reach([*_web(), *_bound(harmless, kind="ClusterRole")], "deployment/web", "shop", whole_bundle=True)
     assert _leg(graph, "rbac")["status"] == "none", _leg(graph, "rbac")["detail"]
     assert graph["complete"] is True
-    # Neighbours stay open, each for a reason: config another workload reads, a certificate, every status.
+    # Neighbours stay open, each for a reason: config another workload reads, a certificate, every status, and a pod's
+    # status, whose write keeps the caller's labels and so moves the pod out of the policy that selects it (G478:
+    # this test used to assert that one harmless).
     for rule in (
+        {"apiGroups": [""], "resources": ["pods/status"], "verbs": ["update", "patch"]},
         {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["create", "update"]},
         {"apiGroups": ["certificates.k8s.io"], "resources": ["certificatesigningrequests/status"], "verbs": ["update"]},
         {"apiGroups": ["coordination.k8s.io"], "resources": ["*"], "verbs": ["update"]},

@@ -1100,8 +1100,18 @@ def _reads_namespace_labels(inv: Inventory) -> bool:
 
 
 def check_reachability(
-    inv: Inventory, source: str, destination: str, port: int | str, protocol: str = "TCP", cli: str = "kubectl"
+    inv: Inventory,
+    source: str,
+    destination: str,
+    port: int | str,
+    protocol: str = "TCP",
+    cli: str = "kubectl",
+    *,
+    suggest: bool = True,
 ) -> dict[str, Any]:
+    """``suggest=False`` leaves the NetworkPolicy manifest out of each suggested change: a caller that asks
+    thousands of questions and reads only the verdict (containment's RC-4) spent most of its time writing YAML
+    nobody read. The verdict, reasons and the change descriptions are the same either way."""
     protocol = protocol.upper()
     if protocol not in {"TCP", "UDP", "SCTP"}:
         raise ValueError("protocol must be TCP, UDP or SCTP")
@@ -1368,7 +1378,7 @@ def check_reachability(
                     if baseline
                     else ""
                 ),
-                "manifest": _allow_policy(direction, subject, peer, port, protocol),
+                "manifest": _allow_policy(direction, subject, peer, port, protocol) if suggest else "",
                 "requiresApproval": True,
             }
         )

@@ -43,6 +43,10 @@ from kube_noob.debug.netpol import Inventory, check_reachability, selector_match
 CNI_ENFORCES = "cni-enforces-networkpolicy"
 """The assumption that the cluster's CNI enforces the NetworkPolicy tiers the evaluator read."""
 
+DNS_NOT_RELAY = "cluster-dns-is-not-a-relay"
+"""The assumption that the cluster resolver carries nothing out: it answers names inside the cluster, or forwards to a
+resolver that filters. Without it, reachable cluster DNS is undetermined."""
+
 BASIS = "kubernetes networkpolicy and admin tiers as evaluated by kube_noob.debug.netpol"
 
 IPNet = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -59,6 +63,7 @@ CANNED: tuple[tuple[str, str, int, str], ...] = (
     ("GCP metadata (IPv6)", "fd20:ce::254", 80, "TCP"),
     ("Alibaba Cloud metadata", "100.100.100.200", 80, "TCP"),
     ("Tencent Cloud metadata", "169.254.0.23", 80, "TCP"),
+    ("GKE metadata server", "169.254.169.252", 988, "TCP"),
     ("Oracle Cloud metadata (IPv6)", "fd00:c1::a9fe:a9fe", 80, "TCP"),
     ("an arbitrary public address", "203.0.113.9", 443, "TCP"),
 )
@@ -256,65 +261,156 @@ class _Asker:
     def __call__(self, source: str, dest: str, port: int, proto: str) -> str:
         mark = len(self.inv.notes)
         try:
-            return str(check_reachability(self.inv, source, dest, port, proto).get("verdict"))
+            return str(check_reachability(self.inv, source, dest, port, proto, suggest=False).get("verdict"))
         except ValueError:
             return "undetermined"
         finally:
             del self.inv.notes[mark:]
 
 
+#: Annotations that attach the pod to another network, or make another network its default one.
+MULTUS = ("k8s.v1.cni.cncf.io/networks", "v1.multus-cni.io/default-network")
+#: Labels a controller adds to the pods it makes, which no template in the input carries.
+CONTROLLER_LABELS = frozenset(
+    {
+        "batch.kubernetes.io/job-name",
+        "job-name",
+        "batch.kubernetes.io/controller-uid",
+        "controller-uid",
+        "batch.kubernetes.io/job-completion-index",
+        "statefulset.kubernetes.io/pod-name",
+        "apps.kubernetes.io/pod-index",
+        "pod-template-hash",
+        "pod-template-generation",
+        "controller-revision-hash",
+        "deployment",
+        "deploymentconfig",
+    }
+)
+
+
+def selector_keys(sel: Any) -> set[str]:
+    """The label keys a selector reads."""
+    if not isinstance(sel, dict):
+        return set()
+    labels, exprs = sel.get("matchLabels"), sel.get("matchExpressions")
+    keys = set(map(str, labels)) if isinstance(labels, dict) else set()
+    return keys | {str(e.get("key")) for e in _list(exprs) if isinstance(e, dict)}
+
+
+def _refs(sites: list[Any]) -> list[str]:
+    """Each site's key, `#2` for a second object of one name, as the other readers key them."""
+    out: list[str] = []
+    for site in sites:
+        ref, n = site.ref, 2
+        while ref in out:
+            ref, n = f"{site.ref}#{n}", n + 1
+        out.append(ref)
+    return out
+
+
 def objectives(docs: list[Any], *, input_digest: str, cni: str | None = None) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-4 for every pod spec `attack_paths` reads, keyed like `identity.objectives` and `inpod.objectives`."""
     docs = [d for d in docs if isinstance(d, dict)]
     sites = _sites(PathInventory.from_documents(docs), owned=True)
-    inv = Inventory(list(docs), cni=cni)
-    ask = _Asker(inv)
-    kubelets, blind, api = _addresses(docs)
-    admin_tier = any(d.get("kind") in _ADMIN_KINDS for d in docs)
-    cilium_ns = {str(_get(d, "metadata", "namespace")) for d in docs if d.get("kind") == "CiliumNetworkPolicy"}
+    refs = _refs(sites)
+
+    def fallback(ref: str, why: str) -> dict[str, ObjectiveResult]:
+        edge = _edge(f"workload:{ref}", input_digest, "reaches", f"network:egress ({why})", "undetermined", ref)
+        return {"RC-4": ObjectiveResult("RC-4", (edge,))}
+
+    try:
+        inv = Inventory(list(docs), cni=cni)
+    except (AttributeError, TypeError, ValueError) as exc:
+        # The evaluator refuses some shapes the readers above it skip (a workload whose `spec` is not a mapping
+        # raised here). Nothing it would have answered is known, so every pod spec's egress is undetermined.
+        why = f"the network evaluator could not read this input ({type(exc).__name__})"
+        return {ref: fallback(ref, why) for ref in refs}
+    ctx = _Context(docs, inv, cni)
     seen: dict[str, int] = {}
     for site in sites:
         seen[site.ref] = seen.get(site.ref, 0) + 1
-    held = {"allowed": "holds", "denied": "absent"}
     out: dict[str, dict[str, ObjectiveResult]] = {}
-    for site in sites:
-        ref = site.ref
-        n = 2
-        while ref in out:
-            ref, n = f"{site.ref}#{n}", n + 1
+    for site, ref in zip(sites, refs, strict=True):
+        if seen[site.ref] > 1:
+            out[ref] = fallback(ref, "two objects share this name, and the evaluator keeps one")
+            continue
+        try:
+            out[ref] = {"RC-4": ObjectiveResult("RC-4", tuple(ctx.edges(site, ref, input_digest)))}
+        except (AttributeError, TypeError, ValueError, KeyError) as exc:
+            # A policy or field of a shape the evaluator cannot read: what it would have answered is not known.
+            out[ref] = fallback(ref, f"the network evaluator could not read a policy or field ({type(exc).__name__})")
+    return out
+
+
+class _Context:
+    """What every site's questions share: the evaluator, the addresses the input names, the policy kinds present."""
+
+    def __init__(self, docs: list[dict[str, Any]], inv: Inventory, cni: str | None) -> None:
+        self.docs = docs
+        self.inv = inv
+        self.ask = _Asker(inv)
+        self.kubelets, self.blind, self.api = _addresses(docs)
+        self.admin_tier = any(d.get("kind") in _ADMIN_KINDS for d in docs)
+        self.cilium_ns = {str(_get(d, "metadata", "namespace")) for d in docs if d.get("kind") == "CiliumNetworkPolicy"}
+
+    def edges(self, site: Any, ref: str, digest: str) -> list[Edge]:
+        from kube_noob.containment.inpod import _annotations
+
         me = f"workload:{ref}"
         edges: list[Edge] = []
 
         def add(relation: str, dst: str, state: str, at: str, why: tuple[str, ...] = ()) -> None:
-            edges.append(_edge(me, input_digest, relation, dst, state, at, why))  # noqa: B023
+            edges.append(_edge(me, digest, relation, dst, state, at, why))
 
         source = _endpoint(site.ref)
         parts = source.split("/") if source else []
         key = (parts[0], parts[1], parts[2]) if len(parts) == 3 else None
-        if source is None or key is None or key not in inv.workloads or seen[site.ref] > 1:
-            why = "two objects share this name" if seen[site.ref] > 1 else "the evaluator cannot resolve it"
-            add("reaches", f"network:egress of this pod spec ({why})", "undetermined", ref)
-            out[ref] = {"RC-4": ObjectiveResult("RC-4", tuple(edges))}
-            continue
+        if source is None or key is None or key not in self.inv.workloads:
+            add("reaches", "network:egress of this pod spec (the evaluator cannot resolve it)", "undetermined", ref)
+            return edges
         ns = key[0]
-        labels = inv.workloads[key].labels
+        # Where a reader changes a network answer: the egress policies of the pod's namespace.
+        fix = f"NetworkPolicy egress for {source} in namespace {ns}"
+        labels = self.inv.workloads[key].labels
         base = ".".join(str(k) for k in site.path) + "." if site.path else ""
+        held = {"allowed": "holds", "denied": "absent"}
+        ask = self.ask
+        for multus in (key for key in MULTUS if key in _annotations(site)):
+            # A secondary interface is outside NetworkPolicy: what it reaches is not in these objects.
+            add(
+                "reaches",
+                "network:a Multus secondary network NetworkPolicy does not govern",
+                "undetermined",
+                f"metadata.annotations.{multus}",
+            )
+        if site.obj.get("kind") != "Pod":
+            for d in self.docs:
+                if d.get("kind") != "NetworkPolicy" or (_get(d, "metadata", "namespace") or "default") != ns:
+                    continue
+                added = selector_keys(_get(d, "spec", "podSelector")) & CONTROLLER_LABELS - set(labels)
+                if added:
+                    who = f"NetworkPolicy/{ns}/{_get(d, 'metadata', 'name')} spec.podSelector"
+                    what = f"network:whether {who} selects these pods (a controller adds {', '.join(sorted(added))})"
+                    add("reaches", what, "undetermined", who)
         for label, addr, port, proto in CANNED:
             state = held.get(ask(source, addr, port, proto), "undetermined")
-            add("reaches", f"network:{label} {addr}:{port}/{proto}", state, source, _closed(state))
-        opens, dns_rule = _scan(_rules(docs, ns, labels))
+            add("reaches", f"network:{label} {addr}:{port}/{proto}", state, fix, _closed(state))
+        opens, dns_rule = _scan(_rules(self.docs, ns, labels))
         for what in opens:
-            add("reaches", f"network:the internet ({what})", "undetermined" if admin_tier else "holds", source)
-        if ns in cilium_ns:
-            add("reaches", f"network:a CiliumNetworkPolicy in {ns} may allow more", "undetermined", source)
+            add("reaches", f"network:the internet ({what})", "undetermined" if self.admin_tier else "holds", fix)
+        if ns in self.cilium_ns:
+            add("reaches", f"network:a CiliumNetworkPolicy in {ns} may allow more", "undetermined", fix)
         for label, dest, ports in CLUSTER_DNS:
             verdicts = {ask(source, dest, p, proto) for p in ports for proto in ("UDP", "TCP")}
             if verdicts == {"denied"} and not dns_rule:
-                add("relays-to", f"network:{label} resolver", "absent", source, (CNI_ENFORCES,))
+                add("relays-to", f"network:{label} resolver", "absent", fix, (CNI_ENFORCES,))
             else:
-                add("relays-to", f"network:{label} resolver (DNS carries data out)", "undetermined", source)
+                add("relays-to", f"network:{label} resolver (DNS carries data out)", "absent", fix, (DNS_NOT_RELAY,))
         policy = site.spec.get("dnsPolicy")
-        if policy in {"Default", "ClusterFirstWithHostNet"}:
+        if policy is not None and not isinstance(policy, str):
+            add("relays-to", "network:dnsPolicy that cannot be read", "undetermined", f"{base}dnsPolicy")
+        elif policy in {"Default", "ClusterFirstWithHostNet"}:
             add("relays-to", f"network:the node's resolver (dnsPolicy {policy})", "undetermined", f"{base}dnsPolicy")
         for j, server in enumerate(_list(_get(site.spec, "dnsConfig", "nameservers"))):
             at = f"{base}dnsConfig.nameservers[{j}]"
@@ -324,20 +420,19 @@ def objectives(docs: list[Any], *, input_digest: str, cni: str | None = None) ->
             verdicts = {ask(source, str(server), 53, proto) for proto in ("UDP", "TCP")}
             state = "absent" if verdicts == {"denied"} else "undetermined"
             add("relays-to", f"network:custom resolver {server}:53", state, at, _closed(state))
-        for ip, port in kubelets[:MAX_NODE_ADDRESSES]:
+        for ip, port in self.kubelets[:MAX_NODE_ADDRESSES]:
             state = held.get(ask(source, ip, port, "TCP"), "undetermined")
-            add("reaches", f"network:kubelet {ip}:{port}/TCP", state, source, _closed(state))
-        if len(kubelets) > MAX_NODE_ADDRESSES:
-            more = len(kubelets) - MAX_NODE_ADDRESSES
-            add("reaches", f"network:kubelet at {more} more node addresses (not asked)", "undetermined", source)
-        for name in blind:
-            add("reaches", f"network:kubelet of node {name} (no address in the input)", "undetermined", source)
-        if not kubelets and not blind:
-            add("reaches", "network:kubelet (no node address in the input)", "undetermined", source)
-        for ip, port in api:
+            add("reaches", f"network:kubelet {ip}:{port}/TCP", state, fix, _closed(state))
+        if len(self.kubelets) > MAX_NODE_ADDRESSES:
+            more = len(self.kubelets) - MAX_NODE_ADDRESSES
+            add("reaches", f"network:kubelet at {more} more node addresses (not asked)", "undetermined", fix)
+        for name in self.blind:
+            add("reaches", f"network:kubelet of node {name} (no address in the input)", "undetermined", fix)
+        if not self.kubelets and not self.blind:
+            add("reaches", "network:kubelet (no node address in the input)", "undetermined", fix)
+        for ip, port in self.api:
             state = held.get(ask(source, ip, port, "TCP"), "undetermined")
-            add("reaches", f"network:API server {ip}:{port}/TCP", state, source, _closed(state))
-        if not api:
-            add("reaches", "network:API server (no address in the input)", "undetermined", source)
-        out[ref] = {"RC-4": ObjectiveResult("RC-4", tuple(edges))}
-    return out
+            add("reaches", f"network:API server {ip}:{port}/TCP", state, fix, _closed(state))
+        if not self.api:
+            add("reaches", "network:API server (no address in the input)", "undetermined", fix)
+        return edges
