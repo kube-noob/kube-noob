@@ -106,3 +106,100 @@ def test_other_commands_still_refuse_html(capsys: pytest.CaptureFixture[str]) ->
 
     assert main(["--format", "html", "posture", "scan", "-f", "nothing.yaml"]) == 2
     assert "posture contain" in capsys.readouterr().err
+
+
+# -- red team rt7 ------------------------------------------------------------------------------------------------------
+
+
+def test_the_boundary_a_verdict_rests_on_is_on_the_page() -> None:
+    """rt7 1: a verdict closed by a boundary entry read Contained, and the page said no assumption was accepted."""
+    report = _report()
+    report["profile"].update(
+        accepted=[], boundary=["cidr 10.9.9.9/32"], boundaryUnused=["dns db.example"], cni="cilium"
+    )
+    page = html.render_html(report)
+    assert "cidr 10.9.9.9/32" in page and "dns db.example" in page and "cilium" in page
+    assert "No assumption was accepted" not in page
+
+
+def test_every_runtime_field_the_text_report_prints_is_on_the_page() -> None:
+    report = _report()
+    report["runtime"].update(unmatched=["shop/stranger"], refused=3)
+    report["runtime"]["tokenUse"] = {"compared": 0, "earlierPod": 0, "notCompared": "nothing to compare"}
+    page = html.render_html(report)
+    assert "shop/stranger" in page and "3 attempts the API server denied" in page and "nothing to compare" in page
+
+
+@pytest.mark.parametrize("mutate", ["verdict", "exit", "empty"])
+def test_a_headline_that_disagrees_with_the_report_is_drawn_unrecognised(mutate: str) -> None:
+    """rt7 3: the headline trusted the top-level verdict alone."""
+    report = _report()
+    if mutate == "verdict":
+        report["verdict"] = "contained"
+    elif mutate == "exit":
+        report["exitCode"] = 0
+    else:
+        report.update(workloads=[], verdict="contained", exitCode=0)
+    page = html.render_html(report)
+    assert "<h1>Unrecognised</h1>" in page and "<h1>Contained</h1>" not in page
+
+
+def test_a_workload_whose_objectives_disagree_with_its_verdict_is_open_and_unrecognised() -> None:
+    report = _report()
+    (api,) = [w for w in report["workloads"] if w["workload"] == "Deployment/shop/api"]
+    api["objectives"]["RC-1"] = "not-contained"
+    page = html.render_html(report)
+    tags = re.findall(r'<details class="workload (\w+)"( open)?><summary>(?:(?!<details).)*?Deployment/shop/api', page)
+    assert tags == [("open", " open")], tags
+    assert "verdict and its objectives disagree" in page
+
+
+def test_an_objective_the_page_does_not_know_is_shown_and_unrecognised() -> None:
+    report = _report()
+    report["workloads"][0]["objectives"].update({"RC-9": "not-contained", "rc-6": "contained"})
+    page = html.render_html(report)
+    assert ">RC-9<" in page and ">rc-6<" in page
+    assert page.count("unrecognised objective") >= 2
+
+
+def test_a_field_of_the_wrong_shape_is_unreadable_never_nothing() -> None:
+    report = _report()
+    report["workloads"][0]["ledger"] = ["in-pod: hostPID"]
+    page = html.render_html(report)
+    assert "unreadable" in page
+    report = _report()
+    report["runtime"] = {}
+    assert "The log shows nothing that bears on the verdict" not in html.render_html(report)
+    assert "unreadable" in html.render_html(report)
+
+
+def test_not_evaluated_is_drawn_dotted_as_the_legend_says() -> None:
+    report = _report()
+    report["workloads"][0]["objectives"]["RC-3"] = "not evaluated"
+    page = html.render_html(report)
+    assert "RC-3 not evaluated" in page
+
+
+def test_two_long_names_that_differ_at_the_end_stay_different() -> None:
+    report = _report()
+    base = "Deployment/shop/" + "a" * 230
+    report["workloads"][0]["workload"], report["workloads"][1]["workload"] = base + "-one", base + "-two"
+    page = html.render_html(report)
+    assert "-one" in page and "-two" in page
+
+
+@pytest.mark.parametrize("bad", ["x", -3, 0.5, None])
+def test_a_withheld_count_that_is_not_a_count_is_unreadable_not_a_crash(bad: Any) -> None:
+    report = _report()
+    report["workloads"][0]["ledger"]["supplyWithheld"] = bad
+    report["runtime"]["tokenAwayWithheld"] = bad
+    page = html.render_html(report)
+    if bad is not None:
+        assert "unreadable" in page
+    assert "and -3 more" not in page
+
+
+def test_reasons_given_as_one_string_are_one_reason() -> None:
+    report = _report()
+    report["workloads"][0]["reasons"] = "one whole reason"
+    assert "<li>one whole reason</li>" in html.render_html(report)

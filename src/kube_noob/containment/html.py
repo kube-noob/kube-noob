@@ -61,7 +61,6 @@ WORK = {
     "undetermined": "Some path out was not followed, or rests on an assumption nobody accepted. Evidence is the work.",
     "contradicted": "Two readings of one path disagree. Evidence is the work.",
 }
-_ORDER = ("not-contained", "contradicted", "undetermined", "contained")
 
 
 def _text(value: object, cap: int = 240) -> str:
@@ -86,7 +85,63 @@ def _t(value: object, cap: int = 240) -> str:
 
 
 def _state(value: object) -> tuple[str, str, str]:
+    if value == "not evaluated":
+        return NOT_EVALUATED
     return STATES.get(value, UNRECOGNISED) if isinstance(value, str) else UNRECOGNISED
+
+
+#: How bad each drawn state is, worst first; "not evaluated" weighs as undetermined, unrecognised as the worst.
+_WEIGHT = {
+    "unrecognised": 0,
+    "not contained": 1,
+    "contradicted": 2,
+    "undetermined": 3,
+    "not evaluated": 3,
+    "contained": 4,
+}
+
+
+def _worst(states: list[tuple[str, str, str]]) -> tuple[str, str, str]:
+    return min(states, key=lambda s: _WEIGHT[s[0]]) if states else UNRECOGNISED
+
+
+def _count(value: object) -> int | None:
+    """A withheld count: a non-negative integer, or None when the field is there and is not one."""
+    if value is None:
+        return 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _more(value: object, what: str = "") -> str:
+    n = _count(value)
+    if n is None:
+        return '<li class="more">a count of more entries that is unreadable; read the JSON report</li>'
+    return f'<li class="more">and {n} more{what}, in the JSON report</li>' if n else ""
+
+
+def _items(value: object) -> list[Any] | None:
+    """A list from the report; a string is one item; None when the field is there and is not a list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value) if isinstance(value, list) else None
+
+
+def _name(value: object) -> str:
+    """A workload's name, cut in the middle when it must be, so two names that differ at the end stay different."""
+    text = _text(value, 100_000)
+    return _esc(text if len(text) <= 300 else text[:150] + "..." + text[-147:])
+
+
+def _objective_rows(objectives: dict[str, Any]) -> list[tuple[str, str, tuple[str, str, str]]]:
+    """(id, question, drawn state) for every objective the page knows, then every one it does not, unrecognised."""
+    known = {oid for oid, _ in OBJECTIVES}
+    rows = [(oid, q, _state(objectives[oid]) if oid in objectives else NOT_EVALUATED) for oid, q in OBJECTIVES]
+    rows += [
+        (str(oid), "an unrecognised objective", UNRECOGNISED) for oid in sorted(objectives, key=str) if oid not in known
+    ]
+    return rows
 
 
 def _seal(objectives: dict[str, Any], size: int = 132) -> str:
@@ -99,11 +154,11 @@ def _seal(objectives: dict[str, Any], size: int = 132) -> str:
     ]
     step = 360 / len(OBJECTIVES)
     for i, (oid, _) in enumerate(OBJECTIVES):
-        word, _, cls = _state(objectives[oid]) if oid in objectives else NOT_EVALUATED
+        cls = (_state(objectives[oid]) if oid in objectives else NOT_EVALUATED)[2]
         start, end = -90 + i * step + gap / 2, -90 + (i + 1) * step - gap / 2
+        mid = (start + end) / 2
         if cls == "open":
             # A breach: the arc stops short and its two ends turn outward.
-            mid = (start + end) / 2
             parts.append(_arc(c, r, start, mid - 9, cls))
             parts.append(_arc(c, r, mid + 9, end, cls))
             for a, sign in ((mid - 9, -1), (mid + 9, 1)):
@@ -113,24 +168,18 @@ def _seal(objectives: dict[str, Any], size: int = 132) -> str:
         else:
             parts.append(_arc(c, r, start, end, cls))
             if cls == "conflict":
-                mid = (start + end) / 2
-                for d in (-6, 6):
-                    x1, y1 = _pt(c, r - 6, mid + d)
-                    x2, y2 = _pt(c, r + 6, mid - d)
+                for d in (-9, 9):
+                    x1, y1 = _pt(c, r - 8, mid + d)
+                    x2, y2 = _pt(c, r + 8, mid - d)
                     parts.append(f'<line class="{cls}" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"/>')
-        lx, ly = _pt(c, r - 15, (start + end) / 2)
+        lx, ly = _pt(c, r - 15, mid)
         parts.append(f'<text class="oid" x="{lx}" y="{ly}">{_esc(oid.removeprefix("RC-"))}</text>')
-        del word
     parts.append("</svg>")
     return "".join(parts)
 
 
 def _seal_label(objectives: dict[str, Any]) -> str:
-    said = []
-    for oid, _ in OBJECTIVES:
-        word = (_state(objectives[oid]) if oid in objectives else NOT_EVALUATED)[0]
-        said.append(f"{oid} {word}")
-    return "Seal: " + ", ".join(said)
+    return "Seal: " + ", ".join(f"{oid} {st[0]}" for oid, _, st in _objective_rows(objectives))
 
 
 def _pt(c: float, r: float, degrees: float) -> tuple[float, float]:
@@ -145,108 +194,174 @@ def _arc(c: float, r: float, start: float, end: float, cls: str) -> str:
     return f'<path class="{cls}" d="M{x1} {y1} A{r} {r} 0 {large} 1 {x2} {y2}"/>'
 
 
-def _rank(w: dict[str, Any]) -> tuple[int, str]:
-    v = w.get("verdict")
-    return (_ORDER.index(v) if v in _ORDER else -1, str(w.get("workload", "")))
+def _drawn(w: dict[str, Any]) -> tuple[tuple[str, str, str], bool]:
+    """The state a workload is drawn in, and whether its verdict and its objectives disagree. A workload drawn kinder
+    than its worst objective would be the page adding judgement, so a disagreement is drawn unrecognised."""
+    verdict = _state(w.get("verdict"))
+    objectives = w.get("objectives")
+    rows = _objective_rows(objectives) if isinstance(objectives, dict) else []
+    worst = _worst([st for _, _, st in rows]) if rows else UNRECOGNISED
+    if verdict == UNRECOGNISED:
+        return UNRECOGNISED, False
+    if _WEIGHT[worst[0]] < _WEIGHT[verdict[0]] and worst[0] in {"unrecognised", "not contained", "contradicted"}:
+        return UNRECOGNISED, True
+    if verdict[0] == "contained" and worst[0] != "contained" and not _optional_only(rows):
+        return UNRECOGNISED, True
+    return verdict, False
 
 
-def _ledger(ledger: dict[str, Any]) -> str:
+def _optional_only(rows: list[tuple[str, str, tuple[str, str, str]]]) -> bool:
+    """A contained workload may leave the optional objectives (RC-6 to RC-8) unevaluated; nothing else."""
+    from kube_noob.containment.model import REQUIRED_OBJECTIVES
+
+    return all(st[0] == "contained" or (st == NOT_EVALUATED and oid not in REQUIRED_OBJECTIVES) for oid, _, st in rows)
+
+
+def _ledger(value: object) -> str:
+    if not isinstance(value, dict):
+        return '<p class="unreadable">The ledger of this workload is unreadable; read the JSON report.</p>'
     cols = []
     for key, title, explain in (
         ("cut", "Cut", "A path out that holds, and the field that opens it."),
         ("accept", "Accept", "An assumption the verdict would rest on, which nobody has accepted."),
         ("supply", "Supply", "A path nobody could follow from this input, and what would settle it."),
     ):
-        items = ledger.get(key) or []
-        withheld = int(ledger.get(f"{key}Withheld") or 0)
-        rows = []
-        for item in items:
-            if isinstance(item, dict):
-                rows.append(
-                    f'<li><span class="path">{_t(item.get("path"))}</span>'
-                    f"<code>{_t(item.get('field'), 160)}</code></li>"
-                )
-            else:
-                rows.append(f"<li><code>{_t(item, 160)}</code></li>")
-        if withheld:
-            rows.append(f'<li class="more">and {withheld} more, in the JSON report</li>')
-        body = f"<ul>{''.join(rows)}</ul>" if rows else '<p class="none">Nothing.</p>'
+        items = _items(value.get(key))
+        if items is None:
+            body = '<p class="unreadable">Unreadable; read the JSON report.</p>'
+        else:
+            rows = []
+            for item in items:
+                if isinstance(item, dict):
+                    rows.append(
+                        f'<li><span class="path">{_t(item.get("path"), 400)}</span>'
+                        f"<code>{_t(item.get('field'), 200)}</code></li>"
+                    )
+                else:
+                    rows.append(f"<li><code>{_t(item, 200)}</code></li>")
+            more = _more(value.get(f"{key}Withheld"))
+            body = f"<ul>{''.join(rows)}{more}</ul>" if rows or more else '<p class="none">Nothing.</p>'
         cols.append(f'<section class="col {key}"><h4>{title}</h4><p class="explain">{explain}</p>{body}</section>')
     return f'<div class="ledger">{"".join(cols)}</div>'
 
 
-def _workload(w: dict[str, Any], open_: bool) -> str:
-    word, mark, cls = _state(w.get("verdict"))
-    objectives = _dict(w.get("objectives"))
-    rows = []
-    for oid, question in OBJECTIVES:
-        oword, _omark, ocls = _state(objectives[oid]) if oid in objectives else NOT_EVALUATED
-        rows.append(
-            f'<tr class="{ocls}"><th scope="row">{_esc(oid)}</th><td>{_esc(question)}</td>'
-            f'<td class="st"><span class="mark {ocls}" aria-hidden="true"></span>{_esc(oword)}</td></tr>'
-        )
-    reasons = "".join(f"<li>{_t(r, 400)}</li>" for r in (w.get("reasons") or []))
-    contradictions = "".join(f"<li>{_t(r, 400)}</li>" for r in (w.get("contradictions") or []))
+def _list(value: object, cap: int = 400) -> str:
+    items = _items(value)
+    if items is None:
+        return '<li class="unreadable">unreadable; read the JSON report</li>'
+    return "".join(f"<li>{_t(r, cap)}</li>" for r in items)
+
+
+def _workload(w: dict[str, Any]) -> str:
+    drawn, disagree = _drawn(w)
+    word, _, cls = drawn
+    objectives = w.get("objectives")
+    objectives = objectives if isinstance(objectives, dict) else {}
+    rows = [
+        f'<tr class="{st[2]}"><th scope="row">{_esc(oid)}</th><td>{_esc(question)}</td>'
+        f'<td class="st"><span class="mark {st[2]}" aria-hidden="true"></span>{_esc(st[0])}</td></tr>'
+        for oid, question, st in _objective_rows(objectives)
+    ]
+    note = (
+        '<p class="unreadable">This workload&#39;s verdict and its objectives disagree, so it is drawn unrecognised. '
+        "Read it as not contained.</p>"
+        if disagree
+        else ""
+    )
+    if not isinstance(w.get("objectives"), dict):
+        note += '<p class="unreadable">Its objectives are unreadable; read the JSON report.</p>'
+    reasons = _list(w.get("reasons"))
+    contradictions = _list(w.get("contradictions"))
+    open_ = " open" if cls != "ok" else ""
     return (
-        f'<details class="workload {cls}"{" open" if open_ else ""}>'
-        f'<summary>{_seal(objectives)}<span class="who"><span class="name">{_t(w.get("workload"), 160)}</span>'
-        f'<span class="verdict {cls}">{_esc(word)}</span></span></summary>'
-        f'<div class="body"><table class="objectives"><caption>Each objective, and the seal segment that draws it '
-        f"({_esc(mark)} for this workload's verdict)</caption>"
+        f'<details class="workload {cls}"{open_}>'
+        f'<summary>{_seal(objectives)}<span class="who"><span class="name">{_name(w.get("workload"))}</span>'
+        f'<span class="verdict {cls}">{_esc(word)}</span></span>'
+        f'<span class="toggle" aria-hidden="true">details</span></summary>'
+        f'<div class="body">{note}<table class="objectives"><caption>Each objective, and how the seal draws it'
+        "</caption>"
         f'<thead><tr><th scope="col">Objective</th><th scope="col">Asks</th><th scope="col">Answer</th></tr></thead>'
         f"<tbody>{''.join(rows)}</tbody></table>"
         + (f'<h4>Why</h4><ul class="reasons">{reasons}</ul>' if reasons else "")
         + (f'<h4>Readings that disagree</h4><ul class="reasons">{contradictions}</ul>' if contradictions else "")
-        + _ledger(_dict(w.get("ledger")))
+        + _ledger(w.get("ledger"))
         + "</div></details>"
     )
 
 
-def _runtime(ran: dict[str, Any] | None) -> str:
-    if not isinstance(ran, dict):
+_RUNTIME_KEYS = ("events", "from", "to", "reasons", "note")
+
+
+def _runtime(ran: object) -> tuple[str, bool]:
+    """The audit-log section, and whether it was readable."""
+    if ran is None:
         return (
             '<section class="runtime"><h2>While it ran</h2><p>No audit log was given, so this report is about the '
             "objects alone. What somebody did to a running pod after they were collected is in the API server's "
-            "audit log: <code>--audit-log</code>.</p></section>"
+            "audit log: <code>--audit-log</code>.</p></section>",
+            True,
+        )
+    if not isinstance(ran, dict) or any(k not in ran for k in _RUNTIME_KEYS):
+        return (
+            '<section class="runtime"><h2>While it ran</h2><p class="unreadable">The audit-log section of this report '
+            "is unreadable; read the JSON report. It is not evidence that nothing happened.</p></section>",
+            False,
         )
     groups: list[str] = []
 
-    def group(title: str, entries: list[Any], line: Any, withheld: int = 0) -> None:
-        if not entries and not withheld:
+    def group(title: str, key: str, line: Any) -> None:
+        entries = _items(ran.get(key))
+        more = _more(ran.get(f"{key}Withheld"))
+        if entries is None:
+            groups.append(f'<h3>{title}</h3><p class="unreadable">Unreadable; read the JSON report.</p>')
             return
-        items = "".join(f"<li>{line(e)}</li>" for e in entries if isinstance(e, dict))
-        more = f'<li class="more">and {withheld} more, in the JSON report</li>' if withheld else ""
+        if not entries and not more:
+            return
+        items = "".join(
+            f"<li>{line(e)}</li>" if isinstance(e, dict) else '<li class="unreadable">an unreadable entry</li>'
+            for e in entries
+        )
         groups.append(f"<h3>{title}</h3><ul>{items}{more}</ul>")
 
     group(
         "Somebody entered a pod",
-        ran.get("entered") or [],
+        "entered",
         lambda e: f"<b>{_t(e.get('by'))}</b> {_t(e.get('how'))}: {_t(e.get('pod'))} <time>{_t(e.get('at'))}</time>",
-        int(ran.get("enteredWithheld") or 0),
     )
     group(
         "A pod's token was used away from it",
-        ran.get("tokenAway") or [],
+        "tokenAway",
         lambda e: (
             f"the token of {_t(e.get('pod'))} from <code>{_t(e.get('from'))}</code> <time>{_t(e.get('at'))}</time>"
         ),
-        int(ran.get("tokenAwayWithheld") or 0),
     )
     group(
         "Somebody reached a node",
-        ran.get("kubelet") or [],
+        "kubelet",
         lambda e: f"<b>{_t(e.get('by'))}</b> {_t(e.get('how'))} on {_t(e.get('node'))} <time>{_t(e.get('at'))}</time>",
-        int(ran.get("kubeletWithheld") or 0),
     )
     group(
         "Changed since the review",
-        ran.get("changed") or [],
+        "changed",
         lambda e: (
             f"{_t(e.get('what'))}, {_t(e.get('verb'))} by <b>{_t(e.get('by'))}</b> <time>{_t(e.get('at'))}</time>"
         ),
-        int(ran.get("changedWithheld") or 0),
     )
-    reasons = "".join(f"<li>{_t(r, 400)}</li>" for r in (ran.get("reasons") or []))
+    unmatched = _items(ran.get("unmatched"))
+    if unmatched is None or unmatched:
+        groups.append(f"<h3>Pods no workload here owns, that somebody entered</h3><ul>{_list(unmatched, 300)}</ul>")
+    refused = _count(ran.get("refused"))
+    if refused is None:
+        groups.append('<p class="unreadable">The count of refused attempts is unreadable.</p>')
+    elif refused:
+        groups.append(f"<p>{refused} attempts the API server denied: refused, so they did not happen.</p>")
+    use = ran.get("tokenUse")
+    if isinstance(use, dict) and use.get("notCompared"):
+        groups.append(
+            f'<p class="caveat">Where each pod&#39;s token was used: not compared. '
+            f"{_t(use.get('notCompared'), 400)}.</p>"
+        )
+    reasons = _list(ran.get("reasons"))
     policy = _dict(ran.get("policy"))
     lead = (
         f"{_t(ran.get('events'))} events from {_t(ran.get('from'))} to {_t(ran.get('to'))}; the objects were collected "
@@ -260,29 +375,77 @@ def _runtime(ran: dict[str, Any] | None) -> str:
     shown = "".join(groups) or "<p>The log shows nothing that bears on the verdict.</p>"
     return (
         f'<section class="runtime"><h2>While it ran</h2><p class="lead">{lead}</p>{blind}{shown}'
-        f'<p class="caveat">{_t(ran.get("note"))}.</p></section>'
+        f'<p class="caveat">{_t(ran.get("note"))}.</p></section>',
+        True,
     )
+
+
+def _profile(prof: object) -> str:
+    if not isinstance(prof, dict):
+        return '<p class="unreadable">The profile this verdict rests on is unreadable; read the JSON report.</p>'
+    accepted, boundary = _items(prof.get("accepted")), _items(prof.get("boundary"))
+    unused, cni = _items(prof.get("boundaryUnused")), prof.get("cni")
+    out = []
+    if accepted:
+        out.append(f'<p>The assumptions accepted in the profile:</p><ul class="accepted">{_list(accepted, 160)}</ul>')
+    if boundary:
+        out.append(
+            "<p>Declared inside the boundary, so a path to them is not a path out:</p>"
+            f'<ul class="accepted">{_list(boundary, 200)}</ul>'
+        )
+    if unused:
+        out.append(f'<p>Boundary entries that matched nothing:</p><ul class="accepted">{_list(unused, 200)}</ul>')
+    if cni:
+        out.append(f"<p>The network plugin the profile names: <code>{_t(cni, 80)}</code>.</p>")
+    if accepted is None or boundary is None or unused is None:
+        out.append('<p class="unreadable">Part of the profile is unreadable; read the JSON report.</p>')
+    if not accepted and not boundary:
+        out.append(
+            "<p>No assumption was accepted and no boundary declared, so every path that rests on one is "
+            "undetermined.</p>"
+        )
+    return "".join(out)
 
 
 def render_html(report: dict[str, Any]) -> str:
+    from kube_noob.containment.model import EXIT_CODES
+
+    raw = report.get("workloads")
+    workloads = [w for w in raw if isinstance(w, dict)] if isinstance(raw, list) else []
+    dropped = (len(raw) - len(workloads)) if isinstance(raw, list) else (0 if raw is None else 1)
+    ran_html, ran_ok = _runtime(report.get("runtime"))
     verdict = report.get("verdict")
-    word, _, cls = _state(verdict)
-    headline = HEADLINES.get(verdict, "Unrecognised") if isinstance(verdict, str) else "Unrecognised"
-    work = (
-        WORK.get(verdict, "This report has a verdict this page has no word for; read it as not contained.")
-        if isinstance(verdict, str)
-        else "This report has no verdict this page can read; read it as not contained."
+    stated = _state(verdict)
+    drawn = [_drawn(w)[0] for w in workloads]
+    worst = _worst(drawn) if drawn else UNRECOGNISED
+    consistent = (
+        stated != UNRECOGNISED
+        and bool(workloads)
+        and not dropped
+        and ran_ok
+        and _WEIGHT[worst[0]] >= _WEIGHT[stated[0]]
+        and report.get("exitCode") == EXIT_CODES.get(str(verdict))
     )
-    workloads = [w for w in report.get("workloads") or [] if isinstance(w, dict)]
+    if consistent:
+        word, _, cls = stated
+        headline, work = HEADLINES[str(verdict)], WORK[str(verdict)]
+    else:
+        word, _, cls = UNRECOGNISED
+        headline = "Unrecognised"
+        work = (
+            "This report's verdict, its exit code and its workloads do not agree, or a part of it is unreadable, "
+            "so read it as not contained and check the JSON report."
+        )
     counts: dict[str, int] = {}
-    for w in workloads:
-        counts[_state(w.get("verdict"))[0]] = counts.get(_state(w.get("verdict"))[0], 0) + 1
+    for st in drawn:
+        counts[st[0]] = counts.get(st[0], 0) + 1
     tally = ", ".join(f"{n} {k}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1])) or "no workloads"
-    rows = "".join(_workload(w, open_=w.get("verdict") != "contained") for w in sorted(workloads, key=_rank))
-    prof = _dict(report.get("profile"))
-    accepted = "".join(f"<li><code>{_t(a, 160)}</code></li>" for a in prof.get("accepted") or [])
+    if dropped:
+        tally += f", {dropped} unreadable"
+    order = sorted(workloads, key=lambda w: (_WEIGHT[_drawn(w)[0][0]], str(w.get("workload", ""))))
+    rows = "".join(_workload(w) for w in order)
     inp = _dict(report.get("input"))
-    unread = [*(inp.get("refused") or []), *(inp.get("notRead") or [])]
+    unread = [*(_items(inp.get("refused")) or []), *(_items(inp.get("notRead")) or [])]
     unread_html = (
         '<div class="blind"><h3>Input that was not read</h3><ul>'
         + "".join(
@@ -293,7 +456,7 @@ def render_html(report: dict[str, Any]) -> str:
         if unread
         else ""
     )
-    not_evaluated = report.get("notEvaluated") or []
+    not_evaluated = _items(report.get("notEvaluated")) or []
     ne = (
         f'<p class="caveat">Not evaluated for some workload: {", ".join(_t(o, 20) for o in not_evaluated)}.</p>'
         if not_evaluated
@@ -310,14 +473,9 @@ def render_html(report: dict[str, Any]) -> str:
         f"<main>{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
-        f"{_runtime(report.get('runtime'))}"
-        f'<section class="profile"><h2>What this verdict rests on</h2>'
-        + (
-            f'<p>The assumptions accepted in the profile:</p><ul class="accepted">{accepted}</ul>'
-            if accepted
-            else "<p>No assumption was accepted, so every path that rests on one is undetermined.</p>"
-        )
-        + '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
+        f"{ran_html}"
+        f'<section class="profile"><h2>What this verdict rests on</h2>{_profile(report.get("profile"))}'
+        '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
         f"Input digest <code>{_t(report.get('inputDigest'), 80)}</code>, report schema "
         f"<code>{_t(report.get('schema'), 80)}</code>. The verdict reads configuration, exported state and logs "
         "it was given; it is not runtime detection, and it says nothing about kernel or container-runtime flaws.</p>"
@@ -336,7 +494,7 @@ def render_html(report: dict[str, Any]) -> str:
 
 _CSS = """
 :root { --ground: #edf1ef; --sheet: #fbfcfb; --ink: #15242c; --muted: #52606a; --rule: #c9d2cf;
-  --ok: #276749; --open: #b3261e; --unknown: #8a6a12; --conflict: #6b3f9e; --unread: #8b979e;
+  --ok: #276749; --open: #b3261e; --unknown: #7f6110; --conflict: #6b3f9e; --unread: #7a868d;
   --display: Bahnschrift, "DIN Alternate", "DIN Next", "Franklin Gothic Medium", "Arial Narrow", sans-serif;
   --body: Seravek, "Gill Sans Nova", Ubuntu, Calibri, "Source Sans 3", "DejaVu Sans", sans-serif;
   --code: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; }
@@ -358,9 +516,13 @@ h4 { font: 700 1rem/1.3 var(--display); margin: 1.1rem 0 .3rem; }
 code { font: .86em/1.4 var(--code); overflow-wrap: anywhere; }
 .legend { list-style: none; padding: 0; margin: 0 0 1.25rem; display: flex; flex-wrap: wrap; gap: .4rem 1.4rem;
   color: var(--muted); font-size: .92rem; }
-.mark { display: inline-block; width: 1.8rem; height: 5px; vertical-align: middle; margin-right: .5rem; }
+.mark { display: inline-block; width: 1.8rem; height: 5px; vertical-align: middle; margin-right: .5rem;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .mark.ok { background: var(--ok); }
-.mark.open { background: linear-gradient(90deg, var(--open) 38%, transparent 38% 62%, var(--open) 62%); }
+.mark.open { height: 9px; background: linear-gradient(90deg, var(--open) 0 30%, transparent 30% 70%, var(--open) 70%),
+  linear-gradient(var(--open), var(--open)) 30% 0 / 2px 100% no-repeat,
+  linear-gradient(var(--open), var(--open)) 70% 0 / 2px 100% no-repeat;
+  background-size: 100% 4px, 2px 9px, 2px 9px; background-position: 0 50%, 30% 0, 70% 0; background-repeat: no-repeat; }
 .mark.unknown { background: repeating-linear-gradient(90deg, var(--unknown) 0 5px, transparent 5px 9px); }
 .mark.conflict { height: 7px; border-top: 2px solid var(--conflict); border-bottom: 2px solid var(--conflict); }
 .mark.unread { height: 3px; background: repeating-linear-gradient(90deg, var(--unread) 0 2px, transparent 2px 6px); }
@@ -370,6 +532,10 @@ code { font: .86em/1.4 var(--code); overflow-wrap: anywhere; }
 .workload > summary { display: flex; align-items: center; gap: 1.25rem; padding: .9rem 1.25rem; cursor: pointer;
   list-style: none; }
 .workload > summary::-webkit-details-marker { display: none; }
+.toggle { margin-left: auto; color: var(--muted); font-size: .9rem; border-bottom: 1px solid var(--rule); }
+.workload[open] .toggle { display: none; }
+.unreadable { color: var(--open); font-weight: 600; }
+main li, .ledger .path, .caveat, .name { overflow-wrap: anywhere; }
 .workload > summary:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 .who { display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
 .name { font: 600 1.15rem/1.3 var(--display); overflow-wrap: anywhere; }
@@ -378,13 +544,14 @@ code { font: .86em/1.4 var(--code); overflow-wrap: anywhere; }
 .seal path, .seal line { fill: none; stroke-width: 7; stroke-linecap: butt; }
 .seal .ok { stroke: var(--ok); } .seal .open { stroke: var(--open); stroke-linecap: round; }
 .seal .unknown { stroke: var(--unknown); stroke-dasharray: 5 4; }
-.seal .conflict { stroke: var(--conflict); } .seal line.conflict { stroke-width: 3; }
+.seal .conflict { stroke: var(--conflict); } .seal line.conflict { stroke-width: 4; }
 .seal .unread { stroke: var(--unread); stroke-width: 3; stroke-dasharray: 1 5; stroke-linecap: round; }
 .seal line.open { stroke-width: 4; }
 .seal .oid { font: 600 11px var(--display); fill: var(--muted); text-anchor: middle; dominant-baseline: central; }
 .body { padding: 0 1.25rem 1.25rem; }
 .objectives { border-collapse: collapse; width: 100%; max-width: 52rem; font-size: .95rem; }
 .objectives caption { text-align: left; color: var(--muted); font-size: .85rem; padding-bottom: .4rem; }
+.st { white-space: nowrap; }
 .objectives th, .objectives td { text-align: left; padding: .3rem .8rem .3rem 0; border-bottom: 1px solid var(--rule);
   vertical-align: top; }
 .objectives thead th { font-weight: 600; color: var(--muted); }
@@ -405,8 +572,17 @@ code { font: .86em/1.4 var(--code); overflow-wrap: anywhere; }
 .runtime time { color: var(--muted); font-size: .9rem; margin-left: .3rem; }
 .blind { border-left: 6px solid var(--unknown); background: var(--sheet); padding: .6rem 1.1rem; margin: 1rem 0; }
 .blind h3 { margin-top: .4rem; }
-@media (max-width: 34rem) { .workload > summary { align-items: flex-start; } .seal { width: 84px; height: 84px; } }
+@media (max-width: 34rem) { .workload > summary { align-items: flex-start; } .seal { width: 96px; height: 96px; }
+  .seal .oid { font-size: 15px; }
+  .objectives thead { display: none; }
+  .objectives tr { display: grid; grid-template-columns: 3.4rem 1fr; border-bottom: 1px solid var(--rule);
+    padding: .35rem 0; }
+  .objectives th, .objectives td { border: 0; padding: 0 .5rem 0 0; }
+  .objectives td.st { grid-column: 2; } }
 @media print { html { background: #fff; } .placard, .workload, .blind { background: #fff; }
-  .workload { break-inside: avoid; } details:not([open]) > .body { display: block; } }
+  .workload { break-inside: auto; } .workload > summary, .objectives tr { break-inside: avoid; }
+  .workload > summary { break-after: avoid; } .toggle { display: none; }
+  details::details-content { content-visibility: visible; display: contents; }
+  details:not([open]) > .body { display: block; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 """
