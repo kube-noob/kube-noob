@@ -522,7 +522,7 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     if sensed is None:
         return []
     out = [
-        f"sensor: {sensed['lines']} event(s), {len(sensed['alerts']) + sensed['alertsWithheld']} alert(s); "
+        f"sensor: {sensed['lines']} line(s), {len(sensed['alerts']) + sensed['alertsWithheld']} alert(s); "
         f"{sensed['note']}"
     ]
     out += [f"sensor: {reason}" for reason in sensed["reasons"]]
@@ -594,7 +594,7 @@ def _cloud_lines(clouded: dict[str, Any] | None) -> list[str]:
 
 
 def render_text(report: dict[str, Any]) -> list[str]:
-    """The report as lines: the verdict, what was not evaluated, then each workload that is not contained."""
+    """The report as lines: the verdict, what was not evaluated, the evidence read, then each workload."""
     from kube_noob.blast_radius import flat
 
     lines = [
@@ -612,7 +612,29 @@ def render_text(report: dict[str, Any]) -> list[str]:
     lines += _runtime_lines(report["runtime"])
     lines += _sensor_lines(report.get("sensors"))
     lines += _cloud_lines(report.get("cloud"))
+    # Worst first, and every contained workload on one line: at a thousand workloads the ones to act on came last,
+    # between hundreds that need nothing (G502). Nothing that is not contained is ever folded away.
+    rank = {"not-contained": 0, "contradicted": 1, "undetermined": 2, "contained": 3}
+    counts: dict[str, int] = {}
     for w in report["workloads"]:
+        counts[w["verdict"]] = counts.get(w["verdict"], 0) + 1
+    if counts:
+        lines.insert(
+            1,
+            "workloads: "
+            + ", ".join(f"{counts[v]} {v}" for v in sorted(counts, key=lambda v: rank.get(v, -1)) if counts[v]),
+        )
+    worst = min((rank.get(w["verdict"], -1) for w in report["workloads"]), default=None)
+    if worst is not None and rank.get(report["verdict"], -1) < worst:
+        lines.append(
+            f"the report is {report['verdict']} although no workload is: something given could not all be read "
+            "(the lines above say what); fix that and run again"
+        )
+    ordered = sorted(report["workloads"], key=lambda w: (rank.get(w["verdict"], -1), str(w["workload"])))
+    held = [w for w in ordered if w["verdict"] == "contained"]
+    for w in ordered:
+        if w["verdict"] == "contained":
+            continue
         lines.append("")
         objectives = ", ".join(f"{k} {v}" for k, v in w["objectives"].items())
         # Quoted: a name is input, and an unquoted one could print a line that reads like a verdict.
@@ -628,4 +650,9 @@ def render_text(report: dict[str, Any]) -> list[str]:
         more += int(led.get("cutWithheld", 0)) + int(led.get("supplyWithheld", 0))
         if more > 0:
             lines.append(f"  and {more} more; --format json lists them")
+    if held:
+        lines.append("")
+        names = ", ".join(f"'{flat(w['workload'])}'" for w in held[:10])
+        rest = f" and {len(held) - 10} more" if len(held) > 10 else ""
+        lines.append(f"contained: {len(held)} workload(s): {names}{rest}")
     return lines

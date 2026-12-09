@@ -154,7 +154,8 @@ class SensorLog:
         out = []
         if self.unread:
             out.append(
-                f"{self.unread} line(s) of the sensor file could not be read as Falco, Tetragon or Hubble events"
+                f"{self.unread} line(s) of the sensor file could not be read as Falco, Tetragon, Hubble, GKE or OVN "
+                "records"
             )
         for where in self.lost[:MAX_LISTED]:
             out.append(f"the sensor dropped events ({where}): the alerts it would have raised are missing, not absent")

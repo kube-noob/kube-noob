@@ -355,6 +355,10 @@ def split(log: CloudLog, clusters: Iterable[str]) -> tuple[list[Exchange], list[
     """(this cluster's held exchanges, this cluster's exchanges that name no account, ones nobody can attribute,
     the count for other clusters). Refused exchanges are in none of the first three lists."""
     named = frozenset().union(*(cluster_keys(c, named=True) for c in names(clusters)))
+    # A record names its cluster one way (IRSA by its issuer, Pod Identity by name or ARN). A cluster named only the
+    # other way cannot rule it out: it may be this cluster's, so it is unattributed, never another cluster's (G502).
+    by_issuer = any(_issuer_key(k) for k in named)
+    by_name = any(not _issuer_key(k) for k in named)
     ours: list[Exchange] = []
     nameless: list[Exchange] = []
     unknown: list[Exchange] = []
@@ -362,13 +366,21 @@ def split(log: CloudLog, clusters: Iterable[str]) -> tuple[list[Exchange], list[
     for x in log.exchanges:
         if x.error:
             continue
+        comparable = by_issuer if any(_issuer_key(k) for k in x.clusters) else by_name
         if not named or not x.clusters:
             unknown.append(x)
         elif x.clusters & named:
             (ours if x.ns else nameless).append(x)
+        elif not comparable:
+            unknown.append(x)
         else:
             others += 1
     return ours, nameless, unknown, others
+
+
+def _issuer_key(key: str) -> bool:
+    """A key that names an OIDC issuer (or its id), as an IRSA record does, rather than a cluster's name or ARN."""
+    return key.startswith("i:") or (key.startswith("c:") and ("/" in key or "." in key) and ":cluster/" not in key)
 
 
 def section(
@@ -396,7 +408,9 @@ def section(
         )
     elif unknown:
         reasons.append(
-            f"{len(unknown)} token exchange(s) name no cluster, so kube-noob cannot tell whether they were this one's"
+            f"{len(unknown)} token exchange(s) name no cluster, or name it only one way (an IRSA record by its OIDC "
+            "issuer, a Pod Identity record by its name) while --cloud-cluster named it the other, so kube-noob cannot "
+            "tell whether they were this one's: name the cluster both ways"
         )
     if nameless:
         reasons.append(
