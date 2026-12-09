@@ -80,7 +80,8 @@ def test_a_name_that_is_not_a_plain_kubernetes_name_is_never_written_into_a_rule
 
 def test_an_assumption_nobody_accepted_compiles_nothing() -> None:
     out = _compile(accepted=frozenset())
-    assert [c["guards"] for c in out["compiled"]] == ["no-token"]  # a spec fact, not an assumption
+    # Spec facts and the verdict's own claims, not assumptions: nothing a profile accepts is compiled (G497).
+    assert sorted(c["guards"] for c in out["compiled"]) == sorted(["no-token", tripwires.NODE, tripwires.KERNEL])
 
 
 def _fired(rule: str, pod: str = "web-5d8f-x7k2q") -> str:
@@ -254,3 +255,101 @@ def test_a_tripwire_with_a_guard_this_module_never_writes_refutes_nothing() -> N
         sensors=sensors.read([_fired(bogus)]),
     )
     assert report["sensors"]["refuted"] == []
+
+
+# -- G497: the verdict's own claim that nothing in the pod reaches its node -----------------------------------------
+
+
+def _report_with(rule: str, docs: list[Doc] | None = None, pod: str = "web-5d8f-x7k2q") -> Doc:
+    return assess.assess_documents(
+        copy.deepcopy(docs if docs is not None else [_dep(), *BASE]),
+        profile.Profile(ALL),
+        input_digest="d" * 64,
+        sensors=sensors.read([_fired(rule, pod=pod)]),
+    )
+
+
+def _rule(out: Doc, guard: str, workload: str = "Deployment/shop/web") -> Doc:
+    (found,) = [c for c in out["compiled"] if c["guards"] == guard and c["workload"] == workload]
+    return dict(found)
+
+
+@pytest.mark.parametrize("accepted", [ALL, frozenset()], ids=["all-accepted", "none-accepted"])
+def test_every_workload_not_found_open_gets_the_escape_tripwires_whatever_the_profile(accepted: frozenset[str]) -> None:
+    out = _compile(accepted=accepted)
+    node, kernel = _rule(out, tripwires.NODE), _rule(out, tripwires.KERNEL)
+    assert node["assumption"] == kernel["assumption"] == ""
+    assert "finit_module" in node["condition"] and "fd.name" not in node["condition"]
+    assert "setns" in kernel["condition"] and "/var/lib/kubelet/pki/" in kernel["condition"]
+    assert "/release_agent" in kernel["condition"] and "core_pattern" in kernel["condition"]
+
+
+def test_the_escape_tripwires_fire_only_on_success() -> None:
+    node, kernel = _rule(_compile(), tripwires.NODE), _rule(_compile(), tripwires.KERNEL)
+    assert "evt.rawres = 0" in node["condition"]
+    assert "evt.rawres >= 0" in kernel["condition"] and "fd.num >= 0" in kernel["condition"]
+    assert "evt.dir = <" in node["condition"] and "evt.dir = <" in kernel["condition"]
+
+
+def test_the_rules_file_with_escape_tripwires_still_parses_and_only_warns() -> None:
+    rules = yaml.safe_load(tripwires.render(_compile()))
+    assert {r["priority"] for r in rules} == {"WARNING"}
+    assert any(tripwires.NODE in r["rule"] for r in rules) and any(tripwires.KERNEL in r["rule"] for r in rules)
+
+
+def test_a_node_tripwire_that_fired_is_a_path_out_that_was_used() -> None:
+    report = _report_with(_rule(_compile(), tripwires.NODE)["rule"])
+    web = next(w for w in report["workloads"] if w["workload"] == "Deployment/shop/web")
+    assert web["verdict"] == "not-contained" and web["objectives"]["RC-1"] == "not-contained"
+    assert any("escape from pod" in c["path"] for c in web["ledger"]["cut"]), web["ledger"]
+
+
+def test_a_kernel_tripwire_that_fired_takes_the_verdict_away_without_proving_an_escape() -> None:
+    report = _report_with(_rule(_compile(), tripwires.KERNEL)["rule"])
+    web = next(w for w in report["workloads"] if w["workload"] == "Deployment/shop/web")
+    assert web["verdict"] == "undetermined"
+    assert report["sensors"]["refuted"][0]["guard"] == tripwires.KERNEL
+
+
+def test_the_negative_control_a_node_tripwire_for_another_workload_leaves_this_one_alone() -> None:
+    docs = [_dep(), _dep("api"), *BASE]
+    rule = _rule(_compile(docs), tripwires.NODE, "Deployment/shop/api")["rule"]
+    report = _report_with(rule, docs, pod="api-7f6c-a1b2c")
+    verdicts = {w["workload"]: w["verdict"] for w in report["workloads"]}
+    assert verdicts == {"Deployment/shop/web": "contained", "Deployment/shop/api": "not-contained"}
+
+
+# -- red team rt11 ----------------------------------------------------------------------------------------------------
+
+
+def test_a_tripwire_alert_from_a_pod_of_a_longer_named_sibling_refutes_nothing() -> None:
+    node_agent = _dep("web-node", {"hostPID": True}, kind="DaemonSet")
+    docs = [_dep(), node_agent, *BASE]
+    out = _compile(docs)
+    rule = _rule(out, tripwires.NODE)
+    assert 'not k8s.pod.name startswith "web-node-"' in rule["condition"]
+    # With `rule_matching: all`, or a Falco that fired web's rule anyway, the alert is placed by the longest name.
+    report = _report_with(rule["rule"], docs, pod="web-node-x7k2q")
+    web = next(w for w in report["workloads"] if w["workload"] == "Deployment/shop/web")
+    assert web["verdict"] == "contained" and not report["sensors"]["refuted"]
+
+
+def test_a_write_to_a_file_named_like_an_escape_hatch_never_proves_an_escape() -> None:
+    node = _rule(_compile(), tripwires.NODE)["condition"]
+    assert "release_agent" not in node and "core_pattern" not in node and "fd.name" not in node
+
+
+def test_the_container_runtimes_own_setns_is_not_the_pods() -> None:
+    kernel = _rule(_compile(), tripwires.KERNEL)["condition"]
+    assert 'not (proc.name startswith "runc" or proc.name = "crun")' in kernel
+
+
+def test_the_file_says_how_to_load_it_so_falcos_own_rules_do_not_fire_first() -> None:
+    head = "\n".join(tripwires.render(_compile()).splitlines()[:9])
+    assert "rule_matching: all" in head and "falco_rules.yaml" in head
+
+
+def test_each_guard_not_compiled_for_a_workload_is_named() -> None:
+    out = _compile([_dep(), _dep("db", {"hostPID": True}), *BASE])
+    rows = [n for n in out["notCompiled"] if n["workload"] == "Deployment/shop/db"]
+    assert {r["guard"] for r in rows} >= {tripwires.NODE, tripwires.KERNEL}

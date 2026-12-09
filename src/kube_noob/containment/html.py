@@ -427,6 +427,19 @@ def _sensors(sensed: object) -> tuple[str, bool]:
             )
             + f"{_more(sensed.get('flowsWithheld'))}</ul>"
         )
+    refuted = _items(sensed.get("refuted"))
+    if refuted:
+        body += (
+            "<h3>Tripwires that fired</h3><ul>"
+            + "".join(
+                f"<li><b>{_t(r.get('guard'), 80)}</b> for {_t(r.get('workload'), 200)} in {_t(r.get('pod'), 200)} "
+                f"<time>{_t(r.get('at'), 60)}</time></li>"
+                if isinstance(r, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for r in refuted
+            )
+            + "</ul>"
+        )
     scope, other = _count(sensed.get("outOfScope")), _count(sensed.get("otherSources"))
     if scope:
         body += f"<p>{scope} alerts are in namespaces this review did not read, and change no verdict here.</p>"
