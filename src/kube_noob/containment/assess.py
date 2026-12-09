@@ -101,6 +101,12 @@ def _unsettled(data: list[dict[str, Any]]) -> dict[str, list[str]]:
     return out
 
 
+def _get_path(d: Any, *keys: str) -> Any:
+    for k in keys:
+        d = d.get(k) if isinstance(d, dict) else None
+    return d
+
+
 def _associated(data: list[dict[str, Any]]) -> frozenset[tuple[str, str]]:
     """(namespace, ServiceAccount) of each EKS PodIdentityAssociation in the input."""
     out: set[tuple[str, str]] = set()
@@ -131,6 +137,12 @@ def assess_documents(
     for d in data:
         if d.get("kind") in ap._WORKLOAD_KINDS and not ap._sites_of(d):
             refused.append(f"{ap._ref(d)}: no pod spec in it could be read")
+    # A pod template in a kind no reader here walks (a ReplicationController, an operator's own kind) is a workload
+    # nobody read, whatever the audit makes of it (G478, second red team).
+    for d in data:
+        tpl = _get_path(d, "spec", "template", "spec")
+        if d.get("kind") not in ap._WORKLOAD_KINDS and isinstance(tpl, dict) and "containers" in tpl:
+            refused.append(f"{ap._ref(d)}: carries a pod template the containment readers do not walk")
     refused += [f"a document that is not an object ({type(d).__name__})" for d in docs if d and not isinstance(d, dict)]
     merged: dict[str, dict[str, tuple[list[Any], list[str]]]] = {}
     for reader in readers:

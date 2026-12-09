@@ -442,6 +442,96 @@ def test_every_namespace_is_not_satisfied_by_the_pods_of_this_one() -> None:
     assert _run([_dep(), _dep("db"), *BASE, wide])["verdict"] == "undetermined"
 
 
+def _pv(name: str, claim: str, spec: Doc) -> Doc:
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {"name": name},
+        "spec": {**spec, "claimRef": {"namespace": NS, "name": claim}},
+    }
+
+
+EFS = {"csi": {"driver": "efs.csi.aws.com", "volumeHandle": "fs-1"}}
+EFS_AP = {"csi": {"driver": "efs.csi.aws.com", "volumeHandle": "fs-1::fsap-2"}}
+S3 = {"csi": {"driver": "s3.csi.aws.com", "volumeHandle": "h-1", "volumeAttributes": {"bucketName": "models"}}}
+S3_B = {"csi": {"driver": "s3.csi.aws.com", "volumeHandle": "h-2", "volumeAttributes": {"bucketName": "models"}}}
+
+
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ({"nfs": {"server": "s", "path": "/x"}}, {"nfs": {"server": "s", "path": "/x/y"}}),
+        ({"nfs": {"server": "s", "path": "/x"}}, {"nfs": {"server": "s", "path": "/x/"}}),
+        (EFS, EFS_AP),
+        (S3, S3_B),
+    ],
+    ids=["nfs-path-inside", "nfs-trailing-slash", "efs-access-point", "one-bucket-two-handles"],
+)
+def test_two_volumes_that_are_one_share_are_one_place_to_write(a: Doc, b: Doc) -> None:
+    (ca, mount), (cb, _) = _claim("a"), _claim("b")
+    docs = [
+        _dep("web", ca, mount),
+        _dep("strong", {**cb, "hostPID": True}, mount),
+        *BASE,
+        _pv("p1", "a", a),
+        _pv("p2", "b", b),
+    ]
+    assert _of(_run(docs))["verdict"] == "undetermined"
+
+
+def test_a_statefulsets_claim_resolved_to_its_volume_is_still_its_claim() -> None:
+    sts = _dep("web", None, {"volumeMounts": [{"name": "data", "mountPath": "/d"}]}, kind="StatefulSet")
+    sts["spec"]["volumeClaimTemplates"] = [{"metadata": {"name": "data"}, "spec": {}}]
+    vol, mount = _claim("data-web-0")
+    pvc = {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "data-web-0", "namespace": NS},
+        "spec": {"volumeName": "pv-1"},
+    }
+    docs = [sts, _dep("strong", {**vol, "hostPID": True}, mount), *BASE, pvc, _pv("pv-1", "data-web-0", EFS)]
+    assert _of(_run(docs), "StatefulSet/shop/web")["verdict"] == "undetermined"
+
+
+def test_a_null_ipblock_is_no_ipblock() -> None:
+    peer = {"ipBlock": None, "podSelector": {"matchLabels": {"app": "db"}}}
+    docs = [_dep(), _dep("db", {"hostPID": True}), *BASE, _np([{"to": [peer], "ports": P8080}], "x")]
+    assert _of(_run(docs))["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize(
+    "to",
+    [{"namespaceSelector": {}}, {"podSelector": {"matchLabels": {"app": "db"}}}],
+)
+def test_a_dns_port_does_not_make_any_pod_a_resolver(to: Doc) -> None:
+    rule = {"to": [to], "ports": [{"protocol": "TCP", "port": 53}]}
+    docs = [_dep(), _dep("db", {"hostPID": True}), *BASE, _np([rule], "x")]
+    assert _of(_run(docs))["verdict"] == "undetermined"
+
+
+def test_a_peer_another_kind_of_policy_may_open_is_not_shut_by_networkpolicy_alone() -> None:
+    shut = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "shut", "namespace": NS},
+        "spec": {"podSelector": {"matchLabels": {"app": "db"}}, "policyTypes": ["Ingress"]},
+    }
+    cilium = {"apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy", "metadata": {"name": "c", "namespace": "x"}}
+    docs = [_dep(), _dep("db", {"hostPID": True}), *BASE, TO_DB, shut]
+    assert _of(_run(docs))["verdict"] == "contained"
+    assert _of(_run([*docs, cilium]))["verdict"] == "undetermined"
+
+
+def test_a_replication_controller_is_a_workload_nobody_here_reads() -> None:
+    rc = _dep("old")
+    rc.update({"apiVersion": "v1", "kind": "ReplicationController"})
+    rc["spec"]["template"]["spec"]["hostPID"] = True
+    rc["spec"]["selector"] = {"app": "old"}
+    report = _run([_dep(), *BASE, rc])
+    assert report["verdict"] != "contained"
+    assert any("ReplicationController" in r for r in report["input"]["refused"])
+
+
 @pytest.mark.parametrize("key", ["k8s.v1.cni.cncf.io/networks", "v1.multus-cni.io/default-network"])
 def test_every_multus_annotation_is_read(key: str) -> None:
     dep = _dep()
