@@ -2956,7 +2956,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="the API server's audit log (JSON lines) since the manifests were collected; repeat for each API server. "
-        "A change to what the verdict rests on, or a command run in a pod, takes the verdict away; a log that shows "
+        "A change to what the verdict rests on, a command run in a pod, or a pod's token used from an address that is "
+        "neither the pod's nor its node's (Pods exported with their status), takes the verdict away; a log that shows "
         "nothing never improves it",
     )
     pct.add_argument(

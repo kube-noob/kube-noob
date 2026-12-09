@@ -3374,8 +3374,8 @@ class Toolkit:
                     "it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and "
                     "every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) "
                     "or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the "
-                    "API audit log to learn what changed, and who entered a pod, after the manifests were "
-                    "collected. Secret objects are dropped unread.",
+                    "API audit log to learn what changed, who entered a pod, and where a pod's token was used, "
+                    "after the manifests were collected. Secret objects are dropped unread.",
                     ContainmentIn,
                     self.containment_assess,
                 )
