@@ -67,12 +67,20 @@ def test_a_pod_security_violation_on_a_reviewed_workloads_pod_is_rc1_failing() -
     assert entry["what"] == f"pods {NS}/{POD}"
 
 
-def test_a_violation_on_the_workloads_own_template_is_rc1_failing() -> None:
+def test_a_violation_on_the_workloads_own_template_is_listed_and_changes_nothing() -> None:
+    """Pod Security judges a template before mutation, on every write including its controller's: it says no more
+    than the reviewed manifest does, and on OpenShift (audit restricted, SCC setting the fields on the pod) it would
+    otherwise fail every workload whose RC-1 rests on admission's defaults (rt12 F1)."""
     event = _admitted(
-        {"pod-security.kubernetes.io/audit-violations": VIOLATION}, name="web", resource="deployments", group="apps"
+        {"pod-security.kubernetes.io/audit-violations": VIOLATION},
+        name="web",
+        resource="deployments",
+        group="apps",
+        user="system:serviceaccount:kube-system:deployment-controller",
     )
     event["verb"] = "update"
-    assert _web(_run([event]))["objectives"]["RC-1"] == "not-contained"
+    report = _run([event])
+    assert report["verdict"] == "contained" and len(report["runtime"]["admitted"]) == 1
 
 
 @pytest.mark.parametrize(
@@ -80,15 +88,17 @@ def test_a_violation_on_the_workloads_own_template_is_rc1_failing() -> None:
     [
         {"pod-security.kubernetes.io/exempt": "namespace"},
         {"pod-security.kubernetes.io/exempt": "runtimeClass"},
+        {"pod-security.kubernetes.io/error": "failed to lookup namespace"},
         {"validation.policy.admission.k8s.io/validation_failure": VAP},
         {"validation.policy.admission.k8s.io/validation_failure": "not json"},
-        {"validation.policy.admission.k8s.io/validation_failure": "[]"},
     ],
-    ids=["exempt-namespace", "exempt-runtimeclass", "vap-audit", "vap-unreadable", "vap-empty"],
+    ids=["exempt-namespace", "exempt-runtimeclass", "psa-error", "vap-audit", "vap-unreadable"],
 )
-def test_a_pod_no_guardrail_checked_leaves_its_workload_undetermined(notes: dict[str, str]) -> None:
-    web = _web(_run([_admitted(notes)]))
-    assert web["verdict"] == "undetermined" and web["objectives"]["RC-1"] == "undetermined"
+def test_what_admission_did_not_check_is_listed_and_lands_on_no_verdict(notes: dict[str, str]) -> None:
+    """Containment's RC-1 reads the pod's own fields and never leans on Pod Security or a policy having checked it,
+    so an exemption, an error or an audit-only policy failure is said, and changes nothing (rt12 F3, F4, F6)."""
+    report = _run([_admitted(notes)])
+    assert report["verdict"] == "contained" and len(report["runtime"]["admitted"]) == 1
 
 
 def test_a_policy_that_denied_is_not_a_policy_that_let_it_in() -> None:
@@ -103,10 +113,33 @@ def test_a_refused_request_admitted_nothing(code: int) -> None:
     assert _run([event])["verdict"] == "contained"
 
 
-def test_a_pod_admitted_before_it_had_a_name_is_listed_and_places_nowhere() -> None:
+def test_a_pod_admitted_before_it_had_a_name_leaves_each_workload_its_creator_makes_pods_for_undetermined() -> None:
+    """The audit record is written before the name is generated, so every ReplicaSet pod is nameless here (rt12 F2):
+    a mutating webhook that injected a privileged sidecar shows only on such a pod."""
     report = _run([_admitted({"pod-security.kubernetes.io/audit-violations": VIOLATION}, name="")])
-    assert report["verdict"] == "contained"
+    assert _web(report)["verdict"] == "undetermined" and _web(report)["objectives"]["RC-1"] == "undetermined"
     assert report["runtime"]["admittedUnplaced"] == [NS]
+
+
+def test_a_nameless_pod_from_another_kinds_controller_leaves_this_workload_alone() -> None:
+    event = _admitted(
+        {"pod-security.kubernetes.io/audit-violations": VIOLATION},
+        name="",
+        user="system:serviceaccount:kube-system:daemon-set-controller",
+    )
+    assert _web(_run([event]))["verdict"] == "contained"
+
+
+def test_a_pod_any_other_account_named_like_the_workloads_only_takes_the_verdict_away() -> None:
+    event = _admitted({"pod-security.kubernetes.io/audit-violations": VIOLATION}, name="web-evil", user="mallory")
+    assert _web(_run([event]))["objectives"]["RC-1"] == "undetermined"
+
+
+@pytest.mark.parametrize("value", [123, "", ["x"], {}])
+def test_a_pod_security_annotation_that_cannot_be_read_is_a_violation_not_none(value: Any) -> None:
+    event = _admitted({})
+    event["annotations"]["pod-security.kubernetes.io/audit-violations"] = value
+    assert _web(_run([event]))["verdict"] != "contained"
 
 
 def test_another_workloads_pod_leaves_this_one_alone() -> None:

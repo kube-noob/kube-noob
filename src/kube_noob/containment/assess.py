@@ -447,7 +447,7 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append(
             "  pods admitted with a violation or no check before they had a name, in: "
             + ", ".join(f"'{flat(n)}'" for n in ran["admittedUnplaced"][:10])
-            + " (their workload's own writes say which it was)"
+            + " (each reviewed workload there that the creating controller makes pods for is undetermined)"
         )
     for e in ran["kubelet"][:10]:
         lines.append(f"  on a node: '{flat(e['by'])}' {flat(e['how'])} on node '{flat(e['node'])}' at {flat(e['at'])}")

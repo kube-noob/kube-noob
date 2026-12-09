@@ -345,6 +345,13 @@ def _runtime(ran: object) -> tuple[str, bool]:
         "admitted",
         lambda e: f"{_t(e.get('what'))} <time>{_t(e.get('at'))}</time>: {_t(e.get('how'), 400)}",
     )
+    unplaced = _items(ran.get("admittedUnplaced"))
+    if unplaced:
+        groups.append(
+            "<h3>Pods admitted with a Pod Security violation before they had a name</h3>"
+            f"<p>In the namespaces below. Each reviewed workload there that the creating controller makes pods for "
+            f"is undetermined.</p><ul>{_list(unplaced, 200)}</ul>"
+        )
     group(
         "Changed since the review",
         "changed",
