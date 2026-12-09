@@ -136,9 +136,13 @@ _KUBELET_ENTRY = re.compile(r"^(run|exec|attach|checkpoint)/([^/]+)/([^/]+)(?:/|
 #: an allowlist, because the kubelet's API grows and a reader that names only the dangerous paths passes the new ones.
 _KUBELET_HARMLESS = frozenset({"healthz", "metrics", "stats", "pods", "runningpods", "spec", "logs", "containerLogs"})
 #: The pod `kubectl debug node/<node>` creates: it shares the node's namespaces and mounts its root filesystem.
+<<<<<<< HEAD
 _NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}$")
 #: `oc debug node/<node>`: `<node>-debug-<suffix>` in a temporary `openshift-debug-*` namespace (rt5 F4).
-_OC_DEBUGGER = re.compile(r"^(.+)-debug-[a-z0-9]{5}$")
+_OC_DEBUGGER = re.compile(r"^(.+)-debug-[a-z0-9]{5}\Z")
+=======
+_NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}\Z")
+>>>>>>> feat/containment-running-state-g488
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 _POD_UID = "authentication.kubernetes.io/pod-uid"
