@@ -29,12 +29,13 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import posixpath
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment.model import Edge, Source
@@ -136,6 +137,8 @@ _KUBELET_ENTRY = re.compile(r"^(run|exec|attach|checkpoint)/([^/]+)/([^/]+)(?:/|
 _KUBELET_HARMLESS = frozenset({"healthz", "metrics", "stats", "pods", "runningpods", "spec", "logs", "containerLogs"})
 #: The pod `kubectl debug node/<node>` creates: it shares the node's namespaces and mounts its root filesystem.
 _NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}$")
+#: `oc debug node/<node>`: `<node>-debug-<suffix>` in a temporary `openshift-debug-*` namespace (rt5 F4).
+_OC_DEBUGGER = re.compile(r"^(.+)-debug-[a-z0-9]{5}$")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 _POD_UID = "authentication.kubernetes.io/pod-uid"
@@ -165,6 +168,8 @@ class Event:
     #: The credential that was presented: the authenticating user, its pod and that pod's UID. An impersonated request
     #: acts as somebody else, and is still made with this token, from this address (rt4 F2).
     token: tuple[str, str, str] = ("", "", "")
+    #: Who authenticated, before any impersonation (rt5 F5).
+    authenticated: str = ""
 
     @property
     def dry_run(self) -> bool:
@@ -279,6 +284,7 @@ def _event(body: dict[str, Any]) -> Event:
         request=(_text(body.get("auditID")), _text(body.get("requestReceivedTimestamp"))),
         source=_address(remote),
         token=presented,
+        authenticated=_text(body.get("user", {}).get("username")) if isinstance(body.get("user"), dict) else "",
     )
 
 
@@ -341,7 +347,7 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             if item.get("stage") == "RequestReceived":
                 # Nothing is decided yet, and the same request is logged again when it is -- unless the audit policy
                 # omits later stages. Somebody entering a pod is kept even so; its answer, if logged, refuses it.
-                if _entering(event) is None:
+                if _entering(event) is None and _reached(event) is None and not _minted(event):
                     continue
                 received.append(event)
                 continue
@@ -373,7 +379,29 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
 
 def _after(log: Log, e: Event) -> bool:
     """Not shown to be from before the input was collected: what came before is already in it."""
-    return log.since is None or e.when is None or e.when >= log.since or _entering(e) is not None
+    return (
+        log.since is None
+        or e.when is None
+        or e.when >= log.since
+        or _entering(e) is not None
+        # A kubelet call and a node debugging pod leave nothing in the manifests, and a token minted before the review
+        # is still valid after it (rt5 F3).
+        or _reached(e) is not None
+        or _minted(e)
+    )
+
+
+def _minted(e: Event) -> bool:
+    """A token minted through TokenRequest by anybody but a kubelet. The kubelet asks for its own pods' projected
+    tokens; an impersonated node is not a kubelet (rt5 F5)."""
+    return (
+        not e.group
+        and e.resource == "serviceaccounts"
+        and e.sub == "token"
+        and e.verb == "create"
+        and not e.refused
+        and not (e.user.startswith("system:node:") and e.authenticated == e.user)
+    )
 
 
 def _entering(e: Event) -> tuple[str, str] | None:
@@ -399,7 +427,19 @@ def _kubelet_path(e: Event) -> str:
         if decoded == path:
             break
         path = decoded
-    return re.sub(r"/+", "/", path.partition("?")[0]).strip("/")
+    # The API server joins the path with path.Join, so `pods/../exec` reaches the kubelet's /exec (rt5 F1).
+    return posixpath.normpath("/" + re.sub(r"/+", "/", path.partition("?")[0])).strip("/")
+
+
+def _kubelet_query(e: Event) -> dict[str, list[str]]:
+    return parse_qs(unquote(e.uri.partition("?")[2]))
+
+
+def _node_name(name: str) -> str:
+    """The node a `nodes/<name>/proxy` request reaches: `<name>`, `<name>:<port>` or `<scheme>:<name>:<port>`
+    (SplitSchemeNamePort; rt5 F2)."""
+    parts = name.split(":")
+    return parts[1] if len(parts) == 3 else parts[0]
 
 
 def _how(e: Event) -> str:
@@ -414,6 +454,8 @@ def _how(e: Event) -> str:
 
 def _on_node(w: _Workloads, node: str) -> list[str]:
     """The workloads that run, or may run, on this node: a Pod placed there, and every workload not placed at all."""
+    if node == "*":
+        return [ref for ref, _ in w.sites]
     return [ref for ref, s in w.sites if str(s.spec.get("nodeName") or "") in {"", node}]
 
 
@@ -422,13 +464,19 @@ def _reached(e: Event) -> tuple[str, str] | None:
     namespaces and root filesystem, other than entering one pod (G489)."""
     if not e.group and e.resource == "nodes" and e.sub == "proxy":
         path = _kubelet_path(e)
-        if path.partition("/")[0] in _KUBELET_HARMLESS:
+        word = path.partition("/")[0]
+        # `/logs/?query=` runs the node's log query, a command-injection path on Windows nodes (CVE-2024-9042).
+        queried = word == "logs" and "query" in _kubelet_query(e)
+        if (word in _KUBELET_HARMLESS and not queried) or _entering(e) is not None:
             return None
-        return e.name, f"called the kubelet's /{path[:120]}"
+        return _node_name(e.name), f"called the kubelet's /{path[:120]}"
     if not e.group and e.resource == "pods" and not e.sub and e.verb == "create":
         found = _NODE_DEBUGGER.match(e.name)
         if found:
             return found.group(1), f"started a node debugging pod {e.ns}/{e.name}"
+        if e.ns.startswith("openshift-debug-") and _OC_DEBUGGER.match(e.name):
+            # `oc debug node/<node>` shortens the node's name into the pod's, so it may be any node.
+            return "*", f"started a node debugging pod {e.ns}/{e.name}"
     return None
 
 
@@ -542,10 +590,18 @@ def running(sites: list[tuple[str, _Site]], *, input_digest: str) -> dict[str, l
                 cname = str(c.get("name"))
                 if spec and cname not in named:
                     add(ref, f"running:pod {name} reports container {cname}, which its spec does not name", key)
-                uid = _get(c, "user", "linux", "uid")
-                if isinstance(uid, int) and not isinstance(uid, bool) and uid == 0:
+                user = c.get("user")
+                linux = user.get("linux") if isinstance(user, dict) else None
+                uid = linux.get("uid") if isinstance(linux, dict) else None
+                field = f"status.{key}[].user"
+                if user is None or (isinstance(user, dict) and "linux" not in user):
+                    pass  # not reported, or a Windows container: nothing either way
+                elif not isinstance(uid, int) or isinstance(uid, bool):
+                    # The API writes an integer; a shape nobody reads must not read as not-root (rt5 F5).
+                    add(ref, f"running:container {cname} of pod {name} reports a user kube-noob cannot read", field)
+                elif uid == 0:
                     dst = f"running:container {cname} of pod {name} runs its first process as UID 0"
-                    add(ref, dst, f"status.{key}[].user.linux.uid")
+                    add(ref, dst, f"{field}.linux.uid")
     return out
 
 
@@ -700,15 +756,7 @@ def judge(
             kubelet.append(_entry(e, node=node, how=what))
             for ref in _on_node(w, node):
                 add(ref, ("RC-1",), "can", f"running:{e.user} {what} on node {node} at {e.at}", where)
-        minted = (
-            not e.group
-            and e.resource == "serviceaccounts"
-            and e.sub == "token"
-            and e.verb == "create"
-            and not e.refused
-            and not e.user.startswith("system:node:")
-        )
-        for ref in w.by_account.get((e.ns, e.name), []) if minted else []:
+        for ref in w.by_account.get((e.ns, e.name), []) if _minted(e) else []:
             dst = f"running:a token for serviceaccount {e.ns}/{e.name} was minted for {e.user} at {e.at}"
             add(ref, ("RC-2",), "can", dst, where)
         if inside:

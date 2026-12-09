@@ -117,3 +117,69 @@ def test_the_text_report_names_the_node_and_the_path() -> None:
 
     lines = "\n".join(assess.render_text(_run([_kubelet("debug/pprof/heap"), QUIET])))
     assert "on a node: 'jane' called the kubelet's /debug/pprof/heap on node 'n1'" in lines
+
+
+# -- red team rt5 ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "pods/../exec/shop/web-5d8f-x7k2q/a?command=id",
+        "metrics/../../exec/shop/web-5d8f-x7k2q/a",
+        "logs/%2e%2e/portForward/shop/web-5d8f-x7k2q",
+        "logs/?query=kubelet",
+        "logs/journal?query=x",
+    ],
+)
+def test_a_harmless_word_in_front_of_a_dangerous_path_is_not_harmless(path: str) -> None:
+    """rt5 F1, F6: the API server joins the path with path.Join, so `pods/../exec` reaches the kubelet's /exec; and
+    `/logs/?query=` runs the node's log query (CVE-2024-9042 on Windows nodes). Both read contained, exit 0."""
+    report = _run([_kubelet(path), QUIET])
+    assert report["verdict"] == "undetermined", path
+
+
+def test_the_negative_control_node_logs_without_a_query_stay_quiet() -> None:
+    assert _run([_kubelet("logs/journal"), QUIET])["verdict"] == "contained"
+
+
+@pytest.mark.parametrize("node", ["n2:10250", "https:n2:10250"])
+def test_a_port_or_scheme_in_the_node_name_is_still_that_node(node: str) -> None:
+    """rt5 F2: `nodes/n2:10250/proxy` is node n2's kubelet (SplitSchemeNamePort)."""
+    pod = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "pinned", "namespace": NS},
+        "spec": {**copy.deepcopy(_dep()["spec"]["template"]["spec"]), "nodeName": "n2"},
+    }
+    report = _run([_kubelet("debug/pprof/heap", node=node), QUIET], [pod, *BASE])
+    assert report["verdict"] == "undetermined"
+
+
+def test_a_token_minted_or_a_kubelet_reached_before_the_review_is_not_in_it() -> None:
+    """rt5 F3: a token minted before the manifests were collected stays valid after; a kubelet call left nothing in
+    them either."""
+    early = "2026-12-08T09:59:30Z"
+    assert _run([_token("jane") | {"stageTimestamp": early}, QUIET])["verdict"] == "undetermined"
+    assert _run([_kubelet("debug/pprof/heap", stageTimestamp=early), QUIET])["verdict"] == "undetermined"
+
+
+def test_an_openshift_node_debugging_pod_puts_somebody_on_a_node() -> None:
+    """rt5 F4: `oc debug node/n1` names its pod `<node>-debug-<5>` in a temporary `openshift-debug-*` namespace."""
+    debug = _event("create", "pods", "n1-debug-4x7bz", code=201) | {
+        "objectRef": {"resource": "pods", "namespace": "openshift-debug-8xq2z", "name": "n1-debug-4x7bz"}
+    }
+    assert _web(_run([debug, QUIET]))["objectives"]["RC-1"] == "undetermined"
+
+
+def test_received_only_kubelet_and_token_requests_count() -> None:
+    """rt5 F5: an audit policy that writes only RequestReceived dropped every request that did not enter a pod."""
+    received = {"stage": "RequestReceived", "responseStatus": None}
+    assert _run([_kubelet("debug/pprof/heap", **received), QUIET])["verdict"] == "undetermined"
+    assert _run([_token("jane") | received, QUIET])["verdict"] == "undetermined"
+
+
+def test_a_token_minted_while_acting_as_a_node_is_not_a_kubelet() -> None:
+    """rt5 F5: the exemption read the impersonated user."""
+    acted = _token("jane") | {"impersonatedUser": {"username": "system:node:n9"}}
+    assert _run([acted, QUIET])["verdict"] == "undetermined"

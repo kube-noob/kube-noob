@@ -89,12 +89,23 @@ def test_a_container_observed_running_as_root_refutes_what_the_spec_or_admission
     assert any("UID 0" in r for r in _web(report)["reasons"]), _web(report)["reasons"]
 
 
-@pytest.mark.parametrize("junk", [None, "0", {"linux": "x"}, {"linux": {"uid": "0"}}, {"linux": {"uid": True}}])
-def test_a_status_user_that_is_not_a_number_proves_nothing(junk: Any) -> None:
-    """Only the API's own shape (an integer UID) is read; anything else is not evidence of root."""
+@pytest.mark.parametrize(
+    ("junk", "verdict"),
+    [
+        (None, "contained"),  # not reported
+        ({"windows": {"userName": "ContainerUser"}}, "contained"),
+        ("0", "undetermined"),
+        ({"linux": "x"}, "undetermined"),
+        ({"linux": {"uid": "0"}}, "undetermined"),
+        ({"linux": {"uid": True}}, "undetermined"),
+    ],
+)
+def test_a_status_user_that_is_not_the_apis_shape_is_unread_not_clean(junk: Any, verdict: str) -> None:
+    """Only the API's own shape (an integer UID) is read. A user that is not reported proves nothing; one in a shape
+    nobody reads must not read as not-root (rt5 F5, which inverted this test: it asserted contained for each)."""
     pod = _pod()
     pod["status"]["containerStatuses"][0]["user"] = junk
-    assert _run(pod)["verdict"] == "contained"
+    assert _run(pod)["verdict"] == verdict
 
 
 def test_a_deployment_without_pods_is_not_read_for_running_state() -> None:
@@ -106,3 +117,10 @@ def test_a_deployment_without_pods_is_not_read_for_running_state() -> None:
 def test_the_text_report_says_what_the_running_pod_shows() -> None:
     lines = "\n".join(assess.render_text(_run(_ephemeral(_pod(), "status"))))
     assert "debugger-x7" in lines
+
+
+@pytest.mark.parametrize("uid", ["0", 0.0, None, [0]])
+def test_a_status_uid_that_is_not_an_integer_is_not_evidence_either_way_but_is_unread(uid: Any) -> None:
+    """rt5 F5: the API emits an integer. Anything else is a shape nobody reads, and must not read as not-root."""
+    pod = _pod(user={"linux": {"uid": uid}})
+    assert _run(pod)["verdict"] == "undetermined"
