@@ -372,6 +372,41 @@ def _matters(e: Event) -> bool:
     )
 
 
+#: How deep a managed service's envelope may nest an audit event: a record list, its record, its string payload.
+_MAX_WRAPPING = 4
+
+
+def _unwrapped(body: Any, depth: int = 0) -> list[Any]:
+    """The audit events one parsed line holds (G501). A managed control plane's export wraps each event:
+
+    - an `EventList` (`kubectl get --raw` and some collectors): `items`;
+    - AKS diagnostic settings to a storage account or Event Hub (categories `kube-audit`, `kube-audit-admin`):
+      `records[]`, each with the event as a JSON string in `properties.log`;
+    - EKS control plane logging in CloudWatch Logs: `aws logs filter-log-events` writes `events[]`, each with the event
+      as a JSON string in `message`; a subscription or a log forwarder writes `message` (or `log`) on its own.
+
+    Anything that unwraps to something that is not an event is kept as it is, so the reader counts it unread."""
+    if depth > _MAX_WRAPPING or not isinstance(body, dict) or "auditID" in body:
+        return [body]
+    if body.get("kind") == "EventList":
+        items = body.get("items")
+        return list(items) if isinstance(items, list) else [None]
+    for key in ("records", "events"):
+        if isinstance(body.get(key), list):
+            return [e for item in body[key] for e in _unwrapped(item, depth + 1)]
+    props = body.get("properties")
+    payloads = [props.get("log")] if isinstance(props, dict) else []
+    payloads += [body.get("message"), body.get("log")]
+    for raw in payloads:
+        if isinstance(raw, str) and raw.lstrip().startswith("{"):
+            try:
+                inner = loads_bounded(raw)
+            except (ValueError, RecursionError):
+                return [None]
+            return _unwrapped(inner, depth + 1)
+    return [body]
+
+
 def read(lines: Iterable[str], *, since: str | None = None) -> Log:
     """An audit log, one event per line (or an EventList on one line). ``since`` is when the input was collected."""
     log = Log(since=parse_time(since) if since is not None else None)
@@ -389,8 +424,7 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             body = loads_bounded(text[start:]) if start >= 0 else None
         except (ValueError, RecursionError):
             body = None
-        items = body.get("items") if isinstance(body, dict) and body.get("kind") == "EventList" else [body]
-        for item in items if isinstance(items, list) else [None]:
+        for item in _unwrapped(body):
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
