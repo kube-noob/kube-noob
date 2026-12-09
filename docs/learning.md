@@ -13,7 +13,7 @@ that loop offline:
   comes from.
 - **No cluster, no cloud bill, no network.** It runs on a laptop, in a classroom or on an air-gapped machine.
 
-The curriculum has 6 tracks (Kubernetes, OpenShift, ROSA HCP, Helm, RHACS/StackRox), with 23 lessons, 9 graded
+The curriculum has 6 tracks (Kubernetes, OpenShift, ROSA HCP, Helm, RHACS/StackRox), with 24 lessons, 9 graded
 exercises and 15 quiz questions.
 
 ## Running a class
@@ -214,6 +214,21 @@ binding, no Role or no Secret **stops** at that hop; the sixth, KN-S014, fires o
 was never passed, so its hop needs a ServiceAccount in the input and is `cannot judge` without one. The Secret
 hop is last for that reason: a bundle whose Secrets live in an external store has none, and placed earlier it
 would stop the walk before any RBAC hop was read.
+
+### One pod is a foothold
+
+```
+kube-noob learn mechanism mech-sec-one-pod-is-a-foothold -f ./manifests
+```
+
+Lateral movement, from inside one pod. Four hops a manifest can answer for: no pod here is privileged, shares the
+host's namespaces or mounts its disk (KN-S001, KN-S009, KN-S010); none is handed an API token (KN-S014); no role opens
+another pod (KN-S017); and the namespace has a NetworkPolicy (KN-N001). Two it cannot, so both are **not checked**:
+whether every pod this one may call is contained as well, and whether anybody has been inside since the review.
+`kube-noob posture contain` follows the first pod by pod, and answers the second from the API server's audit log.
+
+Try the second key point yourself on the lesson's own bundle: add `hostPID: true` to `db` and nothing else, and the
+pod whose answer changes is `web`.
 
 ### Each lesson's worked examples
 

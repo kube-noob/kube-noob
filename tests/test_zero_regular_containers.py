@@ -33,6 +33,7 @@ The mechanism walks, each lesson's `complete` example with every workload's `con
 | mech-net-pod-calls-a-service      | complete, 0   | stopped, 5 at workload-selects-its-own-pods; readiness not drawn |
 | mech-cp-a-node-goes-dark          | broken, 1; replicas hop holds | stopped, 5 at more-than-one-replica      |
 | mech-sec-rbac-and-serviceaccounts | complete, 0   | stopped, 5 at no-pod-automounts-a-token                      |
+| mech-sec-one-pod-is-a-foothold    | (new, G481)   | stopped, 5 at the-pod-cannot-take-its-node                   |
 | mech-net-network-policy           | complete, 0   | complete, 0: no hop of it reads a workload kind (see the test) |
 | mech-cp-autoscaling (G435, later) | not written   | stopped, 5 at autoscaler-names-a-target-that-is-here         |
 """
@@ -252,6 +253,7 @@ WALKS: dict[str, tuple[str, tuple[str, ...]]] = {
     "mech-net-pod-calls-a-service": ("workload-selects-its-own-pods", ("pod-reports-ready",)),
     "mech-cp-a-node-goes-dark": ("more-than-one-replica", ("replicas-can-land-apart",)),
     "mech-sec-rbac-and-serviceaccounts": ("no-pod-automounts-a-token", ()),
+    "mech-sec-one-pod-is-a-foothold": ("the-pod-cannot-take-its-node", ("the-pod-carries-no-identity",)),
 }
 
 

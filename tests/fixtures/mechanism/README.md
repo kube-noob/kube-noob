@@ -29,6 +29,13 @@ single file walks to the same answer as its directory (`tests/test_rbac_walk.py`
 Every object in `rbac/complete/` is there because removing it stops the walk: the Secret is empty and still
 needed, since with no Secret in the input KN-S027 abstains and the last observable hop cannot be judged.
 
+## `foothold/` -- the lateral-movement walk (`mech-sec-one-pod-is-a-foothold`, G481)
+
+- `foothold/complete/` — two workloads that mount no token, a narrow Role, and a policy under which `web` may call `db`
+  and cluster DNS. Four observable hops hold, two are not checked. Exit 0.
+- `foothold/broken/` — the same bundle with `hostPID: true` on `db` (KN-S009) and `pods/exec` on the Role (KN-S017).
+  Exit 1.
+
 ## `service/`, `networkpolicy/`, `deploy/`, `autoscaling/` -- one pair per lesson (G420, G421, G422, G435)
 
 - `service/complete/` and `service/broken/` — `mech-net-pod-calls-a-service`. Broken: an Egress policy with no

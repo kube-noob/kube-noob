@@ -198,6 +198,21 @@ LAYOUTS: dict[str, Layout] = {
             "the-api-server-authorizes-the-request": Spot((40.0, 66.0), "api", "API server"),
         },
     ),
+    "mech-sec-one-pod-is-a-foothold": Layout(
+        floor=_PLATE,
+        origin=Spot(_EDGE_FRONT, "browser", "Somebody inside"),
+        scenery=(Spot(_NODES[1], "node", "worker node", slots=("v1", "other", "v1")),),
+        steps={
+            "the-pod-cannot-take-its-node": Spot(_WORKLOAD),
+            "the-pod-carries-no-identity": Spot((0.0, 42.0)),
+            "no-role-opens-another-pod": Spot(_POLICY),
+            "the-network-is-not-flat": Spot((0.0, -66.0)),
+            "the-pods-it-may-call-are-contained-too": Spot(
+                _NODES[0], "node", "The pods beside it", slots=("other", "v1")
+            ),
+            "nobody-has-been-inside-since": Spot((40.0, 66.0), "api", "Audit log"),
+        },
+    ),
     "mech-net-network-policy": Layout(
         floor=_PLATE,
         origin=Spot(_TRAFFIC_NEAR, "rack", "Sending pod", word="SRC"),

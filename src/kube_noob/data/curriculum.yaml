@@ -551,6 +551,78 @@ tracks:
               built-in and aggregated ClusterRoles, bindings made in other namespaces, webhook and node
               authorizers. That is cluster state and no manifest here records it, so kube-noob does not check it
               and does not count it as passed.
+      - id: mech-sec-one-pod-is-a-foothold
+        title: One pod is a foothold
+        layer: security
+        docs: [k8s-rbac]
+        examples: [mechanism/foothold/complete, mechanism/foothold/broken]
+        objectives:
+          - Assume somebody is already running code in one of your pods, and follow where they can go next
+          - See which of those steps a manifest closes, and which need the pods beside it or a record of what happened
+        keyPoints:
+          - Lateral movement is four questions about one pod. Can it take its node, does it carry an identity, can it
+            enter another running pod, and which pods may it open a connection to.
+          - A pod is only as contained as the pods it may call. Change one field of the database and the web pod's
+            answer changes, without a character of the web pod's manifest moving.
+          - A review is about the files it read. What somebody does to a running pod afterwards is in the API
+            server's audit log, and a log that shows nothing is not evidence that nothing happened.
+        steps:
+          - id: the-pod-cannot-take-its-node
+            title: No pod spec here is privileged, shares the host's namespaces or mounts its disk
+            # Measured (G481): KN-S001, KN-S009 and KN-S010 abstain with no pod spec, and with a pod spec that has
+            # no containers, so either stops the walk here.
+            needs: []
+            reads: [Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
+            holds: >-
+              no container here is privileged, no pod shares the host's network, process or IPC namespace, and none
+              mounts a hostPath. From the node, every other pod on it is in reach, so this is asked first. KN-S001,
+              KN-S009 and KN-S010 do not read a kernel or container-runtime vulnerability, which needs no field
+            rules: [KN-S001, KN-S009, KN-S010]
+          - id: the-pod-carries-no-identity
+            title: A ServiceAccount is here, and no pod spec leaves the automatic token mount on
+            # Measured (G401): needs the ServiceAccount, because without one KN-S014 fires on an account nobody
+            # passed, which may be the one that opts out.
+            needs: [ServiceAccount]
+            reads: [ServiceAccount, Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
+            holds: >-
+              no pod here is handed an API token automatically, so code running in one has no name at the API
+              server. KN-S014 does not read a token mounted on purpose, a Secret that holds one, or a cloud role
+              the ServiceAccount is bound to
+            rules: [KN-S014]
+          - id: no-role-opens-another-pod
+            title: No Role or ClusterRole here carries a grant KN-S017 lists as a way into other pods
+            # Measured (G401, again for G481): abstains with no Role or ClusterRole, so a bundle with none stops
+            # here instead of passing.
+            needs: [Role, ClusterRole]
+            holds: >-
+              no role in this input runs commands in pods, adds containers to them, or changes the workloads that
+              make them. Every role here is read, bound or not; one a binding names that is not in this input was
+              not read, and neither is a custom resource a controller would act on for whoever writes it
+            rules: [KN-S017]
+          - id: the-network-is-not-flat
+            title: The namespace has a NetworkPolicy
+            # Measured (G421): KN-N001 FIRES on a namespace with none and abstains on a fragment.
+            needs: []
+            reads: [NetworkPolicy]
+            holds: >-
+              the namespace has at least one NetworkPolicy; with none, every pod may open a connection to every
+              other. KN-N001 does not read which pods a policy selects or where it lets them go, which is the next
+              hop
+            rules: [KN-N001]
+          - id: the-pods-it-may-call-are-contained-too
+            title: Every pod this one may call is contained as well
+            observable: false
+            holds: >-
+              no single rule can answer this: it joins each egress rule to the pods it selects, and each of those to
+              its own paths out. kube-noob posture contain follows it, pod by pod; this walk does not check it and
+              does not count it as passed.
+          - id: nobody-has-been-inside-since
+            title: Nobody has entered or changed the pod since it was reviewed
+            observable: false
+            holds: >-
+              a command run in a pod, a debugging container added to it and a policy deleted an hour after the review
+              are in no manifest. The API server's audit log records them, and kube-noob posture contain reads it
+              with --audit-log; this walk does not check it and does not count it as passed.
   - id: kubernetes
     title: Kubernetes foundations
     summary: Workloads, services, storage, security context, probes, resources, RBAC, NetworkPolicy, debugging.

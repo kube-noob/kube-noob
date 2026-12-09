@@ -38,6 +38,7 @@ FIXTURES = ROOT / "tests" / "fixtures" / "mechanism"
 REQUEST = "mech-net-request-to-pod"
 SERVICE = "mech-net-pod-calls-a-service"
 RBAC = "mech-sec-rbac-and-serviceaccounts"
+FOOTHOLD = "mech-sec-one-pod-is-a-foothold"
 NODE_DARK = "mech-cp-a-node-goes-dark"
 NETPOL = "mech-net-network-policy"
 DEPLOY = "mech-cp-deploy-an-app"
@@ -52,6 +53,8 @@ CASES = [
     (SERVICE, FIXTURES / "service" / "broken"),
     (RBAC, FIXTURES / "rbac" / "complete"),
     (RBAC, FIXTURES / "rbac" / "broken"),
+    (FOOTHOLD, FIXTURES / "foothold" / "complete"),
+    (FOOTHOLD, FIXTURES / "foothold" / "broken"),
     (NODE_DARK, FIXTURES / "complete"),
     (NETPOL, FIXTURES / "networkpolicy" / "complete"),
     (NETPOL, FIXTURES / "networkpolicy" / "broken"),
