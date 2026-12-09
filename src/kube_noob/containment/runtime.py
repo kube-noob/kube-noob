@@ -434,7 +434,7 @@ def _entering(e: Event) -> tuple[str, str] | None:
 
 def _kubelet_path(e: Event) -> str:
     """The kubelet path a `nodes/proxy` request named: after `/proxy/`, decoded, slashes collapsed, no query."""
-    found = re.match(r"^/api/v1/nodes/[^/]+/proxy(/.*)?$", e.uri.partition("?")[0])
+    found = re.match(r"^/api/v1/nodes/[^/]+/proxy(/.*)?\Z", e.uri.partition("?")[0])
     path = (found.group(1) or "") if found else ""
     for _ in range(3):  # a path encoded twice is still that path
         decoded = unquote(path)
