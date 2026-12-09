@@ -858,7 +858,10 @@ def test_the_documented_escalation_rights_are_ranked() -> None:
             [{"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"]}],
             "Role",
         ),
-        "exec into pods": ([{"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["get"]}], "Role"),
+        "exec into pods": ([{"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create"]}], "Role"),
+        # G484: `get` alone is named as what it is, a WebSocket upgrade that opens a shell before Kubernetes 1.35.
+        ap.EXEC_BY_GET: ([{"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["get"]}], "Role"),
+        ap.RELAY: ([{"apiGroups": [""], "resources": ["services/proxy"], "verbs": ["get"]}], "Role"),
         "add containers to running pods (pods/ephemeralcontainers)": (
             [{"apiGroups": [""], "resources": ["pods/ephemeralcontainers"], "verbs": ["patch"]}],
             "Role",
@@ -1288,10 +1291,11 @@ def test_subresource_wildcards_match_as_the_api_server_matches_them() -> None:
     rule's resource by `*`, by the exact name, or by `*/<subresource>` (ResourceMatches, v1.34.0)."""
     star = [{"apiGroups": [""], "resources": ["*/proxy", "*/exec", "*/attach", "*/portforward"], "verbs": ["get"]}]
     graph = _reach([*_web(), *_bound(star, kind="ClusterRole")], "deployment/web", "shop", whole_bundle=True)
-    assert {"exec into pods", "kubelet API through nodes/proxy"} <= _caps(graph)
-    assert _leg(graph, "rbac")["status"] == "not determined" and graph["complete"] is False
-    reason = next(r for r in _undetermined(graph) if "not classify" in r)
-    assert "*/portforward" in reason and "*/proxy" in reason
+    # G484, G485: every core subresource these match is now ranked -- `get` on exec as the WebSocket upgrade it is,
+    # and the proxies and port-forward as a relay past NetworkPolicy -- so the wildcard reads as those, not as
+    # something nobody classified.
+    assert {ap.EXEC_BY_GET, "kubelet API through nodes/proxy", ap.RELAY} <= _caps(graph)
+    assert _leg(graph, "rbac")["status"] != "not determined"
     for resource in ("pods/proxy", "services/proxy", "pods/portforward"):
         one = _reach(
             [*_web(), *_bound([{"apiGroups": [""], "resources": [resource], "verbs": ["get"]}])],
@@ -1299,7 +1303,11 @@ def test_subresource_wildcards_match_as_the_api_server_matches_them() -> None:
             "shop",
             whole_bundle=True,
         )
-        assert _leg(one, "rbac")["status"] == "not determined", resource
+        assert ap.RELAY in _caps(one), resource
+    # A wildcard over a group whose subresources nobody ranked still reads as not classified.
+    other = [{"apiGroups": ["example.io"], "resources": ["*/proxy"], "verbs": ["get"]}]
+    unknown = _reach([*_web(), *_bound(other, kind="ClusterRole")], "deployment/web", "shop", whole_bundle=True)
+    assert _leg(unknown, "rbac")["status"] == "not determined" and unknown["complete"] is False
     # Neighbour: `*/status` also matches certificatesigningrequests/status, which issues a certificate.
     status = _reach(
         [*_web(), *_bound([{"apiGroups": ["*"], "resources": ["*/status"], "verbs": ["update"]}], kind="ClusterRole")],
@@ -1310,7 +1318,7 @@ def test_subresource_wildcards_match_as_the_api_server_matches_them() -> None:
     assert _leg(status, "rbac")["status"] == "not determined"
     # The scan reads the same primitive.
     scan = ap.scan(ap.Inventory.from_documents([*_web(), *_bound(star, kind="ClusterRole"), _svc(kind="LoadBalancer")]))
-    assert {"exec into pods", "kubelet API through nodes/proxy"} <= {
+    assert {ap.EXEC_BY_GET, "kubelet API through nodes/proxy"} <= {
         p["blastRadius"]["capability"] for p in scan["paths"]
     }
 

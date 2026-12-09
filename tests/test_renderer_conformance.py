@@ -1107,6 +1107,13 @@ ADAPTERS: dict[str, Adapter] = {
         _posture_carries,
         _posture_clean,
     ),
+    "mcp.containment_assess": Adapter(
+        "a model telling the user whether a workload is contained",
+        "manifests",
+        lambda b: dict(Toolkit(b.settings).containment_assess(tk.ContainmentIn(manifests=b.manifests))),
+        lambda out: bool(out["input"]["refused"] or out["input"]["notRead"]),
+        lambda out: out["verdict"] == "contained",
+    ),
     "mcp.threat_model": Adapter(
         "a model reporting the attack paths it found",
         "manifests",

@@ -343,6 +343,62 @@ def test_many_events_for_many_workloads_finish(tmp_path: Path) -> None:
     assert elapsed < 60, elapsed
 
 
+def test_an_exec_logged_only_when_it_was_received_still_counts() -> None:
+    """An audit policy may omit the later stages. A request received and never answered in the log is not refused."""
+    received = {**EXEC, "stage": "RequestReceived", "responseStatus": None}
+    assert _run([received, QUIET])["verdict"] == "undetermined"
+    refused = {**EXEC, "auditID": "z", "responseStatus": {"code": 403}}
+    assert _run([{**received, "auditID": "z"}, refused, QUIET])["verdict"] == "contained"
+
+
+def _received(audit_id: str, at: str, **over: Any) -> Doc:
+    """One exec request as the API server logs it at each stage: every stage carries the time it was received."""
+    return {**EXEC, "auditID": audit_id, "requestReceivedTimestamp": at, "stageTimestamp": at, **over}
+
+
+def test_a_refusal_of_another_request_does_not_erase_an_exec_into_the_pod() -> None:
+    """rt3 F1: a received-only exec was dropped when ANY refused event named the same pod and user -- a 400 for a
+    container that does not exist, earlier or later, under another audit ID -- and the review read contained, exit 0.
+    A request is matched to its own answer: the same audit ID, received at the same time."""
+    session = _received("a2", "2026-12-08T10:05:00.000001Z", stage="RequestReceived", responseStatus=None)
+    for refusal in (
+        _received("a1", "2026-12-08T10:01:00.000001Z", responseStatus={"code": 400}),
+        _received("a3", "2026-12-08T10:09:00.000001Z", responseStatus={"code": 403}),
+        # A client chooses its own audit ID: the same ID on another request is still another request.
+        _received("a2", "2026-12-08T10:09:00.000001Z", responseStatus={"code": 403}),
+    ):
+        assert _run([refusal, session, QUIET])["verdict"] == "undetermined", refusal
+    # The negative control: the request's own answer, a refusal, means it did not happen.
+    own = _received("a2", "2026-12-08T10:05:00.000001Z", responseStatus={"code": 403})
+    own["stageTimestamp"] = "2026-12-08T10:05:00.000900Z"
+    assert _run([session, own, QUIET])["verdict"] == "contained"
+
+
+def test_a_delete_of_many_pods_adds_no_workload() -> None:
+    """rt3 F3: `deletecollection` removes workloads, as `delete` does; neither shows one the input lacks."""
+    report = _run([_event("deletecollection", "pods", user="bob"), QUIET])
+    assert _web(report)["objectives"]["RC-4"] != "undetermined"
+
+
+def test_an_exec_kept_from_its_received_stage_is_inside_the_span_the_log_covers() -> None:
+    """rt3 F4: the log's span ignored the exec it kept, and said it ended before the input was collected."""
+    log = runtime.read(
+        [
+            json.dumps(OPENING),
+            json.dumps(_received("a2", "2026-12-08T10:05:00Z", stage="RequestReceived", responseStatus=None)),
+        ],
+        since=T0,
+    )
+    assert log.last is not None and log.last.isoformat().startswith("2026-12-08T10:05")
+    assert not any("ends before" in r for r in log.reasons)
+
+
+def test_a_workload_changed_in_a_reviewed_namespace_that_the_input_does_not_hold() -> None:
+    """The review claimed it held every workload; the log shows one it did not."""
+    report = _run([_event("patch", "deployments", "somebody-else", "apps"), QUIET])
+    assert _web(report)["objectives"]["RC-4"] == "undetermined"
+
+
 # -- the log against an accepted assumption ---------------------------------------------------------------------------
 
 HELD = [_dep("web", {"automountServiceAccountToken": True}), *BASE]

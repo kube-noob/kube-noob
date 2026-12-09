@@ -460,8 +460,15 @@ def _network(c: _Cluster, i: int, digest: str, out: Sideways) -> None:
                         out.peers.append(Peer(c.refs[j], "may open a connection", at))
 
 
-def read(docs: list[Any], *, input_digest: str, cni: str | None = None) -> dict[str, Sideways]:
-    """What every pod spec `attack_paths` reads can reach beside it, keyed like the other readers."""
+def read(
+    docs: list[Any],
+    *,
+    input_digest: str,
+    cni: str | None = None,
+    relays: dict[str, list[tuple[str, str]]] | None = None,
+) -> dict[str, Sideways]:
+    """What every pod spec `attack_paths` reads can reach beside it, keyed like the other readers. ``relays``: per
+    workload, (scope, where) of each right its token holds to reach pods through the API server (G485)."""
     data = [d for d in docs if isinstance(d, dict)]
     c = _Cluster(data, cni)
     claims = [_claims(site, c.where[n][0], c.storage) for n, site in enumerate(c.sites)]
@@ -489,6 +496,14 @@ def read(docs: list[Any], *, input_digest: str, cni: str | None = None) -> dict[
             for j, theirs in enumerate(claims):
                 if j != i and any(_same_volume(volume, v) for v, *_ in theirs):
                     side.peers.append(Peer(c.refs[j], f"may write claim {claim}, which it mounts", at))
+        for scope, at in (relays or {}).get(ref, []):
+            me = f"workload:{ref}"
+            what = f"network:pods in {scope} outside this input, through the API server"
+            side.edges.append(_edge(me, input_digest, what, "absent", at, (WORKLOADS_COMPLETE,)))
+            ns = scope.removeprefix("namespace ")
+            for j, (where, _labels) in enumerate(c.where):
+                if j != i and (scope == "cluster" or where == ns):
+                    side.peers.append(Peer(c.refs[j], "may reach it through the API server (proxy, port-forward)", at))
         side.peers = sorted(set(side.peers), key=lambda p: (p.ref, p.how, p.at))
     return out
 

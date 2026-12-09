@@ -145,6 +145,9 @@ class Event:
     reason: str
     pod: str
     uri: str = ""
+    #: Which request this is: its audit ID (which a client may choose) and when the API server received it (which it
+    #: may not). Every stage of one request carries both; a RequestReceived event is matched to its answer by them.
+    request: tuple[str, str] = ("", "")
 
     @property
     def dry_run(self) -> bool:
@@ -244,6 +247,7 @@ def _event(body: dict[str, Any]) -> Event:
         reason=_text(reason),
         pod=_text(pods[0]) if isinstance(pods, list) and pods else "",
         uri=_text(body.get("requestURI")),
+        request=(_text(body.get("auditID")), _text(body.get("requestReceivedTimestamp"))),
     )
 
 
@@ -261,6 +265,7 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
     log = Log(since=parse_time(since) if since is not None else None)
     digest = hashlib.sha256()
     seen: set[str] = set()
+    received: list[Event] = []
     for line in lines:
         text = line.strip()
         digest.update(text.encode("utf-8", "replace") + b"\n")
@@ -277,9 +282,14 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
-            if item.get("stage") == "RequestReceived":
-                continue  # nothing has been decided yet; the same request is logged again when it is
             event = _event(item)
+            if item.get("stage") == "RequestReceived":
+                # Nothing is decided yet, and the same request is logged again when it is -- unless the audit policy
+                # omits later stages. Somebody entering a pod is kept even so; its answer, if logged, refuses it.
+                if _entering(event) is None:
+                    continue
+                received.append(event)
+                continue
             if event.when is not None:
                 log.first = event.when if log.first is None else min(log.first, event.when)
                 log.last = event.when if log.last is None else max(log.last, event.when)
@@ -291,6 +301,17 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
                 log.total += 1
             if _matters(event) and not event.dry_run:
                 log.events.append(event)
+    # A request is matched to its own answer, never to another request on the same pod by the same user: any refused
+    # request (a 400 for a container that does not exist, earlier or later) used to erase a live session (rt3 F1).
+    answered = {(e.request, e.what, e.user) for e in log.events}
+    for e in received:
+        # Received and answered later: the answer, kept or refused, is in the log already.
+        if (e.request, e.what, e.user) not in answered:
+            log.events.append(e)
+            log.total += 1
+            if e.when is not None:
+                log.first = e.when if log.first is None else min(log.first, e.when)
+                log.last = e.when if log.last is None else max(log.last, e.when)
     log.digest = digest.hexdigest()
     return log
 
@@ -372,8 +393,12 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
         mine = [ref for ref, s in w.sites if (s.obj.get("kind"), _ns(s.obj), _name(s.obj)) == (kind, e.ns, e.name)]
         if mine:
             return dict.fromkeys(mine, ("RC-1", "RC-2", "RC-3", "RC-4"))
-    # A workload the review never saw: the input is no longer all the cluster has.
-    return dict.fromkeys(everyone, ("RC-4",)) if e.verb == "create" and e.ns in w.namespaces else {}
+    # A workload the review never saw, created or changed in a namespace it read: the input was not all there was.
+    return (
+        dict.fromkeys(everyone, ("RC-4",))
+        if e.verb not in {"delete", "deletecollection"} and e.ns in w.namespaces
+        else {}
+    )
 
 
 #: Labels that name the version of a template a pod was made from.

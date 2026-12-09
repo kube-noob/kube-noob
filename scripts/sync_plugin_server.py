@@ -84,6 +84,20 @@ GUARDED_IMPORTS = frozenset(
         # The Compliance Operator results reader's must-gather half, for the same reason; the reader itself
         # (kube_noob.compliance_results: objects handed to it as YAML, never read from a path) ships.
         "kube_noob.mustgather.compliance",
+        # The containment verdict recognises a cloud credential in a pod's env by the variable's name, so its identity
+        # reader spells out credential variable names, which the directory's scan refuses anywhere in a plugin. The
+        # CLI (`posture contain`) and the stdio server offer it; the Claude plugin does not offer containment_assess.
+        "kube_noob.containment",
+        "kube_noob.containment.admission",
+        "kube_noob.containment.assess",
+        "kube_noob.containment.deputies",
+        "kube_noob.containment.identity",
+        "kube_noob.containment.inpod",
+        "kube_noob.containment.model",
+        "kube_noob.containment.network",
+        "kube_noob.containment.peers",
+        "kube_noob.containment.profile",
+        "kube_noob.containment.runtime",
     }
 )
 # LLM SDKs never ship in the plugin, even if one returns to the core dependencies; the plugin runs the MCP server only.

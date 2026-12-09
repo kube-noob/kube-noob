@@ -693,6 +693,36 @@ class NamespaceCheckIn(_In):
     namespace: str = Field(..., max_length=63, pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 
+class ContainmentIn(_In):
+    # The report carries the digest of the manifests it read; stripped, it would not be the digest `posture contain`
+    # prints for the same file, and a receipt bound to one would not match the other (rt3 F2).
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False, populate_by_name=True)
+
+    manifests: Annotated[str, Sized("manifests")] = Field(
+        ...,
+        min_length=1,
+        description="The workloads, their ServiceAccounts, RBAC, NetworkPolicies and, ideally, a cluster export's "
+        "Nodes and the kubernetes Endpoints (YAML). Secret objects are dropped unread.",
+    )
+    profile: str | None = Field(
+        None,
+        max_length=200_000,
+        description="A ContainmentProfile (YAML or JSON) naming the assumptions you accept and what is inside the "
+        "boundary. Without one no assumption is accepted, and almost every workload is undetermined.",
+    )
+    audit_log: Annotated[str, Sized("audit_log")] | None = Field(
+        None,
+        description="The API server's audit log (JSON lines) since the manifests were collected. It can only take "
+        "a verdict away: a log that shows nothing is not evidence that nothing happened.",
+    )
+    collected_at: str | None = Field(
+        None,
+        max_length=40,
+        description="When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in "
+        "them. Only with audit_log.",
+    )
+
+
 class PostureScanIn(_In):
     manifests: Annotated[str, Sized("manifests")] = Field(
         ...,
@@ -2083,6 +2113,17 @@ class Toolkit:
         self._observe([f"policy-migrate:{v}" for v, n in out["summary"]["verdicts"].items() if n])
         return out
 
+    def containment_assess(self, p: ContainmentIn) -> dict[str, Any]:
+        from kube_noob.containment import assess, profile, runtime
+
+        if p.collected_at and p.audit_log is None:
+            raise ConfigError("collected_at says when the manifests were collected, for audit_log to count from")
+        prof = profile.load(p.profile) if p.profile else profile.Profile()
+        log = runtime.read(p.audit_log.splitlines(), since=p.collected_at) if p.audit_log is not None else None
+        out = assess.assess_text(p.manifests, prof, log=log)
+        self._observe([f"contain:{out['verdict']}"])
+        return out
+
     def posture_scan(self, p: PostureScanIn) -> dict[str, Any]:
         from kube_noob import attack_paths
 
@@ -3323,6 +3364,22 @@ class Toolkit:
                     open_world=True,
                 ),
             ]
+        if _has_module("kube_noob.containment.assess"):  # not in the Claude plugin: it names credential variables
+            s.append(
+                ToolSpec(
+                    "containment_assess",
+                    "Is each workload contained?",
+                    "For each workload: is there ANY path out of it -- to its node, to another identity through "
+                    "its token, to the network, to a pod that is not contained, through a controller that acts for "
+                    "it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and "
+                    "every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) "
+                    "or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the "
+                    "API audit log to learn what changed, and who entered a pod, after the manifests were "
+                    "collected. Secret objects are dropped unread.",
+                    ContainmentIn,
+                    self.containment_assess,
+                )
+            )
         if _has_module("kube_noob.code.ship"):  # not in the Claude plugin: it follows code into Containerfiles
             s.append(
                 ToolSpec(
