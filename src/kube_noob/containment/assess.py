@@ -22,7 +22,7 @@ import hashlib
 from typing import Any
 
 from kube_noob import attack_paths as ap
-from kube_noob.containment import admission, identity, inpod, network, peers
+from kube_noob.containment import admission, identity, inpod, network, peers, runtime
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
 
@@ -111,8 +111,11 @@ def _associated(data: list[dict[str, Any]]) -> frozenset[tuple[str, str]]:
     return frozenset(out)
 
 
-def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> dict[str, Any]:
-    """The containment report for parsed documents (dicts; anything else is ignored as the readers ignore it)."""
+def assess_documents(
+    docs: list[Any], prof: Profile, *, input_digest: str, log: runtime.Log | None = None
+) -> dict[str, Any]:
+    """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
+    the API audit log since the input was collected, which can only take a verdict away."""
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
     readers = (
@@ -143,6 +146,19 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
             objs.setdefault(oid, ([], []))[1].extend(why)
         if ref in sideways:
             objs.setdefault("RC-4", ([], []))[0].extend(sideways[ref].edges)
+    ran: dict[str, Any] | None = None
+    if log is not None:
+        sites = ap._sites(inv, owned=True)
+        none_held = {
+            ref
+            for ref, objs in merged.items()
+            if any(e.dst == "serviceaccount-token:any" for e in objs.get("RC-2", ([], []))[0])
+        }
+        pairs = list(zip(network._refs(sites), sites, strict=True))
+        seen_edges, ran = runtime.judge(log, pairs, inv, none_held, input_digest=log.digest)
+        for ref, by_objective in seen_edges.items():
+            for oid, found in by_objective.items():
+                merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
     # A pod's own verdict first, then the pods beside it: one that can act on a pod that is not contained is not.
     alone = {
         ref: decide([ObjectiveResult(o, tuple(e), tuple(u)) for o, (e, u) in objs.items()], accepted=prof.closes).state
@@ -181,7 +197,7 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
         )
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
     states = [w["verdict"] for w in workloads]
-    if not workloads or refused or not_read:
+    if not workloads or refused or not_read or (ran is not None and ran["reasons"]):
         states.append("undetermined")
     state = worst(states)
     return {
@@ -198,19 +214,45 @@ def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> di
         },
         "inputDigest": input_digest,
         "input": {"refused": refused[:LEDGER_CAP], "notRead": not_read[:LEDGER_CAP], "workloads": len(workloads)},
+        "runtime": ran,
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
         "workloads": workloads,
     }
 
 
-def assess_text(text: str, prof: Profile) -> dict[str, Any]:
+def assess_text(text: str, prof: Profile, *, log: runtime.Log | None = None) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
 
     docs = load_documents(text)
     ap.refuse_if_no_objects(docs)
     digest = hashlib.sha256(text.encode()).hexdigest()
-    return assess_documents([d.data for d in docs], prof, input_digest=digest)
+    return assess_documents([d.data for d in docs], prof, input_digest=digest, log=log)
+
+
+def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
+    from kube_noob.blast_radius import flat
+
+    if ran is None:
+        return []
+    window = f" from {ran['from']} to {ran['to']}" if ran["from"] else ""
+    lines = [f"audit log: {ran['events']} event(s){window}; {ran['note']}"]
+    lines += [f"audit log: {reason}" for reason in ran["reasons"]]
+    for e in ran["entered"][:10]:
+        lines.append(f"  while it ran: '{flat(e['by'])}' {e['how']}: pod '{flat(e['pod'])}' at {flat(e['at'])}")
+    for e in ran["changed"][:10]:
+        lines.append(
+            f"  changed since: '{flat(e['what'])}' ({flat(e['verb'])} by '{flat(e['by'])}' at {flat(e['at'])})"
+        )
+    more = max(0, len(ran["entered"]) - 10) + max(0, len(ran["changed"]) - 10)
+    more += int(ran["enteredWithheld"]) + int(ran["changedWithheld"])
+    if more:
+        lines.append(f"  and {more} more; --format json lists them")
+    if ran["unmatched"]:
+        lines.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in ran["unmatched"][:10]))
+    if ran["refused"]:
+        lines.append(f"  refused: {ran['refused']} attempt(s) the API server denied")
+    return lines
 
 
 def render_text(report: dict[str, Any]) -> list[str]:
@@ -229,6 +271,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
     inp = report["input"]
     if inp["refused"] or inp["notRead"]:
         lines.append(f"input: {len(inp['refused'])} object(s) refused, {len(inp['notRead'])} not read")
+    lines += _runtime_lines(report["runtime"])
     for w in report["workloads"]:
         lines.append("")
         objectives = ", ".join(f"{k} {v}" for k, v in w["objectives"].items())

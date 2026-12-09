@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -2949,6 +2950,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="a ContainmentProfile (YAML or JSON) naming the assumptions you accept; without one, none are",
     )
+    pct.add_argument(
+        "--audit-log",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the API server's audit log (JSON lines) since the manifests were collected; repeat for each API server. "
+        "A change to what the verdict rests on, or a command run in a pod, takes the verdict away; a log that shows "
+        "nothing never improves it",
+    )
+    pct.add_argument(
+        "--collected-at",
+        default=None,
+        metavar="TIME",
+        help="when the manifests were collected (2026-12-08T10:00:00Z): audit events before it are already in them. "
+        "Without it every event counts",
+    )
 
     prc = posub.add_parser(
         "reach",
@@ -5068,7 +5085,7 @@ def _posture_reach(a: argparse.Namespace, s: Settings, fmt: str) -> int:
 
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import attack_paths as ap
-    from kube_noob.containment import assess, profile
+    from kube_noob.containment import assess, profile, runtime
 
     if not a.file:
         raise ConfigError("pass the manifests with -f (repeat for several)")
@@ -5079,9 +5096,16 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
     prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+    if a.collected_at and not a.audit_log:
+        raise ConfigError("--collected-at says when the manifests were collected, for --audit-log to count from")
+    log = None
+    if a.audit_log:
+        with contextlib.ExitStack() as files:
+            opened = [files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.audit_log]
+            log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
-        report = assess.assess_text("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof)
+        report = assess.assess_text("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof, log=log)
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     if a.format == "text":
