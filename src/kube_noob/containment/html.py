@@ -233,9 +233,15 @@ def _ledger(value: object) -> str:
             rows = []
             for item in items:
                 if isinstance(item, dict):
+                    closes = item.get("closes")
+                    also = (
+                        f' <span class="closes">closes {_t(closes, 6)} of these paths</span>'
+                        if isinstance(closes, int) and not isinstance(closes, bool) and closes > 1
+                        else ""
+                    )
                     rows.append(
                         f'<li><span class="path">{_t(item.get("path"), 400)}</span>'
-                        f"<code>{_t(item.get('field'), 200)}</code></li>"
+                        f"<code>{_t(item.get('field'), 200)}</code>{also}</li>"
                     )
                 else:
                     rows.append(f"<li><code>{_t(item, 200)}</code></li>")
