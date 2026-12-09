@@ -1,0 +1,173 @@
+"""The containment verdict compiled to tripwires the operator's own sensor runs (G494).
+
+A verdict that reads contained rests on assumptions the profile accepted. Some of them a syscall inside the pod can
+refute: a connection to the cloud metadata endpoint means the CNI did not enforce the policy that should have stopped
+it; a process running as UID 0 means admission did not set the restricted defaults; a read of the ServiceAccount token
+in a pod whose spec turns the mount off means the pod holds a token the review said it did not. `posture tripwires`
+writes one Falco rule per such assumption, per workload the verdict did not already find open, and names every other
+accepted assumption with the reason it compiles to nothing.
+
+The operator deploys the rules to their own Falco. When one fires, the alert -- a rule named `PREFIX` + guard +
+workload, at priority Warning -- is read back by `posture contain --sensor-events` (G493) to the workload and the
+assumption it refutes. kube-noob runs nothing: it writes text.
+
+What holds it up:
+
+- An unfired tripwire proves nothing, and the file says so in its first lines. Silence never enters a verdict.
+- No rule blocks, kills or acts; every rule warns.
+- A name from the input is written into a condition only when it is a plain Kubernetes name; anything else is named
+  as not compiled, so no input can change what a rule matches.
+- The same input gives the same bytes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+from kube_noob import attack_paths as ap
+from kube_noob.containment import assess, network, profile
+
+SCHEMA = "kube-noob/tripwires v1"
+PREFIX = "kube-noob tripwire: "
+CNI = "cni-enforces-networkpolicy"
+ADMISSION = "admission-sets-restricted-defaults"
+NO_TOKEN = "no-token"  # noqa: S105 - the name of a guard, not a credential
+_NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
+METADATA = ("169.254.169.254", "fd00:ec2::254", "100.100.100.200")
+TOKEN_DIRS = ("/var/run/secrets/kubernetes.io/serviceaccount/", "/run/secrets/kubernetes.io/serviceaccount/")
+HEADER = (
+    "# kube-noob tripwires: Falco rules compiled from a containment verdict.\n"
+    "# An unfired tripwire proves nothing: it is one more place an assumption could fail and be seen.\n"
+    "# Each rule warns and never blocks. When one fires, give Falco's JSON output to\n"
+    "# `kube-noob posture contain --sensor-events FILE` to read it back to the workload and the assumption.\n"
+    "# Validate with `falco --validate FILE` before deploying.\n"
+)
+
+#: The accepted assumptions no syscall rule can refute, and why: each is read somewhere else.
+NOT_COMPILED: dict[str, str] = {
+    "rbac-input-complete": "a right the input does not hold is used through the API server: --audit-log reads it",
+    "mounted-secrets-hold-no-api-credentials": "what a Secret holds is not visible to a rule on the pod's syscalls",
+    "admission-mutation-preserves-containment": "admission acts in the API server: --audit-log reads it",
+    "workload-input-complete": "a workload the input lacks shows in the audit log or a cluster export, not in a pod",
+    "cluster-dns-is-not-a-relay": "what the resolver forwards happens on the resolver, not in the pod",
+    "websocket-upgrade-needs-create": "the API server's version and feature gate show in its audit log, not in a pod",
+    "devices-do-not-reach-the-node": "a device's path differs by vendor; no rule can be specific enough",
+}
+
+
+def _quote(text: str) -> str:
+    return json.dumps(text)
+
+
+def _pod_match(kind: str, ns: str, name: str) -> str:
+    pod = f"k8s.pod.name = {_quote(name)}" if kind == "Pod" else f"k8s.pod.name startswith {_quote(name + '-')}"
+    return f"k8s.ns.name = {_quote(ns)} and {pod}"
+
+
+def _rules_for(kind: str, ns: str, name: str) -> dict[str, tuple[str, str]]:
+    """guard -> (condition, what it sees)."""
+    where = _pod_match(kind, ns, name)
+    metadata = ", ".join(_quote(ip) for ip in METADATA)
+    token = " or ".join(f"fd.name startswith {_quote(d)}" for d in TOKEN_DIRS)
+    return {
+        CNI: (
+            f"evt.type = connect and evt.dir = < and fd.sip in ({metadata}) and {where}",
+            "a connection to the cloud metadata endpoint, which NetworkPolicy should have stopped",
+        ),
+        ADMISSION: (
+            f"evt.type = execve and evt.dir = < and user.uid = 0 and container.id != host and {where}",
+            "a process running as UID 0, which restricted defaults would have refused",
+        ),
+        NO_TOKEN: (
+            f"evt.type in (open, openat, openat2) and evt.is_open_read = true and ({token}) and {where}",
+            "a read of a ServiceAccount token in a pod whose spec turns the token mount off",
+        ),
+    }
+
+
+def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
+    """Tripwires for every workload the verdict did not find open, and every accepted assumption accounted for."""
+    digest = hashlib.sha256(json.dumps(docs, sort_keys=True, default=str).encode()).hexdigest()
+    report = assess.assess_documents(docs, prof, input_digest=digest)
+    verdicts = {w["workload"]: w["verdict"] for w in report["workloads"]}
+    data = [d for d in docs if isinstance(d, dict)]
+    sites = ap._sites(ap.Inventory.from_documents(data), owned=True)
+    compiled: list[dict[str, str]] = []
+    not_compiled: list[dict[str, str]] = [
+        {"assumption": a, "workload": "", "reason": NOT_COMPILED[a]} for a in sorted(prof.accepted) if a in NOT_COMPILED
+    ]
+    for ref, site in zip(network._refs(sites), sites, strict=True):
+        if verdicts.get(ref) == "not-contained":
+            continue  # already open: the work is the ledger, not a tripwire
+        kind, ns, name = str(site.obj.get("kind")), ap._ns(site.obj), ap._name(site.obj)
+        guards = [a for a in sorted(prof.accepted) if a in (CNI, ADMISSION)]
+        if site.spec.get("automountServiceAccountToken") is False:
+            guards.append(NO_TOKEN)
+        if not guards:
+            continue
+        if not (_NAME.match(ns) and _NAME.match(name)) or "[" in ref:
+            for g in guards:
+                not_compiled.append(
+                    {
+                        "assumption": g if g != NO_TOKEN else "",
+                        "workload": ref,
+                        "reason": "its namespace or name is not a plain Kubernetes name, so kube-noob will not "
+                        "write it into a rule",
+                    }
+                )
+            continue
+        rules = _rules_for(kind, ns, name)
+        for g in guards:
+            condition, sees = rules[g]
+            compiled.append(
+                {
+                    "workload": ref,
+                    "assumption": g if g != NO_TOKEN else "",
+                    "guards": g,
+                    "rule": f"{PREFIX}{g}: {ref}",
+                    "sees": sees,
+                    "condition": condition,
+                }
+            )
+    return {
+        "schema": SCHEMA,
+        "engine": "falco",
+        "inputDigest": report["inputDigest"],
+        "verdict": report["verdict"],
+        "compiled": compiled,
+        "notCompiled": not_compiled,
+        "note": "an unfired tripwire proves nothing",
+    }
+
+
+def render(doc: dict[str, Any]) -> str:
+    """The Falco rules file, deterministic, header first."""
+    out = [HEADER]
+    for c in doc["compiled"]:
+        out.append(
+            "- rule: " + _quote(c["rule"]) + "\n"
+            "  desc: " + _quote(f"kube-noob containment tripwire for {c['workload']}: {c['sees']}") + "\n"
+            "  condition: " + _quote(c["condition"]) + "\n"
+            "  output: "
+            + _quote(
+                f"{PREFIX}{c['guards']}: {c['workload']} "
+                "(k8s.ns.name=%k8s.ns.name k8s.pod.name=%k8s.pod.name proc.cmdline=%proc.cmdline)"
+            )
+            + "\n"
+            "  priority: WARNING\n"
+            "  tags: [kube-noob, tripwire]\n"
+        )
+    if not doc["compiled"]:
+        out.append("[]\n")
+    return "".join(out)
+
+
+def parse_rule(rule: str) -> tuple[str, str] | None:
+    """(guard, workload) of a rule this module wrote; None for any other rule."""
+    if not rule.startswith(PREFIX):
+        return None
+    guard, sep, workload = rule[len(PREFIX) :].partition(": ")
+    return (guard, workload) if sep and guard and workload else None

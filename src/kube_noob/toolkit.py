@@ -2142,7 +2142,8 @@ class Toolkit:
         if p.sensor_events is not None:
             from kube_noob.containment import sensors
 
-            sensed = sensors.read(p.sensor_events.splitlines())
+            # Lines are split on newlines only: splitlines() also splits inside a JSON string at U+2028 (rt8 F6).
+            sensed = sensors.read(p.sensor_events.split("\n"))
         out = assess.assess_text(p.manifests, prof, log=log, sensors=sensed)
         self._observe([f"contain:{out['verdict']}"])
         return out

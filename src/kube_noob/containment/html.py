@@ -415,6 +415,14 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         else ""
     )
     body = f"<h3>Alerts</h3><ul>{rows}{more}</ul>" if rows or more else "<p>No alert.</p>"
+    scope, other = _count(sensed.get("outOfScope")), _count(sensed.get("otherSources"))
+    if scope:
+        body += f"<p>{scope} alerts are in namespaces this review did not read, and change no verdict here.</p>"
+    if other:
+        body += (
+            f"<p>{other} alerts came from other Falco sources (k8saudit, cloud plugins): they are about the API "
+            "or a cloud, not a pod&#39;s syscalls. <code>--audit-log</code> reads the API server.</p>"
+        )
     noted = _count(sensed.get("noted"))
     lead = (
         f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "

@@ -93,6 +93,7 @@ GUARDED_IMPORTS = frozenset(
         "kube_noob.containment.auditpolicy",
         "kube_noob.containment.html",
         "kube_noob.containment.sensors",
+        "kube_noob.containment.tripwires",
         "kube_noob.containment.deputies",
         "kube_noob.containment.identity",
         "kube_noob.containment.inpod",

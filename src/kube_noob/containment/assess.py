@@ -251,13 +251,36 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
     """Each alert about a reviewed workload's pod takes its RC-1 away; one about a pod the input does not hold, in a
     namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493."""
     from kube_noob.containment import sensors as sensor_module
+    from kube_noob.containment import tripwires
     from kube_noob.containment.model import Edge, Source
 
     w = runtime._Workloads(named)
+    refs = {ref for ref, _ in named}
     unmatched: list[str] = []
+    refuted: list[dict[str, str]] = []
+    reviewed = {ap._ns(site.obj) for _, site in named}
+    out_of_scope = 0
     for a in sensors.alerts:
-        if not a.pod:
+        if not (a.pod and a.ns):
             continue
+        if a.ns not in reviewed:
+            out_of_scope += 1
+        wire = tripwires.parse_rule(a.rule) if a.sensor == "falco" else None
+        if wire is not None and wire[1] in refs and wire[1] in w.of_pod(a.ns, a.pod):
+            guard, ref = wire
+            refuted.append({"guard": guard, "workload": ref, "pod": f"{a.ns}/{a.pod}", "at": a.at})
+            if guard == "cni-enforces-networkpolicy":
+                # The tripwire saw the connection the policy should have stopped: a path out that was used.
+                source = Source("export", sensors.digest, f"falco tripwire {a.at or '(no time)'}")
+                edge = Edge(
+                    f"workload:{ref}",
+                    f"network:cloud metadata endpoint, connected to from pod {a.pod} at {a.at or 'an unknown time'}",
+                    "reaches",
+                    "holds",
+                    source,
+                    sensor_module.BASIS,
+                )
+                merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
         what = f"{a.sensor} rule '{a.rule}' ({a.severity}) fired in pod {a.pod} at {a.at or 'an unknown time'}"
         owners = w.of_pod(a.ns, a.pod)
         if not owners:
@@ -271,7 +294,9 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
             edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
-    return sensor_module.section(sensors, unmatched)
+    out = sensor_module.section(sensors, unmatched, out_of_scope)
+    out["refuted"] = refuted[: sensor_module.MAX_LISTED]
+    return out
 
 
 def assess_text(
@@ -348,6 +373,15 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         out.append(f"  and {more} more alerts; --format json lists the first 50")
     if sensed["unmatched"]:
         out.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in sensed["unmatched"][:10]))
+    if sensed.get("outOfScope"):
+        out.append(
+            f"  {sensed['outOfScope']} alert(s) in namespaces this review did not read: they change no verdict here"
+        )
+    if sensed.get("otherSources"):
+        out.append(
+            f"  {sensed['otherSources']} alert(s) from other Falco sources (k8saudit, cloud plugins): about the API "
+            "or a cloud, not a pod's syscalls; --audit-log reads the API server"
+        )
     return out
 
 

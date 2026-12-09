@@ -2932,6 +2932,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit 5 when anything at all is under notRead, absent as well as refused; with --fail-above or on its own",
     )
 
+    ptw = posub.add_parser(
+        "tripwires",
+        help="Compile the containment verdict's assumptions into Falco rules your own Falco runs (read-only)",
+        description="For every workload the containment verdict did not find open, one Falco rule per accepted "
+        "assumption a syscall in the pod can refute (the CNI enforcing NetworkPolicy, admission setting restricted "
+        "defaults) and per pod whose token mount is off; every other accepted assumption is named with the reason "
+        "it compiles to nothing. Rules warn and never block. When one fires, give Falco's JSON output to "
+        "`posture contain --sensor-events`. An unfired tripwire proves nothing. Prints the rules file (YAML), or the "
+        "plan with --format json. Exit 0.",
+    )
+    ptw.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
+    ptw.add_argument("--profile", default=None, help="the ContainmentProfile whose accepted assumptions to compile")
     pct = posub.add_parser(
         "contain",
         help="Containment verdict per workload: is every path out of its pods followed and closed (read-only)",
@@ -5104,6 +5116,27 @@ def _posture_reach(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 0
 
 
+def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
+    from kube_noob import attack_paths as ap
+    from kube_noob.containment import profile, tripwires
+    from kube_noob.yamlio import load_documents
+
+    if not a.file:
+        raise ConfigError("pass the manifests with -f (repeat for several)")
+    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+    docs = load_documents("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file))
+    try:
+        ap.refuse_if_no_objects(docs)
+    except ap.ScanError as exc:
+        raise ConfigError(str(exc)) from exc
+    plan = tripwires.compile_documents([d.data for d in docs], prof)
+    if a.format == "json":
+        _emit(plan, fmt)
+    else:
+        _write_document(tripwires.render(plan))
+    return 0
+
+
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import attack_paths as ap
     from kube_noob.containment import assess, profile, runtime
@@ -5141,7 +5174,9 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             if not Path(f).is_file():
                 raise ConfigError(f"--sensor-events names one file of sensor events: {f}")
         with contextlib.ExitStack() as files:
-            opened = [files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.sensor_events]
+            opened = [
+                files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")) for f in a.sensor_events
+            ]
             sensed = sensors.read(itertools.chain.from_iterable(opened))
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
@@ -5170,6 +5205,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_drift(a, s, fmt)
     if a.posture_cmd == "contain":
         return _posture_contain(a, fmt)
+    if a.posture_cmd == "tripwires":
+        return _posture_tripwires(a, fmt)
     if a.posture_cmd == "reach":
         return _posture_reach(a, s, fmt)
 
