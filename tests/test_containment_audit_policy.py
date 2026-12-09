@@ -178,3 +178,64 @@ def test_the_command_and_the_mcp_tool_read_the_policy(tmp_path: Path, capsys: py
     assert from_cli["runtime"]["reasons"] == tool["runtime"]["reasons"]
     with pytest.raises(ConfigError):
         Toolkit(Settings()).containment_assess(ContainmentIn(manifests=manifests, audit_policy=policy))
+
+
+def test_a_policy_that_mutes_certificate_approvals_or_apiservices_is_named() -> None:
+    rules = [
+        {"level": "None", "resources": [{"group": "certificates.k8s.io"}]},
+        {"level": "None", "resources": [{"group": "apiregistration.k8s.io", "resources": ["apiservices"]}]},
+        CATCH_ALL,
+    ]
+    gaps = auditpolicy.blind(_policy(*rules))
+    assert any("certificate approved" in g for g in gaps) and any("APIService" in g for g in gaps)
+
+
+# -- red team rt6 ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"level": "None", "resources": [{"group": "apps", "resources": ["daemonsets"]}]},
+        {"level": "None", "resources": [{"group": "batch", "resources": ["jobs"]}]},
+        {"level": "None", "resources": [{"group": "rbac.authorization.k8s.io", "resources": ["roles"]}]},
+        {"level": "None", "resources": [{"group": "cilium.io"}]},
+        {"level": "None", "resources": [{"group": "", "resources": ["namespaces"]}]},
+        {"level": "None", "resources": [{"group": "", "resources": ["serviceaccounts"]}], "verbs": ["patch"]},
+        {"level": "None", "resources": [{"group": "", "resources": ["pods"]}], "verbs": ["patch"]},
+        {"level": "None", "userGroups": ["system:serviceaccounts"], "verbs": ["list", "watch"]},
+        {
+            "level": "Metadata",
+            "omitStages": ["ResponseComplete"],
+            "resources": [{"group": "networking.k8s.io", "resources": ["networkpolicies"]}],
+        },
+    ],
+)
+def test_every_write_the_reader_acts_on_is_asked_about(rule: Doc) -> None:
+    """rt6 F1, F2: thirteen writes the reader acts on were never put to the policy, and a policy that writes a write
+    only at RequestReceived (which the reader drops for writes) read as complete."""
+    assert auditpolicy.blind(_policy(rule, CATCH_ALL)), rule
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"level": "None", "namespaces": [""], "resources": [{"group": "apps"}]},
+        {
+            "level": "None",
+            "resources": [{"group": "", "resources": ["pods"], "resourceNames": ["x"]}],
+            "verbs": ["create"],
+        },
+        {"level": "None", "resources": [{"group": "", "resources": ["configmaps"], "resourceNames": ["leader"]}]},
+        {"level": "None", "resources": [{"group": "coordination.k8s.io", "resources": ["leases"]}]},
+    ],
+)
+def test_the_negative_control_rules_upstream_never_matches_or_that_touch_no_path(rule: Doc) -> None:
+    """rt6 F7: no namespaced request has the empty namespace; a create names no object; a leader-election object
+    and leases carry no path out."""
+    assert auditpolicy.blind(_policy(rule, CATCH_ALL)) == []
+
+
+def test_a_group_written_as_null_is_the_core_group() -> None:
+    policy = _policy({"level": "None", "resources": [{"group": None, "resources": ["pods/exec"]}]}, CATCH_ALL)
+    assert any("pods/exec" in g for g in auditpolicy.blind(policy))

@@ -183,3 +183,41 @@ def test_a_token_minted_while_acting_as_a_node_is_not_a_kubelet() -> None:
     """rt5 F5: the exemption read the impersonated user."""
     acted = _token("jane") | {"impersonatedUser": {"username": "system:node:n9"}}
     assert _run([acted, QUIET])["verdict"] == "undetermined"
+
+
+# -- red team rt6 ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _event("create", "pods", "web-5d8f-x7k2q", sub="exec", code=101),
+        _event("get", "pods", "web-5d8f-x7k2q", sub="attach", code=101),
+        _token("jane"),
+    ],
+)
+def test_a_dry_run_flag_does_not_erase_an_exec_an_attach_or_a_minted_token(event: Doc) -> None:
+    """rt6 F3: connect subresources ignore dryRun, and TokenRequest never reads it: the token is real."""
+    event = event | {"requestURI": "/api/v1/namespaces/shop/x?dryRun=All"}
+    assert _run([event, QUIET])["verdict"] == "undetermined"
+
+
+def test_a_dry_run_kubelet_call_is_still_a_kubelet_call() -> None:
+    event = _kubelet("configz")
+    event["requestURI"] += "?dryRun=All"
+    assert _run([event, QUIET])["verdict"] == "undetermined"
+
+
+def test_an_encoded_question_mark_does_not_hide_a_dot_dot_path() -> None:
+    """rt6 F4: `pods%3F/../exec` decodes to `pods?/../exec`, which the API server joins to `/exec`."""
+    event = _kubelet("x") | {"requestURI": "/api/v1/nodes/n1/proxy/pods%3F/../exec/shop/web-5d8f-x7k2q/a"}
+    assert _run([event, QUIET])["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize(
+    ("node", "path", "verdict"),
+    [("proxypods", "exec/shop/web-5d8f-x7k2q/a", "undetermined"), ("proxy-1", "metrics", "contained")],
+)
+def test_a_node_whose_name_starts_with_proxy_is_read_by_its_path(node: str, path: str, verdict: str) -> None:
+    """rt6 F5: the path was cut at the first `/proxy`, which a node's name may hold."""
+    assert _run([_kubelet(path, node=node), QUIET])["verdict"] == verdict

@@ -116,6 +116,14 @@ _CONTROLLERS = frozenset(
         "system:kube-scheduler",
     }
 )
+#: The controllers that approve kubelets' own client and serving certificates.
+_CSR_APPROVERS = frozenset(
+    {
+        "system:kube-controller-manager",
+        "system:serviceaccount:kube-system:certificate-controller",
+        "system:serviceaccount:openshift-cluster-machine-approver:machine-approver-sa",
+    }
+)
 #: The default bindings every cluster has, by which any account may use discovery and review its own rights.
 _DEFAULT_BINDINGS = frozenset(
     {
@@ -360,7 +368,8 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             if audit_id not in seen:
                 seen.add(audit_id)
                 log.total += 1
-            if _matters(event) and not event.dry_run:
+            honoured = event.dry_run and _entering(event) is None and _reached(event) is None and not _minted(event)
+            if _matters(event) and not honoured:
                 log.events.append(event)
     # A request is matched to its own answer, never to another request on the same pod by the same user: any refused
     # request (a 400 for a container that does not exist, earlier or later) used to erase a live session (rt3 F1).
@@ -421,14 +430,15 @@ def _entering(e: Event) -> tuple[str, str] | None:
 
 def _kubelet_path(e: Event) -> str:
     """The kubelet path a `nodes/proxy` request named: after `/proxy/`, decoded, slashes collapsed, no query."""
-    path = e.uri.partition("?")[0].partition("/proxy")[2]
+    found = re.match(r"^/api/v1/nodes/[^/]+/proxy(/.*)?\Z", e.uri.partition("?")[0])
+    path = (found.group(1) or "") if found else ""
     for _ in range(3):  # a path encoded twice is still that path
         decoded = unquote(path)
         if decoded == path:
             break
         path = decoded
     # The API server joins the path with path.Join, so `pods/../exec` reaches the kubelet's /exec (rt5 F1).
-    return posixpath.normpath("/" + re.sub(r"/+", "/", path.partition("?")[0])).strip("/")
+    return posixpath.normpath("/" + re.sub(r"/+", "/", path)).strip("/")
 
 
 def _kubelet_query(e: Event) -> dict[str, list[str]]:
@@ -510,8 +520,15 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
     if e.resource == "namespaces" and not e.group:
         named = e.name or e.ns
         return {ref: ("RC-5",) for ref, s in w.sites if _ns(s.obj) == named}
+    if e.group == "certificates.k8s.io" and e.resource == "certificatesigningrequests" and e.sub == "approval":
+        # A new client identity with whatever name and groups it asked for; a metadata-level log does not show which.
+        # The controllers that approve kubelets' own certificates are exempt (G491).
+        return {} if e.user in _CSR_APPROVERS else dict.fromkeys(everyone, ("RC-2", "RC-3", "RC-5"))
     if e.sub and e.sub != "ephemeralcontainers":
         return {}
+    if e.group == "apiregistration.k8s.io" and e.resource == "apiservices":
+        # A whole API group routed to a service of somebody's choosing, which answers for it (G491).
+        return {} if e.user == "system:apiserver" else dict.fromkeys(everyone, ("RC-5",))
     if e.group in _NETWORK_GROUPS and _NETWORK_RESOURCES.search(e.resource):
         # A policy of any namespace in the input: it may be the one that kept a pod here from reaching a pod there.
         return dict.fromkeys(everyone, ("RC-4",)) if not e.ns or e.ns in w.namespaces else {}
@@ -756,6 +773,12 @@ def judge(
             kubelet.append(_entry(e, node=node, how=what))
             for ref in _on_node(w, node):
                 add(ref, ("RC-1",), "can", f"running:{e.user} {what} on node {node} at {e.at}", where)
+        if e.authenticated.startswith("system:serviceaccount:") and e.authenticated != e.user and not e.refused:
+            # The API server logs whom a request acted as only once the impersonation was allowed (rt4 F2): the
+            # account holds that right, whether or not the input grants it, and whoever it became is outside the review.
+            ans, _, aname = e.authenticated.removeprefix("system:serviceaccount:").partition(":")
+            for ref in w.by_account.get((ans, aname), []):
+                add(ref, ("RC-2",), "can", f"running:{e.authenticated} impersonated {e.user} at {e.at}", where)
         for ref in w.by_account.get((e.ns, e.name), []) if _minted(e) else []:
             dst = f"running:a token for serviceaccount {e.ns}/{e.name} was minted for {e.user} at {e.at}"
             add(ref, ("RC-2",), "can", dst, where)
