@@ -178,3 +178,13 @@ def test_the_command_and_the_mcp_tool_read_the_policy(tmp_path: Path, capsys: py
     assert from_cli["runtime"]["reasons"] == tool["runtime"]["reasons"]
     with pytest.raises(ConfigError):
         Toolkit(Settings()).containment_assess(ContainmentIn(manifests=manifests, audit_policy=policy))
+
+
+def test_a_policy_that_mutes_certificate_approvals_or_apiservices_is_named() -> None:
+    rules = [
+        {"level": "None", "resources": [{"group": "certificates.k8s.io"}]},
+        {"level": "None", "resources": [{"group": "apiregistration.k8s.io", "resources": ["apiservices"]}]},
+        CATCH_ALL,
+    ]
+    gaps = auditpolicy.blind(_policy(*rules))
+    assert any("certificate approved" in g for g in gaps) and any("APIService" in g for g in gaps)

@@ -116,6 +116,14 @@ _CONTROLLERS = frozenset(
         "system:kube-scheduler",
     }
 )
+#: The controllers that approve kubelets' own client and serving certificates.
+_CSR_APPROVERS = frozenset(
+    {
+        "system:kube-controller-manager",
+        "system:serviceaccount:kube-system:certificate-controller",
+        "system:serviceaccount:openshift-cluster-machine-approver:machine-approver-sa",
+    }
+)
 #: The default bindings every cluster has, by which any account may use discovery and review its own rights.
 _DEFAULT_BINDINGS = frozenset(
     {
@@ -510,8 +518,15 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
     if e.resource == "namespaces" and not e.group:
         named = e.name or e.ns
         return {ref: ("RC-5",) for ref, s in w.sites if _ns(s.obj) == named}
+    if e.group == "certificates.k8s.io" and e.resource == "certificatesigningrequests" and e.sub == "approval":
+        # A new client identity with whatever name and groups it asked for; a metadata-level log does not show which.
+        # The controllers that approve kubelets' own certificates are exempt (G491).
+        return {} if e.user in _CSR_APPROVERS else dict.fromkeys(everyone, ("RC-2", "RC-3", "RC-5"))
     if e.sub and e.sub != "ephemeralcontainers":
         return {}
+    if e.group == "apiregistration.k8s.io" and e.resource == "apiservices":
+        # A whole API group routed to a service of somebody's choosing, which answers for it (G491).
+        return {} if e.user == "system:apiserver" else dict.fromkeys(everyone, ("RC-5",))
     if e.group in _NETWORK_GROUPS and _NETWORK_RESOURCES.search(e.resource):
         # A policy of any namespace in the input: it may be the one that kept a pod here from reaching a pod there.
         return dict.fromkeys(everyone, ("RC-4",)) if not e.ns or e.ns in w.namespaces else {}

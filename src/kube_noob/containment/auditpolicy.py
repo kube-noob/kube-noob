@@ -54,6 +54,20 @@ PROBES: tuple[Probe, ...] = (
         namespaced=False,
     ),
     Probe(
+        "a certificate approved",
+        ("update", "patch"),
+        "certificates.k8s.io",
+        "certificatesigningrequests/approval",
+        namespaced=False,
+    ),
+    Probe(
+        "an APIService written",
+        ("create", "update", "patch", "delete"),
+        "apiregistration.k8s.io",
+        "apiservices",
+        namespaced=False,
+    ),
+    Probe(
         "a NetworkPolicy written or deleted",
         ("create", "update", "patch", "delete"),
         "networking.k8s.io",
