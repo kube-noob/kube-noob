@@ -623,8 +623,13 @@ tracks:
               a command run in a pod, a debugging container added to it, a policy deleted an hour after the review
               and the pod's token used from a machine that is not the pod are in no manifest. The API server's audit
               log records them (each request names the pod a bound token was issued to, and the address it came
-              from), and kube-noob posture contain reads it with --audit-log; this walk does not check it and does
-              not count it as passed.
+              from; a refused request still presented the token, since the API server authenticates before it
+              authorizes), and kube-noob posture contain reads it with --audit-log. nodes/proxy is the kubelet's
+              whole API behind one RBAC word: /exec runs a command, /portForward opens a port and /checkpoint writes
+              the container's memory to the node's disk, so a reader that names only the paths it knows has passed
+              the ones it does not. Without a log, an exported Pod that carries an ephemeral container shows
+              somebody entered it: no template has that field and no rollout can add one. This walk does not check
+              any of it and does not count it as passed.
   - id: kubernetes
     title: Kubernetes foundations
     summary: Workloads, services, storage, security context, probes, resources, RBAC, NetworkPolicy, debugging.

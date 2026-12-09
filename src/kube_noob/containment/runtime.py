@@ -34,6 +34,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote
 
 from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment.model import Edge, Source
@@ -127,7 +128,14 @@ _DEFAULT_BINDINGS = frozenset(
         "cluster-status-binding",
     }
 )
-_KUBELET_ENTRY = re.compile(r"/proxy/(?:run|exec|attach)/([^/?]+)/([^/?]+)/")
+#: The kubelet paths that put somebody inside a pod: a command, an attached terminal, or a copy of its memory
+#: (`/checkpoint` writes every page of the container's processes to the node's disk). Read from the decoded path.
+_KUBELET_ENTRY = re.compile(r"^(run|exec|attach|checkpoint)/([^/]+)/([^/]+)(?:/|$)")
+#: The kubelet paths that only report on it (G489). Every other path takes the verdict away for the pods on that node:
+#: an allowlist, because the kubelet's API grows and a reader that names only the dangerous paths passes the new ones.
+_KUBELET_HARMLESS = frozenset({"healthz", "metrics", "stats", "pods", "runningpods", "spec", "logs", "containerLogs"})
+#: The pod `kubectl debug node/<node>` creates: it shares the node's namespaces and mounts its root filesystem.
+_NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}\Z")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 _POD_UID = "authentication.kubernetes.io/pod-uid"
@@ -371,9 +379,50 @@ def _entering(e: Event) -> tuple[str, str] | None:
     if not e.group and e.resource == "pods" and e.sub == "ephemeralcontainers" and e.verb in _WRITES:
         return e.ns, e.name
     if not e.group and e.resource == "nodes" and e.sub == "proxy":
-        found = _KUBELET_ENTRY.search(e.uri)
+        found = _KUBELET_ENTRY.match(_kubelet_path(e))
         if found:
-            return found.group(1), found.group(2)
+            return found.group(2), found.group(3)
+    return None
+
+
+def _kubelet_path(e: Event) -> str:
+    """The kubelet path a `nodes/proxy` request named: after `/proxy/`, decoded, slashes collapsed, no query."""
+    path = e.uri.partition("?")[0].partition("/proxy")[2]
+    for _ in range(3):  # a path encoded twice is still that path
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    return re.sub(r"/+", "/", path.partition("?")[0]).strip("/")
+
+
+def _how(e: Event) -> str:
+    if e.resource == "nodes":
+        return (
+            "copied its memory to the node (the kubelet's checkpoint)"
+            if _kubelet_path(e).startswith("checkpoint/")
+            else "ran a command in it through its kubelet"
+        )
+    return {"exec": "ran a command in it", "attach": "attached to it"}.get(e.sub, "added a container to it")
+
+
+def _on_node(w: _Workloads, node: str) -> list[str]:
+    """The workloads that run, or may run, on this node: a Pod placed there, and every workload not placed at all."""
+    return [ref for ref, s in w.sites if str(s.spec.get("nodeName") or "") in {"", node}]
+
+
+def _reached(e: Event) -> tuple[str, str] | None:
+    """(node, what was done) for a request that reached a node's kubelet, or put a pod on the node with its
+    namespaces and root filesystem, other than entering one pod (G489)."""
+    if not e.group and e.resource == "nodes" and e.sub == "proxy":
+        path = _kubelet_path(e)
+        if path.partition("/")[0] in _KUBELET_HARMLESS:
+            return None
+        return e.name, f"called the kubelet's /{path[:120]}"
+    if not e.group and e.resource == "pods" and not e.sub and e.verb == "create":
+        found = _NODE_DEBUGGER.match(e.name)
+        if found:
+            return found.group(1), f"started a node debugging pod {e.ns}/{e.name}"
     return None
 
 
@@ -440,6 +489,58 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
         if e.verb not in {"delete", "deletecollection"} and e.ns in w.namespaces
         else {}
     )
+
+
+RUNNING_BASIS = "running pods' spec and status, as read by kube_noob.containment.runtime"
+
+
+def running(sites: list[tuple[str, _Site]], *, input_digest: str) -> dict[str, list[Edge]]:
+    """Exported Pods whose running state is not the reviewed spec (G488): an ephemeral container (only the
+    `ephemeralcontainers` subresource adds one, and it stays), a status for a container the spec does not name, and a
+    first process observed as UID 0. Each is undetermined; a Pod with no status, and a manifest from git, show
+    nothing either way. A non-zero UID proves nothing, since a privileged process can change its identity."""
+    out: dict[str, list[Edge]] = {}
+
+    def add(ref: str, dst: str, field: str) -> None:
+        edge = Edge(
+            f"workload:{ref}", dst, "can", "undetermined", Source("manifest", input_digest, field), RUNNING_BASIS
+        )
+        out.setdefault(ref, []).append(edge)
+
+    for ref, site in sites:
+        pod = site.obj
+        if pod.get("kind") != "Pod":
+            continue
+        name = _name(pod)
+        spec, status = pod.get("spec"), pod.get("status")
+        spec = spec if isinstance(spec, dict) else {}
+        status = status if isinstance(status, dict) else {}
+        debuggers = {
+            str(c.get("name"))
+            for key, field in (("ephemeralContainers", spec), ("ephemeralContainerStatuses", status))
+            for c in _list(field.get(key))
+            if isinstance(c, dict)
+        }
+        for d in sorted(debuggers):
+            add(ref, f"running:ephemeral container {d} was added to pod {name} after it started", "ephemeralContainers")
+        named = {
+            str(c.get("name"))
+            for key in ("initContainers", "containers", "ephemeralContainers")
+            for c in _list(spec.get(key))
+            if isinstance(c, dict)
+        }
+        for key in ("initContainerStatuses", "containerStatuses"):
+            for c in _list(status.get(key)):
+                if not isinstance(c, dict):
+                    continue
+                cname = str(c.get("name"))
+                if spec and cname not in named:
+                    add(ref, f"running:pod {name} reports container {cname}, which its spec does not name", key)
+                uid = _get(c, "user", "linux", "uid")
+                if isinstance(uid, int) and not isinstance(uid, bool) and uid == 0:
+                    dst = f"running:container {cname} of pod {name} runs its first process as UID 0"
+                    add(ref, dst, f"status.{key}[].user.linux.uid")
+    return out
 
 
 #: Labels that name the version of a template a pod was made from.
@@ -564,6 +665,7 @@ def judge(
     entered: list[dict[str, str]] = []
     unmatched: set[str] = set()
     refused = 0
+    kubelet: list[dict[str, str]] = []
 
     added: set[tuple[str, str, str]] = set()
 
@@ -586,16 +688,29 @@ def judge(
         where = f"audit event {e.at or '(no time)'}"
         inside = _entering(e)
         touched = {} if inside or e.verb not in _WRITES else _touches(e, w)
+        reached = None if inside or e.refused else _reached(e)
+        if reached:
+            node, what = reached
+            kubelet.append(_entry(e, node=node, how=what))
+            for ref in _on_node(w, node):
+                add(ref, ("RC-1",), "can", f"running:{e.user} {what} on node {node} at {e.at}", where)
+        minted = (
+            not e.group
+            and e.resource == "serviceaccounts"
+            and e.sub == "token"
+            and e.verb == "create"
+            and not e.refused
+            and not e.user.startswith("system:node:")
+        )
+        for ref in w.by_account.get((e.ns, e.name), []) if minted else []:
+            dst = f"running:a token for serviceaccount {e.ns}/{e.name} was minted for {e.user} at {e.at}"
+            add(ref, ("RC-2",), "can", dst, where)
         if inside:
             if e.refused:
                 refused += 1
                 continue
             ns, pod = inside
-            how = {
-                "exec": "ran a command in it",
-                "attach": "attached to it",
-                "proxy": "ran a command in it through its kubelet",
-            }.get(e.sub, "added a container to it")
+            how = _how(e)
             entered.append(_entry(e, pod=f"{ns}/{pod}", how=how))
             owners = w.of_pod(ns, pod)
             if not owners:
@@ -662,6 +777,8 @@ def judge(
         "enteredWithheld": max(0, len(entered) - MAX_LISTED),
         "unmatched": sorted(unmatched)[:MAX_LISTED],
         "refused": refused,
+        "kubelet": kubelet[:MAX_LISTED],
+        "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
         "tokenUse": _token_use(compared, other_uid, w),
