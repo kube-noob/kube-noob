@@ -165,3 +165,92 @@ def test_the_command_writes_the_rules(tmp_path: Path, capsys: pytest.CaptureFixt
         == 0
     )
     assert json.loads(capsys.readouterr().out)["schema"] == tripwires.SCHEMA
+
+
+# -- red team rt9 ------------------------------------------------------------------------------------------------------
+
+
+def _rule(out: Doc, guard: str, workload: str = "Deployment/shop/web") -> Doc:
+    return next(c for c in out["compiled"] if c["guards"] == guard and c["workload"] == workload)
+
+
+def test_the_metadata_tripwire_fires_on_data_returned_not_on_an_attempt() -> None:
+    """rt9 F1: a non-blocking connect returns EINPROGRESS before a working policy drops the packet."""
+    condition = _rule(_compile(), "cni-enforces-networkpolicy")["condition"]
+    assert "evt.type = connect" not in condition and "evt.rawres > 0" in condition
+
+
+def test_the_token_tripwire_does_not_fire_on_a_failed_open() -> None:
+    """rt9 F2: fd.name is filled from the event even when the open fails with ENOENT."""
+    assert "fd.num >= 0" in _rule(_compile(), "no-token")["condition"]
+
+
+def test_only_top_level_workloads_compile_and_longer_names_come_first() -> None:
+    """rt9 F3: Falco's default rule_matching is `first`; an owned ReplicaSet or Pod, or a shorter name that is a
+    prefix of another, would shadow the rule that is read back."""
+    rs = {
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "metadata": {
+            "name": "web-5d8f",
+            "namespace": NS,
+            "ownerReferences": [{"kind": "Deployment", "name": "web", "controller": True}],
+        },
+        "spec": copy.deepcopy(_dep()["spec"]),
+    }
+    out = _compile([_dep(), rs, _dep("web-api"), *BASE])
+    workloads = [c["workload"] for c in out["compiled"] if c["guards"] == "cni-enforces-networkpolicy"]
+    assert workloads == ["Deployment/shop/web-api", "Deployment/shop/web"]
+
+
+@pytest.mark.parametrize("pod", ["web-debug", "web-api-5d8f9c7b6-x7k2q", "web"])
+def test_a_tripwire_alert_from_a_pod_its_workload_would_not_name_refutes_nothing(pod: str) -> None:
+    """rt9 F4: anybody can create a pod called web-debug; only a pod name of the workload's generated shape counts."""
+    rule = _rule(_compile(), "cni-enforces-networkpolicy")["rule"]
+    report = assess.assess_documents(
+        copy.deepcopy([_dep(), *BASE]),
+        profile.Profile(ALL),
+        input_digest="d" * 64,
+        sensors=sensors.read([_fired(rule, pod=pod)]),
+    )
+    assert report["sensors"]["refuted"] == []
+
+
+def test_a_name_too_long_for_its_pods_to_carry_is_not_compiled() -> None:
+    """rt9 F5: generated pod names are cut to 58 characters before their suffix."""
+    long = "w" * 60
+    out = _compile([_dep(long), *BASE])
+    assert not [c for c in out["compiled"] if long in c["workload"]]
+    assert any("cut" in n["reason"] for n in out["notCompiled"] if long in n["workload"])
+
+
+def test_a_pod_that_mounts_a_token_itself_gets_no_token_tripwire() -> None:
+    """rt9 F6: automount off, but a projected token mounted at the standard path."""
+    dep = _dep()
+    spec = dep["spec"]["template"]["spec"]
+    spec["volumes"] = [{"name": "tok", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]
+    spec["containers"][0]["volumeMounts"] = [
+        {"name": "tok", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}
+    ]
+    out = _compile([dep, *BASE])
+    assert not [c for c in out["compiled"] if c["guards"] == "no-token"]
+
+
+def test_a_workload_already_open_is_named_as_not_compiled() -> None:
+    """rt9 F7: every accepted assumption is accounted for, even when nothing compiles."""
+    out = _compile([_dep("db", {"hostPID": True}), *BASE])
+    named = {n["assumption"] for n in out["notCompiled"]}
+    assert {"cni-enforces-networkpolicy", "admission-sets-restricted-defaults"} <= named
+    assert any(n["workload"] == "Deployment/shop/db" and "already" in n["reason"] for n in out["notCompiled"])
+
+
+def test_a_tripwire_with_a_guard_this_module_never_writes_refutes_nothing() -> None:
+    """rt9 F8."""
+    bogus = tripwires.PREFIX + "lol: Deployment/shop/web"
+    report = assess.assess_documents(
+        copy.deepcopy([_dep(), *BASE]),
+        profile.Profile(ALL),
+        input_digest="d" * 64,
+        sensors=sensors.read([_fired(bogus)]),
+    )
+    assert report["sensors"]["refuted"] == []

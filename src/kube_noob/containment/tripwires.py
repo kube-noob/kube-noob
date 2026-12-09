@@ -73,16 +73,22 @@ def _rules_for(kind: str, ns: str, name: str) -> dict[str, tuple[str, str]]:
     metadata = ", ".join(_quote(ip) for ip in METADATA)
     token = " or ".join(f"fd.name startswith {_quote(d)}" for d in TOKEN_DIRS)
     return {
+        # Data returned from the endpoint, not a connect: a non-blocking connect returns EINPROGRESS before a policy
+        # that works drops the packet, so a connect event cannot tell an attempt from a connection (rt9 F1).
         CNI: (
-            f"evt.type = connect and evt.dir = < and fd.sip in ({metadata}) and {where}",
-            "a connection to the cloud metadata endpoint, which NetworkPolicy should have stopped",
+            f"evt.type in (read, recvfrom, recvmsg) and evt.dir = < and evt.rawres > 0 and fd.sip in ({metadata}) "
+            f"and {where}",
+            "data returned from the cloud metadata endpoint, which NetworkPolicy should have stopped",
         ),
         ADMISSION: (
-            f"evt.type = execve and evt.dir = < and user.uid = 0 and container.id != host and {where}",
+            f"evt.type in (execve, execveat) and evt.dir = < and user.uid = 0 and container.id != host and {where}",
             "a process running as UID 0, which restricted defaults would have refused",
         ),
+        # fd.num >= 0: fd.name is filled from the event even when the open failed, as for a probe that finds no
+        # token (rt9 F2; Falco's own open_read macro checks the same).
         NO_TOKEN: (
-            f"evt.type in (open, openat, openat2) and evt.is_open_read = true and ({token}) and {where}",
+            f"evt.type in (open, openat, openat2) and evt.is_open_read = true and fd.num >= 0 and ({token}) "
+            f"and {where}",
             "a read of a ServiceAccount token in a pod whose spec turns the token mount off",
         ),
     }
@@ -94,19 +100,31 @@ def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
     report = assess.assess_documents(docs, prof, input_digest=digest)
     verdicts = {w["workload"]: w["verdict"] for w in report["workloads"]}
     data = [d for d in docs if isinstance(d, dict)]
-    sites = ap._sites(ap.Inventory.from_documents(data), owned=True)
+    # Only workloads no other workload in the input owns: an owned ReplicaSet or Pod would compile a second rule for
+    # the same pod, and Falco's default `rule_matching: first` fires only one of them (rt9 F3).
+    sites = ap._sites(ap.Inventory.from_documents(data), owned=False)
     compiled: list[dict[str, str]] = []
     not_compiled: list[dict[str, str]] = [
         {"assumption": a, "workload": "", "reason": NOT_COMPILED[a]} for a in sorted(prof.accepted) if a in NOT_COMPILED
     ]
-    for ref, site in zip(network._refs(sites), sites, strict=True):
-        if verdicts.get(ref) == "not-contained":
-            continue  # already open: the work is the ledger, not a tripwire
+    named = sorted(zip(network._refs(sites), sites, strict=True), key=lambda rs: (-len(ap._name(rs[1].obj)), rs[0]))
+    for ref, site in named:
         kind, ns, name = str(site.obj.get("kind")), ap._ns(site.obj), ap._name(site.obj)
         guards = [a for a in sorted(prof.accepted) if a in (CNI, ADMISSION)]
-        if site.spec.get("automountServiceAccountToken") is False:
+        if site.spec.get("automountServiceAccountToken") is False and not _mounts_a_token(site.spec):
             guards.append(NO_TOKEN)
         if not guards:
+            continue
+
+        def skip(reason: str, guards: list[str] = guards, ref: str = ref) -> None:
+            for g in guards:
+                not_compiled.append({"assumption": g if g != NO_TOKEN else "", "workload": ref, "reason": reason})
+
+        if verdicts.get(ref) == "not-contained":
+            skip("already not contained: the ledger's cuts are the work, not a tripwire")
+            continue
+        if kind != "Pod" and len(name) > MAX_NAME:
+            skip("its name is long enough that its pods' generated names are cut, so no rule could match them")
             continue
         if not (_NAME.match(ns) and _NAME.match(name)) or "[" in ref:
             for g in guards:
@@ -143,6 +161,47 @@ def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
     }
 
 
+#: A workload name past this length has its pods' generated names cut before their suffix (they are cut to 58).
+MAX_NAME = 40
+#: The pod names each kind's controller generates: a rule's alert refutes its workload only for such a pod (rt9 F4).
+_SHAPES = {
+    "Deployment": r"-[a-z0-9]{1,10}-[a-z0-9]{5}",
+    "ReplicaSet": r"-[a-z0-9]{5}",
+    "ReplicationController": r"-[a-z0-9]{5}",
+    "DaemonSet": r"-[a-z0-9]{5}",
+    "Job": r"-[a-z0-9]{5}",
+    "StatefulSet": r"-[0-9]+",
+    "CronJob": r"-[0-9]+-[a-z0-9]{5}",
+    "DeploymentConfig": r"-[0-9]+-[a-z0-9]{5}",
+}
+
+
+def _mounts_a_token(spec: dict[str, Any]) -> bool:
+    """A pod that mounts a token at the standard path itself: a read there is not a token it should not hold (F6)."""
+    for key in ("initContainers", "containers", "ephemeralContainers"):
+        for c in spec.get(key) or []:
+            for m in (c.get("volumeMounts") or []) if isinstance(c, dict) else []:
+                path = str(m.get("mountPath", "")).rstrip("/") + "/" if isinstance(m, dict) else ""
+                if any(d.startswith(path) or path.startswith(d) for d in TOKEN_DIRS):
+                    return True
+    return False
+
+
+def names_pod(workload: str, ns: str, pod: str) -> bool:
+    """Whether a pod of this name, in this namespace, is one the workload's controller would have created."""
+    kind, _, rest = workload.partition("/")
+    wns, _, name = rest.partition("/")
+    if wns != ns or not name:
+        return False
+    if kind == "Pod":
+        return pod == name
+    shape = _SHAPES.get(kind)
+    return bool(shape and re.fullmatch(re.escape(name) + shape, pod))
+
+
+GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN})
+
+
 def render(doc: dict[str, Any]) -> str:
     """The Falco rules file, deterministic, header first."""
     out = [HEADER]
@@ -170,4 +229,4 @@ def parse_rule(rule: str) -> tuple[str, str] | None:
     if not rule.startswith(PREFIX):
         return None
     guard, sep, workload = rule[len(PREFIX) :].partition(": ")
-    return (guard, workload) if sep and guard and workload else None
+    return (guard, workload) if sep and guard in GUARDS and workload else None

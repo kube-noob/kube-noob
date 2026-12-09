@@ -266,7 +266,7 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
         if a.ns not in reviewed:
             out_of_scope += 1
         wire = tripwires.parse_rule(a.rule) if a.sensor == "falco" else None
-        if wire is not None and wire[1] in refs and wire[1] in w.of_pod(a.ns, a.pod):
+        if wire is not None and wire[1] in refs and tripwires.names_pod(wire[1], a.ns, a.pod):
             guard, ref = wire
             refuted.append({"guard": guard, "workload": ref, "pod": f"{a.ns}/{a.pod}", "at": a.at})
             if guard == "cni-enforces-networkpolicy":
@@ -274,7 +274,7 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
                 source = Source("export", sensors.digest, f"falco tripwire {a.at or '(no time)'}")
                 edge = Edge(
                     f"workload:{ref}",
-                    f"network:cloud metadata endpoint, connected to from pod {a.pod} at {a.at or 'an unknown time'}",
+                    f"network:cloud metadata endpoint, data returned to pod {a.pod} at {a.at or 'an unknown time'}",
                     "reaches",
                     "holds",
                     source,
