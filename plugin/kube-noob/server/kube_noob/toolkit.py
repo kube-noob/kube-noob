@@ -721,6 +721,13 @@ class ContainmentIn(_In):
         description="When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in "
         "them. Only with audit_log.",
     )
+    audit_policy: str | None = Field(
+        None,
+        max_length=200_000,
+        description="The audit policy (audit.k8s.io/v1 Policy, YAML) that wrote audit_log. Every request the verdict "
+        "relies on the log to show, and the policy leaves unwritten for anybody, makes the report undetermined. Only "
+        "with audit_log.",
+    )
 
 
 class PostureScanIn(_In):
@@ -2118,8 +2125,14 @@ class Toolkit:
 
         if p.collected_at and p.audit_log is None:
             raise ConfigError("collected_at says when the manifests were collected, for audit_log to count from")
+        if p.audit_policy and p.audit_log is None:
+            raise ConfigError("audit_policy says what wrote audit_log; give the log too")
         prof = profile.load(p.profile) if p.profile else profile.Profile()
         log = runtime.read(p.audit_log.splitlines(), since=p.collected_at) if p.audit_log is not None else None
+        if log is not None and p.audit_policy:
+            from kube_noob.containment import auditpolicy
+
+            log.blind = auditpolicy.blind(auditpolicy.load(p.audit_policy))
         out = assess.assess_text(p.manifests, prof, log=log)
         self._observe([f"contain:{out['verdict']}"])
         return out
