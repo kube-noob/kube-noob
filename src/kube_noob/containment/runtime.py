@@ -368,7 +368,8 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             if audit_id not in seen:
                 seen.add(audit_id)
                 log.total += 1
-            if _matters(event) and not event.dry_run:
+            honoured = event.dry_run and _entering(event) is None and _reached(event) is None and not _minted(event)
+            if _matters(event) and not honoured:
                 log.events.append(event)
     # A request is matched to its own answer, never to another request on the same pod by the same user: any refused
     # request (a 400 for a container that does not exist, earlier or later) used to erase a live session (rt3 F1).
@@ -429,14 +430,15 @@ def _entering(e: Event) -> tuple[str, str] | None:
 
 def _kubelet_path(e: Event) -> str:
     """The kubelet path a `nodes/proxy` request named: after `/proxy/`, decoded, slashes collapsed, no query."""
-    path = e.uri.partition("?")[0].partition("/proxy")[2]
+    found = re.match(r"^/api/v1/nodes/[^/]+/proxy(/.*)?$", e.uri.partition("?")[0])
+    path = (found.group(1) or "") if found else ""
     for _ in range(3):  # a path encoded twice is still that path
         decoded = unquote(path)
         if decoded == path:
             break
         path = decoded
     # The API server joins the path with path.Join, so `pods/../exec` reaches the kubelet's /exec (rt5 F1).
-    return posixpath.normpath("/" + re.sub(r"/+", "/", path.partition("?")[0])).strip("/")
+    return posixpath.normpath("/" + re.sub(r"/+", "/", path)).strip("/")
 
 
 def _kubelet_query(e: Event) -> dict[str, list[str]]:
