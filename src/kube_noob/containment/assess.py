@@ -438,6 +438,17 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in ran["unmatched"][:10]))
     if ran["refused"]:
         lines.append(f"  refused: {ran['refused']} attempt(s) the API server denied")
+    for e in ran.get("admitted", [])[:10]:
+        lines.append(f"  admitted: '{flat(e['what'])}' at {flat(e['at'])} {flat(e['how'])}")
+    admitted_more = max(0, len(ran.get("admitted", [])) - 10) + int(ran.get("admittedWithheld", 0))
+    if admitted_more:
+        lines.append(f"  and {admitted_more} more objects admission let in with a violation or no check")
+    if ran.get("admittedUnplaced"):
+        lines.append(
+            "  pods admitted with a violation or no check before they had a name, in: "
+            + ", ".join(f"'{flat(n)}'" for n in ran["admittedUnplaced"][:10])
+            + " (their workload's own writes say which it was)"
+        )
     for e in ran["kubelet"][:10]:
         lines.append(f"  on a node: '{flat(e['by'])}' {flat(e['how'])} on node '{flat(e['node'])}' at {flat(e['at'])}")
     kubelet_more = max(0, len(ran["kubelet"]) - 10) + int(ran["kubeletWithheld"])

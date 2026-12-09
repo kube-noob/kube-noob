@@ -341,6 +341,11 @@ def _runtime(ran: object) -> tuple[str, bool]:
         lambda e: f"<b>{_t(e.get('by'))}</b> {_t(e.get('how'))} on {_t(e.get('node'))} <time>{_t(e.get('at'))}</time>",
     )
     group(
+        "Admitted against Pod Security or a policy",
+        "admitted",
+        lambda e: f"{_t(e.get('what'))} <time>{_t(e.get('at'))}</time>: {_t(e.get('how'), 400)}",
+    )
+    group(
         "Changed since the review",
         "changed",
         lambda e: (

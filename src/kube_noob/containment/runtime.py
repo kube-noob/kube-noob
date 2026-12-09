@@ -148,6 +148,9 @@ _NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}\Z")
 #: `oc debug node/<node>`: `<node>-debug-<suffix>` in a temporary `openshift-debug-*` namespace (rt5 F4).
 _OC_DEBUGGER = re.compile(r"^(.+)-debug-[a-z0-9]{5}\Z")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
+_PSA_VIOLATIONS = "pod-security.kubernetes.io/audit-violations"
+_PSA_EXEMPT = "pod-security.kubernetes.io/exempt"
+_VAP_FAILURE = "validation.policy.admission.k8s.io/validation_failure"
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 _POD_UID = "authentication.kubernetes.io/pod-uid"
 
@@ -178,6 +181,11 @@ class Event:
     token: tuple[str, str, str] = ("", "", "")
     #: Who authenticated, before any impersonation (rt5 F5).
     authenticated: str = ""
+    #: What admission wrote about the object it let through (G498): Pod Security's audit violation, the dimension it
+    #: exempted the request on, and every ValidatingAdmissionPolicy that failed without denying it.
+    psa_violation: str = ""
+    psa_exempt: str = ""
+    vap_failed: tuple[str, ...] = ()
 
     @property
     def dry_run(self) -> bool:
@@ -293,7 +301,34 @@ def _event(body: dict[str, Any]) -> Event:
         source=_address(remote),
         token=presented,
         authenticated=_text(body.get("user", {}).get("username")) if isinstance(body.get("user"), dict) else "",
+        psa_violation=_text(notes.get(_PSA_VIOLATIONS)) if isinstance(notes, dict) else "",
+        psa_exempt=_text(notes.get(_PSA_EXEMPT)) if isinstance(notes, dict) else "",
+        vap_failed=_vap_failed(notes.get(_VAP_FAILURE)) if isinstance(notes, dict) else (),
     )
+
+
+def _vap_failed(value: Any) -> tuple[str, ...]:
+    """The ValidatingAdmissionPolicies a request failed and was let through anyway. The annotation is a JSON list of
+    `{message, policy, binding, expressionIndex, validationActions}`; one that does not read as that is a failure of
+    a policy nobody can name, never none (G498)."""
+    if value is None:
+        return ()
+    try:
+        items = loads_bounded(value) if isinstance(value, str) else None
+    except (ValueError, RecursionError):
+        items = None
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list) or not items:
+        return ("(a validation failure annotation kube-noob could not read)",)
+    out: list[str] = []
+    for item in items:
+        policy = item.get("policy") if isinstance(item, dict) else None
+        actions = item.get("validationActions") if isinstance(item, dict) else None
+        if isinstance(actions, list) and "Deny" in actions:
+            continue  # denied: the request did not happen, and its status says so
+        out.append(policy if isinstance(policy, str) and policy else "(a policy the annotation does not name)")
+    return tuple(out)
 
 
 def _bound(user: dict[str, Any]) -> tuple[str, str, str]:
@@ -732,6 +767,19 @@ def _token_use(compared: int, other_uid: int, w: _Workloads) -> dict[str, Any]:
     return out
 
 
+def _admitted_as(e: Event, w: _Workloads) -> list[str] | None:
+    """The reviewed workloads an admitted object is: a named Pod by the longest-name rule, a workload by kind and
+    name. None for a Pod created without a name yet (a controller's `generateName`), which no review can place."""
+    if e.sub not in {"", "ephemeralcontainers"}:
+        return []
+    kind = _WORKLOADS.get(e.resource)
+    if kind is None or e.group not in {"", "apps", "batch", "apps.openshift.io"}:
+        return []
+    if kind == "Pod":
+        return w.of_pod(e.ns, e.name) if e.name else None
+    return [ref for ref, s in w.sites if (s.obj.get("kind"), _ns(s.obj), _name(s.obj)) == (kind, e.ns, e.name)]
+
+
 def judge(
     log: Log, sites: list[tuple[str, _Site]], inv: Inventory, tokenless: set[str], *, input_digest: str
 ) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
@@ -745,14 +793,16 @@ def judge(
     unmatched: set[str] = set()
     refused = 0
     kubelet: list[dict[str, str]] = []
+    admitted: list[dict[str, str]] = []
+    unplaced: set[str] = set()
 
     added: set[tuple[str, str, str]] = set()
 
-    def add(ref: str, oids: tuple[str, ...], relation: str, dst: str, at: str) -> None:
+    def add(ref: str, oids: tuple[str, ...], relation: str, dst: str, at: str, state: str = "undetermined") -> None:
         if (ref, relation, dst) in added:
             return
         added.add((ref, relation, dst))
-        e = Edge(f"workload:{ref}", dst, relation, "undetermined", Source("export", input_digest, at), BASIS)
+        e = Edge(f"workload:{ref}", dst, relation, state, Source("export", input_digest, at), BASIS)
         for oid in oids:
             edges.setdefault(ref, {}).setdefault(oid, []).append(e)
 
@@ -766,6 +816,26 @@ def judge(
             continue
         where = f"audit event {e.at or '(no time)'}"
         inside = _entering(e)
+        if (e.psa_violation or e.psa_exempt or e.vap_failed) and not e.refused and e.verb in _WRITES - {"delete"}:
+            # Admission let it through and said what it saw (G498). A restricted violation is RC-1 failing, whatever
+            # the reviewed manifest says: what runs is not what was read. An exemption, or a policy that failed only
+            # in Audit or Warn, says no guardrail checked it: the verdict cannot lean on one.
+            how = (
+                f"would violate Pod Security: {e.psa_violation[:300]}"
+                if e.psa_violation
+                else f"exempted from Pod Security by {e.psa_exempt}"
+                if e.psa_exempt
+                else "failed ValidatingAdmissionPolicy " + ", ".join(sorted(set(e.vap_failed))[:5]) + " and was let in"
+            )
+            mine = _admitted_as(e, w)
+            if mine is None:
+                if e.ns in w.namespaces:
+                    unplaced.add(e.ns)
+            elif mine:
+                admitted.append(_entry(e, how=how))
+                for ref in mine:
+                    dst = f"running:{e.what} was admitted at {e.at} and {how}"
+                    add(ref, ("RC-1",), "can", dst, where, "holds" if e.psa_violation else "undetermined")
         touched = {} if inside or e.verb not in _WRITES else _touches(e, w)
         reached = None if inside or e.refused else _reached(e)
         if reached:
@@ -854,6 +924,11 @@ def judge(
         "enteredWithheld": max(0, len(entered) - MAX_LISTED),
         "unmatched": sorted(unmatched)[:MAX_LISTED],
         "refused": refused,
+        "admitted": admitted[:MAX_LISTED],
+        "admittedWithheld": max(0, len(admitted) - MAX_LISTED),
+        # Pods admitted with a violation, an exemption or a failed policy before they had a name, in a namespace the
+        # review read: no workload can be named, so they change no verdict, and are said to exist.
+        "admittedUnplaced": sorted(unplaced)[:MAX_LISTED],
         "kubelet": kubelet[:MAX_LISTED],
         "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
