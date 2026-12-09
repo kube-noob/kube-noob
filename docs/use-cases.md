@@ -1267,7 +1267,9 @@ manifest leaves unset, the CNI enforces NetworkPolicy, no mutating admission obj
 Nothing else closes it: an assumption nobody accepted is an unknown, and an unknown never reads as a pass. Guardrails
 count as paths out too (RC-5): an identity the workload holds or reaches that can write a Namespace's Pod Security
 labels, a NetworkPolicy or admin tier, an admission policy or its binding, a webhook, a Kyverno or Gatekeeper policy,
-a Cilium or OpenShift egress policy, or an SCC can undo every other answer after deploy.
+a Cilium or OpenShift egress policy, or an SCC can undo every other answer after deploy. A cloud role on a ServiceAccount the pod holds
+(IRSA, ROSA STS, GKE or Azure Workload Identity) leads out of the cluster to whatever the role allows; that is in
+the cloud's IAM, not in any manifest, so it stays undetermined (RC-8) until that policy is supplied.
 
 ```yaml
 apiVersion: kube-noob.dev/v1alpha1

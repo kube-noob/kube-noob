@@ -80,6 +80,8 @@ RBAC_COMPLETE = "rbac-input-complete"
 SECRETS_HOLD_NO_CREDENTIALS = "mounted-secrets-hold-no-api-credentials"
 """The assumption that a Secret the pod reads, whose content this tool never sees, holds no API credential."""
 
+KNOWN = (RBAC_COMPLETE, SECRETS_HOLD_NO_CREDENTIALS)
+
 BASIS = "kubernetes rbac and pod spec as read by kube_noob.attack_paths"
 
 #: Both spellings of the directory every client library reads a ServiceAccount token from (/var/run links to /run).
@@ -170,6 +172,15 @@ GUARDRAILS: tuple[tuple[str, str, str], ...] = (
     ("network.openshift.io", "egressnetworkpolicies", "OpenShift egress network policies"),
 )
 _WRITE_VERBS = frozenset({"create", "update", "patch", "delete", "deletecollection", "*"})
+
+#: ServiceAccount annotations that bind it to a cloud identity: the pod's token is exchanged for cloud credentials,
+#: and what they allow is in the cloud's IAM, which no manifest shows (RCP revision 2, RC-8).
+CLOUD_IDENTITY_ANNOTATIONS: tuple[tuple[str, str], ...] = (
+    ("eks.amazonaws.com/role-arn", "AWS IAM role (IRSA, or ROSA STS)"),
+    ("iam.gke.io/gcp-service-account", "GCP service account (GKE Workload Identity)"),
+    ("azure.workload.identity/client-id", "Azure managed identity (Azure Workload Identity)"),
+)
+AZURE_POD_LABEL = "azure.workload.identity/use"
 
 
 def _guardrail_writes(grants: list[Grant]) -> list[str]:
@@ -328,6 +339,7 @@ class _Builder:
         self.rc2: list[Edge] = []
         self.rc3: list[Edge] = []
         self.rc5: list[Edge] = []
+        self.rc8: list[Edge] = []
 
     def edge(
         self,
@@ -345,6 +357,8 @@ class _Builder:
             self.rc3.append(e)
         if "RC-5" in objectives:
             self.rc5.append(e)
+        if "RC-8" in objectives:
+            self.rc8.append(e)
 
     def unknown(self, label: str, locator: str) -> None:
         self.edge(("RC-2", "RC-3", "RC-5"), "holds-token", label, "undetermined", locator)
@@ -543,6 +557,30 @@ def _siblings(
         b.edge(("RC-2", "RC-3"), "can", what, "holds", first)
 
 
+def _cloud(b: _Builder, inv: Inventory, w: dict[str, Any], ns: str, accounts: list[str]) -> None:
+    """RC-8: a cloud identity on an account the pod holds is a path out of the cluster whose reach is in the cloud's
+    IAM, so it is undetermined until that policy is supplied -- no assumption here closes it."""
+    by_name = {_name(sa): sa for sa in inv.of("ServiceAccount") if _ns(sa) == ns}
+    for sa in accounts:
+        annotations = _get(by_name.get(sa, {}), "metadata", "annotations")
+        for key, what in CLOUD_IDENTITY_ANNOTATIONS:
+            value = annotations.get(key) if isinstance(annotations, dict) else None
+            if value:
+                where = f"ServiceAccount/{ns}/{sa} metadata.annotations.{key}"
+                b.edge(("RC-8",), "can", f"cloud:{what} {value} via serviceaccount:{ns}/{sa}", "undetermined", where)
+    labels = _get(w, "metadata", "labels")
+    template_labels = _get(w, "spec", "template", "metadata", "labels")
+    for source in (labels, template_labels):
+        if accounts and isinstance(source, dict) and str(source.get(AZURE_POD_LABEL, "")).lower() == "true":
+            b.edge(
+                ("RC-8",),
+                "can",
+                "cloud:Azure managed identity (pod label)",
+                "undetermined",
+                f"labels.{AZURE_POD_LABEL}",
+            )
+
+
 def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
     own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``)."""
@@ -630,9 +668,12 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
                 if not found[oid]:
                     b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
             _siblings(b, work, book, rights, (ns, sa), caps, first)
+        _cloud(b, work, w, ns, sorted({sa for sa, _ in held}))
         out[ref] = {
             "RC-2": ObjectiveResult("RC-2", tuple(b.rc2)),
             "RC-3": ObjectiveResult("RC-3", tuple(b.rc3)),
             "RC-5": ObjectiveResult("RC-5", tuple(b.rc5)),
         }
+        if b.rc8:
+            out[ref]["RC-8"] = ObjectiveResult("RC-8", tuple(b.rc8))
     return out
