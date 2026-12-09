@@ -1837,10 +1837,45 @@ def _grants(
     return out
 
 
+#: The SCC fields that let a pod reach its node, each read as a boolean.
+_SCC_HOST_FLAGS = (
+    "allowPrivilegedContainer",
+    "allowHostDirVolumePlugin",
+    "allowHostPID",
+    "allowHostIPC",
+    "allowHostNetwork",
+)
+
+
+def _scc_escapes(scc: dict[str, Any]) -> bool:
+    """Whether a pod admitted under this SCC may reach its node, judged by what the SCC allows, not by its name: a
+    host namespace, a privileged container, a host directory, a capability KN-S005 calls dangerous (allowed or added
+    by default), or a hostPath volume. A field that is not the shape the API requires counts as allowing it, so a
+    malformed SCC is never read as a safe one (G470; before this only two of these fields were read, and a custom
+    SCC allowing hostPID and SYS_PTRACE was not privileged)."""
+    if any(scc.get(f) is True or (f in scc and not isinstance(scc[f], bool)) for f in _SCC_HOST_FLAGS):
+        return True
+    for f in ("allowedCapabilities", "defaultAddCapabilities"):
+        raw = scc.get(f)
+        if raw is None:
+            continue
+        if not isinstance(raw, list):
+            return True
+        caps = {str(x).upper().removeprefix("CAP_") for x in raw}
+        if "*" in caps or caps & DANGEROUS_CAPS:
+            return True
+    volumes = scc.get("volumes")
+    if volumes is not None and (not isinstance(volumes, list) or {"*", "hostPath"} & {str(v) for v in volumes}):
+        return True
+    # A flexVolume driver runs as root on the node with options the pod supplies; an SCC that allows the type and
+    # names no driver allows every driver installed there.
+    return isinstance(volumes, list) and "flexVolume" in {str(v) for v in volumes} and not scc.get("allowedFlexVolumes")
+
+
 def _privileged_scc_names(inv: Inventory) -> set[str]:
     names = set(PRIVILEGED_SCCS)
     for scc in inv.of("SecurityContextConstraints"):
-        if scc.get("allowPrivilegedContainer") is True or scc.get("allowHostDirVolumePlugin") is True:
+        if _scc_escapes(scc):
             names.add(_name(scc))
     return names
 
