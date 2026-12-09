@@ -1,0 +1,165 @@
+"""One containment verdict per workload, and one for the bundle (G474): the readers wired to the model.
+
+For every pod spec in the input -- the same sites `posture` reads, owned Pods on their own -- RC-1 and RC-7 come from
+`containment.inpod`, RC-2 and RC-3 from `containment.identity`, RC-4 from `containment.network`, RC-5 from
+`containment.identity` (guardrail writes) and `containment.admission` (what may rewrite the pod after review), and
+`model.decide` turns them into contained, not-contained, contradicted or undetermined under the assumptions the
+profile accepts. Two readers that report one objective are merged into one result, so a path either reads counts. A
+required objective no reader reports is "not evaluated", which is undetermined.
+
+The bundle takes its worst workload. An input with no workload in it, or with an object the scan refused or could
+not read, is undetermined unless a proven path out already decides it: nothing followed is not nothing found.
+
+Each workload carries a ledger, the shape the report is read in:
+- ``cut``: every path out, with the field it rests on -- change that field and the path is gone;
+- ``accept``: assumptions an absent edge rests on that the profile has not accepted;
+- ``supply``: edges nobody could decide from this input, with the reason.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+from kube_noob import attack_paths as ap
+from kube_noob.containment import admission, identity, inpod, network
+from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
+from kube_noob.containment.profile import Profile
+
+SCHEMA = "kube-noob/containment v1"
+#: How many entries each ledger list carries before it says how many more there are.
+LEDGER_CAP = 50
+
+
+def _ledger(edges: list[dict[str, Any]], accepted: frozenset[str]) -> dict[str, Any]:
+    cut: list[dict[str, str]] = []
+    supply: list[dict[str, str]] = []
+    accept: set[str] = set()
+    seen: set[str] = set()
+    for e in edges:
+        # One path is one entry, however many objectives it was read under (RC-2 and RC-3 share many).
+        if e["id"] in seen:
+            continue
+        seen.add(e["id"])
+        if e["state"] == "holds":
+            cut.append({"path": e["to"], "field": e["source"]["locator"]})
+        elif e["state"] == "undetermined":
+            supply.append({"path": e["to"], "field": e["source"]["locator"]})
+        else:
+            accept |= set(e["assumptions"]) - accepted
+    # The pod's own fields first (the cheapest change), then rights, then the network.
+    cut.sort(
+        key=lambda c: (
+            0 if c["path"].startswith(("in-pod:", "node:")) else 1 if c["path"].startswith("capability:") else 2,
+            c["path"],
+        )
+    )
+    out: dict[str, Any] = {"cut": cut[:LEDGER_CAP], "accept": sorted(accept), "supply": supply[:LEDGER_CAP]}
+    if len(cut) > LEDGER_CAP:
+        out["cutWithheld"] = len(cut) - LEDGER_CAP
+    if len(supply) > LEDGER_CAP:
+        out["supplyWithheld"] = len(supply) - LEDGER_CAP
+    return out
+
+
+def assess_documents(docs: list[Any], prof: Profile, *, input_digest: str) -> dict[str, Any]:
+    """The containment report for parsed documents (dicts; anything else is ignored as the readers ignore it)."""
+    data = [d for d in docs if isinstance(d, dict)]
+    inv = ap.Inventory.from_documents(data)
+    readers = (
+        inpod.objectives(inv, input_digest=input_digest),
+        identity.objectives(inv, input_digest=input_digest),
+        network.objectives(data, input_digest=input_digest, cni=prof.cni),
+        admission.objectives(data, input_digest=input_digest),
+    )
+    # After the readers: they record on the inventory what they could not read (a binding to a Role not in it).
+    refused, not_read = list(inv.refused), list(inv.not_read)
+    merged: dict[str, dict[str, tuple[list[Any], list[str]]]] = {}
+    for reader in readers:
+        for ref, results in reader.items():
+            for oid, r in results.items():
+                edges, unfollowed = merged.setdefault(ref, {}).setdefault(oid, ([], []))
+                edges.extend(r.edges)
+                unfollowed.extend(r.unfollowed)
+    by_ref = {
+        ref: [ObjectiveResult(oid, tuple(e), tuple(u)) for oid, (e, u) in sorted(objs.items())]
+        for ref, objs in merged.items()
+    }
+    not_evaluated = sorted(
+        {o for rs in by_ref.values() for o in REQUIRED_OBJECTIVES if o not in {r.objective for r in rs}}
+    )
+    workloads: list[dict[str, Any]] = []
+    for ref in sorted(by_ref):
+        v = decide(by_ref[ref], accepted=prof.accepted)
+        body = v.as_dict()
+        objectives = dict(body["objectives"])
+        supplied = {r.objective for r in by_ref[ref]}
+        for oid in REQUIRED_OBJECTIVES:
+            if oid not in supplied:
+                objectives[oid] = "not evaluated"
+        edges = list(body["edges"])
+        workloads.append(
+            {
+                "workload": ref,
+                "verdict": v.state,
+                "objectives": dict(sorted(objectives.items())),
+                "reasons": body["reasons"][:LEDGER_CAP],
+                "contradictions": body["contradictions"],
+                "ledger": _ledger(edges, prof.accepted),
+            }
+        )
+    states = [w["verdict"] for w in workloads]
+    if not workloads or refused or not_read:
+        states.append("undetermined")
+    state = worst(states)
+    return {
+        "schema": SCHEMA,
+        "verdict": state,
+        "exitCode": EXIT_CODES[state],
+        "profile": {"name": prof.name, "accepted": sorted(prof.accepted), "cni": prof.cni},
+        "inputDigest": input_digest,
+        "input": {"refused": refused[:LEDGER_CAP], "notRead": not_read[:LEDGER_CAP], "workloads": len(workloads)},
+        "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
+        "workloads": workloads,
+    }
+
+
+def assess_text(text: str, prof: Profile) -> dict[str, Any]:
+    """The containment report for manifest text (one or more YAML or JSON documents)."""
+    from kube_noob.yamlio import load_documents
+
+    docs = load_documents(text)
+    ap.refuse_if_no_objects(docs)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    return assess_documents([d.data for d in docs], prof, input_digest=digest)
+
+
+def render_text(report: dict[str, Any]) -> list[str]:
+    """The report as lines: the verdict, what was not evaluated, then each workload that is not contained."""
+    from kube_noob.blast_radius import flat
+
+    lines = [
+        f"containment: {report['verdict']} (exit {report['exitCode']}) for {report['input']['workloads']} workload(s)",
+        "accepted assumptions: " + (", ".join(report["profile"]["accepted"]) or "none"),
+    ]
+    lines += [f"not evaluated: {flat(n)}" for n in report["notEvaluated"]]
+    inp = report["input"]
+    if inp["refused"] or inp["notRead"]:
+        lines.append(f"input: {len(inp['refused'])} object(s) refused, {len(inp['notRead'])} not read")
+    for w in report["workloads"]:
+        lines.append("")
+        objectives = ", ".join(f"{k} {v}" for k, v in w["objectives"].items())
+        # Quoted: a name is input, and an unquoted one could print a line that reads like a verdict.
+        lines.append(f"'{flat(w['workload'])}': {w['verdict']} ({objectives})")
+        led = w["ledger"]
+        for c in led["cut"][:10]:
+            lines.append(f"  path out: {flat(c['path'])}  [change {flat(c['field'])}]")
+        if led["accept"]:
+            lines.append("  accept in the profile, if true: " + ", ".join(led["accept"]))
+        for s in led["supply"][:10]:
+            lines.append(f"  not determined: {flat(s['path'])}  [{flat(s['field'])}]")
+        more = len(led["cut"]) + len(led["supply"]) - min(10, len(led["cut"])) - min(10, len(led["supply"]))
+        more += int(led.get("cutWithheld", 0)) + int(led.get("supplyWithheld", 0))
+        if more > 0:
+            lines.append(f"  and {more} more; --format json lists them")
+    return lines

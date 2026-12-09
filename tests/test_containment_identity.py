@@ -229,7 +229,7 @@ def _closed_rest() -> list[m.ObjectiveResult]:
     src = m.Source(kind="manifest", input_digest="d" * 64, locator="/fixture")
     return [
         m.ObjectiveResult(oid, (m.Edge("workload:x", f"boundary:{oid}", "reaches", "absent", src, "fixture"),))
-        for oid in ("RC-1", "RC-4", "RC-5")
+        for oid in ("RC-1", "RC-4")  # RC-5 comes from this reader since G475
     ]
 
 

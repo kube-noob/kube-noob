@@ -1252,6 +1252,41 @@ kube-noob --format json posture reach pod/web-5d8f-x7k2q -n shop -f k8s/ --whole
 kube-noob --cluster-enabled posture reach deployment/web -n shop --live
 ```
 
+### Is this workload contained? One verdict, and what it rests on
+
+`posture reach` draws what one workload reaches. `posture contain` asks the question a platform team signs off on:
+from code running in each workload's pods, has every path out been followed, and does none lead out? It follows the
+pod itself (Pod Security `restricted`, init, ephemeral and injected containers included), every credential the pod
+holds and what each identity may do (escalation, and any route to a new identity, sibling ServiceAccounts walked to a
+fixed point), where its traffic can go (cloud credential endpoints in IPv4 and IPv6, the kubelet, the API server, the
+internet, DNS as a relay), and what an escape to the node would reach.
+
+An edge closes only when the input shows it closed, or when it rests on an assumption the profile accepts -- the
+Roles in the input are all of them, no mounted Secret holds an API credential, admission sets the restricted fields a
+manifest leaves unset, the CNI enforces NetworkPolicy, no mutating admission object weakens a pod it changes.
+Nothing else closes it: an assumption nobody accepted is an unknown, and an unknown never reads as a pass. Guardrails
+count as paths out too (RC-5): an identity the workload holds or reaches that can write a Namespace's Pod Security
+labels, a NetworkPolicy or admin tier, an admission policy or its binding, a webhook, a Kyverno or Gatekeeper policy,
+a Cilium or OpenShift egress policy, or an SCC can undo every other answer after deploy.
+
+```yaml
+apiVersion: kube-noob.dev/v1alpha1
+kind: ContainmentProfile
+metadata: {name: payments}
+spec:
+  acceptedAssumptions: [rbac-input-complete, cni-enforces-networkpolicy]
+  cni: calico
+```
+
+Exit 0 contained, 1 a path out is proven, 5 undetermined or contradicted, 4 the profile was refused (an unknown key or
+assumption refuses it whole). For each workload the report is a ledger: every path out with the field to change, the
+assumptions it would need you to accept, and what it could not decide from the input.
+
+```bash
+kube-noob posture contain -f k8s/ --profile containment.yaml
+kube-noob --format json posture contain -f k8s/ -f rbac-export.yaml --profile containment.yaml
+```
+
 ### AI and GPU workloads: the pods an operator runs for you
 
 A KServe `InferenceService` or a KubeRay `RayCluster`, `RayService` or `RayJob` does not keep its pod spec at

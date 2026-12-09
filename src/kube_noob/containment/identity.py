@@ -120,15 +120,72 @@ _VOLUME_MAPS = ("secret", "projected", "csi", "configMap")
 _BESIDE_THE_TOKEN = ("configMap", "downwardAPI", "clusterTrustBundle")
 
 
+def _unexplained(identity_ish: bool, verbs: set[str]) -> tuple[str, ...]:
+    """The objectives a rule nothing explains leaves undetermined: RC-2 always, RC-3 when it touches an identity
+    resource, RC-5 when it can write at all (it may be a guardrail write)."""
+    return ("RC-2",) + (("RC-3",) if identity_ish else ()) + (("RC-5",) if verbs & _WRITE_VERBS else ())
+
+
+#: Rights that are every write, guardrails included: whoever holds one can rewrite any guardrail.
+_ANY_WRITE_PREFIXES = ("full control", "escalate, bind or impersonate")
+
+
 def _objectives_for(cap: Capability) -> tuple[str, ...]:
     if cap.name.startswith(_NEW_IDENTITY_PREFIXES):
         return ("RC-3",)
+    if cap.name.startswith(_ANY_WRITE_PREFIXES):
+        return ("RC-2", "RC-3", "RC-5")
     if cap.name.startswith(_YIELDS_IDENTITY_PREFIXES):
         return ("RC-2", "RC-3")
     return ("RC-2",)
 
 
-_Rights = tuple[list[Capability], list[Gap], list[Unclassified], list[str]]
+_Rights = tuple[list[Capability], list[Gap], list[Unclassified], list[str], list[str]]
+
+#: (API group, resource, what it guards). A write to any of them -- create, update, patch, delete -- undoes what the
+#: other objectives rest on after deploy. Admission policies, their bindings and webhook configurations are exempt
+#: from admission themselves, so RBAC is all that guards them (RCP revision 2, RC-5).
+GUARDRAILS: tuple[tuple[str, str, str], ...] = (
+    ("", "namespaces", "Namespace labels (Pod Security level)"),
+    ("networking.k8s.io", "networkpolicies", "NetworkPolicies"),
+    ("policy.networking.k8s.io", "adminnetworkpolicies", "AdminNetworkPolicies"),
+    ("policy.networking.k8s.io", "baselineadminnetworkpolicies", "BaselineAdminNetworkPolicies"),
+    ("policy.networking.k8s.io", "clusternetworkpolicies", "ClusterNetworkPolicies"),
+    ("admissionregistration.k8s.io", "validatingadmissionpolicies", "ValidatingAdmissionPolicies"),
+    ("admissionregistration.k8s.io", "validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBindings"),
+    ("admissionregistration.k8s.io", "mutatingadmissionpolicies", "MutatingAdmissionPolicies"),
+    ("admissionregistration.k8s.io", "mutatingadmissionpolicybindings", "MutatingAdmissionPolicyBindings"),
+    ("admissionregistration.k8s.io", "validatingwebhookconfigurations", "validating webhooks"),
+    ("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "mutating webhooks"),
+    ("security.openshift.io", "securitycontextconstraints", "SCCs"),
+    ("kyverno.io", "policies", "Kyverno policies"),
+    ("kyverno.io", "clusterpolicies", "Kyverno cluster policies"),
+    ("kyverno.io", "policyexceptions", "Kyverno policy exceptions"),
+    ("templates.gatekeeper.sh", "constrainttemplates", "Gatekeeper constraint templates"),
+    ("constraints.gatekeeper.sh", "*", "Gatekeeper constraints"),
+    ("mutations.gatekeeper.sh", "*", "Gatekeeper mutations"),
+    ("cilium.io", "ciliumnetworkpolicies", "Cilium network policies"),
+    ("cilium.io", "ciliumclusterwidenetworkpolicies", "Cilium cluster-wide network policies"),
+    ("k8s.ovn.org", "egressfirewalls", "OVN egress firewalls"),
+    ("network.openshift.io", "egressnetworkpolicies", "OpenShift egress network policies"),
+)
+_WRITE_VERBS = frozenset({"create", "update", "patch", "delete", "deletecollection", "*"})
+
+
+def _guardrail_writes(grants: list[Grant]) -> list[str]:
+    """`<what> (<scope>)` for each guardrail these grants may write. `use` and reads are not writes."""
+    found: set[str] = set()
+    for g in grants:
+        groups, res, verbs = _strs(g.rule.get("apiGroups")), _strs(g.rule.get("resources")), _strs(g.rule.get("verbs"))
+        if not verbs & _WRITE_VERBS:
+            continue
+        scope = "cluster" if g.cluster else f"namespace {g.namespace}"
+        for group, resource, what in GUARDRAILS:
+            group_ok = bool(groups & {group, "*"})
+            res_ok = resource_matches(res, resource) if resource != "*" else bool(res)
+            if group_ok and res_ok:
+                found.add(f"{what} ({scope})")
+    return sorted(found)
 
 
 def _creates_serviceaccounts(grants: list[Grant]) -> list[str]:
@@ -150,7 +207,7 @@ def _rights(work: Inventory, ns: str, sa: str, book: RoleBook) -> _Rights:
     unclassified: list[Unclassified] = []
     grants = _grants(work, ns, sa, gaps, book)
     caps = _api_capabilities(work, grants, unclassified, account=(ns, sa))
-    return caps, gaps, unclassified, _creates_serviceaccounts(grants)
+    return caps, gaps, unclassified, _creates_serviceaccounts(grants), _guardrail_writes(grants)
 
 
 _WORKLOADS = "create or change workloads"
@@ -270,6 +327,7 @@ class _Builder:
         self.digest = digest
         self.rc2: list[Edge] = []
         self.rc3: list[Edge] = []
+        self.rc5: list[Edge] = []
 
     def edge(
         self,
@@ -285,12 +343,14 @@ class _Builder:
             self.rc2.append(e)
         if "RC-3" in objectives:
             self.rc3.append(e)
+        if "RC-5" in objectives:
+            self.rc5.append(e)
 
     def unknown(self, label: str, locator: str) -> None:
-        self.edge(("RC-2", "RC-3"), "holds-token", label, "undetermined", locator)
+        self.edge(("RC-2", "RC-3", "RC-5"), "holds-token", label, "undetermined", locator)
 
     def assumed(self, label: str, locator: str) -> None:
-        self.edge(("RC-2", "RC-3"), "holds-token", label, "absent", locator, (SECRETS_HOLD_NO_CREDENTIALS,))
+        self.edge(("RC-2", "RC-3", "RC-5"), "holds-token", label, "absent", locator, (SECRETS_HOLD_NO_CREDENTIALS,))
 
 
 def _secret(
@@ -468,7 +528,7 @@ def _siblings(
             named += 1
             if account not in rights:
                 rights[account] = _rights(work, account[0], account[1], book)
-            sib_caps, _gaps, _unclassified, mints = rights[account]
+            sib_caps, _gaps, _unclassified, mints, writes = rights[account]
             via = f"via serviceaccount:{account[0]}/{account[1]} ({REACHED})"
             for cap in sib_caps:
                 b.edge(_objectives_for(cap), "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", first)
@@ -476,6 +536,8 @@ def _siblings(
                     todo.append(cap.scope)
             for s in mints:
                 b.edge(("RC-3",), "can", f"capability:create ServiceAccounts ({s}) {via}", "holds", first)
+            for guard in writes:
+                b.edge(("RC-5",), "can", f"capability:write {guard} {via}", "holds", first)
     if more:
         what = f"capability:create or change workloads reaches {more} more ServiceAccounts ({REACHED})"
         b.edge(("RC-2", "RC-3"), "can", what, "holds", first)
@@ -507,9 +569,9 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
         if f"{w.get('kind')}/{_get(w, 'metadata', 'name')}" in work.unplaced:
             b.unknown("placement:namespace not known", "metadata.namespace")
         for entry in rbac_unread:
-            b.edge(("RC-2", "RC-3"), "can", f"capability:unread rbac ({entry})", "undetermined", entry)
+            b.edge(("RC-2", "RC-3", "RC-5"), "can", f"capability:unread rbac ({entry})", "undetermined", entry)
         for binding, what in anonymous:
-            b.edge(("RC-2", "RC-3"), "holds-token", f"{what} via {binding}", "undetermined", binding)
+            b.edge(("RC-2", "RC-3", "RC-5"), "holds-token", f"{what} via {binding}", "undetermined", binding)
         # The automount and projected tokens come from the shared reader; every Secret, volume or env, from this
         # module's fail-closed reader, so a Secret is never quietly handed to the pod's own account.
         held = [
@@ -525,13 +587,17 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             )
             b.edge(("RC-2",), "can", "capability:any escalation right", "absent", "rbac", (RBAC_COMPLETE,))
             b.edge(("RC-3",), "can", "capability:any new-identity right", "absent", "rbac", (RBAC_COMPLETE,))
+            b.edge(("RC-5",), "can", "capability:any guardrail write (no API identity)", "absent", "rbac")
         for sa in sorted({sa for sa, _ in held}):
             via = f"via serviceaccount:{ns}/{sa}"
             first = min(at for name, at in held if name == sa)
             if (ns, sa) not in rights:
                 rights[(ns, sa)] = _rights(work, ns, sa, book)
-            caps, gaps, unclassified, mints = rights[(ns, sa)]
-            found = {"RC-2": False, "RC-3": False}
+            caps, gaps, unclassified, mints, writes = rights[(ns, sa)]
+            found = {"RC-2": False, "RC-3": False, "RC-5": False}
+            for guard in writes:
+                found["RC-5"] = True
+                b.edge(("RC-5",), "can", f"capability:write {guard} {via}", "holds", first)
             for scope in mints:
                 found["RC-3"] = True
                 b.edge(("RC-3",), "can", f"capability:create ServiceAccounts ({scope}) {via}", "holds", first)
@@ -543,7 +609,7 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
                 b.edge(oids, "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", f"{first}; {where}")
             for gap in gaps:
                 b.edge(
-                    ("RC-2", "RC-3"),
+                    ("RC-2", "RC-3", "RC-5"),
                     "can",
                     f"capability:unread ({gap.binding}) {via}",
                     "undetermined",
@@ -553,15 +619,20 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
                 identity_ish = any(resource_matches(set(u.resources), r) for r in _IDENTITY_RESOURCES)
                 what = f"{','.join(u.verbs)} on {','.join(u.resources)}"
                 b.edge(
-                    ("RC-2", "RC-3") if identity_ish else ("RC-2",),
+                    # A rule nothing explains may be a guardrail write as well: RC-5 cannot close on it.
+                    _unexplained(identity_ish, set(u.verbs)),
                     "can",
                     f"capability:unclassified {what} ({u.grant.namespace or 'cluster'}) {via}",
                     "undetermined",
                     f"{first}; {u.grant.binding or u.grant.evidence}",
                 )
-            for oid, word in (("RC-2", "escalation"), ("RC-3", "new-identity")):
+            for oid, word in (("RC-2", "escalation"), ("RC-3", "new-identity"), ("RC-5", "guardrail write")):
                 if not found[oid]:
                     b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
             _siblings(b, work, book, rights, (ns, sa), caps, first)
-        out[ref] = {"RC-2": ObjectiveResult("RC-2", tuple(b.rc2)), "RC-3": ObjectiveResult("RC-3", tuple(b.rc3))}
+        out[ref] = {
+            "RC-2": ObjectiveResult("RC-2", tuple(b.rc2)),
+            "RC-3": ObjectiveResult("RC-3", tuple(b.rc3)),
+            "RC-5": ObjectiveResult("RC-5", tuple(b.rc5)),
+        }
     return out
