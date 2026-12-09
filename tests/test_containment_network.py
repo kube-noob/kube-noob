@@ -337,3 +337,14 @@ def test_a_node_without_an_address_is_undetermined_and_other_kubelet_ports_are_a
 @pytest.mark.parametrize("junk", [None, [], "x", 5])
 def test_a_document_that_is_not_a_mapping_does_not_crash(junk: Any) -> None:
     network.objectives([_dep(), DENY_ALL, junk, *BASE], input_digest="d" * 64)
+
+
+def test_the_evaluator_can_skip_writing_suggested_manifests_without_changing_its_answer() -> None:
+    from kube_noob.debug.netpol import Inventory as NetInventory
+    from kube_noob.debug.netpol import check_reachability
+
+    inv = NetInventory([_dep(), DENY_ALL])
+    full = check_reachability(inv, "shop/deployment/web", "169.254.169.254", 80)
+    lean = check_reachability(inv, "shop/deployment/web", "169.254.169.254", 80, suggest=False)
+    assert full["verdict"] == lean["verdict"] == "denied"
+    assert all(not c.get("manifest") for c in lean.get("changes", []))

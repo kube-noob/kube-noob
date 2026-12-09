@@ -256,7 +256,7 @@ class _Asker:
     def __call__(self, source: str, dest: str, port: int, proto: str) -> str:
         mark = len(self.inv.notes)
         try:
-            return str(check_reachability(self.inv, source, dest, port, proto).get("verdict"))
+            return str(check_reachability(self.inv, source, dest, port, proto, suggest=False).get("verdict"))
         except ValueError:
             return "undetermined"
         finally:
