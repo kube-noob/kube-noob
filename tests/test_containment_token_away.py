@@ -258,3 +258,15 @@ def test_a_kubelet_on_its_node_shows_the_log_sees_addresses() -> None:
     # Behind a load balancer the kubelet's requests come from the balancer too: still nothing is compared.
     hidden = {**kubelet, "sourceIPs": ["10.0.0.4"]}
     assert _run([hidden, _use([OTHER], n=2)])["verdict"] == "contained"
+
+
+def test_a_workloads_account_that_impersonated_somebody_shows_a_right_the_input_may_not_hold() -> None:
+    """rt4 F2: a denied impersonation is refused before it is logged, so a logged `impersonatedUser` shows the
+    account holds the right. The input may not hold it; whoever the account became is outside the review."""
+    acted = {"username": "system:serviceaccount:shop:other"}
+    report = _run([HOME, _use([POD_IP], n=2, impersonatedUser=acted)])
+    assert report["verdict"] == "undetermined"
+    assert any("impersonated" in r for r in _web(report)["reasons"]), _web(report)["reasons"]
+    # The negative control: somebody else impersonating, from their own machine, is not this workload's doing.
+    other = _use([OTHER], n=3, user={"username": "jane"}, impersonatedUser=acted)
+    assert _run([HOME, other])["verdict"] == "contained"

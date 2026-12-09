@@ -771,6 +771,12 @@ def judge(
             kubelet.append(_entry(e, node=node, how=what))
             for ref in _on_node(w, node):
                 add(ref, ("RC-1",), "can", f"running:{e.user} {what} on node {node} at {e.at}", where)
+        if e.authenticated.startswith("system:serviceaccount:") and e.authenticated != e.user and not e.refused:
+            # The API server logs whom a request acted as only once the impersonation was allowed (rt4 F2): the
+            # account holds that right, whether or not the input grants it, and whoever it became is outside the review.
+            ans, _, aname = e.authenticated.removeprefix("system:serviceaccount:").partition(":")
+            for ref in w.by_account.get((ans, aname), []):
+                add(ref, ("RC-2",), "can", f"running:{e.authenticated} impersonated {e.user} at {e.at}", where)
         for ref in w.by_account.get((e.ns, e.name), []) if _minted(e) else []:
             dst = f"running:a token for serviceaccount {e.ns}/{e.name} was minted for {e.user} at {e.at}"
             add(ref, ("RC-2",), "can", dst, where)
