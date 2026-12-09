@@ -57,6 +57,38 @@ TETRAGON_LOSS = frozenset({"rate_limit_info", "process_throttle"})
 #: Destinations a forwarded flow out of a pod proves reached (G495). The metadata addresses are the cloud credential
 #: endpoints the network reader asks about; `reserved:world` is Cilium's label for anything outside the cluster.
 METADATA = frozenset({"169.254.169.254", "fd00:ec2::254", "100.100.100.200"})
+#: The same, and GCP's IPv6 metadata address and GKE's metadata server, compared as addresses: an expanded or
+#: IPv4-mapped spelling is the same endpoint (rt13 F5). DNS on one of them (port 53) is Cloud DNS's resolver, not
+#: the credential endpoint (rt13 F1).
+METADATA_IPS = frozenset(ipaddress.ip_address(a) for a in (*METADATA, "fd20:ce::254", "169.254.169.252"))
+
+
+def _ip(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        ip = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    return mapped if mapped is not None else ip
+
+
+def _metadata(address: str, port: int | None) -> bool:
+    return _ip(address) in METADATA_IPS and port != 53
+
+
+def _port_of(value: Any) -> int | None:
+    """A port as JSON writes one: an integer, an integral float (a Cloud Logging Struct number) or digits."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 KUBELET_PORTS = frozenset({10250, 10255})
 
 
@@ -70,6 +102,13 @@ class Flow:
     dest: str
     at: str
     node: str
+    #: Which log it came from, for the report (G499).
+    sensor: str = "Hubble"
+    #: False when the destination is only probably a path out (a non-pod address on a kubelet port that no log here
+    #: says is a node): it takes the verdict away without proving the path (rt13 F2).
+    sure: bool = True
+    #: The workload the log itself names as the source (GKE's `workload_name`), "" when it names none (rt13 F3).
+    workload: str = ""
 
 
 class _Other:
@@ -247,7 +286,7 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
     )
     port = _port(flow.get("l4"))
     shown = f"{address}:{port}" if port is not None else address
-    if address in METADATA:
+    if _metadata(address, port):
         what = f"the cloud metadata endpoint {shown}"
     elif "reserved:world" in labels:
         what = f"the internet, {shown}"
@@ -275,29 +314,32 @@ def _gke(body: dict[str, Any]) -> Flow | bool | None:
     payload = body.get("jsonPayload")
     record: dict[str, Any] = payload if isinstance(payload, dict) else body
     conn = record.get("connection")
-    if not isinstance(conn, dict) or not isinstance(record.get("disposition"), str):
+    disposition = _text(record.get("disposition")).lower()
+    direction = _text(conn.get("direction")).lower() if isinstance(conn, dict) else ""
+    # Only GKE's own words are GKE's: anything else with these two keys is a line nobody read (rt13 F4).
+    if not isinstance(conn, dict) or disposition not in {"allow", "deny"} or direction not in {"ingress", "egress"}:
         return False
-    if record["disposition"].lower() != "allow" or _text(conn.get("direction")).lower() != "egress":
+    if disposition != "allow" or direction != "egress":
         return None
     src, dest = record.get("src"), record.get("dest")
     src = src if isinstance(src, dict) else {}
     dest = dest if isinstance(dest, dict) else {}
-    if _text(dest.get("pod_name")):
+    if _k8s(dest.get("pod_name")):
         return None  # pod to pod: the peers reader follows those
     address = _text(dest.get("instance")) or _text(conn.get("dest_ip"))
-    raw_port = conn.get("dest_port")
-    port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) else None
+    port = _port_of(conn.get("dest_port"))
     shown = f"{address}:{port}" if port is not None else address
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
+    ip = _ip(address)
+    if ip is None:
         return None
-    if address in METADATA:
+    sure = True
+    if _metadata(address, port):
         what = f"the cloud metadata endpoint {shown}"
-    elif port in KUBELET_PORTS:
-        what = f"a node's kubelet, {shown}"
-    elif ip.is_global:
+    elif ip.is_global and not ip.is_multicast:
         what = f"the internet, {shown}"
+    elif port in KUBELET_PORTS:
+        # GKE does not say the address is a node's, as Cilium's `reserved:host` does: probably a kubelet (rt13 F2).
+        what, sure = f"a kubelet port on {shown}, which is not a pod", False
     else:
         return None
     ns = _k8s(src.get("namespace")) or _k8s(src.get("pod_namespace"))
@@ -308,6 +350,9 @@ def _gke(body: dict[str, Any]) -> Flow | bool | None:
         shown,
         _text(record.get("timestamp")) or _text(body.get("timestamp")),
         _text(record.get("node_name")),
+        sensor="GKE",
+        sure=sure,
+        workload=_k8s(src.get("workload_name")),
     )
 
 

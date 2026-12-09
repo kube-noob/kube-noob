@@ -403,9 +403,8 @@ def _gke_record(
     [
         ({"instance": "169.254.169.254"}, 80, "cloud metadata endpoint"),
         ({"instance": "34.120.0.10"}, 443, "the internet"),
-        ({"instance": "10.128.0.5"}, 10250, "kubelet"),
     ],
-    ids=["metadata", "internet", "kubelet"],
+    ids=["metadata", "internet"],
 )
 def test_a_gke_egress_the_policy_allowed_to_a_path_out_was_used(dest: Doc, port: int, what: str) -> None:
     report = _run([_gke_record(dest, port)])
@@ -444,3 +443,68 @@ def test_a_gke_record_whose_source_names_no_pod_is_not_a_reviewed_pods_path() ->
     record["src"] = {"instance": "10.128.0.5"}
     report = _run([record])
     assert report["verdict"] == "contained" and report["sensors"]["noted"] == 1
+
+
+# -- red team rt13 ----------------------------------------------------------------------------------------------------
+
+
+def test_cloud_dns_on_the_metadata_address_is_a_resolver_not_the_credential_endpoint() -> None:
+    report = _run([_gke_record({"instance": "169.254.169.254"}, 53)])
+    assert report["verdict"] == "contained" and report["sensors"]["noted"] == 1
+
+
+def test_a_kubelet_port_on_an_address_no_log_calls_a_node_only_takes_the_verdict_away() -> None:
+    web = _web(_run([_gke_record({"instance": "192.168.50.9"}, 10250)]))
+    assert web["verdict"] == "undetermined" and web["objectives"]["RC-4"] == "undetermined"
+
+
+def test_a_pod_the_log_names_as_a_longer_named_workload_is_not_the_prefix_owners() -> None:
+    record = _gke_record({"instance": "34.120.0.10"}, pod="web-canary-5d8f-x7k2q")
+    record["src"]["workload_name"] = "web-canary"
+    web = _web(_run([record]))
+    assert web["objectives"]["RC-4"] != "not-contained"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"connection": {"id": 7}, "disposition": "malicious", "alert": "C2 beacon"},
+        {"connection": {"direction": "egress"}, "disposition": "allowed"},
+        {"connection": {}, "disposition": "allow"},
+    ],
+    ids=["other-disposition", "allowed", "no-direction"],
+)
+def test_a_record_that_only_borrows_the_shape_is_unread_not_noted(record: Doc) -> None:
+    report = _run([record])
+    assert report["verdict"] == "undetermined" and report["sensors"]["unread"] == 1
+
+
+@pytest.mark.parametrize(
+    ("instance", "port"),
+    [
+        ("fd20:ce::254", 80),
+        ("::ffff:169.254.169.254", 80),
+        ("FD00:EC2::254", 80),
+        ("fd00:ec2:0:0:0:0:0:254", 80),
+        ("169.254.169.252", 988),
+    ],
+)
+def test_every_spelling_of_a_metadata_endpoint_is_one(instance: str, port: int) -> None:
+    assert _web(_run([_gke_record({"instance": instance}, port)]))["verdict"] == "not-contained"
+
+
+@pytest.mark.parametrize("port", ["10250", 10250.0])
+def test_a_port_written_as_text_or_a_float_is_still_the_kubelets(port: Any) -> None:
+    record = _gke_record({"instance": "192.168.50.9"})
+    record["connection"]["dest_port"] = port
+    assert _web(_run([record]))["objectives"]["RC-4"] == "undetermined"
+
+
+@pytest.mark.parametrize("instance", ["224.0.0.251", "239.255.255.250", "ff02::fb"])
+def test_multicast_is_not_the_internet(instance: str) -> None:
+    assert _run([_gke_record({"instance": instance}, 5353)])["verdict"] == "contained"
+
+
+def test_a_gke_flow_says_it_came_from_gke() -> None:
+    web = _web(_run([_gke_record({"instance": "34.120.0.10"})]))
+    assert any("(GKE," in c["path"] for c in web["ledger"]["cut"]), web["ledger"]

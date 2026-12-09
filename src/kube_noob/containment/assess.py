@@ -324,11 +324,15 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
     for f in sensors.flows:
         owners = w.of_pod(f.ns, f.pod)
+        # The log names a workload whose name runs on past the owner's (`web-canary` beside `web`): the pod is that
+        # workload's, which the input does not hold, not the owner's by its prefix (rt13 F3).
+        owners = [r for r in owners if not (f.workload and f.workload.startswith(r.rsplit("/", 1)[-1] + "-"))]
         for ref in owners:
-            # Cilium forwarded it: the path out was used, whatever the manifests say the policy allows (G495).
-            source = Source("export", sensors.digest, f"hubble flow {f.at or '(no time)'}")
-            dst = f"network:{f.what}, connected to from pod {f.pod} (Hubble, {f.at or 'an unknown time'})"
-            edge = Edge(f"workload:{ref}", dst, "reaches", "holds", source, sensor_module.BASIS)
+            # The dataplane forwarded it: the path out was used, whatever the manifests say the policy allows (G495).
+            source = Source("export", sensors.digest, f"{f.sensor} flow {f.at or '(no time)'}")
+            dst = f"network:{f.what}, connected to from pod {f.pod} ({f.sensor}, {f.at or 'an unknown time'})"
+            state = "holds" if f.sure else "undetermined"
+            edge = Edge(f"workload:{ref}", dst, "reaches", state, source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
         if not owners:
             unmatched.append(f"{f.ns}/{f.pod}")
@@ -337,7 +341,7 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             for ref, site in named:
                 if ap._ns(site.obj) == f.ns:
                     # A pod the review never saw, in a namespace it read, reached out: the input was not all there was.
-                    source = Source("export", sensors.digest, f"hubble flow {f.at or '(no time)'}")
+                    source = Source("export", sensors.digest, f"{f.sensor} flow {f.at or '(no time)'}")
                     dst = f"running:a pod the input does not hold, {f.ns}/{f.pod}, connected to {f.what}"
                     edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
                     merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
