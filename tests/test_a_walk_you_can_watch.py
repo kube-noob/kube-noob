@@ -326,9 +326,9 @@ def test_html_is_refused_where_there_is_no_walk_and_the_other_formats_still_work
 ) -> None:
     assert main(["--format", "html", "audit", "-f", str(FIXTURES / "complete")]) == 2
     captured = capsys.readouterr()
-    assert captured.out == "" and "`audit` has no walk to draw" in captured.err and "learn mechanism" in captured.err
+    assert captured.out == "" and "`audit` has no page of its own" in captured.err and "learn mechanism" in captured.err
     assert main(["--format", "html", "learn", "tracks"]) == 2
-    assert "`learn tracks` has no walk to draw" in capsys.readouterr().err
+    assert "`learn tracks` has no page of its own" in capsys.readouterr().err
     assert main(["--format", "mermaid", "learn", "mechanism", REQUEST, "-f", str(FIXTURES / "complete")]) == 2
     assert "posture reach" in capsys.readouterr().err
     assert main(["--format", "html", "learn", "mechanism", "mech-no-such", "-f", str(FIXTURES / "complete")]) == 2
