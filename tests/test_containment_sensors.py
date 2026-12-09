@@ -301,3 +301,74 @@ def test_a_file_that_starts_with_a_byte_order_mark_is_read() -> None:
     """rt8 F6."""
     report = _run(["﻿" + json.dumps(_falco("Notice"))])
     assert report["sensors"]["unread"] == 0
+
+
+# -- Cilium Hubble flows: a path out that was used (G495) ----------------------------------------------------------
+
+
+def _flow(
+    dst_ip: str = "169.254.169.254",
+    labels: list[str] | None = None,
+    verdict: str = "FORWARDED",
+    port: int = 80,
+    reply: bool = False,
+    pod: str = POD,
+) -> Doc:
+    return {
+        "flow": {
+            "time": "2026-12-08T11:00:00Z",
+            "verdict": verdict,
+            "IP": {"source": "10.244.1.7", "destination": dst_ip},
+            "l4": {"TCP": {"source_port": 40000, "destination_port": port}},
+            "source": {"namespace": NS, "pod_name": pod, "labels": ["k8s:app=web"]},
+            "destination": {"labels": labels or ["reserved:world"]},
+            "is_reply": reply,
+            "node_name": "n1",
+        },
+        "node_name": "n1",
+        "time": "2026-12-08T11:00:00Z",
+    }
+
+
+@pytest.mark.parametrize(
+    ("flow", "what"),
+    [
+        (_flow(), "metadata"),
+        (_flow("142.250.184.238", ["reserved:world"], port=443), "internet"),
+        (_flow("192.168.0.11", ["reserved:host"], port=10250), "kubelet"),
+    ],
+)
+def test_a_forwarded_flow_out_of_a_reviewed_pod_is_a_path_out_that_was_used(flow: Doc, what: str) -> None:
+    report = _run([flow])
+    web = _web(report)
+    assert web["verdict"] == "not-contained", web["reasons"]
+    assert any(what in r and "Hubble" in r for r in web["reasons"]), web["reasons"]
+
+
+@pytest.mark.parametrize(
+    "flow",
+    [
+        _flow(verdict="DROPPED"),
+        _flow(reply=True),
+        _flow("10.244.2.5", ["k8s:app=db"], port=5432),
+        _flow("192.168.0.11", ["reserved:host"], port=22),
+    ],
+)
+def test_the_negative_control_a_dropped_flow_a_reply_and_traffic_between_pods_change_nothing(flow: Doc) -> None:
+    report = _run([flow])
+    assert report["verdict"] == "contained", _web(report)["reasons"]
+    assert report["sensors"]["noted"] == 1
+
+
+def test_hubble_saying_it_lost_flows_is_a_loss() -> None:
+    lost = {
+        "lost_events": {"source": "OBSERVER_EVENTS_QUEUE", "num_events_lost": "12"},
+        "node_name": "n1",
+        "time": "2026-12-08T11:00:00Z",
+    }
+    assert _run([lost])["verdict"] == "undetermined"
+
+
+def test_a_flow_out_of_a_pod_the_input_does_not_hold_is_a_workload_the_review_never_saw() -> None:
+    report = _run([_flow(pod="stranger")])
+    assert _web(report)["objectives"]["RC-4"] == "undetermined"

@@ -294,6 +294,25 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
             edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
+    for f in sensors.flows:
+        owners = w.of_pod(f.ns, f.pod)
+        for ref in owners:
+            # Cilium forwarded it: the path out was used, whatever the manifests say the policy allows (G495).
+            source = Source("export", sensors.digest, f"hubble flow {f.at or '(no time)'}")
+            dst = f"network:{f.what}, connected to from pod {f.pod} (Hubble, {f.at or 'an unknown time'})"
+            edge = Edge(f"workload:{ref}", dst, "reaches", "holds", source, sensor_module.BASIS)
+            merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
+        if not owners:
+            unmatched.append(f"{f.ns}/{f.pod}")
+            if f.ns not in reviewed:
+                out_of_scope += 1
+            for ref, site in named:
+                if ap._ns(site.obj) == f.ns:
+                    # A pod the review never saw, in a namespace it read, reached out: the input was not all there was.
+                    source = Source("export", sensors.digest, f"hubble flow {f.at or '(no time)'}")
+                    dst = f"running:a pod the input does not hold, {f.ns}/{f.pod}, connected to {f.what}"
+                    edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
+                    merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
     return out
@@ -371,6 +390,8 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     more = max(0, len(sensed["alerts"]) - 10) + int(sensed["alertsWithheld"])
     if more:
         out.append(f"  and {more} more alerts; --format json lists the first 50")
+    for f in sensed.get("flows", [])[:10]:
+        out.append(f"  connection out: pod '{flat(f['pod'])}' reached {flat(f['to'])} at {flat(f['at'])} (Hubble)")
     if sensed["unmatched"]:
         out.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in sensed["unmatched"][:10]))
     if sensed.get("outOfScope"):

@@ -2977,7 +2977,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="FILE",
-        help="a runtime sensor's JSON output (Falco with json_output, Tetragon's export): each alert about a reviewed "
+        help="a runtime sensor's JSON output (Falco with json_output, Tetragon's export, `hubble observe -o json`): "
+        "a Hubble flow Cilium forwarded out of a reviewed pod to the metadata endpoint, the internet or a kubelet is a "
+        "path out that was used; each alert about a reviewed "
         "workload's pod (Falco Warning and above, a Tetragon TracingPolicy hit) takes its verdict away; an alert that "
         "names no pod, or a line that is not one, leaves the report undetermined. A sensor's silence improves nothing",
     )

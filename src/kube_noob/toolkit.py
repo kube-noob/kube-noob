@@ -723,7 +723,8 @@ class ContainmentIn(_In):
     )
     sensor_events: Annotated[str, Sized("sensor_events")] | None = Field(
         None,
-        description="A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export). "
+        description="A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export, "
+        "`hubble observe -o json`). "
         "Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing.",
     )
     audit_policy: str | None = Field(
