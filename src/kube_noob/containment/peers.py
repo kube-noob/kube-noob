@@ -31,6 +31,7 @@ from kube_noob.containment.model import Edge, Source
 from kube_noob.containment.network import (
     _ADMIN_KINDS,
     BASIS,
+    CLUSTER_DNS,
     CNI_ENFORCES,
     CONTROLLER_LABELS,
     DNS_PORTS,
@@ -97,6 +98,28 @@ def _numbers(ports: Any) -> list[tuple[int, str]] | None:
     return out or None
 
 
+#: (namespace, label) of each cluster resolver `network` asks about, as a NetworkPolicy peer selects it.
+_RESOLVERS = {
+    (ns, k, v)
+    for _, dest, _ in CLUSTER_DNS
+    if ":" in dest
+    for ns, kv in [dest.split(":", 1)]
+    for k, v in [kv.split("=", 1)]
+}
+
+
+def _a_cluster_resolver(peer: dict[str, Any]) -> bool:
+    """A peer that selects one of the cluster resolvers and nothing else: its namespace by name, its pods by label."""
+    names = _get(peer, "namespaceSelector", "matchLabels")
+    labels = _get(peer, "podSelector", "matchLabels")
+    if not isinstance(names, dict) or not isinstance(labels, dict) or set(names) != {"kubernetes.io/metadata.name"}:
+        return False
+    ns = names["kubernetes.io/metadata.name"]
+    return not _get(peer, "podSelector", "matchExpressions") and any(
+        (ns, k, v) in _RESOLVERS for k, v in labels.items()
+    )
+
+
 def _dns_only(rule: dict[str, Any]) -> bool:
     numbers = _numbers(rule.get("ports"))
     return numbers is not None and {p for p, _ in numbers} <= DNS_PORTS
@@ -145,6 +168,9 @@ class _Cluster:
         self.admin_allows = _admin_allows(docs)
         self.labels_read = _policy_label_keys(docs)
         self.shut = [self._may_deny(n) for n in range(len(self.sites))]
+        # A policy of a kind the evaluator does not enforce here may allow what NetworkPolicy denies: a Cilium,
+        # Calico or Antrea policy, or an admin tier. With one in the input, "denied" is not believed.
+        self.other_policies = any("Policy" in str(d.get("kind")) and d.get("kind") != "NetworkPolicy" for d in docs)
         self.storage = _Storage(docs)
 
     def _may_deny(self, n: int) -> bool:
@@ -190,7 +216,7 @@ class _Cluster:
             return False
         numbers = _numbers(rule.get("ports"))
         src, dst = _endpoint(self.refs[i]), _endpoint(self.refs[j])
-        if not self.shut[j] or self.ask is None or numbers is None or src is None or dst is None:
+        if not self.shut[j] or self.other_policies or self.ask is None or numbers is None or src is None or dst is None:
             return False
         for e in (src, dst):
             ns, kind, name = e.split("/")
@@ -225,54 +251,70 @@ def _only_names(sel: Any) -> bool:
     return selector_keys(sel) == {"kubernetes.io/metadata.name"}
 
 
+#: CSI volume attributes that name the share or bucket itself; a provisioner's own attributes do not.
+_SHARE_ATTRIBUTES = ("bucketName", "bucket", "source", "share")
+
+
 class _Storage:
-    """Which volume a claim is, so that two claims of one volume are one place to write."""
+    """Every name a claim's volume goes by, so that two claims of one volume, or of one share, are one place to write.
+
+    A claim is known by its own name, by the PersistentVolume bound to it, and by what that volume points at: an NFS
+    server and path (a path inside another one is inside it), a CSI driver and handle (an EFS access point is in its
+    file system), or the bucket or share a CSI volume's attributes name."""
 
     def __init__(self, docs: list[dict[str, Any]]) -> None:
-        pvs: dict[str, tuple[str, ...]] = {}
-        self.claim: dict[tuple[str, str], tuple[str, ...]] = {}
+        pvs: dict[str, set[tuple[str, ...]]] = {}
+        self.claim: dict[tuple[str, str], set[tuple[str, ...]]] = {}
         for d in docs:
             if d.get("kind") != "PersistentVolume":
                 continue
             name, spec = str(_get(d, "metadata", "name")), d.get("spec")
             spec = spec if isinstance(spec, dict) else {}
+            keys = pvs[name] = {("pv", name)}
             csi, nfs = spec.get("csi"), spec.get("nfs")
             if isinstance(csi, dict) and csi.get("volumeHandle"):
-                pvs[name] = ("csi", str(csi.get("driver")), str(csi["volumeHandle"]))
-            elif isinstance(nfs, dict) and nfs.get("path"):
-                pvs[name] = ("nfs", str(nfs.get("server")), str(nfs["path"]))
-            else:
-                pvs[name] = ("pv", name)
+                driver, handle = str(csi.get("driver")), str(csi["volumeHandle"])
+                keys.add(("csi", driver, handle.split(":", maxsplit=1)[0] if "efs" in driver else handle))
+                attrs = csi.get("volumeAttributes")
+                for k in _SHARE_ATTRIBUTES:
+                    if isinstance(attrs, dict) and attrs.get(k):
+                        keys.add(("share", driver, str(attrs[k])))
+            if isinstance(nfs, dict) and nfs.get("path"):
+                keys.add(("nfs", str(nfs.get("server")), "/" + str(nfs["path"]).strip("/")))
+            for local in ("hostPath", "local"):
+                if isinstance(spec.get(local), dict) and spec[local].get("path"):
+                    keys.add(("host", "/" + str(spec[local]["path"]).strip("/")))
             ref = spec.get("claimRef")
             if isinstance(ref, dict) and ref.get("name"):
-                self.claim[(str(ref.get("namespace") or "default"), str(ref["name"]))] = pvs[name]
+                self.claim.setdefault((str(ref.get("namespace") or "default"), str(ref["name"])), set()).update(keys)
         for d in docs:
             if d.get("kind") == "PersistentVolumeClaim":
                 volume = _get(d, "spec", "volumeName")
                 if isinstance(volume, str) and volume:
                     key = (_ns(d), str(_get(d, "metadata", "name")))
-                    self.claim.setdefault(key, pvs.get(volume, ("pv", volume)))
+                    self.claim.setdefault(key, set()).update(pvs.get(volume, {("pv", volume)}))
 
-    def key(self, ns: str, claim: str) -> tuple[str, ...]:
-        return self.claim.get((ns, claim), ("pvc", ns, claim))
+    def keys(self, ns: str, claim: str) -> frozenset[tuple[str, ...]]:
+        return frozenset({("pvc", ns, claim), *self.claim.get((ns, claim), set())})
 
 
-def _claims(site: _Site, ns: str, storage: _Storage) -> list[tuple[tuple[str, ...], str, bool, str]]:
-    """(volume, claim name, whether this pod can write it, field) for each claim a container of the pod mounts."""
+def _claims(site: _Site, ns: str, storage: _Storage) -> list[tuple[frozenset[tuple[str, ...]], str, bool, str]]:
+    """(the names its volume goes by, claim name, whether this pod can write it, field) for each claim a container of
+    the pod mounts."""
     mounts: dict[str, list[dict[str, Any]]] = {}
     for _at, c in _located_containers(site.spec, site):
         for m in [*_list(c.get("volumeMounts")), *_list(c.get("volumeDevices"))]:
             if isinstance(m, dict):
                 mounts.setdefault(str(m.get("name")), []).append(m)
     base = ".".join(str(k) for k in site.path) + "." if site.path else ""
-    out: list[tuple[tuple[str, ...], str, bool, str]] = []
+    out: list[tuple[frozenset[tuple[str, ...]], str, bool, str]] = []
     for i, v in enumerate(_list(site.spec.get("volumes"))):
         source = v.get("persistentVolumeClaim") if isinstance(v, dict) else None
         claim = source.get("claimName") if isinstance(source, dict) else None
         if not isinstance(source, dict) or not isinstance(claim, str) or str(v.get("name")) not in mounts:
             continue
         read_only = source.get("readOnly") is True or all(m.get("readOnly") is True for m in mounts[str(v.get("name"))])
-        out.append((storage.key(ns, claim), claim, not read_only, f"{base}volumes[{i}].persistentVolumeClaim"))
+        out.append((storage.keys(ns, claim), claim, not read_only, f"{base}volumes[{i}].persistentVolumeClaim"))
     if site.obj.get("kind") == "StatefulSet":
         sts = str(_get(site.obj, "metadata", "name"))
         for i, t in enumerate(_list(_get(site.obj, "spec", "volumeClaimTemplates"))):
@@ -280,16 +322,41 @@ def _claims(site: _Site, ns: str, storage: _Storage) -> list[tuple[tuple[str, ..
             if isinstance(name, str) and name in mounts:
                 read_only = all(m.get("readOnly") is True for m in mounts[name])
                 at = f"spec.volumeClaimTemplates[{i}]"
-                out.append((("template", ns, f"{name}-{sts}-"), f"{name}-{sts}-*", not read_only, at))
+                # Matched on the claim names the template makes, before anything resolves them to a volume.
+                made = {
+                    k for (cns, claim), ks in storage.claim.items() if cns == ns and _made(claim, name, sts) for k in ks
+                }
+                keys = frozenset({("template", ns, f"{name}-{sts}-"), *made})
+                out.append((keys, f"{name}-{sts}-*", not read_only, at))
     return out
 
 
-def _same_volume(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
-    if a[0] != "template" and b[0] == "template":
-        a, b = b, a
-    if a[0] == "template" and b[0] == "pvc":
-        return a[1] == b[1] and b[2].startswith(a[2]) and b[2][len(a[2]) :].isdigit()
-    return a == b
+def _made(claim: str, template: str, sts: str) -> bool:
+    prefix = f"{template}-{sts}-"
+    return claim.startswith(prefix) and claim[len(prefix) :].isdigit()
+
+
+def _same_volume(a: frozenset[tuple[str, ...]], b: frozenset[tuple[str, ...]]) -> bool:
+    """Whether two sets of names name one place: a name in common, a claim a template makes, or one NFS path inside the
+    other on the same server."""
+    if a & b:
+        return True
+    for x in a:
+        for y in b:
+            for t, c in ((x, y), (y, x)):
+                if (
+                    t[0] == "template"
+                    and c[0] == "pvc"
+                    and t[1] == c[1]
+                    and c[2].startswith(t[2])
+                    and c[2][len(t[2]) :].isdigit()
+                ):
+                    return True
+            if x[0] == y[0] in {"nfs", "host"} and x[:-1] == y[:-1]:
+                p, q = x[-1], y[-1]
+                if p == q or p.startswith(q.rstrip("/") + "/") or q.startswith(p.rstrip("/") + "/"):
+                    return True
+    return False
 
 
 def _edge(me: str, digest: str, dst: str, state: str, at: str, why: tuple[str, ...] = ()) -> Edge:
@@ -339,7 +406,7 @@ def _network(c: _Cluster, i: int, digest: str, out: Sideways) -> None:
                 at = f"NetworkPolicy/{ns}/{name} spec.egress[{r}].to[{p}]"
                 if not isinstance(peer, dict):
                     continue  # `network` reports a peer that cannot be read
-                if "ipBlock" in peer:
+                if peer.get("ipBlock") is not None:  # `ipBlock: null` is unset, and the selectors beside it apply
                     block = peer["ipBlock"]
                     if isinstance(block, dict) and not _public_left(block.get("cidr"), block.get("except")):
                         cidr = str(block.get("cidr"))
@@ -362,8 +429,8 @@ def _network(c: _Cluster, i: int, digest: str, out: Sideways) -> None:
                     continue
                 if peer.get("podSelector") is None and peer.get("namespaceSelector") is None:
                     continue  # an empty peer matches nothing
-                if _dns_only(rule) and peer.get("namespaceSelector") is not None:
-                    continue  # a resolver: `network` reports it as a relay
+                if _dns_only(rule) and _a_cluster_resolver(peer):
+                    continue  # the cluster resolver: `network` reports it as a relay, under its own assumption
                 matched = [j for j in range(len(c.sites)) if c.selects(peer, ns, j)]
                 who = _say(peer, ns)
                 # "Every namespace" that matches pods of this one only names pods the input does not hold.
