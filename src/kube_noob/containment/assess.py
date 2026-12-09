@@ -25,6 +25,7 @@ from kube_noob import attack_paths as ap
 from kube_noob.containment import admission, identity, inpod, network, peers, runtime
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
+from kube_noob.containment.sensors import SensorLog
 
 SCHEMA = "kube-noob/containment v1"
 #: How many entries each ledger list carries before it says how many more there are.
@@ -118,7 +119,12 @@ def _associated(data: list[dict[str, Any]]) -> frozenset[tuple[str, str]]:
 
 
 def assess_documents(
-    docs: list[Any], prof: Profile, *, input_digest: str, log: runtime.Log | None = None
+    docs: list[Any],
+    prof: Profile,
+    *,
+    input_digest: str,
+    log: runtime.Log | None = None,
+    sensors: SensorLog | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away."""
@@ -176,6 +182,9 @@ def assess_documents(
         for ref, by_objective in seen_edges.items():
             for oid, found in by_objective.items():
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
+    sensed: dict[str, Any] | None = None
+    if sensors is not None:
+        sensed = _sensed(sensors, named, merged)
     # A pod's own verdict first, then the pods beside it: one that can act on a pod that is not contained is not.
     alone = {
         ref: decide([ObjectiveResult(o, tuple(e), tuple(u)) for o, (e, u) in objs.items()], accepted=prof.closes).state
@@ -214,7 +223,7 @@ def assess_documents(
         )
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
     states = [w["verdict"] for w in workloads]
-    if not workloads or refused or not_read or (ran is not None and ran["reasons"]):
+    if not workloads or refused or not_read or (ran is not None and ran["reasons"]) or (sensed and sensed["reasons"]):
         states.append("undetermined")
     state = worst(states)
     return {
@@ -232,19 +241,49 @@ def assess_documents(
         "inputDigest": input_digest,
         "input": {"refused": refused[:LEDGER_CAP], "notRead": not_read[:LEDGER_CAP], "workloads": len(workloads)},
         "runtime": ran,
+        "sensors": sensed,
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
         "workloads": workloads,
     }
 
 
-def assess_text(text: str, prof: Profile, *, log: runtime.Log | None = None) -> dict[str, Any]:
+def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, Any]) -> dict[str, Any]:
+    """Each alert about a reviewed workload's pod takes its RC-1 away; one about a pod the input does not hold, in a
+    namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493."""
+    from kube_noob.containment import sensors as sensor_module
+    from kube_noob.containment.model import Edge, Source
+
+    w = runtime._Workloads(named)
+    unmatched: list[str] = []
+    for a in sensors.alerts:
+        if not a.pod:
+            continue
+        what = f"{a.sensor} rule '{a.rule}' ({a.severity}) fired in pod {a.pod} at {a.at or 'an unknown time'}"
+        owners = w.of_pod(a.ns, a.pod)
+        if not owners:
+            unmatched.append(f"{a.ns}/{a.pod}")
+        targets = [(ref, "RC-1", f"running:{what}") for ref in owners] or [
+            (ref, "RC-4", f"running:a pod the input does not hold, {a.ns}/{a.pod}: {what}")
+            for ref, site in named
+            if ap._ns(site.obj) == a.ns
+        ]
+        for ref, oid, dst in targets:
+            source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
+            edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
+            merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
+    return sensor_module.section(sensors, unmatched)
+
+
+def assess_text(
+    text: str, prof: Profile, *, log: runtime.Log | None = None, sensors: SensorLog | None = None
+) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
 
     docs = load_documents(text)
     ap.refuse_if_no_objects(docs)
     digest = hashlib.sha256(text.encode()).hexdigest()
-    return assess_documents([d.data for d in docs], prof, input_digest=digest, log=log)
+    return assess_documents([d.data for d in docs], prof, input_digest=digest, log=log, sensors=sensors)
 
 
 def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
@@ -289,6 +328,29 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
     return lines
 
 
+def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
+    from kube_noob.blast_radius import flat
+
+    if sensed is None:
+        return []
+    out = [
+        f"sensor: {sensed['lines']} event(s), {len(sensed['alerts']) + sensed['alertsWithheld']} alert(s); "
+        f"{sensed['note']}"
+    ]
+    out += [f"sensor: {reason}" for reason in sensed["reasons"]]
+    for a in sensed["alerts"][:10]:
+        where = f"pod '{flat(a['pod'])}'" if a["pod"] else "no pod named"
+        out.append(
+            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}) in {where} at {flat(a['at'])}"
+        )
+    more = max(0, len(sensed["alerts"]) - 10) + int(sensed["alertsWithheld"])
+    if more:
+        out.append(f"  and {more} more alerts; --format json lists the first 50")
+    if sensed["unmatched"]:
+        out.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in sensed["unmatched"][:10]))
+    return out
+
+
 def render_text(report: dict[str, Any]) -> list[str]:
     """The report as lines: the verdict, what was not evaluated, then each workload that is not contained."""
     from kube_noob.blast_radius import flat
@@ -306,6 +368,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
     if inp["refused"] or inp["notRead"]:
         lines.append(f"input: {len(inp['refused'])} object(s) refused, {len(inp['notRead'])} not read")
     lines += _runtime_lines(report["runtime"])
+    lines += _sensor_lines(report.get("sensors"))
     for w in report["workloads"]:
         lines.append("")
         objectives = ", ".join(f"{k} {v}" for k, v in w["objectives"].items())

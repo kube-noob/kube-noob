@@ -380,6 +380,53 @@ def _runtime(ran: object) -> tuple[str, bool]:
     )
 
 
+def _sensors(sensed: object) -> tuple[str, bool]:
+    """What a runtime sensor saw, and whether that section was readable."""
+    if sensed is None:
+        return "", True
+    if not isinstance(sensed, dict) or any(k not in sensed for k in ("alerts", "reasons", "note")):
+        return (
+            '<section class="runtime"><h2>What a sensor saw</h2><p class="unreadable">The sensor section of this '
+            "report is unreadable; read the JSON report.</p></section>",
+            False,
+        )
+    alerts = _items(sensed.get("alerts"))
+    if alerts is None:
+        rows = '<li class="unreadable">unreadable; read the JSON report</li>'
+    else:
+        rows = "".join(
+            f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}) in "
+            f"{_t(a.get('pod'), 200) or 'no pod it names'} <time>{_t(a.get('at'), 60)}</time></li>"
+            if isinstance(a, dict)
+            else '<li class="unreadable">an unreadable entry</li>'
+            for a in alerts
+        )
+    more = _more(sensed.get("alertsWithheld"))
+    reasons = _list(sensed.get("reasons"))
+    blind = (
+        f'<div class="blind"><h3>Why these alerts leave the report undetermined</h3><ul>{reasons}</ul></div>'
+        if reasons
+        else ""
+    )
+    unmatched = _items(sensed.get("unmatched")) or []
+    stray = (
+        f"<h3>Pods no workload here owns, that a sensor alerted on</h3><ul>{_list(unmatched, 300)}</ul>"
+        if unmatched
+        else ""
+    )
+    body = f"<h3>Alerts</h3><ul>{rows}{more}</ul>" if rows or more else "<p>No alert.</p>"
+    noted = _count(sensed.get("noted"))
+    lead = (
+        f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "
+        "of them were what a running pod does, and change nothing."
+    )
+    return (
+        f'<section class="runtime"><h2>What a sensor saw</h2><p class="lead">{lead}</p>{blind}{body}{stray}'
+        f'<p class="caveat">{_t(sensed.get("note"))}.</p></section>',
+        True,
+    )
+
+
 def _profile(prof: object) -> str:
     if not isinstance(prof, dict):
         return '<p class="unreadable">The profile this verdict rests on is unreadable; read the JSON report.</p>'
@@ -414,6 +461,8 @@ def render_html(report: dict[str, Any]) -> str:
     workloads = [w for w in raw if isinstance(w, dict)] if isinstance(raw, list) else []
     dropped = (len(raw) - len(workloads)) if isinstance(raw, list) else (0 if raw is None else 1)
     ran_html, ran_ok = _runtime(report.get("runtime"))
+    sensed_html, sensed_ok = _sensors(report.get("sensors"))
+    ran_ok = ran_ok and sensed_ok
     verdict = report.get("verdict")
     stated = _state(verdict)
     drawn = [_drawn(w)[0] for w in workloads]
@@ -473,7 +522,7 @@ def render_html(report: dict[str, Any]) -> str:
         f"<main>{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
-        f"{ran_html}"
+        f"{ran_html}{sensed_html}"
         f'<section class="profile"><h2>What this verdict rests on</h2>{_profile(report.get("profile"))}'
         '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
         f"Input digest <code>{_t(report.get('inputDigest'), 80)}</code>, report schema "

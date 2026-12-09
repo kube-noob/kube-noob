@@ -1,0 +1,227 @@
+"""A runtime sensor's alerts as evidence against a containment verdict (G493).
+
+kube-noob runs no sensor and never will. An operator who runs one can hand its JSON output to
+`posture contain --sensor-events FILE`: each alert about a reviewed workload's pod takes that workload's verdict away,
+the same way an audit event does. A sensor sees what no manifest and no audit log can -- a shell spawned inside a
+container, a sensitive file opened, a TracingPolicy's kprobe hit -- and the verdict is where that evidence lands.
+
+Read, one JSON object per line:
+
+- **Falco** (`json_output: true`): `rule`, `priority`, `time`, `output_fields."k8s.ns.name"` and
+  `output_fields."k8s.pod.name"`. An alert is Warning or above; Notice and below are counted, and change nothing.
+- **Tetragon** (the export file or `export-stdout`): one top-level key naming the event. A `process_kprobe`,
+  `process_tracepoint`, `process_uprobe` or `process_lsm` event comes from a TracingPolicy the operator wrote, so it
+  is a detection (its `policy_name` is the rule); `process_exec` and `process_exit` are what a running pod does, and
+  are counted only. The pod is `<event>.process.pod.{namespace,name}`.
+
+What holds the module up:
+
+- Alerts can only take a verdict away; a file with none changes nothing, and a sensor's silence is not evidence.
+- An alert that names no pod, and a line that is not a sensor event, are never dropped: they leave the report
+  undetermined, and say why, because kube-noob cannot tell which workload they concern.
+- An alert from before the review counts: a foothold taken then is still there.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from kube_noob.sanitize import loads_bounded
+
+BASIS = "runtime sensor alerts (Falco, Tetragon), as read by kube_noob.containment.sensors"
+NOTE = "a sensor that raised no alert is not evidence that nothing happened"
+MAX_LISTED = 50
+
+#: Falco priorities that are alerts, highest first (falco.yaml `priority`); Notice and below are what a pod does.
+FALCO_ALERTS = ("emergency", "alert", "critical", "error", "warning")
+FALCO_QUIET = frozenset({"notice", "informational", "info", "debug"})
+#: Tetragon events a TracingPolicy produces: each is a detection the operator wrote.
+TETRAGON_DETECTIONS = ("process_kprobe", "process_tracepoint", "process_uprobe", "process_usdt", "process_lsm")
+TETRAGON_QUIET = frozenset({"process_exec", "process_exit", "process_loader"})
+#: Records in which a sensor says it lost events (fable1): what it dropped is not in the file.
+TETRAGON_LOSS = frozenset({"rate_limit_info", "process_throttle"})
+
+
+class _Lost:
+    """A sensor's own record that it dropped events."""
+
+    def __init__(self, where: str) -> None:
+        self.where = where
+
+
+@dataclass(frozen=True)
+class Alert:
+    sensor: str
+    rule: str
+    severity: str
+    ns: str
+    pod: str
+    at: str
+    node: str
+
+
+@dataclass
+class SensorLog:
+    alerts: list[Alert] = field(default_factory=list)
+    lost: list[str] = field(default_factory=list)
+    noted: int = 0
+    unread: int = 0
+    lines: int = 0
+    digest: str = ""
+
+    @property
+    def reasons(self) -> list[str]:
+        """Why these alerts cannot all be placed, so the report cannot be contained."""
+        out = []
+        if self.unread:
+            out.append(f"{self.unread} line(s) of the sensor file could not be read as Falco or Tetragon events")
+        for where in self.lost[:MAX_LISTED]:
+            out.append(f"the sensor dropped events ({where}): the alerts it would have raised are missing, not absent")
+        unplaced = sum(1 for a in self.alerts if not a.pod)
+        if unplaced:
+            out.append(f"{unplaced} alert(s): each names no pod, so kube-noob cannot tell which workload it concerns")
+        return out
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _drops(fields: dict[str, Any]) -> int:
+    """The events a Falco record says were dropped: `n_drops` (syscall event drop) or `scap.n_drops*` (metrics)."""
+    total = 0
+    for key, value in fields.items():
+        name = str(key).rpartition(".")[2]
+        if name == "n_drops" or (str(key).startswith("scap.n_drops") and name.startswith("n_drops")):
+            if isinstance(value, bool):
+                continue
+            try:
+                total += int(value)
+            except (TypeError, ValueError):
+                total += 1  # a count nobody can read is not zero
+    return total
+
+
+def _falco(body: dict[str, Any]) -> Alert | _Lost | bool | None:
+    """An alert, a loss, None for a quiet event, False when this is not a Falco event."""
+    rule, priority = body.get("rule"), body.get("priority")
+    fields = body.get("output_fields")
+    if not isinstance(rule, str) or not isinstance(priority, str) or not isinstance(fields, dict):
+        return False
+    if rule.startswith("Falco internal:"):
+        dropped = _drops(fields)
+        host = _text(body.get("hostname")) or _text(fields.get("falco.host")) or "an unnamed host"
+        return (
+            _Lost(f"falco on {host}: {dropped} event(s), {_text(body.get('time')) or 'no time'}") if dropped else None
+        )
+    level = priority.strip().lower()
+    if level in FALCO_QUIET:
+        return None
+    if level not in FALCO_ALERTS:
+        return False  # a priority Falco does not have is not read as a quiet one
+    return Alert(
+        "falco",
+        rule.strip(),
+        priority.strip(),
+        _text(fields.get("k8s.ns.name")),
+        _text(fields.get("k8s.pod.name")),
+        _text(body.get("time")),
+        _text(body.get("hostname")),
+    )
+
+
+def _tetragon(body: dict[str, Any]) -> Alert | _Lost | bool | None:
+    kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET or k in TETRAGON_LOSS]
+    if len(kinds) != 1 or not isinstance(body[kinds[0]], dict):
+        return False
+    kind = kinds[0]
+    if kind in TETRAGON_QUIET:
+        return None
+    if kind in TETRAGON_LOSS:
+        where = (
+            f"tetragon on {_text(body.get('node_name')) or 'an unnamed node'}, {_text(body.get('time')) or 'no time'}"
+        )
+        if kind == "process_throttle":
+            started = str(body[kind].get("type", "")).upper().endswith("START")
+            return _Lost(f"{where}: throttling started") if started else None
+        raw = body[kind].get("number_of_dropped_process_events")
+        try:
+            dropped = int(raw)
+        except (TypeError, ValueError):
+            dropped = 1
+        return _Lost(f"{where}: {dropped} process event(s)") if dropped else None
+    event = body[kind]
+    process = event.get("process")
+    pod = process.get("pod") if isinstance(process, dict) else None
+    pod = pod if isinstance(pod, dict) else {}
+    policy = _text(event.get("policy_name")) or kind
+    return Alert(
+        "tetragon",
+        policy,
+        kind,
+        _text(pod.get("namespace")),
+        _text(pod.get("name")),
+        _text(body.get("time")),
+        _text(body.get("node_name")),
+    )
+
+
+def read(lines: Iterable[str]) -> SensorLog:
+    """Falco and Tetragon JSON, one event per line. Blank lines are skipped; anything else is read or counted."""
+    log = SensorLog()
+    digest = hashlib.sha256()
+    for line in lines:
+        text = line.strip()
+        digest.update(text.encode("utf-8", "replace") + b"\n")
+        if not text:
+            continue
+        log.lines += 1
+        try:
+            body = loads_bounded(text)
+        except (ValueError, RecursionError):
+            body = None
+        found: Alert | _Lost | bool | None = False
+        if isinstance(body, dict):
+            found = _falco(body)
+            if found is False:
+                found = _tetragon(body)
+        if found is False:
+            log.unread += 1
+        elif isinstance(found, Alert):
+            log.alerts.append(found)
+        elif isinstance(found, _Lost):
+            log.lost.append(found.where)
+        else:
+            log.noted += 1
+    log.digest = digest.hexdigest()
+    return log
+
+
+def entry(a: Alert) -> dict[str, str]:
+    return {
+        "sensor": a.sensor,
+        "rule": a.rule,
+        "severity": a.severity,
+        "pod": f"{a.ns}/{a.pod}" if a.pod else "",
+        "at": a.at,
+        "node": a.node,
+    }
+
+
+def section(log: SensorLog, unmatched: list[str]) -> dict[str, Any]:
+    alerts = [entry(a) for a in log.alerts]
+    return {
+        "lines": log.lines,
+        "alerts": alerts[:MAX_LISTED],
+        "alertsWithheld": max(0, len(alerts) - MAX_LISTED),
+        "noted": log.noted,
+        "unread": log.unread,
+        "unmatched": sorted(set(unmatched))[:MAX_LISTED],
+        "lost": log.lost[:MAX_LISTED],
+        "digest": log.digest,
+        "reasons": log.reasons,
+        "note": NOTE,
+    }

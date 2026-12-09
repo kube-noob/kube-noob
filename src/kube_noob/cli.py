@@ -2961,6 +2961,15 @@ def build_parser() -> argparse.ArgumentParser:
         "nothing never improves it",
     )
     pct.add_argument(
+        "--sensor-events",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a runtime sensor's JSON output (Falco with json_output, Tetragon's export): each alert about a reviewed "
+        "workload's pod (Falco Warning and above, a Tetragon TracingPolicy hit) takes its verdict away; an alert that "
+        "names no pod, or a line that is not one, leaves the report undetermined. A sensor's silence improves nothing",
+    )
+    pct.add_argument(
         "--audit-policy",
         default=None,
         metavar="FILE",
@@ -5124,9 +5133,21 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             from kube_noob.containment import auditpolicy
 
             log.blind = auditpolicy.blind(auditpolicy.load(_read(a.audit_policy)))
+    sensed = None
+    if a.sensor_events:
+        from kube_noob.containment import sensors
+
+        for f in a.sensor_events:
+            if not Path(f).is_file():
+                raise ConfigError(f"--sensor-events names one file of sensor events: {f}")
+        with contextlib.ExitStack() as files:
+            opened = [files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.sensor_events]
+            sensed = sensors.read(itertools.chain.from_iterable(opened))
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
-        report = assess.assess_text("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof, log=log)
+        report = assess.assess_text(
+            "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof, log=log, sensors=sensed
+        )
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     if a.format == "text":
