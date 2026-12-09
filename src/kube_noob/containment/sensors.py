@@ -109,6 +109,8 @@ class Flow:
     sure: bool = True
     #: The workload the log itself names as the source (GKE's `workload_name`), "" when it names none (rt13 F3).
     workload: str = ""
+    #: The source address, when the log names no pod (OVN-Kubernetes): placed by the Pods the input exports (G500).
+    src_ip: str = ""
 
 
 class _Other:
@@ -356,6 +358,60 @@ def _gke(body: dict[str, Any]) -> Flow | bool | None:
     )
 
 
+_OVN_NAME = re.compile(r'name="([^"]*)"')
+_OVN_WORD = re.compile(r'\b(verdict|direction)="?([A-Za-z-]+)"?')
+_OVN_FIELD = re.compile(r"\b(nw_src|nw_dst|ipv6_src|ipv6_dst|tp_dst)=([^,\s]+)")
+#: An ACL a namespace owns names it: a NetworkPolicy's (`NP:<namespace>:...`) and an EgressFirewall's.
+_OVN_NAMESPACED = re.compile(r"^(?:NP|EF):([^:]+):")
+
+
+def _ovn(text: str) -> Flow | bool | None:
+    """An OVN-Kubernetes ACL audit log line (`/var/log/ovn/acl-audit-log.log`, OpenShift's network policy audit
+    logging), G500. It is text, not JSON: `<time>|<serial>|acl_log(...)|<severity>|name="<acl>", verdict=<allow|drop>,
+    severity=..., direction=<from-lport|to-lport>: <protocol>,...,nw_src=...,nw_dst=...,tp_dst=...`. Traffic leaving
+    a pod is `from-lport`. An allowed connection from a pod to a path out was used, as a Hubble flow is; the line names
+    only addresses, so the pod is the one the exported Pods give that address, and the namespace, when the ACL is a
+    namespace's, is the one its name carries. OVN writes 20 lines a second per node by default and drops the rest, so
+    a quiet log is never read as nothing."""
+    if "acl_log(" not in text:
+        return False
+    name = _OVN_NAME.search(text)
+    words = {k: v.lower() for k, v in _OVN_WORD.findall(text)}
+    fields = dict(_OVN_FIELD.findall(text.partition(": ")[2] if ": " in text else text))
+    if name is None or set(words) != {"verdict", "direction"}:
+        return False
+    if words["verdict"] != "allow" or words["direction"] != "from-lport":
+        return None
+    address = fields.get("nw_dst") or fields.get("ipv6_dst", "")
+    src = fields.get("nw_src") or fields.get("ipv6_src", "")
+    port = _port_of(fields.get("tp_dst"))
+    ip = _ip(address)
+    if ip is None or _ip(src) is None:
+        return False  # an allowed line whose addresses cannot be read is a line nobody read
+    shown = f"{address}:{port}" if port is not None else address
+    sure = True
+    if _metadata(address, port):
+        what = f"the cloud metadata endpoint {shown}"
+    elif ip.is_global and not ip.is_multicast:
+        what = f"the internet, {shown}"
+    elif port in KUBELET_PORTS:
+        what, sure = f"a kubelet port on {shown}", False
+    else:
+        return None
+    owned = _OVN_NAMESPACED.match(name.group(1))
+    return Flow(
+        what,
+        _k8s(owned.group(1)) if owned else "",
+        "",
+        shown,
+        text.partition("|")[0].strip(),
+        "",
+        sensor="OVN",
+        sure=sure,
+        src_ip=src,
+    )
+
+
 def read(lines: Iterable[str]) -> SensorLog:
     """Falco and Tetragon JSON, one event per line. Blank lines are skipped; anything else is read or counted."""
     log = SensorLog()
@@ -371,6 +427,8 @@ def read(lines: Iterable[str]) -> SensorLog:
         except (ValueError, RecursionError):
             body = None
         found: Alert | Flow | _Lost | _Other | bool | None = False
+        if body is None:
+            found = _ovn(text)
         if isinstance(body, dict):
             found = _falco(body)
             if found is False:
@@ -384,7 +442,7 @@ def read(lines: Iterable[str]) -> SensorLog:
         elif isinstance(found, Alert):
             log.alerts.append(found)
         elif isinstance(found, Flow):
-            if found.pod and found.ns:
+            if (found.pod and found.ns) or found.src_ip:
                 log.flows.append(found)
             else:
                 log.noted += 1  # a flow from the host or an unresolved source: not a pod's path out

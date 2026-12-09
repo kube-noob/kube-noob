@@ -508,3 +508,105 @@ def test_multicast_is_not_the_internet(instance: str) -> None:
 def test_a_gke_flow_says_it_came_from_gke() -> None:
     web = _web(_run([_gke_record({"instance": "34.120.0.10"})]))
     assert any("(GKE," in c["path"] for c in web["ledger"]["cut"]), web["ledger"]
+
+
+# -- G500: OVN-Kubernetes ACL audit log (OpenShift network policy audit logging) --------------------------------------
+
+POD_IP = "10.128.2.18"
+
+
+def _exported_pod() -> Doc:
+    spec = copy.deepcopy(_dep()["spec"]["template"]["spec"])
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "web", "namespace": NS, "labels": {"app": "web"}},
+        "spec": spec,
+        "status": {"podIP": POD_IP, "podIPs": [{"ip": POD_IP}], "hostIP": "10.0.0.5"},
+    }
+
+
+def _acl(
+    dst: str,
+    port: int = 443,
+    verdict: str = "allow",
+    direction: str = "from-lport",
+    src: str = POD_IP,
+    name: str = f"NP:{NS}:Egress:0",
+) -> str:
+    return (
+        f'2026-12-08T11:00:00.139Z|00004|acl_log(ovn_pinctrl0)|INFO|name="{name}", verdict={verdict}, '
+        f"severity=alert, direction={direction}: tcp,vlan_tci=0x0000,dl_src=0a:58:0a:81:02:12,"
+        f"dl_dst=0a:58:0a:81:02:14,nw_src={src},nw_dst={dst},nw_tos=0,nw_ecn=0,nw_ttl=64,nw_frag=no,"
+        f"tp_src=34566,tp_dst={port},tcp_flags=syn"
+    )
+
+
+def _pod_report(lines: list[str], docs: list[Doc] | None = None) -> Doc:
+    given = copy.deepcopy(docs if docs is not None else [_exported_pod(), *BASE])
+    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=sensors.read(lines))
+
+
+def _pod_web(report: Doc) -> Doc:
+    (found,) = [w for w in report["workloads"] if w["workload"] == "Pod/shop/web"]
+    return dict(found)
+
+
+def test_the_ovn_negative_control_drops_ingress_and_traffic_inside_change_nothing() -> None:
+    baseline = _pod_report([])
+    assert baseline["verdict"] == "contained", _pod_web(baseline)["reasons"]
+    quiet = [
+        _acl("34.120.0.10", verdict="drop"),
+        _acl("34.120.0.10", direction="to-lport"),
+        _acl("10.128.3.9", 8080),
+        _acl("169.254.169.254", 53),
+    ]
+    report = _pod_report(quiet)
+    assert report["verdict"] == "contained" and report["sensors"]["noted"] == 4
+
+
+@pytest.mark.parametrize(
+    ("dst", "port", "what"),
+    [("169.254.169.254", 80, "metadata"), ("34.120.0.10", 443, "internet")],
+)
+def test_an_allowed_ovn_connection_from_an_exported_pods_address_to_a_path_out_was_used(
+    dst: str, port: int, what: str
+) -> None:
+    report = _pod_report([_acl(dst, port)])
+    web = _pod_web(report)
+    assert web["verdict"] == "not-contained" and web["objectives"]["RC-4"] == "not-contained"
+    assert what in report["sensors"]["flows"][0]["to"]
+    assert any("(OVN," in c["path"] for c in web["ledger"]["cut"])
+
+
+def test_an_ovn_address_no_exported_pod_has_in_a_reviewed_namespace_is_a_pod_the_review_never_saw() -> None:
+    report = _pod_report([_acl("34.120.0.10", src="10.128.9.9")])
+    assert _pod_web(report)["objectives"]["RC-4"] == "undetermined"
+    assert report["sensors"]["unmatched"] == [f"{NS}/10.128.9.9"]
+
+
+def test_an_ovn_connection_no_pod_and_no_namespace_can_place_leaves_the_report_undetermined() -> None:
+    report = _pod_report([_acl("34.120.0.10", src="10.128.9.9", name="ANP:allow-egress:Egress:0")])
+    assert report["verdict"] == "undetermined"
+    assert any("no exported Pod has" in r for r in report["sensors"]["reasons"])
+
+
+def test_a_host_network_pods_address_places_no_ovn_connection() -> None:
+    pod = _exported_pod()
+    pod["spec"]["hostNetwork"] = True
+    report = _pod_report([_acl("34.120.0.10", name="ANP:x:Egress:0")], [pod, *BASE])
+    assert any("no exported Pod has" in r for r in report["sensors"]["reasons"])
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "2026-12-08T11:00:00Z|00004|acl_log(ovn_pinctrl0)|INFO|verdict=allow, direction=from-lport: tcp,nw_dst=1.1.1.1",
+        '2026-12-08T11:00:00Z|00004|acl_log(ovn_pinctrl0)|INFO|name="NP:shop:Egress:0", severity=alert: tcp',
+        _acl("not-an-address"),
+    ],
+    ids=["no-name", "no-verdict", "bad-address"],
+)
+def test_an_acl_line_that_cannot_be_read_whole_is_unread(line: str) -> None:
+    report = _pod_report([line])
+    assert report["verdict"] == "undetermined" and report["sensors"]["unread"] == 1

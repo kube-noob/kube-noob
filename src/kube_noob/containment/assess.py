@@ -18,6 +18,7 @@ Each workload carries a ledger, the shape the report is read in:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from typing import Any
 
@@ -322,8 +323,19 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
             edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
-    for f in sensors.flows:
-        owners = w.of_pod(f.ns, f.pod)
+    by_address = _pod_by_address(named)
+    placeless: list[str] = []
+    for raw in sensors.flows:
+        f = raw
+        if not f.pod and f.src_ip:
+            # OVN names an address, not a pod: the pod is the one exported Pods give it, alone (G500).
+            placed = by_address.get(f.src_ip.strip().lower())
+            if placed is not None:
+                f = dataclasses.replace(raw, ns=placed[0], pod=placed[1])
+            elif not f.ns:
+                placeless.append(f"{f.src_ip} reached {f.what}")
+                continue
+        owners = w.of_pod(f.ns, f.pod) if f.pod else []
         # The log names a workload whose name runs on past the owner's (`web-canary` beside `web`): the pod is that
         # workload's, which the input does not hold, not the owner's by its prefix (rt13 F3).
         owners = [r for r in owners if not (f.workload and f.workload.startswith(r.rsplit("/", 1)[-1] + "-"))]
@@ -335,19 +347,47 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             edge = Edge(f"workload:{ref}", dst, "reaches", state, source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
         if not owners:
-            unmatched.append(f"{f.ns}/{f.pod}")
+            unmatched.append(f"{f.ns}/{f.pod or f.src_ip}")
             if f.ns not in reviewed:
                 out_of_scope += 1
             for ref, site in named:
                 if ap._ns(site.obj) == f.ns:
                     # A pod the review never saw, in a namespace it read, reached out: the input was not all there was.
                     source = Source("export", sensors.digest, f"{f.sensor} flow {f.at or '(no time)'}")
-                    dst = f"running:a pod the input does not hold, {f.ns}/{f.pod}, connected to {f.what}"
+                    who = f.pod or f"the pod at {f.src_ip}"
+                    dst = f"running:a pod the input does not hold, {f.ns}/{who}, connected to {f.what}"
                     edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
                     merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
+    if placeless:
+        out["reasons"] = [
+            *out["reasons"],
+            f"{len(placeless)} connection(s) out that the network allowed name only an address no exported Pod has "
+            f"and no namespace ({', '.join(placeless[:3])}): kube-noob cannot tell which workload made them; export "
+            "the Pods with their status",
+        ]
     return out
+
+
+def _pod_by_address(named: list[tuple[str, Any]]) -> dict[str, tuple[str, str]]:
+    """A pod's own address (status.podIP and podIPs) -> (namespace, pod), from exported Pods; never a host-network
+    pod's, which shares its node's, and never an address two pods give (a finished pod's, reused)."""
+    seen: dict[str, set[tuple[str, str]]] = {}
+    for _, site in named:
+        pod = site.obj
+        status = pod.get("status")
+        if pod.get("kind") != "Pod" or not isinstance(status, dict) or site.spec.get("hostNetwork") is True:
+            continue
+        found = {status.get("podIP")} | {
+            x.get("ip")
+            for x in status.get("podIPs") or []
+            if isinstance(status.get("podIPs"), list) and isinstance(x, dict)
+        }
+        for a in found:
+            if isinstance(a, str) and a.strip():
+                seen.setdefault(a.strip().lower(), set()).add((ap._ns(pod), ap._name(pod)))
+    return {a: next(iter(who)) for a, who in seen.items() if len(who) == 1}
 
 
 def _clouded(
