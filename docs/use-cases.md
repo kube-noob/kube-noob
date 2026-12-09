@@ -1294,6 +1294,18 @@ kube-noob posture contain -f k8s/ --profile containment.yaml
 kube-noob --format json posture contain -f k8s/ -f rbac-export.yaml --profile containment.yaml
 ```
 
+**Is it still true?** The verdict is about the objects it read. Give it the API server's audit log since then and it
+says what changed under it while the workload ran: a NetworkPolicy deleted, a role bound, a debugging container added,
+a command run in the pod. Any of those leaves the verdict undetermined (exit 5) and names who, what and when. The log
+never improves a verdict, and one that shows nothing is not evidence that nothing happened; an empty log, a line that
+cannot be read and a log that ends before the manifests were collected are undetermined too. Only the request's
+metadata is read, never a body, so an audit policy at `Metadata` level is enough. A connection between two pods, a call
+made straight to a kubelet and what a process does inside its container are in no API audit log, and are not answered.
+
+```bash
+kube-noob posture contain -f k8s/ --profile containment.yaml --audit-log audit.log --collected-at 2026-12-08T10:00:00Z
+```
+
 ### AI and GPU workloads: the pods an operator runs for you
 
 A KServe `InferenceService` or a KubeRay `RayCluster`, `RayService` or `RayJob` does not keep its pod spec at

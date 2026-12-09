@@ -72,6 +72,7 @@ from kube_noob.attack_paths import (
     _tokens,
     resource_matches,
 )
+from kube_noob.containment import deputies
 from kube_noob.containment.model import Edge, ObjectiveResult, Source
 
 RBAC_COMPLETE = "rbac-input-complete"
@@ -135,7 +136,11 @@ def _objectives_for(cap: Capability) -> tuple[str, ...]:
     return ("RC-2",)
 
 
-_Rights = tuple[list[Capability], list[Gap], list[Unclassified], list[str], list[str]]
+#: What one account may do: ranked rights, unread roles, unexplained rules, scopes it creates ServiceAccounts in,
+#: guardrails it may write, and controllers that act for it.
+_Rights = tuple[
+    list[Capability], list[Gap], list[Unclassified], list[str], list[str], list[tuple[deputies.Deputy, str, str]]
+]
 
 #: (API group, resource, what it guards). A write to any of them -- create, update, patch, delete -- undoes what the
 #: other objectives rest on after deploy. Admission policies, their bindings and webhook configurations are exempt
@@ -235,7 +240,14 @@ def _rights(work: Inventory, ns: str, sa: str, book: RoleBook) -> _Rights:
     unclassified: list[Unclassified] = []
     grants = _grants(work, ns, sa, gaps, book)
     caps = _api_capabilities(work, grants, unclassified, account=(ns, sa))
-    return caps, gaps, unclassified, _creates_serviceaccounts(grants), _guardrail_writes(grants)
+    return (
+        caps,
+        gaps,
+        unclassified,
+        _creates_serviceaccounts(grants),
+        _guardrail_writes(grants),
+        deputies.acting_for(grants),
+    )
 
 
 _WORKLOADS = "create or change workloads"
@@ -567,7 +579,7 @@ def _siblings(
             named += 1
             if account not in rights:
                 rights[account] = _rights(work, account[0], account[1], book)
-            sib_caps, gaps, unclassified, mints, writes = rights[account]
+            sib_caps, gaps, unclassified, mints, writes, _ = rights[account]
             via = f"via serviceaccount:{account[0]}/{account[1]} ({how})"
             for cap in sib_caps:
                 b.edge(_objectives_for(cap), "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", first)
@@ -696,7 +708,15 @@ def objectives(
             first = min(at for name, at in held if name == sa)
             if (ns, sa) not in rights:
                 rights[(ns, sa)] = _rights(work, ns, sa, book)
-            caps, gaps, unclassified, mints, writes = rights[(ns, sa)]
+            caps, gaps, unclassified, mints, writes, acting = rights[(ns, sa)]
+            for deputy, resource, scope in acting:
+                b.edge(
+                    ("RC-2", "RC-3", "RC-5"),
+                    "can",
+                    f"deputy:{deputy.does}, by writing {resource}.{deputy.group} ({scope}) {via}",
+                    "undetermined",
+                    f"{first}; closed by {deputy.closed_by} ({deputy.source})",
+                )
             found = {"RC-2": False, "RC-3": False, "RC-5": False}
             for guard in writes:
                 found["RC-5"] = True

@@ -24,7 +24,7 @@ python -c "import sys; sys.path.insert(0,'src'); from kube_noob import __version
 
 As of 2026-11-23 on `release/0.10.0`, merged up to `b8ad0f0`: version 0.13.0, 103 rules,
 31 NIST SP 800-53 Rev. 5 controls,
-67 offline playbooks, 9 red-team scenarios, 6 tracks with 23 lessons, 58 MCP tools. These seven figures are
+67 offline playbooks, 9 red-team scenarios, 6 tracks with 24 lessons, 58 MCP tools. These seven figures are
 asserted against the code by `tests/test_guidance.py::test_the_website_queue_states_the_real_numbers`, so this
 paragraph cannot drift the way the compliance document's heading did. `docs/scorecard.md` and
 `krew/noob.yaml` are generated from the same source and are worth copying from rather than retyping.
@@ -64,6 +64,7 @@ published site, not a thing to copy into it. The one that had actually drifted o
 | 42 | **Containment asks where a pod's traffic can go (G471).** For the containment page: one Deployment, three egress policies -- none (the metadata endpoint is reachable: not contained), `0.0.0.0/0` plus `::/0` with only `169.254.169.254/32` excepted (fd00:ec2::254 still reachable: not contained -- the dual-stack trap), and default-deny with DNS allowed (undetermined: DNS is a relay). Learn lesson: "A deny you did not see enforced is an assumption" -- every closed network edge carries `cni-enforces-networkpolicy`. |
 | 43 | **`kube-noob posture contain` (G474).** The containment page gets its command: a profile file shown beside the report, and the ledger as the hero -- "path out: privileged container [change spec.template.spec.containers[0].securityContext.privileged]", "accept in the profile, if true: cni-enforces-networkpolicy". Show RC-5 as the part competitors skip: who can undo the answer after deploy (write a Pod Security label, a NetworkPolicy, an admission policy, an SCC), and the mutating webhook that closes only when the profile says it preserves containment. Learn workflow: write a profile, run the command, cut one edge, run it again, watch the ledger shrink. |
 | 44 | **Lateral movement decides the containment verdict (G477).** For the containment page, and a story worth telling straight: our own verdict said `contained` for a pod that could reach every other pod, a red team found it, and here is the pair. Two manifests, one egress rule apart: `web` may call a contained `db` (contained), then the same `db` gains `hostPID: true` and `web` becomes undetermined without one character of `web` changing. Learn lesson: "One pod is a foothold". | `/containment/`, `/learn/` | `tests/test_containment_sideways.py` |
+| 45 | **"Is it still contained?" (G479).** The containment page's second half: the same workload, the same manifests, and an audit log. Show the one line that takes the verdict away ("while it ran: 'jane' ran a command in it: pod 'shop/web-5d8f-x7k2q'"), and the sentence that makes it honest: a log that shows nothing is not evidence that nothing happened. Learn: the walk `mech-sec-one-pod-is-a-foothold` (G481), and the deputy table (G480) as a reference page of which controllers act for whom and what closes each. | `/containment/`, `/learn/mechanisms/` | `tests/test_containment_runtime.py`, `src/kube_noob/containment/deputies.py` |
 
 ## Checklist for the weekend session
 

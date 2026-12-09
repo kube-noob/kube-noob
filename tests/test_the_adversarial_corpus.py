@@ -1,4 +1,4 @@
-"""The adversarial corpus: sixteen inputs built to make a scanner under-report, each with its honest answer.
+"""The adversarial corpus: inputs built to make a scanner under-report, each with its honest answer.
 
 Three external reviews, asked separately what would most increase this product's credibility with a defence
 buyer, landed on the same artifact: not a better claim, but a set of manifests that make a scanner report less
@@ -56,18 +56,25 @@ ALLOWED_DOTTED = frozenset(
         "apps.openshift.io",
         "argoproj.io",
         "audit.example.invalid",
+        "audit.k8s.io",
+        "audit.log",
         "before.json",
         "corpus.py",
         "discovery.k8s.io",
+        "early.log",
         "example.com",
         "example.invalid",
         "guidance.md",
         "honest-answer.yaml",
+        "kube-noob.dev",
         "kubernetes.io",
         "metadata.name",
+        "networking.k8s.io",
         "observability.example.invalid",
         "policy.example.invalid",
+        "profile.yaml",
         "projectcalico.org",
+        "quiet.log",
         "rbac.authorization.k8s.io",
         "rbac.k8s.io",
         "registry.example.com",
@@ -86,7 +93,7 @@ def record(case: Path) -> dict[str, Any]:
 
 
 def test_the_corpus_is_not_empty_and_every_case_has_a_record() -> None:
-    assert len(CASES) >= 16, "a case was removed; the corpus is append-only like the guidance table"
+    assert len(CASES) >= 19, "a case was removed; the corpus is append-only like the guidance table"
     for case in CASES:
         assert (case / "honest-answer.yaml").is_file()
 
