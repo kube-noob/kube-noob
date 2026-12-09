@@ -442,6 +442,58 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
     )
 
 
+RUNNING_BASIS = "running pods' spec and status, as read by kube_noob.containment.runtime"
+
+
+def running(sites: list[tuple[str, _Site]], *, input_digest: str) -> dict[str, list[Edge]]:
+    """Exported Pods whose running state is not the reviewed spec (G488): an ephemeral container (only the
+    `ephemeralcontainers` subresource adds one, and it stays), a status for a container the spec does not name, and a
+    first process observed as UID 0. Each is undetermined; a Pod with no status, and a manifest from git, show
+    nothing either way. A non-zero UID proves nothing, since a privileged process can change its identity."""
+    out: dict[str, list[Edge]] = {}
+
+    def add(ref: str, dst: str, field: str) -> None:
+        edge = Edge(
+            f"workload:{ref}", dst, "can", "undetermined", Source("manifest", input_digest, field), RUNNING_BASIS
+        )
+        out.setdefault(ref, []).append(edge)
+
+    for ref, site in sites:
+        pod = site.obj
+        if pod.get("kind") != "Pod":
+            continue
+        name = _name(pod)
+        spec, status = pod.get("spec"), pod.get("status")
+        spec = spec if isinstance(spec, dict) else {}
+        status = status if isinstance(status, dict) else {}
+        debuggers = {
+            str(c.get("name"))
+            for key, field in (("ephemeralContainers", spec), ("ephemeralContainerStatuses", status))
+            for c in _list(field.get(key))
+            if isinstance(c, dict)
+        }
+        for d in sorted(debuggers):
+            add(ref, f"running:ephemeral container {d} was added to pod {name} after it started", "ephemeralContainers")
+        named = {
+            str(c.get("name"))
+            for key in ("initContainers", "containers", "ephemeralContainers")
+            for c in _list(spec.get(key))
+            if isinstance(c, dict)
+        }
+        for key in ("initContainerStatuses", "containerStatuses"):
+            for c in _list(status.get(key)):
+                if not isinstance(c, dict):
+                    continue
+                cname = str(c.get("name"))
+                if spec and cname not in named:
+                    add(ref, f"running:pod {name} reports container {cname}, which its spec does not name", key)
+                uid = _get(c, "user", "linux", "uid")
+                if isinstance(uid, int) and not isinstance(uid, bool) and uid == 0:
+                    dst = f"running:container {cname} of pod {name} runs its first process as UID 0"
+                    add(ref, dst, f"status.{key}[].user.linux.uid")
+    return out
+
+
 #: Labels that name the version of a template a pod was made from.
 _REVISIONS = ("pod-template-hash", "controller-revision-hash")
 

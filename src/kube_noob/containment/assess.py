@@ -164,6 +164,8 @@ def assess_documents(
     named = list(zip(network._refs(sites), sites, strict=True))
     for ref, found in runtime.drifted(named, input_digest=input_digest).items():
         merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[0].extend(found)
+    for ref, found in runtime.running(named, input_digest=input_digest).items():
+        merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[0].extend(found)
     if log is not None:
         none_held = {
             ref
