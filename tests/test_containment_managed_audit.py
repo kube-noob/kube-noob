@@ -89,3 +89,47 @@ def test_an_envelope_that_holds_something_other_than_an_event_is_unread(line: st
 
 def test_a_raw_event_is_still_read_as_itself() -> None:
     assert _run([EXEC])["runtime"]["entered"][0]["pod"] == f"{NS}/web-5d8f-x7k2q"
+
+
+# -- red team rt15 ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        {"records": [], "events": [{"message": json.dumps(EXEC)}]},
+        {"events": [], "message": json.dumps(EXEC)},
+        {"properties": {"log": json.dumps(QUIET)}, "message": json.dumps(EXEC)},
+        {"message": json.dumps(QUIET), "log": json.dumps(EXEC)},
+        {**QUIET, "message": json.dumps(EXEC)},
+    ],
+    ids=["two-lists", "list-and-payload", "two-payloads", "message-and-log", "event-beside-payload"],
+)
+def test_an_envelope_with_two_candidates_is_unread_not_its_first(envelope: Doc) -> None:
+    report = _run([envelope])
+    assert report["verdict"] == "undetermined" and report["runtime"]["unread"] >= 1
+
+
+def test_aks_kube_audit_admin_leaves_out_reads_and_says_so() -> None:
+    line = json.dumps({"category": "kube-audit-admin", "properties": {"log": json.dumps(QUIET)}})
+    report = _run("\n".join([json.dumps(OPENING), line]))
+    assert report["verdict"] == "undetermined"
+    assert any("kube-audit-admin" in r for r in report["runtime"]["reasons"])
+
+
+def test_one_page_of_a_longer_cloudwatch_answer_says_the_rest_is_missing() -> None:
+    page = json.dumps({"events": [{"message": json.dumps(QUIET)}], "nextToken": "abc"})
+    report = _run("\n".join([json.dumps(OPENING), page]))
+    assert any("next token" in r for r in report["runtime"]["reasons"])
+
+
+def test_a_forwarded_line_from_a_container_other_than_the_api_server_is_unread() -> None:
+    forged = json.dumps({"log": json.dumps(QUIET), "stream": "stdout", "kubernetes": {"container_name": "app"}})
+    real = json.dumps({"log": json.dumps(EXEC), "kubernetes": {"container_name": "kube-apiserver"}})
+    log = runtime.read([json.dumps(OPENING), forged, real], since=None)
+    assert log.unread == 1 and log.total == 2
+
+
+def test_a_cloudwatch_subscription_payloads_log_events_are_read() -> None:
+    payload = json.dumps({"messageType": "DATA_MESSAGE", "logEvents": [{"id": "1", "message": json.dumps(EXEC)}]})
+    assert _run([json.loads(payload)])["runtime"]["entered"]
