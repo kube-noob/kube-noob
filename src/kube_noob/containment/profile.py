@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from kube_noob.containment.admission import MUTATION_PRESERVES
-from kube_noob.containment.identity import RBAC_COMPLETE, SECRETS_HOLD_NO_CREDENTIALS
+from kube_noob.containment.identity import RBAC_COMPLETE, SECRETS_HOLD_NO_CREDENTIALS, WEBSOCKET_CREATE
 from kube_noob.containment.inpod import ADMISSION_DEFAULTS, DEVICES
 from kube_noob.containment.network import CNI_ENFORCES, DNS_NOT_RELAY
 from kube_noob.containment.peers import BOUNDARY, WORKLOADS_COMPLETE
@@ -44,6 +44,10 @@ KNOWN_ASSUMPTIONS: dict[str, str] = {
     MUTATION_PRESERVES: "no admission object in the cluster weakens a pod it changes or opens a policy it generates",
     WORKLOADS_COMPLETE: "the workloads and volumes in the input are all the cluster has",
     DNS_NOT_RELAY: "the cluster resolver carries nothing out: it answers cluster names or forwards to a filter",
+    WEBSOCKET_CREATE: (
+        "the API server is Kubernetes 1.35 or later with AuthorizePodWebsocketUpgradeCreatePermission on, "
+        "so get on pods/exec without create opens nothing"
+    ),
     DEVICES: "a device a pod asks for (a GPU, an SR-IOV function) gives it no way to the node",
 }
 _TOP = frozenset({"apiVersion", "kind", "metadata", "spec"})

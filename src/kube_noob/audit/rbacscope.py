@@ -217,6 +217,15 @@ def escalation_paths(d: Document, scope: str, where: str) -> Iterator[Found]:
             yield at, message, sev
         if names(rr, "pods/exec", "pods/attach") and verbs & {"create", "*"}:
             yield at, "Grants exec/attach into pods.", Severity.MEDIUM
+        elif names(rr, "pods/exec", "pods/attach") and "get" in verbs:
+            # A WebSocket upgrade is a GET (G484): https://kubernetes.io/docs/reference/command-line-tools-reference/
+            # feature-gates/ (AuthorizePodWebsocketUpgradeCreatePermission, beta and on from 1.35).
+            yield (
+                at,
+                "Grants get on pods/exec or pods/attach, which opens a shell over a WebSocket before Kubernetes 1.35 "
+                "and wherever AuthorizePodWebsocketUpgradeCreatePermission is turned off.",
+                Severity.MEDIUM,
+            )
         if names(rr, "nodes/proxy"):
             yield at, "Grants nodes/proxy (kubelet API access).", None
         # Kubernetes RBAC good practices, "Workload creation" and "Persistent volume creation":

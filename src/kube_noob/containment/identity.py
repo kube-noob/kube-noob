@@ -48,6 +48,8 @@ import re
 from typing import Any
 
 from kube_noob.attack_paths import (
+    EXEC_BY_GET,
+    RELAY,
     SA_MOUNT_DIR,
     Capability,
     Gap,
@@ -124,6 +126,11 @@ def _unexplained(verbs: set[str]) -> tuple[str, ...]:
 
 #: Rights that are every write, guardrails included: whoever holds one can rewrite any guardrail.
 _ANY_WRITE_PREFIXES = ("full control", "escalate, bind or impersonate")
+
+
+WEBSOCKET_CREATE = "websocket-upgrade-needs-create"
+"""The assumption that the API server is Kubernetes 1.35 or later with AuthorizePodWebsocketUpgradeCreatePermission on,
+so `get` on pods/exec or pods/attach without `create` opens nothing (G484)."""
 
 
 def _objectives_for(cap: Capability) -> tuple[str, ...]:
@@ -655,11 +662,17 @@ def _cloud(b: _Builder, site: _Site, ns: str, accounts: set[str], index: _CloudI
 
 
 def objectives(
-    inv: Inventory, *, input_digest: str, associated: frozenset[tuple[str, str]] = frozenset()
+    inv: Inventory,
+    *,
+    input_digest: str,
+    associated: frozenset[tuple[str, str]] = frozenset(),
+    relays: dict[str, list[tuple[str, str]]] | None = None,
 ) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
     own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``). ``associated``: the
-    (namespace, ServiceAccount) pairs an EKS PodIdentityAssociation gives a cloud role."""
+    (namespace, ServiceAccount) pairs an EKS PodIdentityAssociation gives a cloud role. ``relays``, when given, is
+    filled with (scope, where) for each right a pod's token holds to reach pods through the API server: which pods
+    those are is the peers reader's to follow (G485), so no edge is written for it here."""
     work = copy.copy(inv)
     work.not_read, work.refused, work.rbac_unread = list(inv.not_read), list(inv.refused), list(inv.rbac_unread)
     rbac_unread = sorted(set(inv.rbac_unread))
@@ -729,7 +742,16 @@ def objectives(
                 for oid in oids:
                     found[oid] = True
                 where = cap.grants[0].binding if cap.grants and cap.grants[0].binding else cap.evidence
-                b.edge(oids, "can", f"capability:{cap.name} ({cap.scope}) {via}", "holds", f"{first}; {where}")
+                what = f"capability:{cap.name} ({cap.scope}) {via}"
+                if cap.name.startswith(RELAY):
+                    # Not an escalation: the pods it reaches are followed as peers, where their own verdicts decide.
+                    b.edge(("RC-2",), "can", what + " (its pods are followed as peers)", "absent", f"{first}; {where}")
+                    if relays is not None:
+                        relays.setdefault(ref, []).append((cap.scope, f"{first}; {where}"))
+                elif cap.name.startswith(EXEC_BY_GET):
+                    b.edge(oids, "can", what, "absent", f"{first}; {where}", (WEBSOCKET_CREATE,))
+                else:
+                    b.edge(oids, "can", what, "holds", f"{first}; {where}")
             for gap in gaps:
                 b.edge(
                     ("RC-2", "RC-3", "RC-5"),

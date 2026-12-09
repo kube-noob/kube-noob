@@ -1903,6 +1903,10 @@ def reads_secrets(rule: dict[str, Any]) -> bool:
 
 
 _READ = frozenset({"get", "list", "watch"})
+#: Ranked rights whose reach depends on more than RBAC: get-only exec on the API server's version, and a relay on which
+#: pods are in its scope.
+EXEC_BY_GET = "exec into pods with get alone (a WebSocket upgrade)"
+RELAY = "reach pods past NetworkPolicy through the API server (proxy, port-forward)"
 _WRITE = ("create", "update", "patch", "delete", "deletecollection")
 _RBAC_OBJECTS = frozenset({"roles", "rolebindings", "clusterroles", "clusterrolebindings"})
 _RBAC_GROUPS = frozenset({"rbac.authorization.k8s.io", "authorization.openshift.io"})
@@ -1914,9 +1918,9 @@ _SENSITIVE: tuple[tuple[str, str, frozenset[str], str], ...] = (
     ("", "secrets", frozenset({"create"}), "mint-secret"),
     ("", "pods/exec", frozenset({"get", "create"}), "exec"),
     ("", "pods/attach", frozenset({"get", "create"}), "exec"),
-    ("", "pods/portforward", frozenset({"get", "create"}), ""),
-    ("", "pods/proxy", frozenset({"get", "create", "update", "patch", "delete"}), ""),
-    ("", "services/proxy", frozenset({"get", "create", "update", "patch", "delete"}), ""),
+    ("", "pods/portforward", frozenset({"get", "create"}), "relay"),
+    ("", "pods/proxy", frozenset({"get", "create", "update", "patch", "delete"}), "relay"),
+    ("", "services/proxy", frozenset({"get", "create", "update", "patch", "delete"}), "relay"),
     ("", "nodes/proxy", frozenset({"get", "create", "update", "patch", "delete"}), "kubelet"),
     ("", "pods/ephemeralcontainers", frozenset({"patch", "update"}), "ephemeral"),
     ("", "serviceaccounts/token", frozenset({"create"}), "token"),
@@ -1959,7 +1963,7 @@ _HARMLESS_CREATE = {
 _HARMLESS_WRITE_GROUPS = {"events": frozenset({"", "events.k8s.io"}), "leases": frozenset({"coordination.k8s.io"})}
 #: Capabilities this change added. A grant that already has full control in a scope does not list them again for
 #: that scope: they are inside it, and listing twelve paths where main listed six was noise (G273).
-_SUBSUMED_BY_FULL = frozenset({"ephemeral", "token", "mint-secret", "pv", "webhooks", "csr"})
+_SUBSUMED_BY_FULL = frozenset({"ephemeral", "token", "mint-secret", "pv", "webhooks", "csr", "relay"})
 #: OpenShift binds system:authenticated to impersonate `userextras/scopes.authorization.openshift.io` only: "purely
 #: tightening ... does not grant access to impersonate in general" (openshift-apiserver pkg/bootstrappolicy/
 #: policy.go, ScopeImpersonationRoleName, commit 9fc0918d1c6908e8e8ceb8e215e86bde4aeaabec). Impersonating extras
@@ -2037,6 +2041,10 @@ def _pair_open(g: Grant, r: str, v: str, have: set[str], own: tuple[str, str] | 
                     if not key or key not in have:
                         return ""
             if ev not in _READ and not (r == "*" and "full" in have):
+                return ""
+            if r.endswith("/proxy") and "full" not in have and groups - {""}:
+                # As for a named proxy: a read of it is a request sent on to whatever it fronts. Every core proxy is
+                # ranked above; another group's is not known.
                 return ""
             continue
         reason = _concrete_open(g, groups, r, ev, have, own)
@@ -2203,8 +2211,14 @@ def _api_capabilities(
                 f"{narrow}: drop escalate, bind and impersonate",
                 implies_reads=True,
             )
-        if core and has("pods/exec", "pods/attach") and can("create", "get"):
+        if core and has("pods/exec", "pods/attach") and can("create"):
             add("exec", "exec into pods", g, 7, 5, f"{narrow}: drop pods/exec and pods/attach")
+        elif core and has("pods/exec", "pods/attach") and can("get"):
+            # A WebSocket upgrade is a GET: before Kubernetes 1.35, or with AuthorizePodWebsocketUpgradeCreatePermission
+            # off, `get` alone opens a shell (G484).
+            add("exec", EXEC_BY_GET, g, 7, 5, f"{narrow}: drop get on pods/exec and pods/attach")
+        if core and has("pods/proxy", "services/proxy", "pods/portforward") and can("get", "create", *_WRITE):
+            add("relay", RELAY, g, 5, 3, f"{narrow}: drop pods/proxy, services/proxy and pods/portforward")
         if core and has("pods/ephemeralcontainers") and can("patch", "update"):
             add(
                 "ephemeral",

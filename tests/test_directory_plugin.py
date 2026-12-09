@@ -391,6 +391,7 @@ _TOOL_COMMANDS: dict[str, str] = {
     "policy_generate": "policy generate",
     "posture_scan": "posture scan",
     "posture_reach": "posture reach",
+    "containment_assess": "posture contain",
     "rhacs_compare": "rhacs compare",
     "build_diagnose": "build diagnose",
     "vuln_report": "vuln report",

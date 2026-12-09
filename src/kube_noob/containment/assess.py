@@ -124,9 +124,10 @@ def assess_documents(
     the API audit log since the input was collected, which can only take a verdict away."""
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
+    relays: dict[str, list[tuple[str, str]]] = {}
     readers = (
         inpod.objectives(inv, input_digest=input_digest),
-        identity.objectives(inv, input_digest=input_digest, associated=_associated(data)),
+        identity.objectives(inv, input_digest=input_digest, associated=_associated(data), relays=relays),
         network.objectives(data, input_digest=input_digest, cni=prof.cni),
         admission.objectives(data, input_digest=input_digest),
     )
@@ -152,7 +153,7 @@ def assess_documents(
                 edges.extend(r.edges)
                 unfollowed.extend(r.unfollowed)
     unsettled = _unsettled(data)
-    sideways = peers.read(data, input_digest=input_digest, cni=prof.cni)
+    sideways = peers.read(data, input_digest=input_digest, cni=prof.cni, relays=relays)
     for ref, objs in merged.items():
         for oid, why in unsettled.items():
             objs.setdefault(oid, ([], []))[1].extend(why)

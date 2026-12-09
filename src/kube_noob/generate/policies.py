@@ -262,7 +262,7 @@ _S017 = " || ".join(
     for c in (
         _any_of(_VERBS, ESCALATION_VERBS),
         f"{_names(('secrets',))} && {_any_of(_VERBS, ('get', 'list', 'watch', '*'))} && !{_NAMED_ONLY}",
-        f"{_names(('pods/exec', 'pods/attach'))} && {_any_of(_VERBS, ('create', '*'))}",
+        f"{_names(('pods/exec', 'pods/attach'))} && {_any_of(_VERBS, ('create', 'get', '*'))}",
         _names(("nodes/proxy",)),
         f"{_names(WORKLOAD_RESOURCES)} && {_any_of(_VERBS, ('create', 'patch', 'update', '*'))}",
         f"{_names(('pods/ephemeralcontainers',))} && {_any_of(_VERBS, ('patch', 'update', '*'))}",

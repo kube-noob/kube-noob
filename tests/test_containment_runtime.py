@@ -343,6 +343,20 @@ def test_many_events_for_many_workloads_finish(tmp_path: Path) -> None:
     assert elapsed < 60, elapsed
 
 
+def test_an_exec_logged_only_when_it_was_received_still_counts() -> None:
+    """An audit policy may omit the later stages. A request received and never answered in the log is not refused."""
+    received = {**EXEC, "stage": "RequestReceived", "responseStatus": None}
+    assert _run([received, QUIET])["verdict"] == "undetermined"
+    refused = {**EXEC, "auditID": "z", "responseStatus": {"code": 403}}
+    assert _run([{**received, "auditID": "z"}, refused, QUIET])["verdict"] == "contained"
+
+
+def test_a_workload_changed_in_a_reviewed_namespace_that_the_input_does_not_hold() -> None:
+    """The review claimed it held every workload; the log shows one it did not."""
+    report = _run([_event("patch", "deployments", "somebody-else", "apps"), QUIET])
+    assert _web(report)["objectives"]["RC-4"] == "undetermined"
+
+
 # -- the log against an accepted assumption ---------------------------------------------------------------------------
 
 HELD = [_dep("web", {"automountServiceAccountToken": True}), *BASE]

@@ -236,6 +236,7 @@ TOOLS_OVER_MANIFESTS: dict[str, dict[str, Any]] = {
     "verify_change": {},
     "posture_scan": {},
     "posture_reach": {"workload": "Deployment/shop/web"},
+    "containment_assess": {},
     "threat_model": {},
     "run_protocol": {"request": "review these manifests"},
 }
