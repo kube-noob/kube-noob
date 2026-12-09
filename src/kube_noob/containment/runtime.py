@@ -203,6 +203,8 @@ class Log:
     #: The addresses requests came from, any request by anybody (at most MAX_SOURCES): whether the log sees where
     #: requests come from at all (G487).
     sources: set[str] = field(default_factory=set)
+    #: What the audit policy that wrote this log leaves unwritten (G490); None when no policy was given.
+    blind: list[str] | None = None
 
     @property
     def reasons(self) -> list[str]:
@@ -216,6 +218,10 @@ class Log:
             out.append(f"{self.unread} line(s) of the log could not be read as audit events")
         if self.since is not None and self.last is not None and self.last < self.since:
             out.append("the log ends before the input was collected, so it says nothing about what came after")
+        for gap in (self.blind or [])[:MAX_LISTED]:
+            out.append(f"the audit policy does not write {gap}, so the log cannot show it")
+        if self.blind and len(self.blind) > MAX_LISTED:
+            out.append(f"and {len(self.blind) - MAX_LISTED} more requests the audit policy does not write")
         return out
 
 
@@ -783,5 +789,14 @@ def judge(
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
         "tokenUse": _token_use(compared, other_uid, w),
         "reasons": log.reasons,
+        "policy": (
+            {"given": True, "unwritten": len(log.blind)}
+            if log.blind is not None
+            else {
+                "given": False,
+                "note": "the audit policy was not given: a policy that writes no exec leaves the same quiet log as a "
+                "cluster where nobody ran one (--audit-policy)",
+            }
+        ),
         "note": NOTE,
     }

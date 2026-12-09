@@ -2961,6 +2961,13 @@ def build_parser() -> argparse.ArgumentParser:
         "nothing never improves it",
     )
     pct.add_argument(
+        "--audit-policy",
+        default=None,
+        metavar="FILE",
+        help="the audit policy (audit.k8s.io/v1 Policy) that wrote --audit-log: every request the verdict relies on "
+        "the log to show, and the policy leaves unwritten for anybody, makes the report undetermined",
+    )
+    pct.add_argument(
         "--collected-at",
         default=None,
         metavar="TIME",
@@ -5099,6 +5106,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
     if a.collected_at and not a.audit_log:
         raise ConfigError("--collected-at says when the manifests were collected, for --audit-log to count from")
+    if a.audit_policy and not a.audit_log:
+        raise ConfigError("--audit-policy says what wrote --audit-log; give the log too")
     log = None
     if a.audit_log:
         for f in a.audit_log:
@@ -5107,6 +5116,10 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         with contextlib.ExitStack() as files:
             opened = [files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.audit_log]
             log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
+        if a.audit_policy:
+            from kube_noob.containment import auditpolicy
+
+            log.blind = auditpolicy.blind(auditpolicy.load(_read(a.audit_policy)))
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
         report = assess.assess_text("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof, log=log)

@@ -255,6 +255,8 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
     window = f" from {ran['from']} to {ran['to']}" if ran["from"] else ""
     lines = [f"audit log: {ran['events']} event(s){window}; {ran['note']}"]
     lines += [f"audit log: {reason}" for reason in ran["reasons"]]
+    if not ran["policy"]["given"]:
+        lines.append(f"audit log: {ran['policy']['note']}")
     for e in ran["entered"][:10]:
         lines.append(f"  while it ran: '{flat(e['by'])}' {e['how']}: pod '{flat(e['pod'])}' at {flat(e['at'])}")
     for e in ran["changed"][:10]:
