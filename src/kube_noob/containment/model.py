@@ -31,6 +31,7 @@ Rules the tests hold this module to:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from collections.abc import Iterable
@@ -137,7 +138,7 @@ class Edge:
         _text(self.basis, "edge basis")
         object.__setattr__(self, "assumptions", _names(self.assumptions, "edge assumptions"))
 
-    @property
+    @functools.cached_property
     def id(self) -> str:
         path = json.dumps([self.src, self.relation, self.dst], separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(path.encode()).hexdigest()

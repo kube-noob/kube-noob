@@ -316,8 +316,7 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             unmatched.append(f"{a.ns}/{a.pod}")
         targets = [(ref, "RC-1", f"running:{what}") for ref in owners] or [
             (ref, "RC-4", f"running:a pod the input does not hold, {a.ns}/{a.pod}: {what}")
-            for ref, site in named
-            if ap._ns(site.obj) == a.ns
+            for ref, _site in w.by_ns.get(a.ns, [])
         ]
         for ref, oid, dst in targets:
             source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
@@ -353,14 +352,13 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
             unmatched.append(f"{f.ns}/{f.pod or f.src_ip}")
             if f.ns not in reviewed:
                 out_of_scope += 1
-            for ref, site in named:
-                if ap._ns(site.obj) == f.ns:
-                    # A pod the review never saw, in a namespace it read, reached out: the input was not all there was.
-                    source = Source("export", sensors.digest, f"{f.sensor} flow {f.at or '(no time)'}")
-                    who = f.pod or f"the pod at {f.src_ip}"
-                    dst = f"running:a pod the input does not hold, {f.ns}/{who}, connected to {f.what}"
-                    edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
-                    merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
+            for ref, _site in w.by_ns.get(f.ns, []):
+                # A pod the review never saw, in a namespace it read, reached out: the input was not all there was.
+                source = Source("export", sensors.digest, f"{f.sensor} flow {f.at or '(no time)'}")
+                who = f.pod or f"the pod at {f.src_ip}"
+                dst = f"running:a pod the input does not hold, {f.ns}/{who}, connected to {f.what}"
+                edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
+                merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
     if placeless:

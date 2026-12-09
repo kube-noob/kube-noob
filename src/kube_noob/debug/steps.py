@@ -10,6 +10,7 @@ Unknown commands are treated as ``exec`` (approval required), never as ``read``.
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import Literal
 
@@ -503,6 +504,7 @@ def classify_argv(toks: list[str]) -> StepKind:
     return "exec"
 
 
+@functools.lru_cache(maxsize=8192)
 def classify_step(text: str) -> StepKind:
     """Classify a step; a shell line is as dangerous as its most dangerous segment."""
     cmd = split_comment(text)[0].strip().strip("`")

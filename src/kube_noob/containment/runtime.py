@@ -611,31 +611,48 @@ class _Workloads:
         self.sites = sites
         self.namespaces = {_ns(s.obj) for _, s in sites}
         self.by_account: dict[tuple[str, str], list[str]] = {}
+        # Indexes, each in the sites' own order: every reader used to scan every site per event, so an audit log of
+        # 100k events over 5,000 workloads took nine minutes (G503).
+        self.everyone = [ref for ref, _ in sites]
+        self.by_ns: dict[str, list[tuple[str, _Site]]] = {}
+        self.by_kind_ns_name: dict[tuple[Any, str, str], list[str]] = {}
+        self._owners: dict[str, list[tuple[str, str]]] = {}
+        self._placed: dict[tuple[str, str], list[str]] = {}
         for ref, s in sites:
             sa = s.spec.get("serviceAccountName") or s.spec.get("serviceAccount") or "default"
             self.by_account.setdefault((_ns(s.obj), str(sa)), []).append(ref)
+            ns, name, kind = _ns(s.obj), _name(s.obj), s.obj.get("kind")
+            self.by_ns.setdefault(ns, []).append((ref, s))
+            self.by_kind_ns_name.setdefault((kind, ns, name), []).append(ref)
+            if kind != "Pod":
+                self._owners.setdefault(ns, []).append((ref, name))
 
     def of_pod(self, ns: str, pod: str) -> list[str]:
         """The workloads a pod of this name belongs to: the Pod itself when the input holds it, else the workload with
         the longest name the pod's begins with."""
-        here = [(ref, s) for ref, s in self.sites if _ns(s.obj) == ns]
-        exact = [ref for ref, s in here if s.obj.get("kind") == "Pod" and _name(s.obj) == pod]
-        if exact:
-            return exact
-        owners = [(ref, _name(s.obj)) for ref, s in here if s.obj.get("kind") != "Pod"]
-        # A generated name is cut to 58 characters before its random suffix, so a long owner's name is cut too.
-        fits = [(ref, name) for ref, name in owners if name and pod.startswith(f"{name}-"[:58])]
-        longest = max((len(name) for _, name in fits), default=0)
-        return [ref for ref, name in fits if len(name) == longest]
+        hit = self._placed.get((ns, pod))
+        if hit is None:
+            exact = self.by_kind_ns_name.get(("Pod", ns, pod), [])
+            if exact:
+                hit = list(exact)
+            else:
+                # A generated name is cut to 58 characters before its random suffix, so a long owner's name is cut.
+                fits = [
+                    (ref, name) for ref, name in self._owners.get(ns, []) if name and pod.startswith(f"{name}-"[:58])
+                ]
+                longest = max((len(name) for _, name in fits), default=0)
+                hit = [ref for ref, name in fits if len(name) == longest]
+            self._placed[(ns, pod)] = hit
+        return list(hit)
 
 
 def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
     """workload -> the objectives this write leaves unsettled."""
-    everyone = [ref for ref, _ in w.sites]
-    here = [ref for ref, s in w.sites if _ns(s.obj) == e.ns]
+    everyone = w.everyone
+    here = [ref for ref, _ in w.by_ns.get(e.ns, [])]
     if e.resource == "namespaces" and not e.group:
         named = e.name or e.ns
-        return {ref: ("RC-5",) for ref, s in w.sites if _ns(s.obj) == named}
+        return {ref: ("RC-5",) for ref, _ in w.by_ns.get(named, [])}
     if e.group == "certificates.k8s.io" and e.resource == "certificatesigningrequests" and e.sub == "approval":
         # A new client identity with whatever name and groups it asked for; a metadata-level log does not show which.
         # The controllers that approve kubelets' own certificates are exempt (G491).
@@ -667,7 +684,7 @@ def _touches(e: Event, w: _Workloads) -> dict[str, tuple[str, ...]]:
         if e.verb == "delete":
             return {}
     else:
-        mine = [ref for ref, s in w.sites if (s.obj.get("kind"), _ns(s.obj), _name(s.obj)) == (kind, e.ns, e.name)]
+        mine = list(w.by_kind_ns_name.get((kind, e.ns, e.name), []))
         if mine:
             return dict.fromkeys(mine, ("RC-1", "RC-2", "RC-3", "RC-4"))
     # A workload the review never saw, created or changed in a namespace it read: the input was not all there was.
@@ -883,15 +900,13 @@ def _pod_admitted(e: Event, w: _Workloads) -> tuple[list[str], str]:
     ):
         return [], ""
     if e.name:
-        exact = [ref for ref, s in w.sites if (s.obj.get("kind"), _ns(s.obj), _name(s.obj)) == ("Pod", e.ns, e.name)]
+        exact = list(w.by_kind_ns_name.get(("Pod", e.ns, e.name), []))
         mine = w.of_pod(e.ns, e.name)
         sure = bool(exact) or (e.user in _CONTROLLERS and e.authenticated == e.user)
         return mine, "holds" if sure and mine else "undetermined"
     kinds = _POD_MAKERS.get(e.user, frozenset())
     candidates = [
-        ref
-        for ref, s in w.sites
-        if _ns(s.obj) == e.ns and (s.obj.get("kind") in kinds if kinds else s.obj.get("kind") != "Pod")
+        ref for ref, s in w.by_ns.get(e.ns, []) if (s.obj.get("kind") in kinds if kinds else s.obj.get("kind") != "Pod")
     ]
     return candidates, "undetermined"
 
@@ -903,6 +918,7 @@ def judge(
     static reading says hold no token."""
     w = _Workloads(sites)
     bindings = {(str(b.get("kind")), _ns(b), _name(b)) for b in inv.of("RoleBinding", "ClusterRoleBinding")}
+    cluster_bindings = {(k, n) for k, _, n in bindings}
     edges: dict[str, dict[str, list[Edge]]] = {}
     changed: list[dict[str, str]] = []
     entered: list[dict[str, str]] = []
@@ -984,15 +1000,14 @@ def judge(
             if not owners:
                 unmatched.add(f"{ns}/{pod}")
                 # Somebody was inside a pod of a namespace the review read, and the review did not hold that pod.
-                for ref, site in w.sites:
-                    if _ns(site.obj) == ns:
-                        add(
-                            ref,
-                            ("RC-4",),
-                            "reaches",
-                            f"running:a pod the input does not hold, {ns}/{pod}, was entered",
-                            where,
-                        )
+                for ref, _site in w.by_ns.get(ns, []):
+                    add(
+                        ref,
+                        ("RC-4",),
+                        "reaches",
+                        f"running:a pod the input does not hold, {ns}/{pod}, was entered",
+                        where,
+                    )
             for ref in owners:
                 add(ref, ("RC-1",), "can", f"running:{e.user} {how}: pod {pod} at {e.at}", where)
         elif touched and e.refused:
@@ -1019,7 +1034,7 @@ def judge(
         if mine and found:
             kind, full = found.groups()
             name, _, bns = full.partition("/")
-            held = any(k == kind and n == name and (kind != "RoleBinding" or b == bns) for k, b, n in bindings)
+            held = (kind, bns, name) in bindings if kind == "RoleBinding" else (kind, name) in cluster_bindings
             if not held and name not in _DEFAULT_BINDINGS:
                 for ref in mine:
                     dst = f"capability:{e.verb} {e.resource} under {kind} {full}, which the input does not hold"
