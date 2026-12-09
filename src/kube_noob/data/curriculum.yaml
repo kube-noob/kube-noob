@@ -620,9 +620,11 @@ tracks:
             title: Nobody has entered or changed the pod since it was reviewed
             observable: false
             holds: >-
-              a command run in a pod, a debugging container added to it and a policy deleted an hour after the review
-              are in no manifest. The API server's audit log records them, and kube-noob posture contain reads it
-              with --audit-log; this walk does not check it and does not count it as passed.
+              a command run in a pod, a debugging container added to it, a policy deleted an hour after the review
+              and the pod's token used from a machine that is not the pod are in no manifest. The API server's audit
+              log records them (each request names the pod a bound token was issued to, and the address it came
+              from), and kube-noob posture contain reads it with --audit-log; this walk does not check it and does
+              not count it as passed.
   - id: kubernetes
     title: Kubernetes foundations
     summary: Workloads, services, storage, security context, probes, resources, RBAC, NetworkPolicy, debugging.

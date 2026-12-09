@@ -267,6 +267,15 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in ran["unmatched"][:10]))
     if ran["refused"]:
         lines.append(f"  refused: {ran['refused']} attempt(s) the API server denied")
+    for e in ran["tokenAway"][:10]:
+        lines.append(
+            f"  token away from its pod: pod '{flat(e['pod'])}''s token used from {flat(e['from'])} at {flat(e['at'])}"
+        )
+    away_more = max(0, len(ran["tokenAway"]) - 10) + int(ran["tokenAwayWithheld"])
+    if away_more:
+        lines.append(f"  and {away_more} more tokens used away from their pods")
+    if "notCompared" in ran["tokenUse"]:
+        lines.append(f"  where each pod's token was used: not compared; {ran['tokenUse']['notCompared']}")
     return lines
 
 

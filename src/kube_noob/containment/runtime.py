@@ -28,6 +28,7 @@ Event fields: https://kubernetes.io/docs/reference/config-api/apiserver-audit.v1
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -128,6 +129,7 @@ _DEFAULT_BINDINGS = frozenset(
 _KUBELET_ENTRY = re.compile(r"/proxy/(?:run|exec|attach)/([^/?]+)/([^/?]+)/")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
 _POD_NAME = "authentication.kubernetes.io/pod-name"
+_POD_UID = "authentication.kubernetes.io/pod-uid"
 
 
 @dataclass(frozen=True)
@@ -148,6 +150,10 @@ class Event:
     #: Which request this is: its audit ID (which a client may choose) and when the API server received it (which it
     #: may not). Every stage of one request carries both; a RequestReceived event is matched to its answer by them.
     request: tuple[str, str] = ("", "")
+    #: The address the API server saw the connection come from: the last of `sourceIPs`, which lists the
+    #: X-Forwarded-For entries (written by the client) first. Empty for an impersonated request (G487).
+    source: str = ""
+    pod_uid: str = ""
 
     @property
     def dry_run(self) -> bool:
@@ -226,12 +232,16 @@ def _event(body: dict[str, Any]) -> Event:
     user = user if isinstance(user, dict) else {}
     # The account a request acted as is the one impersonated, not the one that asked to impersonate it.
     acted = body.get("impersonatedUser")
-    user = acted if isinstance(acted, dict) and isinstance(acted.get("username"), str) else user
+    impersonated = isinstance(acted, dict) and isinstance(acted.get("username"), str)
+    user = acted if impersonated and isinstance(acted, dict) else user
     code = _get(body, "responseStatus", "code")
     notes = body.get("annotations")
     reason = notes.get("authorization.k8s.io/reason") if isinstance(notes, dict) else None
     extra = user.get("extra")
     pods = extra.get(_POD_NAME) if isinstance(extra, dict) else None
+    uids = extra.get(_POD_UID) if isinstance(extra, dict) else None
+    sources = body.get("sourceIPs")
+    remote = sources[-1] if isinstance(sources, list) and sources and isinstance(sources[-1], str) else ""
     at = _text(body.get("stageTimestamp")) or _text(body.get("requestReceivedTimestamp"))
     return Event(
         when=_time(at),
@@ -248,7 +258,19 @@ def _event(body: dict[str, Any]) -> Event:
         pod=_text(pods[0]) if isinstance(pods, list) and pods else "",
         uri=_text(body.get("requestURI")),
         request=(_text(body.get("auditID")), _text(body.get("requestReceivedTimestamp"))),
+        # An impersonated request is somebody else acting as the account, from wherever they are: that is the
+        # impersonation right, not the pod's token, and its address says nothing about the pod.
+        source="" if impersonated else _address(remote),
+        pod_uid=_text(uids[0]) if isinstance(uids, list) and uids else "",
     )
+
+
+def _address(text: str) -> str:
+    """One spelling per address, so that two spellings of one IPv6 address compare equal."""
+    try:
+        return str(ipaddress.ip_address(text.strip()))
+    except ValueError:
+        return text.strip()
 
 
 def _matters(e: Event) -> bool:
@@ -446,6 +468,65 @@ def _entry(e: Event, **more: str) -> dict[str, str]:
     return {"what": e.what, "verb": e.verb, "by": e.user, "at": e.at, **more}
 
 
+def _pod_addresses(w: _Workloads) -> dict[tuple[str, str], tuple[str, set[str]]]:
+    """(namespace, pod) -> (its UID, the addresses that are the pod or its node), from Pods the input holds with a
+    status: a cluster export's, never a manifest from git."""
+    out: dict[tuple[str, str], tuple[str, set[str]]] = {}
+    for _, site in w.sites:
+        pod = site.obj
+        if pod.get("kind") != "Pod":
+            continue
+        status = pod.get("status")
+        if not isinstance(status, dict):
+            continue
+        found = {status.get("podIP"), status.get("hostIP")}
+        for many in ("podIPs", "hostIPs"):
+            found |= {x.get("ip") for x in _list(status.get(many)) if isinstance(x, dict)}
+        addresses = {_address(a) for a in found if isinstance(a, str) and a.strip()}
+        if addresses:
+            out[(_ns(pod), _name(pod))] = (_text(_get(pod, "metadata", "uid")), addresses)
+    return out
+
+
+def _token_away(log: Log, w: _Workloads) -> tuple[list[tuple[Event, str, str]], int, int]:
+    """Requests made with a pod's bound token from an address that is neither the pod's nor its node's (G487):
+    (event, namespace, pod) for each, how many requests were compared, how many named an earlier pod of the name.
+
+    Every request counts, refused or not, and whenever it was made: a refused request still presented the token, and
+    a token taken before the review stays valid after it. Nothing is compared unless at least one request in the log
+    came from its own pod's address or node's: otherwise something between the pods and the API server (a load
+    balancer, NAT) hides where requests come from, and every request would read as one from elsewhere."""
+    known = _pod_addresses(w)
+    candidates: list[tuple[Event, str, str, bool]] = []
+    other_uid = 0
+    for e in log.events:
+        if not (e.pod and e.source and e.user.startswith("system:serviceaccount:")):
+            continue
+        ns = e.user.removeprefix("system:serviceaccount:").partition(":")[0]
+        if (ns, e.pod) not in known:
+            continue
+        uid, addresses = known[(ns, e.pod)]
+        if uid and e.pod_uid and uid != e.pod_uid:
+            other_uid += 1
+            continue
+        candidates.append((e, ns, e.pod, e.source in addresses))
+    if not any(home for *_, home in candidates):
+        return [], 0, other_uid
+    return [(e, ns, pod) for e, ns, pod, home in candidates if not home], len(candidates), other_uid
+
+
+def _token_use(compared: int, other_uid: int, w: _Workloads) -> dict[str, Any]:
+    out: dict[str, Any] = {"compared": compared, "earlierPod": other_uid}
+    if not compared:
+        out["notCompared"] = (
+            "the input holds no Pod with its status (a cluster export's), so no address to compare with"
+            if not _pod_addresses(w)
+            else "no request in the log came from its own pod's address or node's: something between the pods and "
+            "the API server (a load balancer, NAT) hides where requests come from"
+        )
+    return out
+
+
 def judge(
     log: Log, sites: list[tuple[str, _Site]], inv: Inventory, tokenless: set[str], *, input_digest: str
 ) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
@@ -469,6 +550,11 @@ def judge(
         for oid in oids:
             edges.setdefault(ref, {}).setdefault(oid, []).append(e)
 
+    away, compared, other_uid = _token_away(log, w)
+    for e, ns, pod in away:
+        for ref in w.of_pod(ns, pod):
+            dst = f"running:its token was used from {e.source}, which is neither pod {pod}'s address nor its node's"
+            add(ref, ("RC-2",), "can", dst, f"audit event {e.at or '(no time)'}")
     for e in log.events:
         if not _after(log, e):
             continue
@@ -546,6 +632,9 @@ def judge(
         "enteredWithheld": max(0, len(entered) - MAX_LISTED),
         "unmatched": sorted(unmatched)[:MAX_LISTED],
         "refused": refused,
+        "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
+        "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
+        "tokenUse": _token_use(compared, other_uid, w),
         "reasons": log.reasons,
         "note": NOTE,
     }
