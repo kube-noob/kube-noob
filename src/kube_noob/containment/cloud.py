@@ -37,10 +37,11 @@ What holds the module up:
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
 from kube_noob.sanitize import loads_bounded
 
@@ -303,21 +304,53 @@ def read(text: str) -> CloudLog:
 MAX_EXPANDED = 512 * 1024 * 1024
 
 
-def read_bytes(data: bytes) -> CloudLog:
-    """A file as CloudTrail delivers it: gzip'd (`.json.gz`) or plain, UTF-8 (rt10 F7)."""
-    if data[:2] == b"\x1f\x8b":
+def gunzip(stream: BinaryIO, limit: int = MAX_EXPANDED) -> BinaryIO:
+    """A readable stream of what gzip'd ``stream`` expands to: EVERY member, in order, as `gzip -d` writes them (a
+    rotated log is often members appended to one file; reading the first alone dropped the rest without a word, rt17
+    H1). A stream that is cut short, carries bytes that are not gzip after a member, or expands past ``limit`` raises
+    ValueError when the read reaches it, never answers in part."""
+    return io.BufferedReader(_Gunzip(stream, limit))
+
+
+class _Gunzip(io.RawIOBase):
+    def __init__(self, stream: BinaryIO, limit: int) -> None:
+        import gzip
+
+        self._inner = gzip.GzipFile(fileobj=stream, mode="rb")
+        self._limit, self._total = limit, 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
         import zlib
 
-        inflate = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
         try:
-            data = inflate.decompress(data, MAX_EXPANDED + 1)
-        except zlib.error as exc:
-            raise ValueError(f"not a gzip file CloudTrail wrote: {exc}") from exc
-        if len(data) > MAX_EXPANDED or inflate.unconsumed_tail:
-            raise ValueError(f"expands past {MAX_EXPANDED // (1024 * 1024)} MiB")
-        if not inflate.eof:
-            raise ValueError("the gzip stream is cut short")
-    return read(data.decode("utf-8-sig", errors="replace"))
+            n = self._inner.readinto(buffer)
+        except EOFError as exc:
+            raise ValueError("the gzip stream is cut short") from exc
+        except (OSError, zlib.error) as exc:
+            raise ValueError(f"not a whole gzip stream: {exc}") from exc
+        self._total += n
+        if self._total > self._limit:
+            raise ValueError(f"expands past {self._limit // (1024 * 1024)} MiB")
+        return n
+
+
+def inflate(data: bytes) -> bytes:
+    """``data`` itself, or every member it expands to when it is gzip'd; refused past MAX_EXPANDED, cut short, or with
+    bytes after a member that are not gzip, never read in part. Shared with `--evidence` (G506)."""
+    if data[:2] != b"\x1f\x8b":
+        return data
+    out = gunzip(io.BytesIO(data)).read(MAX_EXPANDED + 1)
+    if len(out) > MAX_EXPANDED:
+        raise ValueError(f"expands past {MAX_EXPANDED // (1024 * 1024)} MiB")
+    return out
+
+
+def read_bytes(data: bytes) -> CloudLog:
+    """A file as CloudTrail delivers it: gzip'd (`.json.gz`) or plain, UTF-8 (rt10 F7)."""
+    return read(inflate(data).decode("utf-8-sig", errors="replace"))
 
 
 def merge(logs: list[CloudLog]) -> CloudLog:

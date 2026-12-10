@@ -139,6 +139,7 @@ def assess_documents(
     cloud: CloudLog | None = None,
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
+    evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away."""
@@ -247,6 +248,9 @@ def assess_documents(
         states.append("undetermined")
     if clouded and clouded["reasons"]:
         states.append("undetermined")
+    # A file in --evidence no reader could read may be what would have taken a verdict away (G506).
+    if evidence and evidence["reasons"]:
+        states.append("undetermined")
     state = worst(states)
     return {
         "schema": SCHEMA,
@@ -265,6 +269,7 @@ def assess_documents(
         "runtime": ran,
         "sensors": sensed,
         "cloud": clouded,
+        **({"evidence": evidence} if evidence is not None else {}),
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
         "workloads": workloads,
     }
@@ -463,6 +468,7 @@ def assess_text(
     cloud: CloudLog | None = None,
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
+    evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -479,7 +485,34 @@ def assess_text(
         cloud=cloud,
         clusters=clusters,
         keep_edges=keep_edges,
+        evidence=evidence,
     )
+
+
+def _evidence_lines(ev: dict[str, Any] | None) -> list[str]:
+    """What --evidence read, what it could not, and what was not given (G506)."""
+    from kube_noob.blast_radius import flat
+
+    if ev is None:
+        return []
+    files = len(ev["files"]) + int(ev["filesWithheld"])
+    kinds: dict[str, int] = {}
+    for f in ev["files"]:
+        kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    held = ", ".join(f"{n} {k}" for k, n in kinds.items())
+    out = [f"evidence: {files} file(s) read" + (f" ({held})" if held else "") + f"; {ev['note']}"]
+    out += [f"evidence: {flat(reason)}" for reason in ev["reasons"]]
+    for f in ev["files"][:10]:
+        out.append(f"  read: '{flat(f['path'])}' as {flat(f['kind'])}")
+    if files > 10:
+        out.append(f"  and {files - 10} more files; --format json lists the first 50")
+    for s in ev["skipped"][:10]:
+        out.append(f"  skipped: '{flat(s['path'])}', {flat(s['reason'])}")
+    more = max(0, len(ev["skipped"]) - 10) + int(ev["skippedWithheld"])
+    if more:
+        out.append(f"  and {more} more skipped; --format json lists the first 50")
+    out += [f"  not supplied: {flat(n)}" for n in ev["notSupplied"]]
+    return out
 
 
 def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
@@ -628,6 +661,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
     inp = report["input"]
     if inp["refused"] or inp["notRead"]:
         lines.append(f"input: {len(inp['refused'])} object(s) refused, {len(inp['notRead'])} not read")
+    lines += _evidence_lines(report.get("evidence"))
     lines += _runtime_lines(report["runtime"])
     lines += _sensor_lines(report.get("sensors"))
     lines += _cloud_lines(report.get("cloud"))
