@@ -721,6 +721,11 @@ class ContainmentIn(_In):
         description="When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in "
         "them. Only with audit_log.",
     )
+    sensor_events: Annotated[str, Sized("sensor_events")] | None = Field(
+        None,
+        description="A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export). "
+        "Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing.",
+    )
     audit_policy: str | None = Field(
         None,
         max_length=200_000,
@@ -2133,7 +2138,12 @@ class Toolkit:
             from kube_noob.containment import auditpolicy
 
             log.blind = auditpolicy.blind(auditpolicy.load(p.audit_policy))
-        out = assess.assess_text(p.manifests, prof, log=log)
+        sensed = None
+        if p.sensor_events is not None:
+            from kube_noob.containment import sensors
+
+            sensed = sensors.read(p.sensor_events.splitlines())
+        out = assess.assess_text(p.manifests, prof, log=log, sensors=sensed)
         self._observe([f"contain:{out['verdict']}"])
         return out
 
