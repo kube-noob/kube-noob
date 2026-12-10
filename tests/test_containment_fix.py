@@ -69,20 +69,60 @@ def test_a_network_path_out_gets_an_egress_policy_to_pods_only() -> None:
     assert not any(c.startswith("network:") and "metadata" in c for c in w["stillOpen"])
 
 
-def test_a_path_that_only_became_undetermined_is_not_closed() -> None:
-    before = {"workloads": [{"workload": "W", "verdict": "not-contained", "ledger": {"cut": [{"path": "p"}]}}]}
-    after = {
-        "workloads": [{"workload": "W", "verdict": "undetermined", "ledger": {"cut": [], "supply": [{"path": "p"}]}}]
+def _w(verdict: str, *edges: tuple[str, str, list[str]]) -> Doc:
+    return {
+        "workload": "W",
+        "verdict": verdict,
+        "ledger": {},
+        "edges": [{"to": to, "state": state, "assumptions": assumed} for to, state, assumed in edges],
     }
+
+
+def test_a_path_that_only_became_undetermined_is_not_closed() -> None:
+    before = {"workloads": [_w("not-contained", ("p", "holds", []))]}
+    after = {"workloads": [_w("undetermined", ("p", "undetermined", []))]}
     (w,) = remedy.compare(before, after)
     assert w["nowUndetermined"] == ["p"] and w["closed"] == []
 
 
-def test_a_path_a_cut_short_ledger_no_longer_lists_is_not_shown_never_closed() -> None:
-    before = {"workloads": [{"workload": "W", "verdict": "not-contained", "ledger": {"cut": [{"path": "p"}]}}]}
-    after = {"workloads": [{"workload": "W", "verdict": "not-contained", "ledger": {"cut": [], "cutWithheld": 3}}]}
+def test_a_path_absent_only_under_an_assumption_nobody_accepted_is_not_closed() -> None:
+    """rt16 F1: the ledger puts such a path in no list at all, which read as closed."""
+    before = {"workloads": [_w("not-contained", ("p", "holds", []))]}
+    after = {"workloads": [_w("undetermined", ("p", "absent", ["cni-enforces-networkpolicy"]))]}
     (w,) = remedy.compare(before, after)
-    assert w["notShown"] == ["p"] and w["closed"] == []
+    assert w["closed"] == [] and w["nowUndetermined"] == ["p"]
+    (accepted,) = remedy.compare(before, after, frozenset({"cni-enforces-networkpolicy"}))
+    assert accepted["closed"] == ["p"]
+
+
+def test_the_negative_control_on_the_real_engine_network_paths_resting_on_the_cni_are_not_closed() -> None:
+    _, section = remedy.remediate(_text(_open(), BASE[0]), profile.Profile())
+    (w,) = section["workloads"]
+    assert not any(p.startswith("network:") for p in w["closed"])
+    assert any(p.startswith("network:") for p in w["nowUndetermined"])
+
+
+def test_a_path_the_fix_newly_opens_is_named_and_gets_its_policy() -> None:
+    """rt16 F4: host networking off brings the pod's own network paths into view."""
+    host = _dep("web", {"hostNetwork": True, "dnsPolicy": "ClusterFirstWithHostNet"})
+    fixed, section = remedy.remediate(_text(host, BASE[0]), profile.Profile())
+    assert any(d and d.get("kind") == "NetworkPolicy" for d in yaml.safe_load_all(fixed))
+    (w,) = section["workloads"]
+    assert not any(p.startswith("network:") for p in w["newlyOpen"])
+
+
+def test_two_workloads_of_one_name_get_two_policies() -> None:
+    """rt16 F2: the name carries the kind and a digest of the whole reference."""
+    sts = _open("web")
+    sts["kind"] = "StatefulSet"
+    sts["spec"]["template"]["metadata"]["labels"] = {"app": "web-db"}
+    sts["spec"]["selector"] = {"matchLabels": {"app": "web-db"}}
+    fixed, _ = remedy.remediate(_text(_open(), sts, BASE[0]), profile.Profile())
+    names = [d["metadata"]["name"] for d in yaml.safe_load_all(fixed) if d and d.get("kind") == "NetworkPolicy"]
+    assert len(names) == len(set(names)) >= 2
+    assert all(len(n) <= 63 for n in names)
+    long_a, long_b = "a" * 50 + "-frontend-one", "a" * 50 + "-frontend-two"
+    assert remedy.policy_name(f"Deployment/shop/{long_a}") != remedy.policy_name(f"Deployment/shop/{long_b}")
 
 
 def test_the_same_input_gives_the_same_file_and_section() -> None:
@@ -105,6 +145,12 @@ def test_the_command_writes_the_file_and_refuses_to_overwrite_its_input(
         tmp_path / "out.yaml"
     ).read_text()
     assert main(["posture", "contain", "-f", str(src), "--fix", str(src)]) not in (0, 1, 5)
+    # rt16 F3: the same file by another spelling, through a link, and inside a directory given with -f.
+    (tmp_path / "link.yaml").symlink_to(src)
+    for spelt in (str(src.resolve()), str(tmp_path / "." / "m.yaml"), str(tmp_path / "link.yaml")):
+        assert main(["posture", "contain", "-f", str(src), "--fix", spelt]) not in (0, 1, 5), spelt
+    assert main(["posture", "contain", "-f", str(tmp_path), "--fix", str(src)]) not in (0, 1, 5)
+    assert src.read_text() == _text(_open(), *BASE)
     assert main(["posture", "contain", "-f", str(src), "--fix-platform", "openshift"]) not in (0, 1, 5)
 
 

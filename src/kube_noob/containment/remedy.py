@@ -36,59 +36,66 @@ NOTE = (
 )
 
 
-def _paths(ledger: dict[str, Any], key: str) -> list[str]:
-    return [str(c.get("path")) for c in ledger.get(key, []) if isinstance(c, dict)]
+def _readings(w: dict[str, Any], accepted: frozenset[str]) -> dict[str, str]:
+    """path -> how the re-read reads it: holds, undetermined, absent only if an assumption nobody accepted is true
+    ("assumed"), or absent. A path several edges read is as open as its most open reading."""
+    rank = {"holds": 0, "undetermined": 1, "assumed": 2, "absent": 3}
+    out: dict[str, str] = {}
+    for e in w.get("edges", []):
+        state = str(e.get("state"))
+        if state == "absent" and set(e.get("assumptions") or []) - accepted:
+            state = "assumed"
+        path = str(e.get("to"))
+        if path not in out or rank.get(state, 0) < rank.get(out[path], 0):
+            out[path] = state
+    return out
 
 
-def _complete(ledger: dict[str, Any]) -> bool:
-    """Whether the ledger lists every path it has, so an absence from it means something."""
-    return not ledger.get("cutWithheld") and not ledger.get("supplyWithheld")
-
-
-def compare(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
-    """Per workload of the original report, what the fix did to its proven paths."""
+def compare(
+    before: dict[str, Any], after: dict[str, Any], accepted: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
+    """Per workload of the original report, what the fix did to its proven paths, read from every edge of both
+    reports (`keep_edges`), never from the ledger alone: a path the re-read finds absent only under an assumption
+    nobody accepted is not closed (rt16 F1), and a path the fix newly opened is named (rt16 F4)."""
     later = {w["workload"]: w for w in after.get("workloads", [])}
     out: list[dict[str, Any]] = []
     for w in before.get("workloads", []):
         ref = w["workload"]
+        was = _readings(w, accepted)
+        proven = sorted(p for p, st in was.items() if st == "holds")
         now = later.get(ref)
-        proven = _paths(w["ledger"], "cut")
         if now is None:
+            row = {"workload": ref, "before": w["verdict"], "after": "not in the fixed manifests"}
             out.append(
-                {
-                    "workload": ref,
-                    "before": w["verdict"],
-                    "after": "not in the fixed manifests",
-                    "closed": [],
-                    "stillOpen": [],
-                    "nowUndetermined": [],
-                    "notShown": proven[:MAX_LISTED],
-                }
+                {**row, "closed": [], "stillOpen": [], "nowUndetermined": [], "newlyOpen": [], "notShown": proven}
             )
             continue
-        open_after = set(_paths(now["ledger"], "cut"))
-        unsure_after = set(_paths(now["ledger"], "supply"))
-        complete = _complete(now["ledger"])
-        closed, still, moved, unseen = [], [], [], []
+        is_ = _readings(now, accepted)
+        closed, still, unsure = [], [], []
         for p in proven:
-            if p in open_after:
+            st = is_.get(p, "gone")
+            if st == "holds":
                 still.append(p)
-            elif p in unsure_after:
-                moved.append(p)
-            elif complete:
-                closed.append(p)
+            elif st in {"undetermined", "assumed"}:
+                unsure.append(p)
             else:
-                unseen.append(p)
-        if proven or now["verdict"] != w["verdict"]:
+                closed.append(p)
+        newly = sorted(p for p, st in is_.items() if st == "holds" and was.get(p) != "holds")
+        if proven or newly or now["verdict"] != w["verdict"]:
             out.append(
                 {
                     "workload": ref,
                     "before": w["verdict"],
                     "after": now["verdict"],
                     "closed": closed[:MAX_LISTED],
+                    "closedWithheld": max(0, len(closed) - MAX_LISTED),
                     "stillOpen": still[:MAX_LISTED],
-                    "nowUndetermined": moved[:MAX_LISTED],
-                    "notShown": unseen[:MAX_LISTED],
+                    "stillOpenWithheld": max(0, len(still) - MAX_LISTED),
+                    "nowUndetermined": unsure[:MAX_LISTED],
+                    "nowUndeterminedWithheld": max(0, len(unsure) - MAX_LISTED),
+                    "newlyOpen": newly[:MAX_LISTED],
+                    "newlyOpenWithheld": max(0, len(newly) - MAX_LISTED),
+                    "notShown": [],
                 }
             )
     return out
@@ -135,7 +142,7 @@ def _contain_spec(
             add = caps.get("add") if isinstance(caps, dict) else None
             if isinstance(add, list):
                 kept = [
-                    x
+                    x.upper().removeprefix("CAP_")
                     for x in add
                     if isinstance(x, str) and x.upper().removeprefix("CAP_") in PSS_RESTRICTED_ALLOWED_ADD
                 ]
@@ -153,6 +160,18 @@ def _contain_spec(
             )
 
 
+def policy_name(ref: str) -> str:
+    """One name per workload, kind and component included, never two workloads' (rt16 F2): the readable part, cut to
+    fit, and a digest of the whole reference."""
+    import hashlib
+
+    kind, _, rest = ref.partition("/")
+    name = rest.partition("/")[2]
+    tag = hashlib.sha256(ref.encode()).hexdigest()[:8]
+    readable = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in f"{kind.lower()}-{name}".lower())
+    return f"{POLICY_PREFIX}{readable[: 63 - len(POLICY_PREFIX) - 9]}".rstrip("-") + f"-{tag}"
+
+
 def _egress_policy(site: Any, resource: str, manual: list[str]) -> dict[str, Any] | None:
     labels = site.labels if not site.embedded else None
     if not labels:
@@ -161,7 +180,7 @@ def _egress_policy(site: Any, resource: str, manual: list[str]) -> dict[str, Any
             "adds that this input does not show"
         )
         return None
-    name = (POLICY_PREFIX + ap._name(site.obj))[:63].rstrip("-.")
+    name = policy_name(site.ref)
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -181,6 +200,11 @@ def _contain(text: str, report: dict[str, Any]) -> tuple[str, list[dict[str, Any
     if not open_refs:
         return text, [], []
     docs = [d.data for d in load_documents(text)]
+    taken = {
+        (ap._ns(d), ap._name(d))
+        for d in docs
+        if isinstance(d, dict) and d.get("kind") == "NetworkPolicy" and isinstance(d.get("metadata"), dict)
+    }
     changes: list[dict[str, Any]] = []
     manual: list[str] = []
     added: list[dict[str, Any]] = []
@@ -195,9 +219,18 @@ def _contain(text: str, report: dict[str, Any]) -> tuple[str, list[dict[str, Any
             base = (ap._dotted(site.path) + ".") if site.path else ""
             _contain_spec(site.spec, ref, base, changes, manual)
             if any(str(c.get("path", "")).startswith("network:") for c in ledger["ledger"].get("cut", [])):
+                key = (ap._ns(site.obj), policy_name(ref))
+                if key in taken:
+                    continue  # written in an earlier round, or the input already holds one of this name
                 policy = _egress_policy(site, ref, manual)
                 if policy is not None:
+                    taken.add(key)
                     added.append(policy)
+                    manual.append(
+                        f"{ref}: NetworkPolicy {policy['metadata']['name']} selects every pod carrying "
+                        f"{policy['spec']['podSelector']['matchLabels']}, including any not in this input; check "
+                        "none needs egress outside the cluster, and that DNS does not go through NodeLocal DNSCache"
+                    )
                     changes.append(
                         _change(
                             ref,
@@ -205,7 +238,8 @@ def _contain(text: str, report: dict[str, Any]) -> tuple[str, list[dict[str, Any
                             None,
                             "egress to pods only",
                             "a proven path out over the network: the metadata endpoints, nodes and the internet are "
-                            "not pods. Add an ipBlock for any outside address the application needs",
+                            "not pods. So are a NodeLocal DNSCache (169.254.20.10), the API server and a cloud's "
+                            "workload-identity endpoint: add an ipBlock or a port rule for each the application needs",
                         )
                     )
     return dump_documents([*docs, *added]), changes, manual
@@ -218,14 +252,22 @@ def remediate(text: str, prof: Profile, *, platform: str = "kubernetes") -> tupl
     open a proven path (a privileged container, a host namespace, an added capability, escalation allowed) and an
     egress NetworkPolicy where a network path out was proven. The second pass changes what the workload may do; it
     is written to a file for a person to review, and re-read to show what it closed."""
-    before = assess.assess_text(text, prof)
+    before = assess.assess_text(text, prof, keep_edges=True)
     result = fix_manifests(text, platform=platform, harden=True)
-    mid = assess.assess_text(result.yaml(), prof)
-    fixed, contained, more_manual = _contain(result.yaml(), mid)
-    after = assess.assess_text(fixed, prof)
+    fixed, contained, more_manual = result.yaml(), [], []
+    # Again until nothing changes: turning host networking off brings the pod's own network paths into view, and
+    # they need the egress policy the first read had no reason to write (rt16 F4). Three rounds cover every chain.
+    for _ in range(3):
+        current = assess.assess_text(fixed, prof)
+        fixed, made, asked = _contain(fixed, current)
+        contained += made
+        more_manual += [m for m in asked if m not in more_manual]
+        if not made:
+            break
+    after = assess.assess_text(fixed, prof, keep_edges=True)
     changes = [c.as_dict() for c in result.changes] + contained
     result.manual = [*result.manual, *more_manual]
-    workloads = compare(before, after)
+    workloads = compare(before, after, prof.closes)
     return fixed, {
         "platform": platform,
         "before": {"verdict": before["verdict"], "exitCode": before["exitCode"], "inputDigest": before["inputDigest"]},
@@ -257,7 +299,10 @@ def lines(section: dict[str, Any] | None) -> list[str]:
             f"  '{flat(w['workload'])}': {w['before']} -> {w['after']}; {len(w['closed'])} closed, "
             f"{len(w['stillOpen'])} still open, {len(w['nowUndetermined'])} now undetermined"
             + (f", {len(w['notShown'])} not shown" if w["notShown"] else "")
+            + (f", {len(w['newlyOpen'])} newly open" if w.get("newlyOpen") else "")
         )
+        for p in w.get("newlyOpen", [])[:5]:
+            out.append(f"    newly open: {flat(p)}")
         for p in w["stillOpen"][:5]:
             out.append(f"    still open: {flat(p)}")
     for m in section["manual"][:10]:

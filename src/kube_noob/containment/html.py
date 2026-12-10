@@ -558,7 +558,8 @@ def _remedy(section: object) -> str:
     rows = "".join(
         f"<li><b>{_t(w.get('workload'), 200)}</b>: {_t(w.get('before'), 20)} to {_t(w.get('after'), 30)}; "
         f"{len(_items(w.get('closed')) or [])} closed, {len(_items(w.get('stillOpen')) or [])} still open, "
-        f"{len(_items(w.get('nowUndetermined')) or [])} now undetermined</li>"
+        f"{len(_items(w.get('nowUndetermined')) or [])} now undetermined, "
+        f"{len(_items(w.get('newlyOpen')) or [])} newly open, {len(_items(w.get('notShown')) or [])} not shown</li>"
         if isinstance(w, dict)
         else '<li class="unreadable">an unreadable entry</li>'
         for w in section["workloads"]

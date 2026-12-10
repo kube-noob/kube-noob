@@ -5180,6 +5180,21 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
     return 0
 
 
+def _is_an_input(target: Path, inputs: list[str]) -> bool:
+    """Whether writing ``target`` would overwrite one of the inputs, however either is spelt: a relative or absolute
+    path, a symlink, or a file inside a directory given with -f (G505 rt16 F3)."""
+    if not target.exists():
+        return False
+    real = target.resolve()
+    for given in inputs:
+        if given == "-":
+            continue
+        p = Path(given).resolve()
+        if p == real or (p.is_dir() and p in real.parents):
+            return True
+    return False
+
+
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import attack_paths as ap
     from kube_noob.containment import assess, profile, runtime
@@ -5240,7 +5255,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         clouded = cloud.merge(logs)
     if a.fix_platform != "kubernetes" and not a.fix:
         raise ConfigError("--fix-platform says what --fix writes fixes for; give --fix FILE too")
-    if a.fix and (a.fix == "-" or Path(a.fix).is_dir() or a.fix in a.file):
+    if a.fix and (a.fix == "-" or Path(a.fix).is_dir() or _is_an_input(Path(a.fix), a.file)):
         raise ConfigError("--fix names a new file to write the fixed manifests to, not an input or a directory")
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
