@@ -2054,8 +2054,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="output format. `sarif` (SARIF 2.1.0) is for `audit` only: it is a format for findings, and a command "
         "with none to put in it refuses rather than print something else under that name. `mermaid` is for "
-        "`posture reach` only, for the same reason: it draws a graph. `html` is for `learn mechanism` only: one "
-        "self-contained page that draws the walk hop by hop",
+        "`posture reach` only, for the same reason: it draws a graph. `html` is for `learn mechanism` and "
+        "`posture contain` only: one self-contained page (the walk hop by hop, or the containment verdict)",
     )
     p = argparse.ArgumentParser(
         prog="kube-noob",
@@ -3687,13 +3687,17 @@ def _main(a: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if a.format == "html" and (a.cmd, getattr(a, "learn_cmd", None)) != ("learn", "mechanism"):
+    if a.format == "html" and (a.cmd, getattr(a, f"{a.cmd}_cmd", None)) not in {
+        ("learn", "mechanism"),
+        ("posture", "contain"),
+    }:
         # The same refusal as `mermaid`, for the same reason: falling through would print YAML under the name, and
         # a caller who redirected it would hold a file called .html that is not a page (G402).
         sub = getattr(a, f"{a.cmd}_cmd", None)
         command = f"{a.cmd} {sub}" if isinstance(sub, str) and sub else a.cmd
         print(
-            f"error: --format html is for `kube-noob learn mechanism`; `{command}` has no walk to draw "
+            f"error: --format html is for `kube-noob learn mechanism` and `kube-noob posture contain`; `{command}` "
+            "has no page of its own "
             "(the gate and posture reports write a page with their own `--html PATH`)",
             file=sys.stderr,
         )
@@ -5128,6 +5132,11 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     if a.format == "text":
         for line in assess.render_text(report):
             _tprint(line)
+    elif a.format == "html":
+        from kube_noob.containment import html as contain_html
+
+        # A third view of the SAME dict; the page is ASCII and every value in it is one cleaned line.
+        _write_document(contain_html.render_html(report))
     else:
         _emit(report, fmt)
     return int(report["exitCode"])
