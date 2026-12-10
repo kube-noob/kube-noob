@@ -3017,6 +3017,20 @@ def build_parser() -> argparse.ArgumentParser:
         "the log to show, and the policy leaves unwritten for anybody, makes the report undetermined",
     )
     pct.add_argument(
+        "--fix",
+        default=None,
+        metavar="FILE",
+        help="write the manifests with kube-noob fix's deterministic changes applied to FILE, re-read them with the "
+        "same profile, and add a remediation section: per workload, which proven paths the re-read no longer finds, "
+        "which are still open, and which the fix only made undetermined. Nothing is applied to a cluster",
+    )
+    pct.add_argument(
+        "--fix-platform",
+        choices=PLATFORMS,
+        default="kubernetes",
+        help="the platform the fixes are for (OpenShift leaves user IDs to the SCC); only with --fix",
+    )
+    pct.add_argument(
         "--collected-at",
         default=None,
         metavar="TIME",
@@ -5224,21 +5238,36 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             except ValueError as exc:
                 raise ConfigError(f"--cloud-events {f}: {exc}") from exc
         clouded = cloud.merge(logs)
+    if a.fix_platform != "kubernetes" and not a.fix:
+        raise ConfigError("--fix-platform says what --fix writes fixes for; give --fix FILE too")
+    if a.fix and (a.fix == "-" or Path(a.fix).is_dir() or a.fix in a.file):
+        raise ConfigError("--fix names a new file to write the fixed manifests to, not an input or a directory")
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
+        given = "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file)
         report = assess.assess_text(
-            "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file),
+            given,
             prof,
             log=log,
             sensors=sensed,
             cloud=clouded,
             clusters=tuple(a.cloud_cluster),
         )
+        if a.fix:
+            from kube_noob.containment import remedy
+
+            fixed, report["remediation"] = remedy.remediate(given, prof, platform=a.fix_platform)
+            Path(a.fix).write_text(fixed, encoding="utf-8")
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     if a.format == "text":
         for line in assess.render_text(report):
             _tprint(line)
+        if a.fix:
+            from kube_noob.containment import remedy
+
+            for line in remedy.lines(report.get("remediation")):
+                _tprint(line)
     elif a.format == "html":
         from kube_noob.containment import html as contain_html
 
