@@ -311,13 +311,14 @@ def _chain(c: dict[str, Any]) -> str:
     )
     uid = f", uid {_t(c.get('uid'))}" if c.get("uid") else ""
     rows = "".join(
-        f"<li>{_t(s.get('step'))} <time>{_t(s.get('at'))}</time>: {_t(s.get('what'), 300)}</li>"
+        f"<li>{_t(s.get('step'))} <time>{_t(s.get('at')) or 'an unknown time'}</time>: {_t(s.get('what'), 300)}</li>"
         if isinstance(s, dict)
         else '<li class="unreadable">an unreadable step</li>'
         for s in steps
     )
+    owners = ", ".join(_t(r) for r in _items(c.get("workloads")) or []) or "no workload here, listed only"
     return (
-        f"<b>{_t(c.get('pod'))}</b> (account {_t(c.get('account'))}{uid}): "
+        f"<b>{_t(c.get('pod'))}</b> (account {_t(c.get('account'))}{uid}; workload {owners}): "
         + " &rarr; ".join(_t(s) for s in sequence)
         + f", {order}<ol>{rows}{_more(c.get('stepsWithheld'), ' steps')}</ol>"
     )
