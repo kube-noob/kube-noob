@@ -21,6 +21,9 @@ What holds the module up:
 - An alert that names no pod, and a line that is not a sensor event, are never dropped: they leave the report
   undetermined, and say why, because kube-noob cannot tell which workload they concern.
 - An alert from before the review counts: a foothold taken then is still there.
+- A canary (G513) is the one event that is not an alert: the no-op command `posture tripwires --canary` prints, seen
+  under the rule that command's rules file carries. It is set aside here and judged by `containment.canary`; it never
+  takes a verdict away, and a command line that only borrows the canary's token is an alert like any other.
 """
 
 from __future__ import annotations
@@ -41,6 +44,31 @@ _NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
 #: Falco sources whose alerts are about a pod's syscalls; any other (k8saudit, a cloud plugin) is about the API or a
 #: cloud, which its own reader reads (`--audit-log` for the API server).
 SYSCALL_SOURCES = frozenset({"syscall", ""})
+
+#: The canary (G513): a Falco rule of exactly this name and a nonce, and the no-op a pod runs to fire it.
+CANARY_RULE = "kube-noob canary "
+CANARY_MARK = "kube-noob-canary-"
+NONCE = re.compile(r"^[a-z0-9]{8,32}\Z")
+#: The command line the printed command gives the process, as Falco writes `proc.cmdline` (the name, then the
+#: arguments) and as Tetragon writes `process.arguments` (which quotes an argument holding a space). Only this is a
+#: canary: a process that carries the token beside anything else is not the no-op, and stays an alert. Only `sh`: the
+#: printed command runs nothing else, and bash under its own name reads BASH_ENV (rt20 H1).
+_CANARY_CMDLINE = re.compile(r"^sh -c : kube-noob-canary-([a-z0-9]{8,32})\Z")
+_CANARY_ARGUMENTS = re.compile(r'^-c (?:": kube-noob-canary-([a-z0-9]{8,32})"|: kube-noob-canary-([a-z0-9]{8,32}))\Z')
+#: Where an image keeps its shell, and what `/bin/sh` resolves to there (dash, busybox, bash). The canary rule fires
+#: only for an executable at one of these, and Tetragon's `binary` must be one of them whole: `/tmp/x/sh` is not a
+#: shell the image shipped (rt20 H1, L3).
+SHELL_PATHS = (
+    "/bin/sh",
+    "/usr/bin/sh",
+    "/bin/dash",
+    "/usr/bin/dash",
+    "/bin/busybox",
+    "/usr/bin/busybox",
+    "/bin/bash",
+    "/usr/bin/bash",
+)
+NOT_WITNESSED = "not witnessed: run posture tripwires --canary"
 
 BASIS = "runtime sensor alerts (Falco, Tetragon), as read by kube_noob.containment.sensors"
 NOTE = "a sensor that raised no alert is not evidence that nothing happened"
@@ -164,6 +192,18 @@ class Flow:
     dst_ip: str = ""
 
 
+@dataclass(frozen=True)
+class Canary:
+    """The positive control, as a sensor wrote it: which nonce, from which pod, when, and the node the sensor names."""
+
+    sensor: str
+    nonce: str
+    ns: str
+    pod: str
+    at: str
+    node: str
+
+
 class _Other:
     """A Falco alert from a source other than syscalls (k8saudit, a cloud plugin)."""
 
@@ -205,6 +245,8 @@ class SensorLog:
     noted: int = 0
     #: The Falco rules counted as noted, by name: a quiet rule is named, never only counted (G508).
     noted_rules: dict[str, int] = field(default_factory=dict)
+    #: Canaries of any nonce, in the file's order; `containment.canary` decides which count (G513).
+    canaries: list[Canary] = field(default_factory=list)
     other_sources: int = 0
     unread: int = 0
     lines: int = 0
@@ -255,7 +297,30 @@ def _drops(fields: dict[str, Any]) -> int:
     return lost
 
 
-def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | _Quiet | bool | None:
+def _falco_canary(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> Canary | None:
+    """The canary rule's alert about the no-op itself. The rule's name must carry a nonce, and the command line, when
+    must be there and be the no-op with the same nonce and nothing else: an alert under the canary's name about any
+    other process (an older rules file, a rule somebody edited) is an alert like any other."""
+    name = rule.strip()
+    nonce = name[len(CANARY_RULE) :] if name.startswith(CANARY_RULE) else ""
+    if not NONCE.match(nonce):
+        return None
+    # The command line is required: an alert under the canary's name that does not show what ran is an alert (rt20 M5).
+    cmdline = fields.get("proc.cmdline")
+    said = _CANARY_CMDLINE.match(cmdline.strip()) if isinstance(cmdline, str) else None
+    if said is None or said.group(1) != nonce:
+        return None
+    return Canary(
+        "falco",
+        nonce,
+        _k8s(fields.get("k8s.ns.name")),
+        _k8s(fields.get("k8s.pod.name")),
+        _text(body.get("time")),
+        _text(body.get("hostname")),
+    )
+
+
+def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | bool | None:
     """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
     fields = body.get("output_fields")
@@ -271,6 +336,9 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | _Quiet | bool | Non
     if level not in FALCO_ALERTS and level not in FALCO_QUIET:
         return False  # a priority Falco does not have is not read as a quiet one
     syscall = _text(body.get("source")).lower() in SYSCALL_SOURCES
+    witness = _falco_canary(rule, body, fields) if syscall else None
+    if witness is not None:
+        return witness
     objective = stock(rule) if syscall else None
     # Some stock rules carry no container condition upstream ("Run shell untrusted", "Set Setuid or Setgid bit"): one
     # that Falco places on the host itself is a host process, not an unplaced pod's (rt18 M3). Above Notice, Falco's
@@ -294,12 +362,36 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | _Quiet | bool | Non
     )
 
 
-def _tetragon(body: dict[str, Any]) -> Alert | _Lost | Exec | bool | None:
+def _tetragon_canary(body: dict[str, Any]) -> Canary | None:
+    """Tetragon exports every exec without a TracingPolicy: the canary is the no-op's own `process_exec`, a shell whose
+    arguments are the no-op and nothing else."""
+    process = body["process_exec"].get("process")
+    if not isinstance(process, dict):
+        return None
+    said = _CANARY_ARGUMENTS.match(_text(process.get("arguments")))
+    if said is None or _text(process.get("binary")) not in SHELL_PATHS:
+        return None
+    pod = process.get("pod")
+    pod = pod if isinstance(pod, dict) else {}
+    return Canary(
+        "tetragon",
+        said.group(1) or said.group(2),
+        _k8s(pod.get("namespace")),
+        _k8s(pod.get("name")),
+        _text(body.get("time")),
+        _text(body.get("node_name")),
+    )
+
+
+def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | None:
     kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET or k in TETRAGON_LOSS]
     if len(kinds) != 1 or not isinstance(body[kinds[0]], dict):
         return False
     kind = kinds[0]
     if kind == "process_exec":
+        witness = _tetragon_canary(body)
+        if witness is not None:
+            return witness
         return exec_of(body[kind], _text(body.get("time")), _text(body.get("node_name")), _k8s)
     if kind in TETRAGON_QUIET:
         return None
@@ -512,7 +604,7 @@ def read(lines: Iterable[str]) -> SensorLog:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Flow | _Lost | _Other | _Quiet | Exec | bool | None = False
+        found: Alert | Canary | Flow | _Lost | _Other | _Quiet | Exec | bool | None = False
         if body is None:
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
@@ -528,6 +620,8 @@ def read(lines: Iterable[str]) -> SensorLog:
                 found = _gke(body)
         if found is False:
             log.unread += 1
+        elif isinstance(found, Canary):
+            log.canaries.append(found)
         elif isinstance(found, Alert):
             log.alerts.append(found)
         elif isinstance(found, Flow):
@@ -591,4 +685,11 @@ def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict
         "digest": log.digest,
         "reasons": log.reasons,
         "note": NOTE,
+        # A note, never a verdict: without --canary nobody asked whether the sensor could see anything (G513).
+        "coverage": NOT_WITNESSED
+        + (
+            f" (the file holds {len(log.canaries)} canary event(s), and no --canary NONCE says which to count)"
+            if log.canaries
+            else ""
+        ),
     }

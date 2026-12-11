@@ -458,6 +458,72 @@ def _runtime(ran: object) -> tuple[str, bool]:
     )
 
 
+def _canary(sensed: dict[str, Any]) -> str:
+    """Whether the sensor's coverage was witnessed by a canary, and where (G513)."""
+    coverage = sensed.get("coverage")
+    out = f"<h3>Was the sensor seen to work</h3><p>{_t(coverage, 400)}.</p>" if coverage is not None else ""
+    witness = sensed.get("canary")
+    if witness is None:
+        return out
+    if not isinstance(witness, dict):
+        return out + '<p class="unreadable">The canary section of this report is unreadable; read the JSON report.</p>'
+    seen = _items(witness.get("seen"))
+    if seen is None:
+        out += '<p class="unreadable">The list of canaries seen is unreadable; read the JSON report.</p>'
+    elif seen:
+        out += (
+            f"<h4>Canary {_t(witness.get('nonce'), 40)} seen</h4><ul>"
+            + "".join(
+                f"<li>node {_t(s.get('node'), 260)}, pod {_t(s.get('pod'), 300)} ({_t(s.get('sensor'), 20)}) "
+                f"<time>{_t(s.get('at'), 60)}</time></li>"
+                if isinstance(s, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for s in seen
+            )
+            + f"{_more(witness.get('seenWithheld'))}</ul>"
+        )
+    else:
+        out += f"<p>No canary {_t(witness.get('nonce'), 40)} was seen.</p>"
+    for key, title in (
+        ("nodesWithout", "Nodes that run a reviewed pod and showed no canary"),
+        ("workloadsOnNodesWithout", "Workloads on a node that showed no canary"),
+        ("nodeUnknown", "Workloads whose node, or whose every pod&#39;s node, the input does not name"),
+        ("notRunning", "Workloads that run no pod, which no sensor could see (read again when they run)"),
+    ):
+        if witness.get(key):
+            out += f"<h4>{title}</h4><ul>{_list(witness.get(key), 300)}{_more(witness.get(key + 'Withheld'))}</ul>"
+    short = _items(witness.get("podsNotExported"))
+    if short is None:
+        out += '<p class="unreadable">The list of pods not exported is unreadable; read the JSON report.</p>'
+    elif short:
+        out += (
+            "<h4>Workloads that run more pods than the input exports</h4><ul>"
+            + "".join(
+                f"<li>{_t(s.get('workload'), 300)}: {_t(s.get('exported'), 12)} of "
+                f"{_t(s.get('desired'), 12) if s.get('desired') is not None else 'a number the input does not give'}"
+                "</li>"
+                if isinstance(s, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for s in short
+            )
+            + f"{_more(witness.get('podsNotExportedWithheld'))}</ul>"
+        )
+    aside = _count(witness.get("auditExecsSetAside"))
+    if aside:
+        out += (
+            f"<p>{aside} exec(s) in the audit log ran the canary&#39;s no-op and nothing else: not read as a command "
+            "run in a pod.</p>"
+        )
+    dropped = witness.get("notCounted")
+    if isinstance(dropped, dict):
+        counted = [f"{_t(k, 40)}: {_t(n, 12)}" for k, n in sorted(dropped.items()) if n]
+        if counted:
+            out += f"<p>Canaries that did not count: {', '.join(counted)}.</p>"
+    elif dropped is not None:
+        out += '<p class="unreadable">The count of canaries not counted is unreadable; read the JSON report.</p>'
+    return out
+
+
 def _sensors(sensed: object) -> tuple[str, bool]:
     """What a runtime sensor saw, and whether that section was readable."""
     if sensed is None:
@@ -547,6 +613,7 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "
         "of them were what a running pod does, and change nothing."
     )
+    body += _canary(sensed)
     return (
         f'<section class="runtime"><h2>What a sensor saw</h2><p class="lead">{lead}</p>{blind}{body}{stray}'
         f'<p class="caveat">{_t(sensed.get("note"))}.</p></section>',
@@ -807,6 +874,13 @@ def _profile(prof: object) -> str:
         )
     if unused:
         out.append(f'<p>Boundary entries that matched nothing:</p><ul class="accepted">{_list(unused, 200)}</ul>')
+    withheld = prof.get("withheld") or []
+    if isinstance(withheld, list) and withheld:
+        shown = [f"{w.get('assumption')}: {w.get('reason')}" if isinstance(w, dict) else str(w) for w in withheld]
+        out.append(
+            "<p>Accepted in the profile and set aside, because the input cannot support them:</p>"
+            f'<ul class="accepted">{_list(shown, 400)}</ul>'
+        )
     if cni:
         out.append(f"<p>The network plugin the profile names: <code>{_t(cni, 80)}</code>.</p>")
     if accepted is None or boundary is None or unused is None:

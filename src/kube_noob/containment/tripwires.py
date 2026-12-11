@@ -160,8 +160,10 @@ def _rules_for(kind: str, ns: str, name: str, longer: tuple[tuple[str, str], ...
     }
 
 
-def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
-    """Tripwires for every workload the verdict did not find open, and every accepted assumption accounted for."""
+def compile_documents(docs: list[Any], prof: profile.Profile, *, canary: str | None = None) -> dict[str, Any]:
+    """Tripwires for every workload the verdict did not find open, and every accepted assumption accounted for.
+    ``canary``: a nonce, or "auto" for one made from the input's digest; the plan then carries the canary rule and the
+    command that fires it on each node a reviewed pod runs on (G513)."""
     digest = hashlib.sha256(json.dumps(docs, sort_keys=True, default=str).encode()).hexdigest()
     report = assess.assess_documents(docs, prof, input_digest=digest)
     verdicts = {w["workload"]: w["verdict"] for w in report["workloads"]}
@@ -236,7 +238,16 @@ def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
         "compiled": compiled,
         "notCompiled": not_compiled,
         "note": "an unfired tripwire proves nothing",
+        **({"canary": _canary(data, canary, report["inputDigest"])} if canary is not None else {}),
     }
+
+
+def _canary(data: list[dict[str, Any]], nonce: str, digest: str) -> dict[str, Any]:
+    from kube_noob.containment import canary
+
+    every = ap._sites(ap.Inventory.from_documents(data), owned=True)
+    chosen = canary.auto(digest) if nonce == "auto" else canary.check(nonce)
+    return canary.plan(list(zip(network._refs(every), every, strict=True)), chosen)
 
 
 #: A workload name past this length has its pods' generated names cut before their suffix (they are cut to 58).
@@ -283,6 +294,49 @@ GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN, NODE, KERNEL})
 def render(doc: dict[str, Any]) -> str:
     """The Falco rules file, deterministic, header first."""
     out = [HEADER]
+    witness = doc.get("canary")
+    if witness:
+        from kube_noob.containment import canary as canary_module
+
+        # First in the file, and the file before falco_rules.yaml: with `rule_matching: first` a rule above it that
+        # matches the same exec (a stock shell rule, the UID 0 tripwire) would fire instead and the canary would
+        # never be seen. Its condition is the no-op exactly (canary.condition), so no other exec stops at it.
+        out.append(
+            f"# Canary {witness['nonce']}: a positive control through this same pipeline. Fire it once on each node,\n"
+            "# then give Falco's output to `kube-noob posture contain --sensor-events FILE --canary "
+            f"{witness['nonce']}`.\n"
+            "# The command is a shell no-op; it changes nothing in the pod. A canary shows the sensor saw one process\n"
+            "# on that node at that time, and nothing more.\n"
+            + "".join(
+                f"#   node {canary_module.shown((f['node'], f['runtimeClassName']))}: {f['command']}\n"
+                + "".join(f"#     or: {other}\n" for other in f["alternatives"])
+                for f in witness["fire"]
+            )
+            + "# Each command needs the `create` verb on `pods/exec` in that namespace, and a shell at /bin/sh in the\n"
+            "# container: where the first pod has none, use one of the others listed for the node.\n"
+            + (
+                ""
+                if witness["fire"]
+                else "#   (the input names no node for any pod: export the Pods with their status)\n"
+            )
+            + (
+                f"# {len(witness['nodeUnknown']) + witness['nodeUnknownWithheld']} workload(s) have no exported "
+                "Pod that names a node, or fewer exported Pods than they run; `--format json` lists them.\n"
+                if witness["nodeUnknown"]
+                else ""
+            )
+            + "# Tetragon needs no rule here: it exports every exec, and the canary is read from that event.\n"
+            "- rule: " + _quote(witness["rule"]) + "\n"
+            "  desc: " + _quote("kube-noob canary: the no-op an operator runs to show this sensor sees the node") + "\n"
+            "  condition: " + _quote(witness["condition"]) + "\n"
+            "  output: "
+            + _quote(
+                f"{witness['rule']} (k8s.ns.name=%k8s.ns.name k8s.pod.name=%k8s.pod.name proc.cmdline=%proc.cmdline)"
+            )
+            + "\n"
+            "  priority: WARNING\n"
+            "  tags: [kube-noob, canary]\n"
+        )
     for c in doc["compiled"]:
         out.append(
             "- rule: " + _quote(c["rule"]) + "\n"
@@ -297,7 +351,7 @@ def render(doc: dict[str, Any]) -> str:
             "  priority: WARNING\n"
             "  tags: [kube-noob, tripwire]\n"
         )
-    if not doc["compiled"]:
+    if not doc["compiled"] and not witness:
         out.append("[]\n")
     return "".join(out)
 

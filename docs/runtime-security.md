@@ -171,6 +171,28 @@ kube-noob posture tripwires -f cluster-export/ --profile profile.yaml
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json
 ```
 
+A sensor file with no alert in it does not say the sensor could have seen one. Add a canary, a positive control that
+goes through the sensor's own pipeline: `--canary NONCE` writes one more rule, named `kube-noob canary NONCE`, and
+prints a no-op to run in one pod on each node a reviewed pod runs on (Tetragon needs no rule: its exec events carry
+it). `posture contain --canary NONCE` then says which nodes the sensor saw it on; none at all, or none on a node that
+runs a reviewed pod, is undetermined. A canary shows the sensor saw one process on that node at that time, and
+nothing more.
+
+The command is `kubectl exec -n NS POD -c CONTAINER -- sh -c ': kube-noob-canary-NONCE'`: it needs the `create` verb
+on `pods/exec` and a shell at `/bin/sh` in the container, and up to three pods are offered per node for images that
+ship none. The rule matches that no-op exactly, so no other exec stops at it. `--canary` needs `--collected-at`: a
+canary from before it does not count. A canary counts only from a Pod the input exports, on the node the sensor also
+names (Falco's `hostname` must be the node's name: set `FALCO_HOSTNAME` from `spec.nodeName` if it is not), and per
+`runtimeClassName`. Export every Pod: a controller with fewer exported Pods than it runs is not placed by them. With
+`--audit-log`, the canary's own exec (the exact no-op in the request URI) is counted and not read as a command run
+in a pod.
+
+```bash
+kube-noob posture tripwires -f cluster-export/ --profile profile.yaml --canary 7f3k9q2m4x1b > kube-noob-rules.yaml
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json \
+  --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z
+```
+
 ## Fix, then re-read
 
 `--fix FILE` writes the manifests with `kube-noob fix`'s deterministic changes and containment's own (each field a
@@ -304,7 +326,7 @@ What each one checks:
 
 - **RUN-AUDIT** The API server's audit log: a write after collection to something the verdict rests on (RBAC, NetworkPolicy, admission, a namespace, a workload); a command run in a pod, or an ephemeral container added; a request allowed under a binding the input does not hold, which refutes rbac-input-complete; a pod's token used from an address that is neither the pod's nor its node's (Pods exported with their status); a pod's token whose use could not be compared (no exported status, a log behind a load balancer, an earlier pod's token): undetermined, and the pod is named; a pod admitted with a Pod Security violation or exemption, or past an audit-only ValidatingAdmissionPolicy; an empty log, a line that cannot be read, or a log that ends before collection: undetermined. (evidence that can take it away: `--audit-log`)
 - **RUN-POLICY** The audit policy that wrote the log: each request the verdict relies on the log for (a command run in a pod, an ephemeral container, the kubelet's API, a token minted, a change to RBAC, a NetworkPolicy or a workload) put to the policy, for any user and any namespace; a rule that leaves one of them unwritten for anybody makes the report undetermined. (evidence that can take it away: `--audit-policy`)
-- **RUN-SENSOR** A runtime sensor's output: Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod; stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud metadata, remote copy tools) read by their name at any priority; any other quiet rule is named; a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the internet or a kubelet; a kube-noob tripwire alert, read back to the workload and the assumption it refutes; an alert that names no pod, or a line that is not an event: undetermined. (evidence that can take it away: `--sensor-events`)
+- **RUN-SENSOR** A runtime sensor's output: Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod; stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud metadata, remote copy tools) read by their name at any priority; any other quiet rule is named; a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the internet or a kubelet; a kube-noob tripwire alert, read back to the workload and the assumption it refutes; a canary (posture tripwires --canary, posture contain --canary --collected-at): the sensor's own pipeline shown to see a known no-op on each node and runtime class a reviewed pod runs on; none seen, none on a node, or a pod nobody exported, is undetermined; an alert that names no pod, or a line that is not an event: undetermined. (evidence that can take it away: `--sensor-events`)
 - **RUN-PROCESS** What ran in each pod: Tetragon process_exec events, per pod, container and binary: how often, first and last, the parents; expected: the manifest's command (else the image's ENTRYPOINT), its exec probes and lifecycle hooks -- a bare word only as a file in a PATH directory, each exec only when it is the declared one -- and every file in the image when --image-layout gives it (every platform read, layers applied in order, whiteouts honoured); a path in the image is the image's only under a read-only root, else its content is not compared; a binary not in the image, one run from /tmp, /dev, /run, /var/tmp, a writable volume, memory or a deleted file, an exec that raised privileges, a path not recorded whole, or a pod that ran another image than the digest its manifest pins: undetermined; a shell, network tool, loader or interpreter handed code that no probe, hook or entrypoint ran: undetermined in a read-only or shell-less container, listed elsewhere; an image named by tag only, or a workload with no process seen: listed; a layout no reviewed pod ran: the report is undetermined. (evidence that can take it away: `--sensor-events`)
 - **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
@@ -334,5 +356,17 @@ What each one checks:
 | `--cloud-events` | cloud-events | `kube_noob.containment.cloud` | RC-8, RUN-CLOUD, RUN-SEQUENCE |
 | `--audit-policy` | audit-policy | `kube_noob.containment.auditpolicy` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-POLICY |
 | `--evidence` | directory | `kube_noob.containment.evidence` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-EVIDENCE |
+
+#### Collect the evidence
+
+`kube-noob collect --platform eks --cluster-name prod` prints one POSIX shell script of read-only commands that writes the manifests (Pods with their status) and every kind of evidence below that the platform can supply, then the `kube-noob posture contain` command that reads them. It runs none of them. Per platform, the command each kind comes from, or why it is not collected:
+
+| Platform | audit-log | sensor-events | cloud-events | audit-policy |
+|---|---|---|---|---|
+| kubernetes | by hand: on each control-plane node, the file the kube-apiserver's --audit-log-path names (in its Pod's command, which manifests/pods.yaml holds on a kubeadm cluster; /var/log/kubernetes/audit/audit.log in the Kubernetes documentation's example) | `kubectl logs` (if present); `hubble observe` (if present) | not collected: kube-noob reads AWS CloudTrail exchanges (IRSA, EKS Pod Identity, ROSA with STS) | by hand: the file the kube-apiserver's --audit-policy-file names (/etc/kubernetes/audit-policy.yaml in the documentation's example), from the same node |
+| openshift | `oc adm node-logs`; `oc adm node-logs` (if present) | `oc logs` (if present); `hubble observe` (if present); `oc adm node-logs` (if present) | not collected: only ROSA with STS exchanges tokens through AWS | not collected: OpenShift renders its audit policy from the APIServer's audit profile (oc get apiserver cluster shows spec.audit) and exports no audit.k8s.io Policy file for kube-noob to read |
+| eks | `aws logs filter-log-events` | `kubectl logs` (if present); `hubble observe` (if present) | `aws cloudtrail lookup-events`; `aws cloudtrail lookup-events` (if present) | not collected: EKS runs its own audit policy on the control plane and exports no file of it |
+| aks | `az monitor log-analytics query` | `kubectl logs` (if present); `hubble observe` (if present) | not collected: kube-noob reads AWS CloudTrail | not collected: AKS runs its own audit policy and exports no file of it |
+| gke | not in the script: not read yet | `kubectl logs` (if present); `hubble observe` (if present); `gcloud logging read` (if present) | not collected: kube-noob reads AWS CloudTrail | not collected: GKE runs its own audit policy and exports no file of it |
 
 <!-- controls:end -->

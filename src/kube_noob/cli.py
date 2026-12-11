@@ -2947,6 +2947,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ptw.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     ptw.add_argument("--profile", default=None, help="the ContainmentProfile whose accepted assumptions to compile")
+    ptw.add_argument(
+        "--canary",
+        default=None,
+        metavar="NONCE",
+        help="add a canary: one Falco rule named `kube-noob canary NONCE` (first in the file; it matches the no-op "
+        "exactly and nothing else) and, for each node and runtime class a reviewed pod runs on (exported Pods with "
+        "their status), the `kubectl exec ... sh -c ': kube-noob-canary-NONCE'` no-op that fires it, with up to "
+        "three pods to choose from. Each needs `create` on `pods/exec` and a shell in the container. `posture contain "
+        "--sensor-events FILE --canary NONCE --collected-at TIME` then says which nodes the sensor saw it on. NONCE "
+        "is 8 to 32 lowercase letters and digits, or `auto` for one made from the manifests. Tetragon needs no "
+        "policy: its exec events carry the canary",
+    )
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -3080,7 +3092,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TIME",
         help="when the manifests were collected (2026-12-08T10:00:00Z): a change to an object before it is already in "
         "them; a command run in a pod, a call to a kubelet and a minted token count whenever they happened, as no "
-        "manifest shows them. Without it every event counts",
+        "manifest shows them. Without it every event counts. With --canary, a canary from before it does not count",
+    )
+    pct.add_argument(
+        "--canary",
+        default=None,
+        metavar="NONCE",
+        help="the nonce `posture tripwires --canary` wrote: look for that canary in --sensor-events; needs "
+        "--collected-at, and a canary from before it does not count. None found leaves the report undetermined; a "
+        "node (and runtime class) that runs a reviewed pod and shows none, while another does, leaves its workloads "
+        "undetermined; a workload the input names no node for, or with fewer exported Pods than it runs, is listed "
+        "and leaves the report undetermined; one that runs no pod is listed only. A canary is never an alert, counts "
+        "only from an exported pod on the node the sensor also names, and its own exec in --audit-log is not read as "
+        "a command run in a pod. Without --canary nothing changes, and the report says the sensor's coverage was "
+        "not witnessed",
     )
 
     prc = posub.add_parser(
@@ -3127,6 +3152,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="with -f: assert the files are everything that applies to this workload (its RoleBindings, the "
         "ClusterRoleBindings, its Services, Routes and Ingresses), so an absence in them counts as an answer",
     )
+
+    col = sub.add_parser(
+        "collect",
+        help="Print the read-only commands that collect what `posture contain` reads, for your platform (runs none)",
+        description="Prints one POSIX shell script of read-only commands (get, logs, api-resources, node-logs, "
+        "observe, filter-log-events, lookup-events, describe-cluster, log-analytics query, logging read) that writes "
+        "DIR/manifests (every kind the containment readers consume, Pods with their status), DIR/evidence (the API "
+        "audit log, runtime sensor output, CloudTrail -- only files a reader reads) and DIR/collected-at, then the "
+        "`kube-noob posture contain` command that reads them. --format json or yaml prints the same plan as data "
+        "(schema kube-noob/collect v1): each step's kind, command, what it writes, which reader reads it, and "
+        "whether it is required; each kind the platform cannot supply, with the reason. Reads nothing, runs "
+        "nothing, reaches no cluster. Exit 0, or 2 for a value the script could not carry.",
+    )
+    col.add_argument("--platform", required=True, choices=["kubernetes", "openshift", "eks", "aks", "gke"])
+    col.add_argument(
+        "--namespace",
+        dest="namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="collect the namespaced kinds from this namespace only; repeat for several (cluster-scoped kinds are "
+        "collected whole). posture contain reads at most 1000 objects",
+    )
+    col.add_argument(
+        "--since", default="24h", metavar="DURATION", help="how far back logs and trails go (24h, 90m, 7d)"
+    )
+    col.add_argument("--out", default="kube-noob-evidence", metavar="DIR", help="where the script writes")
+    col.add_argument("--cluster-name", default=None, metavar="NAME", help="the cluster's name (eks, aks, gke)")
+    col.add_argument(
+        "--cluster-id",
+        default=None,
+        metavar="ID",
+        help="the AKS cluster's resource ID (aks): the audit query is scoped by it, not by a name two clusters share",
+    )
+    col.add_argument("--workspace", default=None, metavar="GUID", help="the Log Analytics workspace ID (aks)")
+    col.add_argument("--project", default=None, metavar="ID", help="the Google Cloud project ID (gke)")
 
     opr = sub.add_parser(
         "operators",
@@ -4262,6 +4323,25 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             _emit(out, fmt)
         return 0
 
+    if a.cmd == "collect":
+        from kube_noob import collect
+
+        pl = collect.plan(
+            a.platform,
+            namespaces=a.namespaces,
+            since=a.since,
+            out=a.out,
+            cluster=a.cluster_name,
+            cluster_id=a.cluster_id,
+            workspace=a.workspace,
+            project=a.project,
+        )
+        if a.format == "text":
+            _write_document(collect.render_text(pl))
+        else:
+            _emit(pl, fmt)
+        return 0
+
     if a.cmd == "signals":
         if a.text and a.file is not None:
             raise ConfigError("pass the text or -f, not both")
@@ -5216,7 +5296,7 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
         ap.refuse_if_no_objects(docs)
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
-    plan = tripwires.compile_documents([d.data for d in docs], prof)
+    plan = tripwires.compile_documents([d.data for d in docs], prof, canary=a.canary)
     if a.format == "json":
         _emit(plan, fmt)
     else:
@@ -5251,8 +5331,20 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("-f - names standard input once")
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
-    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+    from kube_noob import collect
     from kube_noob.containment import evidence
+
+    # A `kube-noob collect` run that did not finish is refused before anything is read, and a namespace-scoped one
+    # cannot hold all of the RBAC that reaches its workloads, whatever a profile accepts (rt22 H1, H3).
+    run = collect.collection([*a.file, *a.evidence])
+    withhold: dict[str, str] = {}
+    if run is not None and run.get("scope") == "namespaces":
+        withhold[collect.RBAC_COMPLETE] = (
+            "the input is a kube-noob collect export limited to namespaces "
+            + ", ".join(str(n) for n in run.get("namespaces") or [])
+            + ": what the rest of the cluster holds is not in it, so the RBAC in the input is not shown to be all of it"
+        )
+    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
 
     ev = None
     if a.evidence:
@@ -5281,8 +5373,10 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             [*(["--audit-policy " + a.audit_policy] if a.audit_policy else []), *(f.shown for f in ev_policy)]
         )
         raise ConfigError(f"more than one audit policy ({names}): name the one that wrote the log, and remove the rest")
-    if a.collected_at and not (a.audit_log or ev_audit):
-        raise ConfigError("--collected-at says when the manifests were collected, for --audit-log to count from")
+    if a.collected_at and not (a.audit_log or ev_audit or a.canary):
+        raise ConfigError(
+            "--collected-at says when the manifests were collected, for --audit-log or --canary to count from"
+        )
     if a.audit_policy and not (a.audit_log or ev_audit):
         raise ConfigError("--audit-policy says what wrote --audit-log; give the log too")
     if ev_policy and not (a.audit_log or ev_audit):
@@ -5371,6 +5465,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             cloud=clouded,
             clusters=tuple(a.cloud_cluster),
             images=images,
+            withhold=withhold,
             evidence=ev.section(
                 {
                     k
@@ -5385,6 +5480,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             )
             if ev
             else None,
+            canary=a.canary,
+            collected_at=a.collected_at if a.canary else None,
         )
         if a.fix:
             from kube_noob.containment import remedy
