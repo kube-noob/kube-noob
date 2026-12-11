@@ -79,6 +79,10 @@ TECHNIQUES: dict[str, tuple[str, str]] = {
     # https://attack.mitre.org/techniques/T1525/
     "T1525": ("Implant Internal Image", "Containers"),
     # Listed under Linux, not Containers: what is done inside a container once it is entered (G515).
+    # https://attack.mitre.org/techniques/T1547/006/
+    "T1547.006": ("Boot or Logon Autostart Execution: Kernel Modules and Extensions", "Linux"),
+    # https://attack.mitre.org/techniques/T1040/
+    "T1040": ("Network Sniffing", "Linux"),
     # https://attack.mitre.org/techniques/T1105/
     "T1105": ("Ingress Tool Transfer", "Linux"),
     # https://attack.mitre.org/techniques/T1059/004/
@@ -225,6 +229,14 @@ NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
         ("4.3",),
     ),
     "RUN-SENSOR": ((("SI-4", "sensor alerts and forwarded flows from the reviewed pods"),), ("4.4",)),
+    "RUN-KERNEL": (
+        (
+            ("SI-4", "kernel module, BPF and raw socket calls from the reviewed pods are monitored events"),
+            ("SC-39", "a module or a kernel-reading BPF program loaded from a pod leaves its execution domain"),
+            ("CM-7", "loading kernel code or opening a raw socket is a function a workload does not need"),
+        ),
+        ("4.4", "4.5"),
+    ),
     "RUN-PROCESS": (
         (
             ("SI-7", "a binary that ran and is not in the image is an unauthorized change to software"),
@@ -890,6 +902,31 @@ def _runtime_controls() -> list[Control]:
             ),
             "kube-noob posture contain -f k8s/ --sensor-events falco.json",
             ("T1552.005",),
+            evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-KERNEL",
+            "runtime-evidence",
+            "Kernel and raw socket primitives a sensor saw",
+            "Did a reviewed pod load kernel code, or open a socket below the network policy's view?",
+            ("escape-to-node", "lateral-movement", "credential-theft"),
+            ("runtime-evidence",),
+            (
+                "a Tetragon kprobe on a module hook cilium/tetragon's own policies use (do_init_module, "
+                "find_module_sections, security_kernel_read_file and security_kernel_load_data for a module, "
+                "security_kernel_module_request, free_module): a module whose init ran holds RC-7; any other "
+                "module step, or one the policy stopped, leaves RC-7 undetermined",
+                "a kprobe on bpf_check: a program type that reads the node's kernel (kprobe, tracepoint, perf event, "
+                "raw tracepoint, tracing, struct_ops, LSM) holds RC-7; any other, a BPF map or a perf event leaves it "
+                "undetermined",
+                "a kprobe on a socket hook whose socket is AF_PACKET, SOCK_RAW or SOCK_PACKET: RC-4 undetermined",
+                "stock Falco 'Linux Kernel Module Injection Detected' (holds RC-7 only on a result of SUCCESS) and "
+                "'BPF Program Not Profiled' (RC-7 undetermined), at any priority",
+                "a kprobe on any other hook stays an alert on RC-1 and its hook is named as unrecognised; a "
+                "primitive in a process with no pod and no container is the node's own, noted and named",
+            ),
+            "kube-noob posture contain -f k8s/ --sensor-events tetragon.json",
+            ("T1547.006", "T1611", "T1040"),
             evidence=("--sensor-events",),
         ),
         Control(

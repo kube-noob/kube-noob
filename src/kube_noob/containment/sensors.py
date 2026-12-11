@@ -108,6 +108,12 @@ STOCK_RULES: dict[str, str] = {
     "exfiltrating artifacts via kubernetes control plane": "RC-1",
     "basic interactive reconnaissance": "RC-1",
     "launch sensitive mount container": "RC-1",
+    # G519: stable "Linux Kernel Module Injection Detected" (WARNING; init_module or finit_module from a container
+    # whose thread holds CAP_SYS_MODULE) and incubating "BPF Program Not Profiled" (NOTICE; a BPF_PROG_LOAD by a
+    # process the operator did not profile), as written in falcosecurity/rules at e7b066b (2026-10-22). Both bear on
+    # the node: what an escape from the pod reaches (RC-7). "Packet socket created in container" is above (RC-4).
+    "linux kernel module injection detected": "RC-7",
+    "bpf program not profiled": "RC-7",
 }
 
 
@@ -116,12 +122,16 @@ def stock(rule: str) -> str | None:
     invisible characters are folded first, so a stock name with a zero-width character or a compatibility form in it is
     still that name (rt18 L3). A lookalike letter from another script is not folded; the rule is then named in
     `notedRules`."""
+    return STOCK_RULES.get(_folded(rule))
+
+
+def _folded(rule: str) -> str:
     import unicodedata
 
     from kube_noob.sanitize import visible
 
     folded = visible(unicodedata.normalize("NFKC", rule), mark=False)
-    return STOCK_RULES.get(" ".join(folded.split()).casefold())
+    return " ".join(folded.split()).casefold()
 
 
 #: Tetragon events a TracingPolicy produces: each is a detection the operator wrote.
@@ -129,6 +139,77 @@ TETRAGON_DETECTIONS = ("process_kprobe", "process_tracepoint", "process_uprobe",
 TETRAGON_QUIET = frozenset({"process_exec", "process_exit", "process_loader"})
 #: Records in which a sensor says it lost events (fable1): what it dropped is not in the file.
 TETRAGON_LOSS = frozenset({"rate_limit_info", "process_throttle"})
+
+#: G519: the kprobe hooks a TracingPolicy puts a kernel or socket primitive on, by the `function_name` Tetragon writes.
+#: Every name is one cilium/tetragon's own policies attach to, at 27514c4 (2026-12-10): examples/tracingpolicy/
+#: host-changes/monitor-kernel-modules.yaml, monitor-signed-kernel-modules.yaml, modules-nohost.yaml, bpf.yaml,
+#: examples/policylibrary/{modules,bpf,sshd,egress}.yaml, datagram*.yaml and security-socket-connect.yaml. Names no
+#: shipped policy uses were not confirmed and are NOT matched (an event on one is an alert on RC-1 and is named as
+#: unrecognised): __x64_sys_init_module, __x64_sys_finit_module, security_bpf, security_bpf_prog,
+#: security_socket_create, __sys_socket.
+MODULE_HOOKS = frozenset(
+    {
+        "do_init_module",  # the module's init runs: it is in the node's kernel
+        "find_module_sections",  # load_module, past the capability and signature checks
+        "security_kernel_read_file",  # finit_module, when its id argument is 2 (READING_MODULE)
+        "security_kernel_load_data",  # init_module, when its id argument is 2 (LOADING_MODULE)
+        "security_kernel_module_request",  # an automatic load the kernel asks modprobe for
+        "free_module",  # a module unloaded
+    }
+)
+BPF_HOOKS = frozenset({"bpf_check", "security_bpf_map_alloc", "security_bpf_map_create", "security_perf_event_alloc"})
+SOCKET_HOOKS = frozenset(
+    {
+        "sk_alloc",
+        "sk_free",
+        "__sk_free",
+        "security_socket_connect",
+        "tcp_connect",
+        "tcp_close",
+        "tcp_set_state",
+        "tcp_create_openreq_child",
+        "__cgroup_bpf_run_filter_skb",
+    }
+)
+KNOWN_HOOKS = MODULE_HOOKS | BPF_HOOKS | SOCKET_HOOKS
+#: `enum kernel_read_file_id` READING_MODULE and `enum kernel_load_data_id` LOADING_MODULE (the policies' own comment).
+_MODULE_ID = 2
+#: AF_PACKET, as the int family argument of sk_alloc (Tetragon's datagram and sshd policies label it "family").
+_AF_PACKET = 17
+#: A socket that reads or writes below the transport layer, as Tetragon's `sock_arg` names it (pkg/reader/network).
+RAW_FAMILIES = frozenset({"AF_PACKET"})
+RAW_TYPES = frozenset({"SOCK_RAW", "SOCK_PACKET"})
+#: BPF program types that read the node's kernel memory (bpf_probe_read_kernel) and need CAP_BPF and CAP_PERFMON or
+#: CAP_SYS_ADMIN, or a BPF token: as Tetragon writes `bpf_attr_arg.ProgType` (pkg/reader/bpf/bpfattr.go).
+TRACING_PROGS = frozenset(
+    {
+        "BPF_PROG_TYPE_KPROBE",
+        "BPF_PROG_TYPE_TRACEPOINT",
+        "BPF_PROG_TYPE_PERF_EVENT",
+        "BPF_PROG_TYPE_RAW_TRACEPOINT",
+        "BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE",
+        "BPF_PROG_TYPE_TRACING",
+        "BPF_PROG_TYPE_STRUCT_OPS",
+        "BPF_PROG_TYPE_LSM",
+    }
+)
+#: Actions with which the policy stopped the call: what it shows is an attempt, never a load that happened.
+_STOPPED = frozenset({"KPROBE_ACTION_OVERRIDE", "KPROBE_ACTION_SIGKILL"})
+KERNEL_BASIS = (
+    "kernel module, BPF and raw socket primitives in runtime sensor events (Tetragon kprobes, Falco), as read by "
+    "kube_noob.containment.sensors"
+)
+
+
+@dataclass(frozen=True)
+class Primitive:
+    """A node-escape or covert-channel primitive a sensor saw: the objective it bears on, the edge's relation and
+    state, and what it was."""
+
+    objective: str
+    relation: str
+    state: str
+    what: str
 
 
 #: Destinations a forwarded flow out of a pod proves reached (G495). The metadata addresses are the cloud credential
@@ -235,6 +316,17 @@ class Alert:
     objective: str = "RC-1"
     #: Read by its name as a stock rule, whatever its priority (G508).
     stock: bool = False
+    #: The kprobe's `function_name` for a Tetragon `process_kprobe`, "" for anything else (G519).
+    hook: str = ""
+    #: A kernel or socket primitive the event shows (G519): its edge replaces the alert's generic one.
+    primitive: Primitive | None = None
+
+
+class _Host:
+    """A kernel or socket primitive in a process Tetragon places on the node itself: no pod, no container (G519)."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
 
 
 @dataclass
@@ -253,6 +345,10 @@ class SensorLog:
     digest: str = ""
     #: Every `process_exec` in a pod, by pod, container and binary (G515).
     processes: Ledger = field(default_factory=Ledger)
+    #: Kprobe hooks not read for a primitive, by `function_name`: each is still an alert, and is named (G519).
+    unrecognised_hooks: dict[str, int] = field(default_factory=dict)
+    #: Primitives in a process on the node itself, by what they were: noted, never placed on a workload (G519).
+    host_primitives: dict[str, int] = field(default_factory=dict)
 
     @property
     def reasons(self) -> list[str]:
@@ -320,6 +416,86 @@ def _falco_canary(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> Ca
     )
 
 
+def _falco_primitive(rule: str, fields: dict[str, Any]) -> Primitive | None:
+    """The primitive a stock Falco rule about the node describes (G519). The module rule matches the call, not its
+    result: only a result of SUCCESS is a module the kernel loaded; any other, or none, is an attempt."""
+    name = _folded(rule)
+    if name == "linux kernel module injection detected":
+        res = _text(fields.get("evt.res"))
+        state = "holds" if res == "SUCCESS" else "undetermined"
+        what = f"a kernel module load (init_module or finit_module, result {res or 'not recorded'})"
+        return Primitive("RC-7", "escapes-to-node", state, what)
+    if name == "bpf program not profiled":
+        return Primitive("RC-7", "escapes-to-node", "undetermined", "a BPF program load (BPF_PROG_LOAD)")
+    return None
+
+
+def _args(event: dict[str, Any]) -> list[dict[str, Any]]:
+    """A kprobe's arguments and its return value, each one `{"<type>_arg": value, "label": ...}`."""
+    raw = event.get("args")
+    found = [a for a in raw if isinstance(a, dict)] if isinstance(raw, list) else []
+    ret = event.get("return")
+    return [*found, ret] if isinstance(ret, dict) else found
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _raw_socket(args: list[dict[str, Any]], hook: str) -> str:
+    """`AF_PACKET`, `SOCK_RAW` and the like when an argument is a raw socket, else "". sk_alloc's int family argument
+    counts only when the policy labelled it the family, as Tetragon's own policies do."""
+    for a in args:
+        sock = a.get("sock_arg")
+        if isinstance(sock, dict):
+            family, kind = _text(sock.get("family")), _text(sock.get("type"))
+            if family in RAW_FAMILIES or kind in RAW_TYPES:
+                return ", ".join(x for x in (family, kind) if x)
+        if hook == "sk_alloc" and _text(a.get("label")).casefold() == "family" and _int(a.get("int_arg")) == _AF_PACKET:
+            return "AF_PACKET"
+    return ""
+
+
+def _kprobe_primitive(hook: str, event: dict[str, Any]) -> Primitive | None:
+    """The primitive a kprobe on one of the known hooks shows, or None when it shows none (G519). Only a module whose
+    init ran holds; a load the policy stopped, or one that might still fail, is an attempt and leaves RC-7
+    undetermined. Only a BPF program type that reads the node's kernel holds."""
+    args = _args(event)
+    stopped = _text(event.get("action")) in _STOPPED
+    # The id is an argument, never the return value (0 on success).
+    ids = {_int(a.get("int_arg")) for a in _args({"args": event.get("args")})}
+    if hook in MODULE_HOOKS:
+        if hook in {"security_kernel_read_file", "security_kernel_load_data"} and _MODULE_ID not in ids:
+            return None  # firmware, a kexec image, a policy: not a module
+        names = [_text(a["module_arg"].get("name")) for a in args if isinstance(a.get("module_arg"), dict)]
+        names += [_text(a.get("string_arg")) for a in args if hook == "security_kernel_module_request"]
+        named = next((n for n in names if n), "")
+        what = {
+            "do_init_module": "a kernel module loaded into the node's kernel",
+            "find_module_sections": "a kernel module being loaded",
+            "security_kernel_read_file": "a kernel module read for loading (finit_module)",
+            "security_kernel_load_data": "a kernel module passed for loading (init_module)",
+            "security_kernel_module_request": "a kernel module the kernel was asked to load automatically",
+            "free_module": "a kernel module unloaded",
+        }[hook]
+        what += f" ({named})" if named else ""
+        holds = hook == "do_init_module" and not stopped
+        return Primitive("RC-7", "escapes-to-node", "holds" if holds else "undetermined", what)
+    if hook in BPF_HOOKS:
+        if hook == "bpf_check":
+            attrs = [a["bpf_attr_arg"] for a in args if isinstance(a.get("bpf_attr_arg"), dict)]
+            prog = next((_text(x.get("ProgType")) for x in attrs if _text(x.get("ProgType"))), "")
+            holds = prog in TRACING_PROGS and not stopped
+            what = f"a BPF program load ({prog or 'program type not recorded'})"
+            return Primitive("RC-7", "escapes-to-node", "holds" if holds else "undetermined", what)
+        what = "a perf event opened" if hook == "security_perf_event_alloc" else "a BPF map created"
+        return Primitive("RC-7", "escapes-to-node", "undetermined", what)
+    raw = _raw_socket(args, hook)
+    if raw:
+        return Primitive("RC-4", "reaches", "undetermined", f"a raw socket ({raw}), which can read or forge frames")
+    return None
+
+
 def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | bool | None:
     """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
@@ -359,6 +535,7 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | b
         _text(body.get("hostname")),
         objective or "RC-1",
         objective is not None,
+        primitive=_falco_primitive(rule, fields) if objective is not None else None,
     )
 
 
@@ -383,7 +560,7 @@ def _tetragon_canary(body: dict[str, Any]) -> Canary | None:
     )
 
 
-def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | None:
+def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Host | _Lost | Exec | bool | None:
     kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET or k in TETRAGON_LOSS]
     if len(kinds) != 1 or not isinstance(body[kinds[0]], dict):
         return False
@@ -414,14 +591,24 @@ def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | No
     pod = process.get("pod") if isinstance(process, dict) else None
     pod = pod if isinstance(pod, dict) else {}
     policy = _text(event.get("policy_name")) or kind
+    hook = _text(event.get("function_name")) if kind == "process_kprobe" else ""
+    primitive = _kprobe_primitive(hook, event) if hook in KNOWN_HOOKS else None
+    ns, name = _k8s(pod.get("namespace")), _k8s(pod.get("name"))
+    # A process with no pod and no container is the node's own (Tetragon fills `docker` for any containerized one):
+    # noted, never placed on a workload. A container it could not place on a pod stays an unplaced alert.
+    if primitive is not None and not (ns or name) and isinstance(process, dict) and not _text(process.get("docker")):
+        return _Host(f"{primitive.what} ({hook})")
     return Alert(
         "tetragon",
         policy,
         kind,
-        _k8s(pod.get("namespace")),
-        _k8s(pod.get("name")),
+        ns,
+        name,
         _text(body.get("time")),
         _text(body.get("node_name")),
+        objective=primitive.objective if primitive is not None else "RC-1",
+        hook=hook,
+        primitive=primitive,
     )
 
 
@@ -604,7 +791,7 @@ def read(lines: Iterable[str]) -> SensorLog:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Canary | Flow | _Lost | _Other | _Quiet | Exec | bool | None = False
+        found: Alert | Canary | Flow | _Host | _Lost | _Other | _Quiet | Exec | bool | None = False
         if body is None:
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
@@ -624,6 +811,13 @@ def read(lines: Iterable[str]) -> SensorLog:
             log.canaries.append(found)
         elif isinstance(found, Alert):
             log.alerts.append(found)
+            if found.severity == "process_kprobe" and found.hook not in KNOWN_HOOKS:
+                # Not a pass and not a primitive: still an alert on RC-1, and its hook is named (G519).
+                hook = found.hook or "(no function_name)"
+                log.unrecognised_hooks[hook] = log.unrecognised_hooks.get(hook, 0) + 1
+        elif isinstance(found, _Host):
+            log.noted += 1
+            log.host_primitives[found.what] = log.host_primitives.get(found.what, 0) + 1
         elif isinstance(found, Flow):
             if (found.pod and found.ns) or found.src_ip:
                 log.flows.append(found)
@@ -661,7 +855,13 @@ def entry(a: Alert) -> dict[str, Any]:
         "node": a.node,
         "objective": a.objective,
         "stock": a.stock,
+        "hook": a.hook,
+        "primitive": a.primitive.what if a.primitive is not None else "",
     }
+
+
+def _counted(found: dict[str, int], key: str) -> list[dict[str, Any]]:
+    return [{key: k, "count": n} for k, n in sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))][:MAX_LISTED]
 
 
 def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict[str, Any]:
@@ -682,6 +882,13 @@ def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict
         "flowsWithheld": max(0, len(log.flows) - MAX_LISTED),
         "outOfScope": out_of_scope,
         "otherSources": log.other_sources,
+        # G519: kprobe hooks not read for a primitive (each still an alert), and primitives on the node itself.
+        "kernel": {
+            "unrecognisedHooks": _counted(log.unrecognised_hooks, "hook"),
+            "unrecognisedHooksWithheld": max(0, len(log.unrecognised_hooks) - MAX_LISTED),
+            "hostPrimitives": _counted(log.host_primitives, "what"),
+            "hostPrimitivesWithheld": max(0, len(log.host_primitives) - MAX_LISTED),
+        },
         "digest": log.digest,
         "reasons": log.reasons,
         "note": NOTE,
