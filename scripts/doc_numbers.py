@@ -326,6 +326,58 @@ GUARDS: tuple[tuple[Path, str, str, str], ...] = (
         "stig_not_covered_cat1",
         "the CAT I STIG rules in the backlog",
     ),
+    # `posture contain`'s own budgets (G524), from `kube_noob.containment.budget`, quoted with thousands separators.
+    (
+        LIMITS,
+        r"`posture contain` reads at most \*\*([\d,]+) objects\*\* by default",
+        "contain_objects",
+        "contain's default",
+    ),
+    (
+        LIMITS,
+        r"`--max-objects` sets anything from 1 to \*\*([\d,]+)\*\*",
+        "contain_ceiling",
+        "contain's object ceiling",
+    ),
+    (LIMITS, r"\| objects \(every item of every list\) \| ([\d,]+) \|", "contain_objects", "contain's default (table)"),
+    (
+        LIMITS,
+        r"\| objects \(every item of every list\) \| [\d,]+ \| `--max-objects N` \| ([\d,]+) \|",
+        "contain_ceiling",
+        "contain's ceiling (table)",
+    ),
+    (
+        LIMITS,
+        r"\| YAML nodes \(anchors and aliases expanded\) \| ([\d,]+) per object",
+        "contain_nodes",
+        "contain's nodes per object",
+    ),
+    (LIMITS, r"\| `--max-objects` \| ([\d,]+) \|\n\| bytes", "contain_node_ceiling", "contain's node ceiling"),
+    (LIMITS, r"\| seconds \| ([\d,]+) \|", "contain_seconds", "contain's default time budget"),
+    (
+        LIMITS,
+        r"\| seconds \| [\d,]+ \| `--time-budget SECONDS` \| ([\d,]+) \|",
+        "contain_seconds_ceiling",
+        "contain's time ceiling",
+    ),
+    (
+        ROOT / "docs" / "runtime-security.md",
+        r"every other command reads: ([\d,]+) objects by",
+        "contain_objects",
+        "contain's default in the runtime guide",
+    ),
+    (
+        ROOT / "docs" / "runtime-security.md",
+        r"`--max-objects` up to ([\d,]+)\)",
+        "contain_ceiling",
+        "contain's ceiling in the runtime guide",
+    ),
+    (
+        ROOT / "docs" / "runtime-security.md",
+        r"16,000,000 bytes, and ([\d,]+) seconds \(`--time-budget`",
+        "contain_seconds",
+        "contain's time budget in the runtime guide",
+    ),
 )
 
 
@@ -340,6 +392,7 @@ def counted() -> dict[str, int]:
     # happened to number nine as well until a tenth demo turned "9 red-team scenarios" into a wrong 10 (G274).
     from kube_noob.audit.redteam import SCENARIOS
     from kube_noob.audit.rules import RULES
+    from kube_noob.containment import budget
     from kube_noob.debug.playbooks import PLAYBOOKS
     from kube_noob.mustgather import analyse
 
@@ -375,6 +428,12 @@ def counted() -> dict[str, int]:
         "stig_not_determinable": stig_status.count("not determinable from manifests"),
         "stig_not_covered": stig_status.count("not covered"),
         "stig_not_covered_cat1": stig_cat1.count("not covered"),
+        "contain_objects": budget.DEFAULT_MAX_OBJECTS,
+        "contain_ceiling": budget.MAX_OBJECTS_CEILING,
+        "contain_nodes": budget.NODES_PER_OBJECT,
+        "contain_node_ceiling": budget.MAX_OBJECTS_CEILING * budget.NODES_PER_OBJECT,
+        "contain_seconds": budget.DEFAULT_TIME_BUDGET,
+        "contain_seconds_ceiling": budget.TIME_BUDGET_CEILING,
     }
 
 
@@ -393,7 +452,8 @@ def guarded(texts: dict[Path, str]) -> dict[Path, str]:
                 f"({len(hits)} matches for the guard). Fix the pattern in scripts/doc_numbers.py GUARDS, or "
                 "restore the sentence: a claim nobody checks is how the last four wrong numbers got published."
             )
-        value = str(want[key])
+        # A pattern that captures `[\d,]+` quotes the number with thousands separators (5,000), as the prose does.
+        value = f"{want[key]:,}" if "[\\d,]+" in pattern else str(want[key])
         out[path] = rx.sub(lambda m, v=value: m.group(0).replace(m.group(1), v, 1), text, count=1)
     return out
 

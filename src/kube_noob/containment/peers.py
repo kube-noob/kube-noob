@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from kube_noob import limits
 from kube_noob.attack_paths import Inventory as PathInventory
 from kube_noob.attack_paths import _get, _list, _located_containers, _ns, _Site, _sites
 from kube_noob.containment.model import Edge, Source
@@ -482,6 +483,7 @@ def read(
     claims = [_claims(site, c.where[n][0], c.storage) for n, site in enumerate(c.sites)]
     out: dict[str, Sideways] = {}
     for i, ref in enumerate(c.refs):
+        limits.check_time("reading what each pod can reach beside it (RC-4)")
         side = out[ref] = Sideways()
         try:
             _network(c, i, input_digest, side)

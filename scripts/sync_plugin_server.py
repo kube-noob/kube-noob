@@ -91,6 +91,8 @@ GUARDED_IMPORTS = frozenset(
         "kube_noob.containment.admission",
         "kube_noob.containment.assess",
         "kube_noob.containment.auditpolicy",
+        # contain's own budgets (G524): imported by the toolkit only where it offers containment_assess.
+        "kube_noob.containment.budget",
         "kube_noob.containment.cloud",
         "kube_noob.containment.html",
         "kube_noob.containment.remedy",

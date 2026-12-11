@@ -54,6 +54,21 @@ class InputTooLarge(ManifestError):
     instead of being folded into a ValidationError whose text quotes the input and links to pydantic's site."""
 
 
+class BudgetExceeded(InputTooLarge):
+    """A run that set itself a budget (``posture contain``: objects, YAML nodes, seconds) ran out of it. Nothing is
+    reported: an exhausted budget is never a verdict on the part that fitted (G524). Refused input, so exit 4.
+
+    ``budget`` names which one, ``limit`` and ``observed`` are what the message states, so a caller can read them
+    without parsing the sentence."""
+
+    def __init__(self, budget: str, limit: str, observed: str, *, owner: str, advice: str) -> None:
+        super().__init__(
+            f"{owner} refused the input: {budget} budget exceeded, limit {limit}, observed {observed}. Nothing was "
+            f"assessed and no verdict is given, not even for the part that fitted: {advice}"
+        )
+        self.budget, self.limit, self.observed = budget, limit, observed
+
+
 class ClusterAccessError(KubeNoobError):
     """Live cluster access is disabled, unavailable, or the request was refused by the guard."""
 

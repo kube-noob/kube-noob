@@ -103,6 +103,20 @@ spec:
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --format html
 ```
 
+### How much one review reads
+
+`posture contain` has budgets of its own, not the 1,000 objects every other command reads: 5,000 objects by
+default (every item of every list counts; `--max-objects` up to 50,000), a YAML node budget scaled with it, the
+command line's 16,000,000 bytes, and 180 seconds (`--time-budget`, up to 3,600). Whatever runs out, the review
+exits 4 with one line naming the budget, the limit and what was observed, and nothing else is written -- no
+report, no SARIF or OSCAL, no `--fix` file, no receipt: an exhausted budget is never a verdict on the part that
+fitted. Memory is measured, not enforced. The measurements behind the defaults are in
+[What kube-noob cannot tell you](limits.md#posture-contain-has-budgets-of-its-own).
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --max-objects 10000 --time-budget 600
+```
+
 ### Export the verdict: SARIF and OSCAL
 
 The same report as two documents an authorization package takes, with the NIST SP 800-53 Rev. 5 controls each

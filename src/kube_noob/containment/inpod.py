@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from kube_noob import limits
 from kube_noob.attack_paths import (
     Inventory,
     RoleBook,
@@ -399,6 +400,7 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
     book = _role_book(inv)
     loose_of: dict[tuple[str, str], list[str]] = {}
     for site in _sites(inv, owned=True):
+        limits.check_time("reading the pod specs (RC-1, RC-7)")
         ref = site.ref
         n = 2
         while ref in out:

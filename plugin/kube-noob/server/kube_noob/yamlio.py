@@ -124,7 +124,13 @@ def _walk(
 ) -> None:
     budget[0] -= 1
     if budget[0] < 0:
-        raise ManifestError("YAML is too complex to process safely (node budget exceeded; possible alias/anchor bomb).")
+        raise limits.too_many_nodes(
+            "YAML is too complex to process safely (node budget exceeded; possible alias/anchor bomb)."
+        )
+    if not budget[0] & 4095:
+        # Aliases are walked as often as they are named, so under a run's budget (25,000,000 nodes at contain's
+        # ceiling) this walk can outlast the parse; nothing without a budget (G524).
+        limits.check_time("walking the parsed manifests, aliases expanded")
     if len(path) > MAX_DEPTH:
         raise ManifestError(f"YAML nesting is too deep: more than {MAX_DEPTH} levels; refusing to process.")
     out.setdefault(path, line if line is not None else node.start_mark.line + 1)
@@ -148,6 +154,20 @@ def _walk(
             _walk(child, (*path, i), out, budget, None, dups)
 
 
+class _TimedLoader(yaml.SafeLoader):
+    """SafeLoader that reads the run's deadline every 1,024 nodes it composes. Only under a run's budget
+    (``limits.budget``): one `kind: List` of a whole cluster is ONE document, composed in one call that took 35 s of
+    a 5,000-object review (G524), so a check between documents would come too late."""
+
+    _composed = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._composed += 1
+        if not self._composed & 1023:
+            limits.check_time("parsing the manifests")
+        return super().compose_node(parent, index)
+
+
 def load_documents(text: str) -> list[Document]:
     """Parse one or more YAML documents. Empty documents are skipped. ``List`` kinds are flattened."""
     # Read from `limits` at the call, not from the constant above, so the two cannot drift apart.
@@ -158,13 +178,16 @@ def load_documents(text: str) -> list[Document]:
         # raises ReaderError from the constructor, and with this line outside the handler that YAMLError escaped
         # as an unhandled exception -- which the MCP server turns into a 500 "internal error" for what is simply
         # input it cannot parse. A caller cannot act on a 500.
-        loader = yaml.SafeLoader(text)
+        loader = (_TimedLoader if limits.current_budget() is not None else yaml.SafeLoader)(text)
     except yaml.YAMLError as exc:
         raise ManifestError(f"Invalid YAML: {exc}") from exc
     docs: list[Document] = []
-    budget = [MAX_NODE_VISITS]
+    # The run's own caps when it set a budget (`posture contain`, G524), else this module's.
+    budget = [limits.max_nodes(MAX_NODE_VISITS)]
+    cap = limits.max_objects(MAX_DOCUMENTS)
     try:
         while loader.check_node():
+            limits.check_time("parsing the manifests")
             node = loader.get_node()
             if node is None:
                 continue
@@ -174,8 +197,8 @@ def load_documents(text: str) -> list[Document]:
             data = loader.construct_document(node)
             if data is None:
                 continue
-            if len(docs) >= MAX_DOCUMENTS:
-                raise ManifestError(f"More than {MAX_DOCUMENTS} YAML documents; split the input.")
+            if len(docs) >= cap:
+                raise limits.too_many_objects(MAX_DOCUMENTS, len(docs) + 1)
             refused: list[tuple[PathT, int, str]] = []
             _keep_every_items(node, data, lines, dups, refused, loader, budget)
             docs.append(
@@ -233,13 +256,14 @@ def documents_from_objects(objects: Sequence[Any], *, max_nodes: int = MAX_NODE_
     """
     budget = [max_nodes]
     docs: list[Document] = []
+    cap = limits.max_objects(MAX_DOCUMENTS)
     try:
         for obj in objects:
             data = _from_json(obj, 0, budget)
             if data is None:
                 continue
-            if len(docs) >= MAX_DOCUMENTS:
-                raise ManifestError(f"More than {MAX_DOCUMENTS} YAML documents; split the input.")
+            if len(docs) >= cap:
+                raise limits.too_many_objects(MAX_DOCUMENTS, len(docs) + 1)
             docs.append(Document(index=len(docs), data=data))
     except RecursionError as exc:
         raise ManifestError(f"The object is nested too deeply to process safely (limit {MAX_DEPTH} levels).") from exc
@@ -455,6 +479,7 @@ def _flatten_lists(docs: list[Document]) -> list[Document]:
     same file with exit 4.
     """
     out: list[Document] = []
+    cap = limits.max_objects(MAX_DOCUMENTS)
     queue = list(docs)
     while queue:
         d = queue.pop(0)
@@ -465,8 +490,8 @@ def _flatten_lists(docs: list[Document]) -> list[Document]:
             and d.data["items"]
         ):
             opened = _open_list(d, len(out))
-            if len(out) + len(opened) > MAX_DOCUMENTS:
-                raise ManifestError(f"More than {MAX_DOCUMENTS} YAML documents; split the input.")
+            if len(out) + len(opened) > cap:
+                raise limits.too_many_objects(MAX_DOCUMENTS, len(out) + len(opened))
             # Nested lists open in place, ahead of what follows; a list item of a list goes back to the front.
             queue[0:0] = opened
             continue
@@ -475,8 +500,8 @@ def _flatten_lists(docs: list[Document]) -> list[Document]:
             d.continues_line = d.start_line
         d.index = len(out)
         out.append(d)
-        if len(out) > MAX_DOCUMENTS:
-            raise ManifestError(f"More than {MAX_DOCUMENTS} YAML documents; split the input.")
+        if len(out) > cap:
+            raise limits.too_many_objects(MAX_DOCUMENTS, len(out))
     return out
 
 

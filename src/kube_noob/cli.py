@@ -2033,6 +2033,9 @@ def _one_file_each(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # The help names contain's budgets from the constants, so it cannot drift from them (G524); the module is small.
+    from kube_noob.containment import budget as contain_budget
+
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--config", default=argparse.SUPPRESS, help="Path to kube-noob.yaml (default: lookup chain, see docs)"
@@ -2982,12 +2985,13 @@ def build_parser() -> argparse.ArgumentParser:
         "closes only when the input shows it closed or rests on an assumption the --profile accepts. RC-5: no "
         "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
-        "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (more than 1000 documents, a "
-        "manifest that cannot be read). The report names, per workload, the "
-        "field to change for each path out and what to supply or accept for each undetermined one. --format sarif "
-        "writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST SP 800-53 controls each "
-        "objective gives evidence about; an undetermined objective is a result in the first and never satisfied in "
-        "the second.",
+        "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (a manifest that cannot be "
+        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more than "
+        "16,000,000 bytes -- and then nothing is reported, not even for the part that fitted). The report names, "
+        "per workload, the field to change for each path out and what to supply or accept for each undetermined "
+        "one. --format sarif writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST "
+        "SP 800-53 controls each objective gives evidence about; an undetermined objective is a result in the first "
+        "and never satisfied in the second.",
     )
     pct.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     pct.add_argument(
@@ -3192,6 +3196,24 @@ def build_parser() -> argparse.ArgumentParser:
         "whose payloadDigest is not its receipt's, or that differs from the one kube-noob writes for its receipt "
         "is refused (exit 4)",
     )
+    pct.add_argument(
+        "--max-objects",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the most objects one run reads, every item of every list counted (default "
+        f"{contain_budget.DEFAULT_MAX_OBJECTS:,}, at most {contain_budget.MAX_OBJECTS_CEILING:,}). Over it the input "
+        "is refused (exit 4) and nothing is reported; a value outside the range is exit 2",
+    )
+    pct.add_argument(
+        "--time-budget",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=f"the most seconds one run may take (default {contain_budget.DEFAULT_TIME_BUDGET:,}, at most "
+        f"{contain_budget.TIME_BUDGET_CEILING:,}). Over it the run is refused (exit 4) and nothing is reported, not "
+        "even for the workloads already assessed; a value outside the range is exit 2",
+    )
 
     prc = posub.add_parser(
         "reach",
@@ -3258,7 +3280,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NS",
         help="collect the namespaced kinds from this namespace only; repeat for several (cluster-scoped kinds are "
-        "collected whole). posture contain reads at most 1000 objects",
+        f"collected whole). posture contain reads at most {contain_budget.DEFAULT_MAX_OBJECTS:,} objects by default, "
+        "and the script stops above that",
     )
     col.add_argument(
         "--since", default="24h", metavar="DURATION", help="how far back logs and trails go (24h, 90m, 7d)"
@@ -5447,6 +5470,17 @@ def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
 
 
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
+    """`posture contain`, under its own budgets: objects, YAML nodes, bytes and seconds (G524). A budget outside its
+    range is refused before anything is read (exit 2); one that runs out refuses the input (exit 4) and nothing is
+    reported -- no report, no export, no --fix file, no receipt."""
+    from kube_noob.containment import budget
+
+    budget.check(a.max_objects, a.time_budget)
+    with budget.applied(a.max_objects, a.time_budget):
+        return _posture_contain_run(a, fmt)
+
+
+def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
     import hashlib
 
     from kube_noob import attack_paths as ap
@@ -5689,9 +5723,13 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             from kube_noob.containment import remedy
 
             fixed, report["remediation"] = remedy.remediate(given, prof, platform=a.fix_platform)
-            Path(a.fix).write_text(fixed, encoding="utf-8")
             if receipt_target is not None or attestation_target is not None:
                 fixed_read = (fixed, assess.assess_text(fixed, prof, **kwargs))
+        # The last check of the time budget, before anything is written: a run over it writes no --fix file, no
+        # receipt and no report (G524). Past here every verdict is computed and the rest is writing it out.
+        limits.check_time("finishing the review")
+        if a.fix:
+            Path(a.fix).write_text(fixed, encoding="utf-8")
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     code = int(report["exitCode"])

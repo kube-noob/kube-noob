@@ -120,7 +120,77 @@ Over either limit **nothing is read**. The command exits 4 (a tool call is an er
 limit, and what to do -- split the input, or audit the chart by part with `helm template --show-only`. A limit
 that cut the text instead would audit the objects before the cut and say nothing of the rest, so no limit here
 cuts manifest text. Two other limits can refuse an input that is under the size: more than 1,000 YAML documents
-in one run, and more than 2,000 files under one directory given to `gate` or `verify`.
+in one run (every item of every list counts; `posture contain` has its own budget, below), and more than 2,000
+files under one directory given to `gate` or `verify`.
+
+### `posture contain` has budgets of its own
+
+A containment review is meant to read a whole cluster, and the 1,000 objects every other command reads refused
+that: OpenShift's ClusterRoles alone are more. `posture contain` reads at most **5,000 objects** by default, and
+`--max-objects` sets anything from 1 to **50,000** -- the attack-path inventory every containment reader is built
+on refuses more, so a higher number would only move the refusal. Its budgets are independent, and each refuses:
+
+| Budget | Default | Raise it with | Most |
+|---|---|---|---|
+| objects (every item of every list) | 5,000 | `--max-objects N` | 50,000 |
+| YAML nodes (anchors and aliases expanded) | 500 per object | `--max-objects` | 25,000,000 |
+| bytes, every file together | 16,000,000 | nothing: the command line's own cap | 16,000,000 |
+| seconds | 180 | `--time-budget SECONDS` | 3,600 |
+
+The time budget is a deadline read between phases, once per workload in each reader and every 1,024 nodes while a
+`kind: List` is parsed (a whole-cluster export is one List per kind, so one document) -- never a signal or a
+thread, so a refusal is raised where the run stands. Whatever runs out, the command exits 4 with one line naming
+the budget, the limit and what was observed, and writes **nothing**: no report in any format, no SARIF, no OSCAL,
+no `--fix` file, no receipt. An exhausted budget is never a verdict on the part that fitted. A budget outside its
+range is a usage error (exit 2), before anything is read. The MCP tool `containment_assess` reads under the same
+defaults, and its argument under the 1,000,000-character request cap; it has no argument that raises them.
+
+Memory is measured and not enforced. The one portable reading without a new dependency, `resource.getrusage`, is
+the process's high-water mark for its whole life (in the MCP server an earlier call's peak would refuse every
+later call), is not available on Windows, and read after a phase can only report an allocation that already
+happened, never stop it. The object, node and byte budgets bound it instead.
+
+The defaults are measured, not guessed. `python scripts/bench_contain.py run --shape SHAPE --sizes ... --runs 3`
+writes deterministic synthetic bundles the way `kube-noob collect` writes an export (one `kind: List` per kind)
+and times the real command line in a child process, with its peak resident memory from `os.wait4`. On the build
+machine (2 CPUs, about 7 GB, CPython 3.13, another test run sharing it), three runs per row, median and maximum:
+
+| Shape | Objects | Bytes | Runs | Seconds (median, max) | Peak RSS MB (median, max) | Exit |
+|---|---|---|---|---|---|---|
+| realistic | 1,000 | 1,121,796 | 3 | 5.9, 5.9 | 102, 103 | 1 |
+| realistic | 5,000 | 5,738,752 | 3 | 34.5, 36.1 | 302, 302 | 1 |
+| realistic | 10,000 | 11,526,175 | 3 | 90.6, 96.8 | 555, 555 | 1 |
+| realistic | 20,000 | 23,056,545 | 3 | refused (byte budget) in 0.6 | 97 | 4 |
+| realistic, byte cap lifted for the measurement | 20,000 | 23,056,545 | 3 | 294.3, 313.0 | 1,061, 1,061 | 1 |
+| tiny | 1,000 | 99,611 | 3 | 1.0, 1.5 | 61, 61 | 1 |
+| tiny | 5,000 | 459,605 | 3 | 3.0, 3.4 | 101, 101 | 1 |
+| tiny | 10,000 | 909,605 | 3 | 6.3, 6.5 | 152, 152 | 1 |
+| tiny | 20,000 | 1,819,599 | 3 | 8.6, 8.8 | 253, 253 | 1 |
+| fanout | 999 | 329,132 | 3 | 2.0, 2.3 | 69, 69 | 1 |
+| fanout | 4,999 | 1,607,132 | 3 | 7.3, 7.4 | 147, 147 | 1 |
+| fanout | 9,999 | 3,204,632 | 3 | 14.6, 16.3 | 245, 245 | 1 |
+| fanout | 19,999 | 6,399,632 | 3 | 20.7, 20.9 | 440, 440 | 1 |
+| namespaces | 999 | 895,234 | 3 | 6.1, 7.0 | 104, 104 | 5 |
+| namespaces | 4,998 | 4,478,537 | 3 | 35.1, 38.5 | 310, 311 | 5 |
+| namespaces | 9,999 | 8,959,594 | 3 | 117.6, 128.7 | 570, 571 | 5 |
+| namespaces | 19,998 | 17,919,137 | 3 | refused (byte budget) in 0.5 | 87 | 4 |
+| huge | 8 | 13,420,794 | 3 | 11.8, 13.2 | 203, 203 | 1 |
+
+The default object budget is the largest measured size of the realistic mix -- an OpenShift-like export of
+namespaces of Deployments with their ReplicaSets and running Pods, ServiceAccounts, Services, NetworkPolicies,
+Roles and bindings, and ClusterRoles, ClusterRoleBindings and Nodes -- that took under 60 seconds and 2 GB:
+5,000. 10,000 took 91 seconds, and 20,000 of these objects is 23 MB, over the byte cap, so no flag of this
+release reads it; measured with the cap lifted in the child alone, it took about 5 minutes and 1.1 GB. The
+adversarial shapes: `tiny` is that many minimal ServiceAccounts; `fanout` binds one workload's ServiceAccount from
+half the objects, each binding to a Role of its own; `namespaces` is a third Namespaces, a third NetworkPolicies
+and a third Pods, one of each per namespace; `huge` is eight objects near the byte cap. The many-namespaces shape
+is the slowest per object (10,000 took about two minutes, within the default time budget); none was refused
+for its shape, and the two that are over 16,000,000 bytes were refused for their size before anything was parsed. That is the honest limit of a whole-cluster review today: a real export carries more per
+object than these synthetic ones (managed fields aside, status and annotations), so the byte cap, not the object
+count, is what a large cluster meets first. Review it by namespace (`kube-noob collect --namespace`), knowing that a
+namespace-scoped collection never lets a profile accept `rbac-input-complete`. The time
+budget's default is about five times the 35 seconds measured at the default object count (the same runs took 43
+seconds while another test run shared the machine); give `--time-budget` with a larger `--max-objects`.
 
 ## The knowledge ceiling
 

@@ -22,6 +22,7 @@ import pytest
 
 from kube_noob import collect
 from kube_noob.cli import build_parser, main
+from kube_noob.containment.budget import DEFAULT_MAX_OBJECTS
 
 ROOT = Path(__file__).resolve().parent.parent
 SH = shutil.which("sh") or "/bin/sh"
@@ -687,7 +688,11 @@ def test_openshift_reads_every_rotated_audit_file_and_restarted_containers(tmp_p
     [
         ("aks", {"STUB_AZ_ROWS": "600000"}, "more than the 500000"),
         ("kubernetes", {"STUB_APIRES_EMPTY": "1"}, "API discovery listed nothing"),
-        ("kubernetes", {"STUB_PODS": "1001"}, "posture contain reads at most 1000"),
+        (
+            "kubernetes",
+            {"STUB_PODS": str(DEFAULT_MAX_OBJECTS + 1)},
+            f"posture contain reads at most {DEFAULT_MAX_OBJECTS} by default",
+        ),
         ("eks", {"STUB_CTX": "arn:aws:eks:us-west-2:111122223333:cluster/staging"}, "does not name cluster prod"),
         ("eks", {"STUB_NEXT": "1"}, "one page of a longer answer"),
     ],

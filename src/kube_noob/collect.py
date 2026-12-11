@@ -361,9 +361,10 @@ def _manifest_steps(p: _Plan) -> None:
     p.script.append(
         f'for r in $(grep -E \'[.]({groups})$\' "$OUT/api-resources"); do {command} > "$OUT/manifests/$r.yaml"; done'
     )
-    # posture contain refuses more than MAX_DOCUMENTS objects: say so here, before anything else is collected, and
-    # count as the reader does -- every item of a list, and an empty list as one record (rt22 M6).
-    from kube_noob.yamlio import MAX_DOCUMENTS
+    # posture contain refuses more than its object budget by default: say so here, before anything else is
+    # collected, and count as the reader does -- every item of a list, and an empty list as one record (rt22 M6).
+    # The budget is contain's own since G524, not the parser's 1,000 every other command shares.
+    from kube_noob.containment.budget import DEFAULT_MAX_OBJECTS, MAX_OBJECTS_CEILING
 
     p.script.append(
         'N=0; for f in "$OUT"/manifests/*.yaml; do if [ -s "$f" ]; then '
@@ -371,8 +372,9 @@ def _manifest_steps(p: _Plan) -> None:
         '[ "$c" -gt 0 ] || c=1; N="$((N + c))"; fi; done'
     )
     p.script.append(
-        f'if [ "$N" -gt {MAX_DOCUMENTS} ]; then echo "kube-noob collect: the manifests hold $N objects and posture '
-        f"contain reads at most {MAX_DOCUMENTS}; give --namespace for the namespaces under review (Roles, "
+        f'if [ "$N" -gt {DEFAULT_MAX_OBJECTS} ]; then echo "kube-noob collect: the manifests hold $N objects and '
+        f"posture contain reads at most {DEFAULT_MAX_OBJECTS} by default (--max-objects, at most "
+        f"{MAX_OBJECTS_CEILING}); give --namespace for the namespaces under review (Roles, "
         'RoleBindings and cluster-wide kinds are collected whole whatever it says)" >&2; exit 1; fi'
     )
 
@@ -923,11 +925,12 @@ def plan(
         'mv "$OUT" "$FINAL"',
         'echo "kube-noob collect: finished; $FINAL holds the collection" >&2',
     ]
-    from kube_noob.yamlio import MAX_DOCUMENTS
+    from kube_noob.containment.budget import DEFAULT_MAX_OBJECTS
 
     limits = [
-        f"posture contain reads at most {MAX_DOCUMENTS} objects (every item of every list counts); the script counts "
-        "them and stops above that. Give --namespace for the namespaces under review: Roles, RoleBindings and "
+        f"posture contain reads at most {DEFAULT_MAX_OBJECTS} objects by default (every item of every list counts); "
+        "the script counts them and stops above that, because the command it prints reads with that default. Give "
+        "--namespace for the namespaces under review: Roles, RoleBindings and "
         "cluster-scoped kinds (ClusterRoles, Nodes, webhooks) are collected whole whatever it says, and a "
         "namespace-scoped collection never lets a profile accept rbac-input-complete",
         f"the script writes into {out}{PART} and renames it to {out} as its last step, after writing {DONE}; "
