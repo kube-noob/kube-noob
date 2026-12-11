@@ -3121,12 +3121,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-receipt",
         default=None,
         metavar="FILE",
-        help="re-run the assessment and hold it to a receipt --receipt wrote: exit 1 when the manifests' content is "
+        help="re-run the assessment and hold it to a receipt --receipt wrote, in another job than the one that wrote "
+        "it, with the same evidence flags: exit 1 when the manifests' content or a status field a reader reads is "
         "not the reviewed one (the --fix output when the receipt has one; each workload whose object changed is "
-        "named), a verdict is worse, or the profile accepts more; exit 5 when an evidence file the receipt binds is "
-        "missing or changed; else the exit code of the worse of this verdict and the receipt's, so a better verdict "
-        "is listed and proves nothing. A "
-        "receipt that cannot be read, of another schema or another command, is refused (exit 4)",
+        "named), a verdict is worse, or the profile accepts more or names another CNI; exit 5 when an evidence file "
+        "the receipt binds is missing, changed or not read by this run, an evidence flag is dropped or an ignore "
+        "added, or --collected-at, --canary or the collection differ; else the exit code of the worse of this "
+        "verdict and the receipt's, so a better verdict is listed and proves nothing. A receipt that cannot be "
+        "read, of another schema, version or command, edited outside its digest or inconsistent with itself is "
+        "refused (exit 4)",
+    )
+    pct.add_argument(
+        "--expect-digest",
+        default=None,
+        metavar="SHA256",
+        help="with --verify-receipt: the payloadDigest --receipt printed, kept outside the receipt (a CI variable, a "
+        "reviewed commit). A receipt with another digest is refused (exit 4). The digest is a checksum, not a "
+        "signature: anybody can recompute it for a receipt they edited, and pinning it is what stops that",
     )
 
     prc = posub.add_parser(
@@ -5358,6 +5369,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
 
     receipt_target = _receipt_target(a)
     held_to = None
+    if a.expect_digest is not None and not (a.verify_receipt and re.fullmatch(r"[0-9a-f]{64}\Z", a.expect_digest)):
+        raise ConfigError("--expect-digest is the 64 lowercase hex digits --receipt printed, with --verify-receipt")
     if a.verify_receipt:
         if receipt_target is not None or a.fix:
             raise ConfigError(
@@ -5366,7 +5379,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             )
         # Refused before anything is read: a receipt that is not one is never a pass (exit 4; 2 when not there).
         held_to = receipt_module.load(Path(a.verify_receipt))
-        contain_receipt.accept(held_to)
+        contain_receipt.accept(held_to, a.expect_digest)
     if receipt_target is not None:
         named = [*a.file, *a.evidence, *a.audit_log, *a.sensor_events, *a.cloud_events]
         named += [p for p in (a.profile, a.audit_policy) if p]
@@ -5386,6 +5399,15 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
                 "--receipt names a new file to write the receipt to: not an input, not --fix, not a directory and "
                 "not inside a directory the run reads"
             )
+        if receipt_target.exists():
+            # Only a containment receipt is replaced: "a new file" must not silently overwrite notes.txt (rt23 L2).
+            try:
+                contain_receipt.accept(receipt_module.load(receipt_target))
+            except KubeNoobError as exc:
+                raise ConfigError(
+                    f"--receipt {receipt_target} exists and is not a containment receipt this kube-noob wrote, so it "
+                    "is not replaced; remove it or name another file"
+                ) from exc
 
     # A `kube-noob collect` run that did not finish is refused before anything is read, and a namespace-scoped one
     # cannot hold all of the RBAC that reaches its workloads, whatever a profile accepts (rt22 H1, H3).
@@ -5551,34 +5573,50 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError(str(exc)) from exc
     code = int(report["exitCode"])
     if receipt_target is not None:
-        receipt_module.write(
-            receipt_target,
-            contain_receipt.build(
-                report=report,
-                given=given,
-                inputs=_contain_receipt_inputs(a, texts, profile_text, ev),
-                settings=_contain_receipt_settings(a),
-                profile_sha256=receipt_module.sha256_bytes(profile_text.encode("utf-8")) if profile_text else None,
-                collection=run,
-                fixed=fixed_read,
-            ),
+        written = contain_receipt.build(
+            report=report,
+            given=given,
+            inputs=_contain_receipt_inputs(a, texts, profile_text, ev),
+            settings=_contain_receipt_settings(a),
+            profile_sha256=receipt_module.sha256_bytes(profile_text.encode("utf-8")) if profile_text else None,
+            collection=run,
+            fixed=fixed_read,
         )
+        receipt_module.write(receipt_target, written)
+        digest = written["integrity"]["payloadDigest"]
         print(
-            f"wrote {receipt_target}: a containment receipt. SHA-256, unsigned -- it binds what was reviewed and "
-            f"proves nothing about who reviewed it. Check it with `kube-noob posture contain --verify-receipt "
-            f"{receipt_target}` and the same flags.",
+            f"wrote {receipt_target}: a containment receipt, payloadDigest {digest}. SHA-256, unsigned -- it binds "
+            "what was reviewed and proves nothing about who reviewed it; keep the digest outside the file and check "
+            f"it with `kube-noob posture contain --verify-receipt {receipt_target} --expect-digest {digest}` and the "
+            "same flags, in another job.",
             file=sys.stderr,
         )
     if held_to is not None:
+        read_evidence = [
+            i
+            for i in _contain_receipt_inputs(a, texts, profile_text, ev)
+            if str(i.get("role", "")).startswith("evidence")
+        ]
         report["receiptCheck"] = contain_receipt.check(
             held_to,
             report=report,
             given=given,
             accepted=sorted(prof.accepted),
             boundary=list(prof.boundary),
+            cni=prof.cni,
+            profile_sha256=receipt_module.sha256_bytes(profile_text.encode("utf-8")) if profile_text else None,
+            read_evidence=read_evidence,
+            settings=_contain_receipt_settings(a),
+            collection=run,
         )
         code = int(report["receiptCheck"]["exitCode"])
+        # The top-level exit code is the command's, in every format; the assessment's own is kept beside it, so no
+        # renderer says exit 0 while the gate exits 1 (rt23 H3).
+        report["assessmentExitCode"], report["exitCode"] = report["exitCode"], code
     if a.format == "text":
+        # The gate's outcome first, when there is one: it is what the exit code says (rt23 H3).
+        for line in contain_receipt.lines(report.get("receiptCheck")):
+            _tprint(line)
         for line in assess.render_text(report):
             _tprint(line)
         if a.fix:
@@ -5586,8 +5624,6 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
 
             for line in remedy.lines(report.get("remediation")):
                 _tprint(line)
-        for line in contain_receipt.lines(report.get("receiptCheck")):
-            _tprint(line)
     elif a.format == "html":
         from kube_noob.containment import html as contain_html
 

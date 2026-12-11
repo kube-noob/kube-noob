@@ -104,7 +104,9 @@ def canonical(obj: Any) -> str:
     Through ``json_document``, so a payload holding a CI service message cannot put a workflow command in a log
     when the receipt is printed (G279) -- and so the digest is taken over the bytes that are written.
     """
-    return json_document(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    # ``default=str`` as every JSON document the CLI writes (`_emit`): an unquoted YAML date in a manifest is a
+    # ``datetime.date`` once parsed, and a digest that raised on it refused valid manifests (G517 rt23 M5).
+    return json_document(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
 
 
 def digest_of(obj: Any) -> str:
@@ -409,7 +411,7 @@ def write(path: Path, doc: dict[str, Any]) -> None:
     import os
     import tempfile
 
-    text = json_document(doc, indent=2, sort_keys=True) + "\n"
+    text = json_document(doc, indent=2, sort_keys=True, default=str) + "\n"
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".receipt-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

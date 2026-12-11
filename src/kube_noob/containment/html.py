@@ -867,6 +867,12 @@ _RECEIPT_STATUS = {
 }
 
 
+_RECEIPT_HEADLINES = {
+    "failed": ("Receipt check failed", "open"),
+    "cannot-be-checked": ("Receipt not checked", "unknown"),
+}
+
+
 def _receipt_words(check: object) -> tuple[str, str]:
     """(the headline sentence, the exit code) of a receipt check; an unreadable one is never read as a match."""
     if not isinstance(check, dict) or check.get("status") not in _RECEIPT_STATUS:
@@ -1001,7 +1007,7 @@ def render_html(report: dict[str, Any]) -> str:
         and not dropped
         and ran_ok
         and _WEIGHT[worst[0]] >= _WEIGHT[stated[0]]
-        and report.get("exitCode") == EXIT_CODES.get(str(verdict))
+        and report.get("assessmentExitCode", report.get("exitCode")) == EXIT_CODES.get(str(verdict))
     )
     if consistent:
         word, _, cls = stated
@@ -1053,8 +1059,17 @@ def render_html(report: dict[str, Any]) -> str:
     # a gate that failed (G517).
     held = ""
     if "receiptCheck" in report:
-        words, code = _receipt_words(report.get("receiptCheck"))
-        held = f'<p class="exit">{_esc(words)}. The command exits {_esc(code)}.</p>'
+        check = report.get("receiptCheck")
+        words, code = _receipt_words(check)
+        held = (
+            f'<p class="exit">{_esc(words)}. The command exits {_esc(code)}; the containment verdict alone, '
+            f"{_esc(headline)}, is exit {_t(report.get('assessmentExitCode'), 4)}.</p>"
+        )
+        # The headline is the gate's when the gate did not pass: the page leads with what the exit code says
+        # (rt23 H3), and a verdict that held is no headline beside a receipt that failed.
+        status = check.get("status") if isinstance(check, dict) else None
+        if status != "matches":
+            headline, cls = _RECEIPT_HEADLINES.get(str(status), ("Receipt unreadable", "unknown"))
     body = (
         f'<header class="placard {cls}">'
         f'<h1>{_esc(headline)}</h1><p class="exit">Exit code {_t(report.get("exitCode"), 4)}. {_esc(tally)}.</p>'

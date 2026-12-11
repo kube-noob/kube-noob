@@ -770,12 +770,14 @@ def _runtime_controls() -> list[Control]:
                 "objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give "
                 "the same bytes",
                 "posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, "
-                "appeared or went (named, with whether its verdict got worse), a verdict worse than the receipt's, "
-                "or a profile that accepts more fails it (exit 1); an evidence file it binds missing or changed "
-                "cannot be checked (exit 5)",
+                "appeared or went (named, with whether its verdict got worse), a status field a reader reads (a "
+                "Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that "
+                "accepts more or names another CNI fails it (exit 1)",
+                "evidence the review read and this run did not: a bound file missing, changed or not read, a dropped "
+                "evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5)",
                 "a better verdict is listed and proves nothing: the exit code is the worse of the two readings",
-                "a receipt that cannot be read, of another schema or command, or whose payload does not match its "
-                "digest is refused (exit 4)",
+                "a receipt that cannot be read, of another schema, version or command, edited outside its digest, "
+                "inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4)",
             ),
             "kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json",
             (),
