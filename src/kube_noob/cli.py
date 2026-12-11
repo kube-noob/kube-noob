@@ -2052,8 +2052,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=["text", "json", "yaml", "sarif", "mermaid", "html"],
         default=argparse.SUPPRESS,
-        help="output format. `sarif` (SARIF 2.1.0) is for `audit` only: it is a format for findings, and a command "
-        "with none to put in it refuses rather than print something else under that name. `mermaid` is for "
+        help="output format. `sarif` (SARIF 2.1.0) is for `audit` and `posture contain` only: it is a format for "
+        "findings, and a command with none to put in it refuses rather than print something else under that name "
+        "(`posture contain` writes one result per workload objective that is not contained, an undetermined one "
+        "included). `mermaid` is for "
         "`posture reach` only, for the same reason: it draws a graph. `html` is for `learn mechanism` and "
         "`posture contain` only: one self-contained page (the walk hop by hop, or the containment verdict)",
     )
@@ -2981,7 +2983,10 @@ def build_parser() -> argparse.ArgumentParser:
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
         "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (more than 1000 documents, a "
         "manifest that cannot be read). The report names, per workload, the "
-        "field to change for each path out and what to supply or accept for each undetermined one.",
+        "field to change for each path out and what to supply or accept for each undetermined one. --format sarif "
+        "writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST SP 800-53 controls each "
+        "objective gives evidence about; an undetermined objective is a result in the first and never satisfied in "
+        "the second.",
     )
     pct.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     pct.add_argument(
@@ -3085,6 +3090,24 @@ def build_parser() -> argparse.ArgumentParser:
         choices=PLATFORMS,
         default="kubernetes",
         help="the platform the fixes are for (OpenShift leaves user IDs to the SCC); only with --fix",
+    )
+    pct.add_argument(
+        "--oscal",
+        action="store_true",
+        help="emit an OSCAL 1.2.3 assessment-results document instead of the report: one observation per workload "
+        "objective with its state, and one finding per NIST SP 800-53 control an objective gives evidence about "
+        "(`posture controls` lists the mapping) -- not-satisfied on a proven path out, satisfied only when every "
+        "mapped workload objective is contained and nothing about the report is undetermined. A control with an "
+        "undetermined objective is named under exclude-controls and never reported satisfied. Every uuid is a v5 "
+        "uuid over the report. The exit code is unchanged. `--format sarif` writes SARIF 2.1.0 instead: one result "
+        "per workload objective that is not contained",
+    )
+    pct.add_argument(
+        "--oscal-import-ap",
+        default=None,
+        metavar="HREF",
+        help="the assessment plan this document is assessed against. OSCAL requires the field; without it the "
+        "document points at a local fragment and says plainly that no plan was imported",
     )
     pct.add_argument(
         "--collected-at",
@@ -3839,12 +3862,15 @@ def _main(a: argparse.Namespace) -> int:
     for key, value in GLOBAL_DEFAULTS.items():
         if not hasattr(a, key):
             setattr(a, key, value)
-    if a.format == "sarif" and a.cmd != "audit":
+    if a.format == "sarif" and a.cmd != "audit" and (a.cmd, getattr(a, "posture_cmd", None)) != ("posture", "contain"):
         # `--format` is shared by every command, so argparse accepts this. Printing YAML under the name would hand
-        # a caller a file called .sarif that is not SARIF; the gate writes its own with `gate --sarif PATH`.
+        # a caller a file called .sarif that is not SARIF; the gate writes its own with `gate --sarif PATH`. The
+        # containment verdict has its own SARIF (G518); no other posture command does.
+        sub = getattr(a, f"{a.cmd}_cmd", None)
+        command = f"{a.cmd} {sub}" if isinstance(sub, str) and sub else a.cmd
         print(
-            f"error: --format sarif is for `kube-noob audit`; `{a.cmd}` has no findings to put in a SARIF document "
-            "(the gate writes one with `kube-noob gate --sarif PATH`)",
+            f"error: --format sarif is for `kube-noob audit` and `kube-noob posture contain`; `{command}` has no "
+            "findings to put in a SARIF document (the gate writes one with `kube-noob gate --sarif PATH`)",
             file=sys.stderr,
         )
         return 2
@@ -5319,6 +5345,29 @@ def _is_an_input(target: Path, inputs: list[str]) -> bool:
     return False
 
 
+def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
+    """Workload (`Kind/namespace/name`) -> the file it was read from, the line its document starts on and the
+    document's index in that file, for a SARIF location. Only what is known: a file named with -f (not standard
+    input, which is read once, and not a directory, whose lines are lines of no one file), and a name the input
+    holds once -- two objects of one name are two workloads, and a line for either would be a guess."""
+    from kube_noob import attack_paths as ap
+    from kube_noob.yamlio import load_documents
+
+    seen: dict[str, int] = {}
+    places: dict[str, dict[str, Any]] = {}
+    for f in files:
+        if f == "-" or not Path(f).is_file():
+            continue
+        # The same text the verdict was just reached from, so it parses; a file that changed since is an error.
+        for d in load_documents(_read(f)):
+            if not isinstance(d.data, dict):
+                continue
+            ref = ap._ref(d.data)
+            seen[ref] = seen.get(ref, 0) + 1
+            places[ref] = {"uri": f, "line": d.start_line, "document": d.index}
+    return {ref: at for ref, at in places.items() if seen[ref] == 1}
+
+
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import attack_paths as ap
     from kube_noob.containment import assess, profile, runtime
@@ -5331,6 +5380,22 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("-f - names standard input once")
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
+    # One document replaces the report (G518). What neither document carries is refused, never dropped: the page
+    # is not OSCAL, and the remediation section `--fix` adds has no place in a SARIF or OSCAL file.
+    exported = a.oscal or a.format == "sarif"
+    if a.oscal and a.format not in {"text", "json", "yaml"}:
+        raise ConfigError(f"--oscal writes its document as JSON or YAML, not as {a.format}")
+    if a.oscal_import_ap and not a.oscal:
+        raise ConfigError("--oscal-import-ap names the plan for --oscal; give --oscal too")
+    if exported and a.fix:
+        raise ConfigError(
+            "--fix adds a remediation section that a SARIF or OSCAL document does not carry; run --fix with "
+            "--format text, json, yaml or html"
+        )
+    if a.oscal:
+        from kube_noob.oscal import check_import_ap
+
+        check_import_ap(a.oscal_import_ap)
     from kube_noob import collect
     from kube_noob.containment import evidence
 
@@ -5482,6 +5547,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             else None,
             canary=a.canary,
             collected_at=a.collected_at if a.canary else None,
+            # The exports name each path that holds and the runtime control whose evidence wrote an edge.
+            keep_edges=exported,
         )
         if a.fix:
             from kube_noob.containment import remedy
@@ -5490,7 +5557,17 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             Path(a.fix).write_text(fixed, encoding="utf-8")
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
-    if a.format == "text":
+    if a.oscal:
+        from kube_noob.containment import export
+
+        _emit(export.assessment_results(report, import_ap=a.oscal_import_ap), "json" if a.format == "text" else fmt)
+    elif a.format == "sarif":
+        from kube_noob.containment import export
+
+        named = ["stdin" if f == "-" else f for f in a.file]
+        doc = export.sarif(report, where=_workload_places(a.file), files=named)
+        _write_document(json_document(doc, indent=2) + "\n")  # ASCII, escaped
+    elif a.format == "text":
         for line in assess.render_text(report):
             _tprint(line)
         if a.fix:

@@ -1,0 +1,95 @@
+{
+  "_source": "NIST_SP-800-53_rev5_catalog.json from usnistgov/oscal-content (main), https://github.com/usnistgov/oscal-content/blob/main/nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_catalog.json",
+  "_catalogVersion": "5.2.0",
+  "_catalogLastModified": "2026-10-22T11:30:00.00000-00:00",
+  "_oscalVersion": "1.2.3",
+  "_retrieved": "2026-12-11",
+  "_why": "Every control the containment NIST table (kube_noob.controls.NIST_800_53, G518) names, as that catalogue holds it: its id, the id of its assessment objective (what an OSCAL finding targets) and its title, an enhancement's as 'Control | Enhancement'. The catalogue is 10 MB, so it is not vendored; these rows are, and tests/test_containment_sarif_oscal.py holds the table to them. An id or a title written from memory would validate and point at nothing.",
+  "controls": {
+    "AC-3": {
+      "controlId": "ac-3",
+      "objectiveId": "ac-3_obj",
+      "title": "Access Enforcement"
+    },
+    "AC-4": {
+      "controlId": "ac-4",
+      "objectiveId": "ac-4_obj",
+      "title": "Information Flow Enforcement"
+    },
+    "AC-6": {
+      "controlId": "ac-6",
+      "objectiveId": "ac-6_obj",
+      "title": "Least Privilege"
+    },
+    "AU-2": {
+      "controlId": "au-2",
+      "objectiveId": "au-2_obj",
+      "title": "Event Logging"
+    },
+    "AU-6": {
+      "controlId": "au-6",
+      "objectiveId": "au-6_obj",
+      "title": "Audit Record Review, Analysis, and Reporting"
+    },
+    "AU-12": {
+      "controlId": "au-12",
+      "objectiveId": "au-12_obj",
+      "title": "Audit Record Generation"
+    },
+    "CA-7": {
+      "controlId": "ca-7",
+      "objectiveId": "ca-7_obj",
+      "title": "Continuous Monitoring"
+    },
+    "CM-5": {
+      "controlId": "cm-5",
+      "objectiveId": "cm-5_obj",
+      "title": "Access Restrictions for Change"
+    },
+    "CM-7": {
+      "controlId": "cm-7",
+      "objectiveId": "cm-7_obj",
+      "title": "Least Functionality"
+    },
+    "IA-5": {
+      "controlId": "ia-5",
+      "objectiveId": "ia-5_obj",
+      "title": "Authenticator Management"
+    },
+    "IR-4": {
+      "controlId": "ir-4",
+      "objectiveId": "ir-4_obj",
+      "title": "Incident Handling"
+    },
+    "SC-4": {
+      "controlId": "sc-4",
+      "objectiveId": "sc-4_obj",
+      "title": "Information in Shared System Resources"
+    },
+    "SC-7": {
+      "controlId": "sc-7",
+      "objectiveId": "sc-7_obj",
+      "title": "Boundary Protection"
+    },
+    "SC-7(5)": {
+      "controlId": "sc-7.5",
+      "objectiveId": "sc-7.5_obj",
+      "title": "Boundary Protection | Deny by Default — Allow by Exception"
+    },
+    "SC-39": {
+      "controlId": "sc-39",
+      "objectiveId": "sc-39_obj",
+      "title": "Process Isolation"
+    },
+    "SI-4": {
+      "controlId": "si-4",
+      "objectiveId": "si-4_obj",
+      "title": "System Monitoring"
+    },
+    "SI-7": {
+      "controlId": "si-7",
+      "objectiveId": "si-7_obj",
+      "title": "Software, Firmware, and Information Integrity"
+    }
+  }
+}

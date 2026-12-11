@@ -72,6 +72,7 @@ def render(cat: dict[str, Any]) -> str:
     for a in cat["assumptions"]:
         closes = [c["id"] for c in controls if a["id"] in c.get("closesUnder", [])]
         out.append(f"| `{a['id']}` | {_cell(a['claims'])} | {', '.join(closes) or '-'} |")
+    out += _nist_section(cat)
     out += ["", "#### Evidence flags of `kube-noob posture contain`", ""]
     out.append("| Flag | Kind | Reader | Controls it can take a verdict away from |")
     out.append("|---|---|---|---|")
@@ -80,6 +81,35 @@ def render(cat: dict[str, Any]) -> str:
     out += _collect_section()
     out += ["", END]
     return "\n".join(out)
+
+
+def _nist_section(cat: dict[str, Any]) -> list[str]:
+    """The NIST table (G518): what `posture contain --format sarif` and `--oscal` cite, from the catalogue's one
+    table. A framework nobody checked against its publisher is shown, marked, and not cited in those documents."""
+    out = ["", "#### NIST SP 800-53 Rev. 5 and SP 800-190", ""]
+    out.append(
+        "Which controls a containment objective or a runtime control gives evidence about. A mapping is not an "
+        "assessment of the control, and a row here does not make a system compliant."
+    )
+    out.append("")
+    for src in cat["nist"]:
+        checked = (
+            f"every id and title checked against it on {src['checked']}"
+            if src["checked"]
+            else "**not checked against the publication**, so `--format sarif` and `--oscal` do not cite it"
+        )
+        out.append(
+            f"- NIST SP {src['framework']}: [{_cell(src['title'])}]({src['source']}), {src['version']}; {checked}."
+        )
+    out += ["", "| Control | NIST SP 800-53 Rev. 5 | NIST SP 800-190 |", "|---|---|---|"]
+    for c in cat["controls"]:
+        nist = c.get("nist") or {}
+        if c["family"] not in {"containment", "runtime-evidence"} or not nist:
+            continue
+        found = "; ".join(f"**{n['id']}** {n['title']}: {n['why']}" for n in nist["800-53"])
+        sections = ", ".join(f"{n['section']} {n['title']}" for n in nist["800-190"])
+        out.append(f"| {c['id']} | {_cell(found)} | {_cell(sections) or '-'} |")
+    return out
 
 
 #: The values each platform's plan needs, for the table only (the commands print them as given).
