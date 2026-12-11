@@ -372,3 +372,150 @@ def test_a_hops_scene_names_the_walk_it_draws_and_the_stage_marks_every_state() 
     for state in ("holds", "fails", "cannot-judge", "not-observable", "not-walked"):
         assert f".hops .{state} " in stage, state  # each state has a look of its own; none borrows `holds`
     assert "esc(s.mark)" in stage  # the word under a hop is the command's, not the stage's
+
+
+# -- the containment video (G511) -------------------------------------------------------------------------------------
+
+
+def _contain_cli(where: Path, *extra: str, fmt: str = "text") -> tuple[int, str]:
+    import os
+    import subprocess
+
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "kube_noob",
+            *vfacts.CONTAIN_ARGS,
+            *extra,
+            *(["--format", "json"] if fmt == "json" else []),
+        ],
+        cwd=where,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+        env={**os.environ, "KUBE_NOOB_LEARNING_ENABLED": "false"},
+    )
+    return r.returncode, r.stdout
+
+
+def test_the_containment_video_shows_what_posture_contain_printed(facts: vfacts.Facts) -> None:
+    """Every verdict, exit code and count the video says is the command's own on the bundle it names, and every line
+    on screen that is not a comment, the command or a marker of what was left out is a line the command printed --
+    but for the step-up ledger, which is the report's own `ledger.cut`, one line per field."""
+    root = ROOT / vfacts.CONTAIN
+    printed: dict[str, list[str]] = {}
+    for name, extra in (("stepup", ()), ("lateral", ()), ("runtime", vfacts.CONTAIN_EVIDENCE)):
+        code, out = _contain_cli(root / name, *extra)
+        printed[name] = out.splitlines()
+        assert facts.get(f"contain.{'runtime' if name == 'runtime' else name}_exit") == code, name
+    clean, out = _contain_cli(root / "runtime")
+    printed["runtime"] += out.splitlines()  # the evidence scene shows the run without the evidence first
+    assert facts.get("contain.runtime_clean_exit") == clean == 0
+    assert (facts.get("contain.stepup_exit"), facts.get("contain.lateral_exit"), facts.get("contain.runtime_exit")) == (
+        1,
+        1,
+        5,
+    )
+    _, body = _contain_cli(root / "stepup", fmt="json")
+    (w,) = json.loads(body)["workloads"]
+    assert facts.get("contain.stepup_paths") == len(w["ledger"]["cut"])
+    assert facts.get("contain.stepup_fields") == len({c["field"] for c in w["ledger"]["cut"]}) >= 3
+    _, body = _contain_cli(root / "runtime", *vfacts.CONTAIN_EVIDENCE, fmt="json")
+    report = json.loads(body)
+    assert facts.get("contain.evidence_files") == len(report["evidence"]["files"]) == 4
+    assert facts.get("contain.taken") == len(report["workloads"][0]["reasons"]) == len(vfacts.CONTAIN_TAKEN)
+
+    def shown(recording: str) -> list[str]:
+        return [
+            ln
+            for ln in facts.recording(recording)
+            if not ln.startswith(("# ", "$ ", "… ")) and not re.fullmatch(r"  \d+ path\(s\) out: change .+", ln)
+        ]
+
+    for recording, run in (
+        ("contain:stepup", "stepup"),
+        ("contain:lateral", "lateral"),
+        ("contain:evidence", "runtime"),
+        ("contain:taken", "runtime"),
+    ):
+        lines = shown(recording)
+        assert lines and all(ln in printed[run] for ln in lines), (recording, set(lines) - set(printed[run]))
+    ledger = [ln for ln in facts.recording("contain:stepup") if " path(s) out: change " in ln]
+    assert [ln.split(": change ", 1)[1] for ln in ledger] == list(dict.fromkeys(c["field"] for c in w["ledger"]["cut"]))
+    assert sum(int(ln.split()[0]) for ln in ledger) == facts.get("contain.stepup_paths")
+    for recording in ("contain:stepup", "contain:lateral", "contain:taken", "contain:fix"):
+        code = {"contain:taken": 5}.get(recording, 1)
+        assert facts.recording(recording)[-1] == f"$ echo $?  -> {code}", recording
+    pod = facts.recording("contain:pod")
+    text = (root / "stepup" / "manifests.yaml").read_text(encoding="utf-8")
+    assert all(ln.strip() in text for ln in pod[1:] if ln.startswith("  "))  # the bundle's own lines
+
+
+def test_the_fix_scene_tells_closed_from_still_open_from_only_undetermined(facts: vfacts.Facts, tmp_path: Path) -> None:
+    import shutil
+
+    for name in ("manifests.yaml", "profile.yaml"):
+        shutil.copyfile(ROOT / vfacts.CONTAIN / "stepup" / name, tmp_path / name)
+    code, body = _contain_cli(tmp_path, "--fix", "fixed.yaml", fmt="json")
+    (w,) = json.loads(body)["remediation"]["workloads"]
+    assert code == facts.get("contain.fix_exit")
+    counts = (facts.get("contain.fix_closed"), facts.get("contain.fix_open"), facts.get("contain.fix_undetermined"))
+    assert counts == (len(w["closed"]), len(w["stillOpen"]), len(w["nowUndetermined"]))
+    assert all(counts) and sum(counts) == facts.get("contain.stepup_paths")  # every path out lands in exactly one
+    shown = "\n".join(facts.recording("contain:fix"))
+    assert f"{counts[0]} closed, {counts[1]} still open, {counts[2]} now undetermined" in shown
+    assert facts.recording("contain:fix")[1].endswith("--fix fixed.yaml")
+
+
+def test_the_containment_video_refuses_to_render_a_story_the_command_no_longer_tells(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    def broken(change: Any) -> str:
+        product = tmp_path / f"p{len(list(tmp_path.iterdir()))}"
+        shutil.copytree(ROOT / vfacts.CONTAIN, product / vfacts.CONTAIN)
+        change(product / vfacts.CONTAIN)
+        monkeypatch.setattr(vfacts, "PRODUCT", product)
+        with pytest.raises(vfacts.FactError) as e:
+            vfacts.Facts().get("contain.stepup_exit")
+        return str(e.value)
+
+    def rewrite(path: Path, old: str, new: str) -> None:
+        text = path.read_text(encoding="utf-8")
+        assert old in text, (path, old)
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    accept_cni = "    - admission-sets-restricted-defaults\n"
+    for change, why in (
+        (lambda d: rewrite(d / "stepup" / "manifests.yaml", "privileged: true", "privileged: false"), "no longer"),
+        (lambda d: rewrite(d / "lateral" / "manifests.yaml", "      hostPID: true\n", ""), "web is no longer"),
+        (lambda d: (d / "runtime" / "evidence" / "falco.json").unlink(), "no longer takes the verdict away"),
+        (lambda d: rewrite(d / "runtime" / "manifests.yaml", '["Egress"]', '["Ingress"]'), "not contained on its own"),
+        (
+            lambda d: rewrite(
+                d / "stepup" / "profile.yaml", accept_cni, accept_cni + "    - cni-enforces-networkpolicy\n"
+            ),
+            "only makes others",
+        ),
+    ):
+        assert why in broken(change), why
+        monkeypatch.undo()
+
+
+def test_a_shell_scene_needs_its_terminal_lines() -> None:
+    schema = json.loads((VIDEO / "stage" / "videos.schema.json").read_text(encoding="utf-8"))
+    spec = _spec()
+    shells = [s for s in spec["videos"]["containment"]["scenes"] if s["kind"] == "shell"]
+    assert [s["term"] for s in shells] == [
+        ["@contain:stepup"],
+        ["@contain:lateral"],
+        ["@contain:evidence"],
+        ["@contain:taken"],
+        ["@contain:fix"],
+    ]
+    bad = json.loads(json.dumps(spec))
+    del next(s for s in bad["videos"]["containment"]["scenes"] if s["kind"] == "shell")["term"]
+    assert list(jsonschema.Draft202012Validator(schema).iter_errors(bad))

@@ -96,6 +96,7 @@
             "explain",
             "local",
             "hops",
+            "shell",
             "cta",
             "end"
           ]
@@ -200,6 +201,7 @@
                   "install",
                   "sidecarTerm",
                   "mcpTerm",
+                  "shell",
                   "cta"
                 ]
               }

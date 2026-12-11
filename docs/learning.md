@@ -13,7 +13,7 @@ that loop offline:
   comes from.
 - **No cluster, no cloud bill, no network.** It runs on a laptop, in a classroom or on an air-gapped machine.
 
-The curriculum has 6 tracks (Kubernetes, OpenShift, ROSA HCP, Helm, RHACS/StackRox), with 24 lessons, 9 graded
+The curriculum has 6 tracks (Kubernetes, OpenShift, ROSA HCP, Helm, RHACS/StackRox), with 25 lessons, 9 graded
 exercises and 15 quiz questions.
 
 ## Running a class
@@ -229,6 +229,25 @@ whether every pod this one may call is contained as well, and whether anybody ha
 
 Try the second key point yourself on the lesson's own bundle: add `hostPID: true` to `db` and nothing else, and the
 pod whose answer changes is `web`.
+
+### One pod steps up
+
+```
+kube-noob learn mechanism mech-sec-a-pod-steps-up -f ./manifests
+```
+
+Privilege step-up, from inside one pod: can it get more than it was given? Five hops a manifest can answer for: no
+container allows privilege escalation (KN-S002); none adds a dangerous capability, and every one drops the rest
+(KN-S005, KN-S006); none is the node in all but name (KN-S001, KN-S009, KN-S010); no pod is handed an API token
+(KN-S014); and no role may escalate, bind or impersonate (KN-S017). One it cannot, so it is **not checked**: whether
+anything stepped up in the running pod since the review -- a command run in it, a sensor alert, its token used from
+another address, a cloud role its account took. `kube-noob posture contain` reads those from the exports, given with
+their own flags or as one `--evidence` directory, and each can only take its verdict away.
+
+The role hop says what it does not read: `create` on `serviceaccounts/token` mints a token for another account, and
+KN-S017 does not list it. `posture contain` does, and calls it a new identity (its RC-3) -- the
+[containment video](../demos/video/stage/videos.json) (`containment`) shows that run on
+`tests/fixtures/containment/stepup`.
 
 ### Each lesson's worked examples
 

@@ -34,7 +34,7 @@ from kube_noob.containment import evidence, profile
 from tests.test_containment_audit_policy import CATCH_ALL
 from tests.test_containment_cloudtrail import ISSUER, _irsa
 from tests.test_containment_runtime import EXEC, OPENING, QUIET, T0
-from tests.test_containment_sensors import _falco
+from tests.test_containment_sensors import QUIET_RULE, _falco
 from tests.test_containment_sideways import BASE, _dep
 
 Doc = dict[str, Any]
@@ -63,7 +63,7 @@ POLICY = yaml.safe_dump({"apiVersion": "audit.k8s.io/v1", "kind": "Policy", "rul
 QUIET_LOG = _lines(OPENING, QUIET)
 EXEC_LOG = _lines(OPENING, EXEC)
 ALERT = _lines(_falco("Critical"))
-NOTICE = _lines(_falco("Notice"))
+NOTICE = _lines(_falco("Notice", rule=QUIET_RULE))
 TRAIL = json.dumps({"Records": [_irsa()]}, indent=2)
 
 

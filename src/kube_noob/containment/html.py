@@ -298,6 +298,32 @@ def _workload(w: dict[str, Any]) -> str:
 _RUNTIME_KEYS = ("events", "from", "to", "reasons", "note")
 
 
+def _chain(c: dict[str, Any]) -> str:
+    """One chain: its pod, its sequence, whether it is in order, and its steps (G512)."""
+    sequence = _items(c.get("sequence"))
+    steps = _items(c.get("steps"))
+    if sequence is None or steps is None:
+        return f'{_t(c.get("pod"))}: <span class="unreadable">an unreadable sequence; read the JSON report</span>'
+    order = (
+        "in this order"
+        if c.get("ordered") is True
+        else "<b>not shown to be in this order</b> (a step has no time, or they are not)"
+    )
+    uid = f", uid {_t(c.get('uid'))}" if c.get("uid") else ""
+    rows = "".join(
+        f"<li>{_t(s.get('step'))} <time>{_t(s.get('at')) or 'an unknown time'}</time>: {_t(s.get('what'), 300)}</li>"
+        if isinstance(s, dict)
+        else '<li class="unreadable">an unreadable step</li>'
+        for s in steps
+    )
+    owners = ", ".join(_t(r) for r in _items(c.get("workloads")) or []) or "no workload here, listed only"
+    return (
+        f"<b>{_t(c.get('pod'))}</b> (account {_t(c.get('account'))}{uid}; workload {owners}): "
+        + " &rarr; ".join(_t(s) for s in sequence)
+        + f", {order}<ol>{rows}{_more(c.get('stepsWithheld'), ' steps')}</ol>"
+    )
+
+
 def _runtime(ran: object) -> tuple[str, bool]:
     """The audit-log section, and whether it was readable."""
     if ran is None:
@@ -333,6 +359,20 @@ def _runtime(ran: object) -> tuple[str, bool]:
         "Somebody entered a pod",
         "entered",
         lambda e: f"<b>{_t(e.get('by'))}</b> {_t(e.get('how'))}: {_t(e.get('pod'))} <time>{_t(e.get('at'))}</time>",
+    )
+    group("Steps that look like one intrusion", "chains", _chain)
+    group(
+        "Asked what it may do, and nothing else (changes no verdict)",
+        "recon",
+        lambda e: f"{_t(e.get('pod'))}: {_t(e.get('what'))} <time>{_t(e.get('at'))}</time>",
+    )
+    group(
+        "Steps that could not be linked to one pod",
+        "unlinked",
+        lambda e: (
+            f"{_t(e.get('step'))} by {_t(e.get('pod') or e.get('account'))}: {_t(e.get('what'), 300)} "
+            f"<time>{_t(e.get('at'))}</time>; {_t(e.get('why'), 300)}"
+        ),
     )
     group(
         "A pod's token was used away from it",
@@ -379,6 +419,26 @@ def _runtime(ran: object) -> tuple[str, bool]:
             f'<p class="caveat">Where each pod&#39;s token was used: not compared. '
             f"{_t(use.get('notCompared'), 400)}.</p>"
         )
+    if isinstance(use, dict):
+        uncompared = _items(use.get("uncompared"))
+        if uncompared is None:
+            groups.append('<p class="unreadable">The pods whose token use was not compared are unreadable.</p>')
+        elif uncompared:
+            groups.append(
+                "<h3>Tokens used where nobody could tell from where</h3><ul>"
+                + "".join(
+                    f"<li>{_t(u.get('pod'), 200)} "
+                    f"({_t(', '.join(str(r) for r in _items(u.get('workloads')) or []) or 'no workload here', 300)}): "
+                    f"{_t(u.get('requests'), 12)} requests from "
+                    f"{_t(', '.join(str(a) for a in _items(u.get('sources')) or []) or 'no address', 200)}"
+                    f"{' and ' + _t(u.get('sourcesWithheld'), 8) + ' more' if u.get('sourcesWithheld') else ''}; "
+                    f"{_t(u.get('why'), 300)}</li>"
+                    if isinstance(u, dict)
+                    else '<li class="unreadable">an unreadable entry</li>'
+                    for u in uncompared
+                )
+                + f"{_more(use.get('uncomparedWithheld'), ' pods')}</ul>"
+            )
     reasons = _list(ran.get("reasons"))
     policy = _dict(ran.get("policy"))
     lead = (
@@ -413,7 +473,9 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         rows = '<li class="unreadable">unreadable; read the JSON report</li>'
     else:
         rows = "".join(
-            f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}) in "
+            f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}"
+            f"{', a stock rule read by its name, on ' + _t(a.get('objective'), 8) if a.get('stock') is True else ''}"
+            ") in "
             f"{_t(a.get('pod'), 200) or 'no pod it names'} <time>{_t(a.get('at'), 60)}</time></li>"
             if isinstance(a, dict)
             else '<li class="unreadable">an unreadable entry</li>'
@@ -466,6 +528,20 @@ def _sensors(sensed: object) -> tuple[str, bool]:
             f"<p>{other} alerts came from other Falco sources (k8saudit, cloud plugins): they are about the API "
             "or a cloud, not a pod&#39;s syscalls. <code>--audit-log</code> reads the API server.</p>"
         )
+    quiet = _items(sensed.get("notedRules"))
+    if quiet:
+        body += (
+            "<h3>Rules below Warning, noted and not read as alerts</h3><ul>"
+            + "".join(
+                f"<li>{_t(q.get('rule'), 200)}: {_t(q.get('count'), 12)}</li>"
+                if isinstance(q, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for q in quiet
+            )
+            + f"{_more(sensed.get('notedRulesWithheld'), ' rules')}</ul>"
+        )
+    elif quiet is None:
+        body += '<p class="unreadable">The list of noted rules is unreadable; read the JSON report.</p>'
     noted = _count(sensed.get("noted"))
     lead = (
         f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "

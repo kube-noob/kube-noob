@@ -1,0 +1,14 @@
+# Every assumption posture contain knows, accepted: what is left undetermined is the input's, not the profile's.
+apiVersion: kube-noob.dev/v1alpha1
+kind: ContainmentProfile
+spec:
+  acceptedAssumptions:
+    - admission-mutation-preserves-containment
+    - admission-sets-restricted-defaults
+    - cluster-dns-is-not-a-relay
+    - cni-enforces-networkpolicy
+    - devices-do-not-reach-the-node
+    - mounted-secrets-hold-no-api-credentials
+    - rbac-input-complete
+    - websocket-upgrade-needs-create
+    - workload-input-complete

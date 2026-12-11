@@ -23,7 +23,7 @@ import hashlib
 from typing import Any
 
 from kube_noob import attack_paths as ap
-from kube_noob.containment import admission, identity, inpod, network, peers, runtime
+from kube_noob.containment import admission, chains, identity, inpod, network, peers, runtime
 from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
@@ -203,6 +203,12 @@ def assess_documents(
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
+    if log is not None and ran is not None:
+        # After every reader: one pod's steps, read together, may be one intrusion (G512).
+        found_chains, chained = chains.read(log, named, sensors=sensors, cloud_log=cloud, clusters=tuple(clusters))
+        for ref, chain_edges in found_chains.items():
+            merged.setdefault(ref, {}).setdefault("RC-2", ([], []))[0].extend(chain_edges)
+        ran.update(chained)
     # A pod's own verdict first, then the pods beside it: one that can act on a pod that is not contained is not.
     alone = {
         ref: decide([ObjectiveResult(o, tuple(e), tuple(u)) for o, (e, u) in objs.items()], accepted=prof.closes).state
@@ -332,7 +338,8 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
         owners = w.of_pod(a.ns, a.pod)
         if not owners:
             unmatched.append(f"{a.ns}/{a.pod}")
-        targets = [(ref, "RC-1", f"running:{what}") for ref in owners] or [
+        # A stock Falco rule about the network takes RC-4 away, not RC-1 (G508).
+        targets = [(ref, a.objective, f"running:{what}") for ref in owners] or [
             (ref, "RC-4", f"running:a pod the input does not hold, {a.ns}/{a.pod}: {what}")
             for ref, _site in w.by_ns.get(a.ns, [])
         ]
@@ -565,7 +572,70 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append(f"  and {away_more} more tokens used away from their pods")
     if "notCompared" in ran["tokenUse"]:
         lines.append(f"  where each pod's token was used: not compared; {ran['tokenUse']['notCompared']}")
+    elif ran["tokenUse"].get("sameNode"):
+        lines.append(f"  where each pod's token was used: compared; {ran['tokenUse']['sameNode']}")
+    uncompared = ran["tokenUse"].get("uncompared") or []
+    for u in uncompared[:10]:
+        owners = ", ".join(f"'{flat(r)}'" for r in u["workloads"]) or "no workload here (listed only)"
+        lines.append(
+            f"  token use not compared: pod '{flat(u['pod'])}' ({owners}), {u['requests']} request(s) from "
+            f"{', '.join(flat(a) for a in u['sources']) or 'no address'}"
+            f"{' and ' + str(u['sourcesWithheld']) + ' more' if u.get('sourcesWithheld') else ''}; {flat(u['why'])}"
+        )
+    more = max(0, len(uncompared) - 10) + int(ran["tokenUse"].get("uncomparedWithheld", 0))
+    if more:
+        lines.append(f"  and {more} more pods whose token use was not compared; --format json lists the first 50")
+    lines += _chain_lines(ran)
     return lines
+
+
+def _chain_lines(ran: dict[str, Any]) -> list[str]:
+    """One `sequence:` line per chain, the worst first, its steps under it; then recon alone and what was not linked
+    (G512)."""
+    from kube_noob.blast_radius import flat
+
+    out: list[str] = []
+    found = ran.get("chains") or []
+    for c in found[:10]:
+        uid = f", uid '{flat(c['uid'])}'" if c.get("uid") else ""
+        order = (
+            "in this order" if c["ordered"] else "NOT shown to be in this order (a step has no time, or they are not)"
+        )
+        owners = ", ".join(f"'{flat(r)}'" for r in c["workloads"]) or "no workload here (listed only)"
+        out.append(
+            f"  sequence: pod '{flat(c['pod'])}' (account '{flat(c['account'])}'{uid}; {owners}): "
+            + " -> ".join(flat(s) for s in c["sequence"])
+            + f", {order}"
+        )
+        for s in c["steps"][:6]:
+            out.append(f"    {flat(s['step'])} at {flat(s['at'] or 'an unknown time')}: {flat(s['what'])}")
+        more = max(0, len(c["steps"]) - 6) + int(c.get("stepsWithheld", 0))
+        if more:
+            out.append(f"    and {more} more steps; --format json lists the first {chains.MAX_STEPS}")
+    more = max(0, len(found) - 10) + int(ran.get("chainsWithheld", 0))
+    if more:
+        out.append(f"  and {more} more sequences; --format json lists the first 50")
+    recon = ran.get("recon") or []
+    for r in recon[:10]:
+        out.append(
+            f"  recon only, which changes no verdict: pod '{flat(r['pod'])}' {flat(r['what'])} "
+            f"at {flat(r['at'] or 'an unknown time')}"
+        )
+    for u in (ran.get("unlinked") or [])[:10]:
+        who = " ".join(
+            x
+            for x in (
+                f"pod '{flat(u['pod'])}'" if u["pod"] else "",
+                f"account '{flat(u['account'])}'" if u["account"] else "",
+            )
+            if x
+        )
+        out.append(f"  not linked to one pod: {flat(u['step'])} by {who}: {flat(u['what'])}; {flat(u['why'])}")
+    more = int(ran.get("reconWithheld", 0)) + max(0, len(recon) - 10)
+    more += int(ran.get("unlinkedWithheld", 0)) + max(0, len(ran.get("unlinked") or []) - 10)
+    if more:
+        out.append(f"  and {more} more recon or unlinked steps; --format json lists the first 50 of each")
+    return out
 
 
 def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
@@ -580,12 +650,22 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     out += [f"sensor: {reason}" for reason in sensed["reasons"]]
     for a in sensed["alerts"][:10]:
         where = f"pod '{flat(a['pod'])}'" if a["pod"] else "no pod named"
+        stock = f", a stock rule read by its name, on {flat(a.get('objective', 'RC-1'))}" if a.get("stock") else ""
         out.append(
-            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}) in {where} at {flat(a['at'])}"
+            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}{stock}) in {where} "
+            f"at {flat(a['at'])}"
         )
     more = max(0, len(sensed["alerts"]) - 10) + int(sensed["alertsWithheld"])
     if more:
         out.append(f"  and {more} more alerts; --format json lists the first 50")
+    quiet = sensed.get("notedRules") or []
+    if quiet:
+        more_quiet = int(sensed.get("notedRulesWithheld", 0))
+        out.append(
+            "  noted, below Warning, and not read as alerts: "
+            + ", ".join(f"'{flat(q['rule'])}' x{q['count']}" for q in quiet[:10])
+            + (f" and {len(quiet) - 10 + more_quiet} more rules" if len(quiet) > 10 or more_quiet else "")
+        )
     for f in sensed.get("flows", [])[:10]:
         out.append(f"  connection out: pod '{flat(f['pod'])}' reached {flat(f['to'])} at {flat(f['at'])} (Hubble)")
     for r in sensed.get("refuted", [])[:10]:
