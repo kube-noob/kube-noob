@@ -73,6 +73,10 @@ ENVELOPE_NOT_INCLUDED = (
     "written to be forwarded."
 )
 PROVES = "the same inputs give the same verdict; not who produced it"
+NO_CLOCK = (
+    "Not recorded: this receipt is written without the clock, so the same inputs give the same bytes. The times it "
+    "rests on are the ones its inputs supplied (settings.collectedAt)."
+)
 
 STATUS_EXIT = {"identical": 0, "differs": 1, "cannot-be-checked": 5}
 
@@ -347,10 +351,26 @@ def build(
     verdict: dict[str, Any],
     replay: dict[str, Any],
     duration_ms: int | None = None,
+    clock: bool = True,
+    verify_with: str = "kube-noob receipt verify",
 ) -> dict[str, Any]:
-    """One receipt. ``payload`` is deterministic; ``envelope`` holds what cannot be."""
+    """One receipt. ``payload`` is deterministic; ``envelope`` holds what cannot be.
+
+    ``clock=False`` keeps the clock out of the envelope too, so the WHOLE document is byte-identical for identical
+    inputs: a change-control receipt (``posture contain --receipt``, G517) is committed beside what it reviewed, and
+    a document that differs on every run is a diff on every run. ``takenAt`` is then null with the reason beside it.
+    """
     if len(inputs) > MAX_INPUTS:
         raise ReceiptError(f"more than {MAX_INPUTS} inputs: a receipt binds one run, not a whole repository")
+    envelope: dict[str, Any] = {
+        "takenAt": _now().replace(microsecond=0).isoformat().replace("+00:00", "Z") if clock else None,
+        "durationMs": duration_ms,
+        "host": None,
+        "runner": None,
+        "notIncluded": ENVELOPE_NOT_INCLUDED,
+    }
+    if not clock:
+        envelope["takenAtNotRecorded"] = NO_CLOCK
     payload = {
         "schema": SCHEMA,
         "schemaVersion": SCHEMA_VERSION,
@@ -371,15 +391,9 @@ def build(
             "signed": False,
             "proves": PROVES,
             "statement": INTEGRITY_STATEMENT,
-            "verifyWith": "kube-noob receipt verify",
+            "verifyWith": verify_with,
         },
-        "envelope": {
-            "takenAt": _now().replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "durationMs": duration_ms,
-            "host": None,
-            "runner": None,
-            "notIncluded": ENVELOPE_NOT_INCLUDED,
-        },
+        "envelope": envelope,
         "payload": payload,
     }
 

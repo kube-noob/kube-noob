@@ -859,6 +859,90 @@ def _remedy(section: object) -> str:
     )
 
 
+#: The receipt check's status -> (the words the page says, whether the gate passed on it).
+_RECEIPT_STATUS = {
+    "matches": "The receipt matches: nothing reviewed has moved",
+    "failed": "The receipt check FAILED",
+    "cannot-be-checked": "The receipt CANNOT BE CHECKED: this is not a pass",
+}
+
+
+def _receipt_words(check: object) -> tuple[str, str]:
+    """(the headline sentence, the exit code) of a receipt check; an unreadable one is never read as a match."""
+    if not isinstance(check, dict) or check.get("status") not in _RECEIPT_STATUS:
+        return "The receipt check is unreadable; read the JSON report, and do not read this as a match", "?"
+    failures = _items(check.get("failures")) or []
+    because = f": {', '.join(_text(f, 40) for f in failures)}" if failures else ""
+    return f"{_RECEIPT_STATUS[str(check['status'])]}{because}", _text(check.get("exitCode"), 4)
+
+
+def _receipt(check: object) -> str:
+    """`posture contain --verify-receipt` (G517): what moved since the receipt, in the words the text view uses."""
+    if check is None:
+        return ""
+    words, code = _receipt_words(check)
+    head = f'<section class="runtime"><h2>Receipt</h2><p class="lead"><b>{_esc(words)}</b>. Exit code {_esc(code)}.</p>'
+    if not isinstance(check, dict) or check.get("status") not in _RECEIPT_STATUS:
+        return head + "</section>"
+    m, v = _dict(check.get("manifests")), _dict(check.get("verdicts"))
+    e, a = _dict(check.get("evidence")), _dict(check.get("assumptions"))
+    rows = "".join(
+        f"<li><b>{_t(w.get('workload'), 200)}</b> {_t(w.get('change'), 20)}: {_t(w.get('verdictWas') or '-', 20)} "
+        f"to {_t(w.get('verdictNow') or '-', 20)}{'; its verdict is worse' if w.get('worse') else ''}</li>"
+        if isinstance(w, dict)
+        else '<li class="unreadable">an unreadable entry</li>'
+        for w in _items(m.get("workloads")) or []
+    ) + _more(m.get("workloadsWithheld"), " workloads")
+    rows += "".join(
+        f"<li>{_t(o.get('object'), 200)} {_t(o.get('change'), 20)}</li>"
+        if isinstance(o, dict)
+        else '<li class="unreadable">an unreadable entry</li>'
+        for o in _items(m.get("otherObjects")) or []
+    ) + _more(m.get("otherObjectsWithheld"), " objects")
+    state = "changed" if m.get("changed") else "unchanged"
+    body = (
+        f"<p>Reviewed: {_t(_dict(check.get('receipt')).get('reviewed'), 80)}. The manifests' content is {state} "
+        f"(digest <code>{_t(m.get('specDigestNow'), 80)}</code>, the receipt's "
+        f"<code>{_t(m.get('specDigestReceipt'), 80)}</code>).</p>"
+    )
+    if rows:
+        body += f"<ul>{rows}</ul>"
+    worse = "".join(
+        f"<li><b>{_t(w.get('workload'), 200)}</b> was {_t(w.get('was'), 20)}, now {_t(w.get('now'), 20)}</li>"
+        for w in _items(v.get("worse")) or []
+        if isinstance(w, dict)
+    )
+    body += (
+        f"<p>The bundle was {_t(v.get('bundleWas'), 20)} and is {_t(v.get('bundleNow'), 20)}"
+        f"{', which is worse' if v.get('bundleWorse') else ''}.</p>"
+    )
+    if worse:
+        body += f'<div class="blind"><h3>Worse than the receipt</h3><ul>{worse}</ul></div>'
+    better = "".join(
+        f"<li>{_t(w.get('workload'), 200)} was {_t(w.get('was'), 20)}, now {_t(w.get('now'), 20)}</li>"
+        for w in _items(v.get("better")) or []
+        if isinstance(w, dict)
+    )
+    if better:
+        caveat = _t(v.get("betterIsNotProof"), 300)
+        body += f'<h3>Better, and not proof</h3><ul>{better}</ul><p class="caveat">{caveat}.</p>'
+    problems = "".join(
+        f"<li><code>{_t(p.get('which'), 300)}</code>: {_t(p.get('why'), 300)}</li>"
+        for p in _items(e.get("problems")) or []
+        if isinstance(p, dict)
+    )
+    body += f"<p>Evidence files the receipt binds: {_t(e.get('bound'), 10)}.</p>"
+    if problems:
+        body += f'<div class="blind"><h3>Evidence missing or changed</h3><ul>{problems}</ul></div>'
+    wider = [*(_items(a.get("widened")) or []), *(_items(a.get("boundaryWidened")) or [])]
+    if wider:
+        body += f'<div class="blind"><h3>Accepted beyond the receipt</h3><ul>{_list(wider, 160)}</ul></div>'
+    notes = _items(check.get("notes")) or []
+    if notes:
+        body += f'<ul class="caveat">{_list(notes, 400)}</ul>'
+    return head + body + "</section>"
+
+
 def _profile(prof: object) -> str:
     if not isinstance(prof, dict):
         return '<p class="unreadable">The profile this verdict rests on is unreadable; read the JSON report.</p>'
@@ -965,11 +1049,17 @@ def render_html(report: dict[str, Any]) -> str:
         f'<li><span class="mark {c}" aria-hidden="true"></span><b>{_esc(wd)}</b>, drawn {_esc(mk)}</li>'
         for wd, mk, c in (*STATES.values(), NOT_EVALUATED)
     )
+    # A receipt check decides the command's exit code: said in the placard, so the page cannot read as a pass beside
+    # a gate that failed (G517).
+    held = ""
+    if "receiptCheck" in report:
+        words, code = _receipt_words(report.get("receiptCheck"))
+        held = f'<p class="exit">{_esc(words)}. The command exits {_esc(code)}.</p>'
     body = (
         f'<header class="placard {cls}">'
         f'<h1>{_esc(headline)}</h1><p class="exit">Exit code {_t(report.get("exitCode"), 4)}. {_esc(tally)}.</p>'
-        f'<p class="work">{_esc(work)}</p></header>'
-        f"<main>{unread_html}{ne}"
+        f'<p class="work">{_esc(work)}</p>{held}</header>'
+        f"<main>{_receipt(report.get('receiptCheck'))}{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
         f"{ev_html}{ran_html}{sensed_html}{cloud_html}{_remedy(report.get('remediation'))}"

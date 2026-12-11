@@ -3107,6 +3107,27 @@ def build_parser() -> argparse.ArgumentParser:
         "a command run in a pod. Without --canary nothing changes, and the report says the sensor's coverage was "
         "not witnessed",
     )
+    pct.add_argument(
+        "--receipt",
+        default=None,
+        metavar="FILE",
+        help="write a containment receipt to FILE (a kube-noob.receipt/1 document, SHA-256, unsigned, no clock): the "
+        "manifests' digests, the profile and the assumptions it accepts, every evidence file's path and SHA-256, the "
+        "canary, the collect marker, the report's digest and the verdict per workload with each objective's state; "
+        "with --fix, the fixed manifests' digests and their verdict read with the same evidence. Commit it beside "
+        "what it reviewed and check it with --verify-receipt",
+    )
+    pct.add_argument(
+        "--verify-receipt",
+        default=None,
+        metavar="FILE",
+        help="re-run the assessment and hold it to a receipt --receipt wrote: exit 1 when the manifests' content is "
+        "not the reviewed one (the --fix output when the receipt has one; each workload whose object changed is "
+        "named), a verdict is worse, or the profile accepts more; exit 5 when an evidence file the receipt binds is "
+        "missing or changed; else the exit code of the worse of this verdict and the receipt's, so a better verdict "
+        "is listed and proves nothing. A "
+        "receipt that cannot be read, of another schema or another command, is refused (exit 4)",
+    )
 
     prc = posub.add_parser(
         "reach",
@@ -5333,6 +5354,38 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("--profile names one file, not a directory")
     from kube_noob import collect
     from kube_noob.containment import evidence
+    from kube_noob.containment import receipt as contain_receipt
+
+    receipt_target = _receipt_target(a)
+    held_to = None
+    if a.verify_receipt:
+        if receipt_target is not None or a.fix:
+            raise ConfigError(
+                "--verify-receipt holds the manifests given to a receipt; write a new receipt (--receipt, --fix) in "
+                "a run of its own"
+            )
+        # Refused before anything is read: a receipt that is not one is never a pass (exit 4; 2 when not there).
+        held_to = receipt_module.load(Path(a.verify_receipt))
+        contain_receipt.accept(held_to)
+    if receipt_target is not None:
+        named = [*a.file, *a.evidence, *a.audit_log, *a.sensor_events, *a.cloud_events]
+        named += [p for p in (a.profile, a.audit_policy) if p]
+        real = receipt_target.resolve()
+        # Not inside a directory it read either: the next run would read the receipt as a manifest nobody opened, or
+        # as evidence no reader reads, and be undetermined because of the receipt itself.
+        under = [
+            g for g in [*a.file, *a.evidence] if g != "-" and Path(g).is_dir() and Path(g).resolve() in real.parents
+        ]
+        if (
+            receipt_target.is_dir()
+            or _is_an_input(receipt_target, named)
+            or under
+            or (a.fix and Path(a.fix).resolve() == real)
+        ):
+            raise ConfigError(
+                "--receipt names a new file to write the receipt to: not an input, not --fix, not a directory and "
+                "not inside a directory the run reads"
+            )
 
     # A `kube-noob collect` run that did not finish is refused before anything is read, and a namespace-scoped one
     # cannot hold all of the RBAC that reaches its workloads, whatever a profile accepts (rt22 H1, H3).
@@ -5344,7 +5397,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             + ", ".join(str(n) for n in run.get("namespaces") or [])
             + ": what the rest of the cluster holds is not in it, so the RBAC in the input is not shown to be all of it"
         )
-    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+    profile_text = _read(a.profile) if a.profile else None
+    prof = profile.load(profile_text) if profile_text is not None else profile.Profile()
 
     ev = None
     if a.evidence:
@@ -5454,42 +5508,76 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("--fix names a new file to write the fixed manifests to, not an input or a directory")
     if ev is not None:
         ev.recheck()
+    # The same evidence, profile and canary for every read of a set of manifests: the input, and the --fix output
+    # a receipt records the verdict of (G517).
+    kwargs: dict[str, Any] = {
+        "log": log,
+        "sensors": sensed,
+        "cloud": clouded,
+        "clusters": tuple(a.cloud_cluster),
+        "images": images,
+        "withhold": withhold,
+        "evidence": ev.section(
+            {
+                k
+                for k, given in (
+                    ("audit-log", a.audit_log),
+                    ("sensor-events", a.sensor_events),
+                    ("cloud-events", a.cloud_events),
+                    ("audit-policy", a.audit_policy),
+                )
+                if given
+            }
+        )
+        if ev
+        else None,
+        "canary": a.canary,
+        "collected_at": a.collected_at if a.canary else None,
+    }
+    fixed_read: tuple[str, dict[str, Any]] | None = None
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
-        given = "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file)
-        report = assess.assess_text(
-            given,
-            prof,
-            log=log,
-            sensors=sensed,
-            cloud=clouded,
-            clusters=tuple(a.cloud_cluster),
-            images=images,
-            withhold=withhold,
-            evidence=ev.section(
-                {
-                    k
-                    for k, given in (
-                        ("audit-log", a.audit_log),
-                        ("sensor-events", a.sensor_events),
-                        ("cloud-events", a.cloud_events),
-                        ("audit-policy", a.audit_policy),
-                    )
-                    if given
-                }
-            )
-            if ev
-            else None,
-            canary=a.canary,
-            collected_at=a.collected_at if a.canary else None,
-        )
+        texts = [_read(f).removeprefix("\ufeff") for f in a.file]
+        given = "\n---\n".join(texts)
+        report = assess.assess_text(given, prof, **kwargs)
         if a.fix:
             from kube_noob.containment import remedy
 
             fixed, report["remediation"] = remedy.remediate(given, prof, platform=a.fix_platform)
             Path(a.fix).write_text(fixed, encoding="utf-8")
+            if receipt_target is not None:
+                fixed_read = (fixed, assess.assess_text(fixed, prof, **kwargs))
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
+    code = int(report["exitCode"])
+    if receipt_target is not None:
+        receipt_module.write(
+            receipt_target,
+            contain_receipt.build(
+                report=report,
+                given=given,
+                inputs=_contain_receipt_inputs(a, texts, profile_text, ev),
+                settings=_contain_receipt_settings(a),
+                profile_sha256=receipt_module.sha256_bytes(profile_text.encode("utf-8")) if profile_text else None,
+                collection=run,
+                fixed=fixed_read,
+            ),
+        )
+        print(
+            f"wrote {receipt_target}: a containment receipt. SHA-256, unsigned -- it binds what was reviewed and "
+            f"proves nothing about who reviewed it. Check it with `kube-noob posture contain --verify-receipt "
+            f"{receipt_target}` and the same flags.",
+            file=sys.stderr,
+        )
+    if held_to is not None:
+        report["receiptCheck"] = contain_receipt.check(
+            held_to,
+            report=report,
+            given=given,
+            accepted=sorted(prof.accepted),
+            boundary=list(prof.boundary),
+        )
+        code = int(report["receiptCheck"]["exitCode"])
     if a.format == "text":
         for line in assess.render_text(report):
             _tprint(line)
@@ -5498,6 +5586,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
 
             for line in remedy.lines(report.get("remediation")):
                 _tprint(line)
+        for line in contain_receipt.lines(report.get("receiptCheck")):
+            _tprint(line)
     elif a.format == "html":
         from kube_noob.containment import html as contain_html
 
@@ -5505,7 +5595,71 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         _write_document(contain_html.render_html(report))
     else:
         _emit(report, fmt)
-    return int(report["exitCode"])
+    return code
+
+
+def _contain_receipt_inputs(
+    a: argparse.Namespace, texts: list[str], profile_text: str | None, ev: Any
+) -> list[dict[str, Any]]:
+    """Every file a `posture contain` run read, bound by the digest of its bytes (G517)."""
+    from kube_noob import receipt as rc
+
+    stdin = "read from standard input: its bytes are not a file to read again"
+    out: list[dict[str, Any]] = []
+    for given, text in zip(a.file, texts, strict=True):
+        if given == "-":
+            out.append(rc.text_input("-", text, order=len(out), role="manifest", not_retrievable=stdin))
+        elif Path(given).is_dir():
+            for rel, _text in _dir_yaml(Path(given))[0]:
+                out.append(rc.file_input(str(Path(given) / rel), order=len(out), role="manifest"))
+        else:
+            out.append(rc.file_input(given, order=len(out), role="manifest"))
+    if a.profile == "-" and profile_text is not None:
+        out.append(rc.text_input("-", profile_text, order=len(out), role="profile", not_retrievable=stdin))
+    elif a.profile:
+        out.append(rc.file_input(a.profile, order=len(out), role="profile"))
+    for kind, files in (
+        ("audit-log", a.audit_log),
+        ("sensor-events", a.sensor_events),
+        ("cloud-events", a.cloud_events),
+        ("audit-policy", [a.audit_policy] if a.audit_policy else []),
+    ):
+        for f in files:
+            out.append(rc.file_input(f, order=len(out), role=f"evidence:{kind}"))
+    for f in ev.files if ev is not None else []:
+        # The digest --evidence took of the bytes it read, not a second read that could see another file.
+        out.append(
+            {
+                "order": len(out),
+                "role": f"evidence:{f.kind}",
+                "path": f.shown,
+                "resolvedPath": str(f.path.resolve()),
+                "sha256": f.sha256,
+                "bytes": f.size,
+            }
+        )
+    if a.fix:
+        out.append(rc.file_input(a.fix, order=len(out), role="fixed-manifests"))
+    return out
+
+
+def _contain_receipt_settings(a: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "fileArguments": list(a.file),
+        "profile": a.profile,
+        "evidence": list(a.evidence),
+        "evidenceIgnore": list(a.evidence_ignore),
+        "auditLog": list(a.audit_log),
+        "sensorEvents": list(a.sensor_events),
+        "cloudEvents": list(a.cloud_events),
+        "auditPolicy": a.audit_policy,
+        "cloudClusters": list(a.cloud_cluster),
+        "imageLayouts": list(a.image_layout),
+        "collectedAt": a.collected_at,
+        "canary": a.canary,
+        "fix": a.fix,
+        "fixPlatform": a.fix_platform,
+    }
 
 
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
