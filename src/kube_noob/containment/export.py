@@ -510,7 +510,7 @@ def sarif(
             gap_state: dict[str, str] = {}
             gaps_were = (baseline or {}).get("gaps")
             if gaps_were is not None and source != "workload":
-                gap_state["baselineState"] = "unchanged" if (source, why, g["n"]) in gaps_were else "new"
+                gap_state["baselineState"] = "unchanged" if (source, g["kind"]) in gaps_were else "new"
             results.append(
                 {
                     **gap_state,

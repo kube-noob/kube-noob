@@ -401,42 +401,60 @@ and `--since PREVIOUS` answers it without ever turning a bad verdict into a good
 earlier `posture contain --format json` wrote, or a receipt or an attestation, whose reviewed verdicts it reads after
 the checks `--verify-receipt` and `--verify-attestation` make. The report gains a `since` section:
 
-- per workload, the previous verdict, this one and the change: `worse`, `better`, `same`, `new` or `gone`, with each
+- per workload, the previous verdict, this one and the change: `worse`, `not-decided-now` (a proven path out then, no
+  verdict now -- never `better`: what was proven was not shown gone), `better`, `same`, `new` or `gone`, with each
   objective's change;
-- `pathsReappeared`: a proven path now whose objective, `from`, `relation` and `to` the previous report did not list
-  for that workload (a path on an objective that was contained is always one: a path that holds makes its objective
-  not contained);
+- `pathsReappeared`: a proven path now whose key the previous report did not list for that workload. The key is the
+  objective, `from`, `relation` and destination, with the time and the pod name a piece of evidence writes taken out,
+  so the same flow seen a day later, from another pod of the workload, is the same path; the path as written is kept
+  beside it. A path on an objective that was contained is always one: a path that holds makes its objective not
+  contained;
 - `pathsNotCompared`: a proven path the previous file cannot show was absent. A receipt or an attestation records
   verdicts, not paths, and a report that withheld some of a workload's reasons does not list all of its paths;
-- `pathsClosed`: listed before, not proven now, on an objective this run decided, with nothing it was given left
-  unread. It proves nothing. A path not proven now whose objective is undetermined, whose edge was read and not
-  decided, or in a run that could not read everything it was given, is in `pathsUnknown`, never closed;
+- `pathsClosed`: listed before, not proven now, and **read absent now** -- this run has an edge for the path whose
+  reading is absent, on an objective it decided, with every evidence stream the previous run read and nothing it was
+  given left unread. It proves nothing. Every other path gone is in `pathsUnknown`: one nothing reads now (a flow a
+  sensor saw once, with the sensor file dropped or empty this time, is not an absent path), one read and not decided,
+  on an undetermined objective, after a stream was dropped, or in a run that could not read everything it was given;
 - `newNotContained`: a workload the previous file did not have, whose verdict is not contained;
+- `gapsNew`: a reason the report is undetermined (by its source and kind: an object refused, an evidence file not
+  read) that the previous report did not have -- on a bundle that was already not contained too;
 - `comparable: false` with `notComparable` when the previous file names another kube-noob release (or none: a report
   written before this one carries `tool.version`), accepts other assumptions, declares another boundary, names another
   CNI, or read other evidence streams. The comparison is still made.
 
 Workloads are compared by Kind/namespace/name: **a workload renamed is `gone` and `new`**. An exported Pod is its own
 workload, and its name changes at every rollout: a new Pod whose owner (found by its ownerReferences, as G516 finds it)
-was in the previous review is counted under that owner, unless the Pod reads worse than its owner, when it is new and
-not contained like any other. A better verdict, and a closed path, are listed and prove nothing.
+was in the previous review is counted under that owner only when no objective of the Pod reads worse than the owner's
+and every path proven for the Pod is proven for the owner too. An ownerReference is the Pod's own claim: a Pod that
+claims an owner and does more than it is new and not contained like any other. A better verdict, and a closed path,
+are listed and prove nothing.
 
-`since.summary` says it in integers: `worse`, `objectivesWorse`, `reappeared`, `newNotContained`, `notCompared`,
-`better`, `closed`, `unknown`, `bundleWorse`, and `regressed`, true when any workload, objective or the bundle reads
-worse, a path reappeared, a proven path cannot be shown to have been absent, or a new workload is not contained.
-Better, closed and unknown are counted and never make it false.
+`since.summary` holds the counts -- `worse`, `objectivesWorse`, `bundleWorse`, `notDecidedNow`,
+`objectivesNotDecidedNow`, `bundleNotDecidedNow`, `reappeared`, `newNotContained`, `gapsNew`, `notCompared`,
+`gapsNotCompared`, `unknown`, `better`, `closed`, `gone` -- and **two booleans a CI reads together**:
+
+- `regressed`: something observed got worse -- a workload, an objective or the bundle reads worse or is no longer
+  decided, a path reappeared, a new workload is not contained, or a gap is new;
+- `checked`: the comparison could be made in full -- `comparable`, and nothing in `notCompared`, `gapsNotCompared` or
+  `unknown`.
+
+**`checked: false` means "could not tell", never "no regression".** A receipt baseline cannot compare the paths of a
+workload that was already not contained, a fix whose path nothing reads absent now is unknown, and a dropped evidence
+stream makes the runs incomparable: each leaves `regressed` as it is and `checked` false. Better, closed and `gone` (a
+workload removed can be a deletion) are counted and decide neither.
 
 **The exit code of a `--since` run is always the assessment's.** A comparison neither raises it -- anything that got
 worse already makes the assessment exit 1 or 5, except a path that only the evidence-only objective RC-6 shows -- nor
 lowers it: a ratchet that passed a not-contained bundle because it was not contained last time too would be a pass
-on a bad verdict. A CI that wants to fail on what is new reads `regressed` from the JSON:
+on a bad verdict. A CI that wants to fail on what is new reads both booleans from the JSON:
 
 ```bash
-kube-noob posture contain -f deployed/ --profile profile.yaml --since review-2026-12.json --format json | jq -e '.since.summary.regressed == false'
+kube-noob posture contain -f deployed/ --profile profile.yaml --since review-2026-12.json --format json | jq -e '.since.summary.regressed == false and .since.summary.checked == true'
 ```
 
-Text leads with a `since` line that says `regressed: true` or `false`, JSON and YAML carry the `since` key, the page
-says it in its placard and in a section, and SARIF puts the summary in the invocation's properties (`sinceSummary`), a
+Text leads with a `since` line that says `regressed` and `checked`, each `true` or `false`, and the counts, `gone`
+among them; JSON and YAML carry the `since` key; the page says the same in its placard and in a section; and SARIF puts the summary in the invocation's properties (`sinceSummary`), a
 `baselineState` on each result (`new`, `unchanged` or `updated`, SARIF 2.1.0 section 3.27.24; none where the previous
 file cannot show it, such as a receipt's not-contained objective) with `properties.since`, and `run.baselineGuid` over
 the previous file's bytes. OSCAL has no place for a comparison: `--since` with `--oscal` is refused, and so is `--since` with
@@ -568,7 +586,7 @@ What each one checks:
 - **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)
-- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked; posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS cannot show were absent, the new workloads not contained, the paths closed only where the objective is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, with since.summary's counts and regressed: true or false; the exit code is always the assessment's.
+- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked; posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS cannot show were absent, the new workloads not contained, the paths closed only where the objective is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, with since.summary's counts, regressed (something observed got worse) and checked (the comparison was made in full; false is 'could not tell'); the exit code is always the assessment's.
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing. (evidence that can take it away: `--sensor-events`)
 
 #### Assumptions a containment profile can accept

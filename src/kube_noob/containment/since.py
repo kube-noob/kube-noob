@@ -4,25 +4,32 @@ Between two reviews a team asks one question of a containment report: what got w
 this run with a JSON report an earlier `posture contain --format json` wrote, or with the verdicts a G517 receipt or
 a G521 attestation binds, and adds a ``since`` section:
 
-- per workload, the previous verdict, the current one and the change (``worse``, ``better``, ``same``, ``new``,
-  ``gone``), with each objective's change;
-- ``pathsReappeared``: a proven path now whose (objective, from, relation, to) the previous report did not list for
-  that workload;
+- per workload, the previous verdict, the current one and the change (``worse``, ``not-decided-now`` -- proven not
+  contained then, no verdict now, which is never ``better`` -- ``better``, ``same``, ``new``, ``gone``), with each
+  objective's change;
+- ``pathsReappeared``: a proven path now whose key -- objective, from, relation and destination, with the time and
+  the pod name a piece of evidence writes taken out (`path_key`) -- the previous report did not list for that workload;
 - ``pathsNotCompared``: a proven path now that the previous file cannot show was absent -- a receipt or attestation
   records verdicts, not paths, and a report that withheld a workload's reasons does not list all of its paths;
-- ``pathsClosed``: listed before, not proven now, on an objective this run DECIDED with nothing left unread. Never
-  proof. ``pathsUnknown`` holds the rest: a path absent now because its objective is undetermined, its edge was not
-  followed, or the report could not read everything it was given is not closed;
+- ``pathsClosed``: listed before, not proven now, and READ ABSENT now -- this run has an edge for that path whose
+  reading is absent, on an objective it decided, with every evidence stream the previous run read and nothing it was
+  given left unread. Never proof. ``pathsUnknown`` holds every other path gone: no reading of it now (evidence that
+  saw it once and was not given, or saw nothing this time, is not an absence), a reading not decided, an undetermined
+  objective, a dropped stream or an unread input;
 - ``newNotContained``: a workload the previous file did not have whose verdict is not contained. An exported Pod
-  whose owner (G516's ownerReferences rule) was in the previous file is counted under its owner, unless the Pod reads
-  worse than its owner, so a rollout does not read as a new workload and a worse Pod is never hidden;
+  whose owner (G516's ownerReferences rule) was in the previous file is counted under its owner only when no
+  objective of the Pod reads worse than the owner's and every path proven for it is proven for the owner too: an
+  ownerReference is the Pod's own claim;
+- ``gapsNew``: a reason the report is undetermined (by source and kind) the previous report did not have;
 - ``comparable``: false, with the reasons, when the previous file names another kube-noob release, or none, other
   accepted assumptions, another profile, another CNI, or other evidence streams. The comparison is still made.
 
-A verdict that got better is listed and proves nothing, as in G517. The exit code is always the assessment's: a
-comparison neither raises it (anything that got worse already makes the assessment exit 1 or 5) nor lowers it (a
-ratchet that passed a not-contained bundle because it was not-contained last time too is a pass on a bad verdict).
-What got worse is ``summary``: integer counts and ``regressed``, which a CI reads from the JSON.
+``summary`` holds the counts and two booleans a CI reads together: ``regressed`` (something observed got worse) and
+``checked`` (the comparison could be made in full: comparable, every path compared, nothing unknown). ``regressed:
+false`` with ``checked: false`` is "could not tell", never "no regression". A verdict that got better, and a path
+closed, are listed and prove nothing, as in G517. The exit code is always the assessment's: a comparison neither raises
+it (anything that got worse already makes the assessment exit 1 or 5) nor lowers it (a ratchet that passed a
+not-contained bundle because it was not-contained last time too is a pass on a bad verdict).
 
 Workloads are compared by Kind/namespace/name, as the report keys them: a workload renamed is ``gone`` and ``new``.
 The previous file is a reporting baseline, not a bound one: nothing but its own shape is checked, so a gate holds a
@@ -32,6 +39,7 @@ run to a receipt with ``--verify-receipt``, not to a report with ``--since``.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,7 +54,7 @@ MAX_BYTES = 64_000_000
 #: How many entries each list carries before it says how many more there are.
 LISTED = 50
 #: The changes a workload, an objective or the bundle can show, in the order the text names them.
-CHANGES = ("worse", "better", "same", "new", "gone")
+CHANGES = ("worse", "not-decided-now", "better", "same", "new", "gone")
 #: Worst first, as `model.STATES`; "not evaluated" weighs as undetermined, which is what it decides.
 RANK = {"not-contained": 0, "contradicted": 1, "undetermined": 2, "not evaluated": 2, "contained": 3}
 DECIDED = ("contained", "not-contained")
@@ -67,6 +75,10 @@ NOT_BOUND = (
 )
 RENAMED = "a workload is compared by Kind/namespace/name: one renamed is gone and new"
 VERDICTS_ONLY = "a receipt or attestation records verdicts, not paths"
+CHECKED_FALSE = (
+    "checked: false means the comparison could not be made in full -- the runs are not comparable, or a path or a gap "
+    "could not be compared or read: it is 'could not tell', never 'no regression'"
+)
 
 
 class SinceError(KubeNoobError):
@@ -87,16 +99,16 @@ class Previous:
     verdict: str
     workloads: dict[str, str]
     objectives: dict[str, dict[str, str]]
-    #: workload -> {(objective, path)} of its proven paths; None when the file records no path at all.
-    paths: dict[str, set[tuple[str, str]]] | None
+    #: workload -> {(objective, path key): path as written} of its proven paths; None when the file records none.
+    paths: dict[str, dict[tuple[str, str], str]] | None
     #: workload -> how many reasons the report withheld, when its listed paths may not be all of them.
     incomplete: dict[str, int] = field(default_factory=dict)
     profile: dict[str, Any] = field(default_factory=dict)
     release: str | None = None
     streams: set[str] | None = None
-    #: (source, why, n) of every reason the previous report was undetermined that no workload carries; None when the
+    #: (source, kind) of every reason the previous report was undetermined that no workload carries; None when the
     #: file does not record them (a receipt).
-    gaps: set[tuple[str, str, int]] | None = None
+    gaps: set[tuple[str, str]] | None = None
 
 
 # --- reading -------------------------------------------------------------------------------------------------------
@@ -163,7 +175,22 @@ def _label(e: dict[str, Any]) -> str:
     return f"{e.get('from')} {e.get('relation')} {e.get('to')}"
 
 
-def _paths_of(w: dict[str, Any], where: str) -> tuple[set[tuple[str, str]], int]:
+#: What evidence writes into a path's destination about one sighting, not about the path: when it was seen, and which
+#: of the workload's pods (rt29 M2: the same flow a day later read as reappeared and closed). A Pod's own spec fields
+#: are its owner's template's, so the template prefix is one too.
+_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
+_POD = re.compile(r"\bpod (?!at\b)[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?")
+_TEMPLATE = re.compile(r"\bspec\.(?:jobTemplate\.spec\.)?template\.spec\.")
+
+
+def path_key(label: str) -> str:
+    """A path as it is compared: objective, from, relation and destination, with the sighting's time and pod name
+    and a template's prefix taken out. The path as written is kept beside it, as metadata."""
+    out = _TIME.sub("<time>", label).replace("an unknown time", "<time>")
+    return _TEMPLATE.sub("spec.", _POD.sub("pod <pod>", out))
+
+
+def _paths_of(w: dict[str, Any], where: str) -> tuple[dict[tuple[str, str], str], int]:
     """(the workload's proven paths as (objective, path), how many reasons were withheld so the set may be short).
 
     From its edges when the report kept them, else every reason, else the reasons it lists: a proven path is the
@@ -172,12 +199,12 @@ def _paths_of(w: dict[str, Any], where: str) -> tuple[set[tuple[str, str]], int]
     if edges is not None:
         if not isinstance(edges, list):
             raise _refuse(where, f"the edges of {w.get('workload')!r} are not a list")
-        out: set[tuple[str, str]] = set()
+        out: dict[tuple[str, str], str] = {}
         for e in edges:
             if not isinstance(e, dict) or not isinstance(e.get("objective"), str):
                 raise _refuse(where, f"an edge of {w.get('workload')!r} is not an edge with an objective")
             if e.get("state") == "holds":
-                out.add((e["objective"], _label(e)))
+                out[(e["objective"], path_key(_label(e)))] = _label(e)
         return out, 0
     every = w.get("everyReason")
     reasons = every if every is not None else w.get("reasons", [])
@@ -186,11 +213,11 @@ def _paths_of(w: dict[str, Any], where: str) -> tuple[set[tuple[str, str]], int]
         raise _refuse(where, f"the reasons of {w.get('workload')!r} are not a list of sentences")
     if not isinstance(withheld, int) or isinstance(withheld, bool) or withheld < 0:
         raise _refuse(where, f"reasonsWithheld of {w.get('workload')!r} is not a count")
-    found: set[tuple[str, str]] = set()
+    found: dict[tuple[str, str], str] = {}
     for r in reasons:
         oid, sep, rest = r.partition(": ")
         if sep and rest.startswith(_PATH_OUT):
-            found.add((oid, rest.removeprefix(_PATH_OUT)))
+            found[(oid, path_key(rest.removeprefix(_PATH_OUT)))] = rest.removeprefix(_PATH_OUT)
     return found, withheld
 
 
@@ -206,16 +233,49 @@ def _objectives(value: Any, where: str, ref: str) -> dict[str, str]:
     return {str(k): _state(v, where, f"objective {k} of {ref!r}", RANK) for k, v in value.items()}
 
 
+def _strings(value: Any, where: str, what: str) -> list[str]:
+    if not isinstance(value, list) or [v for v in value if not isinstance(v, str)]:
+        raise _refuse(where, f"{what} is not a list of names")
+    return list(value)
+
+
+def _shape(doc: dict[str, Any], where: str) -> None:
+    """Refuse (exit 4) a report section of the wrong type before anything reads it (rt29 L1, L2): a count where a
+    list belongs was a crash, and a number where an evidence section belongs read as that evidence given."""
+    inp = doc.get("input")
+    if not isinstance(inp, dict):
+        raise _refuse(where, "the report's input section is not a mapping")
+    for key in ("refused", "notRead"):
+        if not isinstance(inp.get(key, []), list):
+            raise _refuse(where, f"input.{key} is not a list")
+    for key in ("runtime", "sensors", "cloud", "evidence"):
+        section = doc.get(key)
+        if section is not None and not isinstance(section, dict):
+            raise _refuse(where, f"the report's {key} section is neither null nor a mapping")
+        if isinstance(section, dict) and not isinstance(section.get("reasons", []), list):
+            raise _refuse(where, f"{key}.reasons is not a list")
+    prof = doc.get("profile")
+    if not isinstance(prof, dict):
+        raise _refuse(where, "the report has no profile section")
+    _strings(prof.get("accepted"), where, "profile.accepted")
+    _strings(prof.get("boundary", []), where, "profile.boundary")
+    if not isinstance(prof.get("withheld", []), list):
+        raise _refuse(where, "profile.withheld is not a list")
+    if not isinstance(prof.get("cni"), str | None):
+        raise _refuse(where, "profile.cni is neither null nor a name")
+
+
 def _from_report(doc: dict[str, Any], where: str, digest: str) -> Previous:
     from kube_noob.containment import export
 
+    _shape(doc, where)
     verdict = _state(doc.get("verdict"), where, "the report's verdict")
     raw = doc.get("workloads")
     if not isinstance(raw, list):
         raise _refuse(where, "the report has no workloads list")
     workloads: dict[str, str] = {}
     objectives: dict[str, dict[str, str]] = {}
-    paths: dict[str, set[tuple[str, str]]] = {}
+    paths: dict[str, dict[tuple[str, str], str]] = {}
     incomplete: dict[str, int] = {}
     for w in raw:
         if not isinstance(w, dict) or not isinstance(w.get("workload"), str) or not w["workload"]:
@@ -233,9 +293,7 @@ def _from_report(doc: dict[str, Any], where: str, digest: str) -> Previous:
     worst = min((RANK[v] for v in workloads.values()), default=RANK["undetermined"])
     if RANK[verdict] > worst:
         raise _refuse(where, f"its verdict is {verdict} and a workload in it reads worse: the report is not consistent")
-    prof = doc.get("profile")
-    if not isinstance(prof, dict) or not isinstance(prof.get("accepted"), list):
-        raise _refuse(where, "the report's profile section has no accepted assumptions list")
+    prof = doc["profile"]
     tool = doc.get("tool")
     release = tool.get("version") if isinstance(tool, dict) and isinstance(tool.get("version"), str) else None
     return Previous(
@@ -249,8 +307,8 @@ def _from_report(doc: dict[str, Any], where: str, digest: str) -> Previous:
         incomplete=incomplete,
         profile=prof,
         release=release,
-        streams={name for key, name in _STREAMS if doc.get(key) is not None},
-        gaps={(g["source"], g["why"], int(g["n"])) for g in export.gaps(doc) if g["source"] != "workload"},
+        streams={name for key, name in _STREAMS if isinstance(doc.get(key), dict)},
+        gaps={(g["source"], g["kind"]) for g in export.gaps(doc) if g["source"] != "workload"},
     )
 
 
@@ -309,10 +367,14 @@ def owners(text: str) -> dict[str, list[str]]:
 
 
 def change(was: str | None, now: str | None) -> str:
+    """worse, better, same, new, gone -- or ``not-decided-now``: a proven path out then, no verdict now. That is not
+    better (rt29 M3): what was proven was not shown to be gone."""
     if was is None:
         return "new"
     if now is None:
         return "gone"
+    if was == "not-contained" and now not in DECIDED:
+        return "not-decided-now"
     if RANK[now] < RANK[was]:
         return "worse"
     return "better" if RANK[now] > RANK[was] else "same"
@@ -334,6 +396,7 @@ def profile_digest(prof: dict[str, Any]) -> str:
 
 
 def _split(path: str) -> dict[str, str]:
+    """from, relation and to of a path as a reason writes it, when that can be read back."""
     parts = path.split(" ", 2)
     if len(parts) == 3 and parts[1] in RELATIONS:
         return {"from": parts[0], "relation": parts[1], "to": parts[2]}
@@ -383,26 +446,56 @@ def _comparability(prev: Previous, report: dict[str, Any], streams: set[str]) ->
 
 def _now_paths(
     w: dict[str, Any], closes: frozenset[str] = frozenset()
-) -> tuple[set[tuple[str, str]], dict[tuple[str, str], set[str]], dict[str, dict[str, str]]]:
-    """(the proven paths, every reading of each path by state, and path -> its from/relation/to) of a workload in
-    this run's report, which the command assesses with its edges kept (`keep_edges`). An absent reading that rests on
-    an assumption ``closes`` does not hold is undetermined, as `model.decide` reads it."""
-    held: set[tuple[str, str]] = set()
+) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], set[str]], dict[tuple[str, str], dict[str, str]]]:
+    """(proven path key -> the path as written, every reading of each path key by state, path key -> its
+    from/relation/to) of a workload in this run's report, which the command assesses with its edges kept
+    (`keep_edges`). An absent reading that rests on an assumption ``closes`` does not hold is undetermined, as
+    `model.decide` reads it."""
+    if not isinstance(w.get("edges"), list):
+        # The capped reasons would hide a path past the 50th: this run's report is compared with its edges kept.
+        raise ValueError(f"this run's report of {w.get('workload')!r} carries no edges to compare")
+    held: dict[tuple[str, str], str] = {}
     states: dict[tuple[str, str], set[str]] = {}
-    parts: dict[str, dict[str, str]] = {}
-    for e in w.get("edges") or []:
-        key = (str(e.get("objective")), _label(e))
+    parts: dict[tuple[str, str], dict[str, str]] = {}
+    for e in w["edges"]:
+        label = _label(e)
+        key = (str(e.get("objective")), path_key(label))
         read = str(e.get("state"))
         if read == "absent" and {str(x) for x in e.get("assumptions") or []} - closes:
             read = "undetermined"
         states.setdefault(key, set()).add(read)
-        parts[key[1]] = {"from": str(e.get("from")), "relation": str(e.get("relation")), "to": str(e.get("to"))}
+        parts[key] = {"from": str(e.get("from")), "relation": str(e.get("relation")), "to": str(e.get("to"))}
         if e.get("state") == "holds":
-            held.add(key)
-    if not isinstance(w.get("edges"), list):
-        # The capped reasons would hide a path past the 50th: this run's report is compared with its edges kept.
-        raise ValueError(f"this run's report of {w.get('workload')!r} carries no edges to compare")
+            held[key] = label
     return held, states, parts
+
+
+def _counted_under(
+    ref: str, owners_here: list[str], prev: Previous, now: dict[str, dict[str, Any]], closes: frozenset[str]
+) -> str | None:
+    """The owner a new Pod is counted under, or None. Only when the owner was in the previous review, no objective of
+    the Pod reads worse than the owner's, and every path proven for the Pod is one proven for the owner too (its own
+    name read as the owner's): an ownerReference is the Pod's own claim, and a claim never hides a path (rt29 H1)."""
+    pod_objectives = now[ref]["objectives"]
+    pod_held, _, _ = _now_paths(now[ref], closes)
+    for owner in owners_here:
+        if owner not in prev.workloads:
+            continue
+        theirs = now[owner]["objectives"]
+        worse_than_owner = [
+            oid for oid, st in pod_objectives.items() if RANK[str(st)] < RANK[str(theirs.get(oid, "contained"))]
+        ]
+        if worse_than_owner:
+            continue
+        owner_held, _, _ = _now_paths(now[owner], closes)
+        as_owner = {
+            (oid, path_key(label.replace(f"workload:{ref}", f"workload:{owner}")))
+            for (oid, _k), label in pod_held.items()
+        }
+        if as_owner - set(owner_held):
+            continue
+        return owner
+    return None
 
 
 def compare(
@@ -413,8 +506,8 @@ def compare(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """(the report's ``since`` section, the baseline the SARIF export reads: ``guid``, ``rows`` -- (workload,
     objective) -> the result's baselineState, empty when the previous file cannot show it, and its ``since`` record --
-    and ``gaps``, the previous report's own undetermined reasons, or None when the file records none). ``report`` is
-    this run's, with each workload's edges; ``owned_by``: `owners` of this run's input."""
+    and ``gaps``, the previous report's own undetermined reasons by (source, kind), or None when the file records
+    none). ``report`` is this run's, with each workload's edges; ``owned_by``: `owners` of this run's input."""
     from kube_noob.containment import export
     from kube_noob.containment.peers import BOUNDARY
 
@@ -425,25 +518,52 @@ def compare(
     }
     now = {str(w["workload"]): w for w in report["workloads"]}
     now_verdicts = {ref: str(w["verdict"]) for ref, w in now.items()}
-    streams = {name for key, name in _STREAMS if report.get(key) is not None}
+    streams = {name for key, name in _STREAMS if isinstance(report.get(key), dict)}
+    dropped = sorted(prev.streams - streams) if prev.streams is not None else []
     gaps_now = [g for g in export.gaps(report) if g["source"] != "workload"]
     left_unread = (
         f"this run could not read everything it was given ({gaps_now[0]['source']}: {gaps_now[0]['why']})"
         if gaps_now
         else ""
     )
+    # A reason the report is undetermined that the previous one did not have is a regression whatever the previous
+    # verdict was (rt29 H4). A receipt records none: then only a contained previous review shows there were none.
+    gaps_new: list[dict[str, Any]] = []
+    gaps_not_compared: list[dict[str, Any]] = []
+    seen_gap: set[tuple[str, str]] = set()
+    for g in gaps_now:
+        key = (str(g["source"]), str(g["kind"]))
+        if key in seen_gap:
+            continue
+        seen_gap.add(key)
+        shown = {"source": g["source"], "kind": g["kind"], "why": g["why"]}
+        if prev.gaps is not None:
+            if key not in prev.gaps:
+                gaps_new.append(shown)
+        elif prev.verdict == "contained":
+            gaps_new.append(shown)
+        else:
+            gaps_not_compared.append({**shown, "why": f"{g['why']} (the previous file records no such reasons)"})
 
     entries: list[dict[str, Any]] = []
     counts = dict.fromkeys(CHANGES, 0)
-    worse: list[dict[str, Any]] = []
-    better: list[dict[str, Any]] = []
-    objectives_worse: list[dict[str, Any]] = []
-    new_not_contained: list[dict[str, Any]] = []
-    reappeared: list[dict[str, Any]] = []
-    not_compared: list[dict[str, Any]] = []
-    closed: list[dict[str, Any]] = []
-    unknown: list[dict[str, Any]] = []
+    lists: dict[str, list[dict[str, Any]]] = {
+        name: []
+        for name in (
+            "worse",
+            "notDecidedNow",
+            "better",
+            "objectivesWorse",
+            "objectivesNotDecidedNow",
+            "newNotContained",
+            "pathsReappeared",
+            "pathsNotCompared",
+            "pathsClosed",
+            "pathsUnknown",
+        )
+    }
     rows: dict[tuple[str, str], dict[str, Any]] = {}
+    under_owner: dict[str, str] = {}
 
     for ref in sorted(set(prev.workloads) | set(now)):
         was, is_now = prev.workloads.get(ref), now_verdicts.get(ref)
@@ -459,27 +579,27 @@ def compare(
                 obj_changes[oid] = {"was": a, "now": b, "change": c}
             # An objective that appears and is not contained is worse: RC-8 is written only when found (G518).
             if c == "worse" or (c == "new" and b != "contained"):
-                objectives_worse.append({"workload": ref, "objective": oid, "was": a, "now": b})
+                lists["objectivesWorse"].append({"workload": ref, "objective": oid, "was": a, "now": b})
+            elif c == "not-decided-now":
+                lists["objectivesNotDecidedNow"].append({"workload": ref, "objective": oid, "was": a, "now": b})
         entry: dict[str, Any] = {"workload": ref, "was": was, "now": is_now, "change": moved}
         if obj_changes:
             entry["objectives"] = obj_changes
         owners_here = [o for o in owned_by.get(ref, []) if o in now]
         if owners_here:
             entry["owner"] = owners_here[0]
-        if moved == "worse":
-            worse.append({"workload": ref, "was": was, "now": is_now})
-        elif moved == "better":
-            better.append({"workload": ref, "was": was, "now": is_now})
+        if moved in ("worse", "better", "not-decided-now"):
+            listed_as = {"worse": "worse", "better": "better", "not-decided-now": "notDecidedNow"}[moved]
+            lists[listed_as].append({"workload": ref, "was": was, "now": is_now})
         if moved == "new" and is_now != "contained":
-            # A Pod of a workload the previous review had is a rollout, counted under its owner -- unless the Pod
-            # reads worse than its owner, which is then new and is never hidden behind it (G516's rule).
-            under = [o for o in owners_here if o in prev.workloads and RANK[now_verdicts[o]] <= RANK[str(is_now)]]
-            if under:
-                entry["countedUnder"] = under[0]
+            owner = _counted_under(ref, owners_here, prev, now, closes)
+            if owner is not None:
+                entry["countedUnder"] = owner
+                under_owner[ref] = owner
             else:
-                held, _, _ = _now_paths(now[ref])
-                labels = sorted(f"{o}: {p}" for o, p in held)
-                new_not_contained.append(
+                held_new, _, _ = _now_paths(now[ref], closes)
+                labels = sorted(f"{o}: {p}" for (o, _k), p in held_new.items())
+                lists["newNotContained"].append(
                     {
                         "workload": ref,
                         "verdict": is_now,
@@ -493,45 +613,53 @@ def compare(
             continue
 
         held, readings, parts = _now_paths(now[ref], closes)
-        listed = prev.paths.get(ref, set()) if prev.paths is not None else None
+        listed = prev.paths.get(ref, {}) if prev.paths is not None else None
         row_new: dict[str, list[str]] = {}
         row_unsure: dict[str, int] = {}
         row_gone: dict[str, int] = {}
-        for oid, path in sorted(held):
-            shown = {"workload": ref, "objective": oid, **(parts.get(path) or _split(path)), "path": path}
-            if listed is not None and (oid, path) in listed:
+        for key in sorted(held):
+            oid, label = key[0], held[key]
+            shown = {"workload": ref, "objective": oid, **parts[key], "path": label, "key": key[1]}
+            if listed is not None and key in listed:
                 continue
             if then_obj.get(oid) == "contained":
                 # A path that holds makes every objective naming it not contained: one contained before had none.
-                reappeared.append({**shown, "previousObjective": "contained"})
-                row_new.setdefault(oid, []).append(path)
+                lists["pathsReappeared"].append({**shown, "previousObjective": "contained"})
+                row_new.setdefault(oid, []).append(label)
             elif listed is None:
-                not_compared.append({**shown, "why": VERDICTS_ONLY})
+                lists["pathsNotCompared"].append({**shown, "why": VERDICTS_ONLY})
                 row_unsure[oid] = row_unsure.get(oid, 0) + 1
             elif ref in prev.incomplete:
                 why = (
                     f"the previous report withheld {prev.incomplete[ref]} reason(s) of this workload, so it does not "
                     "show the path was absent"
                 )
-                not_compared.append({**shown, "why": why})
+                lists["pathsNotCompared"].append({**shown, "why": why})
                 row_unsure[oid] = row_unsure.get(oid, 0) + 1
             else:
-                reappeared.append({**shown, "previousObjective": then_obj.get(oid)})
-                row_new.setdefault(oid, []).append(path)
-        for oid, path in sorted((listed or set()) - held):
-            shown = {"workload": ref, "objective": oid, **_split(path), "path": path}
+                lists["pathsReappeared"].append({**shown, "previousObjective": then_obj.get(oid)})
+                row_new.setdefault(oid, []).append(label)
+        for key in sorted(set(listed or {}) - set(held)):
+            oid, label = key[0], (listed or {})[key]
+            shown = {"workload": ref, "objective": oid, **_split(label), "path": label, "key": key[1]}
             state = now_obj.get(oid)
+            read = readings.get(key, set())
+            # Closed only on a reading that says absent: an absence of evidence is not an absent path (rt29 H2).
             why = ""
             if left_unread:
                 why = left_unread
+            elif dropped:
+                why = f"evidence read then and not now: {', '.join(dropped)}"
             elif state not in DECIDED:
                 why = f"its objective is {state or 'not reported'} now"
-            elif readings.get((oid, path), set()) - {"absent"}:
+            elif not read:
+                why = "nothing read now says the path is absent; a path no evidence shows again is not shown closed"
+            elif read != {"absent"}:
                 why = "the path was read now and not decided"
             if why:
-                unknown.append({**shown, "why": why})
+                lists["pathsUnknown"].append({**shown, "why": why})
             else:
-                closed.append(shown)
+                lists["pathsClosed"].append(shown)
             row_gone[oid] = row_gone.get(oid, 0) + 1
         for oid, b in now_obj.items():
             if b == "contained":
@@ -563,11 +691,21 @@ def compare(
         if ref in prev.workloads:
             continue
         for oid, b in (w.get("objectives") or {}).items():
-            if b != "contained":
+            if b == "contained":
+                continue
+            owner = under_owner.get(ref)
+            if owner is not None:
+                # Counted under its owner, so the result is as new as the owner's: the summary and SARIF agree.
+                theirs = rows.get((owner, oid), {"baselineState": "unchanged"})
                 rows[(ref, oid)] = {
-                    "baselineState": "new",
-                    "since": {"workload": "new", "objectiveWas": None, "objectiveNow": b, "objectiveChange": "new"},
+                    "baselineState": theirs["baselineState"],
+                    "since": {"workload": "new", "countedUnder": owner, "objectiveNow": b},
                 }
+                continue
+            rows[(ref, oid)] = {
+                "baselineState": "new",
+                "since": {"workload": "new", "objectiveWas": None, "objectiveNow": b, "objectiveChange": "new"},
+            }
 
     bundle = {
         "was": prev.verdict,
@@ -575,9 +713,9 @@ def compare(
         "change": change(prev.verdict, str(report["verdict"])),
     }
     notes: list[str] = []
-    if better or bundle["change"] == "better":
+    if lists["better"] or bundle["change"] == "better":
         notes.append(BETTER_IS_NOT_PROOF)
-    if closed:
+    if lists["pathsClosed"]:
         notes.append(CLOSED_IS_NOT_PROOF)
     if prev.verdict in {"undetermined", "contradicted"}:
         notes.append(
@@ -588,6 +726,7 @@ def compare(
         notes.append(RENAMED)
     notes.append(NOT_BOUND)
     incomparable = _comparability(prev, report, streams)
+    n = {name: len(values) for name, values in lists.items()}
     section: dict[str, Any] = {
         "previous": {
             "file": prev.file,
@@ -604,62 +743,86 @@ def compare(
         "bundle": bundle,
         "counts": counts,
         "summary": summary(
-            worse=len(worse),
-            objectives_worse=len(objectives_worse),
+            comparable=len(incomparable) == 0,
+            worse=n["worse"],
+            objectives_worse=n["objectivesWorse"],
             bundle_worse=bundle["change"] == "worse",
-            reappeared=len(reappeared),
-            new_not_contained=len(new_not_contained),
-            not_compared=len(not_compared),
-            better=len(better),
-            closed=len(closed),
-            unknown=len(unknown),
+            not_decided_now=n["notDecidedNow"],
+            objectives_not_decided_now=n["objectivesNotDecidedNow"],
+            bundle_not_decided_now=bundle["change"] == "not-decided-now",
+            reappeared=n["pathsReappeared"],
+            new_not_contained=n["newNotContained"],
+            gaps_new=len(gaps_new),
+            not_compared=n["pathsNotCompared"],
+            gaps_not_compared=len(gaps_not_compared),
+            unknown=n["pathsUnknown"],
+            better=n["better"],
+            closed=n["pathsClosed"],
+            gone=counts["gone"],
         ),
     }
-    for name, values in (
-        ("workloads", entries),
-        ("worse", worse),
-        ("objectivesWorse", objectives_worse),
-        ("newNotContained", new_not_contained),
-        ("pathsReappeared", reappeared),
-        ("pathsNotCompared", not_compared),
-        ("pathsClosed", closed),
-        ("pathsUnknown", unknown),
-        ("better", better),
-    ):
+    _capped("workloads", entries, section)
+    for name, values in lists.items():
         _capped(name, values, section)
+    _capped("gapsNew", gaps_new, section)
+    _capped("gapsNotCompared", gaps_not_compared, section)
     section["betterIsNotProof"] = BETTER_IS_NOT_PROOF
     section["closedIsNotProof"] = CLOSED_IS_NOT_PROOF
+    section["checkedFalseMeans"] = CHECKED_FALSE
     section["notes"] = notes
     return section, {"guid": baseline_guid(prev.sha256), "rows": rows, "gaps": prev.gaps}
 
 
 def summary(
     *,
+    comparable: bool,
     worse: int,
     objectives_worse: int,
     bundle_worse: bool,
+    not_decided_now: int,
+    objectives_not_decided_now: int,
+    bundle_not_decided_now: bool,
     reappeared: int,
     new_not_contained: int,
+    gaps_new: int,
     not_compared: int,
+    gaps_not_compared: int,
+    unknown: int,
     better: int,
     closed: int,
-    unknown: int,
+    gone: int,
 ) -> dict[str, Any]:
-    """The comparison as counts, and ``regressed``: true when a workload, an objective or the bundle reads worse, a
-    path reappeared, a proven path cannot be shown to have been absent, or a new workload is not contained. Better,
-    closed and unknown never make it false: they are counted beside it and decide nothing."""
-    against = worse + objectives_worse + int(bundle_worse) + reappeared + new_not_contained + not_compared
+    """The comparison as counts and two booleans a CI reads together (rt29 H3):
+
+    - ``regressed``: something observed got worse -- a workload, an objective or the bundle reads worse or is no
+      longer decided, a path reappeared, a new workload is not contained, or the report has a reason to be
+      undetermined it did not have;
+    - ``checked``: the comparison could be made in full -- the two runs are comparable, every proven path could be
+      compared, every path gone could be read as closed or not, and every new gap compared.
+
+    ``regressed: false`` with ``checked: false`` is "could not tell", never "no regression". Better, closed and gone
+    are counted beside them and decide neither."""
+    regressed = worse + objectives_worse + int(bundle_worse) + not_decided_now + objectives_not_decided_now
+    regressed += int(bundle_not_decided_now) + reappeared + new_not_contained + gaps_new
     return {
-        "regressed": against > 0,
+        "regressed": regressed > 0,
+        "checked": comparable and not_compared + gaps_not_compared + unknown == 0,
+        "comparable": comparable,
         "worse": worse,
         "objectivesWorse": objectives_worse,
         "bundleWorse": bundle_worse,
+        "notDecidedNow": not_decided_now,
+        "objectivesNotDecidedNow": objectives_not_decided_now,
+        "bundleNotDecidedNow": bundle_not_decided_now,
         "reappeared": reappeared,
         "newNotContained": new_not_contained,
+        "gapsNew": gaps_new,
         "notCompared": not_compared,
+        "gapsNotCompared": gaps_not_compared,
+        "unknown": unknown,
         "better": better,
         "closed": closed,
-        "unknown": unknown,
+        "gone": gone,
     }
 
 
@@ -673,6 +836,22 @@ def baseline_guid(prev_sha256: str) -> str:
 # --- the text view -------------------------------------------------------------------------------------------------
 
 
+def _word(value: Any) -> str:
+    """true or false for a JSON boolean, and nothing else: 1 equals True in Python and is not a boolean."""
+    if value is True:
+        return "true"
+    return "false" if value is False else "unreadable"
+
+
+def headline(summary_: dict[str, Any]) -> str:
+    """``regressed`` and ``checked``, together, in the words every renderer leads with (rt29 H3)."""
+    regressed, checked = (_word(summary_.get("regressed")), _word(summary_.get("checked")))
+    out = f"regressed: {regressed}, checked: {checked}"
+    if checked != "true":
+        out += " (could not tell in full: not 'no regression')"
+    return out
+
+
 def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[str]:
     """The comparison as text: the first lines of the report when `--since` was given."""
     from kube_noob.blast_radius import flat
@@ -681,10 +860,10 @@ def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[s
         return []
     p, t, b = section["previous"], section["summary"], section["bundle"]
     head = (
-        f"since '{flat(p['file'])}' ({p['kind']}, its verdict {p['verdict']}): regressed: "
-        f"{'true' if t['regressed'] is True else 'false'}; {t['worse']} worse, {t['objectivesWorse']} objective(s) "
-        f"worse, {t['reappeared']} path(s) reappeared, {t['newNotContained']} new not contained, {t['notCompared']} "
-        f"not compared; the bundle was {b['was']} and is {b['now']}"
+        f"since '{flat(p['file'])}' ({p['kind']}, its verdict {p['verdict']}): {headline(t)}; {t['worse']} worse, "
+        f"{t['notDecidedNow']} no longer decided, {t['objectivesWorse']} objective(s) worse, {t['reappeared']} "
+        f"path(s) reappeared, {t['newNotContained']} new not contained, {t['gapsNew']} new gap(s), {t['gone']} gone, "
+        f"{t['notCompared']} not compared, {t['unknown']} unknown; the bundle was {b['was']} and is {b['now']}"
     )
     if exit_now is not None:
         head += f" (exit {exit_now})"
@@ -698,34 +877,62 @@ def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[s
             out.append(f"  and {more} more; --format json lists the first {LISTED}")
 
     some("worse", lambda w: f"WORSE: '{flat(w['workload'])}' was {w['was']}, now {w['now']}")
+    some("notDecidedNow", lambda w: f"NO LONGER DECIDED: '{flat(w['workload'])}' was {w['was']}, now {w['now']}")
     some(
         "objectivesWorse",
         lambda w: (
             f"objective worse: '{flat(w['workload'])}' {flat(w['objective'])} was {w['was'] or '-'}, now {w['now']}"
         ),
     )
+    some(
+        "objectivesNotDecidedNow",
+        lambda w: (
+            f"objective no longer decided: '{flat(w['workload'])}' {flat(w['objective'])} was {w['was']}, "
+            f"now {w['now']}"
+        ),
+    )
     some("pathsReappeared", lambda x: f"REAPPEARED: '{flat(x['workload'])}' {flat(x['objective'])}: {flat(x['path'])}")
     some("newNotContained", lambda w: f"NEW, not contained: '{flat(w['workload'])}' ({w['verdict']})")
+    some("gapsNew", lambda g: f"NEW GAP: ({flat(g['source'])}) {flat(g['why'])}")
     if t["notCompared"]:
         first = section["pathsNotCompared"][0]
         out.append(
             f"  paths not compared: {t['notCompared']} proven path(s) the previous file cannot show were absent "
             f"({flat(first['why'])})"
         )
+    some("gapsNotCompared", lambda g: f"gap not compared: ({flat(g['source'])}) {flat(g['why'])}")
+    some(
+        "pathsUnknown",
+        lambda x: f"unknown: '{flat(x['workload'])}' {flat(x['objective'])}: {flat(x['path'])}; {flat(x['why'])}",
+    )
     for why in section["notComparable"]:
         out.append(f"  NOT COMPARABLE: {flat(why)}")
     some("better", lambda w: f"better, not proof: '{flat(w['workload'])}' was {w['was']}, now {w['now']}")
     c = section["counts"]
     out.append(
-        f"  workloads: {c['worse']} worse, {c['better']} better, {c['same']} same, {c['new']} new, {c['gone']} gone; "
-        f"paths closed (not proof): {t['closed']}, not decided now: {t['unknown']}"
+        f"  workloads: {c['worse']} worse, {c['not-decided-now']} no longer decided, {c['better']} better, "
+        f"{c['same']} same, {c['new']} new, {c['gone']} gone; paths closed (not proof): {t['closed']}"
     )
     gone = [w for w in section["workloads"] if w["change"] == "gone"]
     if gone:
         names = ", ".join(f"'{flat(w['workload'])}'" for w in gone[:10])
         out.append(f"  gone: {names}" + (f" and {len(gone) - 10} more" if len(gone) > 10 else ""))
     out += [f"  note: {flat(n)}" for n in section["notes"]]
+    if t["checked"] is not True:
+        out.append(f"  note: {flat(section['checkedFalseMeans'])}")
     return out
 
 
-__all__ = ["MAX_BYTES", "Previous", "SinceError", "baseline_guid", "compare", "lines", "load", "owners", "summary"]
+__all__ = [
+    "MAX_BYTES",
+    "Previous",
+    "SinceError",
+    "baseline_guid",
+    "compare",
+    "headline",
+    "lines",
+    "load",
+    "owners",
+    "path_key",
+    "summary",
+]

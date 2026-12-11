@@ -1024,17 +1024,20 @@ def _receipt(check: object) -> str:
 
 def _since_words(section: object) -> str:
     """The comparison's headline sentence; an unreadable section is never read as nothing worse."""
+    from kube_noob.containment.since import headline
+
     t = _dict(section.get("summary")) if isinstance(section, dict) else {}
-    if t.get("regressed") not in (True, False):
-        # Only a stated true or false is read: anything else is never "not regressed".
+    if not isinstance(t.get("regressed"), bool) or not isinstance(t.get("checked"), bool):
+        # Only a stated true or false is read: anything else is never "not regressed" and never "checked".
         return "The comparison with the previous review is unreadable; read the JSON report, not this page"
     p = _dict(section.get("previous")) if isinstance(section, dict) else {}
-    said = "REGRESSED" if t["regressed"] is True else "not regressed"
     return (
         f"Since {_text(p.get('file'), 200)} ({_text(p.get('kind'), 20)}, its verdict {_text(p.get('verdict'), 20)}): "
-        f"{said}; {_text(t.get('worse'), 8)} worse, {_text(t.get('objectivesWorse'), 8)} objective(s) worse, "
-        f"{_text(t.get('reappeared'), 8)} path(s) reappeared, {_text(t.get('newNotContained'), 8)} new not "
-        f"contained, {_text(t.get('notCompared'), 8)} not compared"
+        f"{headline(t)}; {_text(t.get('worse'), 8)} worse, {_text(t.get('notDecidedNow'), 8)} no longer decided, "
+        f"{_text(t.get('objectivesWorse'), 8)} objective(s) worse, {_text(t.get('reappeared'), 8)} path(s) "
+        f"reappeared, {_text(t.get('newNotContained'), 8)} new not contained, {_text(t.get('gapsNew'), 8)} new "
+        f"gap(s), {_text(t.get('gone'), 8)} gone, {_text(t.get('notCompared'), 8)} not compared, "
+        f"{_text(t.get('unknown'), 8)} unknown"
     )
 
 
@@ -1044,7 +1047,12 @@ def _since(section: object) -> str:
         return ""
     words = _esc(_since_words(section))
     head = f'<section class="runtime"><h2>Since the previous review</h2><p class="lead"><b>{words}</b>.'
-    if not isinstance(section, dict) or _dict(section.get("summary")).get("regressed") not in (True, False):
+    t = _dict(section.get("summary")) if isinstance(section, dict) else {}
+    if (
+        not isinstance(section, dict)
+        or not isinstance(t.get("regressed"), bool)
+        or not isinstance(t.get("checked"), bool)
+    ):
         return head + "</p></section>"
     head += " The exit code is the assessment's: a comparison neither raises nor lowers it.</p>"
 
@@ -1059,6 +1067,16 @@ def _since(section: object) -> str:
         "worse",
         "Worse",
         lambda w: f"<b>{_t(w.get('workload'), 200)}</b> was {_t(w.get('was'), 20)}, now {_t(w.get('now'), 20)}",
+    )
+    body += block(
+        "notDecidedNow",
+        "No longer decided: proven not contained then, no verdict now",
+        lambda w: f"<b>{_t(w.get('workload'), 200)}</b> was {_t(w.get('was'), 20)}, now {_t(w.get('now'), 20)}",
+    )
+    body += block(
+        "gapsNew",
+        "New reasons the report is undetermined",
+        lambda g: f"({_t(g.get('source'), 40)}) {_t(g.get('why'), 300)}",
     )
     body += block(
         "objectivesWorse",

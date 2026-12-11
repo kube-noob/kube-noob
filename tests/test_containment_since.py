@@ -3,15 +3,18 @@
 The rules this file holds:
 
 - **The negative control is quiet**: the same inputs twice give nothing worse, nothing reappeared, nothing closed,
-  a comparable pair, `regressed: false`, and the assessment's exit code.
+  a comparable pair, `regressed: false`, `checked: true`, and the assessment's exit code.
 - **Each change is named**: worse, better, same, new and gone per workload, each objective's change, a proven path
   the previous report did not list (`pathsReappeared`), and a new workload that is not contained.
-- **A path is closed only on a decided objective with nothing unread**; one whose objective is undetermined now, or
-  in a run that could not read everything it was given, is `unknown`. Closed is never proof, and better is not either:
-  the exit code stays the assessment's.
-- **A Pod is counted under the owner G516 finds for it**, unless it reads worse than its owner.
-- **`since.summary` counts each change and says `regressed`**, and the exit code is always the assessment's: a
-  comparison neither raises nor lowers it. There is no `--fail-on-worse`.
+- **A path is closed only where this run reads it absent** (rt29 H2); one with no reading now (evidence that is not
+  given again, or saw nothing), an undetermined objective, a dropped stream or an unread input is `unknown`. Closed is
+  never proof, better is not either, and proven-then-undetermined-now is `not-decided-now`, never better (rt29 M3).
+- **A Pod is counted under the owner G516 finds for it** only when no objective reads worse than the owner's and every
+  path proven for it is proven for the owner (rt29 H1): an ownerReference is the Pod's own claim.
+- **`since.summary` says `regressed` and `checked`, read together** (rt29 H3): `regressed: false` with `checked:
+  false` is "could not tell". A new report-level gap is a regression (H4); a path a receipt cannot compare is not, it
+  makes the comparison unchecked (M1). The exit code is always the assessment's; there is no `--fail-on-worse`.
+- **The same path seen again later is the same path** (rt29 M2): the sighting's time and pod name are not its key.
 - **A previous file that is not one is refused** (exit 4), and one that is not there, or the wrong kind of path, is a
   usage error (exit 2).
 - **Every renderer says it**, and the SARIF `baselineState` values are the schema's.
@@ -81,8 +84,10 @@ class Run:
         p.write_text(yaml.safe_dump(body), encoding="utf-8")
         return ["-f", str(m), "--profile", str(p)]
 
-    def review(self, docs: list[Any], accepted: frozenset[str] = ALL, name: str = "previous.json") -> Path:
-        _code, out, err = _main(["posture", "contain", *self.files(docs, accepted), "--format", "json"])
+    def review(
+        self, docs: list[Any], accepted: frozenset[str] = ALL, name: str = "previous.json", extra: tuple[str, ...] = ()
+    ) -> Path:
+        _code, out, err = _main(["posture", "contain", *self.files(docs, accepted), "--format", "json", *extra])
         assert out, err
         path = self.root / name
         path.write_text(out, encoding="utf-8")
@@ -97,6 +102,32 @@ class Run:
         if fmt in {"json", "sarif"} and out:
             return code, json.loads(out), err
         return code, out, err
+
+
+def _summary(**said: Any) -> Doc:
+    """since.summary with nothing to say, and what ``said`` overrides."""
+    out: Doc = {
+        "regressed": False,
+        "checked": True,
+        "comparable": True,
+        "worse": 0,
+        "objectivesWorse": 0,
+        "bundleWorse": False,
+        "notDecidedNow": 0,
+        "objectivesNotDecidedNow": 0,
+        "bundleNotDecidedNow": False,
+        "reappeared": 0,
+        "newNotContained": 0,
+        "gapsNew": 0,
+        "notCompared": 0,
+        "gapsNotCompared": 0,
+        "unknown": 0,
+        "better": 0,
+        "closed": 0,
+        "gone": 0,
+    }
+    assert set(said) <= set(out), set(said) - set(out)
+    return {**out, **said}
 
 
 def _plain(run: Run, docs: list[Any], accepted: frozenset[str] = ALL) -> int:
@@ -120,24 +151,14 @@ def test_the_negative_control_the_same_inputs_twice_change_nothing(
     assert (code, report["exitCode"]) == (expected, expected) and "assessmentExitCode" not in report, err
     assert s["comparable"] is True and s["notComparable"] == []
     assert s["bundle"]["change"] == "same"
-    assert s["summary"] == {
-        "regressed": False,
-        "worse": 0,
-        "objectivesWorse": 0,
-        "bundleWorse": False,
-        "reappeared": 0,
-        "newNotContained": 0,
-        "notCompared": 0,
-        "better": 0,
-        "closed": 0,
-        "unknown": 0,
-    }
-    assert s["counts"] == {"worse": 0, "better": 0, "same": len(report["workloads"]), "new": 0, "gone": 0}
+    assert s["summary"] == _summary()
+    same = len(report["workloads"])
+    assert s["counts"] == {"worse": 0, "not-decided-now": 0, "better": 0, "same": same, "new": 0, "gone": 0}
     assert (s["workloads"], s["pathsReappeared"], s["pathsClosed"], s["pathsUnknown"]) == ([], [], [], [])
     # The report is the one --format json prints without --since: the edges kept to compare with are not in it.
     assert not [w for w in report["workloads"] if "edges" in w or "everyReason" in w]
     code, text, _ = run.since(previous, docs, fmt="text")
-    assert "regressed: false;" in text.splitlines()[0] and code == expected
+    assert "regressed: false, checked: true;" in text.splitlines()[0] and code == expected
 
 
 # -- each change ----------------------------------------------------------------------------------------------------
@@ -156,7 +177,7 @@ def test_each_change_is_named_per_workload_and_objective(tmp_path: Path) -> None
         OLD: ("contained", None, "gone"),
         NEW: (None, "not-contained", "new"),
     }
-    assert s["counts"] == {"worse": 1, "better": 1, "same": 1, "new": 1, "gone": 1}
+    assert s["counts"] == {"worse": 1, "not-decided-now": 0, "better": 1, "same": 1, "new": 1, "gone": 1}
     assert by[WEB]["objectives"]["RC-1"] == {"was": "contained", "now": "not-contained", "change": "worse"}
     assert by[BAD]["objectives"]["RC-1"]["change"] == "better"
     assert s["worse"] == [{"workload": WEB, "was": "contained", "now": "not-contained"}]
@@ -167,18 +188,18 @@ def test_each_change_is_named_per_workload_and_objective(tmp_path: Path) -> None
     assert {(p["workload"], p["objective"]) for p in s["pathsReappeared"]} == {(WEB, "RC-1"), (WEB, "RC-7")}
     assert s["better"] == [{"workload": BAD, "was": "not-contained", "now": "contained"}]
     assert since.BETTER_IS_NOT_PROOF in s["notes"] and since.RENAMED in s["notes"]
-    assert s["summary"] == {
-        "regressed": True,
-        "worse": 1,
-        "objectivesWorse": 2,
-        "bundleWorse": False,
-        "reappeared": 2,
-        "newNotContained": 1,
-        "notCompared": 0,
-        "better": 1,
-        "closed": 2,
-        "unknown": 0,
-    }
+    # BAD's privileged path is gone, and nothing this run reads says it is absent: unknown, so not checked.
+    assert s["summary"] == _summary(
+        regressed=True,
+        checked=False,
+        worse=1,
+        objectivesWorse=2,
+        reappeared=2,
+        newNotContained=1,
+        better=1,
+        unknown=2,
+        gone=1,
+    )
     assert code == 1 == _plain(run, now)
 
 
@@ -215,16 +236,25 @@ def test_a_path_reappeared_beside_another_on_an_objective_that_was_already_not_c
 # -- closed is not proof --------------------------------------------------------------------------------------------
 
 
-def test_a_path_gone_on_a_decided_objective_is_closed_and_not_proof(tmp_path: Path) -> None:
+def test_a_path_is_closed_only_where_this_run_reads_it_absent(tmp_path: Path) -> None:
+    """A NetworkPolicy added: each destination the network reader reads is read absent now, so those paths closed.
+    The RBAC path a Role removed is not read at all now: nothing says it is absent, so it is unknown (rt29 H2)."""
     run = Run(tmp_path)
-    previous = run.review([_dep("web", TOKEN), *BASE, *SECRETS])
+    open_egress = [d for d in BASE if d.get("kind") != "NetworkPolicy"]
+    previous = run.review([_dep(), *open_egress])
+    code, report, _ = run.since(previous, [_dep(), *BASE])
+    s = report["since"]
+    assert s["pathsClosed"] and {(p["objective"], p["relation"]) for p in s["pathsClosed"]} == {("RC-4", "reaches")}
+    assert s["pathsUnknown"] == [] and since.CLOSED_IS_NOT_PROOF in s["notes"]
+    # Closed is counted, and is neither a regression nor a gap in the check.
+    assert s["summary"] == _summary(closed=len(s["pathsClosed"]), better=1)
+    assert code == 0
+    previous = run.review([_dep("web", TOKEN), *BASE, *SECRETS], name="rbac.json")
     code, report, _ = run.since(previous, [_dep("web", TOKEN), *BASE])
     s = report["since"]
-    assert {(p["objective"], p["relation"]) for p in s["pathsClosed"]} == {("RC-2", "can"), ("RC-3", "can")}
-    assert s["pathsUnknown"] == [] and since.CLOSED_IS_NOT_PROOF in s["notes"]
-    # Closed is counted, and is not a regression.
-    assert (s["summary"]["closed"], s["summary"]["regressed"]) == (2, False)
-    assert code == 0
+    assert s["pathsClosed"] == [] and {p["objective"] for p in s["pathsUnknown"]} == {"RC-2", "RC-3"}
+    assert {"nothing read now says the path is absent" in p["why"] for p in s["pathsUnknown"]} == {True}
+    assert (s["summary"]["regressed"], s["summary"]["checked"], s["summary"]["unknown"]) == (False, False, 2)
 
 
 def test_a_path_read_absent_on_an_assumption_nobody_accepted_is_unknown_beside_a_proven_one() -> None:
@@ -255,8 +285,14 @@ def test_a_path_read_absent_on_an_assumption_nobody_accepted_is_unknown_beside_a
         objectives={WEB: objectives},
         paths={
             WEB: {
-                ("RC-1", f"workload:{WEB} escapes-to-node node:a"),
-                ("RC-1", f"workload:{WEB} escapes-to-node node:b"),
+                (
+                    "RC-1",
+                    since.path_key(f"workload:{WEB} escapes-to-node node:a"),
+                ): f"workload:{WEB} escapes-to-node node:a",
+                (
+                    "RC-1",
+                    since.path_key(f"workload:{WEB} escapes-to-node node:b"),
+                ): f"workload:{WEB} escapes-to-node node:b",
             }
         },
         profile=report["profile"],
@@ -292,7 +328,7 @@ def test_a_path_gone_where_evidence_is_missing_is_unknown_not_closed(tmp_path: P
     assert code == 5
 
 
-def test_better_is_never_proof_and_the_exit_stays_the_assessments(tmp_path: Path) -> None:
+def test_better_is_never_proof_and_no_longer_decided_is_not_better(tmp_path: Path) -> None:
     run = Run(tmp_path)
     previous = run.review([_dep(container=PRIVILEGED), *BASE])
     # Better, and contained: exit 0 is the assessment's own.
@@ -300,11 +336,21 @@ def test_better_is_never_proof_and_the_exit_stays_the_assessments(tmp_path: Path
     s = report["since"]
     assert s["better"] and s["bundle"]["change"] == "better" and since.BETTER_IS_NOT_PROOF in s["notes"]
     assert (code, s["summary"]["better"], s["summary"]["regressed"]) == (0, 1, False)
-    # Better, from a proven path to undetermined: listed, and the exit is the undetermined assessment's 5.
+    # From a proven path to no verdict: not better, a regression of its own (rt29 M3), and exit 5, the assessment's.
     code, report, _ = run.since(previous, [_dep(), *BASE], accepted=frozenset())
     s = report["since"]
-    assert s["better"] == [{"workload": WEB, "was": "not-contained", "now": "undetermined"}]
-    assert s["bundle"] == {"was": "not-contained", "now": "undetermined", "change": "better"}
+    assert s["better"] == [] and s["notDecidedNow"] == [
+        {"workload": WEB, "was": "not-contained", "now": "undetermined"}
+    ]
+    assert s["bundle"] == {"was": "not-contained", "now": "undetermined", "change": "not-decided-now"}
+    assert (s["summary"]["notDecidedNow"], s["summary"]["bundleNotDecidedNow"], s["summary"]["regressed"]) == (
+        1,
+        True,
+        True,
+    )
+    assert {o["objective"] for o in s["objectivesNotDecidedNow"]} == {"RC-1", "RC-7"} - {
+        o for o, st in report["workloads"][0]["objectives"].items() if st in since.DECIDED
+    }
     assert code == 5 == _plain(run, [_dep(), *BASE], frozenset())
 
 
@@ -367,7 +413,8 @@ def test_a_contained_run_that_regressed_still_exits_0_and_says_regressed(
     assert (summary["regressed"], summary["reappeared"], summary["objectivesWorse"]) == (True, 1, 1)
     code, text, _ = run.since(previous, [_dep(), *BASE], fmt="text")
     first = text.splitlines()[0]
-    assert code == 0 and first.startswith("since '") and "regressed: true;" in first and "(exit 0)" in first
+    assert first.startswith("since '") and "regressed: true, checked: true;" in first
+    assert code == 0 and "(exit 0)" in first
 
 
 # -- a Pod and its owner (G516) -------------------------------------------------------------------------------------
@@ -405,6 +452,170 @@ def test_a_pod_of_a_rollout_is_counted_under_its_owner_and_a_worse_pod_is_not_hi
     # A bare Pod has no owner, and is new.
     _code, report, _ = run.since(previous, [_dep(), _pod("web-zzz", None, PRIVILEGED), *BASE])
     assert [w["workload"] for w in report["since"]["newNotContained"]] == [f"Pod/{NS}/web-zzz"]
+
+
+def test_a_pod_with_a_path_its_owner_does_not_have_is_new_and_not_contained(tmp_path: Path) -> None:
+    """rt29 H1 T1: the owner and the Pod both read not contained, and the Pod's token reads Secrets the owner's
+    template does not mount: the Pod is not a rollout of its owner, whatever its ownerReference says."""
+    run = Run(tmp_path)
+    bad = _dep(container=PRIVILEGED)
+    previous = run.review([bad, _pod("web-1-a", ("ReplicaSet", "web-1"), PRIVILEGED), *BASE, *SECRETS])
+    pod = _pod("web-2-b", ("ReplicaSet", "web-2"), PRIVILEGED)
+    pod["spec"]["automountServiceAccountToken"] = True
+    code, report, _ = run.since(previous, [bad, pod, *BASE, *SECRETS])
+    s = report["since"]
+    (fresh,) = s["newNotContained"]
+    assert fresh["workload"] == f"Pod/{NS}/web-2-b" and s["summary"]["regressed"] is True
+    entry = next(w for w in s["workloads"] if w["workload"] == fresh["workload"])
+    assert entry["owner"] == WEB and "countedUnder" not in entry
+    assert code == 1
+
+
+def test_a_pod_with_another_path_on_objectives_its_owner_also_fails_is_new(tmp_path: Path) -> None:
+    """rt29 H1: every objective of the Pod reads as its owner's (both privileged), and the Pod also shares the
+    node's PID namespace. No objective is worse; a path is new, so the Pod is not counted under its owner."""
+    run = Run(tmp_path)
+    bad = _dep(container=PRIVILEGED)
+    previous = run.review([bad, _pod("web-1-a", ("ReplicaSet", "web-1"), PRIVILEGED), *BASE])
+    pod = _pod("web-2-b", ("ReplicaSet", "web-2"), PRIVILEGED)
+    pod["spec"]["hostPID"] = True
+    _code, report, _ = run.since(previous, [bad, pod, *BASE])
+    s = report["since"]
+    ours = {w["workload"]: w for w in report["workloads"]}
+    assert ours[f"Pod/{NS}/web-2-b"]["objectives"] == ours[WEB]["objectives"]
+    assert [w["workload"] for w in s["newNotContained"]] == [f"Pod/{NS}/web-2-b"]
+    assert [p for p in s["newNotContained"][0]["paths"] if "hostPID" in p]
+
+
+def test_a_pod_that_claims_an_owner_it_does_not_match_is_not_hidden_behind_it(tmp_path: Path) -> None:
+    """rt29 H1 T1b: an unrelated privileged, host-network Pod whose ownerReference names the not-contained owner's
+    ReplicaSet. Its RC-4 reads worse than the owner's, so it is new, and SARIF and the summary say so together."""
+    run = Run(tmp_path)
+    bad = _dep(container=PRIVILEGED)
+    previous = run.review([bad, _dep("other"), *BASE])
+    evil = _pod("evil", ("ReplicaSet", "web-xx"), PRIVILEGED)
+    evil["spec"]["hostNetwork"] = True
+    now = [bad, _dep("other"), evil, *BASE]
+    _code, report, _ = run.since(previous, now)
+    s = report["since"]
+    assert [w["workload"] for w in s["newNotContained"]] == [f"Pod/{NS}/evil"] and s["summary"]["regressed"] is True
+    _code, sarif, _ = run.since(previous, now, fmt="sarif")
+    jsonschema.validate(sarif, SARIF_SCHEMA)
+    results = sarif["runs"][0]["results"]
+    new_pods = {r["properties"]["workload"] for r in results if r.get("baselineState") == "new"}
+    assert new_pods == {f"Pod/{NS}/evil"}
+
+
+def test_sarif_and_the_summary_agree_on_a_rollout_pod_counted_under_its_owner(tmp_path: Path) -> None:
+    """Counted under its owner, a rollout Pod's results are as new as its owner's -- not `new` beside regressed
+    false (rt29 H1, SARIF/summary parity)."""
+    run = Run(tmp_path)
+    bad = _dep(container=PRIVILEGED)
+    previous = run.review([bad, _pod("web-1-a", ("ReplicaSet", "web-1"), PRIVILEGED), *BASE])
+    now = [bad, _pod("web-2-b", ("ReplicaSet", "web-2"), PRIVILEGED), *BASE]
+    _code, report, _ = run.since(previous, now)
+    assert report["since"]["newNotContained"] == [] and report["since"]["summary"]["regressed"] is False
+    _code, sarif, _ = run.since(previous, now, fmt="sarif")
+    results = sarif["runs"][0]["results"]
+    pod_states = {r.get("baselineState") for r in results if r["properties"]["workload"] == f"Pod/{NS}/web-2-b"}
+    owner_states = {r.get("baselineState") for r in results if r["properties"]["workload"] == WEB}
+    assert pod_states == owner_states == {"unchanged"}
+    pods = [r for r in results if r["properties"]["workload"].startswith("Pod/")]
+    assert pods and {r["properties"]["since"].get("countedUnder") for r in pods} == {WEB}
+
+
+# -- evidence ------------------------------------------------------------------------------------------------------
+
+
+def _flows(path: Path, *flows: Doc) -> str:
+    path.write_text("".join(json.dumps(f) + "\n" for f in flows), encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.parametrize("now_given", ["dropped", "empty"])
+def test_a_path_only_evidence_showed_is_unknown_when_the_evidence_is_not_there_now(
+    tmp_path: Path, now_given: str
+) -> None:
+    """rt29 H2 T8, T9c: a flow Hubble saw made RC-4 not contained. With the sensor file dropped, or empty, nothing
+    reads the path absent: it is unknown, never closed, and the comparison is not checked."""
+    from tests.test_containment_sensors import _flow
+
+    run = Run(tmp_path)
+    docs = [_dep(), *BASE]
+    previous = run.review(docs, extra=("--sensor-events", _flows(tmp_path / "f1.json", _flow())))
+    extra = () if now_given == "dropped" else ("--sensor-events", _flows(tmp_path / "f0.json"))
+    _code, report, _ = run.since(previous, docs, *extra)
+    s = report["since"]
+    assert s["pathsClosed"] == [] and [p["objective"] for p in s["pathsUnknown"]] == ["RC-4"]
+    why = s["pathsUnknown"][0]["why"]
+    assert ("sensor-events" in why) if now_given == "dropped" else ("nothing read now says" in why)
+    assert (s["summary"]["closed"], s["summary"]["checked"]) == (0, False)
+
+
+def test_the_same_flow_seen_a_day_later_is_the_same_path(tmp_path: Path) -> None:
+    """rt29 M2 T9: the sighting's time and pod are not the path."""
+    from tests.test_containment_sensors import _flow
+
+    run = Run(tmp_path)
+    docs = [_dep(), *BASE]
+    first = _flow()
+    later = json.loads(json.dumps(first).replace("2026-12-08T11:00:00", "2026-12-09T11:00:00"))
+    later["flow"]["source"]["pod_name"] = "web-5d8f-zzzzz"
+    previous = run.review(docs, extra=("--sensor-events", _flows(tmp_path / "f1.json", first)))
+    _code, report, _ = run.since(previous, docs, "--sensor-events", _flows(tmp_path / "f2.json", later))
+    s = report["since"]
+    assert (s["pathsReappeared"], s["pathsClosed"], s["pathsUnknown"]) == ([], [], [])
+    assert s["summary"] == _summary()
+    assert since.path_key("x (Hubble, 2026-12-08T11:00:00Z) from pod web-a1") == "x (Hubble, <time>) from pod <pod>"
+
+
+def test_a_new_reason_to_be_undetermined_is_a_regression_on_a_not_contained_bundle(tmp_path: Path) -> None:
+    """rt29 H4 T5: the bundle was and is not contained, and a document now goes unread: that gap is new."""
+    run = Run(tmp_path)
+    docs = [_dep("web", TOKEN), _dep("ok"), *BASE, *SECRETS]
+    unread = [*docs, "a line of text where a manifest should be"]
+    previous = run.review(docs)
+    _code, report, _ = run.since(previous, unread)
+    s = report["since"]
+    (gap,) = s["gapsNew"]
+    assert gap["source"] == "input" and gap["kind"] == "input-refused"
+    assert (s["summary"]["gapsNew"], s["summary"]["regressed"]) == (1, True)
+    _code, text, _ = run.since(previous, unread, fmt="text")
+    assert "1 new gap(s)" in text.splitlines()[0] and "NEW GAP: (input)" in text
+    # The same gap twice is not new.
+    again = run.review(unread, name="again.json")
+    code, report, _ = run.since(again, unread)
+    assert report["since"]["summary"]["gapsNew"] == 0 and code == 1
+
+
+def test_gone_is_counted_and_said_and_is_not_a_regression(tmp_path: Path) -> None:
+    """rt29 M4: a workload removed is visible in every headline."""
+    run = Run(tmp_path)
+    previous = run.review([_dep(), _dep("old", container=PRIVILEGED), *BASE])
+    code, report, _ = run.since(previous, [_dep(), *BASE])
+    assert report["since"]["summary"] == _summary(gone=1) and code == 0
+    _code, text, _ = run.since(previous, [_dep(), *BASE], fmt="text")
+    assert "1 gone" in text.splitlines()[0]
+    _code, page, _ = run.since(previous, [_dep(), *BASE], fmt="html")
+    assert "1 gone" in page[page.index('<header class="placard') : page.index("</header>")]
+
+
+def test_checked_false_is_said_as_could_not_tell_in_every_headline(tmp_path: Path) -> None:
+    run = Run(tmp_path)
+    docs = [_dep(container=PRIVILEGED), *BASE]
+    receipt = tmp_path / "receipt.json"
+    _main(["posture", "contain", *run.files(docs), "--receipt", str(receipt), "--format", "json"])
+    _code, text, _ = run.since(receipt, docs, fmt="text")
+    assert "regressed: false, checked: false (could not tell in full" in text.splitlines()[0]
+    assert since.CHECKED_FALSE in text
+    _code, page, _ = run.since(receipt, docs, fmt="html")
+    placard = page[page.index('<header class="placard') : page.index("</header>")]
+    assert "regressed: false, checked: false (could not tell in full" in placard
+    _code, sarif, _ = run.since(receipt, docs, fmt="sarif")
+    said = sarif["runs"][0]["invocations"][0]["properties"]["sinceSummary"]
+    assert (said["regressed"], said["checked"]) == (False, False)
+    # Only a JSON boolean is read: 1 equals True in Python and is not one.
+    assert since.headline({"regressed": 1, "checked": 1}).startswith("regressed: unreadable, checked: unreadable")
 
 
 # -- comparability --------------------------------------------------------------------------------------------------
@@ -457,8 +668,25 @@ def test_a_receipt_or_attestation_gives_verdicts_and_says_paths_were_not_compare
     assert {p["objective"] for p in s["pathsNotCompared"]} == {"RC-1", "RC-7"}
     assert {p["why"] for p in s["pathsNotCompared"]} == {since.VERDICTS_ONLY}
     assert {p["objective"] for p in s["pathsReappeared"]} == {"RC-2", "RC-3"}
-    assert (s["summary"]["notCompared"], s["summary"]["reappeared"], s["summary"]["regressed"]) == (2, 2, True)
+    # The reappeared paths are a regression; the paths a receipt cannot compare are not, they leave it unchecked.
+    summary = s["summary"]
+    assert (summary["notCompared"], summary["reappeared"], summary["regressed"], summary["checked"]) == (
+        2,
+        2,
+        True,
+        False,
+    )
     assert code == 1
+
+
+def test_a_receipt_baseline_of_the_same_review_is_not_a_regression_and_is_not_checked(tmp_path: Path) -> None:
+    """rt29 M1: a receipt with any not-contained workload made `regressed` permanently true."""
+    run = Run(tmp_path)
+    docs = [_dep(container=PRIVILEGED), *BASE]
+    target = tmp_path / "receipt.json"
+    _main(["posture", "contain", *run.files(docs), "--receipt", str(target), "--format", "json"])
+    code, report, _ = run.since(target, docs)
+    assert report["since"]["summary"] == _summary(checked=False, notCompared=2) and code == 1
 
 
 def test_a_report_that_withheld_a_workloads_reasons_cannot_show_its_paths_were_absent(tmp_path: Path) -> None:
@@ -477,11 +705,17 @@ def test_a_report_that_withheld_a_workloads_reasons_cannot_show_its_paths_were_a
     (unsure,) = s["pathsNotCompared"]
     assert unsure["objective"] == "RC-7" and "withheld 1 reason(s)" in unsure["why"]
     assert s["pathsReappeared"] == [] and code == 1
-    # Not shown absent is not shown fine: it alone makes the comparison regressed.
-    assert (s["summary"]["notCompared"], s["summary"]["worse"], s["summary"]["regressed"]) == (1, 0, True)
+    # Not shown absent is not shown fine, and not shown worse: the comparison is unchecked, not regressed.
+    assert s["summary"] == _summary(checked=False, notCompared=1)
 
 
 # -- refusals -------------------------------------------------------------------------------------------------------
+
+
+def _edit(text: str, change: Any) -> str:
+    doc = json.loads(text)
+    change(doc)
+    return json.dumps(doc)
 
 
 def _refused(run: Run, previous: Path, says: str, expected: int = 4) -> None:
@@ -505,6 +739,12 @@ def _refused(run: Run, previous: Path, says: str, expected: int = 4) -> None:
         (lambda t: t.replace('"verdict": "not-contained"', '"verdict": "contained"', 1), "is not consistent"),
         (lambda t: t.replace('"verdict": "not-contained"', '"verdict": "fine"', 1), "not a state this kube-noob reads"),
         (lambda t: t + "{}", "not JSON, or not all of it"),
+        # rt29 L1, L2: a section of the wrong type is refused, never a crash and never read as evidence given.
+        (lambda t: _edit(t, lambda d: d["input"].__setitem__("refused", 7)), "input.refused is not a list"),
+        (lambda t: _edit(t, lambda d: d.__setitem__("sensors", {"reasons": 9})), "sensors.reasons is not a list"),
+        (lambda t: _edit(t, lambda d: d["profile"].__setitem__("boundary", 5)), "profile.boundary is not a list"),
+        (lambda t: _edit(t, lambda d: d.__setitem__("runtime", 5)), "runtime section is neither null nor a mapping"),
+        (lambda t: _edit(t, lambda d: d.__setitem__("input", "x")), "input section is not a mapping"),
     ],
 )
 def test_a_previous_file_that_is_not_a_report_is_refused(tmp_path: Path, damage: Any, says: str) -> None:
@@ -576,12 +816,12 @@ def test_every_renderer_says_what_got_worse(tmp_path: Path) -> None:
     code, text, _ = run.since(previous, now, fmt="text")
     codes["text"] = code
     first = text.splitlines()[0]
-    assert "regressed: true;" in first and "1 worse" in first and "1 new not contained" in first
+    assert "regressed: true, checked: true;" in first and "1 worse" in first and "1 new not contained" in first
     assert f"WORSE: '{WEB}'" in text and f"NEW, not contained: '{NEW}'" in text and "REAPPEARED:" in text
     code, page, _ = run.since(previous, now, fmt="html")
     codes["html"] = code
     placard = page[page.index('<header class="placard') : page.index("</header>")]
-    assert "REGRESSED; 1 worse" in placard and "Since the previous review" in page
+    assert "regressed: true, checked: true; 1 worse" in placard and "Since the previous review" in page
     assert WEB in page and NEW in page and "Paths that reappeared" in page
     code, sarif, _ = run.since(previous, now, fmt="sarif")
     codes["sarif"] = code
