@@ -140,9 +140,16 @@ def assess_documents(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    withhold: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away."""
+    # The one place an accepted assumption is set aside: ``withhold`` names those the input itself cannot support
+    # (a namespace-scoped collection and rbac-input-complete, rt22 H3), with the reason the report states. Every edge
+    # resting on one is then undetermined, as if nobody had accepted it.
+    withheld = [{"assumption": k, "reason": v} for k, v in sorted((withhold or {}).items()) if k in prof.accepted]
+    if withheld:
+        prof = dataclasses.replace(prof, accepted=prof.accepted - {w["assumption"] for w in withheld})
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
@@ -265,6 +272,7 @@ def assess_documents(
         "profile": {
             "name": prof.name,
             "accepted": sorted(prof.accepted),
+            "withheld": withheld,
             "boundary": list(prof.boundary),
             # An entry no edge rests on closed nothing: a misspelling must not read as an acceptance.
             "boundaryUnused": [b for b in prof.boundary if f"{peers.BOUNDARY}{b}" not in rested],
@@ -476,6 +484,7 @@ def assess_text(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    withhold: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -493,6 +502,7 @@ def assess_text(
         clusters=clusters,
         keep_edges=keep_edges,
         evidence=evidence,
+        withhold=withhold,
     )
 
 
@@ -733,6 +743,8 @@ def render_text(report: dict[str, Any]) -> list[str]:
         f"containment: {report['verdict']} (exit {report['exitCode']}) for {report['input']['workloads']} workload(s)",
         "accepted assumptions: " + (", ".join(report["profile"]["accepted"]) or "none"),
     ]
+    for w in report["profile"].get("withheld", []):
+        lines.append(f"accepted and set aside: {flat(w['assumption'])}: {flat(w['reason'])}")
     if report["profile"]["boundary"]:
         lines.append("declared inside the boundary: " + ", ".join(flat(b) for b in report["profile"]["boundary"]))
     for entry in report["profile"]["boundaryUnused"]:

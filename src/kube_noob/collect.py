@@ -21,8 +21,11 @@ a cluster or a cloud; running the script is the operator's decision, made in the
 
 from __future__ import annotations
 
+import json
+import posixpath
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from kube_noob.errors import ConfigError
@@ -38,9 +41,11 @@ VERBS = (
     "kubectl get",
     "kubectl logs",
     "kubectl api-resources",
+    "kubectl config current-context",
     "oc get",
     "oc logs",
     "oc api-resources",
+    "oc config current-context",
     "oc adm node-logs",
     "hubble observe",
     "aws logs filter-log-events",
@@ -63,6 +68,11 @@ _CLUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 _WORKSPACE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 _PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 _OUT = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}\Z")
+_CLUSTER_ID = re.compile(
+    r"^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/"
+    r"Microsoft\.ContainerService/managedClusters/([A-Za-z0-9][A-Za-z0-9_-]{0,62})\Z",
+    re.IGNORECASE,
+)
 
 INVENTORY = "kube_noob.attack_paths.Inventory (the workloads and identities every containment reader walks)"
 IDENTITY = "kube_noob.containment.identity"
@@ -85,6 +95,9 @@ class Manifest:
     builtin: bool = True
     platforms: tuple[str, ...] = PLATFORMS
     note: str = ""
+    #: Collected from every namespace whatever --namespace says: a RoleBinding in another namespace can grant the
+    #: reviewed ServiceAccounts a right, and leaving it out reads as their having none (rt22 H3).
+    everywhere: bool = False
 
 
 #: Every kind the containment readers consume, in the order the script gets them. `tests/test_collect.py` holds this
@@ -114,8 +127,8 @@ MANIFESTS: tuple[Manifest, ...] = (
         note="no reader walks its template, so one in the export leaves its workload undetermined, as it should",
     ),
     Manifest("serviceaccounts", "ServiceAccount", IDENTITY, True),
-    Manifest("roles.rbac.authorization.k8s.io", "Role", IDENTITY, True),
-    Manifest("rolebindings.rbac.authorization.k8s.io", "RoleBinding", IDENTITY, True),
+    Manifest("roles.rbac.authorization.k8s.io", "Role", IDENTITY, True, everywhere=True),
+    Manifest("rolebindings.rbac.authorization.k8s.io", "RoleBinding", IDENTITY, True, everywhere=True),
     Manifest("clusterroles.rbac.authorization.k8s.io", "ClusterRole", IDENTITY, False),
     Manifest("clusterrolebindings.rbac.authorization.k8s.io", "ClusterRoleBinding", IDENTITY, False),
     Manifest(
@@ -202,11 +215,14 @@ NOT_COLLECTED_KINDS: dict[str, str] = {
 # Secret field selector `type`: https://v1-36.docs.kubernetes.io/docs/concepts/overview/working-with-objects/field-selectors/
 # kubectl api-resources -o name: https://man.archlinux.org/man/extra/kubectl/kubectl-api-resources.1.en
 _NAMES_ONLY_TEMPLATE = (
-    '{{range .items}}---{{"\\n"}}apiVersion: v1{{"\\n"}}kind: Secret{{"\\n"}}type: "{{.type}}"{{"\\n"}}metadata:'
-    '{{"\\n"}}  name: "{{.metadata.name}}"{{"\\n"}}  namespace: "{{.metadata.namespace}}"{{"\\n"}}  annotations:'
-    '{{"\\n"}}    kubernetes.io/service-account.name: "{{with .metadata.annotations}}'
-    '{{with index . "kubernetes.io/service-account.name"}}{{.}}{{end}}{{end}}"{{"\\n"}}{{end}}'
+    '{{range .items}}---{{"\\n"}}apiVersion: v1{{"\\n"}}kind: Secret{{"\\n"}}type: {{printf "%q" .type}}{{"\\n"}}'
+    'metadata:{{"\\n"}}  name: {{printf "%q" .metadata.name}}{{"\\n"}}  namespace: {{printf "%q" .metadata.namespace}}'
+    '{{"\\n"}}  annotations:{{"\\n"}}    kubernetes.io/service-account.name: {{with .metadata.annotations}}'
+    '{{with index . "kubernetes.io/service-account.name"}}{{printf "%q" .}}{{else}}""{{end}}{{else}}""{{end}}'
+    '{{"\\n"}}{{end}}'
 )
+#: Every value the template writes is a Go-quoted string (printf "%q"), which YAML reads as the same double-quoted
+#: string: an annotation holding a quote, a newline or a colon cannot break the document or forge a key (rt22 L1).
 # Falco: https://github.com/falcosecurity/charts/blob/master/charts/falco/README.md (`falco.json_output`, default
 #   false; `kubectl logs -n falco <pod>`); app.kubernetes.io/name=falco is the chart's standard name label.
 # Tetragon: https://tetragon.cilium.io/docs/concepts/_print/
@@ -233,12 +249,22 @@ _NAMES_ONLY_TEMPLATE = (
 #   (--audit-log-path=/var/log/kubernetes/audit/audit.log, --audit-policy-file=/etc/kubernetes/audit-policy.yaml).
 
 
+#: The assumption a namespace-scoped collection cannot support, whoever accepts it (rt22 H3).
+RBAC_COMPLETE = "rbac-input-complete"
 #: The values each platform's commands carry.
 _NEEDS: dict[str, tuple[str, ...]] = {
     "eks": ("cluster",),
-    "aks": ("cluster", "workspace"),
+    "aks": ("cluster_id", "workspace"),
     "gke": ("cluster", "project"),
 }
+_FLAGS = {"cluster": "--cluster-name", "cluster_id": "--cluster-id", "workspace": "--workspace", "project": "--project"}
+#: The most records one Log Analytics query returns (Azure Monitor service limits, Query API), and about the most
+#: data: https://learn.microsoft.com/azure/azure-monitor/service-limits.
+AKS_MAX_ROWS = 500_000
+#: The run's own marker files, beside manifests/ and evidence/: what was collected, and that the script finished.
+MARKER = "kube-noob-collect.json"
+DONE = "kube-noob-collect.done"
+PART = ".part"
 
 
 def since_seconds(value: str) -> int:
@@ -266,6 +292,7 @@ class _Plan:
     seconds: int
     namespaces: tuple[str, ...]
     cluster: str
+    cluster_id: str
     workspace: str
     project: str
     steps: list[dict[str, Any]]
@@ -284,7 +311,7 @@ def _manifest_steps(p: _Plan) -> None:
         scopes: list[tuple[str, str]]
         if m.resource == "endpointslices.discovery.k8s.io":
             scopes = [("-n default -l kubernetes.io/service-name=kubernetes", "")]
-        elif m.namespaced and p.namespaces:
+        elif m.namespaced and p.namespaces and not m.everywhere:
             scopes = [(f"-n {_q(ns)}", f".{ns}") for ns in p.namespaces]
         else:
             scopes = [("-A" if m.namespaced else "", "")]
@@ -307,6 +334,8 @@ def _manifest_steps(p: _Plan) -> None:
                 "inScript": True,
             }
             notes = [m.note] if m.note else []
+            if m.everywhere and p.namespaces:
+                notes.append("from every namespace whatever --namespace says: a binding elsewhere can grant these")
             if not m.builtin:
                 notes.append("only when the cluster serves this kind; one it serves and refuses stops the script")
             if notes:
@@ -331,53 +360,93 @@ def _manifest_steps(p: _Plan) -> None:
     p.script.append(
         f'for r in $(grep -E \'[.]({groups})$\' "$OUT/api-resources"); do {command} > "$OUT/manifests/$r.yaml"; done'
     )
+    # posture contain refuses more than MAX_DOCUMENTS objects: say so here, before anything else is collected, and
+    # count as the reader does -- every item of a list, and an empty list as one record (rt22 M6).
+    from kube_noob.yamlio import MAX_DOCUMENTS
+
+    p.script.append(
+        'N=0; for f in "$OUT"/manifests/*.yaml; do if [ -s "$f" ]; then '
+        "c=$(grep -c -e '^- apiVersion:' -e '^---$' \"$f\" || true); "
+        '[ "$c" -gt 0 ] || c=1; N="$((N + c))"; fi; done'
+    )
+    p.script.append(
+        f'if [ "$N" -gt {MAX_DOCUMENTS} ]; then echo "kube-noob collect: the manifests hold $N objects and posture '
+        f"contain reads at most {MAX_DOCUMENTS}; give --namespace for the namespaces under review (Roles, "
+        'RoleBindings and cluster-wide kinds are collected whole whatever it says)" >&2; exit 1; fi'
+    )
 
 
-def _sensor(p: _Plan, name: str, command: str, verb: str, note: str, *, split: bool) -> None:
-    """An optional sensor step: what it writes goes to raw/, and only lines a reader reads go to evidence/."""
-    target = f"{name}.jsonl"
+def _optional(p: _Plan, name: str, command: str, *, split: bool = False, jq: str = "") -> None:
+    """One line for an optional source: what it writes goes to raw/; only lines a reader reads reach evidence/, and
+    what a command that failed wrote is moved to raw/<name>.failed and never kept (rt22 M1)."""
+    if split:
+        raw, target = f"{name}.log", f"{name}.jsonl"
+        then = f'grep \'^{{\' "$OUT/raw/{raw}" > "$OUT/raw/{target}" || true; keep {target} || true'
+    elif jq:
+        raw, target = f"{name}.json", f"{name}.jsonl"
+        then = (
+            f'if jq -c {_q(jq)} "$OUT/raw/{raw}" > "$OUT/raw/{target}"; then keep {target} || true; '
+            f"else failed {target}; fi"
+        )
+    else:
+        raw = target = f"{name}.jsonl"
+        then = f"keep {target} || true"
+    p.script.append(f'if {command} > "$OUT/raw/{raw}"; then {then}; else failed {raw}; fi')
+
+
+def _sensor(p: _Plan, name: str, command: str, verb: str, note: str, *, split: bool = False, jq: str = "") -> None:
     p.steps.append(
         {
             "kind": "sensor-events",
             "command": command,
             "verb": verb,
-            "writes": f"evidence/{target}",
+            "writes": f"evidence/{name}.jsonl",
             "readsBy": "posture contain --evidence: kube_noob.containment.sensors",
             "required": False,
             "inScript": True,
             "note": note,
         }
     )
-    if split:
-        p.script.append(
-            f'{command} > "$OUT/raw/{name}.log" || echo "kube-noob collect: {name} could not be read; skipped" >&2'
-        )
-        p.script.append(f'grep \'^{{\' "$OUT/raw/{name}.log" > "$OUT/raw/{target}" || true')
-    else:
-        p.script.append(f'{command} > "$OUT/raw/{target}" || echo "kube-noob collect: {name} could not be read" >&2')
-    p.script.append(f"keep {target} || true")
+    _optional(p, name, command, split=split, jq=jq)
+
+
+_KUBELET_LOGS = (
+    "kubectl logs returns what the kubelet keeps for each container (its current log file, 10Mi by default): an "
+    "older line has rotated out and is not read, so the window can be shorter than --since"
+)
 
 
 def _sensors(p: _Plan) -> None:
     k = _cli(p.platform)
     since = f"--since={p.seconds}s"
-    _sensor(
-        p,
-        "falco",
-        f"{k} logs -n falco -l app.kubernetes.io/name=falco -c falco --tail=-1 {since}",
-        f"{k} logs",
-        "needs json_output on (the chart's falco.json_output); Falco's own log lines, which are not JSON, stay in "
-        "raw/falco.log and are not read",
-        split=True,
-    )
-    _sensor(
-        p,
-        "tetragon",
-        f"{k} logs -n kube-system -l app.kubernetes.io/name=tetragon -c export-stdout --tail=-1 {since}",
-        f"{k} logs",
-        "the export-stdout container prints Tetragon's export file; a line that is not JSON stays in raw/tetragon.log",
-        split=True,
-    )
+    for name, ns, label, container, what in (
+        (
+            "falco",
+            "falco",
+            "falco",
+            "falco",
+            "needs json_output on (the chart's falco.json_output); Falco's own "
+            "log lines, which are not JSON, stay in raw/ and are not read",
+        ),
+        (
+            "tetragon",
+            "kube-system",
+            "tetragon",
+            "export-stdout",
+            "the export-stdout container prints Tetragon's export file; a line that is not JSON stays in raw/",
+        ),
+    ):
+        base = f"{k} logs -n {ns} -l app.kubernetes.io/name={label} -c {container} --tail=-1 {since}"
+        _sensor(p, name, base, f"{k} logs", f"{what}. {_KUBELET_LOGS}", split=True)
+        _sensor(
+            p,
+            f"{name}-previous",
+            f"{base} --previous",
+            f"{k} logs",
+            "the container before its last restart, when there was one: what it saw before a crash or an "
+            "upgrade; it fails, and is skipped, when no pod restarted",
+            split=True,
+        )
     _sensor(
         p,
         "hubble",
@@ -385,7 +454,6 @@ def _sensors(p: _Plan) -> None:
         "hubble observe",
         "needs Hubble Relay reachable from this shell (hubble's own --server, or a port-forward you opened); Relay "
         "keeps a bounded ring of flows per node, so what has scrolled out is not in it",
-        split=False,
     )
     if p.platform == "openshift":
         _sensor(
@@ -393,8 +461,8 @@ def _sensors(p: _Plan) -> None:
             "ovn-acl-audit",
             "oc adm node-logs -l kubernetes.io/os=linux --path=ovn/acl-audit-log.log",
             "oc adm node-logs",
-            "OVN writes these only for namespaces whose network policy audit logging is on; each line names the node",
-            split=False,
+            "OVN writes these only for namespaces whose network policy audit logging is on; each line names the "
+            "node, and only the current file is read",
         )
     if p.platform == "gke":
         filt = (
@@ -404,29 +472,26 @@ def _sensors(p: _Plan) -> None:
         _sensor(
             p,
             "gke-policy-action",
-            f"gcloud logging read {_q(filt)} --project={_q(p.project)} --freshness={p.seconds}s --format=json "
-            "| jq -c '.[]'",
+            f"gcloud logging read {_q(filt)} --project={_q(p.project)} --freshness={p.seconds}s --format=json",
             "gcloud logging read",
             "Dataplane V2 network policy logging; GKE writes nothing for what its NetworkLogging object does not log",
-            split=False,
+            jq=".[]",
         )
 
 
-def _required(p: _Plan, kind: str, name: str, command: str, verb: str, reads: str, note: str, hint: str) -> None:
+def _step(p: _Plan, kind: str, command: str, verb: str, writes: str, reads: str, required: bool, note: str) -> None:
     p.steps.append(
         {
             "kind": kind,
             "command": command,
             "verb": verb,
-            "writes": f"evidence/{name}",
-            "readsBy": f"posture contain --evidence: {reads}",
-            "required": True,
+            "writes": writes,
+            "readsBy": reads,
+            "required": required,
             "inScript": True,
             "note": note,
         }
     )
-    p.script.append(f'{command} > "$OUT/raw/{name}"')
-    p.script.append(f"keep {name} {_q(hint)}")
 
 
 def _manual(p: _Plan, kind: str, how: str, reads: str) -> None:
@@ -442,6 +507,42 @@ def _manual(p: _Plan, kind: str, how: str, reads: str) -> None:
             "note": how,
         }
     )
+
+
+def _openshift_audit(p: _Plan, server: str, required: bool) -> None:
+    """Every audit file of one API server on every control-plane node, the rotated ones too (rt22 M2): node-logs
+    lists them (`<node> <file>` per line), and each is read by name."""
+    name = f"{server}-audit.log"
+    listing = f"oc adm node-logs --role=master --path={server}/"
+    one = f'oc adm node-logs "$node" --path="{server}/$file"'
+    _step(
+        p,
+        "audit-log",
+        listing,
+        "oc adm node-logs",
+        f"evidence/{name}",
+        f"posture contain --evidence: {RUNTIME}",
+        required,
+        "every audit file each control-plane node still holds (audit.log and the rotated audit-<time>.log); what "
+        "the API server has already deleted is not in them, so a log that begins after collection reads undetermined",
+    )
+    p.steps[-1]["perFile"] = one
+    files = f"$OUT/raw/{server}.files"
+    # In a subshell, so a file that fails to read stops the loop with a failure even inside `if`, where set -e is
+    # ignored: the loop's status is otherwise its last read's, and a node in the middle would be lost unseen.
+    loop = f'( while read -r node file; do {one} >> "$OUT/raw/{name}" || exit 1; done < "{files}" )'
+    if required:
+        p.script += [
+            f'{listing} > "$OUT/raw/{server}.list"',
+            f'grep -E \' audit[^ ]*[.]log$\' "$OUT/raw/{server}.list" > "{files}"',
+            loop,
+            f"keep {name} {_q('is audit logging on?')}",
+        ]
+    else:
+        p.script.append(
+            f'if {listing} > "$OUT/raw/{server}.list" && grep -E \' audit[^ ]*[.]log$\' "$OUT/raw/{server}.list" '
+            f'> "{files}" && {loop}; then keep {name} || true; else failed {name}; fi'
+        )
 
 
 def _platform_evidence(p: _Plan) -> list[dict[str, str]]:
@@ -473,30 +574,9 @@ def _platform_evidence(p: _Plan) -> list[dict[str, str]]:
             }
         )
     elif p.platform == "openshift":
-        for server, required in (("kube-apiserver", True), ("openshift-apiserver", False), ("oauth-apiserver", False)):
-            name = f"{server}-audit.log"
-            command = f"oc adm node-logs --role=master --path={server}/audit.log"
-            note = (
-                "each control-plane node's current audit.log, every line prefixed with the node's name; the rotated "
-                "audit-<time>.log files are not read, so a log that begins after collection reads undetermined"
-            )
-            if required:
-                _required(p, "audit-log", name, command, "oc adm node-logs", RUNTIME, note, "is audit logging on?")
-            else:
-                p.steps.append(
-                    {
-                        "kind": "audit-log",
-                        "command": command,
-                        "verb": "oc adm node-logs",
-                        "writes": f"evidence/{name}",
-                        "readsBy": f"posture contain --evidence: {RUNTIME}",
-                        "required": False,
-                        "inScript": True,
-                        "note": note,
-                    }
-                )
-                p.script.append(f'{command} > "$OUT/raw/{name}" || echo "kube-noob collect: {server}" >&2')
-                p.script.append(f"keep {name} || true")
+        _openshift_audit(p, "kube-apiserver", True)
+        _openshift_audit(p, "openshift-apiserver", False)
+        _openshift_audit(p, "oauth-apiserver", False)
         gaps.append(
             {
                 "kind": "audit-policy",
@@ -512,47 +592,86 @@ def _platform_evidence(p: _Plan) -> list[dict[str, str]]:
             }
         )
     elif p.platform == "eks":
-        start = "$(( (NOW - SINCE) * 1000 ))"
-        _required(
-            p,
-            "audit-log",
-            "eks-audit.jsonl",
-            f"aws logs filter-log-events --log-group-name {_q('/aws/eks/' + p.cluster + '/cluster')} "
-            f'--log-stream-name-prefix kube-apiserver-audit --start-time "{start}" --output json '
-            "| jq -c '.events[]'",
-            "aws logs filter-log-events",
-            RUNTIME,
-            "the audit stream of control plane logging, in the AWS CLI's default Region; CloudWatch delivers it "
-            "minutes late, so a log that ends before collection reads undetermined",
-            "is control plane audit logging on, in this Region?",
-        )
+        describe = f"aws eks describe-cluster --name {_q(p.cluster)} --output json"
         p.steps.append(
             {
                 "kind": "context",
-                "command": f"aws eks describe-cluster --name {_q(p.cluster)} --query cluster.identity.oidc.issuer "
-                "--output text",
+                "command": describe,
                 "verb": "aws eks describe-cluster",
                 "writes": "oidc-issuer",
-                "readsBy": "posture contain --cloud-cluster: an IRSA exchange names the issuer, not the cluster",
+                "readsBy": "posture contain --cloud-cluster (an IRSA exchange names the issuer, not the cluster), "
+                "and the Region every later aws command is pinned to, from the cluster's ARN",
                 "required": True,
                 "inScript": True,
             }
         )
-        p.script.append(f'{p.steps[-1]["command"]} > "$OUT/oidc-issuer"')
-        _required(
+        p.script += [
+            f'{describe} > "$OUT/raw/cluster.json"',
+            'jq -r \'.cluster.identity.oidc.issuer\' "$OUT/raw/cluster.json" > "$OUT/oidc-issuer"',
+            "REGION=$(jq -r '.cluster.arn' \"$OUT/raw/cluster.json\" | cut -d: -f4)",
+        ]
+        logs = (
+            f'aws logs filter-log-events --region "$REGION" --log-group-name {_q("/aws/eks/" + p.cluster + "/cluster")}'
+            ' --log-stream-name-prefix kube-apiserver-audit --start-time "$(( (NOW - SINCE) * 1000 ))" --output json'
+        )
+        _step(
+            p,
+            "audit-log",
+            logs,
+            "aws logs filter-log-events",
+            "evidence/eks-audit.jsonl",
+            f"posture contain --evidence: {RUNTIME}",
+            True,
+            "the audit stream of control plane logging, in the cluster's Region. The AWS CLI follows nextToken "
+            "itself; an answer that still carries one stops the script. CloudWatch delivers events minutes late, so "
+            "a log that ends before collection reads undetermined",
+        )
+        p.script += [
+            f'{logs} > "$OUT/raw/eks-audit.json"',
+            "whole eks-audit.json nextToken",
+            'jq -c \'.events[]\' "$OUT/raw/eks-audit.json" > "$OUT/raw/eks-audit.jsonl"',
+            f"keep eks-audit.jsonl {_q('is control plane audit logging on?')}",
+        ]
+        trail = (
+            "aws cloudtrail lookup-events --region {region} "
+            "--lookup-attributes AttributeKey=EventSource,AttributeValue=sts.amazonaws.com "
+            '--start-time "$((NOW - SINCE))" --output json'
+        )
+        regional, global_ = trail.format(region='"$REGION"'), trail.format(region="us-east-1")
+        _step(
             p,
             "cloud-events",
-            "cloudtrail-sts.jsonl",
-            "aws cloudtrail lookup-events "
-            "--lookup-attributes AttributeKey=EventSource,AttributeValue=sts.amazonaws.com "
-            "--start-time \"$((NOW - SINCE))\" --output json | jq -c '.Events[]'",
+            regional,
             "aws cloudtrail lookup-events",
-            "kube_noob.containment.cloud",
-            "every STS call, not only AssumeRoleWithWebIdentity: EKS Pod Identity exchanges are AssumeRole calls by "
-            "pods.eks.amazonaws.com, and the reader reads both. The lookup is per Region and pages 50 events at 2 "
-            "calls a second, so a busy account takes a while",
-            "is CloudTrail on in this Region?",
+            "evidence/cloudtrail-sts.jsonl",
+            "posture contain --evidence: kube_noob.containment.cloud",
+            True,
+            "every STS call in the cluster's Region, not only AssumeRoleWithWebIdentity: EKS Pod Identity exchanges "
+            "are AssumeRole calls by pods.eks.amazonaws.com, and the reader reads both. The lookup pages 50 events at "
+            "2 calls a second, so a busy account takes a while",
         )
+        _step(
+            p,
+            "cloud-events",
+            global_,
+            "aws cloudtrail lookup-events",
+            "evidence/cloudtrail-sts-us-east-1.jsonl",
+            "posture contain --evidence: kube_noob.containment.cloud",
+            False,
+            "the global STS endpoint's calls, which CloudTrail records in us-east-1 whatever Region the cluster is "
+            "in; skipped when the cluster is in us-east-1",
+        )
+        p.script += [
+            f'{regional} > "$OUT/raw/cloudtrail-sts.json"',
+            "whole cloudtrail-sts.json NextToken",
+            'jq -c \'.Events[]\' "$OUT/raw/cloudtrail-sts.json" > "$OUT/raw/cloudtrail-sts.jsonl"',
+            f"keep cloudtrail-sts.jsonl {_q('is CloudTrail on in this Region?')}",
+            f'if [ "$REGION" = us-east-1 ]; then :; elif {global_} > "$OUT/raw/cloudtrail-sts-us-east-1.json"; then '
+            "whole cloudtrail-sts-us-east-1.json NextToken; "
+            "jq -c '.Events[]' \"$OUT/raw/cloudtrail-sts-us-east-1.json\""
+            ' > "$OUT/raw/cloudtrail-sts-us-east-1.jsonl"; keep cloudtrail-sts-us-east-1.jsonl || true; '
+            "else failed cloudtrail-sts-us-east-1.json; fi",
+        ]
         gaps.append(
             {
                 "kind": "audit-policy",
@@ -560,21 +679,36 @@ def _platform_evidence(p: _Plan) -> list[dict[str, str]]:
             }
         )
     elif p.platform == "aks":
-        query = f"AzureDiagnostics | where Category == 'kube-audit' and Resource =~ '{p.cluster}' | project log_s"
-        _required(
+        where = f"AzureDiagnostics | where Category == 'kube-audit' and _ResourceId =~ '{p.cluster_id}'"
+        az = f"az monitor log-analytics query -w {_q(p.workspace)} -t PT{days}S -o json --analytics-query"
+        count, rows = f'{az} "{where} | count"', f'{az} "{where} | project log_s"'
+        _step(
             p,
             "audit-log",
-            "aks-audit.jsonl",
-            f'az monitor log-analytics query -w {_q(p.workspace)} --analytics-query "{query}" -t PT{days}S -o json '
-            "| jq -r '.[].log_s'",
+            rows,
             "az monitor log-analytics query",
-            RUNTIME,
-            "the kube-audit category in Azure diagnostics mode (AzureDiagnostics.log_s holds each event whole). "
-            "kube-audit-admin leaves out every get and list, so a token used to read is not in it: send kube-audit. "
-            "Resource-specific mode's AKSAudit table splits an event into columns, which kube-noob does not read; a "
-            "storage account or Event Hub export of kube-audit is read as it is",
-            "is kube-audit sent to this workspace in Azure diagnostics mode?",
+            "evidence/aks-audit.jsonl",
+            f"posture contain --evidence: {RUNTIME}",
+            True,
+            "the kube-audit category of this cluster's resource ID in Azure diagnostics mode (AzureDiagnostics.log_s "
+            "holds each event whole). A count query runs first: a query returns at most "
+            f"{AKS_MAX_ROWS} rows (about 100 MiB), so a longer answer stops the script rather than arrive cut short; "
+            "give a shorter --since. kube-audit-admin leaves out every get and list, so a token used to read is not "
+            "in it: send kube-audit. Resource-specific mode's AKSAudit table splits an event into columns, which "
+            "kube-noob does not read; a storage account or Event Hub export of kube-audit is read as it is",
         )
+        p.steps[-1]["countCommand"] = count
+        p.script += [
+            f'{count} > "$OUT/raw/aks-count.json"',
+            "ROWS=$(jq -r '.[0].Count' \"$OUT/raw/aks-count.json\")",
+            "printf '%s\\n' \"$ROWS\" | grep -Eqx '[0-9]+' || { echo \"kube-noob collect: the count query gave no "
+            'number of rows" >&2; exit 1; }',
+            f'if [ "$ROWS" -gt {AKS_MAX_ROWS} ]; then echo "kube-noob collect: $ROWS audit rows in the window, more '
+            f'than the {AKS_MAX_ROWS} one Log Analytics query returns; give a shorter --since" >&2; exit 1; fi',
+            f'{rows} > "$OUT/raw/aks-audit.json"',
+            'jq -r \'.[].log_s\' "$OUT/raw/aks-audit.json" > "$OUT/raw/aks-audit.jsonl"',
+            f"keep aks-audit.jsonl {_q('is kube-audit sent to this workspace in Azure diagnostics mode?')}",
+        ]
         gaps.append({"kind": "audit-policy", "reason": "AKS runs its own audit policy and exports no file of it"})
         gaps.append(
             {
@@ -621,7 +755,7 @@ def _platform_evidence(p: _Plan) -> list[dict[str, str]]:
 
 
 def _contain(p: _Plan) -> str:
-    out = p.out.rstrip("/") or "."
+    out = p.out
     parts = [
         "kube-noob posture contain",
         f"-f {_q(out + '/manifests')}",
@@ -635,6 +769,47 @@ def _contain(p: _Plan) -> str:
     return " ".join(parts)
 
 
+def _out(value: str) -> str:
+    """--out as one plain path, normalised (`a//b/` is `a/b`): never the root, the current directory or above it
+    (rt22 L2), and never a name the script's own working directory would collide with."""
+    if not _OUT.match(value):
+        raise ConfigError("--out is a plain relative or absolute path: letters, digits, '.', '_', '-' and '/'")
+    norm = posixpath.normpath(value)
+    if norm in {"/", "."} or norm.startswith("../") or norm == ".." or "/../" in norm or norm.endswith(PART):
+        raise ConfigError("--out names a new directory to write into: not /, not '.', not above it, not *.part")
+    return norm
+
+
+def _marker(p: _Plan) -> str:
+    """The line that writes the run's marker: what was collected (the platform, cluster-wide or which namespaces)
+    and when it began. `posture contain` reads the scope from it, and refuses a run that has no completion marker."""
+    head = json.dumps(
+        {
+            "schema": SCHEMA,
+            "platform": p.platform,
+            "scope": "namespaces" if p.namespaces else "cluster",
+            "namespaces": list(p.namespaces),
+        }
+    )[:-1]
+    return f'printf \'%s, "startedAt": "%s"}}\\n\' {_q(head)} "$(cat "$OUT/collected-at")" > "$OUT/{MARKER}"'
+
+
+def _context(p: _Plan) -> list[str]:
+    """Which cluster kubectl reads, said before anything is read, and checked against the cluster named (rt22 L4)."""
+    k = _cli(p.platform)
+    name = p.cluster or (_CLUSTER_ID.match(p.cluster_id).group(1) if p.cluster_id else "")  # type: ignore[union-attr]
+    lines = [
+        f"CTX=$({k} config current-context)",
+        'echo "kube-noob collect: reading the cluster of context $CTX" >&2',
+    ]
+    if name:
+        lines.append(
+            f'if ! printf \'%s\\n\' "$CTX" | grep -Fq {_q(name)}; then echo "kube-noob collect: context $CTX does '
+            f'not name cluster {name}; switch to its context first" >&2; exit 1; fi'
+        )
+    return lines
+
+
 def plan(
     platform: str,
     *,
@@ -642,6 +817,7 @@ def plan(
     since: str = DEFAULT_SINCE,
     out: str = DEFAULT_OUT,
     cluster: str | None = None,
+    cluster_id: str | None = None,
     workspace: str | None = None,
     project: str | None = None,
 ) -> dict[str, Any]:
@@ -651,21 +827,26 @@ def plan(
     if platform not in PLATFORMS:
         raise ConfigError(f"--platform is one of {', '.join(PLATFORMS)}")
     seconds = since_seconds(since)
-    if not _OUT.match(out) or ".." in out.split("/"):
-        raise ConfigError("--out is a plain relative or absolute path: letters, digits, '.', '_', '-' and '/'")
+    out = _out(out)
     for ns in namespaces:
         if not _DNS_LABEL.match(ns):
             raise ConfigError("--namespace is a namespace name (a DNS label)")
     needs = _NEEDS.get(platform, ())
-    given = {"cluster": cluster, "workspace": workspace, "project": project}
-    flags = {"cluster": "--cluster-name", "workspace": "--workspace", "project": "--project"}
+    given = {"cluster": cluster, "cluster_id": cluster_id, "workspace": workspace, "project": project}
     for key, value in given.items():
         if key in needs and not value:
-            raise ConfigError(f"--platform {platform} needs {flags[key]}")
+            raise ConfigError(f"--platform {platform} needs {_FLAGS[key]}")
         if key not in needs and value:
-            raise ConfigError(f"{flags[key]} is for --platform {' or '.join(k for k, v in _NEEDS.items() if key in v)}")
+            raise ConfigError(
+                f"{_FLAGS[key]} is for --platform {' or '.join(k for k, v in _NEEDS.items() if key in v)}"
+            )
     if cluster and not _CLUSTER.match(cluster):
         raise ConfigError("--cluster-name is the cluster's name: letters, digits, '_', '.' and '-'")
+    if cluster_id and not _CLUSTER_ID.match(cluster_id):
+        raise ConfigError(
+            "--cluster-id is the AKS cluster's resource ID: /subscriptions/<id>/resourceGroups/<group>/providers/"
+            "Microsoft.ContainerService/managedClusters/<name>"
+        )
     if workspace and not _WORKSPACE.match(workspace):
         raise ConfigError("--workspace is the Log Analytics workspace ID (a GUID)")
     if project and not _PROJECT.match(project):
@@ -676,22 +857,45 @@ def plan(
         seconds,
         tuple(sorted(set(namespaces))),
         cluster or "",
+        cluster_id or "",
         workspace or "",
         project or "",
         [],
-        [
-            "set -eu",
-            f"OUT={_q(out)}",
-            'mkdir -p "$OUT/manifests" "$OUT/evidence" "$OUT/raw"',
-            'keep() { if [ -s "$OUT/raw/$1" ]; then mv "$OUT/raw/$1" "$OUT/evidence/$1"; else echo '
-            '"kube-noob collect: $1 holds nothing${2:+ ($2)}; posture contain lists its kind as not supplied" >&2; '
-            "return 1; fi; }",
-            'date -u +%Y-%m-%dT%H:%M:%SZ > "$OUT/collected-at"',
-        ],
+        [],
     )
+    p.script += [
+        "set -eu",
+        "umask 077",
+        f"FINAL={_q(out)}",
+        f"OUT={_q(out + PART)}",
+        'if [ -e "$FINAL" ] || [ -e "$OUT" ]; then echo "kube-noob collect: $FINAL or $OUT already exists; move it '
+        'away first, so two collections are never read as one" >&2; exit 1; fi',
+        'mkdir -p "$OUT/manifests" "$OUT/evidence" "$OUT/raw"',
+        'date -u +%Y-%m-%dT%H:%M:%SZ > "$OUT/collected-at"',
+        _marker(p),
+        'keep() { if [ -s "$OUT/raw/$1" ]; then mv "$OUT/raw/$1" "$OUT/evidence/$1"; else echo '
+        '"kube-noob collect: $1 holds nothing${2:+ ($2)}; posture contain lists its kind as not supplied" >&2; '
+        "return 1; fi; }",
+        'failed() { if [ -e "$OUT/raw/$1" ]; then mv "$OUT/raw/$1" "$OUT/raw/$1.failed"; fi; echo "kube-noob '
+        'collect: $1 could not be read; what it wrote is in raw/$1.failed and was not kept" >&2; }',
+        'whole() { if jq -e --arg k "$2" \'has($k)\' "$OUT/raw/$1" > /dev/null; then echo "kube-noob collect: '
+        '$1 is one page of a longer answer (it carries $2)" >&2; exit 1; fi; }',
+        *_context(p),
+    ]
     if platform == "eks":
         p.script += ["NOW=$(date -u +%s)", f"SINCE={seconds}"]
     k = _cli(platform)
+    p.steps.append(
+        {
+            "kind": "context",
+            "command": f"{k} config current-context",
+            "verb": f"{k} config current-context",
+            "writes": None,
+            "readsBy": "the script itself: the cluster it reads, said first and checked against the name given",
+            "required": True,
+            "inScript": True,
+        }
+    )
     p.steps.append(
         {
             "kind": "context",
@@ -699,26 +903,42 @@ def plan(
             "verb": f"{k} api-resources",
             "writes": "api-resources",
             "readsBy": "the script itself: which custom kinds the cluster serves",
-            "required": False,
+            "required": True,
             "inScript": True,
+            "note": "discovery that fails or lists nothing stops the script: a custom kind it missed would otherwise "
+            "vanish from the export without a word",
         }
     )
-    p.script.append(
-        f'{k} api-resources -o name > "$OUT/api-resources" || echo "kube-noob collect: API discovery was '
-        'incomplete; a kind it did not list is not collected" >&2'
-    )
+    p.script += [
+        f'{k} api-resources -o name > "$OUT/api-resources"',
+        '[ -s "$OUT/api-resources" ] || { echo "kube-noob collect: API discovery listed nothing" >&2; exit 1; }',
+    ]
     _manifest_steps(p)
     _sensors(p)
     gaps = _platform_evidence(p)
     gaps += [{"kind": f"manifests:{kind}", "reason": why} for kind, why in sorted(NOT_COLLECTED_KINDS.items())]
+    p.script += [
+        f'date -u +%Y-%m-%dT%H:%M:%SZ > "$OUT/{DONE}"',
+        'mv "$OUT" "$FINAL"',
+        'echo "kube-noob collect: finished; $FINAL holds the collection" >&2',
+    ]
+    from kube_noob.yamlio import MAX_DOCUMENTS
+
     limits = [
-        "posture contain reads at most 1000 objects (every item of every list counts), and refuses a larger export "
-        "with exit 4: give --namespace for the namespaces under review; cluster-scoped kinds (ClusterRoles, Nodes) "
-        "are collected whole either way",
+        f"posture contain reads at most {MAX_DOCUMENTS} objects (every item of every list counts); the script counts "
+        "them and stops above that. Give --namespace for the namespaces under review: Roles, RoleBindings and "
+        "cluster-scoped kinds (ClusterRoles, Nodes, webhooks) are collected whole whatever it says, and a "
+        "namespace-scoped collection never lets a profile accept rbac-input-complete",
+        f"the script writes into {out}{PART} and renames it to {out} as its last step, after writing {DONE}; "
+        f"posture contain refuses a directory whose {MARKER} has no {DONE} beside it, so a run that stopped half-way "
+        f"is never read as a whole one. It refuses to start when {out} or {out}{PART} exists",
         "run the script and the contain command from the same directory: both name the output by the path given",
         "the script stops at the first required step that fails or writes nothing, and says which; an optional one "
-        "that fails is named on stderr and skipped, and posture contain lists its kind as not supplied",
-        "the script needs jq where a step pipes into it, and date +%s (GNU, BSD and BusyBox date have it)",
+        "that fails is named on stderr, what it wrote is moved to raw/<name>.failed, and posture contain lists its "
+        "kind as not supplied",
+        "logs and trails can hold less than --since: kubectl logs reads what the kubelet still keeps, node-logs "
+        "what the node still holds, Hubble its ring buffer; a log that begins after collection reads undetermined",
+        "the script needs jq, and date +%s (GNU, BSD and BusyBox date have it)",
     ]
     return {
         "schema": SCHEMA,
@@ -727,9 +947,13 @@ def plan(
         "since": since,
         "sinceSeconds": seconds,
         "namespaces": list(p.namespaces),
+        "scope": "namespaces" if p.namespaces else "cluster",
         "readOnly": "every command the script runs reads: "
         + ", ".join(sorted({s["verb"] for s in p.steps if s["verb"]}))
         + ". None writes to the cluster or the cloud; the script writes only under "
+        + out
+        + PART
+        + " and then "
         + out,
         "steps": p.steps,
         "script": p.script,
@@ -783,4 +1007,57 @@ def render_text(pl: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-__all__ = ["MANIFESTS", "PLATFORMS", "RUN", "SCHEMA", "VERBS", "plan", "render_text", "since_seconds"]
+def collection(paths: list[str]) -> dict[str, Any] | None:
+    """The `kube-noob collect` run the given paths were written by, from the marker in the nearest directory above
+    them that carries one; None when none does. A run that did not finish -- the marker with no completion marker
+    beside it, or the script's own `*.part` working directory -- is refused: a script stopped by a 403 half-way left
+    some kinds unwritten and a file cut short, and read as a whole export it closes paths nothing showed closed
+    (rt22 H1). Two collections in one command are refused too: their scopes and times are not one input (rt22 H2)."""
+    found: dict[str, Any] | None = None
+    where = ""
+    for given in paths:
+        if given == "-":
+            continue
+        p = Path(given).absolute()
+        for d in [p, *p.parents]:
+            if not (d / MARKER).is_file():
+                continue
+            if d.name.endswith(PART) or not (d / DONE).is_file():
+                raise ConfigError(
+                    f"'{given}' is in a collection that did not finish ({d} has {MARKER} and no {DONE}); run the "
+                    "collect script again into a new directory"
+                )
+            try:
+                data = json.loads((d / MARKER).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"{d / MARKER} cannot be read as a collection marker ({type(exc).__name__})") from exc
+            if (
+                not isinstance(data, dict)
+                or data.get("schema") != SCHEMA
+                or data.get("scope")
+                not in {
+                    "cluster",
+                    "namespaces",
+                }
+            ):
+                raise ConfigError(f"{d / MARKER} is not a kube-noob collect marker this release reads")
+            if found is not None and str(d) != where:
+                raise ConfigError(f"the inputs come from two collections ({where} and {d}); give one")
+            found, where = data, str(d)
+            break
+    return found
+
+
+__all__ = [
+    "DONE",
+    "MANIFESTS",
+    "MARKER",
+    "PLATFORMS",
+    "RUN",
+    "SCHEMA",
+    "VERBS",
+    "collection",
+    "plan",
+    "render_text",
+    "since_seconds",
+]

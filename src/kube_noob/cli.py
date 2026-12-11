@@ -3142,6 +3142,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     col.add_argument("--out", default="kube-noob-evidence", metavar="DIR", help="where the script writes")
     col.add_argument("--cluster-name", default=None, metavar="NAME", help="the cluster's name (eks, aks, gke)")
+    col.add_argument(
+        "--cluster-id",
+        default=None,
+        metavar="ID",
+        help="the AKS cluster's resource ID (aks): the audit query is scoped by it, not by a name two clusters share",
+    )
     col.add_argument("--workspace", default=None, metavar="GUID", help="the Log Analytics workspace ID (aks)")
     col.add_argument("--project", default=None, metavar="ID", help="the Google Cloud project ID (gke)")
 
@@ -4288,6 +4294,7 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             since=a.since,
             out=a.out,
             cluster=a.cluster_name,
+            cluster_id=a.cluster_id,
             workspace=a.workspace,
             project=a.project,
         )
@@ -5286,8 +5293,20 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("-f - names standard input once")
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
-    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+    from kube_noob import collect
     from kube_noob.containment import evidence
+
+    # A `kube-noob collect` run that did not finish is refused before anything is read, and a namespace-scoped one
+    # cannot hold all of the RBAC that reaches its workloads, whatever a profile accepts (rt22 H1, H3).
+    run = collect.collection([*a.file, *a.evidence])
+    withhold: dict[str, str] = {}
+    if run is not None and run.get("scope") == "namespaces":
+        withhold[collect.RBAC_COMPLETE] = (
+            "the input is a kube-noob collect export limited to namespaces "
+            + ", ".join(str(n) for n in run.get("namespaces") or [])
+            + ": what the rest of the cluster holds is not in it, so the RBAC in the input is not shown to be all of it"
+        )
+    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
 
     ev = None
     if a.evidence:
@@ -5389,6 +5408,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             sensors=sensed,
             cloud=clouded,
             clusters=tuple(a.cloud_cluster),
+            withhold=withhold,
             evidence=ev.section(
                 {
                     k

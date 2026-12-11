@@ -87,7 +87,11 @@ _EXAMPLE = {
     "kubernetes": {},
     "openshift": {},
     "eks": {"cluster": "prod"},
-    "aks": {"cluster": "prod", "workspace": "00000000-0000-0000-0000-000000000000"},
+    "aks": {
+        "cluster_id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/"
+        "Microsoft.ContainerService/managedClusters/prod",
+        "workspace": "00000000-0000-0000-0000-000000000000",
+    },
     "gke": {"cluster": "prod", "project": "my-project"},
 }
 
