@@ -400,10 +400,10 @@
         },
         {
           "kind": "shell",
-          "min": 10.0,
+          "min": 13.0,
           "caption": "Evidence can take a verdict away. Never give one.",
-          "vo": "A command run in it. Its token used from another address. A Falco alert. An AWS role taken. Each takes the verdict away, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
-          "say": "A command run in it. Its token, used from another address. A Falco alert. An A W S role, taken. Each takes the verdict away, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back.",
+          "vo": "A command run in it. Its token used from another address. A Falco alert. An AWS role taken. The first two are one pod's attack sequence, and kube-noob says so. Each takes the verdict away, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
+          "say": "A command run in it. Its token, used from another address. A Falco alert. An A W S role, taken. The first two are one pod's attack sequence, and kube noob says so. Each takes the verdict away, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back.",
           "term": [
             "@contain:taken"
           ]

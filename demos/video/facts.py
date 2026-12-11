@@ -84,7 +84,14 @@ CONTAIN_EVIDENCE = (
     "2026-12-08T10:00:00Z",
 )
 #: The four kinds of evidence the runtime scene says took the verdict away, as the report words each reason.
-CONTAIN_TAKEN = ("running:jane ran a command in it", "running:its token was used from", "running:falco rule", "cloud:")
+CONTAIN_TAKEN = (
+    "running:jane ran a command in it",
+    "running:its token was used from",
+    "running:falco rule",
+    "cloud:",
+    # G512: the exec and the token used elsewhere are one pod's steps, read as one sequence.
+    "running:attack sequence",
+)
 PLATFORM, VERSION = "openshift", "4.22"
 PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)(?::(words))?\}")
 RECORDING = re.compile(r"^@([a-z]+:[a-z]+)$")
