@@ -162,6 +162,23 @@ class Edge:
 
 
 @dataclass(frozen=True)
+class Absence:
+    """A path class a reader decided closed, named as the edge that holds when it is open (G526). Not an edge: it is
+    written as one only for a path `--since` was asked to compare and only where nothing read about the workload --
+    evidence included -- leaves the objective open (`assess._absences`). ``group`` names the guard it needs beyond
+    that: ``in-pod`` (RC-1 and RC-7 decided together), ``rights`` or ``no-token`` (closed only while no evidence shows
+    a credential of the pod in use)."""
+
+    objectives: tuple[str, ...]
+    relation: str
+    dst: str
+    locator: str
+    basis: str
+    group: str
+    assumptions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ObjectiveResult:
     """What one objective's check found: the edges it followed, and the paths it knows it did not follow. Any
     iterable of edges is read once, here, so a generator is neither empty to one reader and full to another."""

@@ -1,24 +1,27 @@
-"""The in-pod and RBAC readers read each path class they decide closed by its own name (G526).
+"""The in-pod and RBAC readers read each path `--since` compares closed by its own name (G526, red team rt32).
 
 `--since` (G523) reads a previously proven path closed only on an edge of this run that reads that same path absent.
 The network reader writes one per destination; the in-pod reader wrote "node:no escape route" and the RBAC reader
 "capability:any escalation right", which name no path a previous review proved, so a real fix -- `privileged`
-removed, a Role deleted -- read `unknown`, and `checked: false`. With its edges kept, each now also writes one absent
-edge per path class it decided, named exactly as the edge that holds when the class is open.
+removed, a Role deleted -- read `unknown`, and `checked: false`. In a `--since` run they now hand back each path class
+they decided closed, named exactly as the edge that holds when it is open, and `assess._absences` writes the ones the
+previous file names, after every reader and every piece of evidence.
 
 The rules this file holds:
 
 - **Nothing that was decided changes**: over every containment fixture, generated bundles and the cases below, with
   and without the profile's assumptions, every verdict, objective, reason, contradiction, ledger and exit code is the
-  same with the absences written and without them; the only difference is absent edges, and none of them names a
-  path another reading holds. The report `--format json` prints is the same bytes, and the SARIF and OSCAL documents
-  are the same documents (an absent edge is no result).
+  same with the absences written and without them; the only difference is absent edges, none of which names a path
+  another reading has. Only `--since` writes them, only for the paths it compares (rt32 M3): SARIF, OSCAL and `--fix`
+  carry none, and the report a `--since` run prints is the plain report with its `since` section.
 - **Each absence is keyed as its open edge**: for every class, the edge a field writes when it opens the path and
   the absent edge it writes when it closes it have the same objective, from, relation and destination.
-- **A fix closes the path**: `privileged` removed, `hostPID` removed, a Role deleted, a token no longer mounted --
-  `closed`, `checked: true`, `regressed: false`.
-- **Never an unknown turned absent**: a field of the wrong shape, an unread binding, an unexplained rule, an
-  assumption the profile does not accept, an input nobody read -- no absence, and the path stays `unknown`.
+- **A fix closes the path**: `privileged` removed, `hostPID` removed, a Role deleted or narrowed, a token no longer
+  mounted -- `closed`, `checked: true`, `regressed: false`.
+- **Never an unknown turned absent**: a field of the wrong shape, runtime state the spec does not explain (rt32 M1), a
+  HostProcess the pod still sets (M2), an unread binding, an unexplained rule, a right that grants every other (L1),
+  an assumption the profile does not accept, an input nobody read, and a token evidence shows in use although the
+  spec mounts none (H1) -- no absence, and the path stays `unknown`.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ import yaml
 
 from kube_noob import attack_paths as ap
 from kube_noob import cli
-from kube_noob.containment import assess, identity, inpod, profile
+from kube_noob.containment import assess, identity, profile, since
 from tests.test_containment_sideways import ALL, BASE, NS, RESTRICTED, _dep, _grant
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,19 +63,33 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KUBE_NOOB_FOR_MODEL", raising=False)
 
 
-def _without_absences(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The readers as they were before G526: the call site in `assess` asks for absences; this refuses them."""
-    real_inpod, real_identity = inpod.objectives, identity.objectives
-    monkeypatch.setattr(assess.inpod, "objectives", lambda *a, **k: real_inpod(*a, **{**k, "absences": False}))
-    monkeypatch.setattr(assess.identity, "objectives", lambda *a, **k: real_identity(*a, **{**k, "absences": None}))
+class _Every:
+    """Every path key: the corpus asks for every absence a reader can hand back."""
+
+    def __contains__(self, _key: object) -> bool:
+        return True
+
+
+EVERY = _Every()
 
 
 def _prof(accepted: frozenset[str] = ALL) -> profile.Profile:
     return profile.Profile(accepted, None, "", ())
 
 
-def _run(docs: list[Any], accepted: frozenset[str] = ALL, keep: bool = True) -> Doc:
-    return assess.assess_documents(copy.deepcopy(docs), _prof(accepted), input_digest="d" * 64, keep_edges=keep)
+def _every(report: Doc) -> dict[str, Any]:
+    return {w["workload"]: EVERY for w in report["workloads"]}
+
+
+def _run(docs: list[Any], accepted: frozenset[str] = ALL, close: bool = True) -> Doc:
+    """The report with its edges, and -- with ``close`` -- every absence the readers hand back written."""
+    prof = _prof(accepted)
+    plain = assess.assess_documents(copy.deepcopy(docs), prof, input_digest="d" * 64, keep_edges=True)
+    if not close:
+        return plain
+    return assess.assess_documents(
+        copy.deepcopy(docs), prof, input_digest="d" * 64, keep_edges=True, close=_every(plain)
+    )
 
 
 def _of(report: Doc, ref: str = WEB) -> Doc:
@@ -163,17 +180,13 @@ def _without_edges(report: Doc) -> Doc:
 
 
 @pytest.mark.parametrize("accepted", ["the bundle's own", "none"])
-def test_no_verdict_objective_reason_or_exit_code_changes_over_the_corpus(
-    monkeypatch: pytest.MonkeyPatch, accepted: str
-) -> None:
+def test_no_verdict_objective_reason_or_exit_code_changes_over_the_corpus(accepted: str) -> None:
     absences_written = 0
     for name, text, own in _corpus():
         prof = _prof(own if accepted == "the bundle's own" else frozenset())
-        with_absences = assess.assess_text(text, prof, keep_edges=True)
+        before = assess.assess_text(text, prof, keep_edges=True)
+        with_absences = assess.assess_text(text, prof, keep_edges=True, close=_every(before))
         plain = assess.assess_text(text, prof)
-        with monkeypatch.context() as m:
-            _without_absences(m)
-            before = assess.assess_text(text, prof, keep_edges=True)
         # Everything but the edges is the same, field for field, and so is the report without its edges.
         assert _without_edges(with_absences) == _without_edges(before) == plain, name
         for now, was in zip(with_absences["workloads"], before["workloads"], strict=True):
@@ -183,7 +196,7 @@ def test_no_verdict_objective_reason_or_exit_code_changes_over_the_corpus(
             added = [json.loads(e) for e in ids - old]
             assert old <= ids, (name, now["workload"])
             assert {e["state"] for e in added} <= {"absent"}, (name, now["workload"])
-            # No absence names a path another reading of this workload holds or leaves undetermined.
+            # No absence names a path another reading of this workload has, in any state.
             others = {e["id"] for e in was["edges"]}
             assert not {e["id"] for e in added} & others, (name, now["workload"])
             # An absence rests on nothing the profile did not accept: it would be a reason of its own.
@@ -193,42 +206,59 @@ def test_no_verdict_objective_reason_or_exit_code_changes_over_the_corpus(
     assert absences_written > 1000
 
 
-def test_the_exit_codes_and_every_rendered_document_are_the_same_with_and_without_absences(
+def _files(tmp_path: Path, docs: list[Any], name: str) -> list[str]:
+    m = tmp_path / f"{name}.yaml"
+    m.write_text(yaml.safe_dump_all(copy.deepcopy(docs)), encoding="utf-8")
+    p = tmp_path / f"{name}.profile.yaml"
+    body = {"apiVersion": profile.API_VERSION, "kind": profile.KIND, "spec": {"acceptedAssumptions": sorted(ALL)}}
+    p.write_text(yaml.safe_dump(body), encoding="utf-8")
+    return ["-f", str(m), "--profile", str(p)]
+
+
+def test_only_since_writes_absences_and_only_for_the_paths_it_compares(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The report `--format json` prints carries no edges, so its bytes cannot move; SARIF and OSCAL keep every edge
-    to read and must give no result, count or path for an absent one."""
-    runs = 0
-    for name, text, own in _fixture_bundles()[:3] + [(n, yaml.safe_dump_all(d), ALL) for n, d in CASES.items()]:
-        m = tmp_path / f"{runs}.yaml"
-        m.write_text(text, encoding="utf-8")
-        p = tmp_path / f"{runs}.profile.yaml"
-        body = {"apiVersion": profile.API_VERSION, "kind": profile.KIND, "spec": {"acceptedAssumptions": sorted(own)}}
-        p.write_text(yaml.safe_dump(body), encoding="utf-8")
-        runs += 1
-        for flags in (["--format", "json"], ["--format", "sarif"], ["--oscal", "--format", "json"]):
-            argv = ["posture", "contain", "-f", str(m), "--profile", str(p), *flags]
-            code, out, _err = _main(argv)
-            with monkeypatch.context() as mp:
-                _without_absences(mp)
-                code_before, out_before, _ = _main(argv)
-            assert code == code_before, (name, flags)
-            if "--oscal" in flags:
-                # Each OSCAL document has its own uuids and time: compare what it says.
-                now, was = json.loads(out), json.loads(out_before)
-                assert _oscal_said(now) == _oscal_said(was), name
-            else:
-                assert out == out_before, (name, flags)
-    assert runs > 10
+    """rt32 M3: written in every run that kept its edges, absences made those runs 3-4 times larger. An export and a
+    remediation have nothing to close; `--since` closes only what the previous file proved."""
+    asked: list[Any] = []
+    real = assess._absences
 
+    def spy(merged: Any, ruled: Any, close: Any, closes: Any, digest: str) -> None:
+        asked.append({ref: set(keys) for ref, keys in close.items()})
+        real(merged, ruled, close, closes, digest)
 
-def _oscal_said(doc: Doc) -> Any:
-    text = json.dumps(doc, sort_keys=True)
-    import re
-
-    text = re.sub(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', '"<uuid>"', text)
-    text = re.sub(r'"\d{4}-\d{2}-\d{2}T[^"]*"', '"<time>"', text)
-    return json.loads(text)
+    monkeypatch.setattr(assess, "_absences", spy)
+    broken = [_dep(container=PRIVILEGED), _dep("other", TOKEN), *BASE, *SECRETS]
+    fixed = [_dep(), _dep("other", TOKEN), *BASE]
+    argv = _files(tmp_path, fixed, "fixed")
+    for flags in (["--format", "sarif"], ["--oscal", "--format", "json"], ["--fix", str(tmp_path / "fix.yaml")]):
+        _main(["posture", "contain", *argv, *flags])
+    assert asked == []
+    previous = tmp_path / "previous.json"
+    _code, out, _ = _main(["posture", "contain", *_files(tmp_path, broken, "broken"), "--format", "json"])
+    previous.write_text(out, encoding="utf-8")
+    code, out, _ = _main(["posture", "contain", *argv, "--since", str(previous), "--format", "json"])
+    (close,) = asked
+    proven = {w["workload"]: w for w in json.loads(previous.read_text("utf-8"))["workloads"]}
+    # The keys asked about are the previous file's proven paths, per workload, and nothing else.
+    assert set(close) == {ref for ref, w in proven.items() if any(": path out: " in r for r in w["reasons"])}
+    assert {k[0] for keys in close.values() for k in keys} == {"RC-1", "RC-7", "RC-2", "RC-3"}
+    # The report it prints is the plain one with a `since` section: no edge of it is printed.
+    plain_code, plain, _ = _main(["posture", "contain", *argv, "--format", "json"])
+    printed = json.loads(out)
+    assert printed.pop("since") and printed == json.loads(plain) and code == plain_code
+    text = (tmp_path / "fixed.yaml").read_text("utf-8")
+    without = assess.assess_text(text, _prof(), keep_edges=True)
+    report = assess.assess_text(text, _prof(), keep_edges=True, close=close)
+    added = 0
+    for w, was in zip(report["workloads"], without["workloads"], strict=True):
+        old = {e["id"] for e in was["edges"]}
+        for e in w["edges"]:
+            if e["id"] not in old:
+                added += 1
+                key = (e["objective"], since.path_key(f"{e['from']} {e['relation']} {e['to']}"))
+                assert key in close.get(w["workload"], set()), key
+    assert added == 4  # privileged on RC-1 and RC-7, read Secrets on RC-2 and RC-3
 
 
 # -- each absence is keyed as its open edge ---------------------------------------------------------------------------
@@ -440,16 +470,18 @@ class Run:
         p.write_text(yaml.safe_dump(body), encoding="utf-8")
         return ["-f", str(m), "--profile", str(p)]
 
-    def review(self, docs: list[Any], accepted: frozenset[str] = ALL) -> Path:
-        _code, out, err = _main(["posture", "contain", *self.files(docs, accepted), "--format", "json"])
+    def review(self, docs: list[Any], accepted: frozenset[str] = ALL, extra: tuple[str, ...] = ()) -> Path:
+        _code, out, err = _main(["posture", "contain", *self.files(docs, accepted), "--format", "json", *extra])
         assert out, err
         path = self.root / f"previous{self.n}.json"
         path.write_text(out, encoding="utf-8")
         return path
 
-    def since(self, previous: Path, docs: list[Any], accepted: frozenset[str] = ALL) -> tuple[int, Doc]:
+    def since(
+        self, previous: Path, docs: list[Any], accepted: frozenset[str] = ALL, extra: tuple[str, ...] = ()
+    ) -> tuple[int, Doc]:
         code, out, err = _main(
-            ["posture", "contain", *self.files(docs, accepted), "--since", str(previous), "--format", "json"]
+            ["posture", "contain", *self.files(docs, accepted), "--since", str(previous), "--format", "json", *extra]
         )
         assert out, err
         return code, json.loads(out)
@@ -562,24 +594,6 @@ def test_no_absence_is_written_where_a_reading_is_undetermined_or_assumed(case: 
         }
 
 
-def test_without_kept_edges_nothing_is_written() -> None:
-    """The report every other command reads is assessed without absences: they exist for `--since` and the exports."""
-    plain = _run(CASES["contained"], keep=False)
-    assert "edges" not in _of(plain)
-    called: list[Any] = []
-    real = inpod.objectives
-
-    def spy(*a: Any, **k: Any) -> Any:
-        called.append(k.get("absences"))
-        return real(*a, **k)
-
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(assess.inpod, "objectives", spy)
-        _run(CASES["contained"], keep=False)
-        _run(CASES["contained"], keep=True)
-    assert called == [False, True]
-
-
 def test_a_right_held_through_an_account_leaves_none_of_its_objectives_read_absent_through_it() -> None:
     """Full control holds every right it subsumes, and `attack_paths` names only the one: reading the others absent
     by name would close a path that is open. So where any right of an objective holds through an account, nothing of
@@ -593,3 +607,262 @@ def test_a_right_held_through_an_account_leaves_none_of_its_objectives_read_abse
     names = {e["to"] for e in w["edges"] if e["state"] == "absent" and e["to"].endswith(VIA)}
     assert f"capability:read Secrets (credentials, tokens of other ServiceAccounts) (cluster) {VIA}" in names
     assert len(names) > 50
+
+
+# -- red team rt32 ----------------------------------------------------------------------------------------------------
+
+SA_RIGHTS = _grant(
+    [
+        {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["create"]},
+        {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"], "verbs": ["patch"]},
+    ]
+)
+
+
+def _unknown_only(s: Doc, objectives: set[str]) -> None:
+    assert s["pathsClosed"] == [], s["pathsClosed"]
+    assert {p["objective"] for p in s["pathsUnknown"]} >= objectives, s["pathsUnknown"]
+    assert s["summary"]["checked"] is False
+
+
+def test_a_token_evidence_shows_in_use_is_not_closed_by_unmounting_it(tmp_path: Path) -> None:
+    """rt32 H1a: automount turned off, and this run's own sensor output shows /bin/sh reading the pod's token. The
+    rights through it read closed, checked, not regressed. Evidence of a credential in use keeps them open."""
+    from tests.test_containment_escape_reads import TOKEN as TOKEN_FILE
+    from tests.test_containment_escape_reads import _read
+
+    events = tmp_path / "tetragon.jsonl"
+    events.write_text(json.dumps(_read(TOKEN_FILE, binary="/bin/sh")) + "\n", encoding="utf-8")
+    run = Run(tmp_path)
+    previous = run.review([_dep(spec=TOKEN), *BASE, *SA_RIGHTS])
+    _code, report = run.since(previous, [_dep(), *BASE, *SA_RIGHTS], extra=("--sensor-events", str(events)))
+    _unknown_only(report["since"], {"RC-3", "RC-5"})
+    # The negative control: the same fix with no such evidence closes them.
+    _code, report = run.since(previous, [_dep(), *BASE, *SA_RIGHTS])
+    s = report["since"]
+    assert {p["objective"] for p in s["pathsClosed"]} == {"RC-3", "RC-5"} and s["summary"]["checked"] is True
+
+
+def _token_use_log(tmp_path: Path) -> Path:
+    from tests.test_containment_runtime import OPENING, QUIET, SA, _event
+
+    extra = {"authentication.kubernetes.io/pod-name": ["web-5d8f-x7k2q"]}
+    used = _event("get", "configmaps", "x", user=SA) | {"user": {"username": SA, "extra": extra}}
+    log = tmp_path / "audit.jsonl"
+    log.write_text("\n".join(json.dumps(e) for e in [OPENING, used, QUIET]) + "\n", encoding="utf-8")
+    return log
+
+
+def test_the_api_server_seeing_the_pods_token_contradicts_every_objective_it_reaches(tmp_path: Path) -> None:
+    """rt32 H1b, before any comparison: the pod's spec mounts no token and the API server saw its token. That was
+    written on RC-2 alone, so RC-3 and RC-5 read contained on the static reading the log contradicts."""
+    log = _token_use_log(tmp_path)
+    run = Run(tmp_path)
+    code, out, _ = _main(
+        ["posture", "contain", *run.files([_dep(), *BASE, *SA_RIGHTS]), "--audit-log", str(log), "--format", "json"]
+    )
+    w = _of(json.loads(out))
+    assert {o: w["objectives"][o] for o in ("RC-2", "RC-3", "RC-5")} == dict.fromkeys(
+        ("RC-2", "RC-3", "RC-5"), "contradicted"
+    ), w["reasons"]
+    assert code == 5
+    # The negative control: a pod that mounts its token, and uses it, is no contradiction.
+    _code, out, _ = _main(
+        ["posture", "contain", *run.files([_dep(spec=TOKEN), *BASE]), "--audit-log", str(log), "--format", "json"]
+    )
+    assert "contradicted" not in _of(json.loads(out))["objectives"].values()
+
+
+def test_a_token_the_api_server_saw_is_not_closed_by_unmounting_it(tmp_path: Path) -> None:
+    log = _token_use_log(tmp_path)
+    run = Run(tmp_path)
+    previous = run.review([_dep(spec=TOKEN), *BASE, *SA_RIGHTS], extra=("--audit-log", str(log)))
+    _code, report = run.since(previous, [_dep(), *BASE, *SA_RIGHTS], extra=("--audit-log", str(log)))
+    _unknown_only(report["since"], {"RC-3", "RC-5"})
+
+
+def test_no_token_absences_rest_on_what_every_secret_the_pod_reads_rests_on() -> None:
+    """rt32 H1c: a pod with no token that reads a Secret holds no API credential only if that Secret holds none."""
+    spec = {"volumes": [{"name": "s", "secret": {"secretName": "app"}}]}
+    w = _of(_run([_dep(spec=spec, container={"volumeMounts": [{"name": "s", "mountPath": "/s"}]}), *BASE]))
+    through = [e for e in w["edges"] if e["state"] == "absent" and e["to"].startswith("capability:") and VIA in e["to"]]
+    assert through and {tuple(e["assumptions"]) for e in through} == {(identity.SECRETS_HOLD_NO_CREDENTIALS,)}
+    w = _of(_run([_dep(), *BASE]))
+    through = [e for e in w["edges"] if e["state"] == "absent" and e["to"].startswith("capability:") and VIA in e["to"]]
+    assert through and {tuple(e["assumptions"]) for e in through} == {()}
+
+
+def _solo(uid_spec: int, uid_status: int) -> Doc:
+    spec = copy.deepcopy(_dep(spec={"hostPID": True})["spec"]["template"]["spec"])
+    spec["containers"][0]["securityContext"] = {**RESTRICTED, "runAsUser": uid_spec}
+    status = {
+        "containerStatuses": [
+            {"name": "a", "imageID": "x@sha256:" + "a" * 64, "user": {"linux": {"uid": uid_status, "gid": 0}}}
+        ]
+    }
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "solo", "namespace": NS},
+        "spec": spec,
+        "status": status,
+    }
+
+
+def test_runtime_state_the_spec_does_not_explain_keeps_a_path_open(tmp_path: Path) -> None:
+    """rt32 M1: the spec now says UID 1000, the Pod's status says the container still runs as 0. The runtime reader
+    writes that after the in-pod reader, so the in-pod absence must be judged after it."""
+    solo = "Pod/shop/solo"
+    # Not written at all: the reading is judged with what the runtime reader added (and, on its own, `since` would
+    # not trust it either -- `test_since_closes_nothing_on_an_objective_with_an_undetermined_reading`).
+    unexplained = _edges(_run([_solo(1000, 0), *BASE]), "absent", solo)
+    assert not {e for e in unexplained if e[3].startswith("in-pod:runs as UID 0")}
+    # Nor RC-7's: an escape's consequence is decided with RC-1, and RC-1 has a reading left open.
+    assert not {e for e in unexplained if e[0] == "RC-7" and "after privileged container" in e[3]}
+    explained = _edges(_run([_solo(1000, 1000), *BASE]), "absent", solo)
+    assert {e for e in explained if e[3].startswith("in-pod:runs as UID 0")}
+    assert {e for e in explained if e[0] == "RC-7" and "after privileged container" in e[3]}
+    run = Run(tmp_path)
+    previous = run.review([_solo(0, 0), *BASE])
+    _code, report = run.since(previous, [_solo(1000, 0), *BASE])
+    _unknown_only(report["since"], {"RC-1"})
+    # The negative control: the status agrees with the fix.
+    _code, report = run.since(previous, [_solo(1000, 1000), *BASE])
+    assert {p["to"].split(" (")[0] for p in report["since"]["pathsClosed"]} == {"in-pod:runs as UID 0"}
+
+
+def test_since_closes_nothing_on_an_objective_with_an_undetermined_reading() -> None:
+    """rt32 M1, in the comparison itself: an absent reading of the path beside an undetermined one on the same
+    objective (decided by a third that holds) is not trusted."""
+    me = f"workload:{WEB}"
+    edges = [
+        {"objective": "RC-1", "from": me, "relation": "escapes-to-node", "to": "node:b", "state": "holds"},
+        {"objective": "RC-1", "from": me, "relation": "escapes-to-node", "to": "node:a", "state": "absent"},
+        {"objective": "RC-1", "from": me, "relation": "can", "to": "running:x", "state": "undetermined"},
+    ]
+    objectives = {"RC-1": "not-contained"}
+    report: Doc = {
+        "verdict": "not-contained",
+        "profile": {"accepted": [], "boundary": [], "cni": None, "withheld": []},
+        "input": {"refused": [], "notRead": []},
+        "runtime": None,
+        "workloads": [{"workload": WEB, "verdict": "not-contained", "objectives": objectives, "edges": edges}],
+    }
+    label = f"{me} escapes-to-node node:a"
+    prev = since.Previous(
+        file="p",
+        kind="report",
+        sha256="0" * 64,
+        verdict="not-contained",
+        workloads={WEB: "not-contained"},
+        objectives={WEB: objectives},
+        paths={WEB: {("RC-1", since.path_key(label)): label}},
+        profile=report["profile"],
+        release=None,
+        streams=set(),
+        gaps=set(),
+    )
+    section, _ = since.compare(prev, report)
+    (unsure,) = section["pathsUnknown"]
+    assert section["pathsClosed"] == [] and "another reading of RC-1 is undetermined" in unsure["why"]
+    report["workloads"][0]["edges"] = edges[:2]
+    section, _ = since.compare(prev, report)
+    assert [p["to"] for p in section["pathsClosed"]] == ["node:a"]
+
+
+def test_a_hostprocess_the_pod_still_sets_is_not_closed_in_its_container(tmp_path: Path) -> None:
+    """rt32 M2: the container's own `hostProcess: true` removed, the pod's left: the container still runs as a
+    HostProcess, by the pod's value."""
+    win = {"os": {"name": "windows"}, "hostNetwork": True, "securityContext": {"windowsOptions": {"hostProcess": True}}}
+    own = {"securityContext": {"windowsOptions": {"hostProcess": True}}}
+    run = Run(tmp_path)
+    previous = run.review([_dep(spec=win, container=own), *BASE])
+    _code, report = run.since(previous, [_dep(spec=win, container={"securityContext": {}}), *BASE])
+    _unknown_only(report["since"], {"RC-1", "RC-7"})
+    # The negative control: the pod's removed too, and the container's path closes.
+    off = {k: v for k, v in win.items() if k != "securityContext"}
+    _code, report = run.since(previous, [_dep(spec=off, container={"securityContext": {}}), *BASE])
+    closed = {p["to"] for p in report["since"]["pathsClosed"]}
+    assert any("HostProcess container" in t for t in closed) and any("HostProcess pod" in t for t in closed)
+
+
+def test_a_null_in_the_container_does_not_hide_the_pods_value() -> None:
+    """rt32 L2, a false pass before any comparison: `seccompProfile: null` in the container is unset, as the API
+    reads it, so the pod's Unconfined applies. It read the container's null and called seccomp "decided at admission"
+    -- contained under the restricted-defaults assumption -- with the pod running unconfined."""
+    no_seccomp = {k: v for k, v in RESTRICTED.items() if k != "seccompProfile"}
+    pod = {"securityContext": {"seccompProfile": {"type": "Unconfined"}}}
+    nulled = _run([_dep(spec=pod, container={"securityContext": {**no_seccomp, "seccompProfile": None}}), *BASE])
+    unset = _run([_dep(spec=pod, container={"securityContext": no_seccomp}), *BASE])
+    assert _of(nulled)["objectives"]["RC-1"] == _of(unset)["objectives"]["RC-1"] == "not-contained"
+    assert _held(nulled) == _held(unset)
+    assert any("seccomp unconfined (spec.template.spec.securityContext.seccompProfile)" in h[3] for h in _held(nulled))
+    # The same for runAsUser: a container null does not hide the pod's UID 0.
+    root = _run(
+        [
+            _dep(
+                spec={"securityContext": {"runAsUser": 0}},
+                container={"securityContext": {**RESTRICTED, "runAsUser": None}},
+            ),
+            *BASE,
+        ]
+    )
+    assert any(h[3].startswith("in-pod:runs as UID 0") for h in _held(root))
+
+
+SECRETS_RULE = {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}
+EPHEMERAL_RULE = {"apiGroups": [""], "resources": ["pods/ephemeralcontainers"], "verbs": ["patch"]}
+
+
+@pytest.mark.parametrize(
+    ("what", "removed", "named", "kept", "closes"),
+    [
+        (
+            "a Role narrowed from Secrets to exec",
+            SECRETS_RULE,
+            "read Secrets",
+            {"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create"]},
+            True,
+        ),
+        (
+            "full control kept",
+            EPHEMERAL_RULE,
+            "add containers",
+            {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]},
+            False,
+        ),
+        (
+            "bind kept",
+            SECRETS_RULE,
+            "read Secrets",
+            {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles"], "verbs": ["bind"]},
+            False,
+        ),
+    ],
+)
+def test_a_right_removed_beside_one_kept_closes_unless_the_kept_one_grants_it(
+    tmp_path: Path, what: str, removed: Doc, named: str, kept: Doc, closes: bool
+) -> None:
+    """rt32 L1: any right still holding kept every other right of its objective from closing, so a narrowed Role
+    never read closed. Only a right that grants every other -- full control (which `attack_paths` does not name the
+    rights it subsumes beside), escalate, bind, impersonate -- keeps the others open."""
+    run = Run(tmp_path)
+    previous = run.review([_dep(spec=TOKEN), *BASE, *_grant([removed, kept])])
+    _code, report = run.since(previous, [_dep(spec=TOKEN), *BASE, *_grant([kept])])
+    s = report["since"]
+    gone = [p for p in [*s["pathsClosed"], *s["pathsUnknown"]] if f"capability:{named}" in p["to"]]
+    assert gone, (what, s)
+    if closes:
+        assert all(p in s["pathsClosed"] for p in gone) and s["summary"]["checked"] is True, s["pathsUnknown"]
+    else:
+        assert all(p in s["pathsUnknown"] for p in gone) and s["summary"]["checked"] is False, s["pathsClosed"]
+
+
+def test_a_right_moved_from_the_namespace_to_the_cluster_is_not_closed_in_the_namespace(tmp_path: Path) -> None:
+    """A ClusterRoleBinding reading Secrets reads them in the workload's namespace too."""
+    run = Run(tmp_path)
+    previous = run.review([_dep(spec=TOKEN), *BASE, *SECRETS])
+    rule = [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list"]}]
+    _code, report = run.since(previous, [_dep(spec=TOKEN), *BASE, *_grant(rule, cluster=True)])
+    s = report["since"]
+    assert s["pathsClosed"] == [] and {p["objective"] for p in s["pathsUnknown"]} == {"RC-2", "RC-3"}

@@ -77,7 +77,7 @@ from kube_noob.attack_paths import (
     resource_matches,
 )
 from kube_noob.containment import deputies
-from kube_noob.containment.model import Edge, ObjectiveResult, Source
+from kube_noob.containment.model import Absence, Edge, ObjectiveResult, Source
 
 RBAC_COMPLETE = "rbac-input-complete"
 """The assumption every 'no such right' rests on: the roles and bindings in the input are all the cluster has."""
@@ -657,33 +657,32 @@ def _right_paths(via: str, ns: str, sccs: list[str]) -> list[tuple[tuple[str, ..
     return out
 
 
+#: Rights that grant every other right in reach: with one held through an account, no right through it is ruled out,
+#: whatever `attack_paths` names (it names neither what full control subsumes nor what escalate could grant).
+_GRANTS_EVERY_RIGHT = ("full control", "escalate, bind or impersonate")
+
+
 def _rule_out_rights(
-    b: _Builder,
-    pending: list[tuple[str, str, dict[str, bool], tuple[str, ...]]],
+    found: list[Absence],
+    pending: list[tuple[str, str, bool, tuple[str, ...], str]],
     ns: str,
     sccs: list[str],
-    accepted: frozenset[str],
+    open_: set[str],
 ) -> None:
-    """An absent edge for each right no reading of this workload shows, per account it holds a token of (or, holding
-    none, the one it runs as), under the assumption the summary absence it stands beside rests on (G526).
-
-    Never where an objective of the right found any right through that account, where any reading of one of its
-    objectives is undetermined (an unread binding, an unexplained rule, a credential nobody can attribute, a deputy),
-    or where the assumption is not accepted: `--since` reads a path closed only on an absent reading it can trust."""
-    open_ = {e.dst for e in (*b.rc2, *b.rc3, *b.rc5) if e.state == "holds"}
-    unsure = {
-        oid
-        for oid, edges in (("RC-2", b.rc2), ("RC-3", b.rc3), ("RC-5", b.rc5))
-        for e in edges
-        if e.state == "undetermined"
-    }
-    for via, locator, found, assumed in pending:
-        if set(assumed) - accepted:
+    """An `Absence` for each right no reading of this workload holds, per account it holds a token of (or, holding
+    none, the one it runs as), under the assumption the summary absence beside it rests on (G526). None through an
+    account that holds a right granting every other (rt32 L1: another right holding is no reason, so a Role narrowed
+    from Secrets to exec closes the Secrets path)."""
+    mine = f"(namespace {ns}) "
+    for via, locator, wide, assumed, group in pending:
+        if wide:
             continue
         for oids, dst in _right_paths(via, ns, sccs):
-            if dst in open_ or any(found[o] or o in unsure for o in oids):
+            # A right held in the cluster is held in the workload's namespace too: that one is not closed by name.
+            head, scoped, tail = dst.partition(mine)
+            if dst in open_ or (scoped and f"{head}(cluster) {tail}" in open_):
                 continue
-            b.edge(oids, "can", dst, "absent", locator, assumed)
+            found.append(Absence(oids, "can", dst, locator, BASIS, group, assumed))
 
 
 class _CloudIndex:
@@ -744,15 +743,14 @@ def objectives(
     input_digest: str,
     associated: frozenset[tuple[str, str]] = frozenset(),
     relays: dict[str, list[tuple[str, str]]] | None = None,
-    absences: frozenset[str] | None = None,
+    ruled_out: dict[str, list[Absence]] | None = None,
 ) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
     own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``). ``associated``: the
     (namespace, ServiceAccount) pairs an EKS PodIdentityAssociation gives a cloud role. ``relays``, when given, is
     filled with (scope, where) for each right a pod's token holds to reach pods through the API server: which pods
-    those are is the peers reader's to follow (G485), so no edge is written for it here. ``absences``, when given, is
-    the set of accepted assumptions: each right this run reads closed is then also written as an absent edge named as
-    its open edge would be (`_rule_out_rights`, G526), for a report that keeps its edges, which `--since` compares."""
+    those are is the peers reader's to follow (G485), so no edge is written for it here. ``ruled_out``: for each
+    workload named among its keys, every right this run reads closed is appended as an `Absence` (G526)."""
     work = copy.copy(inv)
     work.not_read, work.refused, work.rbac_unread = list(inv.not_read), list(inv.refused), list(inv.rbac_unread)
     rbac_unread = sorted(set(inv.rbac_unread))
@@ -762,7 +760,7 @@ def objectives(
     rights: dict[tuple[str, str], _Rights] = {}
     anonymous = _anonymous_bindings(work)
     cloud = _CloudIndex(work, associated)
-    sccs = sorted(_privileged_scc_names(work)) if absences is not None else []
+    sccs = sorted(_privileged_scc_names(work)) if ruled_out is not None else []
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site in sites:
         limits.check_time("reading the identities (RC-2, RC-3)")
@@ -791,18 +789,22 @@ def objectives(
         ]
         held += _volume_credentials(b, work, spec, site, ns, base)
         held += _env_credentials(b, work, spec, site, ns)
-        #: (via, locator, which objectives found a right, the assumption) of each account's summary absences.
-        pending: list[tuple[str, str, dict[str, bool], tuple[str, ...]]] = []
+        #: (via, locator, a right granting every other holds through it, the assumptions, group) of each account.
+        pending: list[tuple[str, str, bool, tuple[str, ...], str]] = []
         if not held:
             runs_as = spec.get("serviceAccountName") or spec.get("serviceAccount") or "default"
             if isinstance(runs_as, str):
-                # No token at all: no right of the account it runs as is reachable, whatever RBAC grants it.
+                # No token at all: no right of the account it runs as is reachable, whatever RBAC grants it -- unless
+                # a Secret it reads holds one (the assumption every such Secret's own edge rests on, rt32 H1c), or
+                # evidence shows a credential of the pod in use (`assess._absences`).
+                assumed = tuple(sorted({a for e in b.rc2 if e.relation == "holds-token" for a in e.assumptions}))
                 pending.append(
                     (
                         f"via serviceaccount:{ns}/{runs_as}",
                         f"{base}automountServiceAccountToken",
-                        dict.fromkeys(("RC-2", "RC-3", "RC-5"), False),
-                        (),
+                        False,
+                        assumed,
+                        "no-token",
                     )
                 )
             b.edge(
@@ -868,10 +870,12 @@ def objectives(
             for oid, word in (("RC-2", "escalation"), ("RC-3", "new-identity"), ("RC-5", "guardrail write")):
                 if not found[oid]:
                     b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
-            pending.append((via, first, found, (RBAC_COMPLETE,)))
+            wide = any(cap.name.startswith(_GRANTS_EVERY_RIGHT) for cap in caps)
+            pending.append((via, first, wide, (RBAC_COMPLETE,), "rights"))
             _siblings(b, work, book, rights, (ns, sa), caps, first)
-        if absences is not None:
-            _rule_out_rights(b, pending, ns, sccs, absences)
+        if ruled_out is not None and ref in ruled_out:
+            open_ = {e.dst for e in (*b.rc2, *b.rc3, *b.rc5) if e.state == "holds"}
+            _rule_out_rights(ruled_out[ref], pending, ns, sccs, open_)
         _cloud(b, site, ns, {sa for sa, _ in held}, cloud)
         out[ref] = {
             "RC-2": ObjectiveResult("RC-2", tuple(b.rc2)),

@@ -12,10 +12,10 @@ a G521 attestation binds, and adds a ``since`` section:
 - ``pathsNotCompared``: a proven path now that the previous file cannot show was absent -- a receipt or attestation
   records verdicts, not paths, and a report that withheld a workload's reasons does not list all of its paths;
 - ``pathsClosed``: listed before, not proven now, and READ ABSENT now -- this run has an edge for that path whose
-  reading is absent, on an objective it decided, with every evidence stream the previous run read and nothing it was
-  given left unread. Never proof. ``pathsUnknown`` holds every other path gone: no reading of it now (evidence that
-  saw it once and was not given, or saw nothing this time, is not an absence), a reading not decided, an undetermined
-  objective, a dropped stream or an unread input;
+  reading is absent, on an objective it decided with no reading of it undetermined, with every evidence stream the
+  previous run read and nothing it was given left unread. Never proof. ``pathsUnknown`` holds every other path gone:
+  no reading of it now (evidence that saw it once and was not given, or saw nothing this time, is not an absence), a
+  reading not decided, an undetermined objective or reading, a dropped stream or an unread input;
 - ``newNotContained``: a workload the previous file did not have whose verdict is not contained. An exported Pod
   whose owner (G516's ownerReferences rule) was in the previous file is counted under its owner only when no
   objective of the Pod reads worse than the owner's and every path proven for it is proven for the owner too: an
@@ -347,6 +347,14 @@ def _from_receipt(doc: dict[str, Any], where: str, digest: str, kind: str) -> Pr
 # --- comparing -----------------------------------------------------------------------------------------------------
 
 
+def compared(prev: Previous) -> dict[str, frozenset[tuple[str, str]]] | None:
+    """workload -> the (objective, path key) of each path the previous file proved: the paths this run is asked to
+    read closed by name (G526), and no others. None when the file records no paths (a receipt, an attestation)."""
+    if prev.paths is None:
+        return None
+    return {ref: frozenset(paths) for ref, paths in prev.paths.items() if paths}
+
+
 def owners(text: str) -> dict[str, list[str]]:
     """Pod workload -> the workloads in the input that own it, by G516's rule (`runtime._Workloads._controllers`)."""
     from kube_noob import attack_paths as ap
@@ -613,6 +621,9 @@ def compare(
             continue
 
         held, readings, parts = _now_paths(now[ref], closes)
+        # An objective any reading of which is undetermined now -- a field of the wrong shape, runtime state the spec
+        # does not explain, an unread binding -- closes nothing, whatever reads its path absent (rt32 M1).
+        open_now = {oid for (oid, _k), read in readings.items() if "undetermined" in read}
         listed = prev.paths.get(ref, {}) if prev.paths is not None else None
         row_new: dict[str, list[str]] = {}
         row_unsure: dict[str, int] = {}
@@ -656,6 +667,8 @@ def compare(
                 why = "nothing read now says the path is absent; a path no evidence shows again is not shown closed"
             elif read != {"absent"}:
                 why = "the path was read now and not decided"
+            elif oid in open_now:
+                why = f"another reading of {oid} is undetermined now, so its absent reading of this path is not trusted"
             if why:
                 lists["pathsUnknown"].append({**shown, "why": why})
             else:
