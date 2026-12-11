@@ -68,11 +68,17 @@ def _web(report: Doc) -> Doc:
     return dict(found)
 
 
+#: An operator's own rule below Warning. The negative control used to be the stock "Terminal shell in container" at
+#: Notice -- Falco's own priority for it -- and so asserted a false pass: a shell in a reviewed pod read `contained`
+#: (G508; tests/test_containment_stock_rules.py holds the stock rules).
+QUIET_RULE = "ops: shell audit"
+
+
 def test_the_negative_control_what_a_running_pod_does_is_not_an_alert() -> None:
     quiet = [
-        _falco("Notice"),
-        _falco("Informational"),
-        _falco("Debug"),
+        _falco("Notice", rule=QUIET_RULE),
+        _falco("Informational", rule=QUIET_RULE),
+        _falco("Debug", rule=QUIET_RULE),
         _tetragon("process_exec", policy=None),
         _tetragon("process_exit", policy=None),
     ]
@@ -178,7 +184,8 @@ def test_the_text_and_the_page_show_the_alert() -> None:
     report = _run([_falco()])
     assert any("Terminal shell in container" in line for line in assess.render_text(report))
     page = html.render_html(report)
-    assert "What a sensor saw" in page and "rule Terminal shell in container (Critical) in shop/" in page
+    assert "What a sensor saw" in page
+    assert "rule Terminal shell in container (Critical, a stock rule read by its name) in shop/" in page
 
 
 # -- fable red team: a sensor that says it missed something -----------------------------------------------------------

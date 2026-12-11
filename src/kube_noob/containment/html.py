@@ -413,7 +413,8 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         rows = '<li class="unreadable">unreadable; read the JSON report</li>'
     else:
         rows = "".join(
-            f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}) in "
+            f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}"
+            f"{', a stock rule read by its name' if a.get('stock') is True else ''}) in "
             f"{_t(a.get('pod'), 200) or 'no pod it names'} <time>{_t(a.get('at'), 60)}</time></li>"
             if isinstance(a, dict)
             else '<li class="unreadable">an unreadable entry</li>'
@@ -466,6 +467,20 @@ def _sensors(sensed: object) -> tuple[str, bool]:
             f"<p>{other} alerts came from other Falco sources (k8saudit, cloud plugins): they are about the API "
             "or a cloud, not a pod&#39;s syscalls. <code>--audit-log</code> reads the API server.</p>"
         )
+    quiet = _items(sensed.get("notedRules"))
+    if quiet:
+        body += (
+            "<h3>Rules below Warning, noted and not read as alerts</h3><ul>"
+            + "".join(
+                f"<li>{_t(q.get('rule'), 200)}: {_t(q.get('count'), 12)}</li>"
+                if isinstance(q, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for q in quiet
+            )
+            + f"{_more(sensed.get('notedRulesWithheld'), ' rules')}</ul>"
+        )
+    elif quiet is None:
+        body += '<p class="unreadable">The list of noted rules is unreadable; read the JSON report.</p>'
     noted = _count(sensed.get("noted"))
     lead = (
         f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "

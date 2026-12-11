@@ -332,7 +332,8 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
         owners = w.of_pod(a.ns, a.pod)
         if not owners:
             unmatched.append(f"{a.ns}/{a.pod}")
-        targets = [(ref, "RC-1", f"running:{what}") for ref in owners] or [
+        # A stock Falco rule about the network takes RC-4 away, not RC-1 (G508).
+        targets = [(ref, a.objective, f"running:{what}") for ref in owners] or [
             (ref, "RC-4", f"running:a pod the input does not hold, {a.ns}/{a.pod}: {what}")
             for ref, _site in w.by_ns.get(a.ns, [])
         ]
@@ -580,12 +581,22 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     out += [f"sensor: {reason}" for reason in sensed["reasons"]]
     for a in sensed["alerts"][:10]:
         where = f"pod '{flat(a['pod'])}'" if a["pod"] else "no pod named"
+        stock = f", a stock rule read by its name, on {flat(a.get('objective', 'RC-1'))}" if a.get("stock") else ""
         out.append(
-            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}) in {where} at {flat(a['at'])}"
+            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}{stock}) in {where} "
+            f"at {flat(a['at'])}"
         )
     more = max(0, len(sensed["alerts"]) - 10) + int(sensed["alertsWithheld"])
     if more:
         out.append(f"  and {more} more alerts; --format json lists the first 50")
+    quiet = sensed.get("notedRules") or []
+    if quiet:
+        more_quiet = int(sensed.get("notedRulesWithheld", 0))
+        out.append(
+            "  noted, below Warning, and not read as alerts: "
+            + ", ".join(f"'{flat(q['rule'])}' x{q['count']}" for q in quiet[:10])
+            + (f" and {len(quiet) - 10 + more_quiet} more rules" if len(quiet) > 10 or more_quiet else "")
+        )
     for f in sensed.get("flows", [])[:10]:
         out.append(f"  connection out: pod '{flat(f['pod'])}' reached {flat(f['to'])} at {flat(f['at'])} (Hubble)")
     for r in sensed.get("refuted", [])[:10]:
