@@ -1514,6 +1514,7 @@ def test_the_trend_does_not_draw_an_undetermined_day_as_a_complete_read(bundles:
 NOT_A_VERDICT_VIEW: dict[str, str] = {
     "gate.forbids_verdict": "a predicate over one skip reason, not an output",
     "gate.unreadable_reason": "a predicate over one file's bytes, not an output",
+    "gate.loads_as_manifest": "a predicate: whether -f reads a file found in a directory as manifests (G506)",
     "gate.not_opened_reason": "a predicate over one file a directory walk left alone, not an output (G351)",
     "gate.verdict_word": "THE predicate every renderer here reads; it has no output of its own",
     "gate.render": "renders a Helm chart to manifests; it runs before the audit and reports no verdict",
