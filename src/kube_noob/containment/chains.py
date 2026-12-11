@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 from typing import Any
 
+from kube_noob import attack_paths as ap
 from kube_noob.containment import runtime
 from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import Edge, Source
@@ -85,12 +86,31 @@ def _forbidden(e: runtime.Event) -> bool:
     return e.code == 403 or e.decision == "forbid"
 
 
+#: What a pod's token creates or changes that runs code: in ANY namespace, reviewed or not (rt19 H2). A pod made in
+#: kube-system by a reviewed pod's token is a step, though no reviewed workload's verdict rests on kube-system.
+_RUNS_CODE = frozenset({"pods", "deployments", "daemonsets", "statefulsets", "replicasets", "jobs", "cronjobs"})
+
+
 def _escalates(e: runtime.Event, w: runtime._Workloads) -> bool:
-    """A write `runtime` reads as one the verdict rests on, a token minted, or a certificate asked for (G512)."""
+    """A write `runtime` reads as one the verdict rests on, a token minted, a certificate asked for, or something that
+    runs code created or changed in any namespace (G512, rt19 H2)."""
     if e.refused or runtime._entering(e) is not None or e.verb not in runtime._WRITES:
         return False
     csr = e.group == "certificates.k8s.io" and e.resource == "certificatesigningrequests" and not e.sub
-    return (csr and e.verb == "create") or runtime._minted(e) or bool(runtime._touches(e, w))
+    runs = e.resource in _RUNS_CODE and e.verb in {"create", "update", "patch"} and e.sub in {"", "ephemeralcontainers"}
+    return (csr and e.verb == "create") or runs or runtime._minted(e) or bool(runtime._touches(e, w))
+
+
+def _reads_elsewhere(e: runtime.Event, own_ns: str) -> bool:
+    """Secrets read by a pod's token in a namespace that is not its own (rt19 H2): a step towards another identity."""
+    return (
+        not e.refused
+        and e.resource == "secrets"
+        and not e.group
+        and e.verb in {"get", "list", "watch"}
+        and bool(e.ns)
+        and e.ns != own_ns
+    )
 
 
 def _burst(found: list[runtime.Event], link: str) -> _Step | None:
@@ -134,20 +154,27 @@ def read(
 
     for e in log.events:
         inside = runtime._entering(e)
+        who = _bound(e)
         if inside is not None and not e.refused:
             ns, pod = inside
             pod_steps.setdefault((ns, pod), []).append(
                 _Step("entered", e.when, e.at, f"{e.user} {runtime._how(e)}", "pod name")
             )
-        who = _bound(e)
+            if who is not None:
+                # A pod's token entering ANOTHER pod is that token's pod moving sideways (rt19 M4).
+                link = "pod uid" if who[3] else "pod name and account"
+                by_token(who, _Step("escalate", e.when, e.at, f"{runtime._how(e)} pod {ns}/{pod}", link))
         if who is None:
             continue
         link = "pod uid" if who[3] else "pod name and account"
+        if _reads_elsewhere(e, who[0]):
+            by_token(who, _Step("escalate", e.when, e.at, f"{e.verb} {e.what} (another namespace)", link))
         if e.group == "authorization.k8s.io" and e.resource in _REVIEWS and e.verb == "create":
             by_token(who, _Step("recon", e.when, e.at, f"asked the API server what it may do ({e.resource})", link))
         if _forbidden(e):
             refused.setdefault(who, []).append(e)
-        if _escalates(e, w):
+        # A write from before the input was collected is already in it, as `judge` reads writes (rt19 M1).
+        if _escalates(e, w) and runtime._after(log, e):
             by_token(who, _Step("escalate", e.when, e.at, f"{e.verb} {e.what}", link))
     # Only a token PROVEN used away is a step. A use nobody could compare is an unknown, which G509 already puts on
     # the verdict; as a step it would join every pod a restart or a missing export left uncompared to its own writes.
@@ -178,6 +205,15 @@ def read(
     # that has a UID, stands for its own when there is none, and is unlinked when there are two.
     pods: dict[_Pod, list[_Step]] = {}
     unlinked: list[dict[str, Any]] = []
+    # Every Pod the input holds is a pod an entry or a cloud role can join, whether or not its token made a request
+    # (rt19 H1: an exec into a pod that never called the API, beside a role its account took, was no chain).
+    for _ref, site in sites:
+        if site.obj.get("kind") == "Pod":
+            sa = str(site.spec.get("serviceAccountName") or site.spec.get("serviceAccount") or "default")
+            uid = str((site.obj.get("metadata") or {}).get("uid") or "")
+            key = (ap._ns(site.obj), ap._name(site.obj), sa, uid)
+            if not any(k[:3] == key[:3] for k in token_steps):
+                pods.setdefault(key, [])
     with_uid = sorted(k for k in token_steps if k[3])
     for k in with_uid:
         pods[k] = list(token_steps[k])
@@ -203,10 +239,15 @@ def read(
             unlinked += [_unlinked(f"{ns}/{pod}", "", s, why) for s in steps]
     for (ns, sa), steps in sorted(cloud_steps.items()):
         same = [p for p in pods if (p[0], p[2]) == (ns, sa)]
-        if len(same) == 1:
+        # Every reviewed workload that runs as the account is a candidate too, not only pods that called the API: one
+        # pod with a token step beside another workload of the account blamed the wrong one (rt19 H1).
+        running = set(w.by_account.get((ns, sa), []))
+        theirs = {r for p in same for r in w.of_pod(p[0], p[1])}
+        if len(same) == 1 and running <= theirs:
             pods[same[0]].extend(steps)
-        elif same:
-            why = f"{len(same)} pods ran as this account, and the cloud record names only the account"
+        elif same or running:
+            n = max(len(same), len(running | theirs))
+            why = f"{n} pods or workloads run as this account, and the cloud record names only the account"
             unlinked += [_unlinked("", f"{ns}/{sa}", s, why) for s in steps]
 
     chains: list[dict[str, Any]] = []
@@ -227,7 +268,10 @@ def read(
             _RANK[a.stage] <= _RANK[b.stage] for a, b in pairwise(steps)
         )
         sequence = [s.stage for i, s in enumerate(steps) if i == 0 or steps[i - 1].stage != s.stage]
-        owners = w.of_pod(ns, pod)
+        # The pod's own workload is the one that runs as the token's account (rt19 M2); a pod name that only looks
+        # like another workload's keeps every match, so a mismatch blames too many, never none.
+        placed = w.of_pod(ns, pod)
+        owners = [r for r in placed if r in w.by_account.get((ns, sa), [])] or placed
         chains.append(
             {
                 "pod": f"{ns}/{pod}",

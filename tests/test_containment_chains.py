@@ -267,7 +267,7 @@ def test_a_cloud_exchange_two_pods_of_its_account_could_have_made_is_unlinked() 
     report = _run(events, docs, trail=[_irsa()], clusters=("prod", ISSUER))
     assert report["runtime"]["chains"] == []
     (cloud_step,) = [u for u in report["runtime"]["unlinked"] if u["step"] == "cloud"]
-    assert "2 pods ran as this account" in cloud_step["why"]
+    assert "2 pods or workloads run as this account" in cloud_step["why"]
 
 
 def test_a_sensor_alert_in_the_pod_is_an_entry() -> None:
@@ -360,3 +360,70 @@ def test_a_token_use_nobody_could_compare_is_not_a_step() -> None:
     report = _run([HOME, _bind(40, uid=UID2)])
     assert report["runtime"]["chains"] == []
     assert report["runtime"]["tokenUse"]["uncompared"]
+
+
+# rt19 (Opus) on G512: each finding, reproduced.
+
+
+def test_an_entry_and_a_cloud_role_join_a_pod_that_never_called_the_api() -> None:
+    """rt19 H1: an exec into `worker`, which made no request, and a role its account took were no chain; with `web`'s
+    recon beside them, the role joined `web`. Every Pod the input holds is a candidate."""
+    docs = _docs(_worker())
+    report = _run([_exec(10, pod="worker")], docs, trail=[_irsa()], clusters=("prod", ISSUER))
+    (chain,) = report["runtime"]["chains"]
+    assert chain["pod"] == f"{NS}/worker" and chain["sequence"] == ["entered", "cloud"]
+
+
+def test_a_cloud_role_two_workloads_could_have_taken_is_unlinked_even_if_one_never_called() -> None:
+    """rt19 H1: `web` asked what it may do, and a Deployment of the same account never called the API; the role is
+    unlinked, not joined to the one pod that happened to make a request."""
+    from tests.test_containment_sideways import _dep
+
+    docs = _docs(_pod(), _dep("api"))
+    report = _run([HOME, _review(20)], docs, trail=[_irsa()], clusters=("prod", ISSUER))
+    assert all("cloud" not in c["sequence"] for c in report["runtime"]["chains"])
+    assert [u for u in report["runtime"]["unlinked"] if u["step"] == "cloud"]
+
+
+def test_making_a_pod_in_a_namespace_nobody_reviewed_is_a_step() -> None:
+    """rt19 H2: a reviewed pod's token creating a pod in kube-system escaped every write reader."""
+    pwn = _use(
+        [POD_IP],
+        at=_at(40),
+        n=41,
+        verb="create",
+        objectRef={"resource": "pods", "namespace": "kube-system", "name": "pwn"},
+        responseStatus={"code": 201},
+    )
+    (chain,) = _run([HOME, _exec(10), pwn])["runtime"]["chains"]
+    assert chain["sequence"] == ["entered", "escalate"]
+
+
+def test_a_write_from_before_the_input_was_collected_is_not_a_step() -> None:
+    """rt19 M1: `judge` reads writes after collection only; a chain read the start-up write too."""
+    early = _bind(40) | {"stageTimestamp": "2026-12-08T09:59:30Z", "requestReceivedTimestamp": "2026-12-08T09:59:30Z"}
+    report = _run([HOME, early, _review(20)])
+    assert report["runtime"]["chains"] == []
+    assert report["verdict"] == "contained"
+
+
+def test_a_pods_token_entering_another_pod_is_its_own_step() -> None:
+    """rt19 M4: `web`'s token exec'd into `worker`; `web` read as recon only."""
+    docs = _docs(_pod(), _worker())
+    sideways = _use(
+        [POD_IP],
+        at=_at(25),
+        n=25,
+        verb="create",
+        objectRef={"resource": "pods", "subresource": "exec", "namespace": NS, "name": "worker"},
+        responseStatus={"code": 101},
+    )
+    chains_ = _run([HOME, _review(20), sideways], docs)["runtime"]["chains"]
+    assert any(c["pod"] == f"{NS}/web" and c["sequence"] == ["recon", "escalate"] for c in chains_)
+
+
+def test_the_page_names_each_chains_workload_and_an_unknown_time() -> None:
+    """rt19 L3."""
+    report = _run([HOME, _exec(None), _review(20)])
+    page = html.render_html(report)
+    assert "workload Pod/shop/web" in page and "an unknown time" in page

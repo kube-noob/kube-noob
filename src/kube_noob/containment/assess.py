@@ -634,7 +634,7 @@ def _chain_lines(ran: dict[str, Any]) -> list[str]:
     more = int(ran.get("reconWithheld", 0)) + max(0, len(recon) - 10)
     more += int(ran.get("unlinkedWithheld", 0)) + max(0, len(ran.get("unlinked") or []) - 10)
     if more:
-        out.append(f"  and {more} more recon or unlinked steps; --format json lists them")
+        out.append(f"  and {more} more recon or unlinked steps; --format json lists the first 50 of each")
     return out
 
 
