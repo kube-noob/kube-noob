@@ -1047,8 +1047,8 @@ def _runtime_controls() -> list[Control]:
                 "posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and "
                 "objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS "
                 "cannot show were absent, the new workloads not contained, the paths closed only where the objective "
-                "is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable; "
-                "the exit code stays the assessment's, and --fail-on-worse raises it to 1",
+                "is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, "
+                "with since.summary's counts and regressed: true or false; the exit code is always the assessment's",
             ),
             "kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json",
             (),

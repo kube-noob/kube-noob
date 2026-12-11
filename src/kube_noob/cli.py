@@ -3202,15 +3202,10 @@ def build_parser() -> argparse.ArgumentParser:
         "that reappeared, the paths the previous file cannot show were absent (a receipt records no paths), the paths "
         "closed (never proof; one whose objective is not decided now is unknown, not closed), the new workloads that "
         "are not contained, and whether the two are comparable (release, assumptions, profile, CNI, evidence). A "
-        "workload is compared by Kind/namespace/name: one renamed is gone and new. The exit code is the assessment's. "
+        "workload is compared by Kind/namespace/name: one renamed is gone and new. since.summary counts what got worse "
+        "and says regressed: true or false. The exit code is always the assessment's, raised and lowered by nothing. "
         "A file that is not one of those, truncated, of another schema, with a key given twice or over 64 MB is "
         "refused (exit 4)",
-    )
-    pct.add_argument(
-        "--fail-on-worse",
-        action="store_true",
-        help="with --since: exit 1 when a verdict or an objective is worse, a path reappeared or could not be "
-        "compared, or a new workload is not contained; an assessment that exits 5 still exits 5",
     )
 
     prc = posub.add_parser(
@@ -5502,8 +5497,6 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             "an attestation carries a receipt, which binds the report a SARIF or OSCAL document replaces; write or "
             "check the attestation with --format text, json, yaml or html, then export in a run of its own"
         )
-    if a.fail_on_worse and not a.since:
-        raise ConfigError("--fail-on-worse fails on what got worse since an earlier review; give --since PREVIOUS too")
     if a.since and a.oscal:
         raise ConfigError(
             "--since adds a comparison that an OSCAL document does not carry; compare with --format text, json, yaml, "
@@ -5738,18 +5731,12 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     code = int(report["exitCode"])
     since_baseline: dict[str, Any] | None = None
     if previous is not None:
-        report["since"], since_baseline = since_module.compare(
-            previous, report, owned_by=since_module.owners(given), fail_on_worse=a.fail_on_worse
-        )
+        report["since"], since_baseline = since_module.compare(previous, report, owned_by=since_module.owners(given))
         if not exported:
             # The edges were kept to compare with; the report is the one `--format json` always prints.
             for w in report["workloads"]:
                 w.pop("edges", None)
                 w.pop("everyReason", None)
-        # The top-level exit code is the command's in every format, and the assessment's is kept beside it (rt23 H3).
-        code = since_module.exit_code(code, report["since"])
-        report["since"]["exitCode"] = code
-        report["assessmentExitCode"], report["exitCode"] = report["exitCode"], code
     if receipt_target is not None or attestation_target is not None:
         written = contain_receipt.build(
             report=report,

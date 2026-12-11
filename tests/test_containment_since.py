@@ -3,14 +3,15 @@
 The rules this file holds:
 
 - **The negative control is quiet**: the same inputs twice give nothing worse, nothing reappeared, nothing closed,
-  a comparable pair, and the assessment's exit code, with or without `--fail-on-worse`.
+  a comparable pair, `regressed: false`, and the assessment's exit code.
 - **Each change is named**: worse, better, same, new and gone per workload, each objective's change, a proven path
   the previous report did not list (`pathsReappeared`), and a new workload that is not contained.
 - **A path is closed only on a decided objective with nothing unread**; one whose objective is undetermined now, or
   in a run that could not read everything it was given, is `unknown`. Closed is never proof, and better is not either:
   the exit code stays the assessment's.
 - **A Pod is counted under the owner G516 finds for it**, unless it reads worse than its owner.
-- **`--fail-on-worse` raises the exit to 1 and never lowers a 5**; without it the exit is the assessment's.
+- **`since.summary` counts each change and says `regressed`**, and the exit code is always the assessment's: a
+  comparison neither raises nor lowers it. There is no `--fail-on-worse`.
 - **A previous file that is not one is refused** (exit 4), and one that is not there, or the wrong kind of path, is a
   usage error (exit 2).
 - **Every renderer says it**, and the SARIF `baselineState` values are the schema's.
@@ -114,18 +115,29 @@ def test_the_negative_control_the_same_inputs_twice_change_nothing(
 ) -> None:
     run = Run(tmp_path)
     previous = run.review(docs)
-    for extra in ((), ("--fail-on-worse",)):
-        code, report, err = run.since(previous, docs, *extra)
-        s = report["since"]
-        assert (code, report["exitCode"], report["assessmentExitCode"], s["exitCode"]) == (expected,) * 4, err
-        assert s["comparable"] is True and s["notComparable"] == []
-        assert s["bundle"]["change"] == "same"
-        assert set(s["totals"].values()) == {0}
-        assert s["counts"] == {"worse": 0, "better": 0, "same": len(report["workloads"]), "new": 0, "gone": 0}
-        assert (s["workloads"], s["pathsReappeared"], s["pathsClosed"], s["pathsUnknown"]) == ([], [], [], [])
-        assert s["failOnWorse"] == {"given": bool(extra), "worse": [], "failed": False}
-        # The report is the one --format json prints without --since: the edges kept to compare with are not in it.
-        assert not [w for w in report["workloads"] if "edges" in w or "everyReason" in w]
+    code, report, err = run.since(previous, docs)
+    s = report["since"]
+    assert (code, report["exitCode"]) == (expected, expected) and "assessmentExitCode" not in report, err
+    assert s["comparable"] is True and s["notComparable"] == []
+    assert s["bundle"]["change"] == "same"
+    assert s["summary"] == {
+        "regressed": False,
+        "worse": 0,
+        "objectivesWorse": 0,
+        "bundleWorse": False,
+        "reappeared": 0,
+        "newNotContained": 0,
+        "notCompared": 0,
+        "better": 0,
+        "closed": 0,
+        "unknown": 0,
+    }
+    assert s["counts"] == {"worse": 0, "better": 0, "same": len(report["workloads"]), "new": 0, "gone": 0}
+    assert (s["workloads"], s["pathsReappeared"], s["pathsClosed"], s["pathsUnknown"]) == ([], [], [], [])
+    # The report is the one --format json prints without --since: the edges kept to compare with are not in it.
+    assert not [w for w in report["workloads"] if "edges" in w or "everyReason" in w]
+    code, text, _ = run.since(previous, docs, fmt="text")
+    assert "regressed: false;" in text.splitlines()[0] and code == expected
 
 
 # -- each change ----------------------------------------------------------------------------------------------------
@@ -155,7 +167,19 @@ def test_each_change_is_named_per_workload_and_objective(tmp_path: Path) -> None
     assert {(p["workload"], p["objective"]) for p in s["pathsReappeared"]} == {(WEB, "RC-1"), (WEB, "RC-7")}
     assert s["better"] == [{"workload": BAD, "was": "not-contained", "now": "contained"}]
     assert since.BETTER_IS_NOT_PROOF in s["notes"] and since.RENAMED in s["notes"]
-    assert code == 1 == report["assessmentExitCode"]
+    assert s["summary"] == {
+        "regressed": True,
+        "worse": 1,
+        "objectivesWorse": 2,
+        "bundleWorse": False,
+        "reappeared": 2,
+        "newNotContained": 1,
+        "notCompared": 0,
+        "better": 1,
+        "closed": 2,
+        "unknown": 0,
+    }
+    assert code == 1 == _plain(run, now)
 
 
 def test_a_path_that_reappears_after_a_fix_is_named_with_its_objective_and_ends(tmp_path: Path) -> None:
@@ -173,7 +197,7 @@ def test_a_path_that_reappears_after_a_fix_is_named_with_its_objective_and_ends(
         assert p["path"] == f"{p['from']} {p['relation']} {p['to']}"
     # Against the first review, which had it, the same path has not reappeared.
     code, report, _ = run.since(first, broken)
-    assert report["since"]["pathsReappeared"] == [] and report["since"]["totals"]["pathsReappeared"] == 0
+    assert report["since"]["pathsReappeared"] == [] and report["since"]["summary"]["reappeared"] == 0
     assert code == 1
 
 
@@ -198,7 +222,9 @@ def test_a_path_gone_on_a_decided_objective_is_closed_and_not_proof(tmp_path: Pa
     s = report["since"]
     assert {(p["objective"], p["relation"]) for p in s["pathsClosed"]} == {("RC-2", "can"), ("RC-3", "can")}
     assert s["pathsUnknown"] == [] and since.CLOSED_IS_NOT_PROOF in s["notes"]
-    assert code == 0 == report["assessmentExitCode"]
+    # Closed is counted, and is not a regression.
+    assert (s["summary"]["closed"], s["summary"]["regressed"]) == (2, False)
+    assert code == 0
 
 
 def test_a_path_read_absent_on_an_assumption_nobody_accepted_is_unknown_beside_a_proven_one() -> None:
@@ -259,21 +285,21 @@ def test_a_path_gone_where_evidence_is_missing_is_unknown_not_closed(tmp_path: P
         why = "its objective is undetermined now"
         assert report["since"]["comparable"] is False
     s = report["since"]
-    assert s["pathsClosed"] == [] and s["totals"]["pathsClosed"] == 0
+    assert s["pathsClosed"] == [] and (s["summary"]["closed"], s["summary"]["unknown"]) == (0, 2)
     assert {p["objective"] for p in s["pathsUnknown"]} == {"RC-2", "RC-3"}
     assert {why in p["why"] for p in s["pathsUnknown"]} == {True}
     assert since.CLOSED_IS_NOT_PROOF not in s["notes"]
-    assert code == 5 == report["assessmentExitCode"]
+    assert code == 5
 
 
 def test_better_is_never_proof_and_the_exit_stays_the_assessments(tmp_path: Path) -> None:
     run = Run(tmp_path)
     previous = run.review([_dep(container=PRIVILEGED), *BASE])
     # Better, and contained: exit 0 is the assessment's own.
-    code, report, _ = run.since(previous, [_dep(), *BASE], "--fail-on-worse")
+    code, report, _ = run.since(previous, [_dep(), *BASE])
     s = report["since"]
     assert s["better"] and s["bundle"]["change"] == "better" and since.BETTER_IS_NOT_PROOF in s["notes"]
-    assert (code, s["failOnWorse"]["failed"]) == (0, False)
+    assert (code, s["summary"]["better"], s["summary"]["regressed"]) == (0, 1, False)
     # Better, from a proven path to undetermined: listed, and the exit is the undetermined assessment's 5.
     code, report, _ = run.since(previous, [_dep(), *BASE], accepted=frozenset())
     s = report["since"]
@@ -282,22 +308,29 @@ def test_better_is_never_proof_and_the_exit_stays_the_assessments(tmp_path: Path
     assert code == 5 == _plain(run, [_dep(), *BASE], frozenset())
 
 
-# -- --fail-on-worse ------------------------------------------------------------------------------------------------
+# -- the exit code is the assessment's -------------------------------------------------------------------------------
 
 
-def test_fail_on_worse_names_what_got_worse_and_never_lowers_a_5(tmp_path: Path) -> None:
+def test_a_regression_never_changes_the_exit_code_and_a_5_stays_5(tmp_path: Path) -> None:
     run = Run(tmp_path)
     previous = run.review([_dep(), *BASE])
     worse = [_dep(container=PRIVILEGED), *BASE]
     code, report, _ = run.since(previous, worse)
-    assert (code, report["since"]["failOnWorse"]["failed"]) == (1, False)
-    code, report, _ = run.since(previous, worse, "--fail-on-worse")
-    f = report["since"]["failOnWorse"]
-    assert (code, f["failed"]) == (1, True) and {"verdict-worse", "path-reappeared"} <= set(f["worse"])
-    # Worse, from contained to undetermined: 5, the assessment's, is kept.
-    code, report, _ = run.since(previous, [_dep(), *BASE], "--fail-on-worse", accepted=frozenset())
+    assert (code, report["exitCode"], report["since"]["summary"]["regressed"]) == (1, 1, True)
+    # Worse, from contained to undetermined: regressed, and exit 5, the assessment's.
+    code, report, _ = run.since(previous, [_dep(), *BASE], accepted=frozenset())
     assert report["since"]["worse"] == [{"workload": WEB, "was": "contained", "now": "undetermined"}]
-    assert (code, report["assessmentExitCode"], report["since"]["failOnWorse"]["failed"]) == (5, 5, True)
+    assert (code, report["since"]["summary"]["regressed"]) == (5, True)
+
+
+def test_the_removed_flag_is_refused_by_the_parser(tmp_path: Path) -> None:
+    run = Run(tmp_path)
+    previous = run.review([_dep(), *BASE])
+    argv = ["posture", "contain", *run.files([_dep(), *BASE]), "--since", str(previous), "--fail-on-worse"]
+    err = io.StringIO()
+    with redirect_stderr(err), pytest.raises(SystemExit) as stopped:
+        cli.main(argv)
+    assert stopped.value.code == 2 and "unrecognized arguments: --fail-on-worse" in err.getvalue()
 
 
 def _evidence_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -318,23 +351,23 @@ def _evidence_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(assess.admission, "objectives", with_rc6)
 
 
-def test_fail_on_worse_raises_a_contained_run_to_1_when_a_path_reappeared(
+def test_a_contained_run_that_regressed_still_exits_0_and_says_regressed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The one shape where the assessment exits 0 and something is worse: a path only the evidence-only RC-6 shows.
-    Every other worse reading makes the assessment itself exit 1 or 5, which the flag keeps."""
+    The comparison does not raise the exit (every other worse reading makes the assessment exit 1 or 5 itself); it
+    says `regressed: true`, which a CI reads from the JSON."""
     run = Run(tmp_path)
     previous = run.review([_dep(), *BASE])
     _evidence_only(monkeypatch)
     code, report, _ = run.since(previous, [_dep(), *BASE])
-    assert (code, report["verdict"], report["assessmentExitCode"]) == (0, "contained", 0)
+    assert (code, report["verdict"], report["exitCode"]) == (0, "contained", 0)
     assert [p["objective"] for p in report["since"]["pathsReappeared"]] == ["RC-6"]
-    code, report, _ = run.since(previous, [_dep(), *BASE], "--fail-on-worse")
-    assert (code, report["exitCode"], report["assessmentExitCode"]) == (1, 1, 0)
-    assert report["since"]["failOnWorse"]["worse"] == ["objective-worse", "path-reappeared"]
-    code, text, _ = run.since(previous, [_dep(), *BASE], "--fail-on-worse", fmt="text")
-    assert code == 1 and text.splitlines()[0].startswith("since '") and "FAILED" in text.splitlines()[0]
-    assert "(assessment exit 0)" in text
+    summary = report["since"]["summary"]
+    assert (summary["regressed"], summary["reappeared"], summary["objectivesWorse"]) == (True, 1, 1)
+    code, text, _ = run.since(previous, [_dep(), *BASE], fmt="text")
+    first = text.splitlines()[0]
+    assert code == 0 and first.startswith("since '") and "regressed: true;" in first and "(exit 0)" in first
 
 
 # -- a Pod and its owner (G516) -------------------------------------------------------------------------------------
@@ -417,14 +450,15 @@ def test_a_receipt_or_attestation_gives_verdicts_and_says_paths_were_not_compare
     target = tmp_path / f"{kind}.json"
     code, _out, err = _main(["posture", "contain", *run.files(docs), f"--{kind}", str(target), "--format", "json"])
     assert target.is_file(), err
-    code, report, _ = run.since(target, [*docs, *SECRETS], "--fail-on-worse")
+    code, report, _ = run.since(target, [*docs, *SECRETS])
     s = report["since"]
     assert s["previous"]["kind"] == kind and s["previous"]["pathsRecorded"] is False and s["comparable"] is True
     # RC-1 was not contained before: its paths cannot be compared. RC-2 was contained: its new path reappeared.
     assert {p["objective"] for p in s["pathsNotCompared"]} == {"RC-1", "RC-7"}
     assert {p["why"] for p in s["pathsNotCompared"]} == {since.VERDICTS_ONLY}
     assert {p["objective"] for p in s["pathsReappeared"]} == {"RC-2", "RC-3"}
-    assert "path-not-compared" in s["failOnWorse"]["worse"] and code == 1
+    assert (s["summary"]["notCompared"], s["summary"]["reappeared"], s["summary"]["regressed"]) == (2, 2, True)
+    assert code == 1
 
 
 def test_a_report_that_withheld_a_workloads_reasons_cannot_show_its_paths_were_absent(tmp_path: Path) -> None:
@@ -438,11 +472,13 @@ def test_a_report_that_withheld_a_workloads_reasons_cannot_show_its_paths_were_a
     w["reasons"] = [r for r in w["reasons"] if "RC-7: path out" not in r]
     w["reasonsWithheld"] = 1
     previous.write_text(json.dumps(doc))
-    code, report, _ = run.since(previous, docs, "--fail-on-worse")
+    code, report, _ = run.since(previous, docs)
     s = report["since"]
     (unsure,) = s["pathsNotCompared"]
     assert unsure["objective"] == "RC-7" and "withheld 1 reason(s)" in unsure["why"]
-    assert s["pathsReappeared"] == [] and s["failOnWorse"]["worse"] == ["path-not-compared"] and code == 1
+    assert s["pathsReappeared"] == [] and code == 1
+    # Not shown absent is not shown fine: it alone makes the comparison regressed.
+    assert (s["summary"]["notCompared"], s["summary"]["worse"], s["summary"]["regressed"]) == (1, 0, True)
 
 
 # -- refusals -------------------------------------------------------------------------------------------------------
@@ -506,7 +542,6 @@ def test_a_previous_file_not_there_or_in_the_wrong_place_is_a_usage_error(tmp_pa
     argv = ["posture", "contain", *run.files([_dep(), *BASE])]
     for extra, says in (
         (["--since", "-"], "not standard input"),
-        (["--fail-on-worse"], "give --since PREVIOUS too"),
         (["--since", str(previous), "--oscal"], "an OSCAL document does not carry"),
         (["--since", str(previous), "--receipt", str(tmp_path / "r.json")], "in a run of their own"),
         (["--since", str(previous), "--verify-receipt", str(previous)], "in a run of their own"),
@@ -531,26 +566,28 @@ def test_every_renderer_says_what_got_worse(tmp_path: Path) -> None:
     previous = run.review([_dep(), _dep("bad", container=PRIVILEGED), *BASE])
     now = [_dep(container=PRIVILEGED), _dep("bad", container=PRIVILEGED), _dep("new", {"hostPID": True}), *BASE]
     codes = {}
-    code, report, _ = run.since(previous, now, "--fail-on-worse")
+    code, report, _ = run.since(previous, now)
     codes["json"] = code
-    assert report["since"]["totals"]["worse"] == 1 and report["since"]["totals"]["newNotContained"] == 1
-    code, out, _ = run.since(previous, now, "--fail-on-worse", fmt="yaml")
+    summary = report["since"]["summary"]
+    assert (summary["regressed"], summary["worse"], summary["newNotContained"]) == (True, 1, 1)
+    code, out, _ = run.since(previous, now, fmt="yaml")
     codes["yaml"] = code
     assert yaml.safe_load(out)["since"] == report["since"]
-    code, text, _ = run.since(previous, now, "--fail-on-worse", fmt="text")
+    code, text, _ = run.since(previous, now, fmt="text")
     codes["text"] = code
     first = text.splitlines()[0]
-    assert "1 worse" in first and "1 new not contained" in first and "FAILED" in first
+    assert "regressed: true;" in first and "1 worse" in first and "1 new not contained" in first
     assert f"WORSE: '{WEB}'" in text and f"NEW, not contained: '{NEW}'" in text and "REAPPEARED:" in text
-    code, page, _ = run.since(previous, now, "--fail-on-worse", fmt="html")
+    code, page, _ = run.since(previous, now, fmt="html")
     codes["html"] = code
-    assert "Since the previous review" in page and "Worse since the previous review" in page
+    placard = page[page.index('<header class="placard') : page.index("</header>")]
+    assert "REGRESSED; 1 worse" in placard and "Since the previous review" in page
     assert WEB in page and NEW in page and "Paths that reappeared" in page
-    code, sarif, _ = run.since(previous, now, "--fail-on-worse", fmt="sarif")
+    code, sarif, _ = run.since(previous, now, fmt="sarif")
     codes["sarif"] = code
     jsonschema.validate(sarif, SARIF_SCHEMA)
     (run_,) = sarif["runs"]
-    assert run_["invocations"][0]["properties"]["since"]["totals"] == report["since"]["totals"]
+    assert run_["invocations"][0]["properties"]["sinceSummary"] == summary
     assert set(codes.values()) == {1}
 
 

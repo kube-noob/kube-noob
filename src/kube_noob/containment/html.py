@@ -1024,14 +1024,17 @@ def _receipt(check: object) -> str:
 
 def _since_words(section: object) -> str:
     """The comparison's headline sentence; an unreadable section is never read as nothing worse."""
-    if not isinstance(section, dict) or not isinstance(section.get("totals"), dict):
+    t = _dict(section.get("summary")) if isinstance(section, dict) else {}
+    if t.get("regressed") not in (True, False):
+        # Only a stated true or false is read: anything else is never "not regressed".
         return "The comparison with the previous review is unreadable; read the JSON report, not this page"
-    t, p = _dict(section.get("totals")), _dict(section.get("previous"))
+    p = _dict(section.get("previous")) if isinstance(section, dict) else {}
+    said = "REGRESSED" if t["regressed"] is True else "not regressed"
     return (
         f"Since {_text(p.get('file'), 200)} ({_text(p.get('kind'), 20)}, its verdict {_text(p.get('verdict'), 20)}): "
-        f"{_text(t.get('worse'), 8)} worse, {_text(t.get('objectivesWorse'), 8)} objective(s) worse, "
-        f"{_text(t.get('pathsReappeared'), 8)} path(s) reappeared, {_text(t.get('newNotContained'), 8)} new not "
-        "contained"
+        f"{said}; {_text(t.get('worse'), 8)} worse, {_text(t.get('objectivesWorse'), 8)} objective(s) worse, "
+        f"{_text(t.get('reappeared'), 8)} path(s) reappeared, {_text(t.get('newNotContained'), 8)} new not "
+        f"contained, {_text(t.get('notCompared'), 8)} not compared"
     )
 
 
@@ -1041,13 +1044,9 @@ def _since(section: object) -> str:
         return ""
     words = _esc(_since_words(section))
     head = f'<section class="runtime"><h2>Since the previous review</h2><p class="lead"><b>{words}</b>.'
-    if not isinstance(section, dict) or not isinstance(section.get("totals"), dict):
+    if not isinstance(section, dict) or _dict(section.get("summary")).get("regressed") not in (True, False):
         return head + "</p></section>"
-    f = _dict(section.get("failOnWorse"))
-    if f.get("given"):
-        failed = ", ".join(_text(x, 40) for x in _items(f.get("worse")) or [])
-        head += f" --fail-on-worse: {'<b>failed</b> (' + _esc(failed) + ')' if f.get('failed') else 'nothing worse'}."
-    head += f" Exit code {_t(section.get('exitCode'), 4)}.</p>"
+    head += " The exit code is the assessment's: a comparison neither raises nor lowers it.</p>"
 
     def block(key: str, title: str, show: Any, cls: str = "blind") -> str:
         items = [x for x in _items(section.get(key)) or [] if isinstance(x, dict)]
@@ -1249,16 +1248,9 @@ def render_html(report: dict[str, Any]) -> str:
             headline, cls = headlines.get(str(status), ("Receipt unreadable", "unknown"))
     if "since" in report:
         section = report.get("since")
-        held += (
-            f'<p class="exit">{_esc(_since_words(section))}. The command exits {_t(report.get("exitCode"), 4)}; the '
-            f"containment verdict alone, {_esc(headline)}, is exit {_t(report.get('assessmentExitCode'), 4)}.</p>"
-        )
-        # --fail-on-worse decided the exit code: the page leads with it, as with a receipt that failed (rt23 H3).
-        failed = isinstance(section, dict) and _dict(section.get("failOnWorse")).get("failed")
-        if failed:
-            headline, cls = "Worse since the previous review", "open"
-        elif not isinstance(section, dict):
-            headline, cls = "Comparison unreadable", "unknown"
+        # In the placard, beside the verdict: whether anything regressed since the previous review (G523). The exit
+        # code is the verdict's, so the headline stays the verdict's.
+        held += f'<p class="exit">{_esc(_since_words(section))}.</p>'
     body = (
         f'<header class="placard {cls}">'
         f'<h1>{_esc(headline)}</h1><p class="exit">Exit code {_t(report.get("exitCode"), 4)}. {_esc(tally)}.</p>'

@@ -19,9 +19,10 @@ a G521 attestation binds, and adds a ``since`` section:
 - ``comparable``: false, with the reasons, when the previous file names another kube-noob release, or none, other
   accepted assumptions, another profile, another CNI, or other evidence streams. The comparison is still made.
 
-A verdict that got better is listed and proves nothing, as in G517. The exit code is the assessment's; `--since`
-never lowers it, and `--fail-on-worse` raises it to 1 (a 5 stays 5) when a verdict or an objective is worse, a path
-reappeared or could not be compared, or a new workload is not contained.
+A verdict that got better is listed and proves nothing, as in G517. The exit code is always the assessment's: a
+comparison neither raises it (anything that got worse already makes the assessment exit 1 or 5) nor lowers it (a
+ratchet that passed a not-contained bundle because it was not-contained last time too is a pass on a bad verdict).
+What got worse is ``summary``: integer counts and ``regressed``, which a CI reads from the JSON.
 
 Workloads are compared by Kind/namespace/name, as the report keys them: a workload renamed is ``gone`` and ``new``.
 The previous file is a reporting baseline, not a bound one: nothing but its own shape is checked, so a gate holds a
@@ -409,7 +410,6 @@ def compare(
     report: dict[str, Any],
     *,
     owned_by: dict[str, list[str]] | None = None,
-    fail_on_worse: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """(the report's ``since`` section, the baseline the SARIF export reads: ``guid``, ``rows`` -- (workload,
     objective) -> the result's baselineState, empty when the previous file cannot show it, and its ``since`` record --
@@ -574,18 +574,6 @@ def compare(
         "now": str(report["verdict"]),
         "change": change(prev.verdict, str(report["verdict"])),
     }
-    failed = [
-        name
-        for name, hit in (
-            ("bundle-worse", bundle["change"] == "worse"),
-            ("verdict-worse", bool(worse)),
-            ("objective-worse", bool(objectives_worse)),
-            ("path-reappeared", bool(reappeared)),
-            ("path-not-compared", bool(not_compared)),
-            ("new-not-contained", bool(new_not_contained)),
-        )
-        if hit
-    ]
     notes: list[str] = []
     if better or bundle["change"] == "better":
         notes.append(BETTER_IS_NOT_PROOF)
@@ -615,16 +603,17 @@ def compare(
         "profileDigest": {"previous": profile_digest(prev.profile), "now": profile_digest(report["profile"])},
         "bundle": bundle,
         "counts": counts,
-        "totals": {
-            "worse": len(worse),
-            "objectivesWorse": len(objectives_worse),
-            "newNotContained": len(new_not_contained),
-            "pathsReappeared": len(reappeared),
-            "pathsNotCompared": len(not_compared),
-            "pathsClosed": len(closed),
-            "pathsUnknown": len(unknown),
-            "better": len(better),
-        },
+        "summary": summary(
+            worse=len(worse),
+            objectives_worse=len(objectives_worse),
+            bundle_worse=bundle["change"] == "worse",
+            reappeared=len(reappeared),
+            new_not_contained=len(new_not_contained),
+            not_compared=len(not_compared),
+            better=len(better),
+            closed=len(closed),
+            unknown=len(unknown),
+        ),
     }
     for name, values in (
         ("workloads", entries),
@@ -638,17 +627,40 @@ def compare(
         ("better", better),
     ):
         _capped(name, values, section)
-    section["failOnWorse"] = {"given": fail_on_worse, "worse": failed, "failed": bool(fail_on_worse and failed)}
     section["betterIsNotProof"] = BETTER_IS_NOT_PROOF
     section["closedIsNotProof"] = CLOSED_IS_NOT_PROOF
     section["notes"] = notes
     return section, {"guid": baseline_guid(prev.sha256), "rows": rows, "gaps": prev.gaps}
 
 
-def exit_code(assessment: int, section: dict[str, Any]) -> int:
-    """The command's exit code: the assessment's, raised to 1 by --fail-on-worse when something got worse. Never
-    lower: a 5 (no verdict reached) stays 5."""
-    return max(assessment, 1) if section["failOnWorse"]["failed"] else assessment
+def summary(
+    *,
+    worse: int,
+    objectives_worse: int,
+    bundle_worse: bool,
+    reappeared: int,
+    new_not_contained: int,
+    not_compared: int,
+    better: int,
+    closed: int,
+    unknown: int,
+) -> dict[str, Any]:
+    """The comparison as counts, and ``regressed``: true when a workload, an objective or the bundle reads worse, a
+    path reappeared, a proven path cannot be shown to have been absent, or a new workload is not contained. Better,
+    closed and unknown never make it false: they are counted beside it and decide nothing."""
+    against = worse + objectives_worse + int(bundle_worse) + reappeared + new_not_contained + not_compared
+    return {
+        "regressed": against > 0,
+        "worse": worse,
+        "objectivesWorse": objectives_worse,
+        "bundleWorse": bundle_worse,
+        "reappeared": reappeared,
+        "newNotContained": new_not_contained,
+        "notCompared": not_compared,
+        "better": better,
+        "closed": closed,
+        "unknown": unknown,
+    }
 
 
 def baseline_guid(prev_sha256: str) -> str:
@@ -667,15 +679,13 @@ def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[s
 
     if not section:
         return []
-    p, t, b = section["previous"], section["totals"], section["bundle"]
+    p, t, b = section["previous"], section["summary"], section["bundle"]
     head = (
-        f"since '{flat(p['file'])}' ({p['kind']}, its verdict {p['verdict']}): {t['worse']} worse, "
-        f"{t['objectivesWorse']} objective(s) worse, {t['pathsReappeared']} path(s) reappeared, "
-        f"{t['newNotContained']} new not contained; the bundle was {b['was']} and is {b['now']}"
+        f"since '{flat(p['file'])}' ({p['kind']}, its verdict {p['verdict']}): regressed: "
+        f"{'true' if t['regressed'] is True else 'false'}; {t['worse']} worse, {t['objectivesWorse']} objective(s) "
+        f"worse, {t['reappeared']} path(s) reappeared, {t['newNotContained']} new not contained, {t['notCompared']} "
+        f"not compared; the bundle was {b['was']} and is {b['now']}"
     )
-    f = section["failOnWorse"]
-    if f["given"]:
-        head += f"; --fail-on-worse: {'FAILED (' + ', '.join(f['worse']) + ')' if f['failed'] else 'nothing worse'}"
     if exit_now is not None:
         head += f" (exit {exit_now})"
     out = [head]
@@ -696,10 +706,10 @@ def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[s
     )
     some("pathsReappeared", lambda x: f"REAPPEARED: '{flat(x['workload'])}' {flat(x['objective'])}: {flat(x['path'])}")
     some("newNotContained", lambda w: f"NEW, not contained: '{flat(w['workload'])}' ({w['verdict']})")
-    if t["pathsNotCompared"]:
+    if t["notCompared"]:
         first = section["pathsNotCompared"][0]
         out.append(
-            f"  paths not compared: {t['pathsNotCompared']} proven path(s) the previous file cannot show were absent "
+            f"  paths not compared: {t['notCompared']} proven path(s) the previous file cannot show were absent "
             f"({flat(first['why'])})"
         )
     for why in section["notComparable"]:
@@ -708,7 +718,7 @@ def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[s
     c = section["counts"]
     out.append(
         f"  workloads: {c['worse']} worse, {c['better']} better, {c['same']} same, {c['new']} new, {c['gone']} gone; "
-        f"paths closed (not proof): {t['pathsClosed']}, not decided now: {t['pathsUnknown']}"
+        f"paths closed (not proof): {t['closed']}, not decided now: {t['unknown']}"
     )
     gone = [w for w in section["workloads"] if w["change"] == "gone"]
     if gone:
@@ -718,4 +728,4 @@ def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[s
     return out
 
 
-__all__ = ["MAX_BYTES", "Previous", "SinceError", "baseline_guid", "compare", "exit_code", "lines", "load", "owners"]
+__all__ = ["MAX_BYTES", "Previous", "SinceError", "baseline_guid", "compare", "lines", "load", "owners", "summary"]

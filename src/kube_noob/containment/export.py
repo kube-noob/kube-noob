@@ -556,9 +556,13 @@ def sarif(
             ],
             "acceptedAssumptions": list(prof.get("accepted") or []),
             "notEvaluated": list(report.get("notEvaluated") or []),
-            # The comparison with the previous review, whole: what a result's baselineState is about (G523).
-            **({"since": report["since"]} if isinstance(report.get("since"), dict) else {}),
-            **({"assessmentExitCode": report["assessmentExitCode"]} if "assessmentExitCode" in report else {}),
+            # The comparison with the previous review: its summary first (`regressed` and the counts), then whole --
+            # what a result's baselineState is about (G523).
+            **(
+                {"sinceSummary": report["since"].get("summary"), "since": report["since"]}
+                if isinstance(report.get("since"), dict)
+                else {}
+            ),
         },
     }
     return {
