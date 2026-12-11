@@ -328,7 +328,9 @@ def test_stock_falcos_packet_socket_rule_is_the_same_primitive_on_the_same_basis
 # -- what is not a primitive ----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("function", ["__x64_sys_finit_module", "security_bpf_prog", "fd_install", ""])
+# fd_install was the example here until G522 read it for a credential read or an escape file: security_mmap_file is a
+# hook cilium/tetragon's own policies use (filename_monitoring.yaml) and nothing reads it.
+@pytest.mark.parametrize("function", ["__x64_sys_finit_module", "security_bpf_prog", "security_mmap_file", ""])
 def test_an_unrecognised_hook_is_named_and_is_never_a_pass(function: str) -> None:
     report = _run([_kprobe(function, [{"int_arg": 2}])])
     web = _web(report)
@@ -427,7 +429,7 @@ def test_every_renderer_carries_the_primitive(tmp_path: Path, monkeypatch: pytes
     }
     p.write_text(yaml.safe_dump(body), encoding="utf-8")
     events = tmp_path / "tetragon.json"
-    other = _kprobe("fd_install", [], policy="fd")
+    other = _kprobe("security_mmap_file", [], policy="fd")
     traced = _kprobe("x", [])
     traced["process_tracepoint"] = traced.pop("process_kprobe")
     unread = _kprobe("security_kernel_load_data", [])
@@ -441,7 +443,7 @@ def test_every_renderer_carries_the_primitive(tmp_path: Path, monkeypatch: pytes
         f"(process_kprobe, kprobe do_init_module) in pod '{NS}/{POD}' at 2026-12-11T09:00:00Z: a kernel module "
         "loaded into the node's kernel (rootkit), on RC-7"
     ) in text
-    assert "kprobe hooks not read for a primitive (each still an alert on RC-1): 'fd_install' x1" in text
+    assert "kprobe hooks not read for a primitive (each still an alert on RC-1): 'security_mmap_file' x1" in text
     assert (
         "TracingPolicy event kinds read for no primitive (each still an alert on RC-1): 'process_tracepoint' x1" in text
     )
@@ -454,7 +456,10 @@ def test_every_renderer_carries_the_primitive(tmp_path: Path, monkeypatch: pytes
 
     rc, html, _ = _cli([*base, "--format", "html"])
     assert "a kernel module loaded into the node&#x27;s kernel (rootkit)" in html and "kprobe do_init_module" in html
-    assert "<h3>Kprobe hooks not read for a primitive, each still an alert on RC-1</h3><ul><li>fd_install: 1" in html
+    unrecognised = (
+        "<h3>Kprobe hooks not read for a primitive, each still an alert on RC-1</h3><ul><li>security_mmap_file"
+    )
+    assert unrecognised + ": 1" in html
     assert "each still an alert on RC-1</h3><ul><li>process_tracepoint: 1" in html
     assert "<h3>Known hooks whose arguments could not be read</h3><ul><li>security_kernel_load_data: its id" in html
 

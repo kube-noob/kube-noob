@@ -359,6 +359,7 @@ def _sensed(
 
     w = runtime._Workloads(named)
     refs = {ref for ref, _ in named}
+    sites_by_ref = dict(named)
     unmatched: list[str] = []
     refuted: list[dict[str, str]] = []
     reviewed = {ap._ns(site.obj) for _, site in named}
@@ -411,17 +412,27 @@ def _sensed(
         targets = [(ref, a.objective, f"running:{what}") for ref in owners] or [
             (ref, "RC-4", sensor_module.unheld(a.ns, a.pod, what)) for ref, _site in w.by_ns.get(a.ns, [])
         ]
-        prim = a.primitive
-        if prim is not None and owners:
-            # A module loaded, a BPF program, a raw socket: the primitive's own edge, not the alert's (G519).
-            how = f"{a.sensor} {a.hook or a.rule}, {a.at or 'an unknown time'}"
-            where = "node" if prim.objective == "RC-7" else "network"
-            targets = [(ref, prim.objective, f"{where}:{prim.what} in pod {a.pod} ({how})") for ref in owners]
-        for ref, oid, dst in targets:
+        # A module loaded, a BPF program, a raw socket (G519), an escape write or a credential read (G522): the
+        # primitive's own edge, not the alert's. A file access is judged against each owner's pod spec: a read of
+        # the pod's own token by its own process is no primitive, and the alert stays what it was before G522.
+        prims = {ref: sensor_module.judged(a, sites_by_ref[ref].spec) for ref in owners}
+        how = f"{a.sensor} {a.hook or a.rule}, {a.at or 'an unknown time'}"
+        where = {"RC-7": "node", "RC-3": "credential"}
+        put: list[tuple[str, str, str, Any]] = []
+        for ref, alert_oid, alert_dst in targets:
+            prim = prims.get(ref)
+            oid, dst = alert_oid, alert_dst
+            if prim is not None:
+                oid = prim.objective
+                dst = f"{where.get(oid, 'network')}:{prim.what} in pod {a.pod} ({how})"
+            elif a.access is not None and a.primitive is not None and alert_oid == a.primitive.objective:
+                oid = "RC-1"  # the alert's own edge, on what it took away before G522
+            put.append((ref, oid, dst, prim))
+        for ref, oid, dst, prim in put:
             locator = f"{a.sensor} alert {a.at or '(no time)'}" + (f" {a.hook}" if a.hook else "")
             source = Source("export", sensors.digest, locator)
-            if prim is not None and owners:
-                edge = Edge(f"workload:{ref}", dst, prim.relation, prim.state, source, sensor_module.KERNEL_BASIS)
+            if prim is not None:
+                edge = Edge(f"workload:{ref}", dst, prim.relation, prim.state, source, prim.basis)
             else:
                 edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
@@ -807,7 +818,8 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         ("unrecognisedHooks", "kprobe hooks not read for a primitive (each still an alert on RC-1)", "hook"),
         (
             "hostPrimitives",
-            "kernel or socket primitives in a process on the node itself, not placed (undetermined)",
+            "kernel, socket, escape or credential primitives in a process on the node itself, not placed "
+            "(undetermined)",
             "what",
         ),
         ("unreadArguments", "known hooks whose arguments could not be read", "what"),

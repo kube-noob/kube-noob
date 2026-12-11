@@ -237,6 +237,24 @@ NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
         ),
         ("4.4", "4.5"),
     ),
+    "RUN-ESCAPE": (
+        (
+            ("SI-4", "escape-file writes, mounts and credential file reads in the reviewed pods are monitored events"),
+            (
+                "SC-39",
+                "a write the kernel let through to a file that runs code on the node leaves the execution domain",
+            ),
+            (
+                "IA-5",
+                "a ServiceAccount token, a cloud credential or the node's own credentials read by another process",
+            ),
+            (
+                "AC-6",
+                "a credential read by a process other than the one the workload runs is beyond its least privilege",
+            ),
+        ),
+        ("4.4", "4.5"),
+    ),
     "RUN-PROCESS": (
         (
             ("SI-7", "a binary that ran and is not in the image is an unauthorized change to software"),
@@ -931,6 +949,39 @@ def _runtime_controls() -> list[Control]:
             ),
             "kube-noob posture contain -f k8s/ --sensor-events tetragon.json",
             ("T1547.006", "T1611", "T1040"),
+            evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-ESCAPE",
+            "runtime-evidence",
+            "Container escape writes and credential reads a sensor saw",
+            "Did a reviewed pod write to a file that runs code on its node, mount the node's disk, or read a "
+            "credential with a process that is not its own?",
+            ("escape-to-node", "credential-theft"),
+            ("runtime-evidence",),
+            (
+                "a Tetragon kprobe on security_file_permission (a write, mask 2) the kernel let through to "
+                "core_pattern, modprobe, hotplug, poweroff_cmd, binfmt_misc/register, sysrq-trigger or uevent_helper "
+                "holds RC-7; a return not recorded, or a refused one, leaves it undetermined, and so does every write, "
+                "truncate (security_path_truncate) or open (fd_install) of a cgroup v1 release_agent or "
+                "notify_on_release, and any open of another process's root through /proc/PID/root",
+                "a sys_mount of a block device on the node that returned success holds RC-7; a cgroup, proc or sysfs "
+                "mount, or one whose return is not recorded, leaves it undetermined",
+                "a write through a hostPath volume to the node's /etc, /root/.ssh or /var/lib/kubelet that went "
+                "through holds RC-7",
+                "a read of the pod's ServiceAccount or projected token, a cloud credential file or a kubeconfig: by "
+                "the container's own process (pid 1, or the manifest's command) nothing; by a shell or network tool "
+                "that went through, RC-3 holds; by any other process, or one that cannot be told, undetermined; the "
+                "node's own credentials (/var/lib/kubelet/pki, /etc/kubernetes/*.conf) read from a pod hold RC-3",
+                "Falco: any alert's own fd.name, read the same way (an open for writing is never a write); stock "
+                "'Detect release_agent File Container Escapes', 'Mount Launched in Privileged Container' and "
+                "'Container Access to Host Sensitive Paths' (RC-7), 'Find AWS Credentials' and 'Search Private Keys "
+                "or Passwords' (RC-3): undetermined, at any priority",
+                "a hook argument that cannot be read is named; a primitive in a process on the node itself is never "
+                "placed and leaves the report undetermined",
+            ),
+            "kube-noob posture contain -f k8s/ --sensor-events tetragon.json",
+            ("T1611", "T1552.001", "T1528"),
             evidence=("--sensor-events",),
         ),
         Control(
