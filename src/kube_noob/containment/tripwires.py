@@ -23,6 +23,7 @@ What holds it up:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -32,6 +33,7 @@ from typing import Any
 import yaml
 
 from kube_noob import attack_paths as ap
+from kube_noob import sanitize
 from kube_noob.containment import assess, network, profile
 from kube_noob.errors import ConfigError, KubeNoobError
 from kube_noob.yamlio import TerminalSafeDumper
@@ -869,7 +871,7 @@ def _policy(
     pname = _policy_name(t.name, kind, name)
     sel = _shown(scope["podSelector"]["matchLabels"])
     acting = mode == "enforce"
-    probes: list[dict[str, Any]] = json.loads(json.dumps(list(t.probes)))
+    probes: list[dict[str, Any]] = copy.deepcopy(list(t.probes))
     if not acting:
         probes = [_monitored(probe) for probe in probes]
     annotations = {
@@ -912,7 +914,7 @@ def _policy(
             "annotations": {ANNOTATION + k: v for k, v in annotations.items()},
         },
         "spec": {
-            "podSelector": json.loads(json.dumps(scope["podSelector"])),
+            "podSelector": copy.deepcopy(scope["podSelector"]),
             "options": [dict(_MULTI_OFF), {"name": "policy-mode", "value": mode}],
             "kprobes": probes,
         },
@@ -937,7 +939,7 @@ def _schema() -> dict[str, Any]:
     from importlib import resources
 
     text = resources.files("kube_noob.containment").joinpath("tetragon_tracingpolicynamespaced.schema.json")
-    loaded: dict[str, Any] = json.loads(text.read_text(encoding="utf-8"))
+    loaded: dict[str, Any] = sanitize.loads_bounded(text.read_text(encoding="utf-8"))
     return loaded
 
 
@@ -1238,8 +1240,8 @@ def _holds_only_the_policies(text: str, doc: dict[str, Any]) -> None:
     """The last word on the file: it parses to exactly the policies generated and validated, in order, every one a
     TracingPolicyNamespaced -- whatever any comment, header or future text path wrote around them."""
     try:
-        parsed = [d for d in yaml.safe_load_all(text) if d is not None]
-    except yaml.YAMLError as exc:
+        parsed = [d for d in sanitize.safe_load_all_bounded(text) if d is not None]
+    except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
         raise KubeNoobError(f"the enforcement file does not parse back, refused: {exc}") from exc
     expected = [p["policy"] for p in doc["policies"]]
     if parsed != expected or any(not isinstance(d, dict) or d.get("kind") != TP_KIND for d in parsed):
