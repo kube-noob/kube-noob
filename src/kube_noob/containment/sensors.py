@@ -12,7 +12,8 @@ Read, one JSON object per line:
 - **Tetragon** (the export file or `export-stdout`): one top-level key naming the event. A `process_kprobe`,
   `process_tracepoint`, `process_uprobe` or `process_lsm` event comes from a TracingPolicy the operator wrote, so it
   is a detection (its `policy_name` is the rule); `process_exec` and `process_exit` are what a running pod does, and
-  are counted only. The pod is `<event>.process.pod.{namespace,name}`.
+  are counted only. The pod is `<event>.process.pod.{namespace,name}`. Each `process_exec` also goes into a
+  per-pod ledger of what ran (`containment.processes`, G515), which a reviewed workload is held to.
 
 What holds the module up:
 
@@ -31,6 +32,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from kube_noob.containment.processes import Exec, Ledger, exec_of
 from kube_noob.sanitize import loads_bounded
 
 #: A namespace or pod name as Kubernetes writes one. Falco writes `<NA>` or an empty string for a field it could not
@@ -207,6 +209,8 @@ class SensorLog:
     unread: int = 0
     lines: int = 0
     digest: str = ""
+    #: Every `process_exec` in a pod, by pod, container and binary (G515).
+    processes: Ledger = field(default_factory=Ledger)
 
     @property
     def reasons(self) -> list[str]:
@@ -290,11 +294,13 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | _Quiet | bool | Non
     )
 
 
-def _tetragon(body: dict[str, Any]) -> Alert | _Lost | bool | None:
+def _tetragon(body: dict[str, Any]) -> Alert | _Lost | Exec | bool | None:
     kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET or k in TETRAGON_LOSS]
     if len(kinds) != 1 or not isinstance(body[kinds[0]], dict):
         return False
     kind = kinds[0]
+    if kind == "process_exec":
+        return exec_of(body[kind], _text(body.get("time")), _k8s)
     if kind in TETRAGON_QUIET:
         return None
     if kind in TETRAGON_LOSS:
@@ -506,7 +512,7 @@ def read(lines: Iterable[str]) -> SensorLog:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Flow | _Lost | _Other | _Quiet | bool | None = False
+        found: Alert | Flow | _Lost | _Other | _Quiet | Exec | bool | None = False
         if body is None:
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
@@ -533,6 +539,9 @@ def read(lines: Iterable[str]) -> SensorLog:
             log.lost.append(found.where)
         elif isinstance(found, _Other):
             log.other_sources += 1
+        elif isinstance(found, Exec):
+            log.noted += 1  # what a running pod does: counted as before, and kept in the ledger
+            log.processes.add(found)
         elif isinstance(found, _Quiet):
             log.noted += 1
             log.noted_rules[found.rule] = log.noted_rules.get(found.rule, 0) + 1

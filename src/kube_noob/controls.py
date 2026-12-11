@@ -76,6 +76,11 @@ TECHNIQUES: dict[str, tuple[str, str]] = {
     "T1610": ("Deploy Container", "Containers"),
     # https://attack.mitre.org/techniques/T1525/
     "T1525": ("Implant Internal Image", "Containers"),
+    # Listed under Linux, not Containers: what is done inside a container once it is entered (G515).
+    # https://attack.mitre.org/techniques/T1105/
+    "T1105": ("Ingress Tool Transfer", "Linux"),
+    # https://attack.mitre.org/techniques/T1059/004/
+    "T1059.004": ("Command and Scripting Interpreter: Unix Shell", "Linux"),
     # Listed under IaaS, not Containers: the cloud a pod's path leads to.
     # https://attack.mitre.org/techniques/T1552/005/
     "T1552.005": ("Unsecured Credentials: Cloud Instance Metadata API", "IaaS"),
@@ -665,6 +670,27 @@ def _runtime_controls() -> list[Control]:
             ),
             "kube-noob posture contain -f k8s/ --sensor-events falco.json",
             ("T1552.005",),
+            evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-PROCESS",
+            "runtime-evidence",
+            "What ran in each pod",
+            "Did anything run in the pod that its image or manifest does not account for?",
+            ("runtime", "supply-chain"),
+            ("runtime-evidence",),
+            (
+                "Tetragon process_exec events, per pod, container and binary: how often, first and last, the parent",
+                "expected: the manifest's command (else the image's ENTRYPOINT), its exec probes and lifecycle hooks, "
+                "and every file in the image when --image-layout gives it (layers applied in order, whiteouts "
+                "honoured)",
+                "a binary not in the image, one run from /tmp, /dev/shm, /var/tmp, an emptyDir mount, memory or a "
+                "deleted file, or a pod that ran another image than the digest its manifest pins: undetermined",
+                "a shell or network tool the entrypoint is not: undetermined in a read-only or shell-less container, "
+                "listed elsewhere; an image named by tag only, or a workload with no process seen: listed",
+            ),
+            "kube-noob posture contain -f k8s/ --sensor-events tetragon.json --image-layout image/",
+            ("T1105", "T1059.004"),
             evidence=("--sensor-events",),
         ),
         Control(

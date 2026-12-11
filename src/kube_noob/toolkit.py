@@ -725,7 +725,9 @@ class ContainmentIn(_In):
         None,
         description="A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export, "
         "`hubble observe -o json`, GKE Dataplane V2's policy_action.log, OVN-Kubernetes' acl-audit-log.log). "
-        "Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing.",
+        "Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing. "
+        "Tetragon's process_exec events become a ledger of what ran in each pod (sensors.processes); the image "
+        "layout that ledger is compared with is a directory of blobs, so only the CLI takes it (--image-layout).",
     )
     cloud_events: Annotated[str, Sized("cloud_events")] | None = Field(
         None,

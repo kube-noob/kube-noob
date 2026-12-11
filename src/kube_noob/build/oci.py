@@ -132,7 +132,10 @@ def _json(data: bytes, what: str) -> dict[str, Any]:
     return doc
 
 
-def _pick(root: Path, index: dict[str, Any], platform: str | None, depth: int = 0) -> dict[str, Any]:
+def _pick(
+    root: Path, index: dict[str, Any], platform: str | None, depth: int = 0, walked: list[str] | None = None
+) -> dict[str, Any]:
+    """The manifest for ``platform``; ``walked`` gets the digest of every index and manifest on the way to it."""
     manifests = [m for m in index.get("manifests") or [] if isinstance(m, dict)]
     if not manifests:
         raise LayoutError("index.json lists no manifests")
@@ -144,10 +147,13 @@ def _pick(root: Path, index: dict[str, Any], platform: str | None, depth: int = 
             chosen = m
             break
     chosen = chosen or manifests[0]
+    if walked is not None:
+        walked.append(str(chosen.get("digest")))
     if chosen.get("mediaType") in _INDEX_TYPES:
         if depth > 2:
             raise LayoutError("image indexes nested too deeply")
-        return _pick(root, _json(_small_blob(root, chosen.get("digest")), "image index"), platform, depth + 1)
+        nested = _json(_small_blob(root, chosen.get("digest")), "image index")
+        return _pick(root, nested, platform, depth + 1, walked)
     return chosen
 
 
@@ -317,3 +323,178 @@ def _scan_layer(
         for k in found_now:
             found[k] = [h for h in found[k] if h["layer"] != li]
         raise LayoutError("does not match its digest; its findings were dropped")
+
+
+# ------------------------------------------------------------------------------------ the image's own filesystem (G515)
+
+#: Paths kept in the final view of one image; past this the view is incomplete and says so.
+MAX_PATHS = 500_000
+#: Symbolic links followed while resolving one path, as the kernel's own limit (path_resolution(7): 40).
+MAX_HOPS = 40
+#: Where a shell lives in an image that has one. An image with none of them is distroless for this purpose.
+SHELL_PATHS = ("bin/sh", "bin/bash", "bin/ash", "bin/dash", "bin/busybox", "usr/bin/sh", "usr/bin/bash")
+
+
+@dataclass
+class ImageFiles:
+    """What an image's filesystem holds once every layer is applied in order, whiteouts honoured: the files (path ->
+    whether any execute bit is set), the directories, the symbolic links, and the image's ENTRYPOINT and CMD.
+
+    ``digests`` is every digest this image is known by: each index walked to its manifest, the manifest, and the
+    config (the image ID a runtime may report instead of a digest). ``not_read`` names what could not be read; a
+    view with anything in it is incomplete, and an absence from it proves nothing."""
+
+    manifest: str
+    digests: frozenset[str]
+    entrypoint: tuple[str, ...]
+    cmd: tuple[str, ...]
+    files: dict[str, bool] = field(default_factory=dict)
+    dirs: set[str] = field(default_factory=set)
+    links: dict[str, str] = field(default_factory=dict)
+    not_read: list[str] = field(default_factory=list)
+    layers: int = 0
+
+    @property
+    def complete(self) -> bool:
+        return not self.not_read
+
+    def resolve(self, path: str) -> str | None:
+        """``path`` with every symbolic link in it followed inside the image, as the kernel would in the container's
+        root; None past :data:`MAX_HOPS` links (a loop)."""
+        parts = [p for p in path.split("/") if p not in {"", "."}]
+        done: list[str] = []
+        hops = 0
+        while parts:
+            part = parts.pop(0)
+            if part == "..":
+                if done:
+                    done.pop()
+                continue
+            here = "/".join([*done, part])
+            target = self.links.get(here)
+            if target is None:
+                done.append(part)
+                continue
+            hops += 1
+            if hops > MAX_HOPS:
+                return None
+            if target.startswith("/"):
+                done = []
+            parts = [p for p in target.split("/") if p not in {"", "."}] + parts
+        return "/".join(done)
+
+    def has_file(self, path: str) -> bool:
+        """Whether ``path`` names a file in the image once links are followed. False says only that this view does
+        not hold it: read it with :attr:`complete`."""
+        resolved = self.resolve(path)
+        return resolved is not None and resolved in self.files
+
+    @property
+    def has_shell(self) -> bool:
+        return any(self.has_file(p) for p in SHELL_PATHS)
+
+
+def _words(value: Any) -> tuple[str, ...]:
+    return tuple(str(v) for v in value if isinstance(v, str)) if isinstance(value, list) else ()
+
+
+def filesystem(layout: Path, platform: str | None = None) -> ImageFiles:
+    """The final filesystem of the image in an OCI layout (the format `build audit --image-layout` reads), read
+    offline from its layers in order: a whiteout (`.wh.NAME`) removes NAME and everything under it from the layers
+    below, an opaque whiteout (`.wh..wh..opq`) everything below in its directory (OCI image spec, layer.md,
+    "Whiteouts"). Each layer is checked against its digest; one that does not match, or that cannot be read, is named
+    in ``not_read`` and the view is incomplete. Bounded as :func:`scan` is, and by :data:`MAX_PATHS`."""
+    root = layout
+    if not (root / "oci-layout").is_file() or not (root / "index.json").is_file():
+        raise LayoutError(f"{layout} is not an OCI image layout (no oci-layout and index.json)")
+    if (root / "index.json").stat().st_size > MAX_MANIFEST:
+        raise LayoutError("index.json is too large")
+    walked: list[str] = []
+    desc = _pick(root, _json((root / "index.json").read_bytes(), "index.json"), platform, walked=walked)
+    manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
+    raw_desc = manifest.get("config")
+    config_desc: dict[str, Any] = raw_desc if isinstance(raw_desc, dict) else {}
+    config = _json(_small_blob(root, config_desc.get("digest")), "image config")
+    raw_cfg = config.get("config")
+    cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    out = ImageFiles(
+        manifest=str(desc.get("digest")),
+        digests=frozenset({*walked, str(desc.get("digest")), str(config_desc.get("digest"))}),
+        entrypoint=_words(cfg.get("Entrypoint")),
+        cmd=_words(cfg.get("Cmd")),
+    )
+    layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
+    if len(layers) > MAX_LAYERS:
+        out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")
+        layers = layers[:MAX_LAYERS]
+    out.layers = len(layers)
+    unpacked = [MAX_UNPACKED]
+    for li, layer in enumerate(layers, 1):
+        try:
+            _apply_layer(root, li, layer, out, unpacked)
+        except LayoutError as exc:
+            out.not_read.append(f"layer {li}: {exc}")
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            out.not_read.append(f"layer {li}: not a readable tar ({type(exc).__name__})")
+    return out
+
+
+def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, unpacked: list[int]) -> None:
+    digest = str(layer.get("digest"))
+    media = str(layer.get("mediaType") or "application/vnd.oci.image.layer.v1.tar")
+    if "nondistributable" in media or "foreign" in media:
+        raise LayoutError("foreign layer, not in the layout")
+    path = _blob_path(root, digest)
+    gone: set[str] = set()  # NAME of `.wh.NAME`: it and everything under it, in the layers below
+    opaque: set[str] = set()  # a directory whose children in the layers below are gone
+    files: dict[str, bool] = {}
+    dirs: set[str] = set()
+    links: dict[str, str] = {}
+    with path.open("rb") as fh:
+        counted = _Counting(fh)
+        stream = io.BufferedReader(_Budgeted(_opener(media, io.BufferedReader(counted)), unpacked))
+        members = 0
+        with tarfile.open(fileobj=stream, mode="r|") as tar:
+            for member in tar:
+                members += 1
+                if members > MAX_MEMBERS:
+                    raise LayoutError(f"more than {MAX_MEMBERS} files")
+                name = _norm(member.name)
+                parent, _, base = name.rpartition("/")
+                if base == ".wh..wh..opq":
+                    opaque.add(parent)
+                elif base.startswith(".wh."):
+                    gone.add(f"{parent}/{base[4:]}".lstrip("/"))
+                elif member.isdir():
+                    dirs.add(name)
+                elif member.issym():
+                    links[name] = member.linkname
+                elif member.isfile() or member.islnk():
+                    files[name] = bool(member.mode & 0o111)
+        while counted.read(1 << 20):  # finish the hash over the rest of the blob
+            pass
+    if counted.sha.hexdigest() != digest.split(":", 1)[1]:
+        raise LayoutError("does not match its digest; its files were not applied")
+
+    def removed(p: str) -> bool:
+        parts = p.split("/")
+        for n in range(1, len(parts) + 1):
+            head = "/".join(parts[:n])
+            if head in gone or (n < len(parts) and head in opaque):
+                return True
+        return "" in opaque  # an opaque whiteout at the root hides everything below
+
+    if gone or opaque:
+        for view in (out.files, out.links):
+            for p in [p for p in view if removed(p)]:
+                del view[p]
+        out.dirs -= {d for d in out.dirs if removed(d)}
+    for p in files:
+        out.links.pop(p, None)
+    for p in links:
+        out.files.pop(p, None)
+    out.files.update(files)
+    out.links.update(links)
+    out.dirs |= dirs
+    if len(out.files) + len(out.links) + len(out.dirs) > MAX_PATHS:
+        raise LayoutError(f"the image holds more than {MAX_PATHS} paths; the rest were not kept")

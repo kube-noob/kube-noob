@@ -3003,6 +3003,16 @@ def build_parser() -> argparse.ArgumentParser:
         "names no pod, or a line that is not one, leaves the report undetermined. A sensor's silence improves nothing",
     )
     pct.add_argument(
+        "--image-layout",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="an OCI image layout of an image the pods run (the format `build audit --image-layout` reads: skopeo copy "
+        "docker://IMAGE oci:DIR); repeat for several. Read offline, layer by layer, whiteouts honoured: a binary "
+        "Tetragon's process_exec events (--sensor-events) show ran in a pod of that image and that is not in it takes "
+        "the workload's RC-1 away. Matched to a pod by the digest the sensor reports, or the one its manifest pins",
+    )
+    pct.add_argument(
         "--cloud-events",
         action="append",
         default=[],
@@ -5305,6 +5315,22 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             ]
             streams += [evidence.lines(f, "utf-8-sig") for f in ev_sensor]
             sensed = sensors.read(itertools.chain.from_iterable(streams))
+    images = []
+    if a.image_layout:
+        if sensed is None:
+            raise ConfigError(
+                "--image-layout is compared with what ran in each pod: give Tetragon's process_exec events with "
+                "--sensor-events too"
+            )
+        from kube_noob.build import oci
+
+        for d in a.image_layout:
+            if not Path(d).is_dir():
+                raise ConfigError(f"--image-layout names a directory holding an OCI image layout: {d}")
+            try:
+                images.append(oci.filesystem(Path(d)))
+            except oci.LayoutError as exc:
+                raise ConfigError(f"--image-layout {d}: {exc}") from exc
     if a.cloud_cluster and not (a.cloud_events or ev_cloud):
         raise ConfigError("--cloud-cluster names this cluster for --cloud-events; give the records too")
     clouded = None
@@ -5341,6 +5367,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             sensors=sensed,
             cloud=clouded,
             clusters=tuple(a.cloud_cluster),
+            images=images,
             evidence=ev.section(
                 {
                     k

@@ -140,6 +140,7 @@ def assess_documents(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    images: list[Any] | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away."""
@@ -199,7 +200,7 @@ def assess_documents(
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
     sensed: dict[str, Any] | None = None
     if sensors is not None:
-        sensed = _sensed(sensors, named, merged)
+        sensed = _sensed(sensors, named, merged, images or [])
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
@@ -281,9 +282,12 @@ def assess_documents(
     }
 
 
-def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, Any]) -> dict[str, Any]:
+def _sensed(
+    sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, Any], images: list[Any] | None = None
+) -> dict[str, Any]:
     """Each alert about a reviewed workload's pod takes its RC-1 away; one about a pod the input does not hold, in a
-    namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493."""
+    namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493. What ran in each
+    pod, against its image (``images``: `build.oci.ImageFiles`) and manifest, can take RC-1 away too (G515)."""
     from kube_noob.containment import sensors as sensor_module
     from kube_noob.containment import tripwires
     from kube_noob.containment.model import Edge, Source
@@ -386,6 +390,13 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
                 merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
+    if sensors.processes.events or images:
+        from kube_noob.containment import processes
+
+        drifted, out["processes"] = processes.judge(sensors.processes, named, images or [], digest=sensors.digest)
+        for ref, found in drifted.items():
+            merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[0].extend(found)
+        out["reasons"] = [*out["reasons"], *out["processes"]["reasons"]]
     if placeless:
         out["reasons"] = [
             *out["reasons"],
@@ -476,6 +487,7 @@ def assess_text(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    images: list[Any] | None = None,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -493,6 +505,7 @@ def assess_text(
         clusters=clusters,
         keep_edges=keep_edges,
         evidence=evidence,
+        images=images,
     )
 
 
@@ -683,6 +696,60 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         out.append(
             f"  {sensed['otherSources']} alert(s) from other Falco sources (k8saudit, cloud plugins): about the API "
             "or a cloud, not a pod's syscalls; --audit-log reads the API server"
+        )
+    out += _process_lines(sensed.get("processes"))
+    return out
+
+
+def _process_lines(ran: dict[str, Any] | None) -> list[str]:
+    """What ran in each pod against its image and manifest (G515): drift first, then each workload's binaries."""
+    from kube_noob.blast_radius import flat
+
+    if not ran:
+        return []
+    out = [
+        f"processes: {ran['events']} exec event(s), {ran['pods']} pod(s); {ran['note']}",
+    ]
+    for lay in ran["imageLayouts"]:
+        state = "read whole" if lay["complete"] else "NOT read whole, so an absence from it proves nothing"
+        used = "" if lay["matched"] else "; no pod here ran it"
+        out.append(f"  image layout {flat(lay['manifest'])}: {lay['files']} file(s), {state}{used}")
+    for w in ran["workloads"][:10]:
+        drift = w["drift"]
+        out.append(
+            f"  what ran in '{flat(w['workload'])}': {len(w['binaries']) + w['binariesWithheld']} binary(ies) in "
+            f"{len(w['pods']) + w['podsWithheld']} pod(s)"
+        )
+        for d in drift[:6]:
+            mark = "takes RC-1 away" if d["decides"] else "listed"
+            what = f"{flat(d['binary'])}: " if d["binary"] else ""
+            out.append(
+                f"    drift ({flat(d['kind'])}, {mark}): container '{flat(d['container'])}' of pod "
+                f"'{flat(d['pod'])}': {what}{flat(d['what'])}"
+            )
+        more = max(0, len(drift) - 6) + int(w["driftWithheld"])
+        if more:
+            out.append(f"    and {more} more; --format json lists the first 50")
+        for b in w["binaries"][:6]:
+            out.append(
+                f"    ran: '{flat(b['path'])}' in '{flat(b['container'])}' x{b['count']} from {flat(b['from'])}, "
+                f"first {flat(b['first'] or 'at an unknown time')}"
+            )
+    more = max(0, len(ran["workloads"]) - 10) + int(ran["workloadsWithheld"])
+    if more:
+        out.append(f"  and {more} more workloads; --format json lists the first 50")
+    if ran["noProcessSeen"]:
+        silent = ran["noProcessSeen"]
+        rest = len(silent) - 10 + int(ran["noProcessSeenWithheld"])
+        out.append(
+            "  no process seen (not a clean bill: the sensor may not export it): "
+            + ", ".join(f"'{flat(r)}'" for r in silent[:10])
+            + (f" and {rest} more" if rest > 0 else "")
+        )
+    if ran["unmatched"]:
+        out.append(
+            "  pods no workload here owns, that ran something: "
+            + ", ".join(f"'{flat(p)}'" for p in ran["unmatched"][:10])
         )
     return out
 
