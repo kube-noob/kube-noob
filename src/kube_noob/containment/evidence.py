@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from kube_noob.errors import ConfigError
+from kube_noob import limits
+from kube_noob.errors import BudgetExceeded, ConfigError
 
 KINDS = ("audit-log", "sensor-events", "cloud-events", "audit-policy")
 #: The lines a file's kind is told from; the reader it goes to then reads all of it.
@@ -185,6 +186,9 @@ def _policy(text: str) -> bool:
 
     try:
         docs = load_documents(text)
+    except BudgetExceeded:
+        # A budget run out is the run's own refusal, never this file's (G524, rt30 M2).
+        raise
     except Exception:  # noqa: BLE001 -- anything unreadable as YAML is simply not a policy
         return False
     return (
@@ -325,6 +329,7 @@ def gather(
         raise ConfigError(f"--evidence holds {len(candidates)} files, more than {MAX_FILES}; name fewer directories")
     seen: dict[tuple[int, int], str] = {}
     for path, shown, rel in candidates:
+        limits.check_time(f"sorting the evidence ({shown})", evidence=True)
         ident = _identity(path)
         if written_id is not None and ident == written_id:
             raise ConfigError(f"--fix would overwrite '{shown}', which --evidence reads; write the fix elsewhere")
@@ -361,7 +366,7 @@ def lines(f: File, encoding: str) -> Iterator[str]:
     """Every line of an audit log or a sensor file, gzip'd or not, split as its own flag's text-mode read splits it
     (on newlines only, rt8 F6), streamed."""
     with io.TextIOWrapper(_open(f.path), encoding=encoding, errors="replace", newline=None) as fh:
-        yield from fh
+        yield from limits.timed_lines(fh, f"reading the evidence {f.shown}")
 
 
 def text(f: File) -> str:

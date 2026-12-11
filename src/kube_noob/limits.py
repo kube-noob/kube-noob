@@ -22,15 +22,17 @@ do. A size cap that cuts the text instead would audit the objects before the cut
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import time
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
 from pydantic_core import core_schema
 
-from kube_noob.errors import InputTooLarge
+from kube_noob.errors import BudgetExceeded, InputTooLarge, ManifestError
 
 #: Characters of manifest text in one MCP or REST argument.
 MAX_REQUEST_CHARS = 1_000_000
@@ -78,7 +80,11 @@ def utf8_len(text: str) -> int:
 
 
 def too_large_local(size: int, what: str = "the input", limit: int | None = None) -> InputTooLarge:
-    """The refusal for local files that are ``size`` bytes together."""
+    """The refusal for local files that are ``size`` bytes together; under a run's budget it names the byte
+    budget, as its other refusals name theirs (G524)."""
+    held = _BUDGET.get()
+    if held is not None:
+        return held.refuse("byte", f"{limit or MAX_LOCAL_BYTES:,} bytes", f"{size:,} bytes in {what}")
     return InputTooLarge(
         f"{what} is {size:,} bytes and one run reads at most {limit or MAX_LOCAL_BYTES:,}, so none of it was audited: "
         "split it into smaller files and audit each, or audit the chart by part "
@@ -137,3 +143,130 @@ class Sized:
         out = handler(schema)
         out["maxLength"] = MAX_REQUEST_CHARS
         return out
+
+
+# --- A run's own budget (G524) ----------------------------------------------------------------------------------
+#
+# Most commands read under the parser's fixed caps (``yamlio.MAX_DOCUMENTS`` objects, ``yamlio.MAX_NODE_VISITS``
+# YAML nodes). A command that reviews a whole cluster -- ``posture contain`` -- sets its own, larger ones for the
+# length of one run, and a deadline beside them. Held in a ContextVar so the parser reads them where it counts,
+# without a parameter threaded through every caller, and so a command that did not ask for one keeps the caps it
+# always had. Whatever runs out, the run is refused with ``BudgetExceeded`` (exit 4) and reports nothing.
+
+
+@dataclass
+class Budget:
+    """What one run may read and how long it may take. ``owner`` names the command in the refusal; ``advice`` is
+    what the refusal tells the person to do, per budget ("object", "YAML node", "byte", "time", and "evidence" for
+    time spent reading evidence). ``waited`` is time that does not count: waiting on standard input (rt30 M3)."""
+
+    owner: str
+    max_objects: int
+    max_nodes: int
+    seconds: float
+    started: float
+    advice: dict[str, str]
+    waited: float = 0.0
+
+    def refuse(self, budget: str, limit: str, observed: str, *, advice: str | None = None) -> BudgetExceeded:
+        said = self.advice.get(advice or budget, "")
+        return BudgetExceeded(budget, limit, observed, owner=self.owner, advice=said)
+
+
+_BUDGET: ContextVar[Budget | None] = ContextVar("kube_noob_run_budget", default=None)
+
+
+def _now() -> float:
+    """The clock the deadline is read from: monotonic, so a wall-clock change cannot extend or end a run. A test
+    replaces this function, never ``time.monotonic`` itself."""
+    return time.monotonic()
+
+
+@contextmanager
+def budget(*, owner: str, max_objects: int, max_nodes: int, seconds: float, advice: dict[str, str]) -> Iterator[Budget]:
+    """Inside: the parser counts against ``max_objects`` and ``max_nodes`` instead of its own caps, and
+    ``check_time`` refuses once ``seconds`` have passed since entry."""
+    held = Budget(owner, max_objects, max_nodes, seconds, _now(), advice)
+    token = _BUDGET.set(held)
+    try:
+        yield held
+    finally:
+        _BUDGET.reset(token)
+
+
+def current_budget() -> Budget | None:
+    return _BUDGET.get()
+
+
+@contextmanager
+def not_counted() -> Iterator[None]:
+    """Inside: time that is not the run's own -- waiting for standard input to be written -- and is taken off the
+    time budget. Nothing without a budget."""
+    held = _BUDGET.get()
+    began = _now()
+    try:
+        yield
+    finally:
+        if held is not None:
+            held.waited += _now() - began
+
+
+def max_objects(default: int) -> int:
+    """The object cap the parser applies: the run's budget when it set one, else the parser's own ``default``."""
+    held = _BUDGET.get()
+    return held.max_objects if held is not None else default
+
+
+def max_nodes(default: int) -> int:
+    held = _BUDGET.get()
+    return held.max_nodes if held is not None else default
+
+
+def too_many_objects(default: int, seen: int) -> ManifestError:
+    """The refusal for more objects than the cap. ``seen`` is how many were counted when reading stopped -- a lower
+    bound on what the input holds, because reading past a budget is what the budget exists to prevent. Without a
+    budget it is the parser's own message, unchanged, which every other command and its tests rely on."""
+    held = _BUDGET.get()
+    if held is None:
+        return ManifestError(f"More than {default} YAML documents; split the input.")
+    return held.refuse(
+        "object",
+        f"{held.max_objects:,} objects",
+        f"at least {seen:,} (every item of every list counts; reading stopped there)",
+    )
+
+
+def too_many_nodes(message: str) -> ManifestError:
+    """The refusal for a YAML node budget run out (an alias bomb, or an input far larger than its object count)."""
+    held = _BUDGET.get()
+    if held is None:
+        return ManifestError(message)
+    per = held.max_nodes // max(held.max_objects, 1)
+    return held.refuse(
+        "YAML node",
+        f"{held.max_nodes:,} nodes ({per:,} per object of the {held.max_objects:,}-object budget)",
+        f"more than {held.max_nodes:,} (reading stopped there)",
+    )
+
+
+def check_time(where: str, *, evidence: bool = False) -> None:
+    """Refuse once the run's deadline has passed; nothing without a budget. Called between phases and once per
+    object in the loops that scale with the input -- a check, never a signal or a thread, so a refusal is raised
+    where the run stands and nothing half-written follows it. ``evidence``: the time ran out reading evidence, so
+    the advice is about the evidence (a shorter window of it), not about the manifests (rt30 M3)."""
+    held = _BUDGET.get()
+    if held is None:
+        return
+    elapsed = _now() - held.started - held.waited
+    if elapsed > held.seconds:
+        raise held.refuse(
+            "time", f"{held.seconds:g} s", f"{elapsed:.2f} s, while {where}", advice="evidence" if evidence else None
+        )
+
+
+def timed_lines(lines: Iterable[str], where: str, every: int = 1024) -> Iterator[str]:
+    """``lines`` as they are, reading the deadline every ``every`` lines with ``where`` named in a refusal."""
+    for n, line in enumerate(lines, start=1):
+        if not n % every:
+            check_time(where, evidence=True)
+        yield line

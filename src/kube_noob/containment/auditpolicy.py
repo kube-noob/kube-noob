@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from kube_noob.errors import ConfigError
+from kube_noob.errors import BudgetExceeded, ConfigError
 
 API_VERSIONS = frozenset({"audit.k8s.io/v1"})
 _LEVELS = frozenset({"None", "Metadata", "Request", "RequestResponse"})
@@ -180,6 +180,9 @@ def load(text: str) -> Policy:
 
     try:
         docs = load_documents(text)
+    except BudgetExceeded:
+        # A budget run out is the run's own refusal, never this file's (G524, rt30 M2).
+        raise
     except Exception as exc:
         raise ConfigError(f"audit policy: not readable as YAML or JSON ({exc})") from exc
     if len(docs) != 1:

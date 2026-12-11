@@ -1,0 +1,429 @@
+[
+ {
+  "shape": "realistic",
+  "objects": 1000,
+  "bytes": 1121796,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 5.9,
+  "secondsMax": 5.9,
+  "rssMedianMB": 102,
+  "rssMaxMB": 103,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 5000,
+  "bytes": 5738752,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 34.5,
+  "secondsMax": 36.1,
+  "rssMedianMB": 302,
+  "rssMaxMB": 302,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 10000,
+  "bytes": 11526175,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 90.6,
+  "secondsMax": 96.8,
+  "rssMedianMB": 555,
+  "rssMaxMB": 555,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 20000,
+  "bytes": 23056545,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 0.6,
+  "secondsMax": 0.6,
+  "rssMedianMB": 97,
+  "rssMaxMB": 97,
+  "exitCodes": [
+   4
+  ],
+  "refusedBy": [
+   "byte"
+  ],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 20000,
+  "bytes": 23056545,
+  "flags": [],
+  "byteCapLifted": true,
+  "runs": 3,
+  "secondsMedian": 294.3,
+  "secondsMax": 313.0,
+  "rssMedianMB": 1061,
+  "rssMaxMB": 1061,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 1000,
+  "bytes": 1121796,
+  "flags": [
+   "fix"
+  ],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 27.7,
+  "secondsMax": 27.9,
+  "rssMedianMB": 189,
+  "rssMaxMB": 189,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 3000,
+  "bytes": 3453090,
+  "flags": [
+   "fix"
+  ],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 95.8,
+  "secondsMax": 96.7,
+  "rssMedianMB": 521,
+  "rssMaxMB": 521,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 5000,
+  "bytes": 5738752,
+  "flags": [
+   "fix"
+  ],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 174.1,
+  "secondsMax": 177.1,
+  "rssMedianMB": 875,
+  "rssMaxMB": 878,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 1000,
+  "bytes": 1121796,
+  "flags": [
+   "fix",
+   "receipt"
+  ],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 37.4,
+  "secondsMax": 38.8,
+  "rssMedianMB": 189,
+  "rssMaxMB": 189,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 3000,
+  "bytes": 3453090,
+  "flags": [
+   "fix",
+   "receipt"
+  ],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 128.0,
+  "secondsMax": 132.3,
+  "rssMedianMB": 521,
+  "rssMaxMB": 522,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "realistic",
+  "objects": 5000,
+  "bytes": 5738752,
+  "flags": [
+   "fix",
+   "receipt"
+  ],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 234.5,
+  "secondsMax": 235.8,
+  "rssMedianMB": 875,
+  "rssMaxMB": 875,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "huge",
+  "objects": 8,
+  "bytes": 13420794,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 11.8,
+  "secondsMax": 13.2,
+  "rssMedianMB": 203,
+  "rssMaxMB": 203,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "tiny",
+  "objects": 1000,
+  "bytes": 99611,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 1.0,
+  "secondsMax": 1.5,
+  "rssMedianMB": 61,
+  "rssMaxMB": 61,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "tiny",
+  "objects": 5000,
+  "bytes": 459605,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 3.0,
+  "secondsMax": 3.4,
+  "rssMedianMB": 101,
+  "rssMaxMB": 101,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "tiny",
+  "objects": 10000,
+  "bytes": 909605,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 6.3,
+  "secondsMax": 6.5,
+  "rssMedianMB": 152,
+  "rssMaxMB": 152,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "tiny",
+  "objects": 20000,
+  "bytes": 1819599,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 8.6,
+  "secondsMax": 8.8,
+  "rssMedianMB": 253,
+  "rssMaxMB": 253,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "fanout",
+  "objects": 999,
+  "bytes": 329132,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 2.0,
+  "secondsMax": 2.3,
+  "rssMedianMB": 69,
+  "rssMaxMB": 69,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "fanout",
+  "objects": 4999,
+  "bytes": 1607132,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 7.3,
+  "secondsMax": 7.4,
+  "rssMedianMB": 147,
+  "rssMaxMB": 147,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "fanout",
+  "objects": 9999,
+  "bytes": 3204632,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 14.6,
+  "secondsMax": 16.3,
+  "rssMedianMB": 245,
+  "rssMaxMB": 245,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "fanout",
+  "objects": 19999,
+  "bytes": 6399632,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 20.7,
+  "secondsMax": 20.9,
+  "rssMedianMB": 440,
+  "rssMaxMB": 440,
+  "exitCodes": [
+   1
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "namespaces",
+  "objects": 999,
+  "bytes": 895234,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 6.1,
+  "secondsMax": 7.0,
+  "rssMedianMB": 104,
+  "rssMaxMB": 104,
+  "exitCodes": [
+   5
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "namespaces",
+  "objects": 4998,
+  "bytes": 4478537,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 35.1,
+  "secondsMax": 38.5,
+  "rssMedianMB": 310,
+  "rssMaxMB": 311,
+  "exitCodes": [
+   5
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "namespaces",
+  "objects": 9999,
+  "bytes": 8959594,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 117.6,
+  "secondsMax": 128.7,
+  "rssMedianMB": 570,
+  "rssMaxMB": 571,
+  "exitCodes": [
+   5
+  ],
+  "refusedBy": [],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ },
+ {
+  "shape": "namespaces",
+  "objects": 19998,
+  "bytes": 17919137,
+  "flags": [],
+  "byteCapLifted": false,
+  "runs": 3,
+  "secondsMedian": 0.5,
+  "secondsMax": 0.5,
+  "rssMedianMB": 87,
+  "rssMaxMB": 87,
+  "exitCodes": [
+   4
+  ],
+  "refusedBy": [
+   "byte"
+  ],
+  "machine": "CPython 3.13.18, 2 CPUs"
+ }
+]

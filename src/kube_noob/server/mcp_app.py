@@ -27,7 +27,14 @@ from starlette.responses import JSONResponse, Response
 from kube_noob import __version__, alert_report, limits, sanitize, tool_runner
 from kube_noob.audit.engine import list_rules
 from kube_noob.config import Settings
-from kube_noob.errors import InputTooLarge, KubeNoobError, ServerBusy, StoredStateError, refused_arguments
+from kube_noob.errors import (
+    BudgetExceeded,
+    InputTooLarge,
+    KubeNoobError,
+    ServerBusy,
+    StoredStateError,
+    refused_arguments,
+)
 from kube_noob.knowledge.store import get_store
 from kube_noob.knowledge_status import line as knowledge_line
 from kube_noob.learn.tutor import curriculum
@@ -169,6 +176,11 @@ def run_tool(spec: ToolSpec, kwargs: dict[str, Any], knowledge: str, via: str = 
     except ValidationError as exc:
         outcome = "invalid-arguments"
         raise CallFailed(400, outcome, f"invalid arguments: {refused_arguments(exc)[:MAX_ERROR_CHARS]}") from None
+    except BudgetExceeded as exc:
+        # The input was refused for a budget the tool ran out of (G524): refused input like any other, labelled by
+        # its class as a ManifestError is, not an argument the caller spelt wrong (rt30 L2).
+        outcome = type(exc).__name__
+        raise CallFailed(400, outcome, str(exc)[:MAX_ERROR_CHARS]) from None
     except InputTooLarge as exc:
         # An argument over the request cap: the caller's to correct, like any other refused argument, and the
         # message is the whole answer -- the size, the cap and what to do (`kube_noob.limits`).

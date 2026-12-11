@@ -37,6 +37,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
+from kube_noob import limits
 from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment.model import Edge, Source
 from kube_noob.errors import ConfigError
@@ -455,7 +456,10 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
     digest = hashlib.sha256()
     seen: set[str] = set()
     received: list[Event] = []
-    for line in lines:
+    for n, line in enumerate(lines, start=1):
+        if not n % 4096:
+            # Under a run's budget the evidence counts against its time too (G524, rt30 M3); nothing without one.
+            limits.check_time("reading the audit log", evidence=True)
         text = line.strip()
         digest.update(text.encode("utf-8", "replace") + b"\n")
         if not text:

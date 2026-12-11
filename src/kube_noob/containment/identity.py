@@ -47,6 +47,7 @@ import posixpath
 import re
 from typing import Any
 
+from kube_noob import limits
 from kube_noob.attack_paths import (
     EXEC_BY_GET,
     RELAY,
@@ -684,6 +685,7 @@ def objectives(
     cloud = _CloudIndex(work, associated)
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site in sites:
+        limits.check_time("reading the identities (RC-2, RC-3)")
         ref = site.ref
         n = 2
         while ref in out:
