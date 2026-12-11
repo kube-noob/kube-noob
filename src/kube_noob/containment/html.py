@@ -533,9 +533,18 @@ def _kernel(kernel: object) -> str:
     out = ""
     for key, title, field in (
         ("unrecognisedHooks", "Kprobe hooks not read for a primitive, each still an alert on RC-1", "hook"),
-        ("hostPrimitives", "Kernel or socket primitives in a process on the node itself, not placed", "what"),
+        (
+            "hostPrimitives",
+            "Kernel, socket, escape or credential primitives in a process on the node itself, not placed",
+            "what",
+        ),
         ("unreadArguments", "Known hooks whose arguments could not be read", "what"),
         ("unreadEventKinds", "TracingPolicy event kinds read for no primitive, each still an alert on RC-1", "kind"),
+        (
+            "outOfScopePrimitives",
+            "Node escape primitives in pods this review does not hold, RC-7 undetermined on that node",
+            "what",
+        ),
     ):
         listed = _items(kernel.get(key))
         if listed is None:

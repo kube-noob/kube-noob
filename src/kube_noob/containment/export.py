@@ -169,6 +169,7 @@ def _runtime_controls() -> dict[str, str]:
         runtime.BASIS: "RUN-AUDIT",
         sensors.BASIS: "RUN-SENSOR",
         sensors.KERNEL_BASIS: "RUN-KERNEL",
+        sensors.ESCAPE_BASIS: "RUN-ESCAPE",
         processes.BASIS: "RUN-PROCESS",
         cloud.BASIS: "RUN-CLOUD",
         chains.BASIS: "RUN-SEQUENCE",
