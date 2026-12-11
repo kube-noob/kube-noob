@@ -1,0 +1,72 @@
+# The step-up walk with three realistic mistakes (mech-sec-a-pod-steps-up): the bundle in ../complete, where the
+# container allows privilege escalation (KN-S002) and adds SYS_ADMIN (KN-S005), and the Role may escalate and bind
+# (KN-S017) and mint tokens -- which KN-S017 does not read, and kube-noob posture contain does.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shop
+  namespace: shop
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      serviceAccountName: shop
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: ghcr.io/acme/web:1.4.2
+          securityContext:
+            # The first mistake: a setuid binary can now give the process more than it started with.
+            allowPrivilegeEscalation: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+              # The second: a piece of root, added back for a debugging session.
+              add: ["SYS_ADMIN"]
+            seccompProfile:
+              type: RuntimeDefault
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shop-config-reader
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["shop-config"]
+    verbs: ["get"]
+  # The third: a deploy role that can write itself any right in the namespace, and mint tokens.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles"]
+    verbs: ["escalate", "bind"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shop-config-reader
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: shop-config-reader
+subjects:
+  - kind: ServiceAccount
+    name: shop
+    namespace: shop

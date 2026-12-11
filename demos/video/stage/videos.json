@@ -346,6 +346,101 @@
           "min": 4.5
         }
       ]
+    },
+    "containment": {
+      "title": "Is this pod contained? Runtime security, lateral movement and step-up, checked",
+      "cta": "uv tool install kube-noob",
+      "scenes": [
+        {
+          "kind": "alarm",
+          "min": 6.5,
+          "caption": "Somebody is running code in this pod.",
+          "captionPos": "top",
+          "vo": "Assume somebody is already running code in this pod. It is privileged, it shares its node's processes, and its token can rewrite roles.",
+          "term": [
+            "@contain:pod"
+          ]
+        },
+        {
+          "kind": "arrive",
+          "min": 4.5,
+          "caption": "Is it contained?",
+          "vo": "So ask kube-noob the one question that matters. Is it contained?",
+          "say": "So ask kube noob the one question that matters. Is it contained?"
+        },
+        {
+          "kind": "shell",
+          "min": 10.0,
+          "caption": "{contain.stepup_paths} paths out. {contain.stepup_fields} fields to change.",
+          "vo": "Not contained. It can step up in the container, onto its node and through its role, and nothing limits its egress. {contain.stepup_paths} paths out, each with the field that closes it. Exit {contain.stepup_exit}.",
+          "say": "Not contained. It can step up in the container, onto its node, and through its role, and nothing limits its egress. {contain.stepup_paths:words} paths out, each with the field that closes it. Exit {contain.stepup_exit:words}.",
+          "term": [
+            "@contain:stepup"
+          ]
+        },
+        {
+          "kind": "shell",
+          "min": 10.0,
+          "caption": "Only as contained as the pods it can reach.",
+          "vo": "Lateral movement. This pod holds no token and may call one other pod. That pod shares its node's processes, so this one is not called contained either, and kube-noob names the pod to vouch for.",
+          "say": "Lateral movement. This pod holds no token, and may call one other pod. That pod shares its node's processes, so this one is not called contained either, and kube noob names the pod to vouch for.",
+          "term": [
+            "@contain:lateral"
+          ]
+        },
+        {
+          "kind": "shell",
+          "min": 9.0,
+          "caption": "--evidence DIR: each file to its own reader.",
+          "vo": "Now a pod that is contained, and what happened while it ran. Point --evidence at a folder of exports, and each file goes to the reader that reads it, whatever its name.",
+          "say": "Now a pod that is contained, and what happened while it ran. Point the evidence flag at a folder of exports, and each file goes to the reader that reads it, whatever its name.",
+          "term": [
+            "@contain:evidence"
+          ]
+        },
+        {
+          "kind": "shell",
+          "min": 13.0,
+          "caption": "Evidence can take a verdict away. Never give one.",
+          "vo": "A command run in it. Its token used from another address. A Falco alert. An AWS role taken. The first two are one pod's attack sequence, and kube-noob says so. Each takes the verdict away, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
+          "say": "A command run in it. Its token, used from another address. A Falco alert. An A W S role, taken. The first two are one pod's attack sequence, and kube noob says so. Each takes the verdict away, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back.",
+          "term": [
+            "@contain:taken"
+          ]
+        },
+        {
+          "kind": "shell",
+          "min": 11.0,
+          "caption": "{contain.fix_closed} closed. {contain.fix_open} still open. {contain.fix_undetermined} only undetermined.",
+          "vo": "Back to the first pod, with --fix. kube-noob writes the fixed manifests and reads them again. {contain.fix_closed} paths are closed, {contain.fix_open} are still open, and {contain.fix_undetermined} are only undetermined: the policy it wrote counts only if your network plugin enforces it.",
+          "say": "Back to the first pod, with the fix flag. kube noob writes the fixed manifests, and reads them again. {contain.fix_closed:words} paths are closed, {contain.fix_open:words} are still open, and {contain.fix_undetermined:words} are only undetermined: the policy it wrote counts only if your network plugin enforces it.",
+          "term": [
+            "@contain:fix"
+          ]
+        },
+        {
+          "kind": "split",
+          "min": 7.0,
+          "caption": "Not shown closed is not closed.",
+          "vo": "That is the whole rule. A path out nobody showed closed is never counted as closed."
+        },
+        {
+          "kind": "cta",
+          "min": 6.0,
+          "caption": "Ask it of your own pods",
+          "captionPos": "lower",
+          "vo": "Ask it of your own pods. Get it at kube-noob dot com.",
+          "say": "Ask it of your own pods. Get it at kube noob dot com.",
+          "term": [
+            "uv tool install kube-noob",
+            "kube-noob posture contain -f ./manifests --evidence ./exports"
+          ]
+        },
+        {
+          "kind": "end",
+          "min": 4.5
+        }
+      ]
     }
   }
 }

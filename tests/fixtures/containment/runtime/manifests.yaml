@@ -1,0 +1,93 @@
+# The runtime bundle (G511): a Pod exported from a cluster with its status (its own address and its node's), a
+# ServiceAccount that may read one ConfigMap, and egress denied. On its own it is contained (exit 0). evidence/ is
+# what happened while it ran -- an audit log, a Falco alert, a CloudTrail role exchange and the audit policy that
+# wrote the log -- and `--evidence evidence` takes the verdict away (exit 5): evidence only ever takes a verdict
+# away; a log, a sensor or a trail that shows nothing never gives one.
+# Read it with: --cloud-cluster oidc.eks.eu-west-1.amazonaws.com/id/0A1B2C3D4E5F60718293A4B5C6D7E8F9
+#   --collected-at 2026-12-08T10:00:00Z
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: shop
+  uid: 3c5e2b1a-0000-4000-8000-000000000001
+  labels:
+    app: web
+spec:
+  automountServiceAccountToken: true
+  containers:
+    - name: app
+      image: example.invalid/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+status:
+  podIP: 10.244.1.7
+  podIPs:
+    - ip: 10.244.1.7
+  hostIP: 192.168.0.11
+  hostIPs:
+    - ip: 192.168.0.11
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: web-reader
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: web-reader
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: web-reader
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: shop
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-egress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n1
+status:
+  addresses:
+    - type: InternalIP
+      address: 192.168.0.11
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: kubernetes
+  namespace: default
+subsets:
+  - addresses:
+      - ip: 10.0.0.1
+    ports:
+      - port: 6443

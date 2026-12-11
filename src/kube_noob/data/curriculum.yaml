@@ -630,6 +630,81 @@ tracks:
               the ones it does not. Without a log, an exported Pod that carries an ephemeral container shows
               somebody entered it: no template has that field and no rollout can add one. This walk does not check
               any of it and does not count it as passed.
+      - id: mech-sec-a-pod-steps-up
+        title: One pod steps up
+        layer: security
+        docs: [k8s-rbac]
+        examples: [mechanism/stepup/complete, mechanism/stepup/broken]
+        objectives:
+          - Assume somebody is already running code in one of your pods, and follow how they could get more than the
+            pod was given -- inside the container, onto its node, and through its token
+          - See which of those steps a manifest closes, and which only a record of what happened while it ran can show
+        keyPoints:
+          - A step-up is three questions about one pod. Can the process gain privileges inside its container, is the
+            container the node in all but name, and can the identity the pod carries grant itself more.
+          - A role that may escalate or bind can write itself any right in its namespace, and one that may create
+            serviceaccounts/token mints a new identity. KN-S017 reads the first; kube-noob posture contain reads both.
+          - A review is about the files it read. A command run in the pod, a sensor alert in it and a cloud role its
+            account took are in exports nobody's manifest holds, and evidence can take a verdict away, never give one.
+        steps:
+          - id: the-container-cannot-gain-privileges
+            title: No container here allows privilege escalation
+            # Measured (G511): KN-S002 abstains with no pod spec and with a pod spec that has no containers, so either
+            # stops the walk here.
+            needs: []
+            reads: [Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
+            holds: >-
+              every container here sets allowPrivilegeEscalation false, so a setuid binary or a file capability
+              cannot give the process more than it started with. KN-S002 does not read a kernel vulnerability, which
+              needs no field
+            rules: [KN-S002]
+          - id: no-capability-is-added
+            title: No container here adds a dangerous capability, and every one drops the rest
+            needs: []
+            reads: [Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
+            holds: >-
+              no container adds SYS_ADMIN, NET_ADMIN or another capability KN-S005 lists, and every container drops
+              ALL (KN-S006). A capability is a piece of root; one that is never dropped is one the runtime's default
+              set still hands over
+            rules: [KN-S005, KN-S006]
+          - id: the-container-is-not-the-node
+            title: No pod spec here is privileged, shares the host's namespaces or mounts its disk
+            needs: []
+            reads: [Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
+            holds: >-
+              no container here is privileged, no pod shares the host's network, process or IPC namespace, and none
+              mounts a hostPath. Any one of them is the node's own credentials and every co-tenant pod's token
+            rules: [KN-S001, KN-S009, KN-S010]
+          - id: the-pod-carries-no-identity
+            title: A ServiceAccount is here, and no pod spec leaves the automatic token mount on
+            # Measured (G401): needs the ServiceAccount, because without one KN-S014 fires on an account nobody
+            # passed, which may be the one that opts out.
+            needs: [ServiceAccount]
+            reads: [ServiceAccount, Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
+            holds: >-
+              no pod here is handed an API token automatically, so code running in one has no name at the API
+              server to step up from. KN-S014 does not read a token mounted on purpose or a cloud role the
+              ServiceAccount is bound to
+            rules: [KN-S014]
+          - id: no-role-escalates
+            title: No Role or ClusterRole here may escalate, bind or impersonate
+            # Measured (G401, again for G511): abstains with no Role or ClusterRole, so a bundle with none stops here.
+            needs: [Role, ClusterRole]
+            holds: >-
+              no role in this input grants escalate, bind or impersonate, or any other grant KN-S017 lists. KN-S017
+              does not read create on serviceaccounts/token, which mints a token for another account; kube-noob
+              posture contain does, and calls it a new identity. A role a binding names that is not in this input
+              was not read
+            rules: [KN-S017]
+          - id: nothing-was-done-with-it-since
+            title: Nothing has stepped up in the running pod since it was reviewed
+            observable: false
+            holds: >-
+              a command run in the pod, a Falco or Tetragon alert about it, its token used from an address that is
+              neither the pod's nor its node's, and a cloud role its ServiceAccount exchanged its token for are in
+              no manifest. kube-noob posture contain reads them from the audit log, the sensor's output and CloudTrail,
+              given with their own flags or as one --evidence directory, and each takes the verdict away; a log that
+              shows nothing never gives one. This walk does not check any of it and does not count it as passed.
   - id: kubernetes
     title: Kubernetes foundations
     summary: Workloads, services, storage, security context, probes, resources, RBAC, NetworkPolicy, debugging.

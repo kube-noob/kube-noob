@@ -213,6 +213,20 @@ LAYOUTS: dict[str, Layout] = {
             "nobody-has-been-inside-since": Spot((40.0, 66.0), "api", "Audit log"),
         },
     ),
+    "mech-sec-a-pod-steps-up": Layout(
+        floor=_PLATE,
+        origin=Spot(_EDGE_FRONT, "browser", "Somebody inside"),
+        scenery=(Spot(_NODES[1], "node", "worker node", slots=("v1", "other", "v1")),),
+        steps={
+            # Up through the container, out onto the node beneath it, then up through the token and its role.
+            "the-container-cannot-gain-privileges": Spot(_WORKLOAD),
+            "no-capability-is-added": Spot(_WORKLOAD),
+            "the-container-is-not-the-node": Spot(_NODES[0], "node", "Its node", slots=("other", "v1")),
+            "the-pod-carries-no-identity": Spot((0.0, 42.0)),
+            "no-role-escalates": Spot(_POLICY),
+            "nothing-was-done-with-it-since": Spot((40.0, 66.0), "api", "Audit log and sensors"),
+        },
+    ),
     "mech-net-network-policy": Layout(
         floor=_PLATE,
         origin=Spot(_TRAFFIC_NEAR, "rack", "Sending pod", word="SRC"),

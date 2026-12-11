@@ -751,7 +751,7 @@ function caption(sc, L) {
 }
 const DEFAULT_POS = { alarm: 'center', dust: 'center', arrive: 'center', split: 'center', install: 'lower',
   pod: 'top', loopback: 'top', lock: 'top', sidecarTerm: 'lower', gauge: 'lower', pullback: 'lower',
-  desk: 'lower', beam: 'top', mcpTerm: 'lower', explain: 'lower', local: 'top', cta: 'lower', hops: 'top' };
+  desk: 'lower', beam: 'top', mcpTerm: 'lower', explain: 'lower', local: 'top', cta: 'lower', hops: 'top', shell: 'lower' };
 const CAP_AT = { arrive: 2.5 };
 function endcard(L, dur) {
   const e = $('endcard'); e.style.display = '';
@@ -1073,6 +1073,19 @@ const KINDS = {
     H.note.style.opacity = sstep(end + 0.6, end + 1.0, L);
     const x = sstep(end + 0.5, end + 0.9, L);
     H.exit.style.opacity = x; H.exit.style.transform = `scale(${0.8 + 0.2 * back(x)})`;
+  },
+  // A command run in your own terminal, and what it printed (the containment video). Not mcpTerm, whose title is the
+  // Claude plugin, nor install, whose rocket gives a thumbs up: a verdict that a pod is not contained gets neither.
+  // The terminal is as tall as its lines once they wrap, so the command at the top never scrolls out of the frame.
+  shell(L, dur, sc, T) {
+    room(T, { color: TEAL.join(','), floor: false });
+    drawCubes(T, { color: TEAL.join(','), op: 0.25 });
+    const u = easeOut(clamp(L / 0.5));
+    const fs = 26, cols = Math.floor((1700 - 68) / (fs * 0.6));
+    const rows = sc.term.reduce((n, line) => n + Math.max(1, Math.ceil(lineLen(line) / cols)), 0);
+    const h = Math.min(830, 110 + rows * fs * 1.5);
+    drawTerm(TERM, { x: 110, y: Math.max(40, (900 - h) / 2), w: 1700, h, ...GREEN, lines: sc.term, sched: sc._s, local: L, fs, solid: true,
+      op: u, tf: `translateY(${(1 - u) * 30}px)`, title: 'you@laptop: ~/kube-noob' });
   },
   cta(L, dur, sc, T) {
     room(T, { color: TEAL.join(','), floor: false });

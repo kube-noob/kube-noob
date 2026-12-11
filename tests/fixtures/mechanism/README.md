@@ -36,6 +36,14 @@ needed, since with no Secret in the input KN-S027 abstains and the last observab
 - `foothold/broken/` — the same bundle with `hostPID: true` on `db` (KN-S009) and `pods/exec` on the Role (KN-S017).
   Exit 1.
 
+## `stepup/` -- the privilege step-up walk (`mech-sec-a-pod-steps-up`, G511)
+
+- `stepup/complete/` — one workload that cannot gain privileges, drops every capability, is not the node and mounts
+  no token, and a Role that reads one named ConfigMap. Five observable hops hold, one is not checked. Exit 0.
+- `stepup/broken/` — the same bundle with `allowPrivilegeEscalation: true` (KN-S002), `SYS_ADMIN` added (KN-S005),
+  and `escalate`/`bind` on roles plus `create` on `serviceaccounts/token` on the Role (KN-S017 reads the first).
+  Exit 1.
+
 ## `service/`, `networkpolicy/`, `deploy/`, `autoscaling/` -- one pair per lesson (G420, G421, G422, G435)
 
 - `service/complete/` and `service/broken/` — `mech-net-pod-calls-a-service`. Broken: an Egress policy with no
