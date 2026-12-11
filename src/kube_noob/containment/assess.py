@@ -35,7 +35,7 @@ LEDGER_CAP = 50
 
 
 def _ledger(edges: list[dict[str, Any]], accepted: frozenset[str]) -> dict[str, Any]:
-    cut: list[dict[str, str]] = []
+    cut: list[dict[str, Any]] = []
     supply: list[dict[str, str]] = []
     accept: set[str] = set()
     seen: set[str] = set()
@@ -50,9 +50,18 @@ def _ledger(edges: list[dict[str, Any]], accepted: frozenset[str]) -> dict[str, 
             supply.append({"path": e["to"], "field": e["source"]["locator"]})
         else:
             accept |= set(e["assumptions"]) - accepted
-    # The pod's own fields first (the cheapest change), then rights, then the network.
+    # The change that closes the most paths first (G504): one field read by several paths -- a hostPath feeding three,
+    # a binding granting four rights -- is worth more than one path's own fix. Then, as before, the pod's own fields
+    # (the cheapest change), then rights, then the network. `closes` counts this workload's proven paths that name the
+    # same field; it never says the fix is enough, only how many listed paths it is the change for.
+    closes: dict[str, int] = {}
+    for c in cut:
+        closes[c["field"]] = closes.get(c["field"], 0) + 1
+    for c in cut:
+        c["closes"] = closes[c["field"]]
     cut.sort(
         key=lambda c: (
+            -c["closes"],
             0 if c["path"].startswith(("in-pod:", "node:")) else 1 if c["path"].startswith("capability:") else 2,
             c["path"],
         )
@@ -638,13 +647,19 @@ def render_text(report: dict[str, Any]) -> list[str]:
         # Quoted: a name is input, and an unquoted one could print a line that reads like a verdict.
         lines.append(f"'{flat(w['workload'])}': {w['verdict']} ({objectives})")
         led = w["ledger"]
-        for c in led["cut"][:10]:
-            lines.append(f"  path out: {flat(c['path'])}  [change {flat(c['field'])}]")
+        # One line per change, not per path: a field several paths rest on is one thing to do (G504).
+        shown_fields: set[str] = set()
+        for c in led["cut"]:
+            if c["field"] in shown_fields or len(shown_fields) >= 10:
+                continue
+            shown_fields.add(c["field"])
+            also = f", which closes {c['closes']} of these paths" if int(c.get("closes", 1)) > 1 else ""
+            lines.append(f"  path out: {flat(c['path'])}  [change {flat(c['field'])}{also}]")
         if led["accept"]:
             lines.append("  accept in the profile, if true: " + ", ".join(flat(a) for a in led["accept"]))
         for s in led["supply"][:10]:
             lines.append(f"  not determined: {flat(s['path'])}  [{flat(s['field'])}]")
-        more = len(led["cut"]) + len(led["supply"]) - min(10, len(led["cut"])) - min(10, len(led["supply"]))
+        more = len(led["cut"]) + len(led["supply"]) - len(shown_fields) - min(10, len(led["supply"]))
         more += int(led.get("cutWithheld", 0)) + int(led.get("supplyWithheld", 0))
         if more > 0:
             lines.append(f"  and {more} more; --format json lists them")
