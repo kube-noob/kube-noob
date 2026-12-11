@@ -544,6 +544,54 @@ def _cloud(clouded: object) -> tuple[str, bool]:
     )
 
 
+def _evidence(ev: object) -> tuple[str, bool]:
+    """What --evidence read, what it could not, and whether that section was readable (G506)."""
+    if ev is None:
+        return "", True
+    keys = ("files", "unrecognised", "skipped", "notSupplied", "reasons", "note")
+    if not isinstance(ev, dict) or any(not isinstance(ev.get(k), list) for k in keys[:-1]) or "note" not in ev:
+        return (
+            '<section class="runtime"><h2>The evidence given</h2><p class="unreadable">The evidence section of this '
+            "report is unreadable; read the JSON report.</p></section>",
+            False,
+        )
+    files = [f for f in ev["files"] if isinstance(f, dict)]
+    rows = "".join(
+        f"<li><code>{_t(f.get('path'), 300)}</code> read as <b>{_t(f.get('kind'), 30)}</b>, "
+        f"{_t(f.get('bytes'), 20)} bytes, SHA-256 <code>{_t(f.get('sha256'), 80)}</code></li>"
+        for f in files
+    )
+    ok = len(files) == len(ev["files"])
+    rows += _more(ev.get("filesWithheld"), " files")
+    body = f"<h3>Read</h3><ul>{rows}</ul>" if rows else "<p>No file in it could be read as evidence.</p>"
+    bad = "".join(
+        f"<li><code>{_t(u.get('path'), 300)}</code>: {_t(u.get('reason'), 300)}</li>"
+        if isinstance(u, dict)
+        else '<li class="unreadable">an unreadable entry</li>'
+        for u in ev["unrecognised"]
+    ) + _more(ev.get("unrecognisedWithheld"), " files")
+    if bad:
+        body += f'<div class="blind"><h3>Not read, so the report is undetermined</h3><ul>{bad}</ul></div>'
+    skipped = "".join(
+        f"<li><code>{_t(s.get('path'), 300)}</code>: {_t(s.get('reason'), 200)}</li>"
+        if isinstance(s, dict)
+        else '<li class="unreadable">an unreadable entry</li>'
+        for s in ev["skipped"]
+    ) + _more(ev.get("skippedWithheld"), " files")
+    if skipped:
+        body += f"<h3>Skipped</h3><ul>{skipped}</ul>"
+    missing = "".join(f"<li>{_t(n, 300)}</li>" for n in ev["notSupplied"])
+    if missing:
+        body += f"<h3>Not supplied</h3><ul>{missing}</ul>"
+    if not ok:
+        body += '<p class="unreadable">Part of the evidence section is unreadable; read the JSON report.</p>'
+    return (
+        f'<section class="runtime"><h2>The evidence given</h2>{body}<p class="caveat">{_t(ev.get("note"))}.</p>'
+        "</section>",
+        ok,
+    )
+
+
 def _remedy(section: object) -> str:
     """What `--fix` closed, on the fixed manifests re-read (G505). Never a verdict of its own: the page's verdict is
     the given manifests'."""
@@ -611,7 +659,8 @@ def render_html(report: dict[str, Any]) -> str:
     ran_html, ran_ok = _runtime(report.get("runtime"))
     sensed_html, sensed_ok = _sensors(report.get("sensors"))
     cloud_html, cloud_ok = _cloud(report.get("cloud"))
-    ran_ok = ran_ok and sensed_ok and cloud_ok
+    ev_html, ev_ok = _evidence(report.get("evidence"))
+    ran_ok = ran_ok and sensed_ok and cloud_ok and ev_ok
     verdict = report.get("verdict")
     stated = _state(verdict)
     drawn = [_drawn(w)[0] for w in workloads]
@@ -627,6 +676,12 @@ def render_html(report: dict[str, Any]) -> str:
     if consistent:
         word, _, cls = stated
         headline, work = HEADLINES[str(verdict)], WORK[str(verdict)]
+        if drawn and _WEIGHT[worst[0]] > _WEIGHT[stated[0]]:
+            # As the text report says it (G502): the headline's reason is not in any workload (rt17 L4).
+            work = (
+                f"No workload is {word} by itself: something given could not all be read, and the sections below "
+                "say what. Fix that and run again."
+            )
     else:
         word, _, cls = UNRECOGNISED
         headline = "Unrecognised"
@@ -671,7 +726,7 @@ def render_html(report: dict[str, Any]) -> str:
         f"<main>{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
-        f"{ran_html}{sensed_html}{cloud_html}{_remedy(report.get('remediation'))}"
+        f"{ev_html}{ran_html}{sensed_html}{cloud_html}{_remedy(report.get('remediation'))}"
         f'<section class="profile"><h2>What this verdict rests on</h2>{_profile(report.get("profile"))}'
         '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
         f"Input digest <code>{_t(report.get('inputDigest'), 80)}</code>, report schema "

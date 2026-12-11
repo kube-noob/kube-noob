@@ -14,7 +14,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -81,8 +81,8 @@ def _dir_yaml(d: Path) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
     the combined text rather than against a path anyone could open.
     """
     from kube_noob.gate import (
-        KUSTOMIZATION_NAMES,
         _identity,
+        loads_as_manifest,
         not_opened_reason,
         unreadable_reason,
         unrendered_reason,
@@ -98,7 +98,7 @@ def _dir_yaml(d: Path) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
     total = 0
     for f in every:
         rel = str(f.relative_to(d))
-        if f.suffix not in {".yaml", ".yml"} and f.name not in KUSTOMIZATION_NAMES:
+        if not loads_as_manifest(f):
             # A manifest this walk does not open is a file nobody read, and it is named as one: `pod.json` beside
             # a clean `ok.yaml` used to leave `audit -f k8s/` at score 100.0, exit 0, with no word about it. The
             # decision is the gate's own, so the two walks cannot answer differently about one directory (G351).
@@ -3017,6 +3017,26 @@ def build_parser() -> argparse.ArgumentParser:
         "the log to show, and the policy leaves unwritten for anybody, makes the report undetermined",
     )
     pct.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="a directory (or file) of evidence to read as the flags above would: each file goes to the one reader "
+        "that reads its first lines (an audit log, a sensor's output, CloudTrail records, a gzip'd one of those, or "
+        "an audit policy), whatever its name; repeat for several. A file no reader reads, or a link not followed, "
+        "makes the report undetermined; the manifests, the profile and files given with their own flag are skipped. "
+        "The report lists each file with its kind and SHA-256, and the kinds not supplied",
+    )
+    pct.add_argument(
+        "--evidence-ignore",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="a file in --evidence that is not evidence (a checksum list, a README), matched against its path under "
+        "the directory or its name; repeat for several. Each is listed as skipped. Without it every file is evidence, "
+        "and one no reader reads makes the report undetermined",
+    )
+    pct.add_argument(
         "--fix",
         default=None,
         metavar="FILE",
@@ -5208,38 +5228,76 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
     prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
-    if a.collected_at and not a.audit_log:
+    from kube_noob.containment import evidence
+
+    ev = None
+    if a.evidence:
+        if "-" in a.evidence:
+            raise ConfigError("--evidence names a file or a directory of evidence, not standard input")
+        flagged: dict[str, str] = {}
+        for flag, given in (
+            ("--audit-log", a.audit_log),
+            ("--sensor-events", a.sensor_events),
+            ("--cloud-events", a.cloud_events),
+            ("--audit-policy", [a.audit_policy] if a.audit_policy else []),
+        ):
+            flagged.update({f: f"given with {flag}" for f in given if f != "-"})
+        inputs = {f: "a manifest given with -f" for f in a.file if f != "-"}
+        if a.profile and a.profile != "-":
+            inputs[a.profile] = "the profile"
+        ev = evidence.gather(a.evidence, flagged=flagged, inputs=inputs, written=a.fix, ignore=tuple(a.evidence_ignore))
+    elif a.evidence_ignore:
+        raise ConfigError("--evidence-ignore names files in --evidence that are not evidence; give --evidence too")
+    ev_audit = ev.of("audit-log") if ev else []
+    ev_sensor = ev.of("sensor-events") if ev else []
+    ev_cloud = ev.of("cloud-events") if ev else []
+    ev_policy = ev.of("audit-policy") if ev else []
+    if len(ev_policy) + bool(a.audit_policy) > 1:
+        names = ", ".join(
+            [*(["--audit-policy " + a.audit_policy] if a.audit_policy else []), *(f.shown for f in ev_policy)]
+        )
+        raise ConfigError(f"more than one audit policy ({names}): name the one that wrote the log, and remove the rest")
+    if a.collected_at and not (a.audit_log or ev_audit):
         raise ConfigError("--collected-at says when the manifests were collected, for --audit-log to count from")
-    if a.audit_policy and not a.audit_log:
+    if a.audit_policy and not (a.audit_log or ev_audit):
         raise ConfigError("--audit-policy says what wrote --audit-log; give the log too")
+    if ev_policy and not (a.audit_log or ev_audit):
+        raise ConfigError(
+            f"--evidence holds an audit policy ('{ev_policy[0].shown}') and no audit log for it to describe"
+        )
     log = None
-    if a.audit_log:
+    if a.audit_log or ev_audit:
         for f in a.audit_log:
             if not Path(f).is_file():
                 raise ConfigError(f"--audit-log names one file of audit events: {f}")
         with contextlib.ExitStack() as files:
-            opened = [files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.audit_log]
+            opened: list[Iterable[str]] = [
+                files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.audit_log
+            ]
+            opened += [evidence.lines(f, "utf-8") for f in ev_audit]
             log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
-        if a.audit_policy:
+        if a.audit_policy or ev_policy:
             from kube_noob.containment import auditpolicy
 
-            log.blind = auditpolicy.blind(auditpolicy.load(_read(a.audit_policy)))
+            policy_text = _read(a.audit_policy) if a.audit_policy else evidence.text(ev_policy[0])
+            log.blind = auditpolicy.blind(auditpolicy.load(policy_text))
     sensed = None
-    if a.sensor_events:
+    if a.sensor_events or ev_sensor:
         from kube_noob.containment import sensors
 
         for f in a.sensor_events:
             if not Path(f).is_file():
                 raise ConfigError(f"--sensor-events names one file of sensor events: {f}")
         with contextlib.ExitStack() as files:
-            opened = [
+            streams: list[Iterable[str]] = [
                 files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")) for f in a.sensor_events
             ]
-            sensed = sensors.read(itertools.chain.from_iterable(opened))
-    if a.cloud_cluster and not a.cloud_events:
+            streams += [evidence.lines(f, "utf-8-sig") for f in ev_sensor]
+            sensed = sensors.read(itertools.chain.from_iterable(streams))
+    if a.cloud_cluster and not (a.cloud_events or ev_cloud):
         raise ConfigError("--cloud-cluster names this cluster for --cloud-events; give the records too")
     clouded = None
-    if a.cloud_events:
+    if a.cloud_events or ev_cloud:
         from kube_noob.containment import cloud
 
         for f in a.cloud_events:
@@ -5247,16 +5305,21 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
                 raise ConfigError(f"--cloud-events names one file of CloudTrail records: {f}")
         # Each file is read whole: CloudTrail writes one JSON object per file (gzip'd), not one per line.
         logs = []
-        for f in a.cloud_events:
+        for name, data in [
+            *((f, Path(f).read_bytes()) for f in a.cloud_events),
+            *((f.shown, evidence.raw(f)) for f in ev_cloud),
+        ]:
             try:
-                logs.append(cloud.read_bytes(Path(f).read_bytes()))
+                logs.append(cloud.read_bytes(data))
             except ValueError as exc:
-                raise ConfigError(f"--cloud-events {f}: {exc}") from exc
+                raise ConfigError(f"--cloud-events {name}: {exc}") from exc
         clouded = cloud.merge(logs)
     if a.fix_platform != "kubernetes" and not a.fix:
         raise ConfigError("--fix-platform says what --fix writes fixes for; give --fix FILE too")
     if a.fix and (a.fix == "-" or Path(a.fix).is_dir() or _is_an_input(Path(a.fix), a.file)):
         raise ConfigError("--fix names a new file to write the fixed manifests to, not an input or a directory")
+    if ev is not None:
+        ev.recheck()
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
         given = "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file)
@@ -5267,6 +5330,20 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             sensors=sensed,
             cloud=clouded,
             clusters=tuple(a.cloud_cluster),
+            evidence=ev.section(
+                {
+                    k
+                    for k, given in (
+                        ("audit-log", a.audit_log),
+                        ("sensor-events", a.sensor_events),
+                        ("cloud-events", a.cloud_events),
+                        ("audit-policy", a.audit_policy),
+                    )
+                    if given
+                }
+            )
+            if ev
+            else None,
         )
         if a.fix:
             from kube_noob.containment import remedy

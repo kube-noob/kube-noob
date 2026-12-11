@@ -104,6 +104,14 @@ RENDERED_HELM = "a Helm template, audited as rendered"
 UNRENDERED_KUSTOMIZE = "an unrendered Kustomization"
 #: The three names kustomize looks for, in the order it looks (api/konfig/general.go RecognizedKustomizationFileNames).
 KUSTOMIZATION_NAMES = ("kustomization.yaml", "kustomization.yml", "Kustomization")
+
+
+def loads_as_manifest(f: Path) -> bool:
+    """Whether a directory given with -f has ``f`` read as manifests (`cli._dir_yaml`): what `--evidence` may skip as
+    a file the command already read as something else (G506 rt17 H2)."""
+    return f.suffix in {".yaml", ".yml"} or f.name in KUSTOMIZATION_NAMES
+
+
 KUSTOMIZE_GROUP = "kustomize.config.k8s.io"
 SKIP_REASONS: tuple[tuple[str, bool], ...] = (
     (UNRENDERED_HELM, True),
@@ -233,7 +241,9 @@ def _unresolved_uri(path: Path) -> str:
     return _uri(path.parent) + "/" + path.name if _uri(path.parent) != "." else path.name
 
 
-def walk(root: Path, also: tuple[Path, ...] = ()) -> tuple[list[Path], list[tuple[Path, str]]]:
+def walk(
+    root: Path, also: tuple[Path, ...] = (), *, any_dangling: bool = False
+) -> tuple[list[Path], list[tuple[Path, str]]]:
     """Every file under ``root`` in sorted order, and every entry the walk could not go into, with the reason.
 
     The ONE directory walk for commands that state an answer over a directory: the gate's (`collect`), the audit
@@ -259,6 +269,9 @@ def walk(root: Path, also: tuple[Path, ...] = ()) -> tuple[list[Path], list[tupl
       and otherwise is not: `node_modules/.bin/x` dangling in a checkout nobody installed is not unread input;
     * a directory that cannot be listed is a gap. `os.walk` drops it without a word unless it is given an
       ``onerror``.
+
+    ``any_dangling``: a link that points at nothing is a gap whatever it is named. For `posture contain --evidence`
+    (G506), where every file is evidence and `audit.log -> nowhere` is a log nobody read.
 
     ``also``: the other directories named in the same command. A link into one of them is read there, under its
     real name, so it is not a gap -- which is what makes the remedy in the message work: `gate -f k8s -f base`
@@ -297,12 +310,24 @@ def walk(root: Path, also: tuple[Path, ...] = ()) -> tuple[list[Path], list[tupl
             entry = Path(dirpath, name)
             if entry.is_file():
                 files.append(entry)
-            elif entry.is_symlink() and not entry.exists() and entry.suffix.lower() in MANIFEST_SUFFIXES:
+            elif any_dangling and entry.exists():
                 gaps.append(
                     (
                         entry,
-                        f"{NOT_OPENED_PREFIX}: a symbolic link that points at nothing, so the manifest it is "
-                        "named for was not read; restore what it points at, or remove the link",
+                        f"{NOT_OPENED_PREFIX}: not a regular file (a pipe, a socket or a device), so it was not read",
+                    )
+                )
+            elif (
+                entry.is_symlink()
+                and not entry.exists()
+                and (any_dangling or entry.suffix.lower() in MANIFEST_SUFFIXES)
+            ):
+                gaps.append(
+                    (
+                        entry,
+                        f"{NOT_OPENED_PREFIX}: a symbolic link that points at nothing, so the "
+                        f"{'file' if any_dangling else 'manifest'} it is named for was not read; restore what it "
+                        "points at, or remove the link",
                     )
                 )
     return sorted(files), sorted(gaps)
