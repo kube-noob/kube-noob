@@ -28,6 +28,7 @@ from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
 from kube_noob.containment.sensors import SensorLog
+from kube_noob.errors import ConfigError
 
 SCHEMA = "kube-noob/containment v1"
 #: How many entries each ledger list carries before it says how many more there are.
@@ -140,9 +141,14 @@ def assess_documents(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    canary: str | None = None,
+    collected_at: str | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
-    the API audit log since the input was collected, which can only take a verdict away."""
+    the API audit log since the input was collected, which can only take a verdict away. ``canary``: the nonce of the
+    positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count."""
+    if canary is not None and sensors is None:
+        raise ConfigError("a canary is looked for in the sensor's output (--sensor-events); give the sensor output too")
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
@@ -200,6 +206,17 @@ def assess_documents(
     sensed: dict[str, Any] | None = None
     if sensors is not None:
         sensed = _sensed(sensors, named, merged)
+        if canary is not None:
+            from kube_noob.containment import canary as canary_module
+
+            since = runtime.parse_time(collected_at) if collected_at else None
+            seen, why = canary_module.witness(sensors, named, merged, canary_module.check(canary), since)
+            sensed["canary"] = seen
+            sensed["reasons"] = [*sensed["reasons"], *why]
+            sensed["coverage"] = (
+                f"canary {canary} seen on {len(seen['nodesSeen'])} node(s), missing on "
+                f"{len(seen['nodesWithout'])}; {canary_module.NOTE}"
+            )
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
@@ -476,6 +493,8 @@ def assess_text(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    canary: str | None = None,
+    collected_at: str | None = None,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -493,6 +512,8 @@ def assess_text(
         clusters=clusters,
         keep_edges=keep_edges,
         evidence=evidence,
+        canary=canary,
+        collected_at=collected_at,
     )
 
 
@@ -647,7 +668,34 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         f"sensor: {sensed['lines']} line(s), {len(sensed['alerts']) + sensed['alertsWithheld']} alert(s); "
         f"{sensed['note']}"
     ]
-    out += [f"sensor: {reason}" for reason in sensed["reasons"]]
+    out += [f"sensor: {flat(reason)}" for reason in sensed["reasons"]]
+    if sensed.get("coverage"):
+        out.append(f"sensor coverage: {flat(sensed['coverage'])}")
+    witness = sensed.get("canary")
+    if witness:
+        for s in witness["seen"][:10]:
+            out.append(
+                f"  canary seen: node '{flat(s['node'])}', pod '{flat(s['pod'])}' at {flat(s['at'])} "
+                f"({flat(s['sensor'])})"
+            )
+        more_seen = max(0, len(witness["seen"]) - 10) + int(witness["seenWithheld"])
+        if more_seen:
+            out.append(f"  and {more_seen} more canaries; --format json lists the first 50")
+        if witness["nodesWithout"]:
+            out.append("  no canary on: " + ", ".join(f"'{flat(n)}'" for n in witness["nodesWithout"][:10]))
+        if witness["workloadsOnNodesWithout"]:
+            out.append(
+                "  workloads on a node with no canary: "
+                + ", ".join(f"'{flat(r)}'" for r in witness["workloadsOnNodesWithout"][:10])
+            )
+        if witness["nodeUnknown"]:
+            out.append(
+                "  workloads whose node the input does not name: "
+                + ", ".join(f"'{flat(r)}'" for r in witness["nodeUnknown"][:10])
+            )
+        dropped = {k: n for k, n in witness["notCounted"].items() if n}
+        if dropped:
+            out.append("  canaries not counted: " + ", ".join(f"{flat(k)} {n}" for k, n in sorted(dropped.items())))
     for a in sensed["alerts"][:10]:
         where = f"pod '{flat(a['pod'])}'" if a["pod"] else "no pod named"
         stock = f", a stock rule read by its name, on {flat(a.get('objective', 'RC-1'))}" if a.get("stock") else ""

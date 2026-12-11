@@ -2947,6 +2947,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ptw.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     ptw.add_argument("--profile", default=None, help="the ContainmentProfile whose accepted assumptions to compile")
+    ptw.add_argument(
+        "--canary",
+        default=None,
+        metavar="NONCE",
+        help="add a canary: one Falco rule named `kube-noob canary NONCE` (first in the file) and, for each node a "
+        "reviewed pod runs on (exported Pods with their status), the `kubectl exec ... sh -c ': kube-noob-canary-"
+        "NONCE'` no-op that fires it; `posture contain --sensor-events FILE --canary NONCE` then says which nodes "
+        "the sensor saw it on. NONCE is 8 to 32 lowercase letters and digits, or `auto` for one made from the "
+        "manifests (the same manifests give the same nonce: give contain --collected-at with it). Tetragon needs "
+        "no policy: its exec events carry the canary",
+    )
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -3067,7 +3078,17 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TIME",
         help="when the manifests were collected (2026-12-08T10:00:00Z): a change to an object before it is already in "
         "them; a command run in a pod, a call to a kubelet and a minted token count whenever they happened, as no "
-        "manifest shows them. Without it every event counts",
+        "manifest shows them. Without it every event counts. With --canary, a canary from before it does not count",
+    )
+    pct.add_argument(
+        "--canary",
+        default=None,
+        metavar="NONCE",
+        help="the nonce `posture tripwires --canary` wrote: look for that canary in --sensor-events. None found "
+        "leaves the report undetermined; a node that runs a reviewed pod and shows none, while another does, leaves "
+        "that node's workloads undetermined; a workload the input names no node for is listed. A canary is never an "
+        "alert, and one of another nonce or from before --collected-at does not count. Without --canary nothing "
+        "changes, and the report says the sensor's coverage was not witnessed",
     )
 
     prc = posub.add_parser(
@@ -5203,7 +5224,7 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
         ap.refuse_if_no_objects(docs)
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
-    plan = tripwires.compile_documents([d.data for d in docs], prof)
+    plan = tripwires.compile_documents([d.data for d in docs], prof, canary=a.canary)
     if a.format == "json":
         _emit(plan, fmt)
     else:
@@ -5268,8 +5289,10 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             [*(["--audit-policy " + a.audit_policy] if a.audit_policy else []), *(f.shown for f in ev_policy)]
         )
         raise ConfigError(f"more than one audit policy ({names}): name the one that wrote the log, and remove the rest")
-    if a.collected_at and not (a.audit_log or ev_audit):
-        raise ConfigError("--collected-at says when the manifests were collected, for --audit-log to count from")
+    if a.collected_at and not (a.audit_log or ev_audit or a.canary):
+        raise ConfigError(
+            "--collected-at says when the manifests were collected, for --audit-log or --canary to count from"
+        )
     if a.audit_policy and not (a.audit_log or ev_audit):
         raise ConfigError("--audit-policy says what wrote --audit-log; give the log too")
     if ev_policy and not (a.audit_log or ev_audit):
@@ -5355,6 +5378,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             )
             if ev
             else None,
+            canary=a.canary,
+            collected_at=a.collected_at if a.canary else None,
         )
         if a.fix:
             from kube_noob.containment import remedy
