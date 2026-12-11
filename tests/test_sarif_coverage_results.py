@@ -21,7 +21,7 @@ from typing import Any
 import jsonschema
 import pytest
 
-from kube_noob.gate import NOT_EVALUATED_RULE, NOT_READ_RULE, sarif_of_audit
+from kube_noob.gate import EVIDENCE_GAP, NOT_EVALUATED_RULE, NOT_READ_RULE, sarif_of_audit
 from kube_noob.toolkit import Toolkit
 
 SCHEMA = Path(__file__).parent / "fixtures" / "sarif" / "sarif-schema-2.1.0.json"
@@ -61,9 +61,17 @@ def test_the_rules_that_reached_no_verdict_are_a_result_and_not_only_a_notificat
 
     rows = _review(doc, NOT_EVALUATED_RULE)
     assert len(rows) == 1, "the claim is about the run, so it is one alert carrying every reason"
-    assert rows[0]["kind"] == "review", "SARIF's word for 'a reviewer should look, this is not a defect'"
-    # Findings are still findings: the coverage result does not displace or dilute them.
-    assert [r for r in doc["runs"][0]["results"] if r.get("kind", "fail") == "fail"], "the findings went missing"
+    # Inverted by G520: this asserted `kind: "review"`, which SARIF 2.1.0 allows only with `level: "none"` (3.27.9,
+    # 3.27.10), and the result was a `note`. A coverage result is `kind: "fail"`, told apart from a finding by its
+    # classification; `note`, because a rule with no subject in the input is on nearly every run and exits 0.
+    assert (rows[0]["kind"], rows[0]["level"]) == ("fail", "note")
+    assert rows[0]["properties"]["classification"] == EVIDENCE_GAP
+    # Findings are still findings: the coverage result does not displace or dilute them. Selected by what a finding
+    # is NOT -- an evidence gap -- since `kind` no longer tells the two apart.
+    results = doc["runs"][0]["results"]
+    assert [r for r in results if (r.get("properties") or {}).get("classification") != EVIDENCE_GAP], (
+        "the findings went missing"
+    )
 
 
 def test_the_count_in_the_result_is_the_count_in_the_json(settings: Any) -> None:
@@ -116,7 +124,11 @@ def test_a_file_that_was_not_read_is_one_result_per_file_with_its_own_location(s
         "charts/other.yaml",
     }
     assert len({r["partialFingerprints"]["kubeNoob/v1"] for r in rows}) == 2, "two files, two tracked alerts"
-    assert all(r["kind"] == "review" for r in rows)
+    # Inverted by G520 (was `kind: "review"` at `warning`): a file nobody accepted as unread is a run the gate exits
+    # 5 for, so it is an `error` a code-scanning check fails on, with `kind: "fail"` as SARIF requires beside it.
+    assert all(
+        (r["kind"], r["level"], r["properties"]["classification"]) == ("fail", "error", EVIDENCE_GAP) for r in rows
+    )
 
 
 def test_the_notifications_are_still_there_so_neither_kind_of_consumer_loses_it(settings: Any) -> None:

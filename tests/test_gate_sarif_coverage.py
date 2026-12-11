@@ -67,10 +67,15 @@ def test_the_uploaded_file_says_what_the_run_did_not_evaluate() -> None:
     doc = gate.sarif_of_gate(rep)
     rows = [r for r in doc["runs"][0]["results"] if r["ruleId"] == NOT_EVALUATED_RULE]
     assert len(rows) == 1, "the claim is about the run, so it is one alert carrying every reason"
-    assert rows[0]["kind"] == "review"
+    # Inverted by G520: `kind: "review"` at `note` is a pair SARIF 2.1.0 forbids (3.27.9, 3.27.10). The coverage
+    # result is `kind: "fail"` and says what it is in `properties.classification`.
+    assert (rows[0]["kind"], rows[0]["properties"]["classification"]) == ("fail", gate.EVIDENCE_GAP)
     assert rows[0]["message"]["text"].startswith(f"{len(unevaluated)} rules reached no verdict")
-    # The findings are untouched: the coverage alert is added beside them, never in place of one.
-    assert len([r for r in doc["runs"][0]["results"] if r.get("kind", "fail") == "fail"]) == len(rep["findings"])
+    # The findings are untouched: the coverage alert is added beside them, never in place of one. Counted by what a
+    # finding is not, an evidence gap, now that both are `kind: "fail"`.
+    results = doc["runs"][0]["results"]
+    findings = [r for r in results if (r.get("properties") or {}).get("classification") != gate.EVIDENCE_GAP]
+    assert len(findings) == len(rep["findings"])
 
 
 def test_an_input_of_kinds_no_rule_reads_is_not_an_empty_run() -> None:

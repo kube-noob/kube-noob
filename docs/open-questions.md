@@ -137,15 +137,13 @@ and what an MCP client's model does with `undetermined` in its final answer to t
 The market claims in both reviews (which scanners dominate, how large the air-gapped segment is, what a given
 acquisition proved) are unverified here and are not treated as findings.
 
-**Two `kind` conventions now live in `gate.py`, and one of them should probably change.** The gate's undetermined
-result omits `kind`, which SARIF defaults to `fail`, so an incomplete gate reads as a failure result; `notAudited`
-and the two coverage rules added in G328 use `kind: "review"`. The second is the more correct reading of the
-format, but changing the first would lower the severity an existing consumer sees for an incomplete gate, which is
-a deliberate decision and not a tidy-up. Related and unresolved: SARIF's prose on whether `level` must be `none`
-whenever `kind` is not `fail` was not read (the spec page was not fetched), and the vendored schema does not
-encode the constraint, so `kind: "review"` with `level: "note"` validates. If the prose does require it, every
-`kind: review` result in this file is non-conforming and a strict validator in someone's pipeline would reject the
-document -- which would be the same class of first-hop failure all over again.
+**Two `kind` conventions lived in `gate.py`; resolved by G520.** The gate's undetermined result omitted `kind`,
+which SARIF defaults to `fail`, and `notAudited` and the two coverage rules added in G328 used `kind: "review"`.
+SARIF 2.1.0 does require it (3.27.9, 3.27.10: with a `kind` other than `fail`, `level` shall be `none`), so every
+`kind: review` result was non-conforming, and the vendored schema does not encode the constraint. Every coverage
+result is now `kind: "fail"` with `properties.classification: evidence-gap`, as the containment export already
+was, at a level that follows the exit code: `error` for a gap the command exits non-zero for, `warning` or `note`
+for one it does not. `tests/test_sarif_kind_level.py` holds both producers to the pair and to the exit code.
 
 ## Proposed and not built, 2026-11-22: one file per guidance row
 

@@ -1267,10 +1267,30 @@ def _fingerprint(r: dict[str, Any]) -> str:
 
 #: How many refused objects the gate's failure line names before it gives a count.
 MAX_NOT_AUDITED_NAMED = 5
-#: The SARIF rule id under which a refused object is reported: a `note`, not a finding, with no severity score.
+#: The SARIF rule id under which a refused object is reported: an evidence gap, not a finding, with no severity score.
 NOT_AUDITED_RULE = "KN-NOT-AUDITED"
 NOT_EVALUATED_RULE = "KN-NOT-EVALUATED"
 NOT_READ_RULE = "KN-NOT-READ"
+UNDETERMINED_RULE = "kube-noob/undetermined"
+#: What tells a coverage result from a finding in SARIF: `properties.classification`, the word the containment
+#: export (G518) uses for the same thing. Not `kind`: SARIF 2.1.0 allows a `level` other than `none` only with
+#: `kind: fail` (3.27.9, 3.27.10), and these were `kind: review` at `note` and `warning`, which a strict validator
+#: rejects and which a code-scanning check, reading `level`, left green on a gate that exited 5 (G520).
+EVIDENCE_GAP = "evidence-gap"
+
+
+def _gap(level: str, accepted_by: Any = None) -> dict[str, Any]:
+    """`level`, `kind` and `properties` of a result that says part of the input reached no verdict (G520).
+
+    `level` follows the exit code: `error` for a gap that makes the run exit non-zero (an object nothing read, a
+    file nobody accepted as unread, an undetermined verdict), lower for one that does not (a gap a waiver accepted,
+    which stays named; the rules that had no subject in the input, which are on nearly every run). `kind` is always
+    `fail`: the gap is a problem at that level, and accepting it does not make it a different kind of result.
+    """
+    props: dict[str, Any] = {"classification": EVIDENCE_GAP}
+    if accepted_by:
+        props["acceptedBy"] = str(accepted_by)
+    return {"level": level, "kind": "fail", "properties": props}
 
 
 def _located_row(row: dict[str, Any], sources: list[Source], chart_path: str | None) -> dict[str, Any]:
@@ -1341,8 +1361,11 @@ def _artifact(uri: str) -> dict[str, Any]:
 
 
 def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """One `note`-level result per object the rules refused to read, so a SARIF consumer sees the object that was
-    not audited beside the findings, and the run's invocation carries the list too (review 4, R1)."""
+    """One result per object the rules refused to read, so a SARIF consumer sees the object that was not audited
+    beside the findings, and the run's invocation carries the list too (review 4, R1).
+
+    `error` while nobody accepted it, because `audit` and `gate` exit 1 for it; `note` once an ExceptionList
+    `notAudited:` entry did, because the exit code is then the verdict's and the row stays named (G281, G520)."""
     rows = [r for r in report.get("notAudited") or [] if isinstance(r, dict)]
     if not rows:
         return []
@@ -1361,7 +1384,7 @@ def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]
             )
         },
         "helpUri": INFO_URI,
-        "defaultConfiguration": {"level": "note"},
+        "defaultConfiguration": {"level": "error"},
         "properties": {"tags": ["kubernetes", "coverage"]},
     }
     out = []
@@ -1377,10 +1400,9 @@ def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]
             {
                 "ruleId": NOT_AUDITED_RULE,
                 "ruleIndex": list(rules).index(NOT_AUDITED_RULE),
-                "level": "note",
-                # SARIF's word for "a reviewer should look, it is not a defect"; with the object's location and a
-                # fingerprint, so code scanning lists it in the file view and tracks it (review 5, item 10).
-                "kind": "review",
+                # With the object's location and a fingerprint, so code scanning lists it in the file view and
+                # tracks it (review 5, item 10).
+                **_gap("note" if r.get("acceptedBy") else "error", r.get("acceptedBy")),
                 "message": {"text": f"{r.get('object')}: not audited, {r.get('why')}{accepted}"},
                 "locations": [{"physicalLocation": loc}],
                 "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
@@ -1490,8 +1512,10 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
     answer destroyed at the first hop, which is the defect this product exists to refuse, one layer out from the
     verdict.
 
-    So each one is also a result, exactly as ``notAudited`` already is (``_not_audited_results``): ``kind:
-    "review"``, SARIF's word for "a reviewer should look, this is not a defect in the input". The notifications
+    So each one is also a result, exactly as ``notAudited`` already is (``_not_audited_results``), told apart from a
+    finding by ``properties.classification: evidence-gap`` (``_gap``). They were ``kind: "review"``, which SARIF
+    allows only with ``level: "none"``; ``kind: "fail"`` at a level that follows the exit code is what a consumer
+    that reads levels decides correctly from (G520). The notifications
     stay, because a reader of the invocation should still see them and because removing them would be a second
     change; a consumer that reads both sees the same statement twice, which is the right failure of the two.
 
@@ -1538,8 +1562,10 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
             {
                 "ruleId": NOT_EVALUATED_RULE,
                 "ruleIndex": list(rules).index(NOT_EVALUATED_RULE),
-                "level": "note",
-                "kind": "review",
+                # `note`: a rule with no subject in the input is scope, on nearly every run, and exits 0. A rule
+                # that DECLINED makes the verdict undetermined, and that is the `kube-noob/undetermined` result,
+                # at `error`, beside this one -- not a louder copy of this one on every repository.
+                **_gap("note"),
                 "message": {
                     "text": f"{total} rules reached no verdict on this input, so their controls are not "
                     f"evidenced by this run -- {detail}"
@@ -1560,7 +1586,7 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
                 "read the absence of findings for it as a pass."
             },
             "helpUri": INFO_URI,
-            "defaultConfiguration": {"level": "warning"},
+            "defaultConfiguration": {"level": "error"},
             "properties": {"tags": ["kubernetes", "coverage"]},
         }
         for u in unreadable:
@@ -1570,8 +1596,9 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
                 {
                     "ruleId": NOT_READ_RULE,
                     "ruleIndex": list(rules).index(NOT_READ_RULE),
-                    "level": "warning",
-                    "kind": "review",
+                    # `error` for a file nobody accepted: the gate exits 5 for it. `warning`, as before, for one
+                    # `--skip-unreadable` accepted: the exit code is then the verdict's, and the file stays named.
+                    **_gap("warning" if u.get("acceptedBy") else "error", u.get("acceptedBy")),
                     "message": {"text": f"not read: {path} ({u.get('why')})"},
                     "locations": [{"physicalLocation": {"artifactLocation": _artifact(path)}}],
                     "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
@@ -1616,7 +1643,7 @@ def sarif_of_audit(rep: dict[str, Any]) -> dict[str, Any]:
         {"level": "error", "message": {"text": f"not read: {u['path']} ({u['why']})"}}
         for u in rep.get("unreadable") or []
     ]
-    return sarif(
+    out = sarif(
         {
             "findings": findings,
             "tool": {"version": __version__},
@@ -1633,6 +1660,14 @@ def sarif_of_audit(rep: dict[str, Any]) -> dict[str, Any]:
         },
         invocation={"executionSuccessful": True, "toolExecutionNotifications": notes},
     )
+    # The audit exits 1 for an undetermined verdict (`receipt.audit_exit_code`), so its SARIF says so where the
+    # gate's does, from the same predicate the exit code reads (G520).
+    from kube_noob.receipt import audit_undetermined
+
+    if undetermined := audit_undetermined(rep):
+        where = [{"physicalLocation": {"artifactLocation": _artifact(_one_input_uri(rep))}}]
+        _add_undetermined(out["runs"][0], f"audit undetermined: {undetermined}", where)
+    return out
 
 
 def _one_input_uri(rep: dict[str, Any]) -> str:
@@ -2053,31 +2088,41 @@ def sarif_of_gate(report: dict[str, Any]) -> dict[str, Any]:
         invocation["properties"] = {"incomplete": True, "undetermined": undetermined}
     out = sarif(report, invocation=invocation)
     if undetermined:
-        run = out["runs"][0]
-        run["tool"]["driver"].setdefault("rules", []).append(
-            {
-                "id": "kube-noob/undetermined",
-                "name": "AuditUndetermined",
-                "shortDescription": {"text": "The audit reached no verdict on part of the input"},
-                "fullDescription": {
-                    "text": "Something was not read: a rule declined on an object, or an object no rule audited. "
-                    "The gate is incomplete, not passed."
-                },
-                "helpUri": INFO_URI,
-                "defaultConfiguration": {"level": "note"},
-            }
-        )
-        locations = _undetermined_locations(report)
-        run["results"].append(
-            {
-                "ruleId": "kube-noob/undetermined",
-                "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
-                "level": "note",
-                "message": {"text": f"gate incomplete: {undetermined}"},
-                **({"locations": locations} if locations else {}),
-            }
-        )
+        _add_undetermined(out["runs"][0], f"gate incomplete: {undetermined}", _undetermined_locations(report))
     return out
+
+
+def _add_undetermined(run: dict[str, Any], text: str, locations: list[dict[str, Any]]) -> None:
+    """The one `kube-noob/undetermined` result, for the gate's SARIF and the audit's alike.
+
+    An `error`: `gate` exits 1 or 5 and `audit` exits 1 for an undetermined verdict whatever `--fail-on` says, and a
+    code-scanning check decides from `level`. At `note` the uploaded file left the check green on a run the command
+    itself would not call a pass (G520); and `audit --format sarif` carried no such result at all, so a rule that
+    declined -- which is in no other result -- reached its SARIF only as a notification.
+    """
+    run["tool"]["driver"].setdefault("rules", []).append(
+        {
+            "id": UNDETERMINED_RULE,
+            "name": "AuditUndetermined",
+            "shortDescription": {"text": "The audit reached no verdict on part of the input"},
+            "fullDescription": {
+                "text": "Something was not read: a rule declined on an object, or an object no rule audited. "
+                "The gate is incomplete, not passed."
+            },
+            "helpUri": INFO_URI,
+            "defaultConfiguration": {"level": "error"},
+            "properties": {"tags": ["kubernetes", "coverage"]},
+        }
+    )
+    run["results"].append(
+        {
+            "ruleId": UNDETERMINED_RULE,
+            "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
+            **_gap("error"),
+            "message": {"text": text},
+            **({"locations": locations} if locations else {}),
+        }
+    )
 
 
 def write(report: dict[str, Any], *, sarif_path: str | None, summary: str | None, quality: str | None) -> None:
