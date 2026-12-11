@@ -1207,10 +1207,55 @@ KNOWN_DEFECTS: dict[tuple[str, str], str] = {}
 # -- the suite -------------------------------------------------------------------------------------------------
 
 
+#: Every fixture's reports, built ONCE per session. The fixture used to be function-scoped, so each of the ~600 cells
+#: rebuilt every fixture's gate run and audit: 647 of the file's 665 seconds were setup, about eleven minutes of
+#: every local run and of every CI leg. The reports are deterministic over the same files, which is what makes a
+#: cache a cache; `test_a_cached_bundle_is_the_bundle_a_fresh_build_makes` holds that, and each test gets its own
+#: deep copies, so no test can see another's changes.
+_BUILT: dict[str, Bundle] = {}
+
+
 @pytest.fixture
-def bundles(tmp_path: Path, settings: Any) -> dict[str, Bundle]:
-    """Every fixture's reports, built once. A refused input is absent: it has no report by definition."""
-    return {fx.name: _bundle(fx, _write(fx, tmp_path / fx.name), settings) for fx in FIXTURES if not fx.refused}
+def bundles(tmp_path_factory: pytest.TempPathFactory, settings: Any) -> dict[str, Bundle]:
+    """Every fixture's reports. A refused input is absent: it has no report by definition."""
+    if not _BUILT:
+        root = tmp_path_factory.mktemp("conformance-bundles")
+        # Built from inside the directory, as every test's own `tmp_path` is its working directory: the reports name
+        # the files relative to it, exactly as they did when each test built its own.
+        with contextlib.chdir(root):
+            _BUILT.update(
+                {fx.name: _bundle(fx, _write(fx, root / fx.name), settings) for fx in FIXTURES if not fx.refused}
+            )
+    return {name: _copy(b, settings) for name, b in _BUILT.items()}
+
+
+def _copy(b: Bundle, settings: Any) -> Bundle:
+    """The cached bundle with this test's own copies of everything a test could change, and its own settings."""
+    return Bundle(
+        b.fixture,
+        b.root,
+        copy.deepcopy(b.gate_report),
+        copy.deepcopy(b.audit_report),
+        b.manifests,
+        copy.deepcopy(b.objects),
+        settings,
+    )
+
+
+def test_a_cached_bundle_is_the_bundle_a_fresh_build_makes(
+    bundles: dict[str, Bundle], tmp_path: Path, settings: Any
+) -> None:
+    """The cache changes when a report is built, never what it says: every fixture built afresh, from its own files
+    in this test's own working directory, gives the very same reports."""
+    for fx in FIXTURES:
+        if fx.refused:
+            continue
+        cached = bundles[fx.name]
+        fresh = _bundle(fx, _write(fx, tmp_path / fx.name), settings)
+
+        assert fresh.gate_report == cached.gate_report, fx.name
+        assert fresh.audit_report == cached.audit_report, fx.name
+        assert fresh.manifests == cached.manifests and fresh.objects == cached.objects, fx.name
 
 
 def _applicable(renderer: str, fixture: Fixture) -> str:
