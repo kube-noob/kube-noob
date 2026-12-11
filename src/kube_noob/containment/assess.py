@@ -183,9 +183,18 @@ def assess_documents(
     limits.check_time("building the inventory")
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
+    # A report that keeps its edges (an export, `--since`) also carries an absent edge for each path class the in-pod
+    # and RBAC readers read closed, named as its open edge (G526): `--since` reads a path closed only on one. They
+    # change no verdict, objective or reason, and the report `--format json` prints carries no edges.
     readers = (
-        inpod.objectives(inv, input_digest=input_digest),
-        identity.objectives(inv, input_digest=input_digest, associated=_associated(data), relays=relays),
+        inpod.objectives(inv, input_digest=input_digest, absences=keep_edges),
+        identity.objectives(
+            inv,
+            input_digest=input_digest,
+            associated=_associated(data),
+            relays=relays,
+            absences=prof.closes if keep_edges else None,
+        ),
         network.objectives(data, input_digest=input_digest, cni=prof.cni),
         admission.objectives(data, input_digest=input_digest),
     )

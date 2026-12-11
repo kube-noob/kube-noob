@@ -67,6 +67,7 @@ from kube_noob.attack_paths import (
     _located_containers,
     _name,
     _ns,
+    _privileged_scc_names,
     _ref,
     _role_book,
     _Site,
@@ -135,13 +136,39 @@ so `get` on pods/exec or pods/attach without `create` opens nothing (G484)."""
 
 
 def _objectives_for(cap: Capability) -> tuple[str, ...]:
-    if cap.name.startswith(_NEW_IDENTITY_PREFIXES):
+    return _objectives_named(cap.name)
+
+
+def _objectives_named(name: str) -> tuple[str, ...]:
+    if name.startswith(_NEW_IDENTITY_PREFIXES):
         return ("RC-3",)
-    if cap.name.startswith(_ANY_WRITE_PREFIXES):
+    if name.startswith(_ANY_WRITE_PREFIXES):
         return ("RC-2", "RC-3", "RC-5")
-    if cap.name.startswith(_YIELDS_IDENTITY_PREFIXES):
+    if name.startswith(_YIELDS_IDENTITY_PREFIXES):
         return ("RC-2", "RC-3")
     return ("RC-2",)
+
+
+_NAMED_ONLY = " (named objects only)"
+#: Every right `attack_paths._api_capabilities` names by a fixed name, with the scopes it can have ("both": cluster and
+#: a namespace). A path of each that this run reads closed is written as an absent edge named as its open one (G526).
+#: The relay and exec-by-get rights are left out: they are never a path that holds here.
+RIGHTS: tuple[tuple[str, str], ...] = (
+    ("full control", "both"),
+    ("read Secrets (credentials, tokens of other ServiceAccounts)", "both"),
+    ("read Secrets (credentials, tokens of other ServiceAccounts)" + _NAMED_ONLY, "both"),
+    ("escalate, bind or impersonate", "both"),
+    ("exec into pods", "both"),
+    ("add containers to running pods (pods/ephemeralcontainers)", "both"),
+    ("create or change workloads (run as any ServiceAccount of the namespace)", "both"),
+    ("mint tokens for its ServiceAccounts (serviceaccounts/token create)", "both"),
+    ("mint tokens for its ServiceAccounts (serviceaccounts/token create)" + _NAMED_ONLY, "both"),
+    ("mint long-lived ServiceAccount tokens (create a service-account-token Secret)", "both"),
+    ("kubelet API through nodes/proxy", "cluster"),
+    ("create PersistentVolumes (a hostPath on a node)", "cluster"),
+    ("control admission webhooks (read and change every admitted object)", "cluster"),
+    ("issue client certificates (create and approve CertificateSigningRequests)", "cluster"),
+)
 
 
 #: What one account may do: ranked rights, unread roles, unexplained rules, scopes it creates ServiceAccounts in,
@@ -610,6 +637,55 @@ def _siblings(
         b.edge(("RC-5",), "can", what, "undetermined", first)
 
 
+def _right_paths(via: str, ns: str, sccs: list[str]) -> list[tuple[tuple[str, ...], str]]:
+    """(objectives, destination) of every right in `RIGHTS`, ServiceAccount creation and guardrail write, in the
+    cluster and in the workload's own namespace, as the open edge names it for the account ``via`` names. A right
+    granted in another namespace than the workload's is not among them: which namespaces those are, a run with no
+    such grant cannot say."""
+    scopes = ("cluster", f"namespace {ns}")
+    out: list[tuple[tuple[str, ...], str]] = []
+    for name, where in RIGHTS:
+        for scope in scopes if where == "both" else ("cluster",):
+            out.append((_objectives_named(name), f"capability:{name} ({scope}) {via}"))
+    for scc in sccs:
+        name = f"run privileged pods (SCC {scc} + create workloads)"
+        out.append((_objectives_named(name), f"capability:{name} (node) {via}"))
+    for scope in scopes:
+        out.append((("RC-3",), f"capability:create ServiceAccounts ({scope}) {via}"))
+        for _group, _resource, what in GUARDRAILS:
+            out.append((("RC-5",), f"capability:write {what} ({scope}) {via}"))
+    return out
+
+
+def _rule_out_rights(
+    b: _Builder,
+    pending: list[tuple[str, str, dict[str, bool], tuple[str, ...]]],
+    ns: str,
+    sccs: list[str],
+    accepted: frozenset[str],
+) -> None:
+    """An absent edge for each right no reading of this workload shows, per account it holds a token of (or, holding
+    none, the one it runs as), under the assumption the summary absence it stands beside rests on (G526).
+
+    Never where an objective of the right found any right through that account, where any reading of one of its
+    objectives is undetermined (an unread binding, an unexplained rule, a credential nobody can attribute, a deputy),
+    or where the assumption is not accepted: `--since` reads a path closed only on an absent reading it can trust."""
+    open_ = {e.dst for e in (*b.rc2, *b.rc3, *b.rc5) if e.state == "holds"}
+    unsure = {
+        oid
+        for oid, edges in (("RC-2", b.rc2), ("RC-3", b.rc3), ("RC-5", b.rc5))
+        for e in edges
+        if e.state == "undetermined"
+    }
+    for via, locator, found, assumed in pending:
+        if set(assumed) - accepted:
+            continue
+        for oids, dst in _right_paths(via, ns, sccs):
+            if dst in open_ or any(found[o] or o in unsure for o in oids):
+                continue
+            b.edge(oids, "can", dst, "absent", locator, assumed)
+
+
 class _CloudIndex:
     """Every ServiceAccount document by name -- two of one name are both read -- and the accounts an EKS
     PodIdentityAssociation in the input gives a role."""
@@ -668,12 +744,15 @@ def objectives(
     input_digest: str,
     associated: frozenset[tuple[str, str]] = frozenset(),
     relays: dict[str, list[tuple[str, str]]] | None = None,
+    absences: frozenset[str] | None = None,
 ) -> dict[str, dict[str, ObjectiveResult]]:
     """RC-2 and RC-3 results for every pod spec in the inventory -- workloads and the pods they own, each on its
     own -- keyed by its reference (``Kind/ns/name``; a second object of one name is ``#2``). ``associated``: the
     (namespace, ServiceAccount) pairs an EKS PodIdentityAssociation gives a cloud role. ``relays``, when given, is
     filled with (scope, where) for each right a pod's token holds to reach pods through the API server: which pods
-    those are is the peers reader's to follow (G485), so no edge is written for it here."""
+    those are is the peers reader's to follow (G485), so no edge is written for it here. ``absences``, when given, is
+    the set of accepted assumptions: each right this run reads closed is then also written as an absent edge named as
+    its open edge would be (`_rule_out_rights`, G526), for a report that keeps its edges, which `--since` compares."""
     work = copy.copy(inv)
     work.not_read, work.refused, work.rbac_unread = list(inv.not_read), list(inv.refused), list(inv.rbac_unread)
     rbac_unread = sorted(set(inv.rbac_unread))
@@ -683,6 +762,7 @@ def objectives(
     rights: dict[tuple[str, str], _Rights] = {}
     anonymous = _anonymous_bindings(work)
     cloud = _CloudIndex(work, associated)
+    sccs = sorted(_privileged_scc_names(work)) if absences is not None else []
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site in sites:
         limits.check_time("reading the identities (RC-2, RC-3)")
@@ -711,7 +791,20 @@ def objectives(
         ]
         held += _volume_credentials(b, work, spec, site, ns, base)
         held += _env_credentials(b, work, spec, site, ns)
+        #: (via, locator, which objectives found a right, the assumption) of each account's summary absences.
+        pending: list[tuple[str, str, dict[str, bool], tuple[str, ...]]] = []
         if not held:
+            runs_as = spec.get("serviceAccountName") or spec.get("serviceAccount") or "default"
+            if isinstance(runs_as, str):
+                # No token at all: no right of the account it runs as is reachable, whatever RBAC grants it.
+                pending.append(
+                    (
+                        f"via serviceaccount:{ns}/{runs_as}",
+                        f"{base}automountServiceAccountToken",
+                        dict.fromkeys(("RC-2", "RC-3", "RC-5"), False),
+                        (),
+                    )
+                )
             b.edge(
                 ("RC-2",), "holds-token", "serviceaccount-token:any", "absent", f"{base}automountServiceAccountToken"
             )
@@ -775,7 +868,10 @@ def objectives(
             for oid, word in (("RC-2", "escalation"), ("RC-3", "new-identity"), ("RC-5", "guardrail write")):
                 if not found[oid]:
                     b.edge((oid,), "can", f"capability:any {word} right {via}", "absent", first, (RBAC_COMPLETE,))
+            pending.append((via, first, found, (RBAC_COMPLETE,)))
             _siblings(b, work, book, rights, (ns, sa), caps, first)
+        if absences is not None:
+            _rule_out_rights(b, pending, ns, sccs, absences)
         _cloud(b, site, ns, {sa for sa, _ in held}, cloud)
         out[ref] = {
             "RC-2": ObjectiveResult("RC-2", tuple(b.rc2)),

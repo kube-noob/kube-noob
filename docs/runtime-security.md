@@ -452,6 +452,21 @@ the checks `--verify-receipt` and `--verify-attestation` make. The report gains 
   written before this one carries `tool.version`), accepts other assumptions, declares another boundary, names another
   CNI, or read other evidence streams. The comparison is still made.
 
+**Which fixes read closed (G526).** A path is closed only on an absent edge named as its open edge was, and a run
+that compares (`--since`, or an export) keeps every edge. The network reader writes one per destination. The in-pod
+reader writes one for every class a field of the right shape decides closed: `privileged`, `procMount: Unmasked`,
+`windowsOptions.hostProcess` (container and pod), `hostPID`, `hostNetwork` and `hostIPC` (each on RC-1 and its RC-7
+consequence), and the in-pod steps privilege escalation, UID 0, the default capabilities kept, seccomp and AppArmor
+unconfined (field or annotation). The RBAC reader writes one for every right, ServiceAccount creation and guardrail
+write, in the cluster and in the workload's own namespace, through each account the pod holds a token of when no
+right of that objective holds through it (rbac-input-complete must be accepted) -- or through the account it runs as
+when it holds no token at all. None is written where any reading of the objective is undetermined, for a field left
+to admission (an assumption), or under an assumption the profile does not accept, so nothing unknown reads absent.
+Still **summary-only**, so `unknown` after a fix: a hostPath volume, the capabilities added (dangerous ones and
+others), a host port, an unsafe sysctl and an SELinux label -- each path's name carries what opened it, which a spec
+without it cannot give -- a right granted through a binding in another namespace than the workload's, a step left
+to admission defaults, the admission reader's mutators (never a proven path), and every path only evidence showed.
+
 Workloads are compared by Kind/namespace/name: **a workload renamed is `gone` and `new`**. An exported Pod is its own
 workload, and its name changes at every rollout: a new Pod whose owner (found by its ownerReferences, as G516 finds it)
 was in the previous review is counted under that owner only when no objective of the Pod reads worse than the owner's
