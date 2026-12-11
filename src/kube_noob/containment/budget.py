@@ -33,8 +33,8 @@ from kube_noob import limits, yamlio
 from kube_noob.errors import ConfigError
 
 #: Parsed objects one run reads by default: the largest measured size of the realistic mix that took under 60 s and
-#: 2 GB on the 2-CPU build machine (5,000: 35 s, 302 MB; 10,000 took 91 s). ``scripts/bench_contain.py`` measures
-#: it and docs/limits.md holds the table.
+#: 2 GB on the 2-CPU build machine. The runs are recorded in ``bench/contain.json`` (``scripts/bench_contain.py run
+#: --record``), docs/limits.md's table is generated from that file, and a test holds the time budgets to it.
 DEFAULT_MAX_OBJECTS = 5_000
 #: The most ``--max-objects`` may ask for in this release: the attack-path inventory's own cap,
 #: ``attack_paths.MAX_OBJECTS`` (a test holds them equal; not imported, so the command line's help can name it without
@@ -42,12 +42,15 @@ DEFAULT_MAX_OBJECTS = 5_000
 MAX_OBJECTS_CEILING = 50_000
 #: YAML nodes allowed per object: the ratio of the parser's own node budget to its object cap.
 NODES_PER_OBJECT = yamlio.MAX_NODE_VISITS // yamlio.MAX_DOCUMENTS
-#: Seconds one run may take by default: about five times the 35 s measured at the default object cap, for a slower or
-#: busier machine (the same runs took 43 s with another test run on the box). Raise it with --max-objects: 10,000
-#: objects took 91 s.
+#: Seconds one run may take by default: at least three times the slowest recorded run at the default object cap, for
+#: a slower or busier machine. A larger --max-objects needs a larger --time-budget.
 DEFAULT_TIME_BUDGET = 180
 #: The most ``--time-budget`` may ask for.
 TIME_BUDGET_CEILING = 3600
+#: How many times the default time budget a run with ``--fix`` gets: remediation re-reads the manifests after each
+#: pass, and a receipt or attestation of the fix reads the fixed manifests once more (rt30 M1). Measured, see
+#: ``bench/contain.json``. Never past ``TIME_BUDGET_CEILING``.
+FIX_TIME_FACTOR = 5
 
 OWNER = "posture contain"
 _FEWER = "review fewer namespaces at a time (`kube-noob collect --namespace`)"
@@ -58,10 +61,28 @@ ADVICE = {
     "or look for anchors and aliases that expand into far more than the text holds",
     "byte": f"no flag raises the byte budget, which every command line run shares: {_FEWER}",
     "time": f"give --time-budget (at most {TIME_BUDGET_CEILING:,} s), or {_FEWER}",
+    "evidence": f"give a shorter window of evidence (fewer or smaller files, a shorter `kube-noob collect --since`), "
+    f"or --time-budget (at most {TIME_BUDGET_CEILING:,} s)",
+}
+#: The same refusals as the MCP tool says them: it has no flags, and the command line reads more (rt30 L2).
+_CLI = "`kube-noob posture contain` on the machine that has the files can be given more"
+MCP_ADVICE = {
+    "object": f"this tool reads at most {DEFAULT_MAX_OBJECTS:,} objects in one call: send fewer namespaces per call "
+    f"({_CLI})",
+    "YAML node": f"this tool reads at most {NODES_PER_OBJECT} YAML nodes per object: look for anchors and aliases "
+    "that expand into far more than the text holds",
+    "byte": "send fewer namespaces per call",
+    "time": f"send fewer namespaces per call ({_CLI} time)",
+    "evidence": f"send a shorter window of evidence per call ({_CLI} time)",
 }
 
 
-def check(max_objects: int | None, seconds: float | None) -> tuple[int, float]:
+def default_seconds(*, fixing: bool = False) -> float:
+    """The time budget a run gets when it names none: more with --fix, which reads the manifests again per pass."""
+    return float(min(DEFAULT_TIME_BUDGET * (FIX_TIME_FACTOR if fixing else 1), TIME_BUDGET_CEILING))
+
+
+def check(max_objects: int | None, seconds: float | None, *, fixing: bool = False) -> tuple[int, float]:
     """The budgets a run asked for, or ``ConfigError`` (exit 2) for one outside its range. Nothing is read first."""
     objects = DEFAULT_MAX_OBJECTS if max_objects is None else max_objects
     if not 1 <= objects <= MAX_OBJECTS_CEILING:
@@ -69,22 +90,29 @@ def check(max_objects: int | None, seconds: float | None) -> tuple[int, float]:
             f"--max-objects is {objects:,}; it is at least 1 and at most {MAX_OBJECTS_CEILING:,} in this release "
             "(the attack-path inventory every containment reader is built on refuses more)"
         )
-    secs = float(DEFAULT_TIME_BUDGET if seconds is None else seconds)
+    secs = default_seconds(fixing=fixing) if seconds is None else float(seconds)
     if not 0 < secs <= TIME_BUDGET_CEILING:
         raise ConfigError(f"--time-budget is {secs:g} s; it is more than 0 and at most {TIME_BUDGET_CEILING:,}")
     return objects, secs
 
 
 @contextmanager
-def applied(max_objects: int | None = None, seconds: float | None = None) -> Iterator[limits.Budget]:
+def applied(
+    max_objects: int | None = None,
+    seconds: float | None = None,
+    *,
+    fixing: bool = False,
+    owner: str = OWNER,
+    advice: dict[str, str] | None = None,
+) -> Iterator[limits.Budget]:
     """Inside: every manifest parse counts against this run's budgets, and ``limits.check_time`` refuses once the
-    time is spent."""
-    objects, secs = check(max_objects, seconds)
+    time is spent. ``owner`` and ``advice`` are what a refusal says, for a surface that is not the command line."""
+    objects, secs = check(max_objects, seconds, fixing=fixing)
     with limits.budget(
-        owner=OWNER,
+        owner=owner,
         max_objects=objects,
         max_nodes=objects * NODES_PER_OBJECT,
         seconds=secs,
-        advice=ADVICE,
+        advice=ADVICE if advice is None else advice,
     ) as held:
         yield held

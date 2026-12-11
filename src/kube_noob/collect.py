@@ -298,6 +298,10 @@ class _Plan:
     project: str
     steps: list[dict[str, Any]]
     script: list[str]
+    #: The object budget the printed contain command reads with, and the script stops above (rt30 L3); ``given``
+    #: says whether --max-objects named it, so the command carries the flag only then.
+    max_objects: int = 0
+    given_max: bool = False
 
 
 def _cli(platform: str) -> str:
@@ -361,10 +365,11 @@ def _manifest_steps(p: _Plan) -> None:
     p.script.append(
         f'for r in $(grep -E \'[.]({groups})$\' "$OUT/api-resources"); do {command} > "$OUT/manifests/$r.yaml"; done'
     )
-    # posture contain refuses more than its object budget by default: say so here, before anything else is
-    # collected, and count as the reader does -- every item of a list, and an empty list as one record (rt22 M6).
-    # The budget is contain's own since G524, not the parser's 1,000 every other command shares.
-    from kube_noob.containment.budget import DEFAULT_MAX_OBJECTS, MAX_OBJECTS_CEILING
+    # posture contain refuses more than its object budget: say so here, before anything else is collected, and
+    # count as the reader does -- every item of a list, and an empty list as one record (rt22 M6). The budget is
+    # contain's own since G524, not the parser's 1,000 every other command shares, and --max-objects sets it for
+    # the script and the command it prints alike (rt30 L3).
+    from kube_noob.containment.budget import MAX_OBJECTS_CEILING
 
     p.script.append(
         'N=0; for f in "$OUT"/manifests/*.yaml; do if [ -s "$f" ]; then '
@@ -372,9 +377,9 @@ def _manifest_steps(p: _Plan) -> None:
         '[ "$c" -gt 0 ] || c=1; N="$((N + c))"; fi; done'
     )
     p.script.append(
-        f'if [ "$N" -gt {DEFAULT_MAX_OBJECTS} ]; then echo "kube-noob collect: the manifests hold $N objects and '
-        f"posture contain reads at most {DEFAULT_MAX_OBJECTS} by default (--max-objects, at most "
-        f"{MAX_OBJECTS_CEILING}); give --namespace for the namespaces under review (Roles, "
+        f'if [ "$N" -gt {p.max_objects} ]; then echo "kube-noob collect: the manifests hold $N objects and '
+        f"posture contain reads at most {p.max_objects}{'' if p.given_max else ' by default'} (--max-objects, at "
+        f"most {MAX_OBJECTS_CEILING}); give --namespace for the namespaces under review (Roles, "
         'RoleBindings and cluster-wide kinds are collected whole whatever it says)" >&2; exit 1; fi'
     )
 
@@ -769,6 +774,8 @@ def _contain(p: _Plan) -> str:
     if p.platform == "eks":
         parts.append(f"--cloud-cluster {_q(p.cluster)}")
         parts.append(f'--cloud-cluster "$(cat {_q(out + "/oidc-issuer")})"')
+    if p.given_max:
+        parts.append(f"--max-objects {p.max_objects}")
     return " ".join(parts)
 
 
@@ -823,14 +830,18 @@ def plan(
     cluster_id: str | None = None,
     workspace: str | None = None,
     project: str | None = None,
+    max_objects: int | None = None,
 ) -> dict[str, Any]:
     """The collection plan for one platform (schema ``kube-noob/collect v1``): the script, each step, the command
     that reads the result, and each kind the platform cannot supply with the reason. Deterministic: nothing in it
     depends on the clock or on the machine."""
     if platform not in PLATFORMS:
         raise ConfigError(f"--platform is one of {', '.join(PLATFORMS)}")
+    from kube_noob.containment import budget
+
     seconds = since_seconds(since)
     out = _out(out)
+    objects, _ = budget.check(max_objects, None)
     for ns in namespaces:
         if not _DNS_LABEL.match(ns):
             raise ConfigError("--namespace is a namespace name (a DNS label)")
@@ -865,6 +876,8 @@ def plan(
         project or "",
         [],
         [],
+        objects,
+        max_objects is not None,
     )
     p.script += [
         "set -eu",
@@ -925,11 +938,10 @@ def plan(
         'mv "$OUT" "$FINAL"',
         'echo "kube-noob collect: finished; $FINAL holds the collection" >&2',
     ]
-    from kube_noob.containment.budget import DEFAULT_MAX_OBJECTS
-
     limits = [
-        f"posture contain reads at most {DEFAULT_MAX_OBJECTS} objects by default (every item of every list counts); "
-        "the script counts them and stops above that, because the command it prints reads with that default. Give "
+        f"posture contain reads at most {p.max_objects} objects{'' if p.given_max else ' by default'} (every item of "
+        "every list counts; --max-objects sets it, for the script and the command it prints alike); the script "
+        "counts them and stops above that. Give "
         "--namespace for the namespaces under review: Roles, RoleBindings and "
         "cluster-scoped kinds (ClusterRoles, Nodes, webhooks) are collected whole whatever it says, and a "
         "namespace-scoped collection never lets a profile accept rbac-input-complete",

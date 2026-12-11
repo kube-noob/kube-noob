@@ -30,7 +30,7 @@ from kube_noob.containment.identity import RBAC_COMPLETE, SECRETS_HOLD_NO_CREDEN
 from kube_noob.containment.inpod import ADMISSION_DEFAULTS, DEVICES
 from kube_noob.containment.network import CNI_ENFORCES, DNS_NOT_RELAY
 from kube_noob.containment.peers import BOUNDARY, WORKLOADS_COMPLETE
-from kube_noob.errors import KubeNoobError
+from kube_noob.errors import BudgetExceeded, KubeNoobError
 
 API_VERSION = "kube-noob.dev/v1alpha1"
 KIND = "ContainmentProfile"
@@ -134,6 +134,9 @@ def load(text: str) -> Profile:
 
     try:
         docs = load_documents(text)
+    except BudgetExceeded:
+        # A budget run out is the run's own refusal, never this file's (G524, rt30 M2).
+        raise
     except Exception as exc:
         raise ProfileError(f"containment profile: not readable as YAML or JSON ({exc})") from exc
     if len(docs) != 1:

@@ -136,14 +136,21 @@ on refuses more, so a higher number would only move the refusal. Its budgets are
 | YAML nodes (anchors and aliases expanded) | 500 per object | `--max-objects` | 25,000,000 |
 | bytes, every file together | 16,000,000 | nothing: the command line's own cap | 16,000,000 |
 | seconds | 180 | `--time-budget SECONDS` | 3,600 |
+| seconds, with `--fix` | 900 | `--time-budget SECONDS` | 3,600 |
 
-The time budget is a deadline read between phases, once per workload in each reader and every 1,024 nodes while a
-`kind: List` is parsed (a whole-cluster export is one List per kind, so one document) -- never a signal or a
-thread, so a refusal is raised where the run stands. Whatever runs out, the command exits 4 with one line naming
-the budget, the limit and what was observed, and writes **nothing**: no report in any format, no SARIF, no OSCAL,
-no `--fix` file, no receipt. An exhausted budget is never a verdict on the part that fitted. A budget outside its
-range is a usage error (exit 2), before anything is read. The MCP tool `containment_assess` reads under the same
-defaults, and its argument under the 1,000,000-character request cap; it has no argument that raises them.
+The time budget is a deadline read between phases, once per workload in each reader, every 1,024 nodes while a
+`kind: List` is parsed (a whole-cluster export is one List per kind, so one document), every 1,024 lines of an
+audit log or a sensor's output and before each CloudTrail file and each file of `--evidence` -- never a signal or a
+thread, so a refusal is raised where the run stands, and names what it was reading. Time spent waiting for
+standard input is not counted. Every page is rendered before anything is written and the deadline is read once
+more after it. Whatever runs out, the command exits 4 with one line naming the budget, the limit and what was
+observed, and writes **nothing**: no report in any format, no SARIF, no OSCAL, no `--fix` file, no receipt. An
+exhausted budget is never a verdict on the part that fitted, and a budget that runs out while a profile, an audit
+policy or a file of evidence is read is that refusal, never "not readable". A budget outside its range is a usage
+error (exit 2), before anything is read. The MCP tool `containment_assess` reads under the same defaults (the
+larger time budget with `fix`), and its argument under the 1,000,000-character request cap; it has no argument
+that raises them, and its refusal says so in its own words. `kube-noob collect --max-objects N` stops its script
+at N objects and puts `--max-objects N` in the contain command it prints.
 
 Memory is measured and not enforced. The one portable reading without a new dependency, `resource.getrusage`, is
 the process's high-water mark for its whole life (in the MCP server an earlier call's peak would refuse every
@@ -155,42 +162,58 @@ writes deterministic synthetic bundles the way `kube-noob collect` writes an exp
 and times the real command line in a child process, with its peak resident memory from `os.wait4`. On the build
 machine (2 CPUs, about 7 GB, CPython 3.13, another test run sharing it), three runs per row, median and maximum:
 
-| Shape | Objects | Bytes | Runs | Seconds (median, max) | Peak RSS MB (median, max) | Exit |
-|---|---|---|---|---|---|---|
-| realistic | 1,000 | 1,121,796 | 3 | 5.9, 5.9 | 102, 103 | 1 |
-| realistic | 5,000 | 5,738,752 | 3 | 34.5, 36.1 | 302, 302 | 1 |
-| realistic | 10,000 | 11,526,175 | 3 | 90.6, 96.8 | 555, 555 | 1 |
-| realistic | 20,000 | 23,056,545 | 3 | refused (byte budget) in 0.6 | 97 | 4 |
-| realistic, byte cap lifted for the measurement | 20,000 | 23,056,545 | 3 | 294.3, 313.0 | 1,061, 1,061 | 1 |
-| tiny | 1,000 | 99,611 | 3 | 1.0, 1.5 | 61, 61 | 1 |
-| tiny | 5,000 | 459,605 | 3 | 3.0, 3.4 | 101, 101 | 1 |
-| tiny | 10,000 | 909,605 | 3 | 6.3, 6.5 | 152, 152 | 1 |
-| tiny | 20,000 | 1,819,599 | 3 | 8.6, 8.8 | 253, 253 | 1 |
-| fanout | 999 | 329,132 | 3 | 2.0, 2.3 | 69, 69 | 1 |
-| fanout | 4,999 | 1,607,132 | 3 | 7.3, 7.4 | 147, 147 | 1 |
-| fanout | 9,999 | 3,204,632 | 3 | 14.6, 16.3 | 245, 245 | 1 |
-| fanout | 19,999 | 6,399,632 | 3 | 20.7, 20.9 | 440, 440 | 1 |
-| namespaces | 999 | 895,234 | 3 | 6.1, 7.0 | 104, 104 | 5 |
-| namespaces | 4,998 | 4,478,537 | 3 | 35.1, 38.5 | 310, 311 | 5 |
-| namespaces | 9,999 | 8,959,594 | 3 | 117.6, 128.7 | 570, 571 | 5 |
-| namespaces | 19,998 | 17,919,137 | 3 | refused (byte budget) in 0.5 | 87 | 4 |
-| huge | 8 | 13,420,794 | 3 | 11.8, 13.2 | 203, 203 | 1 |
+<!-- bench:contain -->
+| Shape | Flags | Objects | Bytes | Runs | Seconds (median, max) | Peak RSS MB (median, max) | Exit |
+|---|---|---|---|---|---|---|---|
+| realistic | - | 1,000 | 1,121,796 | 3 | 5.9, 5.9 | 102, 103 | 1 |
+| realistic | - | 5,000 | 5,738,752 | 3 | 34.5, 36.1 | 302, 302 | 1 |
+| realistic | - | 10,000 | 11,526,175 | 3 | 90.6, 96.8 | 555, 555 | 1 |
+| realistic | - | 20,000 | 23,056,545 | 3 | refused (byte budget) in 0.6 | 97 | 4 |
+| realistic, byte cap lifted for the measurement | - | 20,000 | 23,056,545 | 3 | 294.3, 313.0 | 1,061, 1,061 | 1 |
+| realistic | `--fix` | 1,000 | 1,121,796 | 3 | 27.7, 27.9 | 189, 189 | 1 |
+| realistic | `--fix` | 3,000 | 3,453,090 | 3 | 95.8, 96.7 | 521, 521 | 1 |
+| realistic | `--fix` | 5,000 | 5,738,752 | 3 | 174.1, 177.1 | 875, 878 | 1 |
+| realistic | `--fix` `--receipt` | 1,000 | 1,121,796 | 3 | 37.4, 38.8 | 189, 189 | 1 |
+| realistic | `--fix` `--receipt` | 3,000 | 3,453,090 | 3 | 128.0, 132.3 | 521, 522 | 1 |
+| realistic | `--fix` `--receipt` | 5,000 | 5,738,752 | 3 | 234.5, 235.8 | 875, 875 | 1 |
+| huge | - | 8 | 13,420,794 | 3 | 11.8, 13.2 | 203, 203 | 1 |
+| tiny | - | 1,000 | 99,611 | 3 | 1.0, 1.5 | 61, 61 | 1 |
+| tiny | - | 5,000 | 459,605 | 3 | 3.0, 3.4 | 101, 101 | 1 |
+| tiny | - | 10,000 | 909,605 | 3 | 6.3, 6.5 | 152, 152 | 1 |
+| tiny | - | 20,000 | 1,819,599 | 3 | 8.6, 8.8 | 253, 253 | 1 |
+| fanout | - | 999 | 329,132 | 3 | 2.0, 2.3 | 69, 69 | 1 |
+| fanout | - | 4,999 | 1,607,132 | 3 | 7.3, 7.4 | 147, 147 | 1 |
+| fanout | - | 9,999 | 3,204,632 | 3 | 14.6, 16.3 | 245, 245 | 1 |
+| fanout | - | 19,999 | 6,399,632 | 3 | 20.7, 20.9 | 440, 440 | 1 |
+| namespaces | - | 999 | 895,234 | 3 | 6.1, 7.0 | 104, 104 | 5 |
+| namespaces | - | 4,998 | 4,478,537 | 3 | 35.1, 38.5 | 310, 311 | 5 |
+| namespaces | - | 9,999 | 8,959,594 | 3 | 117.6, 128.7 | 570, 571 | 5 |
+| namespaces | - | 19,998 | 17,919,137 | 3 | refused (byte budget) in 0.5 | 87 | 4 |
+<!-- /bench:contain -->
 
 The default object budget is the largest measured size of the realistic mix -- an OpenShift-like export of
 namespaces of Deployments with their ReplicaSets and running Pods, ServiceAccounts, Services, NetworkPolicies,
 Roles and bindings, and ClusterRoles, ClusterRoleBindings and Nodes -- that took under 60 seconds and 2 GB:
-5,000. 10,000 took 91 seconds, and 20,000 of these objects is 23 MB, over the byte cap, so no flag of this
-release reads it; measured with the cap lifted in the child alone, it took about 5 minutes and 1.1 GB. The
-adversarial shapes: `tiny` is that many minimal ServiceAccounts; `fanout` binds one workload's ServiceAccount from
-half the objects, each binding to a Role of its own; `namespaces` is a third Namespaces, a third NetworkPolicies
-and a third Pods, one of each per namespace; `huge` is eight objects near the byte cap. The many-namespaces shape
-is the slowest per object (10,000 took about two minutes, within the default time budget); none was refused
-for its shape, and the two that are over 16,000,000 bytes were refused for their size before anything was parsed. That is the honest limit of a whole-cluster review today: a real export carries more per
-object than these synthetic ones (managed fields aside, status and annotations), so the byte cap, not the object
-count, is what a large cluster meets first. Review it by namespace (`kube-noob collect --namespace`), knowing that a
-namespace-scoped collection never lets a profile accept `rbac-input-complete`. The time
-budget's default is about five times the 35 seconds measured at the default object count (the same runs took 43
-seconds while another test run shared the machine); give `--time-budget` with a larger `--max-objects`.
+5,000 objects, in 35 seconds and 302 MB. 10,000 took 91 seconds, and 20,000 of these objects is 23 MB, over the byte
+cap, so no flag of this release reads it; with the cap lifted in the measured process alone it took 294 seconds and
+1,061 MB. With `--fix` and a receipt of the fix, 5,000 objects took 234 seconds: remediation reads the manifests
+again after each pass and the receipt reads the fixed ones, so `--fix` gets the larger time budget. Each default
+time budget is at least three times the slowest recorded run it covers (`tests/test_containment_limits.py` holds
+them to `bench/contain.json`), and a larger `--max-objects` needs a larger `--time-budget`.
+
+The adversarial shapes: `tiny` is that many minimal ServiceAccounts; `fanout` binds one workload's ServiceAccount
+from half the objects, each binding to a Role of its own; `namespaces` is a third Namespaces, a third
+NetworkPolicies and a third Pods, one of each per namespace; `huge` is eight objects near the byte cap. The
+many-namespaces shape is the slowest per object; none was refused for its shape, and the two over 16,000,000 bytes
+were refused for their size before anything was parsed. That is the honest limit of a whole-cluster review today:
+a real export carries more per object than these synthetic ones (status and annotations; managed fields are not
+exported by default), so the byte cap, not the object count, is what a large cluster meets first. Review it by
+namespace (`kube-noob collect --namespace`), knowing that a namespace-scoped collection never lets a profile accept
+`rbac-input-complete`.
+
+The numbers here are the record in `bench/contain.json`, which `python scripts/bench_contain.py run --record
+bench/contain.json` writes; `scripts/doc_numbers.py` renders the table from it and holds every number quoted above
+to it, and never runs the benchmark, whose times belong to the machine that ran it.
 
 ## The knowledge ceiling
 

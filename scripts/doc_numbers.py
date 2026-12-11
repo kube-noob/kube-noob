@@ -44,6 +44,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -61,6 +62,11 @@ PLATFORMS: tuple[tuple[str, str, str | None], ...] = (
 _TABLE = re.compile(
     r"^\| Platform \| Rules generated \| Not generated \|\n\|[ -|]+\|\n(?:\| [^|]+ \| \d+ \| \d+ \|\n)+", re.M
 )
+#: The measurements behind `posture contain`'s budgets (G524), from `bench/contain.json`, which
+#: `scripts/bench_contain.py run --record` writes. Machine-bound, so recorded rather than measured here: this script
+#: renders the record and holds the sentences that quote it to it, and never runs the benchmark.
+BENCH = ROOT / "bench" / "contain.json"
+_BENCH_TABLE = re.compile(r"<!-- bench:contain -->\n.*?<!-- /bench:contain -->", re.S)
 _COMPACTION = re.compile(
     r"that is \d[\d   ]* findings over \d+ rules, and the JSON goes from [\d   ]+ to\n"
     r"[\d   ]+ bytes"
@@ -360,6 +366,21 @@ GUARDS: tuple[tuple[Path, str, str, str], ...] = (
         "contain_seconds_ceiling",
         "contain's time ceiling",
     ),
+    (LIMITS, r"\| seconds, with `--fix` \| ([\d,]+) \|", "contain_fix_seconds", "contain's --fix time budget (table)"),
+    # What the benchmark recorded (bench/contain.json), as the prose under the table quotes it (rt30 L4).
+    (LIMITS, r"2 GB:\n([\d,]+) objects, in", "contain_objects", "contain's default, as measured"),
+    (LIMITS, r"objects, in ([\d,]+) seconds and [\d,]+ MB\. 10,000", "bench_default_seconds", "the default's time"),
+    (LIMITS, r"objects, in [\d,]+ seconds and ([\d,]+) MB\. 10,000", "bench_default_rss", "the default's memory"),
+    (LIMITS, r"MB\. 10,000 took ([\d,]+) seconds", "bench_10k_seconds", "10,000 objects' time"),
+    (LIMITS, r"alone it took ([\d,]+) seconds and", "bench_lifted_seconds", "20,000 objects' time, cap lifted"),
+    (LIMITS, r"seconds and\n([\d,]+) MB\. With `--fix`", "bench_lifted_rss", "20,000 objects' memory, cap lifted"),
+    (LIMITS, r"5,000 objects took ([\d,]+) seconds: remediation", "bench_fix_seconds", "the default's time with --fix"),
+    (
+        ROOT / "docs" / "runtime-security.md",
+        r"up to [\d,]+; ([\d,]+) with `--fix`, which re-reads",
+        "contain_fix_seconds",
+        "contain's --fix time budget in the runtime guide",
+    ),
     (
         ROOT / "docs" / "runtime-security.md",
         r"every other command reads: ([\d,]+) objects by",
@@ -434,7 +455,25 @@ def counted() -> dict[str, int]:
         "contain_node_ceiling": budget.MAX_OBJECTS_CEILING * budget.NODES_PER_OBJECT,
         "contain_seconds": budget.DEFAULT_TIME_BUDGET,
         "contain_seconds_ceiling": budget.TIME_BUDGET_CEILING,
+        "contain_fix_seconds": round(budget.default_seconds(fixing=True)),
+        "bench_default_seconds": _whole(_bench("realistic", budget.DEFAULT_MAX_OBJECTS)["secondsMedian"]),
+        "bench_default_rss": _bench("realistic", budget.DEFAULT_MAX_OBJECTS)["rssMedianMB"],
+        "bench_10k_seconds": _whole(_bench("realistic", 10_000)["secondsMedian"]),
+        "bench_lifted_seconds": _whole(_bench("realistic", 20_000, lifted=True)["secondsMedian"]),
+        "bench_lifted_rss": _bench("realistic", 20_000, lifted=True)["rssMedianMB"],
+        "bench_fix_seconds": round(
+            _bench("realistic", budget.DEFAULT_MAX_OBJECTS, ("fix", "receipt"))["secondsMedian"]
+        ),
     }
+
+
+def rewrite(text: str, rx: re.Pattern[str], value: str) -> str:
+    """``text`` with the first match of ``rx`` carrying ``value`` in its captured span -- the span itself, never the
+    first equal text in the match: "5,000 objects took 0 seconds" with the 0 captured became "5,23400 objects took 0
+    seconds" by replacing the first "0" (G524)."""
+    return rx.sub(
+        lambda m: m.group(0)[: m.start(1) - m.start(0)] + value + m.group(0)[m.end(1) - m.start(0) :], text, count=1
+    )
 
 
 def guarded(texts: dict[Path, str]) -> dict[Path, str]:
@@ -454,7 +493,7 @@ def guarded(texts: dict[Path, str]) -> dict[Path, str]:
             )
         # A pattern that captures `[\d,]+` quotes the number with thousands separators (5,000), as the prose does.
         value = f"{want[key]:,}" if "[\\d,]+" in pattern else str(want[key])
-        out[path] = rx.sub(lambda m, v=value: m.group(0).replace(m.group(1), v, 1), text, count=1)
+        out[path] = rewrite(text, rx, value)
     return out
 
 
@@ -463,11 +502,68 @@ def _table() -> str:
     return head + "".join(f"| {r.label} | {r.generated} | {r.not_generated} |\n" for r in policy_rows())
 
 
+def _whole(seconds: float) -> int:
+    """Seconds as the prose quotes them: to the nearest whole second, a half rounded up (34.5 is 35)."""
+    return int(seconds + 0.5)
+
+
+def _bench_rows() -> list[dict[str, Any]]:
+    import json
+
+    rows: list[dict[str, Any]] = json.loads(BENCH.read_text(encoding="utf-8"))
+    return rows
+
+
+def _bench(shape: str, objects: int, flags: tuple[str, ...] = (), *, lifted: bool = False) -> dict[str, Any]:
+    """The one recorded row of ``shape`` at ``objects`` with these flags; a missing row is an error, never a zero."""
+    found = [
+        r
+        for r in _bench_rows()
+        if r["shape"] == shape
+        and r["objects"] == objects
+        and tuple(r["flags"]) == flags
+        and r["byteCapLifted"] == lifted
+    ]
+    if len(found) != 1:
+        raise SystemExit(
+            f"bench/contain.json: expected one {shape} row of {objects} objects {flags}, found {len(found)}"
+        )
+    return found[0]
+
+
+def bench_table() -> str:
+    head = (
+        "<!-- bench:contain -->\n"
+        "| Shape | Flags | Objects | Bytes | Runs | Seconds (median, max) | Peak RSS MB (median, max) | Exit |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+    )
+    body = ""
+    for r in _bench_rows():
+        shape = str(r["shape"]) + (", byte cap lifted for the measurement" if r["byteCapLifted"] else "")
+        flags = " ".join(f"`--{f}`" for f in r["flags"]) or "-"
+        refused = r["refusedBy"]
+        if refused:
+            secs = f"refused ({', '.join(refused)} budget) in {r['secondsMedian']}"
+            rss = f"{r['rssMedianMB']}"
+        else:
+            secs = f"{r['secondsMedian']}, {r['secondsMax']}"
+            rss = f"{int(r['rssMedianMB']):,}, {int(r['rssMaxMB']):,}"
+        exits = ", ".join(str(c) for c in r["exitCodes"])
+        body += (
+            f"| {shape} | {flags} | {int(r['objects']):,} | {int(r['bytes']):,} | {r['runs']} | {secs} | {rss} "
+            f"| {exits} |\n"
+        )
+    return head + body + "<!-- /bench:contain -->"
+
+
 def render() -> dict[Path, str]:
     limits = LIMITS.read_text(encoding="utf-8")
     if len(_TABLE.findall(limits)) != 1:
         raise SystemExit("docs/limits.md: expected exactly one platform table; the document's shape changed")
     limits = _TABLE.sub(lambda _: _table(), limits, count=1)
+    if len(_BENCH_TABLE.findall(limits)) != 1:
+        raise SystemExit("docs/limits.md: expected exactly one bench:contain table; the document's shape changed")
+    limits = _BENCH_TABLE.sub(lambda _: bench_table(), limits, count=1)
 
     cases = USE_CASES.read_text(encoding="utf-8")
     if len(_COMPACTION.findall(cases)) != 1:

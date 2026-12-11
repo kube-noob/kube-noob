@@ -43,6 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
+from kube_noob import limits
 from kube_noob.sanitize import loads_bounded, unique_keys
 
 BASIS = "cloud audit records of a token exchanged for a cloud role (CloudTrail), as read by kube_noob.containment.cloud"
@@ -264,7 +265,9 @@ def read(text: str) -> CloudLog:
     if whole is not None and _records(whole) is not None:
         values = [whole]
     else:
-        for raw in text.split("\n"):
+        for n, raw in enumerate(text.split("\n"), start=1):
+            if not n % 4096:
+                limits.check_time("reading the CloudTrail records", evidence=True)
             line = raw.strip()
             if not line:
                 continue
@@ -272,12 +275,17 @@ def read(text: str) -> CloudLog:
                 values.append(_loads(line))
             except (ValueError, RecursionError):
                 log.unread += 1
+    looked = 0
     for value in values:
         recs = _records(value)
         if recs is None:
             log.unread += 1
             continue
         for rec in recs:
+            looked += 1
+            if not looked % 4096:
+                # Under a run's budget the evidence counts against its time too (G524, rt30 M3); nothing without one.
+                limits.check_time("reading the CloudTrail records", evidence=True)
             if not _is_record(rec):
                 log.unread += 1
                 continue

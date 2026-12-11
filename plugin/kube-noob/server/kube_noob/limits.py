@@ -23,7 +23,7 @@ do. A size cap that cuts the text instead would audit the objects before the cut
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -154,10 +154,11 @@ class Sized:
 # always had. Whatever runs out, the run is refused with ``BudgetExceeded`` (exit 4) and reports nothing.
 
 
-@dataclass(frozen=True)
+@dataclass
 class Budget:
     """What one run may read and how long it may take. ``owner`` names the command in the refusal; ``advice`` is
-    what the refusal tells the person to do, per budget ("object", "YAML node", "byte", "time")."""
+    what the refusal tells the person to do, per budget ("object", "YAML node", "byte", "time", and "evidence" for
+    time spent reading evidence). ``waited`` is time that does not count: waiting on standard input (rt30 M3)."""
 
     owner: str
     max_objects: int
@@ -165,9 +166,11 @@ class Budget:
     seconds: float
     started: float
     advice: dict[str, str]
+    waited: float = 0.0
 
-    def refuse(self, budget: str, limit: str, observed: str) -> BudgetExceeded:
-        return BudgetExceeded(budget, limit, observed, owner=self.owner, advice=self.advice.get(budget, ""))
+    def refuse(self, budget: str, limit: str, observed: str, *, advice: str | None = None) -> BudgetExceeded:
+        said = self.advice.get(advice or budget, "")
+        return BudgetExceeded(budget, limit, observed, owner=self.owner, advice=said)
 
 
 _BUDGET: ContextVar[Budget | None] = ContextVar("kube_noob_run_budget", default=None)
@@ -195,6 +198,19 @@ def current_budget() -> Budget | None:
     return _BUDGET.get()
 
 
+@contextmanager
+def not_counted() -> Iterator[None]:
+    """Inside: time that is not the run's own -- waiting for standard input to be written -- and is taken off the
+    time budget. Nothing without a budget."""
+    held = _BUDGET.get()
+    began = _now()
+    try:
+        yield
+    finally:
+        if held is not None:
+            held.waited += _now() - began
+
+
 def max_objects(default: int) -> int:
     """The object cap the parser applies: the run's budget when it set one, else the parser's own ``default``."""
     held = _BUDGET.get()
@@ -216,7 +232,7 @@ def too_many_objects(default: int, seen: int) -> ManifestError:
     return held.refuse(
         "object",
         f"{held.max_objects:,} objects",
-        f"at least {seen:,} (every item of every list counts; reading stopped at the first over the limit)",
+        f"at least {seen:,} (every item of every list counts; reading stopped there)",
     )
 
 
@@ -225,18 +241,32 @@ def too_many_nodes(message: str) -> ManifestError:
     held = _BUDGET.get()
     if held is None:
         return ManifestError(message)
+    per = held.max_nodes // max(held.max_objects, 1)
     return held.refuse(
-        "YAML node", f"{held.max_nodes:,} nodes", f"more than {held.max_nodes:,} (reading stopped there)"
+        "YAML node",
+        f"{held.max_nodes:,} nodes ({per:,} per object of the {held.max_objects:,}-object budget)",
+        f"more than {held.max_nodes:,} (reading stopped there)",
     )
 
 
-def check_time(where: str) -> None:
+def check_time(where: str, *, evidence: bool = False) -> None:
     """Refuse once the run's deadline has passed; nothing without a budget. Called between phases and once per
     object in the loops that scale with the input -- a check, never a signal or a thread, so a refusal is raised
-    where the run stands and nothing half-written follows it."""
+    where the run stands and nothing half-written follows it. ``evidence``: the time ran out reading evidence, so
+    the advice is about the evidence (a shorter window of it), not about the manifests (rt30 M3)."""
     held = _BUDGET.get()
     if held is None:
         return
-    elapsed = _now() - held.started
+    elapsed = _now() - held.started - held.waited
     if elapsed > held.seconds:
-        raise held.refuse("time", f"{held.seconds:g} s", f"{elapsed:.2f} s, while {where}")
+        raise held.refuse(
+            "time", f"{held.seconds:g} s", f"{elapsed:.2f} s, while {where}", advice="evidence" if evidence else None
+        )
+
+
+def timed_lines(lines: Iterable[str], where: str, every: int = 1024) -> Iterator[str]:
+    """``lines`` as they are, reading the deadline every ``every`` lines with ``where`` named in a refusal."""
+    for n, line in enumerate(lines, start=1):
+        if not n % every:
+            check_time(where, evidence=True)
+        yield line

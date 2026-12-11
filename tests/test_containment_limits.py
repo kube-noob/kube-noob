@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from kube_noob.toolkit import ContainmentIn, Toolkit
 from tests.test_containment_sideways import BASE, _dep
 
 Doc = dict[str, Any]
+ROOT = Path(__file__).resolve().parent.parent
 RENDERERS = [
     ["--format", "text"],
     ["--format", "json"],
@@ -290,14 +292,268 @@ def test_the_last_check_comes_before_the_fix_file_is_written(tmp_path: Path, mon
 
     def slow(*args: Any, **kwargs: Any) -> Any:
         out = real(*args, **kwargs)
-        clock.jump(budget.DEFAULT_TIME_BUDGET + 1)
+        clock.jump(budget.default_seconds(fixing=True) + 1)
         return out
 
     monkeypatch.setattr(remedy, "remediate", slow)
     path, fix = _write(tmp_path, _bundle(12)), tmp_path / "fixed.yaml"
     code, out, err = _run(["posture", "contain", "-f", str(path), "--fix", str(fix)])
-    assert code == 4 and out == "" and "while finishing the review" in err, err
+    assert code == 4 and out == "" and "while rendering the report" in err, err
     assert not fix.exists()
+
+
+def test_the_last_check_comes_after_the_page_is_rendered_and_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """rt30 L5: rendering a large page (HTML, SARIF, OSCAL) is work too. Every page is rendered first, then the
+    deadline is read once more, then the --fix file, the receipt and the page are written."""
+    from kube_noob.containment import html as contain_html
+
+    clock = _Clock()
+    monkeypatch.setattr(limits, "_now", clock)
+    real = contain_html.render_html
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        out = real(*args, **kwargs)
+        clock.jump(budget.default_seconds(fixing=True) + 1)
+        return out
+
+    monkeypatch.setattr(contain_html, "render_html", slow)
+    path, fix, receipt = _write(tmp_path, _bundle(12)), tmp_path / "fixed.yaml", tmp_path / "r.json"
+    argv = ["posture", "contain", "-f", str(path), "--fix", str(fix), "--receipt", str(receipt), "--format", "html"]
+    code, out, err = _run(argv)
+    assert code == 4 and out == "" and "while finishing the review" in err, err
+    assert not fix.exists() and not receipt.exists()
+
+
+# --- rt30 M1: --fix reads the manifests again per pass, so its default time budget is larger ---
+
+
+def test_a_fix_run_gets_the_larger_default_time_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert budget.default_seconds(fixing=True) == min(
+        budget.DEFAULT_TIME_BUDGET * budget.FIX_TIME_FACTOR, budget.TIME_BUDGET_CEILING
+    )
+    assert budget.default_seconds(fixing=True) > budget.DEFAULT_TIME_BUDGET
+    clock = _Clock()
+    monkeypatch.setattr(limits, "_now", clock)
+    real = remedy.remediate
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        out = real(*args, **kwargs)
+        clock.jump(budget.DEFAULT_TIME_BUDGET + 1)  # over the plain default, inside the --fix one
+        return out
+
+    monkeypatch.setattr(remedy, "remediate", slow)
+    path, fix = _write(tmp_path, _bundle(12)), tmp_path / "fixed.yaml"
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--fix", str(fix), "--format", "json"])
+    assert code in {0, 1, 5} and json.loads(out)["verdict"] and fix.exists(), err
+
+
+def test_the_mcp_tool_gives_fix_the_larger_time_budget_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(limits, "_now", clock)
+    real = remedy.remediate
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        out = real(*args, **kwargs)
+        clock.jump(budget.DEFAULT_TIME_BUDGET + 1)
+        return out
+
+    monkeypatch.setattr(remedy, "remediate", slow)
+    out = _toolkit().containment_assess(ContainmentIn(manifests=yaml.safe_dump_all(_bundle(12)), fix=True))
+    assert out["verdict"] and "fixedManifests" in out
+
+
+def test_a_quoted_number_is_rewritten_where_it_was_captured() -> None:
+    """doc_numbers replaced the first text equal to the captured number inside the match, so "5,000 objects took 0
+    seconds" with the 0 captured became "5,23400 objects took 0 seconds" (found writing these guards)."""
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import doc_numbers as dn
+
+    (pattern,) = [g[1] for g in dn.GUARDS if g[2] == "bench_fix_seconds"]
+    stale = "With `--fix` and a receipt of the fix, 5,000 objects took 0 seconds: remediation reads"
+    assert "5,000 objects took 234 seconds: remediation" in dn.rewrite(stale, re.compile(pattern), "234")
+
+
+def test_the_default_time_budgets_cover_what_was_measured() -> None:
+    """Both defaults hold three times the slowest recorded run of the realistic mix at the default object budget:
+    plain, and with --fix and a receipt of it (bench/contain.json, scripts/bench_contain.py --record)."""
+    rows = json.loads((ROOT / "bench" / "contain.json").read_text(encoding="utf-8"))
+
+    def row(flags: list[str]) -> Doc:
+        (found,) = [
+            r
+            for r in rows
+            if r["shape"] == "realistic"
+            and r["objects"] == budget.DEFAULT_MAX_OBJECTS
+            and r["flags"] == flags
+            and not r["byteCapLifted"]
+        ]
+        return dict(found)
+
+    plain, fixed = row([]), row(["fix", "receipt"])
+    assert plain["exitCodes"] != [4] and fixed["exitCodes"] != [4]
+    assert 3 * plain["secondsMax"] <= budget.DEFAULT_TIME_BUDGET
+    assert budget.default_seconds(fixing=True) >= 3 * fixed["secondsMax"]
+
+
+# --- rt30 M2: a budget run out inside a reader that wraps errors stays the budget's refusal ---
+
+
+class _Tripped:
+    """A clock at 0 for its first ``after`` readings (the budget's start among them), then 10,000 s later."""
+
+    def __init__(self, after: int = 1) -> None:
+        self.n, self.after = 0, after
+
+    def __call__(self) -> float:
+        self.n += 1
+        return 0.0 if self.n <= self.after else 10_000.0
+
+
+PROFILE = "apiVersion: kube-noob.dev/v1alpha1\nkind: ContainmentProfile\nmetadata: {name: p}\nspec: {}\n"
+POLICY = "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n"
+
+
+def test_a_budget_run_out_while_reading_the_profile_is_not_a_bad_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "p.yaml").write_text(PROFILE, encoding="utf-8")
+    path = _write(tmp_path, _bundle(12))
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--profile", str(tmp_path / "p.yaml")])
+    assert code == 4 and out == "" and "time budget exceeded" in err and "not readable" not in err, err
+
+
+def test_a_budget_run_out_while_reading_the_audit_policy_is_not_a_bad_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "audit.log").write_text("", encoding="utf-8")
+    (tmp_path / "pol.yaml").write_text(POLICY, encoding="utf-8")
+    path = _write(tmp_path, _bundle(12))
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    argv = ["posture", "contain", "-f", str(path), "--audit-log", str(tmp_path / "audit.log")]
+    code, out, err = _run([*argv, "--audit-policy", str(tmp_path / "pol.yaml")])
+    assert code == 4 and out == "" and "time budget exceeded" in err and "audit policy" not in err, err
+
+
+def test_a_budget_run_out_while_sniffing_evidence_is_not_a_file_of_another_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kube_noob.containment import evidence
+
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    with budget.applied(), pytest.raises(BudgetExceeded, match="time budget exceeded"):
+        evidence._policy(POLICY)
+
+
+# --- rt30 M3: reading evidence is on the clock, says which file, and advises a shorter window of it ---
+
+
+@pytest.mark.parametrize(("flag", "what"), [("--audit-log", "the audit log"), ("--sensor-events", "the sensor events")])
+def test_reading_evidence_counts_against_the_time_budget_and_names_the_file(
+    flag: str, what: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "evidence.log"
+    log.write_text("not an event\n" * 1100, encoding="utf-8")
+    path = _write(tmp_path, _bundle(12))
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    code, out, err = _run(["posture", "contain", "-f", str(path), flag, str(log), "--time-budget", "60"])
+    assert code == 4 and out == ""
+    assert f"while reading {what} {log}" in err and "shorter window of evidence" in err, err
+    assert "fewer namespaces" not in err
+
+
+def test_each_cloudtrail_file_is_on_the_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    trail = tmp_path / "trail.json"
+    trail.write_text('{"Records": []}', encoding="utf-8")
+    path = _write(tmp_path, _bundle(12))
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--cloud-events", str(trail)])
+    assert code == 4 and out == "" and f"while reading the CloudTrail records {trail}" in err, err
+
+
+def test_sorting_a_directory_of_evidence_is_on_the_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    evd = tmp_path / "evd"
+    evd.mkdir()
+    (evd / "audit.log").write_text("{}\n", encoding="utf-8")
+    path = _write(tmp_path, _bundle(12))
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--evidence", str(evd)])
+    assert code == 4 and out == "" and "while sorting the evidence" in err and "shorter window" in err, err
+
+
+@pytest.mark.parametrize("reader", ["audit", "sensors", "cloud"])
+def test_every_evidence_reader_reads_the_deadline_itself(reader: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MCP tool hands the readers its arguments' text, with no file to wrap: each reader checks on its own."""
+    from kube_noob.containment import cloud, runtime, sensors
+
+    lines = ["not an event"] * 4100
+    read = {"audit": runtime.read, "sensors": sensors.read, "cloud": lambda ls: cloud.read("\n".join(ls))}[reader]
+    monkeypatch.setattr(limits, "_now", _Tripped())
+    with budget.applied(), pytest.raises(BudgetExceeded, match=r"time budget exceeded.*while reading the"):
+        read(lines)
+
+
+def test_waiting_on_standard_input_is_not_the_runs_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    clock = _Clock()
+    monkeypatch.setattr(limits, "_now", clock)
+
+    class SlowWriter(io.StringIO):
+        def read(self, size: int | None = -1) -> str:
+            clock.jump(10_000)  # whoever writes standard input took their time
+            return super().read(size)
+
+    monkeypatch.setattr(sys, "stdin", SlowWriter(yaml.safe_dump_all(_bundle(12))))
+    code, out, err = _run(["posture", "contain", "-f", "-", "--time-budget", "60", "--format", "json"])
+    assert code in {0, 1, 5} and json.loads(out)["verdict"], err
+
+
+# --- rt30 L1: a list over the object budget is refused as that, not as the node budget it sizes ---
+
+
+def test_a_list_over_the_object_budget_is_refused_for_its_objects(tmp_path: Path) -> None:
+    path = _write(tmp_path, _bundle(1001), as_list=True)
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--max-objects", "10"])
+    assert code == 4 and out == ""
+    assert "object budget exceeded, limit 10 objects, observed at least 1,001" in err and "node" not in err, err
+
+
+# --- rt30 L2: the MCP tool says its own limits, and the refusal is refused input ---
+
+
+def test_the_mcp_refusal_is_the_tools_own_and_is_refused_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kube_noob.server import mcp_app
+
+    monkeypatch.setattr(budget, "DEFAULT_MAX_OBJECTS", 40)
+    spec = next(s for s in _toolkit().specs() if s.name == "containment_assess")
+    with pytest.raises(mcp_app.CallFailed) as hit:
+        mcp_app.run_tool(spec, {"manifests": yaml.safe_dump_all(_bundle(41))}, "test")
+    assert hit.value.status == 400 and hit.value.outcome == "BudgetExceeded"
+    assert hit.value.message.startswith("containment_assess refused the input: object budget exceeded")
+    assert " --" not in hit.value.message and "send fewer namespaces per call" in hit.value.message
+
+
+# --- rt30 L3: collect takes --max-objects, and the command it prints carries it ---
+
+
+def test_collect_carries_max_objects_into_the_script_and_the_command() -> None:
+    from kube_noob import collect
+
+    plan = collect.plan("kubernetes", max_objects=12_000)
+    assert '"$N" -gt 12000 ]' in "\n".join(plan["script"]) and plan["contain"].endswith("--max-objects 12000")
+    assert any("reads at most 12000 objects (" in x for x in plan["limits"])
+    assert "--max-objects" not in collect.plan("kubernetes")["contain"]
+
+
+@pytest.mark.parametrize("n", ["0", "50001"])
+def test_collect_refuses_a_max_objects_contain_would_refuse(n: str) -> None:
+    code, out, err = _run(["collect", "--platform", "kubernetes", "--max-objects", n])
+    assert code == 2 and out == "" and "--max-objects is" in err
 
 
 def test_within_the_time_budget_nothing_changes(tmp_path: Path) -> None:

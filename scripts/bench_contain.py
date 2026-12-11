@@ -383,8 +383,11 @@ _LIFTED = (
 )
 
 
-def measure(path: Path, *, lift_byte_cap: bool = False, seconds: int = 3600) -> dict[str, Any]:
-    """One run of the real command line on ``path``: wall seconds, the child's own peak RSS, and its exit code."""
+def measure(
+    path: Path, *, lift_byte_cap: bool = False, seconds: int = 3600, flags: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """One run of the real command line on ``path``: wall seconds, the child's own peak RSS, and its exit code.
+    ``flags``: "fix" adds `--fix FILE`, "receipt" adds `--receipt FILE`, each a new file beside the bundle."""
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "KUBE_NOOB_WEB_ENABLED": "false"}
     cmd = [
         sys.executable,
@@ -400,6 +403,10 @@ def measure(path: Path, *, lift_byte_cap: bool = False, seconds: int = 3600) -> 
         "--time-budget",
         str(seconds),
     ]
+    for flag in flags:
+        written = path.parent / f"{flag}.out"
+        written.unlink(missing_ok=True)
+        cmd += [f"--{flag}", str(written)]
     with tempfile.TemporaryFile() as err:
         started = time.monotonic()
         child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=env)
@@ -425,6 +432,42 @@ def _generate(shape: str, size: int, path: Path) -> tuple[int, int]:
     return int(done.stderr.split(": ", 1)[1].split(" objects", 1)[0]), path.stat().st_size
 
 
+def summary(
+    shape: str, objects: int, size: int, results: list[dict[str, Any]], flags: tuple[str, ...], *, lifted: bool
+) -> dict[str, Any]:
+    """One row of ``bench/contain.json``: what was measured, and the median and maximum of the runs."""
+    secs = [r["seconds"] for r in results]
+    rss = [r["peakRssBytes"] / 1e6 for r in results]
+    refused = sorted(
+        {r["stderr"].split(" budget exceeded")[0].rsplit(": ", 1)[-1] for r in results if r["exitCode"] == 4}
+    )
+    return {
+        "shape": shape,
+        "objects": objects,
+        "bytes": size,
+        "flags": list(flags),
+        "byteCapLifted": lifted,
+        "runs": len(results),
+        "secondsMedian": round(statistics.median(secs), 1),
+        "secondsMax": round(max(secs), 1),
+        "rssMedianMB": round(statistics.median(rss)),
+        "rssMaxMB": round(max(rss)),
+        "exitCodes": sorted({r["exitCode"] for r in results}),
+        "refusedBy": refused,
+        "machine": f"{platform.python_implementation()} {platform.python_version()}, {os.cpu_count()} CPUs",
+    }
+
+
+def record(path: Path, row: dict[str, Any]) -> None:
+    """Keep ``row`` in ``path``, replacing a row of the same shape, size, flags and byte cap; rows in a fixed order."""
+    rows: list[dict[str, Any]] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    key = ("shape", "objects", "flags", "byteCapLifted")
+    rows = [r for r in rows if tuple(r[k] for k in key) != tuple(row[k] for k in key)] + [row]
+    order = {s: i for i, s in enumerate(SHAPES)}
+    rows.sort(key=lambda r: (order[r["shape"]], r["flags"], r["byteCapLifted"], r["objects"]))
+    path.write_text(json.dumps(rows, indent=1) + "\n", encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -448,6 +491,15 @@ def main(argv: list[str] | None = None) -> int:
         default=3600,
         help="the child's --time-budget; a size refused for time is run once and no larger size is run",
     )
+    run.add_argument("--fix", action="store_true", help="measure with --fix FILE, as a remediation run")
+    run.add_argument("--receipt", action="store_true", help="measure with --receipt FILE (with --fix: of the fix)")
+    run.add_argument(
+        "--record",
+        type=Path,
+        default=None,
+        help="also keep each size's summary in this JSON file (bench/contain.json), replacing the row of the same "
+        "shape, size and flags; docs/limits.md's table is generated from it by scripts/doc_numbers.py",
+    )
     a = ap.parse_args(argv)
     if a.cmd == "generate":
         a.out.write_text(bundle(a.shape, a.objects), encoding="utf-8")
@@ -462,13 +514,16 @@ def main(argv: list[str] | None = None) -> int:
             path = Path(tmp) / f"{a.shape}-{size}.yaml"
             count, size_bytes = _generate(a.shape, size, path)
             results = []
+            flags = tuple(f for f in ("fix", "receipt") if getattr(a, f))
             for _ in range(a.runs):
-                results.append(measure(path, lift_byte_cap=a.lift_byte_cap, seconds=a.time_budget))
+                results.append(measure(path, lift_byte_cap=a.lift_byte_cap, seconds=a.time_budget, flags=flags))
                 if "time budget exceeded" in results[-1]["stderr"]:
                     break
         secs = [r["seconds"] for r in results]
         rss = [r["peakRssBytes"] / 1e6 for r in results]
         codes = sorted({r["exitCode"] for r in results})
+        if a.record is not None:
+            record(a.record, summary(a.shape, count, size_bytes, results, flags, lifted=a.lift_byte_cap))
         if a.json:
             print(json.dumps({"shape": a.shape, "objects": count, "bytes": size_bytes, "runs": results}))
         else:

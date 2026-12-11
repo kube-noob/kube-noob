@@ -2167,7 +2167,7 @@ class Toolkit:
 
         # The command line's object and time budgets at their defaults (G524): the parser's 1,000 refused a
         # namespace's worth of RBAC, and a budget run out is a refusal here too, never the part that fitted.
-        with budget.applied():
+        with budget.applied(fixing=bool(p.fix), owner="containment_assess", advice=budget.MCP_ADVICE):
             return self._containment_assess(p)
 
     def _containment_assess(self, p: ContainmentIn) -> dict[str, Any]:
@@ -3488,9 +3488,10 @@ class Toolkit:
                     "API audit log to learn what changed, who entered a pod, and where a pod's token was used, "
                     "after the manifests were collected. Secret objects are dropped unread. Over "
                     f"{MAX_REQUEST_CHARS:,} characters, {contain_budget.DEFAULT_MAX_OBJECTS:,} objects or "
-                    f"{contain_budget.DEFAULT_TIME_BUDGET} seconds the call is refused and nothing is assessed, not "
-                    "even the part that fitted; `kube-noob posture contain --max-objects` reads more on the command "
-                    "line.",
+                    f"{contain_budget.DEFAULT_TIME_BUDGET} seconds "
+                    f"({contain_budget.default_seconds(fixing=True):g} with fix) the call is refused and nothing is "
+                    "assessed, not even the part that fitted; `kube-noob posture contain --max-objects` reads more on "
+                    "the command line.",
                     ContainmentIn,
                     self.containment_assess,
                 )

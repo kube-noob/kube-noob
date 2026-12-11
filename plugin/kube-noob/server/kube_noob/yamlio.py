@@ -168,6 +168,30 @@ class _TimedLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
+def _objects_in(node: yaml.Node) -> int:
+    """How many objects a composed document opens into, before any of it is walked or built: the items of a list
+    wrapper (a lower bound: a list nested in one counts once), one for anything else, none for an empty document.
+    Under a run's budget the object count is checked from this first, so a list over the object budget is refused
+    as that, not as the node budget the object budget sizes (rt30 L1)."""
+    if isinstance(node, yaml.ScalarNode):
+        return 0 if node.tag == "tag:yaml.org,2002:null" else 1
+    if isinstance(node, yaml.MappingNode):
+        kind: object = None
+        items: yaml.Node | None = None
+        spec = False
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                if key.value == "kind" and isinstance(value, yaml.ScalarNode):
+                    kind = value.value
+                elif key.value == "items":
+                    items = value
+                elif key.value == "spec":
+                    spec = True
+        if isinstance(kind, str) and kind.endswith("List") and not spec and isinstance(items, yaml.SequenceNode):
+            return max(1, len(items.value))
+    return 1
+
+
 def load_documents(text: str) -> list[Document]:
     """Parse one or more YAML documents. Empty documents are skipped. ``List`` kinds are flattened."""
     # Read from `limits` at the call, not from the constant above, so the two cannot drift apart.
@@ -185,12 +209,18 @@ def load_documents(text: str) -> list[Document]:
     # The run's own caps when it set a budget (`posture contain`, G524), else this module's.
     budget = [limits.max_nodes(MAX_NODE_VISITS)]
     cap = limits.max_objects(MAX_DOCUMENTS)
+    counting = limits.current_budget() is not None
+    expected = 0
     try:
         while loader.check_node():
             limits.check_time("parsing the manifests")
             node = loader.get_node()
             if node is None:
                 continue
+            if counting:
+                expected += _objects_in(node)
+                if expected > cap:
+                    raise limits.too_many_objects(MAX_DOCUMENTS, expected)
             lines: dict[PathT, int] = {}
             dups: list[tuple[PathT, int]] = []
             _walk(node, (), lines, budget, None, dups)
