@@ -341,6 +341,18 @@ def _runtime(ran: object) -> tuple[str, bool]:
         lambda e: f"<b>{_t(e.get('by'))}</b> {_t(e.get('how'))} on {_t(e.get('node'))} <time>{_t(e.get('at'))}</time>",
     )
     group(
+        "Admitted against Pod Security or a policy",
+        "admitted",
+        lambda e: f"{_t(e.get('what'))} <time>{_t(e.get('at'))}</time>: {_t(e.get('how'), 400)}",
+    )
+    unplaced = _items(ran.get("admittedUnplaced"))
+    if unplaced:
+        groups.append(
+            "<h3>Pods admitted with a Pod Security violation before they had a name</h3>"
+            f"<p>In the namespaces below. Each reviewed workload there that the creating controller makes pods for "
+            f"is undetermined.</p><ul>{_list(unplaced, 200)}</ul>"
+        )
+    group(
         "Changed since the review",
         "changed",
         lambda e: (

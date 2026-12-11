@@ -148,6 +148,12 @@ _NODE_DEBUGGER = re.compile(r"^node-debugger-(.+)-[a-z0-9]{5}\Z")
 #: `oc debug node/<node>`: `<node>-debug-<suffix>` in a temporary `openshift-debug-*` namespace (rt5 F4).
 _OC_DEBUGGER = re.compile(r"^(.+)-debug-[a-z0-9]{5}\Z")
 _BINDING = re.compile(r'^RBAC: allowed by (RoleBinding|ClusterRoleBinding) "([^"]+)"')
+_PSA_VIOLATIONS = "pod-security.kubernetes.io/audit-violations"
+_PSA_EXEMPT = "pod-security.kubernetes.io/exempt"
+_PSA_ERROR = "pod-security.kubernetes.io/error"
+_VAP_FAILURE = "validation.policy.admission.k8s.io/validation_failure"
+#: An annotation that is there and cannot be read as text says something was written, never nothing (rt12 F5).
+UNREADABLE = "(an annotation kube-noob could not read)"
 _POD_NAME = "authentication.kubernetes.io/pod-name"
 _POD_UID = "authentication.kubernetes.io/pod-uid"
 
@@ -178,6 +184,11 @@ class Event:
     token: tuple[str, str, str] = ("", "", "")
     #: Who authenticated, before any impersonation (rt5 F5).
     authenticated: str = ""
+    #: What admission wrote about the object it let through (G498): Pod Security's audit violation, the dimension it
+    #: exempted the request on, and every ValidatingAdmissionPolicy that failed without denying it.
+    psa_violation: str = ""
+    psa_exempt: str = ""
+    vap_failed: tuple[str, ...] = ()
 
     @property
     def dry_run(self) -> bool:
@@ -293,7 +304,41 @@ def _event(body: dict[str, Any]) -> Event:
         source=_address(remote),
         token=presented,
         authenticated=_text(body.get("user", {}).get("username")) if isinstance(body.get("user"), dict) else "",
+        psa_violation=_annotation(notes, _PSA_VIOLATIONS),
+        psa_exempt=_annotation(notes, _PSA_EXEMPT) or _annotation(notes, _PSA_ERROR),
+        vap_failed=_vap_failed(notes.get(_VAP_FAILURE)) if isinstance(notes, dict) else (),
     )
+
+
+def _annotation(notes: Any, key: str) -> str:
+    if not isinstance(notes, dict) or key not in notes:
+        return ""
+    value = notes[key]
+    return value.strip() if isinstance(value, str) and value.strip() else UNREADABLE
+
+
+def _vap_failed(value: Any) -> tuple[str, ...]:
+    """The ValidatingAdmissionPolicies a request failed and was let through anyway. The annotation is a JSON list of
+    `{message, policy, binding, expressionIndex, validationActions}`; one that does not read as that is a failure of
+    a policy nobody can name, never none (G498)."""
+    if value is None:
+        return ()
+    try:
+        items = loads_bounded(value) if isinstance(value, str) else None
+    except (ValueError, RecursionError):
+        items = None
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list) or not items:
+        return ("(a validation failure annotation kube-noob could not read)",)
+    out: list[str] = []
+    for item in items:
+        policy = item.get("policy") if isinstance(item, dict) else None
+        actions = item.get("validationActions") if isinstance(item, dict) else None
+        if isinstance(actions, list) and "Deny" in actions:
+            continue  # denied: the request did not happen, and its status says so
+        out.append(policy if isinstance(policy, str) and policy else "(a policy the annotation does not name)")
+    return tuple(out)
 
 
 def _bound(user: dict[str, Any]) -> tuple[str, str, str]:
@@ -732,6 +777,54 @@ def _token_use(compared: int, other_uid: int, w: _Workloads) -> dict[str, Any]:
     return out
 
 
+#: The workload kinds each controller makes pods for: a pod it created before it had a name is one of theirs.
+_POD_MAKERS: dict[str, frozenset[str]] = {
+    "system:serviceaccount:kube-system:replicaset-controller": frozenset({"Deployment", "ReplicaSet"}),
+    "system:serviceaccount:kube-system:replication-controller": frozenset(
+        {"ReplicationController", "DeploymentConfig"}
+    ),
+    "system:serviceaccount:kube-system:daemon-set-controller": frozenset({"DaemonSet"}),
+    "system:serviceaccount:kube-system:job-controller": frozenset({"Job", "CronJob"}),
+    "system:serviceaccount:kube-system:statefulset-controller": frozenset({"StatefulSet"}),
+}
+
+
+def _pod_admitted(e: Event, w: _Workloads) -> tuple[list[str], str]:
+    """(the reviewed workloads a pod admission annotated may be, and the state its violation puts on their RC-1).
+
+    Pod Security judges a pod after mutation, so a violation on one is the pod that runs (rt12). Only a pod is read:
+    a workload's own template is judged before mutation, on every write including its controller's, and says no more
+    than the reviewed manifest already does (rt12 F1). A pod with its name, created by the cluster's own controller
+    or the very Pod reviewed, holds; one any other account created only takes the verdict away, as a name proves
+    nothing about whose pod it is (rt12 F7). A pod admitted before it had a name -- every ReplicaSet, DaemonSet and
+    Job pod, since the audit record is written before the name is generated -- is one of the workloads in its
+    namespace that its creator makes pods for, and each is undetermined (rt12 F2)."""
+    if (
+        e.resource != "pods"
+        or e.group
+        or e.sub not in {"", "ephemeralcontainers"}
+        or e.verb
+        not in {
+            "create",
+            "update",
+            "patch",
+        }
+    ):
+        return [], ""
+    if e.name:
+        exact = [ref for ref, s in w.sites if (s.obj.get("kind"), _ns(s.obj), _name(s.obj)) == ("Pod", e.ns, e.name)]
+        mine = w.of_pod(e.ns, e.name)
+        sure = bool(exact) or (e.user in _CONTROLLERS and e.authenticated == e.user)
+        return mine, "holds" if sure and mine else "undetermined"
+    kinds = _POD_MAKERS.get(e.user, frozenset())
+    candidates = [
+        ref
+        for ref, s in w.sites
+        if _ns(s.obj) == e.ns and (s.obj.get("kind") in kinds if kinds else s.obj.get("kind") != "Pod")
+    ]
+    return candidates, "undetermined"
+
+
 def judge(
     log: Log, sites: list[tuple[str, _Site]], inv: Inventory, tokenless: set[str], *, input_digest: str
 ) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
@@ -745,14 +838,16 @@ def judge(
     unmatched: set[str] = set()
     refused = 0
     kubelet: list[dict[str, str]] = []
+    admitted: list[dict[str, str]] = []
+    unplaced: set[str] = set()
 
     added: set[tuple[str, str, str]] = set()
 
-    def add(ref: str, oids: tuple[str, ...], relation: str, dst: str, at: str) -> None:
+    def add(ref: str, oids: tuple[str, ...], relation: str, dst: str, at: str, state: str = "undetermined") -> None:
         if (ref, relation, dst) in added:
             return
         added.add((ref, relation, dst))
-        e = Edge(f"workload:{ref}", dst, relation, "undetermined", Source("export", input_digest, at), BASIS)
+        e = Edge(f"workload:{ref}", dst, relation, state, Source("export", input_digest, at), BASIS)
         for oid in oids:
             edges.setdefault(ref, {}).setdefault(oid, []).append(e)
 
@@ -766,6 +861,31 @@ def judge(
             continue
         where = f"audit event {e.at or '(no time)'}"
         inside = _entering(e)
+        if (
+            (e.psa_violation or e.psa_exempt or e.vap_failed)
+            and not e.refused
+            and e.verb in {"create", "update", "patch"}
+            and e.ns in w.namespaces
+        ):
+            # Admission let it through and said what it saw (G498). Every such object in a reviewed namespace is
+            # listed. Only a pod's Pod Security violation lands on a verdict: an exemption, an error and an audit-only
+            # policy say what was not checked, and nothing the containment reading rests on (rt12 F3, F4, F6).
+            notes = []
+            if e.psa_violation:
+                notes.append(f"would violate Pod Security: {e.psa_violation[:300]}")
+            if e.psa_exempt:
+                notes.append(f"was not checked by Pod Security ({e.psa_exempt[:80]})")
+            if e.vap_failed:
+                notes.append("failed ValidatingAdmissionPolicy " + ", ".join(sorted(set(e.vap_failed))[:5]))
+            how = "; ".join(notes)
+            admitted.append(_entry(e, how=how))
+            mine, state = _pod_admitted(e, w) if e.psa_violation else ([], "")
+            if not e.name and e.resource == "pods" and e.psa_violation:
+                unplaced.add(e.ns)
+            for ref in mine:
+                who = e.what if e.name else f"a pod {e.user} created in {e.ns} before it had a name"
+                dst = f"running:{who} was admitted at {e.at} and {how}"
+                add(ref, ("RC-1",), "can", dst, where, state)
         touched = {} if inside or e.verb not in _WRITES else _touches(e, w)
         reached = None if inside or e.refused else _reached(e)
         if reached:
@@ -854,6 +974,11 @@ def judge(
         "enteredWithheld": max(0, len(entered) - MAX_LISTED),
         "unmatched": sorted(unmatched)[:MAX_LISTED],
         "refused": refused,
+        "admitted": admitted[:MAX_LISTED],
+        "admittedWithheld": max(0, len(admitted) - MAX_LISTED),
+        # Pods admitted with a violation, an exemption or a failed policy before they had a name, in a namespace the
+        # review read: no workload can be named, so they change no verdict, and are said to exist.
+        "admittedUnplaced": sorted(unplaced)[:MAX_LISTED],
         "kubelet": kubelet[:MAX_LISTED],
         "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
