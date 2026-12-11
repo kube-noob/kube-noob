@@ -2956,7 +2956,8 @@ def build_parser() -> argparse.ArgumentParser:
         "closes only when the input shows it closed or rests on an assumption the --profile accepts. RC-5: no "
         "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
-        "proven, 5 undetermined or contradicted, 4 the profile was refused. The report names, per workload, the "
+        "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (more than 1000 documents, a "
+        "manifest that cannot be read). The report names, per workload, the "
         "field to change for each path out and what to supply or accept for each undetermined one.",
     )
     pct.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
@@ -2997,8 +2998,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="CloudTrail records (the trail's own files, a JSON array, or one record per line): each time a reviewed "
         "workload's ServiceAccount exchanged its token for an AWS role (IRSA, ROSA with STS, EKS Pod Identity) puts "
-        "that role on its RC-8, whatever the manifests show. Needs --cloud-cluster. A trail with no exchange "
-        "improves nothing",
+        "that role on its RC-8, whatever the manifests show. Without --cloud-cluster no exchange can be attributed "
+        "and the report is undetermined. A trail with no exchange improves nothing",
     )
     pct.add_argument(
         "--cloud-cluster",
@@ -3019,8 +3020,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--collected-at",
         default=None,
         metavar="TIME",
-        help="when the manifests were collected (2026-12-08T10:00:00Z): audit events before it are already in them. "
-        "Without it every event counts",
+        help="when the manifests were collected (2026-12-08T10:00:00Z): a change to an object before it is already in "
+        "them; a command run in a pod, a call to a kubelet and a minted token count whenever they happened, as no "
+        "manifest shows them. Without it every event counts",
     )
 
     prc = posub.add_parser(

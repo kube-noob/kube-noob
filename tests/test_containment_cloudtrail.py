@@ -395,7 +395,7 @@ def test_every_spelling_of_this_cluster_attributes_its_exchange(record: Doc, nam
 
 def test_a_short_name_never_matches_an_issuer_that_merely_ends_in_it() -> None:
     record = _irsa(provider="arn:aws:iam::123456789012:oidc-provider/evil.example.com/id/prod")
-    report = _run(_trail(record), clusters=("prod",))
+    report = _run(_trail(record), clusters=("prod", ISSUER))
     assert report["verdict"] == "contained" and report["cloud"]["otherClusters"] == 1
 
 
@@ -501,3 +501,24 @@ def test_a_record_with_a_key_given_twice_is_unread_not_its_last_copy() -> None:
     text = json.dumps(_irsa())[:-1] + ', "eventSource": "s3.amazonaws.com"}'
     report = _run(text)
     assert report["verdict"] == "undetermined" and report["cloud"]["unread"] == 1 and report["cloud"]["other"] == 0
+
+
+# -- G502: a cluster named one way cannot rule out a record that names it the other ------------------------------------
+
+
+def test_a_cluster_named_by_name_cannot_rule_out_an_irsa_exchange_named_by_its_issuer() -> None:
+    report = _run(_trail(_irsa()), clusters=("prod",))
+    assert report["verdict"] == "undetermined"
+    assert report["cloud"]["otherClusters"] == 0
+    assert any("name the cluster both ways" in r for r in report["cloud"]["reasons"])
+
+
+def test_a_cluster_named_by_issuer_cannot_rule_out_a_pod_identity_exchange_named_by_name() -> None:
+    report = _run(_trail(_pod_identity(cluster="staging")), clusters=(ISSUER,))
+    assert report["verdict"] == "undetermined" and report["cloud"]["otherClusters"] == 0
+
+
+def test_the_negative_control_named_both_ways_another_clusters_exchanges_change_nothing() -> None:
+    other = _irsa(provider="arn:aws:iam::123456789012:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/FFFF")
+    report = _run(_trail(other, _pod_identity(cluster="staging")), clusters=("prod", ISSUER))
+    assert report["verdict"] == "contained" and report["cloud"]["otherClusters"] == 2
