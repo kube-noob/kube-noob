@@ -275,9 +275,28 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
         if a.ns not in reviewed:
             out_of_scope += 1
         wire = tripwires.parse_rule(a.rule) if a.sensor == "falco" else None
-        if wire is not None and wire[1] in refs and tripwires.names_pod(wire[1], a.ns, a.pod):
+        # The pod must be the workload's by the same longest-name rule every alert is placed by: `web`'s rule also
+        # matches `web-node`'s pods when Falco fires every matching rule, or `web-node` compiled none (rt11 F1).
+        if (
+            wire is not None
+            and wire[1] in refs
+            and tripwires.names_pod(wire[1], a.ns, a.pod)
+            and wire[1] in w.of_pod(a.ns, a.pod)
+        ):
             guard, ref = wire
             refuted.append({"guard": guard, "workload": ref, "pod": f"{a.ns}/{a.pod}", "at": a.at})
+            if guard == tripwires.NODE:
+                # A module loaded or an escape hatch opened for writing, and it succeeded: the pod reached its node.
+                source = Source("export", sensors.digest, f"falco tripwire {a.at or '(no time)'}")
+                edge = Edge(
+                    f"workload:{ref}",
+                    f"node:escape from pod {a.pod} observed at {a.at or 'an unknown time'} (kube-noob tripwire)",
+                    "reaches",
+                    "holds",
+                    source,
+                    sensor_module.BASIS,
+                )
+                merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[0].append(edge)
             if guard == "cni-enforces-networkpolicy":
                 # The tripwire saw the connection the policy should have stopped: a path out that was used.
                 source = Source("export", sensors.digest, f"falco tripwire {a.at or '(no time)'}")
@@ -457,6 +476,11 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         out.append(f"  and {more} more alerts; --format json lists the first 50")
     for f in sensed.get("flows", [])[:10]:
         out.append(f"  connection out: pod '{flat(f['pod'])}' reached {flat(f['to'])} at {flat(f['at'])} (Hubble)")
+    for r in sensed.get("refuted", [])[:10]:
+        out.append(
+            f"  tripwire fired: '{flat(r['guard'])}' for '{flat(r['workload'])}' in pod '{flat(r['pod'])}' "
+            f"at {flat(r['at'])}"
+        )
     if sensed["unmatched"]:
         out.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in sensed["unmatched"][:10]))
     if sensed.get("outOfScope"):

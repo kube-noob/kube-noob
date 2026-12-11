@@ -35,6 +35,37 @@ PREFIX = "kube-noob tripwire: "
 CNI = "cni-enforces-networkpolicy"
 ADMISSION = "admission-sets-restricted-defaults"
 NO_TOKEN = "no-token"  # noqa: S105 - the name of a guard, not a credential
+#: Guards on the verdict's own claim that nothing in the pod reaches its node (RC-1), compiled for every workload the
+#: verdict did not find open whatever the profile accepts (G497). NODE fires only on a kernel module that the kernel
+#: LOADED: it checks CAP_SYS_MODULE against the node's own user namespace, so nothing a contained pod can arrange makes
+#: it succeed, and its alert is a path out that was used. KERNEL fires on what a contained pod should not manage either
+#: but that a legitimate one sometimes can, or that only looks like it from a path: a mount or setns inside its own
+#: user namespace, an unprivileged BPF program, a write to a file whose name is an escape hatch's (`fd.name` ignores a
+#: chroot, and any file may be called `release_agent`), a host credential file an image happens to ship. Its alert
+#: leaves the verdict undetermined (rt11 F2).
+NODE = "no-way-to-the-node"
+KERNEL = "no-namespace-mount-or-bpf"
+#: Guards that are facts of the spec or claims of the verdict, not assumptions a profile accepts.
+SPEC_GUARDS = frozenset({NO_TOKEN, NODE, KERNEL})
+#: Files a write to which runs code on the node: the cgroup v1 release agent, the core dump pipe, the module loader,
+#: hotplug and poweroff helper paths, a binfmt_misc handler, and the SysRq trigger.
+ESCAPE_WRITES = (
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/kernel/modprobe",
+    "/proc/sys/kernel/hotplug",
+    "/proc/sys/kernel/poweroff_cmd",
+    "/proc/sys/fs/binfmt_misc/register",
+    "/proc/sysrq-trigger",
+    "/sys/kernel/uevent_helper",
+)
+#: The node's own credentials: the kubelet's client certificate and kubeconfig, and a control-plane node's.
+HOST_CREDENTIAL_DIRS = ("/var/lib/kubelet/pki/", "/etc/kubernetes/pki/")
+HOST_CREDENTIAL_FILES = (
+    "/var/lib/kubelet/kubeconfig",
+    "/etc/kubernetes/kubelet.conf",
+    "/etc/kubernetes/admin.conf",
+    "/etc/kubernetes/super-admin.conf",
+)
 _NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
 METADATA = ("169.254.169.254", "fd00:ec2::254", "100.100.100.200")
 TOKEN_DIRS = ("/var/run/secrets/kubernetes.io/serviceaccount/", "/run/secrets/kubernetes.io/serviceaccount/")
@@ -43,7 +74,9 @@ HEADER = (
     "# An unfired tripwire proves nothing: it is one more place an assumption could fail and be seen.\n"
     "# Each rule warns and never blocks. When one fires, give Falco's JSON output to\n"
     "# `kube-noob posture contain --sensor-events FILE` to read it back to the workload and the assumption.\n"
-    "# Validate with `falco --validate FILE` before deploying.\n"
+    "# Validate with `falco --validate FILE` before deploying. Load this file before falco_rules.yaml, or set\n"
+    "# `rule_matching: all`: with Falco's default `first`, one of its own rules that matches the same event fires\n"
+    "# instead and the alert is not read back as this tripwire.\n"
 )
 
 #: The accepted assumptions no syscall rule can refute, and why: each is read somewhere else.
@@ -62,16 +95,32 @@ def _quote(text: str) -> str:
     return json.dumps(text)
 
 
-def _pod_match(kind: str, ns: str, name: str) -> str:
+def _pod_match(kind: str, ns: str, name: str, longer: tuple[tuple[str, str], ...] = ()) -> str:
+    """The pods of one workload: a controller's pods share its name and a dash, and so do those of any workload whose
+    name begins with it and a dash (`web` and `web-node`), which are excluded by name (rt11 F1)."""
     pod = f"k8s.pod.name = {_quote(name)}" if kind == "Pod" else f"k8s.pod.name startswith {_quote(name + '-')}"
-    return f"k8s.ns.name = {_quote(ns)} and {pod}"
+    others = "".join(
+        f" and not k8s.pod.name = {_quote(o)}" if k == "Pod" else f" and not k8s.pod.name startswith {_quote(o + '-')}"
+        for k, o in longer
+    )
+    return f"k8s.ns.name = {_quote(ns)} and {pod}{others}"
 
 
-def _rules_for(kind: str, ns: str, name: str) -> dict[str, tuple[str, str]]:
+#: The container runtime's own processes join a container's namespaces for every exec and exec probe (runc 1.4 does
+#: so from inside the container's cgroup): a setns by one of them is not the pod's (rt11 F3).
+RUNTIME = 'not (proc.name startswith "runc" or proc.name = "crun")'
+
+
+def _rules_for(kind: str, ns: str, name: str, longer: tuple[tuple[str, str], ...] = ()) -> dict[str, tuple[str, str]]:
     """guard -> (condition, what it sees)."""
-    where = _pod_match(kind, ns, name)
+    where = _pod_match(kind, ns, name, longer)
     metadata = ", ".join(_quote(ip) for ip in METADATA)
     token = " or ".join(f"fd.name startswith {_quote(d)}" for d in TOKEN_DIRS)
+    hatches = ", ".join(_quote(f) for f in ESCAPE_WRITES)
+    creds = " or ".join(
+        [f"fd.name startswith {_quote(d)}" for d in HOST_CREDENTIAL_DIRS]
+        + [f"fd.name in ({', '.join(_quote(f) for f in HOST_CREDENTIAL_FILES)})"]
+    )
     return {
         # Data returned from the endpoint, not a connect: a non-blocking connect returns EINPROGRESS before a policy
         # that works drops the packet, so a connect event cannot tell an attempt from a connection (rt9 F1).
@@ -90,6 +139,23 @@ def _rules_for(kind: str, ns: str, name: str) -> dict[str, tuple[str, str]]:
             f"evt.type in (open, openat, openat2) and evt.is_open_read = true and fd.num >= 0 and ({token}) "
             f"and {where}",
             "a read of a ServiceAccount token in a pod whose spec turns the token mount off",
+        ),
+        # Success only (evt.rawres, fd.num): a refused attempt is what the containment is for, not its failure.
+        NODE: (
+            f"evt.type in (init_module, finit_module) and evt.dir = < and evt.rawres = 0 and container.id != host "
+            f"and {where}",
+            "a kernel module the kernel loaded from inside the pod",
+        ),
+        KERNEL: (
+            "((evt.type in (setns, mount, bpf) and evt.dir = < and evt.rawres >= 0 and "
+            f"{RUNTIME}) or "
+            "(evt.type in (open, openat, openat2, creat, open_by_handle_at) and fd.num >= 0 and "
+            "(evt.type = creat or evt.is_open_write = true) and "
+            f'(fd.name endswith "/release_agent" or fd.name in ({hatches}))) or '
+            f"(evt.type in (open, openat, openat2) and evt.is_open_read = true and fd.num >= 0 and ({creds}))) "
+            f"and container.id != host and {where}",
+            "a namespace joined, a filesystem mounted or a BPF call that succeeded, a write opened on a file named "
+            "like one that runs code on the node, or the node's own credentials read, from inside the pod",
         ),
     }
 
@@ -113,12 +179,13 @@ def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
         guards = [a for a in sorted(prof.accepted) if a in (CNI, ADMISSION)]
         if site.spec.get("automountServiceAccountToken") is False and not _mounts_a_token(site.spec):
             guards.append(NO_TOKEN)
-        if not guards:
-            continue
+        guards += [NODE, KERNEL]
 
         def skip(reason: str, guards: list[str] = guards, ref: str = ref) -> None:
             for g in guards:
-                not_compiled.append({"assumption": g if g != NO_TOKEN else "", "workload": ref, "reason": reason})
+                not_compiled.append(
+                    {"assumption": "" if g in SPEC_GUARDS else g, "guard": g, "workload": ref, "reason": reason}
+                )
 
         if verdicts.get(ref) == "not-contained":
             skip("already not contained: the ledger's cuts are the work, not a tripwire")
@@ -130,20 +197,31 @@ def compile_documents(docs: list[Any], prof: profile.Profile) -> dict[str, Any]:
             for g in guards:
                 not_compiled.append(
                     {
-                        "assumption": g if g != NO_TOKEN else "",
+                        "assumption": "" if g in SPEC_GUARDS else g,
+                        "guard": g,
                         "workload": ref,
                         "reason": "its namespace or name is not a plain Kubernetes name, so kube-noob will not "
                         "write it into a rule",
                     }
                 )
             continue
-        rules = _rules_for(kind, ns, name)
+        # Every workload in the input (compiled or not) whose pods this rule's pod match would also take in.
+        longer = tuple(
+            sorted(
+                {
+                    (str(o.obj.get("kind")), ap._name(o.obj))
+                    for o in sites
+                    if ap._ns(o.obj) == ns and ap._name(o.obj).startswith(f"{name}-") and _NAME.match(ap._name(o.obj))
+                }
+            )
+        )
+        rules = _rules_for(kind, ns, name, longer)
         for g in guards:
             condition, sees = rules[g]
             compiled.append(
                 {
                     "workload": ref,
-                    "assumption": g if g != NO_TOKEN else "",
+                    "assumption": "" if g in SPEC_GUARDS else g,
                     "guards": g,
                     "rule": f"{PREFIX}{g}: {ref}",
                     "sees": sees,
@@ -199,7 +277,7 @@ def names_pod(workload: str, ns: str, pod: str) -> bool:
     return bool(shape and re.fullmatch(re.escape(name) + shape, pod))
 
 
-GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN})
+GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN, NODE, KERNEL})
 
 
 def render(doc: dict[str, Any]) -> str:

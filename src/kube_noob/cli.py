@@ -2937,8 +2937,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compile the containment verdict's assumptions into Falco rules your own Falco runs (read-only)",
         description="For every workload the containment verdict did not find open, one Falco rule per accepted "
         "assumption a syscall in the pod can refute (the CNI enforcing NetworkPolicy, admission setting restricted "
-        "defaults) and per pod whose token mount is off; every other accepted assumption is named with the reason "
-        "it compiles to nothing. Rules warn and never block. When one fires, give Falco's JSON output to "
+        "defaults) and per pod whose token mount is off, and two that guard the verdict's own claim that nothing in "
+        "the pod reaches its node: a kernel module loaded or a write to a host escape hatch (release_agent, "
+        "core_pattern) that succeeded, and a setns, mount or BPF call that succeeded or a read of the node's own "
+        "credentials. Every other accepted assumption is named with the reason it compiles to nothing. "
+        "Rules warn and never block. When one fires, give Falco's JSON output to "
         "`posture contain --sensor-events`. An unfired tripwire proves nothing. Prints the rules file (YAML), or the "
         "plan with --format json. Exit 0.",
     )
