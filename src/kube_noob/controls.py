@@ -914,16 +914,20 @@ def _runtime_controls() -> list[Control]:
             (
                 "a Tetragon kprobe on a module hook cilium/tetragon's own policies use (do_init_module, "
                 "find_module_sections, security_kernel_read_file and security_kernel_load_data for a module, "
-                "security_kernel_module_request, free_module): a module whose init ran holds RC-7; any other "
-                "module step, or one the policy stopped, leaves RC-7 undetermined",
-                "a kprobe on bpf_check: a program type that reads the node's kernel (kprobe, tracepoint, perf event, "
-                "raw tracepoint, tracing, struct_ops, LSM) holds RC-7; any other, a BPF map or a perf event leaves it "
+                "security_kernel_module_request, free_module): a module whose init ran holds RC-7, whatever action "
+                "the policy took; a return below zero, any other module step, or an id that cannot be read leaves RC-7 "
                 "undetermined",
-                "a kprobe on a socket hook whose socket is AF_PACKET, SOCK_RAW or SOCK_PACKET: RC-4 undetermined",
+                "a kprobe on bpf_check: a program type that reads the node's kernel (kprobe, tracepoint, perf event, "
+                "raw tracepoint, tracing, struct_ops, LSM) holds RC-7; any other, one that cannot be read, a BPF map "
+                "or a perf event leaves it undetermined",
+                "a kprobe on a socket hook whose socket is AF_PACKET or AF_XDP, or SOCK_RAW or SOCK_PACKET in an IP "
+                "family, and stock Falco 'Packet socket created in container': RC-4 undetermined",
                 "stock Falco 'Linux Kernel Module Injection Detected' (holds RC-7 only on a result of SUCCESS) and "
                 "'BPF Program Not Profiled' (RC-7 undetermined), at any priority",
-                "a kprobe on any other hook stays an alert on RC-1 and its hook is named as unrecognised; a "
-                "primitive in a process with no pod and no container is the node's own, noted and named",
+                "a kprobe or LSM hook not read for a primitive, a tracepoint, uprobe or USDT event, and a known "
+                "hook whose argument cannot be read stay alerts and are named",
+                "a primitive in a process with no pod and no container field is never placed and never a pass: it "
+                "leaves the report undetermined, and is named",
             ),
             "kube-noob posture contain -f k8s/ --sensor-events tetragon.json",
             ("T1547.006", "T1611", "T1040"),

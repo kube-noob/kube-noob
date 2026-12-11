@@ -805,7 +805,13 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     kernel = sensed.get("kernel") or {}
     for key, label, field in (
         ("unrecognisedHooks", "kprobe hooks not read for a primitive (each still an alert on RC-1)", "hook"),
-        ("hostPrimitives", "kernel or socket primitives in the node's own processes, noted and not placed", "what"),
+        (
+            "hostPrimitives",
+            "kernel or socket primitives in a process on the node itself, not placed (undetermined)",
+            "what",
+        ),
+        ("unreadArguments", "known hooks whose arguments could not be read", "what"),
+        ("unreadEventKinds", "TracingPolicy event kinds read for no primitive (each still an alert on RC-1)", "kind"),
     ):
         listed = kernel.get(key) or []
         if listed:
