@@ -47,6 +47,53 @@ MAX_LISTED = 50
 #: Falco priorities that are alerts, highest first (falco.yaml `priority`); Notice and below are what a pod does.
 FALCO_ALERTS = ("emergency", "alert", "critical", "error", "warning")
 FALCO_QUIET = frozenset({"notice", "informational", "info", "debug"})
+#: Stock Falco rules that ship at Notice or Info and still describe an attacker's step inside a pod (G508). Falco's own
+#: rules file puts "Terminal shell in container" and a reverse shell at NOTICE, so a reader that drops every Notice
+#: read a stock alert about a shell in a reviewed pod as `contained` (Fable lead round 4, FP-1). Each is read by its
+#: name, whatever priority the operator left it at, onto the objective it bears on. Names as written in
+#: https://github.com/falcosecurity/rules/blob/main/rules/falco_rules.yaml (stable: shell, reverse shell, packet socket,
+#: API server, untrusted shell) and rules/falco-incubating_rules.yaml (the rest), compared case-folded.
+#: Left out on purpose: "Change thread namespace" (runc calls setns on every exec).
+STOCK_RULES: dict[str, str] = {
+    "terminal shell in container": "RC-1",
+    "run shell untrusted": "RC-1",
+    "redirect stdout/stdin to network connection in container": "RC-1",
+    "launch ingress remote file copy tools in container": "RC-1",
+    "launch remote file copy tools in container": "RC-1",
+    "change namespace privileges via unshare": "RC-1",
+    "set setuid or setgid bit": "RC-1",
+    "potential local privilege escalation via environment variables misuse": "RC-1",
+    "launch privileged container": "RC-1",
+    "launch excessively capable container": "RC-1",
+    "packet socket created in container": "RC-4",
+    "contact k8s api server from container": "RC-4",
+    "contact ec2 instance metadata service from container": "RC-4",
+    "contact cloud metadata service from container": "RC-4",
+    "launch suspicious network tool in container": "RC-4",
+    # rt18 M4: stable "PTRACE anti-debug attempt" and "Disallowed SSH Connection Non Standard Port" (an outbound
+    # tunnel), incubating "Exfiltrating Artifacts via Kubernetes Control Plane" (`kubectl cp`), sandbox
+    # (rules/falco-sandbox_rules.yaml) "Basic Interactive Reconnaissance" and "Launch Sensitive Mount Container".
+    "ptrace anti-debug attempt": "RC-1",
+    "disallowed ssh connection non standard port": "RC-4",
+    "exfiltrating artifacts via kubernetes control plane": "RC-1",
+    "basic interactive reconnaissance": "RC-1",
+    "launch sensitive mount container": "RC-1",
+}
+
+
+def stock(rule: str) -> str | None:
+    """The objective a stock Falco rule bears on, by its name; None for any other rule. Compatibility forms and
+    invisible characters are folded first, so a stock name with a zero-width character or a compatibility form in it is
+    still that name (rt18 L3). A lookalike letter from another script is not folded; the rule is then named in
+    `notedRules`."""
+    import unicodedata
+
+    from kube_noob.sanitize import visible
+
+    folded = visible(unicodedata.normalize("NFKC", rule), mark=False)
+    return STOCK_RULES.get(" ".join(folded.split()).casefold())
+
+
 #: Tetragon events a TracingPolicy produces: each is a detection the operator wrote.
 TETRAGON_DETECTIONS = ("process_kprobe", "process_tracepoint", "process_uprobe", "process_usdt", "process_lsm")
 TETRAGON_QUIET = frozenset({"process_exec", "process_exit", "process_loader"})
@@ -119,6 +166,13 @@ class _Other:
     """A Falco alert from a source other than syscalls (k8saudit, a cloud plugin)."""
 
 
+class _Quiet:
+    """A Falco event below Warning from a rule that is not a stock rule read by name: noted, and named (G508)."""
+
+    def __init__(self, rule: str) -> None:
+        self.rule = rule
+
+
 class _Lost:
     """A sensor's own record that it dropped events."""
 
@@ -135,6 +189,10 @@ class Alert:
     pod: str
     at: str
     node: str
+    #: The objective it takes away: RC-1 (something ran in the pod), RC-4 for a stock rule about the network (G508).
+    objective: str = "RC-1"
+    #: Read by its name as a stock rule, whatever its priority (G508).
+    stock: bool = False
 
 
 @dataclass
@@ -143,6 +201,8 @@ class SensorLog:
     flows: list[Flow] = field(default_factory=list)
     lost: list[str] = field(default_factory=list)
     noted: int = 0
+    #: The Falco rules counted as noted, by name: a quiet rule is named, never only counted (G508).
+    noted_rules: dict[str, int] = field(default_factory=dict)
     other_sources: int = 0
     unread: int = 0
     lines: int = 0
@@ -191,8 +251,8 @@ def _drops(fields: dict[str, Any]) -> int:
     return lost
 
 
-def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | bool | None:
-    """An alert, a loss, None for a quiet event, False when this is not a Falco event."""
+def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | _Quiet | bool | None:
+    """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
     fields = body.get("output_fields")
     if not isinstance(rule, str) or not isinstance(priority, str) or not isinstance(fields, dict):
@@ -204,11 +264,18 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | bool | None:
             _Lost(f"falco on {host}: {dropped} event(s), {_text(body.get('time')) or 'no time'}") if dropped else None
         )
     level = priority.strip().lower()
-    if level in FALCO_QUIET:
-        return None
-    if level not in FALCO_ALERTS:
+    if level not in FALCO_ALERTS and level not in FALCO_QUIET:
         return False  # a priority Falco does not have is not read as a quiet one
-    if _text(body.get("source")).lower() not in SYSCALL_SOURCES:
+    syscall = _text(body.get("source")).lower() in SYSCALL_SOURCES
+    objective = stock(rule) if syscall else None
+    # Some stock rules carry no container condition upstream ("Run shell untrusted", "Set Setuid or Setgid bit"): one
+    # that Falco places on the host itself is a host process, not an unplaced pod's (rt18 M3). Above Notice, Falco's
+    # own priority, it is read as before.
+    if level in FALCO_QUIET and _text(fields.get("container.id")) == "host":
+        objective = None
+    if level in FALCO_QUIET and objective is None:
+        return _Quiet(rule.strip())
+    if not syscall:
         return _Other()
     return Alert(
         "falco",
@@ -218,6 +285,8 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | bool | None:
         _k8s(fields.get("k8s.pod.name")),
         _text(body.get("time")),
         _text(body.get("hostname")),
+        objective or "RC-1",
+        objective is not None,
     )
 
 
@@ -437,7 +506,7 @@ def read(lines: Iterable[str]) -> SensorLog:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Flow | _Lost | _Other | bool | None = False
+        found: Alert | Flow | _Lost | _Other | _Quiet | bool | None = False
         if body is None:
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
@@ -464,13 +533,16 @@ def read(lines: Iterable[str]) -> SensorLog:
             log.lost.append(found.where)
         elif isinstance(found, _Other):
             log.other_sources += 1
+        elif isinstance(found, _Quiet):
+            log.noted += 1
+            log.noted_rules[found.rule] = log.noted_rules.get(found.rule, 0) + 1
         else:
             log.noted += 1
     log.digest = digest.hexdigest()
     return log
 
 
-def entry(a: Alert) -> dict[str, str]:
+def entry(a: Alert) -> dict[str, Any]:
     return {
         "sensor": a.sensor,
         "rule": a.rule,
@@ -478,6 +550,8 @@ def entry(a: Alert) -> dict[str, str]:
         "pod": f"{a.ns}/{a.pod}" if a.pod else "",
         "at": a.at,
         "node": a.node,
+        "objective": a.objective,
+        "stock": a.stock,
     }
 
 
@@ -488,6 +562,10 @@ def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict
         "alerts": alerts[:MAX_LISTED],
         "alertsWithheld": max(0, len(alerts) - MAX_LISTED),
         "noted": log.noted,
+        "notedRules": [
+            {"rule": r, "count": n} for r, n in sorted(log.noted_rules.items(), key=lambda kv: (-kv[1], kv[0]))
+        ][:MAX_LISTED],
+        "notedRulesWithheld": max(0, len(log.noted_rules) - MAX_LISTED),
         "unread": log.unread,
         "unmatched": sorted(set(unmatched))[:MAX_LISTED],
         "lost": log.lost[:MAX_LISTED],

@@ -28,8 +28,8 @@ def _scan(w: runtime._Workloads, ns: str, pod: str) -> list[str]:
         return exact
     owners = [(ref, ap._name(s.obj)) for ref, s in here if s.obj.get("kind") != "Pod"]
     fits = [(ref, name) for ref, name in owners if name and pod.startswith(f"{name}-"[:58])]
-    longest = max((len(name) for _, name in fits), default=0)
-    return [ref for ref, name in fits if len(name) == longest]
+    longest = max((len(f"{name}-"[:58]) for _, name in fits), default=0)  # rt18 M2: ranked by what the pod carries
+    return [ref for ref, name in fits if len(f"{name}-"[:58]) == longest]
 
 
 def test_the_index_places_every_pod_where_the_scan_did() -> None:
