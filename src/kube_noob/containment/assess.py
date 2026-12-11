@@ -23,6 +23,7 @@ from typing import Any
 
 from kube_noob import attack_paths as ap
 from kube_noob.containment import admission, identity, inpod, network, peers, runtime
+from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
 from kube_noob.containment.sensors import SensorLog
@@ -125,6 +126,8 @@ def assess_documents(
     input_digest: str,
     log: runtime.Log | None = None,
     sensors: SensorLog | None = None,
+    cloud: CloudLog | None = None,
+    clusters: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away."""
@@ -185,6 +188,9 @@ def assess_documents(
     sensed: dict[str, Any] | None = None
     if sensors is not None:
         sensed = _sensed(sensors, named, merged)
+    clouded: dict[str, Any] | None = None
+    if cloud is not None:
+        clouded = _clouded(cloud, list(clusters), named, merged)
     # A pod's own verdict first, then the pods beside it: one that can act on a pod that is not contained is not.
     alone = {
         ref: decide([ObjectiveResult(o, tuple(e), tuple(u)) for o, (e, u) in objs.items()], accepted=prof.closes).state
@@ -225,6 +231,8 @@ def assess_documents(
     states = [w["verdict"] for w in workloads]
     if not workloads or refused or not_read or (ran is not None and ran["reasons"]) or (sensed and sensed["reasons"]):
         states.append("undetermined")
+    if clouded and clouded["reasons"]:
+        states.append("undetermined")
     state = worst(states)
     return {
         "schema": SCHEMA,
@@ -242,6 +250,7 @@ def assess_documents(
         "input": {"refused": refused[:LEDGER_CAP], "notRead": not_read[:LEDGER_CAP], "workloads": len(workloads)},
         "runtime": ran,
         "sensors": sensed,
+        "cloud": clouded,
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
         "workloads": workloads,
     }
@@ -318,8 +327,62 @@ def _sensed(sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, 
     return out
 
 
+def _clouded(
+    cloud_log: CloudLog, clusters: list[str], named: list[tuple[str, Any]], merged: dict[str, Any]
+) -> dict[str, Any]:
+    """Each exchange of this cluster's account for a cloud role is RC-8 on every reviewed workload that runs as the
+    account: it held that role, whatever the manifests show. Undetermined, not holds: what the role reaches is in the
+    cloud's IAM, as for an annotation. G496."""
+    from kube_noob.containment import cloud
+    from kube_noob.containment.model import Edge, Source
+
+    w = runtime._Workloads(named)
+    used, nameless, unknown, others = cloud.split(cloud_log, clusters)
+    unmatched: list[str] = []
+    out_of_scope = 0
+    added: set[tuple[str, str]] = set()
+    landed: list[str] = []
+    for x in used:
+        refs = w.by_account.get((x.ns, x.sa), [])
+        if not refs:
+            if x.ns in w.namespaces:
+                unmatched.append(f"{x.ns}/{x.sa}")
+                landed.append("no reviewed workload runs as this account")
+            else:
+                out_of_scope += 1
+                landed.append("in a namespace this review did not read")
+            continue
+        landed.append("on " + ", ".join(sorted(refs)[:5]) + (", ..." if len(refs) > 5 else ""))
+        role = x.role or "(role not recorded)"
+        dst = f"cloud:AWS IAM role {role} assumed ({x.how}, CloudTrail) via serviceaccount:{x.ns}/{x.sa}"
+        for ref in refs:
+            if (ref, dst) in added:
+                continue
+            added.add((ref, dst))
+            source = Source("export", cloud_log.digest, f"CloudTrail {x.how} exchange {x.at or '(no time)'}")
+            edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, cloud.BASIS)
+            merged.setdefault(ref, {}).setdefault("RC-8", ([], []))[0].append(edge)
+    return cloud.section(
+        cloud_log,
+        clusters,
+        used=used,
+        landed=landed,
+        nameless=nameless,
+        unknown=unknown,
+        others=others,
+        unmatched=unmatched,
+        out_of_scope=out_of_scope,
+    )
+
+
 def assess_text(
-    text: str, prof: Profile, *, log: runtime.Log | None = None, sensors: SensorLog | None = None
+    text: str,
+    prof: Profile,
+    *,
+    log: runtime.Log | None = None,
+    sensors: SensorLog | None = None,
+    cloud: CloudLog | None = None,
+    clusters: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -327,7 +390,9 @@ def assess_text(
     docs = load_documents(text)
     ap.refuse_if_no_objects(docs)
     digest = hashlib.sha256(text.encode()).hexdigest()
-    return assess_documents([d.data for d in docs], prof, input_digest=digest, log=log, sensors=sensors)
+    return assess_documents(
+        [d.data for d in docs], prof, input_digest=digest, log=log, sensors=sensors, cloud=cloud, clusters=clusters
+    )
 
 
 def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
@@ -406,6 +471,44 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     return out
 
 
+def _cloud_lines(clouded: dict[str, Any] | None) -> list[str]:
+    from kube_noob.blast_radius import flat
+
+    if not clouded:
+        return []
+    named = ", ".join(f"'{flat(c)}'" for c in clouded["clusters"]) or "no cluster named"
+    held = len(clouded["exchanges"]) + clouded["exchangesWithheld"]
+    out = [
+        f"cloud: {clouded['records']} record(s) for {named}, {held} "
+        f"token exchange(s) for this cluster's accounts; {clouded['note']}"
+    ]
+    out += [f"cloud: {reason}" for reason in clouded["reasons"]]
+    for x in clouded["exchanges"][:10]:
+        out.append(
+            f"  role held: account '{flat(x['account'])}' assumed {flat(x['role'])} ({flat(x['how'])}) "
+            f"at {flat(x['at'])} from {flat(x['from']) or 'an address not recorded'}; {flat(x['lands'])}"
+        )
+    more = max(0, len(clouded["exchanges"]) - 10) + int(clouded["exchangesWithheld"])
+    if more:
+        out.append(f"  and {more} more exchanges; --format json lists the first 50")
+    if clouded["unmatched"]:
+        out.append(
+            "  accounts no reviewed workload runs as, that held a role: "
+            + ", ".join(f"'{flat(a)}'" for a in clouded["unmatched"][:10])
+        )
+    if clouded["refused"]:
+        out.append(f"  {clouded['refused']} exchange(s) the cloud refused: they held nothing")
+    if clouded["otherClusters"]:
+        out.append(
+            f"  {clouded['otherClusters']} exchange(s) for other clusters, which change no verdict here; check that "
+            "--cloud-cluster is not one of them: "
+            + ", ".join(f"'{flat(c)}'" for c in clouded["otherClusterNames"][:10])
+        )
+    if clouded["outOfScope"]:
+        out.append(f"  {clouded['outOfScope']} exchange(s) in namespaces this review did not read")
+    return out
+
+
 def render_text(report: dict[str, Any]) -> list[str]:
     """The report as lines: the verdict, what was not evaluated, then each workload that is not contained."""
     from kube_noob.blast_radius import flat
@@ -424,6 +527,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
         lines.append(f"input: {len(inp['refused'])} object(s) refused, {len(inp['notRead'])} not read")
     lines += _runtime_lines(report["runtime"])
     lines += _sensor_lines(report.get("sensors"))
+    lines += _cloud_lines(report.get("cloud"))
     for w in report["workloads"]:
         lines.append("")
         objectives = ", ".join(f"{k} {v}" for k, v in w["objectives"].items())

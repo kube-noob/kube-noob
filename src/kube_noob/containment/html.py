@@ -447,6 +447,72 @@ def _sensors(sensed: object) -> tuple[str, bool]:
     )
 
 
+def _cloud(clouded: object) -> tuple[str, bool]:
+    """The cloud roles the trail shows this cluster's accounts held, and whether that section was readable (G496)."""
+    if clouded is None:
+        return "", True
+    if not isinstance(clouded, dict) or any(k not in clouded for k in ("exchanges", "reasons", "note")):
+        return (
+            '<section class="runtime"><h2>Cloud roles the accounts held</h2><p class="unreadable">The cloud section '
+            "of this report is unreadable; read the JSON report.</p></section>",
+            False,
+        )
+    exchanges = _items(clouded.get("exchanges"))
+    # A part of the section that is not the shape it should be is an unreadable section, not an empty one (rt10 F5).
+    readable = all(isinstance(clouded.get(k), list) for k in ("exchanges", "reasons", "unmatched", "clusters")) and all(
+        isinstance(x, dict) for x in clouded.get("exchanges") or []
+    )
+    if exchanges is None:
+        rows = '<li class="unreadable">unreadable; read the JSON report</li>'
+    else:
+        rows = "".join(
+            f"<li><b>{_t(x.get('account'), 200)}</b> assumed <code>{_t(x.get('role'), 300)}</code> "
+            f"({_t(x.get('how'), 40)}) from {_t(x.get('from'), 80) or 'an address not recorded'} "
+            f"<time>{_t(x.get('at'), 60)}</time>; {_t(x.get('lands'), 300)}</li>"
+            if isinstance(x, dict)
+            else '<li class="unreadable">an unreadable entry</li>'
+            for x in exchanges
+        )
+    more = _more(clouded.get("exchangesWithheld"))
+    reasons = _list(clouded.get("reasons"))
+    blind = (
+        f'<div class="blind"><h3>Why these records leave the report undetermined</h3><ul>{reasons}</ul></div>'
+        if reasons
+        else ""
+    )
+    body = f"<h3>Roles held</h3><ul>{rows}{more}</ul>" if rows or more else "<p>No exchange for this cluster.</p>"
+    unmatched = _items(clouded.get("unmatched")) or []
+    if unmatched:
+        body += f"<h3>Accounts no reviewed workload runs as, that held a role</h3><ul>{_list(unmatched, 300)}</ul>"
+    refused, others = _count(clouded.get("refused")), _count(clouded.get("otherClusters"))
+    if refused:
+        body += f"<p>{refused} exchanges the cloud refused: they held nothing.</p>"
+    if others:
+        named_others = ", ".join(f"<code>{_t(c, 200)}</code>" for c in _items(clouded.get("otherClusterNames")) or [])
+        body += (
+            f"<p>{others} exchanges were for other clusters, and change no verdict here. Check that this cluster is "
+            f"not one of them: {named_others}.</p>"
+        )
+    scope, other = _count(clouded.get("outOfScope")), _count(clouded.get("other"))
+    if scope:
+        body += (
+            f"<p>{scope} exchanges are by accounts in namespaces this review did not read, and change no verdict "
+            "here.</p>"
+        )
+    if other:
+        body += f"<p>{other} other records were read: they are not an account taking a role.</p>"
+    if not readable:
+        body += '<p class="unreadable">Part of the cloud section is unreadable; read the JSON report.</p>'
+    clusters = _items(clouded.get("clusters")) or []
+    named = ", ".join(f"<code>{_t(c, 200)}</code>" for c in clusters) or "no cluster named"
+    lead = f"{_t(clouded.get('records'), 12)} CloudTrail records read, for {named}."
+    return (
+        f'<section class="runtime"><h2>Cloud roles the accounts held</h2><p class="lead">{lead}</p>{blind}{body}'
+        f'<p class="caveat">{_t(clouded.get("note"))}.</p></section>',
+        readable,
+    )
+
+
 def _profile(prof: object) -> str:
     if not isinstance(prof, dict):
         return '<p class="unreadable">The profile this verdict rests on is unreadable; read the JSON report.</p>'
@@ -482,7 +548,8 @@ def render_html(report: dict[str, Any]) -> str:
     dropped = (len(raw) - len(workloads)) if isinstance(raw, list) else (0 if raw is None else 1)
     ran_html, ran_ok = _runtime(report.get("runtime"))
     sensed_html, sensed_ok = _sensors(report.get("sensors"))
-    ran_ok = ran_ok and sensed_ok
+    cloud_html, cloud_ok = _cloud(report.get("cloud"))
+    ran_ok = ran_ok and sensed_ok and cloud_ok
     verdict = report.get("verdict")
     stated = _state(verdict)
     drawn = [_drawn(w)[0] for w in workloads]
@@ -542,7 +609,7 @@ def render_html(report: dict[str, Any]) -> str:
         f"<main>{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
-        f"{ran_html}{sensed_html}"
+        f"{ran_html}{sensed_html}{cloud_html}"
         f'<section class="profile"><h2>What this verdict rests on</h2>{_profile(report.get("profile"))}'
         '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
         f"Input digest <code>{_t(report.get('inputDigest'), 80)}</code>, report schema "

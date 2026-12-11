@@ -316,6 +316,10 @@ ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
         "drops a byte-order mark at the start of a sensor line before it is parsed as JSON; an input normaliser that "
         "shows nothing (rt8 F6)"
     ),
+    ("src/kube_noob/containment/cloud.py", 'text.removeprefix("\\ufeff")'): (
+        "drops a byte-order mark at the start of a CloudTrail file given as text (the MCP tool's input) before it is "
+        "parsed as JSON; an input normaliser that shows nothing (G496)"
+    ),
     ("src/kube_noob/hook.py", "path.isprintable"): (
         "refuses a kube-noob path with a non-printing character for the settings entry; it cleans and shows nothing"
     ),

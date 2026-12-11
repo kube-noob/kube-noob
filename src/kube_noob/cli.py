@@ -2984,6 +2984,24 @@ def build_parser() -> argparse.ArgumentParser:
         "names no pod, or a line that is not one, leaves the report undetermined. A sensor's silence improves nothing",
     )
     pct.add_argument(
+        "--cloud-events",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="CloudTrail records (the trail's own files, a JSON array, or one record per line): each time a reviewed "
+        "workload's ServiceAccount exchanged its token for an AWS role (IRSA, ROSA with STS, EKS Pod Identity) puts "
+        "that role on its RC-8, whatever the manifests show. Needs --cloud-cluster. A trail with no exchange "
+        "improves nothing",
+    )
+    pct.add_argument(
+        "--cloud-cluster",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="this cluster as CloudTrail names it: the EKS cluster name or ARN (Pod Identity), or its OIDC issuer or "
+        "issuer id (IRSA, ROSA); repeat for several. Exchanges for any other cluster change nothing",
+    )
+    pct.add_argument(
         "--audit-policy",
         default=None,
         metavar="FILE",
@@ -5180,10 +5198,32 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
                 files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")) for f in a.sensor_events
             ]
             sensed = sensors.read(itertools.chain.from_iterable(opened))
+    if a.cloud_cluster and not a.cloud_events:
+        raise ConfigError("--cloud-cluster names this cluster for --cloud-events; give the records too")
+    clouded = None
+    if a.cloud_events:
+        from kube_noob.containment import cloud
+
+        for f in a.cloud_events:
+            if not Path(f).is_file():
+                raise ConfigError(f"--cloud-events names one file of CloudTrail records: {f}")
+        # Each file is read whole: CloudTrail writes one JSON object per file (gzip'd), not one per line.
+        logs = []
+        for f in a.cloud_events:
+            try:
+                logs.append(cloud.read_bytes(Path(f).read_bytes()))
+            except ValueError as exc:
+                raise ConfigError(f"--cloud-events {f}: {exc}") from exc
+        clouded = cloud.merge(logs)
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
         report = assess.assess_text(
-            "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file), prof, log=log, sensors=sensed
+            "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file),
+            prof,
+            log=log,
+            sensors=sensed,
+            cloud=clouded,
+            clusters=tuple(a.cloud_cluster),
         )
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
