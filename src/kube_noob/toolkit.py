@@ -1792,6 +1792,11 @@ class Toolkit:
     def rules(self, _: EmptyIn) -> dict[str, Any]:
         return {"rules": list_rules()}
 
+    def controls(self, _: EmptyIn) -> dict[str, Any]:
+        from kube_noob.controls import catalogue
+
+        return catalogue()
+
     # -- debugging -------------------------------------------------------------------------------------------
     def diagnose(self, p: DiagnoseIn) -> dict[str, Any]:
         """Playbooks, reported issues and policy denials for the text. An Alertmanager payload is read alert by alert
@@ -3425,6 +3430,20 @@ class Toolkit:
                     open_world=True,
                 ),
             ]
+        if _has_module("kube_noob.controls"):  # not in the Claude plugin: it reads the containment and image modules
+            s.append(
+                ToolSpec(
+                    "list_controls",
+                    "List security controls",
+                    "The catalogue of every security control and check kube-noob runs (schema kube-noob/controls v1): "
+                    "per control, the attack classes it addresses, what it assesses (image, spec, cluster export, "
+                    "runtime evidence), what it checks, a command that runs it, MITRE ATT&CK techniques, and for a "
+                    "containment objective the assumptions it closes under and the evidence that can take its verdict "
+                    "away. Reads nothing.",
+                    EmptyIn,
+                    self.controls,
+                )
+            )
         if _has_module("kube_noob.containment.assess"):  # not in the Claude plugin: it names credential variables
             s.append(
                 ToolSpec(

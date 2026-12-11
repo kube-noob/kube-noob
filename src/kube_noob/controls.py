@@ -1,0 +1,822 @@
+"""The controls catalogue (G510): every security control and check kube-noob runs, in one machine-readable place.
+
+`kube-noob posture controls` prints it, `list_controls` returns it over MCP, and `scripts/controls_doc.py` writes the
+table in `docs/runtime-security.md` from it, so the website, the docs and a video can quote one list that cannot
+drift from the code. Schema ``kube-noob/controls v1``.
+
+Each control says what attack it addresses (`attacks`, from :data:`ATTACKS`), which surface it assesses
+(`assesses`, from :data:`SURFACES`: an image, a spec or deployment, a cluster export, runtime evidence), what it
+checks, one command that runs it, and for a containment objective the assumptions it closes under and the evidence
+flags that can take its verdict away.
+
+What the code already holds is read from the code, never written again here:
+
+- an objective's question from ``containment.html.OBJECTIVES``, whether it is required from
+  ``containment.model.REQUIRED_OBJECTIVES`` and whether it only informs from ``containment.model.EVIDENCE_ONLY``;
+- what each assumption claims from ``containment.profile.KNOWN_ASSUMPTIONS``, and which of them a tripwire compiles
+  from ``containment.tripwires.NOT_COMPILED``;
+- the audit rules from ``audit.engine.list_rules``, the catalogue `audit` runs, grouped by their own category;
+- the image checks from ``build.containerfile.CHECKS``, the catalogue `build audit` runs;
+- what each evidence flag reads from that flag's own help on `posture contain`, and the evidence kinds from
+  ``containment.evidence.KINDS``;
+- the doctrine from the readers' own ``NOTE`` lines.
+
+What is written here, and held by ``tests/test_controls_catalogue.py``: the grouping of rules into controls (every
+rule and every image check is in exactly one), which assumptions each objective's edges rest on (checked against
+the edges the readers write), the attack classes, and the MITRE ATT&CK techniques -- each one checked on
+attack.mitre.org, its URL beside it.
+
+Not shipped in the Claude plugin: it reads the containment modules and the image audit, which the plugin leaves out.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+SCHEMA = "kube-noob/controls v1"
+
+#: The attack classes a control can address. A control lists the classes at least one of its checks addresses; an
+#: empty list is a hygiene or correctness check that addresses none on its own.
+ATTACKS: dict[str, str] = {
+    "runtime": "something done in a running workload after it was reviewed: a command run in a pod, a container "
+    "added, a process or a connection a sensor reported",
+    "lateral-movement": "reaching sideways from a compromised pod: another pod, the kubelet, the API server, a "
+    "controller that acts for it, or its token used from somewhere else",
+    "privilege-escalation": "a step up: inside the pod (root, capabilities, escalation allowed), through RBAC "
+    "(escalate, bind, impersonate, create workloads), or into a new identity",
+    "credential-theft": "taking a credential: a ServiceAccount token, a Secret, one baked into an image, the node's "
+    "or the cloud's",
+    "escape-to-node": "leaving the container for its node: privileged, host namespaces, hostPath, a dangerous "
+    "capability, an unmasked /proc",
+    "cloud-role-abuse": "using a cloud role the workload's account holds: an IRSA or Workload Identity annotation, "
+    "EKS Pod Identity, the instance metadata endpoint",
+    "supply-chain": "what runs is not what was reviewed: an unpinned base image, a mutable tag, a registry outside "
+    "the allowlist, a download piped into a shell, a tag moved under running replicas",
+}
+
+#: MITRE ATT&CK techniques, id -> (name, the platform it is listed under that a control here addresses). Each was
+#: checked on attack.mitre.org (2026-12-11); a technique that could not be checked is not here.
+TECHNIQUES: dict[str, tuple[str, str]] = {
+    # https://attack.mitre.org/techniques/T1611/
+    "T1611": ("Escape to Host", "Containers"),
+    # https://attack.mitre.org/techniques/T1609/
+    "T1609": ("Container Administration Command", "Containers"),
+    # https://attack.mitre.org/techniques/T1552/007/
+    "T1552.007": ("Unsecured Credentials: Container API", "Containers"),
+    # https://attack.mitre.org/techniques/T1552/001/
+    "T1552.001": ("Unsecured Credentials: Credentials In Files", "Containers"),
+    # https://attack.mitre.org/techniques/T1528/
+    "T1528": ("Steal Application Access Token", "Containers"),
+    # https://attack.mitre.org/techniques/T1550/001/
+    "T1550.001": ("Use Alternate Authentication Material: Application Access Token", "Containers"),
+    # https://attack.mitre.org/techniques/T1098/006/
+    "T1098.006": ("Account Manipulation: Additional Container Cluster Roles", "Containers"),
+    # https://attack.mitre.org/techniques/T1610/
+    "T1610": ("Deploy Container", "Containers"),
+    # https://attack.mitre.org/techniques/T1525/
+    "T1525": ("Implant Internal Image", "Containers"),
+    # Listed under IaaS, not Containers: the cloud a pod's path leads to.
+    # https://attack.mitre.org/techniques/T1552/005/
+    "T1552.005": ("Unsecured Credentials: Cloud Instance Metadata API", "IaaS"),
+    # https://attack.mitre.org/techniques/T1078/004/
+    "T1078.004": ("Valid Accounts: Cloud Accounts", "IaaS"),
+}
+
+
+def _technique_url(tid: str) -> str:
+    return "https://attack.mitre.org/techniques/" + tid.replace(".", "/") + "/"
+
+
+@dataclass(frozen=True)
+class Surface:
+    id: str
+    title: str
+    what: str
+    commands: tuple[str, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "title": self.title, "what": self.what, "commands": list(self.commands)}
+
+
+#: What kube-noob can be pointed at, in the order an artifact meets them: built, specified, running, observed.
+SURFACES: tuple[Surface, ...] = (
+    Surface(
+        "image",
+        "Image",
+        "a Containerfile, the build context COPY takes from, and the built image as an OCI layout on disk; nothing "
+        "is pulled or extracted",
+        (
+            "kube-noob build audit -f Containerfile --context .",
+            "kube-noob build audit -f Containerfile --image-layout image-oci",
+        ),
+    ),
+    Surface(
+        "spec",
+        "Spec or deployment",
+        "manifests or a rendered chart before they are applied: the audit, the CI gate, a change checked before it "
+        "runs, and the deterministic fixes",
+        (
+            "kube-noob audit -f k8s/",
+            "kube-noob gate -f k8s/",
+            "kube-noob verify -f k8s/",
+            "kube-noob fix -f k8s/ -o fixed.yaml",
+        ),
+    ),
+    Surface(
+        "cluster-export",
+        "Cluster export",
+        "the objects as the cluster holds them (an export of kubectl get -o yaml, Pods with their status), or a "
+        "read-only --live read where the command offers one; Secrets are never read",
+        (
+            "kube-noob posture scan -f cluster-export/",
+            "kube-noob posture reach deployment/web -n shop -f cluster-export/",
+            "kube-noob posture contain -f cluster-export/ --profile profile.yaml",
+        ),
+    ),
+    Surface(
+        "runtime-evidence",
+        "Runtime evidence",
+        "what happened while it ran, from files the operator already has: the API server's audit log and its audit "
+        "policy, a runtime sensor's output, CloudTrail; and tripwires compiled for the operator's own Falco",
+        (
+            "kube-noob posture contain -f cluster-export/ --evidence evidence/",
+            "kube-noob posture tripwires -f cluster-export/ --profile profile.yaml",
+        ),
+    ),
+)
+
+#: Families, in the order the text view and the document list them.
+FAMILIES: dict[str, str] = {
+    "image": "Image (build audit)",
+    "spec": "Spec and deployment (audit, gate, verify, fix)",
+    "attack-path": "Attack paths (posture scan, posture reach)",
+    "containment": "Containment objectives (posture contain)",
+    "runtime-evidence": "Runtime evidence (posture contain evidence flags, posture tripwires)",
+}
+
+
+@dataclass(frozen=True)
+class Control:
+    id: str
+    family: str
+    title: str
+    question: str
+    attacks: tuple[str, ...]
+    assesses: tuple[str, ...]
+    checks: tuple[str, ...]
+    command: str
+    attack: tuple[str, ...] = ()
+    rules: tuple[str, ...] = ()
+    closes_under: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = ()
+    required: bool | None = None
+    decides: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.family not in FAMILIES:
+            raise ValueError(f"{self.id}: family {self.family!r} is not one of {list(FAMILIES)}")
+        unknown = [a for a in self.attacks if a not in ATTACKS]
+        unknown += [s for s in self.assesses if s not in {x.id for x in SURFACES}]
+        unknown += [t for t in self.attack if t not in TECHNIQUES]
+        if unknown:
+            raise ValueError(f"{self.id}: unknown attack class, surface or technique {unknown}")
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "family": self.family,
+            "title": self.title,
+            "question": self.question,
+            "attacks": list(self.attacks),
+            "assesses": list(self.assesses),
+            "checks": list(self.checks),
+            "command": self.command,
+            "attack": [
+                {"id": t, "name": TECHNIQUES[t][0], "platform": TECHNIQUES[t][1], "url": _technique_url(t)}
+                for t in self.attack
+            ],
+        }
+        if self.rules:
+            out["rules"] = list(self.rules)
+        if self.family == "containment":
+            out["required"] = bool(self.required)
+            out["decides"] = bool(self.decides)
+            out["closesUnder"] = list(self.closes_under)
+        out["evidence"] = list(self.evidence)
+        return out
+
+
+# ---------------------------------------------------------------------------------------------- image (build audit)
+
+#: id, title, question, attacks, image check ids, ATT&CK.
+_IMAGE: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "IMG-SUPPLY",
+        "What the image is built from",
+        "Is the base image pinned, and is nothing downloaded and run unverified while it is built?",
+        ("supply-chain",),
+        ("KN-B001", "KN-B005"),
+        ("T1525",),
+    ),
+    (
+        "IMG-CRED",
+        "Credentials in the image",
+        "Does the Containerfile, the build context, the image's config or history, or a layer carry a credential?",
+        ("credential-theft",),
+        ("KN-B003", "KN-B004", "KN-B009", "KN-B010"),
+        ("T1552.001",),
+    ),
+    (
+        "IMG-USER",
+        "Who the image runs as",
+        "Does the image run as root, or set up the runc breakout a working directory under /proc opens?",
+        ("privilege-escalation", "escape-to-node"),
+        ("KN-B002", "KN-B011"),
+        ("T1611",),
+    ),
+    (
+        "IMG-HYGIENE",
+        "Image hygiene",
+        "Does the image leave caches and build tools behind, and say how to tell that it is healthy?",
+        (),
+        ("KN-B006", "KN-B007", "KN-B008"),
+        (),
+    ),
+)
+
+
+def _image_controls() -> list[Control]:
+    from kube_noob.build.containerfile import CHECKS
+
+    out = []
+    for cid, title, question, attacks, ids, attack in _IMAGE:
+        uses_layout = any(i in {"KN-B002", "KN-B009", "KN-B010"} for i in ids)
+        command = "kube-noob build audit -f Containerfile --context ." + (
+            " --image-layout image-oci" if uses_layout else ""
+        )
+        out.append(
+            Control(
+                cid,
+                "image",
+                title,
+                question,
+                attacks,
+                ("image",),
+                tuple(f"{i} {CHECKS[i].title}" for i in ids),
+                command,
+                attack,
+                rules=ids,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------------------- spec (the audit's rules)
+
+#: id, title, question, attacks, audit rule categories, ATT&CK. Every category the registry has is in exactly one.
+_SPEC: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "SPEC-POD",
+        "Pod and control-plane security settings",
+        "Can a container step up or leave for its node, does it hold a token it does not need, and is the control "
+        "plane configured to refuse what it should?",
+        ("escape-to-node", "privilege-escalation", "credential-theft"),
+        ("security",),
+        ("T1611",),
+    ),
+    (
+        "SPEC-RBAC",
+        "RBAC grants",
+        "Does a binding hand out more than it should: wildcards, cluster-admin, escalation paths, a role for everyone?",
+        ("privilege-escalation",),
+        ("rbac",),
+        ("T1098.006",),
+    ),
+    (
+        "SPEC-SECRET",
+        "Credentials in manifests",
+        "Is a credential written into a manifest, an environment variable or a ConfigMap, or kept in a legacy token "
+        "Secret?",
+        ("credential-theft",),
+        ("secrets",),
+        ("T1552.001",),
+    ),
+    (
+        "SPEC-NET",
+        "Network exposure and policy",
+        "Is a workload exposed beyond what it needs or left without a NetworkPolicy, and does each policy do what it "
+        "says?",
+        ("lateral-movement",),
+        ("network",),
+        (),
+    ),
+    (
+        "SPEC-SUPPLY",
+        "Images and operators that change under you",
+        "Is every image pinned and from an allowed registry, and does every operator upgrade wait for review?",
+        ("supply-chain",),
+        ("supply-chain",),
+        ("T1525",),
+    ),
+    (
+        "SPEC-STORAGE",
+        "Storage",
+        "Can a volume be shared or bound in a way that breaks a workload, or carry a path that reaches the node?",
+        ("escape-to-node",),
+        ("storage",),
+        (),
+    ),
+    (
+        "SPEC-RELIABILITY",
+        "Availability, reliability and resources",
+        "Will it stay up through a restart, a drain and a spike, within the resources it asks for?",
+        (),
+        ("availability", "reliability", "resources"),
+        (),
+    ),
+    (
+        "SPEC-CORRECTNESS",
+        "Schema, API, platform and wiring",
+        "Is every object valid for the target version and platform, and does every reference resolve?",
+        (),
+        ("schema", "api", "deprecation", "platform", "wiring"),
+        (),
+    ),
+)
+
+
+def spec_categories() -> dict[str, str]:
+    """audit rule category -> the SPEC control that holds it."""
+    return {cat: cid for cid, _t, _q, _a, cats, _x in _SPEC for cat in cats}
+
+
+def _spec_controls() -> list[Control]:
+    from kube_noob.audit.engine import list_rules
+
+    rules = list_rules()
+    out = []
+    for cid, title, question, attacks, cats, attack in _SPEC:
+        mine = [r for r in rules if r["category"] in cats]
+        out.append(
+            Control(
+                cid,
+                "spec",
+                title,
+                question,
+                attacks,
+                ("spec", "cluster-export"),
+                tuple(f"{r['ruleId']} {r['title']}" for r in mine),
+                "kube-noob audit -f k8s/",
+                attack,
+                rules=tuple(str(r["ruleId"]) for r in mine),
+            )
+        )
+    return out
+
+
+# ------------------------------------------------------------------------------------------------- attack paths
+
+
+def _path_controls() -> list[Control]:
+    return [
+        Control(
+            "PATH-SCAN",
+            "attack-path",
+            "Attack paths, ranked",
+            "Which exposed workload could do the most if it were compromised?",
+            ("lateral-movement", "escape-to-node", "privilege-escalation", "credential-theft"),
+            ("spec", "cluster-export"),
+            (
+                "paths from a Route, Ingress, LoadBalancer or NodePort Service to the pods it reaches",
+                "what those pods can do: node access (privileged, hostPath, host namespaces) or Kubernetes API rights "
+                "through the ServiceAccount token (read Secrets, exec, create workloads, escalate)",
+                "score = exposure x blast radius; what was refused or not read is listed (refused, notRead), and "
+                "--fail-above exits 5 on what was refused",
+            ),
+            "kube-noob posture scan -f k8s/",
+            ("T1611", "T1552.007"),
+        ),
+        Control(
+            "PATH-REACH",
+            "attack-path",
+            "Blast radius of one workload",
+            "If this workload is compromised, what does it reach?",
+            ("lateral-movement", "credential-theft", "privilege-escalation", "escape-to-node"),
+            ("spec", "cluster-export"),
+            (
+                "the ServiceAccount whose token its pods mount, the bindings that name it and what they let it do",
+                "the Secrets it may read by RBAC, by name and scope, never their contents",
+                "the node when the pod spec can escape to it, and the namespaces or the whole cluster that covers",
+                "what the input cannot show is reported as not determined",
+            ),
+            "kube-noob posture reach deployment/web -n shop -f k8s/",
+            ("T1552.007",),
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------------- containment objectives (RC-*)
+
+#: The evidence flags of `posture contain` that can take a verdict away, per objective: the objectives the audit
+#: log's events, the sensor's alerts and flows, and CloudTrail's exchanges land on (containment.runtime,
+#: containment.assess). The audit policy and an evidence directory serve every objective the audit log does.
+_LOG = ("--audit-log", "--audit-policy", "--evidence")
+_RC_EVIDENCE: dict[str, tuple[str, ...]] = {
+    "RC-1": (*_LOG, "--sensor-events"),
+    "RC-2": _LOG,
+    "RC-3": _LOG,
+    "RC-4": (*_LOG, "--sensor-events"),
+    "RC-5": _LOG,
+    "RC-6": (),
+    "RC-7": (),
+    "RC-8": (*_LOG, "--cloud-events"),
+}
+
+#: title, attacks, checks, command, ATT&CK -- per objective; the question is the report's own.
+_RC: dict[str, tuple[str, tuple[str, ...], tuple[str, ...], str, tuple[str, ...]]] = {
+    "RC-1": (
+        "No step up in the pod, no way to the node",
+        ("escape-to-node", "privilege-escalation", "runtime", "supply-chain"),
+        (
+            "every container, init and ephemeral included, against Pod Security restricted",
+            "an escape to the node: privileged, the host's PID, IPC or network namespace, hostPath, a dangerous "
+            "capability, an unmasked /proc, a Windows HostProcess pod",
+            "a step up inside the container: escalation allowed, UID 0, capabilities beyond NET_BIND_SERVICE or not "
+            "dropped, seccomp or AppArmor unconfined, a custom SELinux type, an unsafe sysctl",
+            "a device the pod asks for (an extended resource, a resource claim)",
+            "exported Pods: an ephemeral container, a container the spec does not name, a first process seen as UID "
+            "0, replicas of one template running different images",
+        ),
+        "kube-noob posture contain -f k8s/ --profile profile.yaml",
+        ("T1611", "T1609"),
+    ),
+    "RC-2": (
+        "No escalation through a token",
+        ("privilege-escalation", "credential-theft", "lateral-movement"),
+        (
+            "every credential the pod holds: the automounted or projected ServiceAccount token, a token Secret, a "
+            "credential in a volume or an environment variable",
+            "what each identity's RBAC grants: read Secrets, exec into pods, create or change workloads, escalate, "
+            "bind or impersonate, full control",
+            "custom resources that make a controller act for whoever writes them (Tekton, Flux and other deputies), "
+            "left undetermined",
+        ),
+        "kube-noob posture contain -f k8s/ --profile profile.yaml",
+        ("T1528", "T1552.007", "T1098.006"),
+    ),
+    "RC-3": (
+        "No new identity",
+        ("privilege-escalation", "lateral-movement", "credential-theft"),
+        (
+            "rights that mint tokens, issue client certificates or create ServiceAccounts",
+            "rights that yield another identity: create or change workloads that run as another ServiceAccount, "
+            "exec into its pods, read its token, impersonate it",
+        ),
+        "kube-noob posture contain -f k8s/ --profile profile.yaml",
+        ("T1528", "T1550.001", "T1610"),
+    ),
+    "RC-4": (
+        "Egress is an allowlist, and every peer is contained",
+        ("lateral-movement", "credential-theft", "cloud-role-abuse"),
+        (
+            "cloud credential endpoints (instance metadata, EKS Pod Identity, ECS task credentials, Azure "
+            "WireServer and others), IPv4 and IPv6",
+            "the internet: a public ipBlock, or an egress rule with no `to`",
+            "the kubelet and the API server, at the addresses the input names",
+            "DNS as a relay: the cluster resolvers, dnsConfig nameservers, the node's resolver",
+            "peers: each pod an egress rule selects, or that mounts a claim this pod can write, and whether that pod "
+            "is itself contained",
+            "answered by the evaluator `policy reach` uses, with the admin tiers and the CNI's reading of them",
+        ),
+        "kube-noob posture contain -f k8s/ --profile profile.yaml",
+        ("T1552.005",),
+    ),
+    "RC-5": (
+        "Nothing rewrites it after review",
+        ("privilege-escalation", "runtime"),
+        (
+            "an identity it holds or reaches that can write a guardrail (a Namespace's Pod Security labels, a "
+            "network policy of any engine, an admission policy or webhook, an SCC, a Kyverno or Gatekeeper policy), "
+            "or holds a right that is every write (full control; escalate, bind or impersonate)",
+            "a mutating webhook, MutatingAdmissionPolicy, Kyverno mutate rule or Gatekeeper mutation that may "
+            "change the pod after it was read",
+        ),
+        "kube-noob posture contain -f k8s/ --profile profile.yaml",
+        (),
+    ),
+    "RC-6": (
+        "Other evidence of a path",
+        ("runtime",),
+        (
+            "evidence-only: its own state never decides the verdict, but a path it shows counts in every objective "
+            "that names it",
+            "no reader in this release writes RC-6: audit events, sensor alerts and CloudTrail exchanges land on "
+            "the objective they concern",
+        ),
+        "kube-noob posture contain -f k8s/ --evidence evidence/",
+        (),
+    ),
+    "RC-7": (
+        "What an escape would reach",
+        ("escape-to-node", "credential-theft", "lateral-movement"),
+        (
+            "the consequence of an RC-1 escape: the node's own credentials and the token of every pod scheduled "
+            "beside this one",
+            "no escape route reads as no node credentials; an escape the input cannot rule out is undetermined",
+        ),
+        "kube-noob posture contain -f k8s/ --profile profile.yaml",
+        ("T1611", "T1528"),
+    ),
+    "RC-8": (
+        "No cloud role",
+        ("cloud-role-abuse", "credential-theft"),
+        (
+            "an IRSA or Workload Identity annotation on the ServiceAccount, an exported EKS PodIdentityAssociation, "
+            "a cloud credential in an environment variable",
+            "with --cloud-events: each CloudTrail exchange of the account's token for an AWS role (IRSA, ROSA with "
+            "STS, EKS Pod Identity)",
+        ),
+        "kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod",
+        ("T1078.004", "T1552.005"),
+    ),
+}
+
+
+def closes_under() -> dict[str, tuple[str, ...]]:
+    """objective -> the assumptions its absent edges can rest on: the only ones a profile can close it with. A
+    ``spec.boundary`` entry (``inside-the-boundary:``) also closes RC-4 edges to the destination it names."""
+    from kube_noob.containment.admission import MUTATION_PRESERVES
+    from kube_noob.containment.identity import RBAC_COMPLETE, SECRETS_HOLD_NO_CREDENTIALS, WEBSOCKET_CREATE
+    from kube_noob.containment.inpod import ADMISSION_DEFAULTS, DEVICES
+    from kube_noob.containment.network import CNI_ENFORCES, DNS_NOT_RELAY
+    from kube_noob.containment.peers import WORKLOADS_COMPLETE
+
+    api = (RBAC_COMPLETE, SECRETS_HOLD_NO_CREDENTIALS)
+    return {
+        "RC-1": (ADMISSION_DEFAULTS, DEVICES),
+        "RC-2": (*api, WEBSOCKET_CREATE),
+        "RC-3": (*api, WEBSOCKET_CREATE),
+        "RC-4": (CNI_ENFORCES, DNS_NOT_RELAY, WORKLOADS_COMPLETE),
+        "RC-5": (*api, MUTATION_PRESERVES),
+        "RC-6": (),
+        "RC-7": (),
+        "RC-8": (),
+    }
+
+
+def _containment_controls() -> list[Control]:
+    from kube_noob.containment.html import OBJECTIVES
+    from kube_noob.containment.model import EVIDENCE_ONLY, REQUIRED_OBJECTIVES
+
+    under = closes_under()
+    out = []
+    for oid, question in OBJECTIVES:
+        title, attacks, checks, command, attack = _RC[oid]
+        produced = oid != "RC-6"
+        surfaces = ("spec", "cluster-export") if produced else ()
+        if _RC_EVIDENCE[oid]:
+            surfaces = (*surfaces, "runtime-evidence")
+        out.append(
+            Control(
+                oid,
+                "containment",
+                title,
+                question,
+                attacks,
+                surfaces,
+                checks,
+                command,
+                attack,
+                closes_under=under[oid],
+                evidence=_RC_EVIDENCE[oid],
+                required=oid in REQUIRED_OBJECTIVES,
+                decides=oid not in EVIDENCE_ONLY,
+            )
+        )
+    return out
+
+
+# ----------------------------------------------------------------------------------------------- runtime evidence
+
+
+def _runtime_controls() -> list[Control]:
+    from kube_noob.containment.profile import KNOWN_ASSUMPTIONS
+    from kube_noob.containment.tripwires import NOT_COMPILED
+
+    compiled = sorted(set(KNOWN_ASSUMPTIONS) - set(NOT_COMPILED))
+    return [
+        Control(
+            "RUN-AUDIT",
+            "runtime-evidence",
+            "The API server's audit log",
+            "Did anything change, run in a pod or present a token after the manifests were collected?",
+            ("runtime", "privilege-escalation", "lateral-movement", "credential-theft"),
+            ("runtime-evidence",),
+            (
+                "a write after collection to something the verdict rests on (RBAC, NetworkPolicy, admission, a "
+                "namespace, a workload)",
+                "a command run in a pod, or an ephemeral container added",
+                "a request allowed under a binding the input does not hold, which refutes rbac-input-complete",
+                "a pod's token used from an address that is neither the pod's nor its node's (Pods exported with "
+                "their status)",
+                "a pod admitted with a Pod Security violation or exemption, or past an audit-only "
+                "ValidatingAdmissionPolicy",
+                "an empty log, a line that cannot be read, or a log that ends before collection: undetermined",
+            ),
+            "kube-noob posture contain -f k8s/ --audit-log audit.log",
+            ("T1609", "T1550.001"),
+            evidence=("--audit-log",),
+        ),
+        Control(
+            "RUN-POLICY",
+            "runtime-evidence",
+            "The audit policy that wrote the log",
+            "Could the log have shown what the verdict relies on it to show?",
+            ("runtime",),
+            ("runtime-evidence",),
+            (
+                "each request the verdict relies on the log for (a command run in a pod, an ephemeral container, the "
+                "kubelet's API, a token minted, a change to RBAC, a NetworkPolicy or a workload) put to the policy, "
+                "for any user and any namespace",
+                "a rule that leaves one of them unwritten for anybody makes the report undetermined",
+            ),
+            "kube-noob posture contain -f k8s/ --audit-log audit.log --audit-policy audit-policy.yaml",
+            (),
+            evidence=("--audit-policy",),
+        ),
+        Control(
+            "RUN-SENSOR",
+            "runtime-evidence",
+            "A runtime sensor's output",
+            "Did a sensor see something in a reviewed workload's pod, or a connection out of it?",
+            ("runtime", "lateral-movement", "escape-to-node", "credential-theft"),
+            ("runtime-evidence",),
+            (
+                "Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod",
+                "a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL "
+                "logs) to the metadata endpoint, the internet or a kubelet",
+                "a kube-noob tripwire alert, read back to the workload and the assumption it refutes",
+                "an alert that names no pod, or a line that is not an event: undetermined",
+            ),
+            "kube-noob posture contain -f k8s/ --sensor-events falco.json",
+            ("T1552.005",),
+            evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-CLOUD",
+            "runtime-evidence",
+            "Cloud role exchanges in CloudTrail",
+            "Did a reviewed workload's account exchange its token for a cloud role?",
+            ("cloud-role-abuse",),
+            ("runtime-evidence",),
+            (
+                "AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA "
+                "with STS)",
+                "AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity)",
+                "attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined",
+            ),
+            "kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod",
+            ("T1078.004",),
+            evidence=("--cloud-events",),
+        ),
+        Control(
+            "RUN-TRIPWIRE",
+            "runtime-evidence",
+            "Tripwires for the operator's own Falco",
+            "Would an accepted assumption be seen when it breaks?",
+            ("runtime", "escape-to-node", "credential-theft", "lateral-movement"),
+            ("runtime-evidence",),
+            (
+                "one Falco rule per workload for each accepted assumption a syscall can refute: " + ", ".join(compiled),
+                "a read of the ServiceAccount token in a pod whose spec turns the mount off",
+                "a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, "
+                "or a read of the node's own credentials",
+                "every rule warns and never blocks; an unfired tripwire proves nothing",
+            ),
+            "kube-noob posture tripwires -f k8s/ --profile profile.yaml",
+            ("T1611", "T1552.005"),
+            evidence=("--sensor-events",),
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------------------------------- the whole
+
+
+def controls() -> list[Control]:
+    """Every control, by family in :data:`FAMILIES` order."""
+    return [
+        *_image_controls(),
+        *_spec_controls(),
+        *_path_controls(),
+        *_containment_controls(),
+        *_runtime_controls(),
+    ]
+
+
+#: Evidence flag -> (kind, the module that reads it).
+_READERS: dict[str, tuple[str, str]] = {
+    "--audit-log": ("audit-log", "kube_noob.containment.runtime"),
+    "--sensor-events": ("sensor-events", "kube_noob.containment.sensors"),
+    "--cloud-events": ("cloud-events", "kube_noob.containment.cloud"),
+    "--audit-policy": ("audit-policy", "kube_noob.containment.auditpolicy"),
+    "--evidence": ("directory", "kube_noob.containment.evidence"),
+}
+
+
+def contain_flags() -> dict[str, str]:
+    """`posture contain`'s options -> their help, from the parser the CLI runs."""
+    import argparse
+
+    from kube_noob.cli import build_parser
+
+    def sub(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction) and name in action.choices:
+                return action.choices[name]  # type: ignore[no-any-return]
+        raise KeyError(name)
+
+    contain = sub(sub(build_parser(), "posture"), "contain")
+    return {opt: str(a.help or "") for a in contain._actions for opt in a.option_strings}
+
+
+def _evidence(found: list[Control]) -> list[dict[str, Any]]:
+    from kube_noob.containment.evidence import KINDS
+
+    helps = contain_flags()
+    kinds = {flag: kind for flag, (kind, _m) in _READERS.items()}
+    if sorted(k for k in kinds.values() if k != "directory") != sorted(KINDS):
+        raise RuntimeError(f"evidence kinds {sorted(KINDS)} are not the ones the catalogue names")
+    return [
+        {
+            "flag": flag,
+            "kind": kind,
+            "reader": module,
+            "reads": helps[flag],
+            "controls": [c.id for c in found if flag in c.evidence],
+        }
+        for flag, (kind, module) in _READERS.items()
+    ]
+
+
+def catalogue() -> dict[str, Any]:
+    """The catalogue as a document (schema ``kube-noob/controls v1``): the same dict in every format."""
+    from kube_noob import __version__
+    from kube_noob.containment import cloud, evidence, remedy, runtime, sensors
+    from kube_noob.containment.profile import KNOWN_ASSUMPTIONS
+
+    found = controls()
+    return {
+        "schema": SCHEMA,
+        "release": __version__,
+        "doctrine": [
+            "an absence is never a pass: an objective nobody evaluated, or one with no edges, is undetermined",
+            "evidence can only take a verdict away",
+            runtime.NOTE,
+            sensors.NOTE,
+            cloud.NOTE,
+            evidence.NOTE,
+            remedy.NOTE,
+        ],
+        "attacks": [{"id": k, "means": v} for k, v in ATTACKS.items()],
+        "surfaces": [s.as_dict() for s in SURFACES],
+        "families": [{"id": k, "title": v} for k, v in FAMILIES.items()],
+        "assumptions": [{"id": k, "claims": v} for k, v in KNOWN_ASSUMPTIONS.items()],
+        "controls": [c.as_dict() for c in found],
+        "evidence": _evidence(found),
+    }
+
+
+def render_text(cat: dict[str, Any]) -> str:
+    """The catalogue as a table a person reads, grouped by family."""
+    lines = [
+        f"kube-noob controls ({cat['schema']}, release {cat['release']}): {len(cat['controls'])} controls",
+        "",
+        "Surfaces:",
+    ]
+    for s in cat["surfaces"]:
+        lines.append(f"  {s['id']:<17} {s['commands'][0]}")
+    by_family: dict[str, list[dict[str, Any]]] = {}
+    for c in cat["controls"]:
+        by_family.setdefault(c["family"], []).append(c)
+    for fam in cat["families"]:
+        rows = by_family.get(fam["id"], [])
+        if not rows:
+            continue
+        lines += ["", f"{fam['title']} ({len(rows)})"]
+        for c in rows:
+            lines.append(f"  {c['id']:<17} {c['question']}")
+            lines.append(f"  {'':<17} attacks: {', '.join(c['attacks']) or '(none on its own)'}")
+            lines.append(f"  {'':<17} assesses: {', '.join(c['assesses']) or '(nothing in this release)'}")
+            if "rules" in c:
+                lines.append(f"  {'':<17} checks: {len(c['rules'])} ({', '.join(c['rules'])})")
+            if c.get("closesUnder"):
+                lines.append(f"  {'':<17} closes under: {', '.join(c['closesUnder'])}")
+            if c["evidence"]:
+                lines.append(f"  {'':<17} evidence: {', '.join(c['evidence'])}")
+            if c["attack"]:
+                lines.append(f"  {'':<17} ATT&CK: {', '.join(t['id'] for t in c['attack'])}")
+            lines.append(f"  {'':<17} run: {c['command']}")
+    lines += ["", "An absence is never a pass, and evidence can only take a verdict away."]
+    return "\n".join(lines) + "\n"

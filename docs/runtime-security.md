@@ -1,0 +1,332 @@
+# Runtime security: what kube-noob assesses, from the image to what ran
+
+This guide is for two readers. A **security buyer** wants to know which attacks kube-noob addresses and what
+evidence each answer rests on. An **operator** wants the command for each step. Both get the same list: the tables
+at the end are generated from the controls catalogue the code holds (`kube-noob posture controls`), so they cannot
+name a control the code does not run.
+
+Everything here is offline. kube-noob reads files you give it -- a Containerfile, manifests, a cluster export, an
+audit log, a sensor's output -- and runs no agent, no sensor and nothing in the cluster. Where a command offers
+`--live`, it is an opt-in, read-only read that never reads a Secret.
+
+## The doctrine
+
+Two rules hold every answer below up:
+
+- **An absence is never a pass.** An objective nobody evaluated, an objective with no edges, a file no reader
+  could read and a log that shows nothing are each *undetermined*, never *contained*. A check that looked at
+  nothing has not passed.
+- **Evidence can only take a verdict away.** An audit log, a sensor's alerts or a CloudTrail exchange can turn
+  *contained* into *undetermined* or *not contained*. A quiet log, a silent sensor and an unfired tripwire never
+  improve a verdict.
+
+`posture contain` exits 0 when every workload is contained, 1 when a path out is proven, 5 when the answer is
+undetermined or two readings contradict each other, and 4 when the profile or the input was refused.
+
+## Four surfaces, in the order an artifact meets them
+
+### 1. The image
+
+`build audit` reads a Containerfile, the build context `COPY` takes from, and the built image as an OCI layout on
+disk (`skopeo copy docker://IMAGE oci:DIR`, `podman save --format oci-dir`). Nothing is pulled or extracted. It
+finds an unpinned base image, a download piped into a shell, a credential in the Containerfile, the context, the
+image's config, its history or a layer (including one a later layer deleted), a root user and a working directory
+under `/proc`.
+
+```bash
+kube-noob build audit -f Containerfile --context . --image-layout image-oci
+```
+
+### 2. The spec or deployment
+
+`audit` runs the rule catalogue over manifests or a rendered chart: pod security settings, RBAC grants,
+credentials written into manifests, network exposure and policy, image and operator supply chain, storage, and
+correctness. `gate` is the same audit as a CI step (SARIF, a Markdown summary), `verify` checks a change before it
+is applied, and `fix` writes the deterministic fixes.
+
+```bash
+kube-noob audit -f k8s/
+kube-noob gate -f k8s/ --sarif gate.sarif
+kube-noob verify --command "kubectl apply -f k8s/ -n shop"
+kube-noob fix -f k8s/ -o fixed.yaml
+```
+
+### 3. The cluster export
+
+The same objects as the cluster holds them -- an export of `kubectl get -o yaml`, Pods with their status --
+answer questions a spec cannot. `posture scan` ranks attack paths from what is exposed (a Route, an Ingress, a
+LoadBalancer or NodePort Service) to what the pods behind it can do. `posture reach` follows one workload: its
+token, the bindings that name it, the Secrets it may read (names, never contents) and the node when it can escape.
+`posture contain` asks of every workload whether any path out of it is open.
+
+```bash
+kube-noob posture scan -f cluster-export/
+kube-noob posture reach deployment/web -n shop -f cluster-export/
+kube-noob posture contain -f cluster-export/ --profile profile.yaml
+```
+
+### 4. Runtime evidence
+
+What happened while it ran, from files the operator already has: the API server's audit log and the audit policy
+that wrote it, a runtime sensor's output, and CloudTrail. Each can take a verdict away; none can give one.
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --audit-log audit.log --audit-policy audit-policy.yaml --sensor-events falco.json --cloud-events cloudtrail.json --cloud-cluster prod
+```
+
+## Containment: eight objectives per workload
+
+A workload is contained when every path from code running in its pods to something outside its boundary has been
+followed and none leads out. Each path is an edge that holds, is absent, or is undetermined, and every absent edge
+names the assumption it rests on. Five objectives are required (RC-1 to RC-5): a workload missing one is
+undetermined. RC-6 to RC-8 are optional, and each one a reader reports counts, except RC-6, which is evidence-only
+and never decides on its own. The eight objectives, each with its question, what it checks, the assumptions it
+closes under and the evidence that can take it away, are in the generated tables under
+[the controls catalogue](#the-controls-catalogue).
+
+An absent edge that rests on an assumption closes only when a **containment profile** accepts that assumption, and
+every report lists the assumptions it used. Without a profile, none are accepted:
+
+```yaml
+apiVersion: kube-noob.dev/v1alpha1
+kind: ContainmentProfile
+metadata: {name: payments}
+spec:
+  acceptedAssumptions:
+    - rbac-input-complete
+    - cni-enforces-networkpolicy
+  boundary:
+    - Deployment/payments/ledger
+```
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --format html
+```
+
+## Lateral movement
+
+A pod that cannot reach the internet, its node or the API server is still not contained if it can move sideways.
+kube-noob follows four ways:
+
+- **Peers.** A pod an egress rule selects, whose own ingress does not deny the port, is a peer; so is a pod that
+  mounts a claim this pod can write. A contained peer adds nothing. A peer that is not contained leaves this pod
+  undetermined -- never proven, because an open connection is not a takeover. A pod reached through the API server
+  (proxy, port-forward) is followed as a peer too. A destination you know is inside goes in the profile's
+  `spec.boundary`, and the report lists it.
+- **A token used from elsewhere.** A bound ServiceAccount token names its pod in every audit event it makes. Given
+  Pods exported with their status, a request with that token from an address that is neither the pod's nor its
+  node's takes the workload's verdict away (RC-2).
+- **Deputies.** Writing a Tekton `TaskRun` or a Flux `Kustomization` makes a controller act with its own rights.
+  Each such right is named with the setting that closes it, and left undetermined.
+- **The node.** An escape (RC-1) reaches the node's credentials and the token of every pod scheduled beside it
+  (RC-7).
+
+A flow the dataplane let out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata
+endpoint, the internet or a kubelet takes the verdict away, and where the log shows the connection was made it is a
+path out that was used.
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --audit-log audit.log --sensor-events hubble.json
+```
+
+## Privilege step-up
+
+- **In the pod (RC-1).** Every container, init and ephemeral included, is held to Pod Security `restricted`:
+  privileged, host namespaces, hostPath, dangerous capabilities, escalation allowed, UID 0, seccomp or AppArmor
+  unconfined. A field the manifest leaves unset is decided at admission, so it closes only under
+  `admission-sets-restricted-defaults` (OpenShift's restricted-v2 SCC sets it; plain Kubernetes keeps a runtime
+  default that allows the step).
+- **Through RBAC (RC-2).** What each identity the pod holds may do: read Secrets, exec into pods, create or change
+  workloads, escalate, bind or impersonate. `get` on `pods/exec` alone closes only under
+  `websocket-upgrade-needs-create`.
+- **Into a new identity (RC-3).** Rights that mint tokens, issue client certificates, create ServiceAccounts or run
+  a workload as another ServiceAccount. A certificate signing request approved after the review, in the audit log,
+  is a new client identity and takes the verdict away too.
+- **Around the guardrails (RC-5).** An identity that can write a Namespace's Pod Security labels, a network policy,
+  an admission policy or webhook, an SCC, or a Kyverno or Gatekeeper policy can undo what the other objectives rest
+  on.
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml
+```
+
+## Runtime evidence readers and tripwires
+
+| Flag | Reads | What takes a verdict away |
+|---|---|---|
+| `--audit-log` | the API server's audit log (JSON lines; AKS and EKS exports) | a write to what the verdict rests on, a command run in a pod, a token used from elsewhere, a pod admitted past Pod Security |
+| `--audit-policy` | the `audit.k8s.io/v1` Policy that wrote the log | a rule that leaves unwritten, for anybody, a request the verdict relies on the log to show |
+| `--sensor-events` | Falco, Tetragon, Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs | an alert about a reviewed pod; a flow out of one |
+| `--cloud-events` | CloudTrail (IRSA, ROSA with STS, EKS Pod Identity) | an exchange of a reviewed account's token for an AWS role, on a cluster `--cloud-cluster` names |
+
+A contained verdict rests on accepted assumptions. `posture tripwires` compiles the ones a syscall in the pod can
+refute into Falco rules for your own Falco, plus guards on the verdict's own claims (a token read in a pod whose
+mount is off; a kernel module loaded or a host escape hatch written; a setns, mount or BPF call, or a read of the
+node's own credentials). Every rule warns and
+never blocks. When one fires, give Falco's JSON output back to `posture contain --sensor-events`, which reads it
+back to the workload and the assumption it refutes. An unfired tripwire proves nothing.
+
+```bash
+kube-noob posture tripwires -f cluster-export/ --profile profile.yaml
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json
+```
+
+## Fix, then re-read
+
+`--fix FILE` writes the manifests with `kube-noob fix`'s deterministic changes and containment's own (each field a
+not-contained workload set to open a proven path, and where a network path out was proven, a NetworkPolicy that
+allows egress to pods only), then re-reads the fixed manifests with the same profile. The report says, per
+workload, which proven paths the re-read no longer finds, which are still open, and which the fix only made
+undetermined. A path is closed only when the re-read no longer lists it. Nothing is applied to a cluster, and the
+file it writes is never one of the inputs.
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --fix fixed.yaml
+```
+
+## A directory of evidence
+
+`--evidence DIR` takes a collection as it was exported. Each file goes to the one reader that reads its first lines
+-- an audit log, a sensor's output, CloudTrail records, a gzip'd one of those, or an audit policy -- never by its
+name. A file no reader reads makes the report undetermined, because evidence nobody read may be exactly what would
+have taken a verdict away; name a file that is not evidence with `--evidence-ignore`. The report lists every file
+with its kind and SHA-256, and the kinds not supplied.
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --evidence evidence/ --evidence-ignore SHA256SUMS
+```
+
+## The controls catalogue
+
+`kube-noob posture controls` prints every control as a table; `--format json` prints the catalogue (schema
+`kube-noob/controls v1`) for a website or a review pack, and the MCP tool `list_controls` returns the same dict.
+ATT&CK links are MITRE ATT&CK techniques, each checked on attack.mitre.org; T1552.005 and T1078.004 are listed under
+IaaS, the cloud a pod's path leads to, and the rest under Containers.
+
+```bash
+kube-noob posture controls --format json
+```
+
+<!-- controls:begin (generated by scripts/controls_doc.py from the controls catalogue; do not edit) -->
+
+27 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
+
+#### Image (build audit)
+
+| Control | Question | Attacks | Assesses | ATT&CK | Run |
+|---|---|---|---|---|---|
+| IMG-SUPPLY | Is the base image pinned, and is nothing downloaded and run unverified while it is built? | supply-chain | image | [T1525](https://attack.mitre.org/techniques/T1525/) | `kube-noob build audit -f Containerfile --context .` |
+| IMG-CRED | Does the Containerfile, the build context, the image's config or history, or a layer carry a credential? | credential-theft | image | [T1552.001](https://attack.mitre.org/techniques/T1552/001/) | `kube-noob build audit -f Containerfile --context . --image-layout image-oci` |
+| IMG-USER | Does the image run as root, or set up the runc breakout a working directory under /proc opens? | privilege-escalation, escape-to-node | image | [T1611](https://attack.mitre.org/techniques/T1611/) | `kube-noob build audit -f Containerfile --context . --image-layout image-oci` |
+| IMG-HYGIENE | Does the image leave caches and build tools behind, and say how to tell that it is healthy? | - | image | - | `kube-noob build audit -f Containerfile --context .` |
+
+What each one checks:
+
+- **IMG-SUPPLY** What the image is built from: KN-B001 Base image not pinned by digest; KN-B005 Download piped into a shell.
+- **IMG-CRED** Credentials in the image: KN-B003 Credential in ENV, ARG, LABEL or RUN; KN-B004 Credential file copied into the image; KN-B009 Credential in an image layer; KN-B010 Credential in the image config or history.
+- **IMG-USER** Who the image runs as: KN-B002 Image runs as root; KN-B011 WORKDIR under /proc.
+- **IMG-HYGIENE** Image hygiene: KN-B006 Package manager cache left in the image; KN-B007 No HEALTHCHECK and no probes; KN-B008 Single-stage build ships its build tools.
+
+#### Spec and deployment (audit, gate, verify, fix)
+
+| Control | Question | Attacks | Assesses | ATT&CK | Run |
+|---|---|---|---|---|---|
+| SPEC-POD | Can a container step up or leave for its node, does it hold a token it does not need, and is the control plane configured to refuse what it should? | escape-to-node, privilege-escalation, credential-theft | spec, cluster-export | [T1611](https://attack.mitre.org/techniques/T1611/) | `kube-noob audit -f k8s/` |
+| SPEC-RBAC | Does a binding hand out more than it should: wildcards, cluster-admin, escalation paths, a role for everyone? | privilege-escalation | spec, cluster-export | [T1098.006](https://attack.mitre.org/techniques/T1098/006/) | `kube-noob audit -f k8s/` |
+| SPEC-SECRET | Is a credential written into a manifest, an environment variable or a ConfigMap, or kept in a legacy token Secret? | credential-theft | spec, cluster-export | [T1552.001](https://attack.mitre.org/techniques/T1552/001/) | `kube-noob audit -f k8s/` |
+| SPEC-NET | Is a workload exposed beyond what it needs or left without a NetworkPolicy, and does each policy do what it says? | lateral-movement | spec, cluster-export | - | `kube-noob audit -f k8s/` |
+| SPEC-SUPPLY | Is every image pinned and from an allowed registry, and does every operator upgrade wait for review? | supply-chain | spec, cluster-export | [T1525](https://attack.mitre.org/techniques/T1525/) | `kube-noob audit -f k8s/` |
+| SPEC-STORAGE | Can a volume be shared or bound in a way that breaks a workload, or carry a path that reaches the node? | escape-to-node | spec, cluster-export | - | `kube-noob audit -f k8s/` |
+| SPEC-RELIABILITY | Will it stay up through a restart, a drain and a spike, within the resources it asks for? | - | spec, cluster-export | - | `kube-noob audit -f k8s/` |
+| SPEC-CORRECTNESS | Is every object valid for the target version and platform, and does every reference resolve? | - | spec, cluster-export | - | `kube-noob audit -f k8s/` |
+
+What each one checks:
+
+- **SPEC-POD** Pod and control-plane security settings: 27 checks: KN-S001, KN-S002, KN-S003, KN-S005, KN-S006, KN-S007, KN-S008, KN-S009, KN-S010, KN-S011, KN-S014, KN-S019, KN-S020, KN-S021, KN-S022, KN-S023, KN-S025, KN-S029, KN-S030, KN-S031, KN-S032, KN-S035, KN-S037, KN-S038, KN-S039, KN-S040, KN-S041.
+- **SPEC-RBAC** RBAC grants: KN-S015 RBAC wildcard grants; KN-S016 Binding to cluster-admin; KN-S017 RBAC privilege-escalation paths; KN-S028 RBAC binding grants a role to everyone.
+- **SPEC-SECRET** Credentials in manifests: KN-S013 Secret value hard-coded in environment; KN-S018 Secret material committed in manifests; KN-S026 Credential stored in a ConfigMap; KN-S027 Legacy ServiceAccount token Secret.
+- **SPEC-NET** Network exposure and policy: 16 checks: KN-N001, KN-N002, KN-N003, KN-N004, KN-N005, KN-N006, KN-N007, KN-N008, KN-N009, KN-N010, KN-N011, KN-N012, KN-N013, KN-N014, KN-V015, KN-V016.
+- **SPEC-SUPPLY** Images and operators that change under you: KN-S012 Mutable image reference; KN-S024 ingress-nginx controller image below the fixed releases; KN-S034 Operator Subscription upgrades without review; KN-S036 Image from a registry outside the allowlist.
+- **SPEC-STORAGE** Storage: KN-ST001 ReadWriteMany requested from a ReadWriteOnce-only StorageClass; KN-ST002 ReadWriteOnce volume shared by a rolling Deployment; KN-ST003 Zonal storage with Immediate volume binding; KN-ST004 EFS StorageClass is missing required parameters; KN-ST005 PVC has no storage request; KN-ST006 PersistentVolume path carries command or traversal characters.
+- **SPEC-RELIABILITY** Availability, reliability and resources: 15 checks: KN-C001, KN-C002, KN-C003, KN-C004, KN-C005, KN-C006, KN-C007, KN-C008, KN-C009, KN-C010, KN-C011, KN-C012, KN-C013, KN-C014, KN-C016.
+- **SPEC-CORRECTNESS** Schema, API, platform and wiring: 27 checks: KN-C015, KN-C017, KN-S004, KN-S033, KN-V001, KN-V002, KN-V003, KN-V004, KN-V005, KN-V006, KN-V008, KN-V009, KN-V010, KN-V011, KN-V012, KN-V014, KN-V017, KN-V018, KN-V019, KN-V020, KN-V021, KN-V022, KN-V023, KN-V024, KN-V025, KN-V026, KN-V027.
+
+#### Attack paths (posture scan, posture reach)
+
+| Control | Question | Attacks | Assesses | ATT&CK | Run |
+|---|---|---|---|---|---|
+| PATH-SCAN | Which exposed workload could do the most if it were compromised? | lateral-movement, escape-to-node, privilege-escalation, credential-theft | spec, cluster-export | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.007](https://attack.mitre.org/techniques/T1552/007/) | `kube-noob posture scan -f k8s/` |
+| PATH-REACH | If this workload is compromised, what does it reach? | lateral-movement, credential-theft, privilege-escalation, escape-to-node | spec, cluster-export | [T1552.007](https://attack.mitre.org/techniques/T1552/007/) | `kube-noob posture reach deployment/web -n shop -f k8s/` |
+
+What each one checks:
+
+- **PATH-SCAN** Attack paths, ranked: paths from a Route, Ingress, LoadBalancer or NodePort Service to the pods it reaches; what those pods can do: node access (privileged, hostPath, host namespaces) or Kubernetes API rights through the ServiceAccount token (read Secrets, exec, create workloads, escalate); score = exposure x blast radius; what was refused or not read is listed (refused, notRead), and --fail-above exits 5 on what was refused.
+- **PATH-REACH** Blast radius of one workload: the ServiceAccount whose token its pods mount, the bindings that name it and what they let it do; the Secrets it may read by RBAC, by name and scope, never their contents; the node when the pod spec can escape to it, and the namespaces or the whole cluster that covers; what the input cannot show is reported as not determined.
+
+#### Containment objectives (posture contain)
+
+| Control | Question | Attacks | Assesses | ATT&CK | Run |
+|---|---|---|---|---|---|
+| RC-1 | Can it take its node? | escape-to-node, privilege-escalation, runtime, supply-chain | spec, cluster-export, runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1609](https://attack.mitre.org/techniques/T1609/) | `kube-noob posture contain -f k8s/ --profile profile.yaml` |
+| RC-2 | Can it do more through the API? | privilege-escalation, credential-theft, lateral-movement | spec, cluster-export, runtime-evidence | [T1528](https://attack.mitre.org/techniques/T1528/), [T1552.007](https://attack.mitre.org/techniques/T1552/007/), [T1098.006](https://attack.mitre.org/techniques/T1098/006/) | `kube-noob posture contain -f k8s/ --profile profile.yaml` |
+| RC-3 | Can it become another identity? | privilege-escalation, lateral-movement, credential-theft | spec, cluster-export, runtime-evidence | [T1528](https://attack.mitre.org/techniques/T1528/), [T1550.001](https://attack.mitre.org/techniques/T1550/001/), [T1610](https://attack.mitre.org/techniques/T1610/) | `kube-noob posture contain -f k8s/ --profile profile.yaml` |
+| RC-4 | Can it reach the network or another pod? | lateral-movement, credential-theft, cloud-role-abuse | spec, cluster-export, runtime-evidence | [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture contain -f k8s/ --profile profile.yaml` |
+| RC-5 | Can something rewrite it after review? | privilege-escalation, runtime | spec, cluster-export, runtime-evidence | - | `kube-noob posture contain -f k8s/ --profile profile.yaml` |
+| RC-6 | Does other evidence show a path? | runtime | - | - | `kube-noob posture contain -f k8s/ --evidence evidence/` |
+| RC-7 | What would its node give away? | escape-to-node, credential-theft, lateral-movement | spec, cluster-export | [T1611](https://attack.mitre.org/techniques/T1611/), [T1528](https://attack.mitre.org/techniques/T1528/) | `kube-noob posture contain -f k8s/ --profile profile.yaml` |
+| RC-8 | Does it hold a cloud role? | cloud-role-abuse, credential-theft | spec, cluster-export, runtime-evidence | [T1078.004](https://attack.mitre.org/techniques/T1078/004/), [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod` |
+
+What each one checks:
+
+- **RC-1** No step up in the pod, no way to the node: every container, init and ephemeral included, against Pod Security restricted; an escape to the node: privileged, the host's PID, IPC or network namespace, hostPath, a dangerous capability, an unmasked /proc, a Windows HostProcess pod; a step up inside the container: escalation allowed, UID 0, capabilities beyond NET_BIND_SERVICE or not dropped, seccomp or AppArmor unconfined, a custom SELinux type, an unsafe sysctl; a device the pod asks for (an extended resource, a resource claim); exported Pods: an ephemeral container, a container the spec does not name, a first process seen as UID 0, replicas of one template running different images. (closes under `admission-sets-restricted-defaults`, `devices-do-not-reach-the-node`; evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`, `--sensor-events`)
+- **RC-2** No escalation through a token: every credential the pod holds: the automounted or projected ServiceAccount token, a token Secret, a credential in a volume or an environment variable; what each identity's RBAC grants: read Secrets, exec into pods, create or change workloads, escalate, bind or impersonate, full control; custom resources that make a controller act for whoever writes them (Tekton, Flux and other deputies), left undetermined. (closes under `rbac-input-complete`, `mounted-secrets-hold-no-api-credentials`, `websocket-upgrade-needs-create`; evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`)
+- **RC-3** No new identity: rights that mint tokens, issue client certificates or create ServiceAccounts; rights that yield another identity: create or change workloads that run as another ServiceAccount, exec into its pods, read its token, impersonate it. (closes under `rbac-input-complete`, `mounted-secrets-hold-no-api-credentials`, `websocket-upgrade-needs-create`; evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`)
+- **RC-4** Egress is an allowlist, and every peer is contained: cloud credential endpoints (instance metadata, EKS Pod Identity, ECS task credentials, Azure WireServer and others), IPv4 and IPv6; the internet: a public ipBlock, or an egress rule with no `to`; the kubelet and the API server, at the addresses the input names; DNS as a relay: the cluster resolvers, dnsConfig nameservers, the node's resolver; peers: each pod an egress rule selects, or that mounts a claim this pod can write, and whether that pod is itself contained; answered by the evaluator `policy reach` uses, with the admin tiers and the CNI's reading of them. (closes under `cni-enforces-networkpolicy`, `cluster-dns-is-not-a-relay`, `workload-input-complete`; evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`, `--sensor-events`)
+- **RC-5** Nothing rewrites it after review: an identity it holds or reaches that can write a guardrail (a Namespace's Pod Security labels, a network policy of any engine, an admission policy or webhook, an SCC, a Kyverno or Gatekeeper policy), or holds a right that is every write (full control; escalate, bind or impersonate); a mutating webhook, MutatingAdmissionPolicy, Kyverno mutate rule or Gatekeeper mutation that may change the pod after it was read. (closes under `rbac-input-complete`, `mounted-secrets-hold-no-api-credentials`, `admission-mutation-preserves-containment`; evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`)
+- **RC-6** Other evidence of a path: evidence-only: its own state never decides the verdict, but a path it shows counts in every objective that names it; no reader in this release writes RC-6: audit events, sensor alerts and CloudTrail exchanges land on the objective they concern.
+- **RC-7** What an escape would reach: the consequence of an RC-1 escape: the node's own credentials and the token of every pod scheduled beside this one; no escape route reads as no node credentials; an escape the input cannot rule out is undetermined.
+- **RC-8** No cloud role: an IRSA or Workload Identity annotation on the ServiceAccount, an exported EKS PodIdentityAssociation, a cloud credential in an environment variable; with --cloud-events: each CloudTrail exchange of the account's token for an AWS role (IRSA, ROSA with STS, EKS Pod Identity). (evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`, `--cloud-events`)
+
+#### Runtime evidence (posture contain evidence flags, posture tripwires)
+
+| Control | Question | Attacks | Assesses | ATT&CK | Run |
+|---|---|---|---|---|---|
+| RUN-AUDIT | Did anything change, run in a pod or present a token after the manifests were collected? | runtime, privilege-escalation, lateral-movement, credential-theft | runtime-evidence | [T1609](https://attack.mitre.org/techniques/T1609/), [T1550.001](https://attack.mitre.org/techniques/T1550/001/) | `kube-noob posture contain -f k8s/ --audit-log audit.log` |
+| RUN-POLICY | Could the log have shown what the verdict relies on it to show? | runtime | runtime-evidence | - | `kube-noob posture contain -f k8s/ --audit-log audit.log --audit-policy audit-policy.yaml` |
+| RUN-SENSOR | Did a sensor see something in a reviewed workload's pod, or a connection out of it? | runtime, lateral-movement, escape-to-node, credential-theft | runtime-evidence | [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture contain -f k8s/ --sensor-events falco.json` |
+| RUN-CLOUD | Did a reviewed workload's account exchange its token for a cloud role? | cloud-role-abuse | runtime-evidence | [T1078.004](https://attack.mitre.org/techniques/T1078/004/) | `kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod` |
+| RUN-TRIPWIRE | Would an accepted assumption be seen when it breaks? | runtime, escape-to-node, credential-theft, lateral-movement | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture tripwires -f k8s/ --profile profile.yaml` |
+
+What each one checks:
+
+- **RUN-AUDIT** The API server's audit log: a write after collection to something the verdict rests on (RBAC, NetworkPolicy, admission, a namespace, a workload); a command run in a pod, or an ephemeral container added; a request allowed under a binding the input does not hold, which refutes rbac-input-complete; a pod's token used from an address that is neither the pod's nor its node's (Pods exported with their status); a pod admitted with a Pod Security violation or exemption, or past an audit-only ValidatingAdmissionPolicy; an empty log, a line that cannot be read, or a log that ends before collection: undetermined. (evidence that can take it away: `--audit-log`)
+- **RUN-POLICY** The audit policy that wrote the log: each request the verdict relies on the log for (a command run in a pod, an ephemeral container, the kubelet's API, a token minted, a change to RBAC, a NetworkPolicy or a workload) put to the policy, for any user and any namespace; a rule that leaves one of them unwritten for anybody makes the report undetermined. (evidence that can take it away: `--audit-policy`)
+- **RUN-SENSOR** A runtime sensor's output: Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod; a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the internet or a kubelet; a kube-noob tripwire alert, read back to the workload and the assumption it refutes; an alert that names no pod, or a line that is not an event: undetermined. (evidence that can take it away: `--sensor-events`)
+- **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
+- **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing. (evidence that can take it away: `--sensor-events`)
+
+#### Assumptions a containment profile can accept
+
+| Assumption | What accepting it claims | Closes |
+|---|---|---|
+| `rbac-input-complete` | the Roles and bindings in the input are all the cluster has | RC-2, RC-3, RC-5 |
+| `mounted-secrets-hold-no-api-credentials` | no Secret a pod reads holds a Kubernetes API or cloud credential | RC-2, RC-3, RC-5 |
+| `admission-sets-restricted-defaults` | admission sets every Pod Security restricted field a manifest leaves unset | RC-1 |
+| `cni-enforces-networkpolicy` | the cluster's CNI enforces the NetworkPolicy tiers the evaluator read | RC-4 |
+| `admission-mutation-preserves-containment` | no admission object in the cluster weakens a pod it changes or opens a policy it generates | RC-5 |
+| `workload-input-complete` | the workloads and volumes in the input are all the cluster has | RC-4 |
+| `cluster-dns-is-not-a-relay` | the cluster resolver carries nothing out: it answers cluster names or forwards to a filter | RC-4 |
+| `websocket-upgrade-needs-create` | the API server is Kubernetes 1.35 or later with AuthorizePodWebsocketUpgradeCreatePermission on, so get on pods/exec without create opens nothing | RC-2, RC-3 |
+| `devices-do-not-reach-the-node` | a device a pod asks for (a GPU, an SR-IOV function) gives it no way to the node | RC-1 |
+
+#### Evidence flags of `kube-noob posture contain`
+
+| Flag | Kind | Reader | Controls it can take a verdict away from |
+|---|---|---|---|
+| `--audit-log` | audit-log | `kube_noob.containment.runtime` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-AUDIT |
+| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-TRIPWIRE |
+| `--cloud-events` | cloud-events | `kube_noob.containment.cloud` | RC-8, RUN-CLOUD |
+| `--audit-policy` | audit-policy | `kube_noob.containment.auditpolicy` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-POLICY |
+| `--evidence` | directory | `kube_noob.containment.evidence` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8 |
+
+<!-- controls:end -->
