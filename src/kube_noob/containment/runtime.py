@@ -229,6 +229,8 @@ class Log:
     sources: set[str] = field(default_factory=set)
     #: What the audit policy that wrote this log leaves unwritten (G490); None when no policy was given.
     blind: list[str] | None = None
+    #: What a managed service's envelopes said about the log as a whole (G501): an admin-only category, a page.
+    export_notes: set[str] = field(default_factory=set)
 
     @property
     def reasons(self) -> list[str]:
@@ -242,6 +244,13 @@ class Log:
             out.append(f"{self.unread} line(s) of the log could not be read as audit events")
         if self.since is not None and self.last is not None and self.last < self.since:
             out.append("the log ends before the input was collected, so it says nothing about what came after")
+        if _ADMIN_ONLY in self.export_notes:
+            out.append(
+                "the log is AKS's kube-audit-admin, which leaves out every get and list: a token used to read is not "
+                "in it (export kube-audit)"
+            )
+        if "page" in self.export_notes:
+            out.append("the export is one page of a longer answer (it carries a next token): the rest is not in it")
         for gap in (self.blind or [])[:MAX_LISTED]:
             out.append(f"the audit policy does not write {gap}, so the log cannot show it")
         if self.blind and len(self.blind) > MAX_LISTED:
@@ -372,6 +381,69 @@ def _matters(e: Event) -> bool:
     )
 
 
+#: How deep a managed service's envelope may nest an audit event: a record list, its record, its string payload.
+_MAX_WRAPPING = 4
+
+
+_LISTS = ("records", "events", "logEvents")
+_PAYLOADS = ("message", "log")
+#: AKS's audit category that leaves out get and list: a token used to read is not in it (rt15 F2).
+_ADMIN_ONLY = "kube-audit-admin"
+#: Keys a page of a longer CloudWatch Logs answer carries: the rest of the log is on the pages not given (rt15 F3).
+_MORE = ("nextToken", "NextToken", "nextForwardToken")
+
+
+def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list[Any]:
+    """The audit events one parsed line holds (G501). A managed control plane's export wraps each event:
+
+    - an `EventList` (`kubectl get --raw` and some collectors): `items`;
+    - AKS diagnostic settings to a storage account or Event Hub (categories `kube-audit`, `kube-audit-admin`):
+      `records[]`, or one record per line, with the event as a JSON string in `properties.log`;
+    - EKS control plane logging in CloudWatch Logs: `aws logs filter-log-events` writes `events[]` (`jq -c` it: the
+      reader takes one JSON value per line), a subscription `logEvents[]`, each with the event as a JSON string in
+      `message`; a log forwarder writes `message` (or `log`) on its own.
+
+    An envelope that holds more than one candidate (two lists, a list and a payload, an event beside a payload) is
+    unread: reading the first would drop the rest (rt15 F1). A forwarder's line from a container other than the API
+    server is unread: a pod's own output could otherwise write events (rt15 F4). ``notes`` collects what the envelopes
+    say about the log as a whole (an admin-only category, a page of a longer answer). Anything that unwraps to
+    something that is not an event is kept as it is, so the reader counts it unread."""
+    if depth >= _MAX_WRAPPING or not isinstance(body, dict):
+        return [body] if depth < _MAX_WRAPPING else [None]
+    if notes is not None:
+        if body.get("category") == _ADMIN_ONLY:
+            notes.add(_ADMIN_ONLY)
+        if any(body.get(k) for k in _MORE):
+            notes.add("page")
+    lists = [k for k in _LISTS if isinstance(body.get(k), list)]
+    props = body.get("properties")
+    strings = [props.get("log")] if isinstance(props, dict) and "log" in props else []
+    strings += [body[k] for k in _PAYLOADS if k in body]
+    if body.get("kind") == "EventList":
+        items = body.get("items")
+        return list(items) if isinstance(items, list) and not lists and not strings else [None]
+    if "auditID" in body:
+        return [body] if not lists and not strings else [None]
+    if len(lists) + len(strings) > 1:
+        return [None]
+    if lists:
+        return [e for item in body[lists[0]] for e in _unwrapped(item, depth + 1, notes)]
+    if strings:
+        kube = body.get("kubernetes")
+        container = kube.get("container_name") if isinstance(kube, dict) else None
+        if isinstance(container, str) and "apiserver" not in container:
+            return [None]
+        raw = strings[0]
+        if not (isinstance(raw, str) and raw.lstrip().startswith("{")):
+            return [None]
+        try:
+            inner = loads_bounded(raw)
+        except (ValueError, RecursionError):
+            return [None]
+        return _unwrapped(inner, depth + 1, notes)
+    return [body]
+
+
 def read(lines: Iterable[str], *, since: str | None = None) -> Log:
     """An audit log, one event per line (or an EventList on one line). ``since`` is when the input was collected."""
     log = Log(since=parse_time(since) if since is not None else None)
@@ -389,8 +461,7 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             body = loads_bounded(text[start:]) if start >= 0 else None
         except (ValueError, RecursionError):
             body = None
-        items = body.get("items") if isinstance(body, dict) and body.get("kind") == "EventList" else [body]
-        for item in items if isinstance(items, list) else [None]:
+        for item in _unwrapped(body, notes=log.export_notes):
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
