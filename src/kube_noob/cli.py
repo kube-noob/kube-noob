@@ -2982,7 +2982,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="FILE",
-        help="a runtime sensor's JSON output (Falco with json_output, Tetragon's export, `hubble observe -o json`): "
+        help="a runtime sensor's JSON output (Falco with json_output, Tetragon's export, `hubble observe -o json`, GKE "
+        "Dataplane V2's policy_action.log or its Cloud Logging export): "
         "a Hubble flow Cilium forwarded out of a reviewed pod to the metadata endpoint, the internet or a kubelet is a "
         "path out that was used; each alert about a reviewed "
         "workload's pod (Falco Warning and above, a Tetragon TracingPolicy hit) takes its verdict away; an alert that "

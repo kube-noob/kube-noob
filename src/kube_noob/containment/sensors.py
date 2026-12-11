@@ -25,6 +25,7 @@ What holds the module up:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -56,6 +57,38 @@ TETRAGON_LOSS = frozenset({"rate_limit_info", "process_throttle"})
 #: Destinations a forwarded flow out of a pod proves reached (G495). The metadata addresses are the cloud credential
 #: endpoints the network reader asks about; `reserved:world` is Cilium's label for anything outside the cluster.
 METADATA = frozenset({"169.254.169.254", "fd00:ec2::254", "100.100.100.200"})
+#: The same, and GCP's IPv6 metadata address and GKE's metadata server, compared as addresses: an expanded or
+#: IPv4-mapped spelling is the same endpoint (rt13 F5). DNS on one of them (port 53) is Cloud DNS's resolver, not
+#: the credential endpoint (rt13 F1).
+METADATA_IPS = frozenset(ipaddress.ip_address(a) for a in (*METADATA, "fd20:ce::254", "169.254.169.252"))
+
+
+def _ip(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        ip = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    return mapped if mapped is not None else ip
+
+
+def _metadata(address: str, port: int | None) -> bool:
+    return _ip(address) in METADATA_IPS and port != 53
+
+
+def _port_of(value: Any) -> int | None:
+    """A port as JSON writes one: an integer, an integral float (a Cloud Logging Struct number) or digits."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 KUBELET_PORTS = frozenset({10250, 10255})
 
 
@@ -69,6 +102,13 @@ class Flow:
     dest: str
     at: str
     node: str
+    #: Which log it came from, for the report (G499).
+    sensor: str = "Hubble"
+    #: False when the destination is only probably a path out (a non-pod address on a kubelet port that no log here
+    #: says is a node): it takes the verdict away without proving the path (rt13 F2).
+    sure: bool = True
+    #: The workload the log itself names as the source (GKE's `workload_name`), "" when it names none (rt13 F3).
+    workload: str = ""
 
 
 class _Other:
@@ -246,7 +286,7 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
     )
     port = _port(flow.get("l4"))
     shown = f"{address}:{port}" if port is not None else address
-    if address in METADATA:
+    if _metadata(address, port):
         what = f"the cloud metadata endpoint {shown}"
     elif "reserved:world" in labels:
         what = f"the internet, {shown}"
@@ -261,6 +301,58 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
         shown,
         _text(flow.get("time")) or _text(body.get("time")),
         _text(body.get("node_name")) or _text(flow.get("node_name")),
+    )
+
+
+def _gke(body: dict[str, Any]) -> Flow | bool | None:
+    """A GKE Dataplane V2 network policy log record (G499): the node's `/var/log/network/policy_action.log`, or its
+    Cloud Logging export (`policy-action`), whose record is in `jsonPayload`. An egress connection the policy ALLOWED
+    from a pod to a destination that is a path out is one that was used, as a forwarded Hubble flow is. A denial is
+    the policy working, and changes nothing; so does traffic between pods (both ends carry pod fields) and a private
+    address that is not a pod (another VM, a load balancer). GKE drops records past 500 connections a second per
+    node, and writes none for what its NetworkLogging object does not log: a quiet file is never read as nothing."""
+    payload = body.get("jsonPayload")
+    record: dict[str, Any] = payload if isinstance(payload, dict) else body
+    conn = record.get("connection")
+    disposition = _text(record.get("disposition")).lower()
+    direction = _text(conn.get("direction")).lower() if isinstance(conn, dict) else ""
+    # Only GKE's own words are GKE's: anything else with these two keys is a line nobody read (rt13 F4).
+    if not isinstance(conn, dict) or disposition not in {"allow", "deny"} or direction not in {"ingress", "egress"}:
+        return False
+    if disposition != "allow" or direction != "egress":
+        return None
+    src, dest = record.get("src"), record.get("dest")
+    src = src if isinstance(src, dict) else {}
+    dest = dest if isinstance(dest, dict) else {}
+    if _k8s(dest.get("pod_name")):
+        return None  # pod to pod: the peers reader follows those
+    address = _text(dest.get("instance")) or _text(conn.get("dest_ip"))
+    port = _port_of(conn.get("dest_port"))
+    shown = f"{address}:{port}" if port is not None else address
+    ip = _ip(address)
+    if ip is None:
+        return None
+    sure = True
+    if _metadata(address, port):
+        what = f"the cloud metadata endpoint {shown}"
+    elif ip.is_global and not ip.is_multicast:
+        what = f"the internet, {shown}"
+    elif port in KUBELET_PORTS:
+        # GKE does not say the address is a node's, as Cilium's `reserved:host` does: probably a kubelet (rt13 F2).
+        what, sure = f"a kubelet port on {shown}, which is not a pod", False
+    else:
+        return None
+    ns = _k8s(src.get("namespace")) or _k8s(src.get("pod_namespace"))
+    return Flow(
+        what,
+        ns,
+        _k8s(src.get("pod_name")),
+        shown,
+        _text(record.get("timestamp")) or _text(body.get("timestamp")),
+        _text(record.get("node_name")),
+        sensor="GKE",
+        sure=sure,
+        workload=_k8s(src.get("workload_name")),
     )
 
 
@@ -285,6 +377,8 @@ def read(lines: Iterable[str]) -> SensorLog:
                 found = _tetragon(body)
             if found is False:
                 found = _hubble(body)
+            if found is False:
+                found = _gke(body)
         if found is False:
             log.unread += 1
         elif isinstance(found, Alert):
