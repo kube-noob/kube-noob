@@ -143,7 +143,9 @@ SARIF 2.1.0 does require it (3.27.9, 3.27.10: with a `kind` other than `fail`, `
 `kind: review` result was non-conforming, and the vendored schema does not encode the constraint. Every coverage
 result is now `kind: "fail"` with `properties.classification: evidence-gap`, as the containment export already
 was, at a level that follows the exit code: `error` for a gap the command exits non-zero for, `warning` or `note`
-for one it does not. `tests/test_sarif_kind_level.py` holds both producers to the pair and to the exit code.
+for one it does not. That rule is for coverage results: a finding keeps its severity as its level and says in
+`properties.failsGate` whether the run failed on it (rt26). `tests/test_sarif_kind_level.py` holds both producers to
+the pair and to the exit code.
 
 ## Proposed and not built, 2026-11-22: one file per guidance row
 

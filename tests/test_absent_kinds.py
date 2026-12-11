@@ -1372,9 +1372,16 @@ def test_a_refused_object_is_undetermined_in_every_format_never_a_pass(
         f"Deployment/shop/web: not audited, {rep['notAudited'][0]['why']}"
     ]
     # Selected by classification since G520 (was `kind == "review"`, a pair with `note` SARIF 2.1.0 forbids). The
-    # audit's SARIF now also carries the undetermined result the gate's always had: it exits 1 for this input.
+    # audit's SARIF now also carries the undetermined result the gate's always had: it exits 1 for this input. And
+    # the rules whose reason is "1 Deployment not audited" are about an object that IS here, so they are their own
+    # `KN-NOT-DECIDED` result rather than part of the scope note (rt26).
     coverage = [r for r in run["results"] if (r.get("properties") or {}).get("classification") == gate.EVIDENCE_GAP]
-    assert {r["ruleId"] for r in coverage} == {gate.NOT_AUDITED_RULE, gate.NOT_EVALUATED_RULE, gate.UNDETERMINED_RULE}
+    assert {r["ruleId"] for r in coverage} == {
+        gate.NOT_AUDITED_RULE,
+        gate.NOT_DECIDED_RULE,
+        gate.NOT_EVALUATED_RULE,
+        gate.UNDETERMINED_RULE,
+    }
 
     src = gate.Source(uri="bundle.yaml", text=text, lines=text.count("\n"))
     report = gate.run([src], fail_on="never")

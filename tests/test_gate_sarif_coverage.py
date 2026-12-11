@@ -19,6 +19,7 @@ from typing import Any
 import jsonschema
 
 from kube_noob import gate
+from kube_noob.audit.controls import is_out_of_scope
 from kube_noob.gate import NOT_EVALUATED_RULE, NOT_READ_RULE
 
 SCHEMA = Path(__file__).parent / "fixtures" / "sarif" / "sarif-schema-2.1.0.json"
@@ -70,7 +71,12 @@ def test_the_uploaded_file_says_what_the_run_did_not_evaluate() -> None:
     # Inverted by G520: `kind: "review"` at `note` is a pair SARIF 2.1.0 forbids (3.27.9, 3.27.10). The coverage
     # result is `kind: "fail"` and says what it is in `properties.classification`.
     assert (rows[0]["kind"], rows[0]["properties"]["classification"]) == ("fail", gate.EVIDENCE_GAP)
-    assert rows[0]["message"]["text"].startswith(f"{len(unevaluated)} rules reached no verdict")
+    # Split by G520 (rt26): the rules with no subject here are this note; the ones that could not decide about what
+    # IS here are their own warning. Together they are every unevaluated rule, once.
+    scope = [r for r in unevaluated if is_out_of_scope(str(r.get("why") or ""))]
+    assert rows[0]["message"]["text"].startswith(f"{len(scope)} rules reached no verdict")
+    (undecided,) = [r for r in doc["runs"][0]["results"] if r["ruleId"] == gate.NOT_DECIDED_RULE]
+    assert undecided["message"]["text"].startswith(f"{len(unevaluated) - len(scope)} rules reached no verdict")
     # The findings are untouched: the coverage alert is added beside them, never in place of one. Counted by what a
     # finding is not, an evidence gap, now that both are `kind: "fail"`.
     results = doc["runs"][0]["results"]

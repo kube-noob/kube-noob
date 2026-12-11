@@ -19,7 +19,14 @@ import pytest
 
 from kube_noob.audit.controls import RULE_CONTROLS
 from kube_noob.cli import main
-from kube_noob.gate import EVIDENCE_GAP, NOT_AUDITED_RULE, NOT_EVALUATED_RULE, NOT_READ_RULE, UNDETERMINED_RULE
+from kube_noob.gate import (
+    EVIDENCE_GAP,
+    NOT_AUDITED_RULE,
+    NOT_DECIDED_RULE,
+    NOT_EVALUATED_RULE,
+    NOT_READ_RULE,
+    UNDETERMINED_RULE,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "examples" / "insecure-deployment.yaml"
@@ -70,7 +77,13 @@ def test_every_finding_in_the_report_is_a_result(capsys: pytest.CaptureFixture[s
     assert [r["ruleId"] for r in findings] == [f["ruleId"] for f in report["findings"]]
     assert all(r["locations"][0]["physicalLocation"]["region"]["startLine"] >= 1 for r in findings)
     assert all(r.get("kind", "fail") == "fail" for r in results)
-    assert {r["ruleId"] for r in coverage} <= {NOT_AUDITED_RULE, NOT_EVALUATED_RULE, NOT_READ_RULE, UNDETERMINED_RULE}
+    assert {r["ruleId"] for r in coverage} <= {
+        NOT_AUDITED_RULE,
+        NOT_DECIDED_RULE,
+        NOT_EVALUATED_RULE,
+        NOT_READ_RULE,
+        UNDETERMINED_RULE,
+    }
     assert len(findings) + len(coverage) == len(results), "a result that is neither a finding nor coverage"
 
 

@@ -40,6 +40,16 @@ def grouped_reasons(summary: Mapping[str, Any]) -> list[tuple[str, list[str]]]:
     return [(why, sorted(ids)) for why, ids in sorted(by_reason.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
 
 
+def is_out_of_scope(why: str) -> bool:
+    """Whether a rule's not-evaluated reason is scope rather than an unknown about the input (G520).
+
+    "no <Kind> in the input" (the wording `evidence.py` and `oscal._is_absent_subject` read the same way) and "does
+    not apply on <platform>": nothing here is what the rule judges. Any other reason -- no CNI given, no registry
+    allowlist configured, a reason nobody recorded, an object not audited -- is about something that IS here.
+    """
+    return (why.startswith("no ") and "in the input" in why) or why.startswith("does not apply on ")
+
+
 def coverage_line(summary: Mapping[str, Any], top: int = 3) -> str:
     """One sentence for a summary: "52 rules evaluated, 41 not evaluated: no Service in the input (3); ...".
 
