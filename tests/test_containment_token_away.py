@@ -169,8 +169,12 @@ def test_a_log_that_never_shows_a_pod_its_own_address_compares_nothing_and_says_
 
 
 def test_a_token_of_an_earlier_pod_of_the_same_name_is_not_compared_with_this_one() -> None:
+    """Not compared with this pod's addresses -- and not clean either: the earlier pod's address is not in the input,
+    so where its token was used cannot be told (rt18 M1; this test used to assert `contained`)."""
     report = _run([HOME, _use([OTHER], uid="another-uid", n=2)])
-    assert report["verdict"] == "contained"
+    assert report["verdict"] == "undetermined"
+    use = report["runtime"]["tokenUse"]
+    assert use["earlierPod"] == 1 and "earlier pod" in use["uncompared"][0]["why"]
 
 
 def test_a_pod_without_status_is_not_compared() -> None:

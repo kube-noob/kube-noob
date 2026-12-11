@@ -115,3 +115,41 @@ def test_text_json_page_and_tool_say_the_same_stock_alert() -> None:
     )
     assert tool["sensors"]["alerts"][0]["stock"] is True
     assert tool["sensors"]["alerts"][0]["pod"] == f"{NS}/{POD}"
+
+
+# rt18 (Opus): each finding on G508, reproduced.
+
+
+def test_a_stock_rule_falco_places_on_the_host_is_a_host_process() -> None:
+    """rt18 M3: "Run shell untrusted" has no container condition upstream; on the host it named no pod and made
+    every report undetermined. A real container whose pod Falco could not resolve stays undetermined."""
+    host = _falco("Notice", rule="Run shell untrusted", pod="<NA>", ns="<NA>")
+    host["output_fields"]["container.id"] = "host"
+    report = _run([host])
+    assert report["verdict"] == "contained" and report["sensors"]["notedRules"] == [
+        {"rule": "Run shell untrusted", "count": 1}
+    ]
+    unplaced = _falco("Notice", rule="Run shell untrusted", pod="<NA>", ns="<NA>")
+    assert _run([unplaced])["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize(
+    ("rule", "objective"),
+    [
+        ("PTRACE anti-debug attempt", "RC-1"),
+        ("Disallowed SSH Connection Non Standard Port", "RC-4"),
+        ("Exfiltrating Artifacts via Kubernetes Control Plane", "RC-1"),
+        ("Basic Interactive Reconnaissance", "RC-1"),
+        ("Launch Sensitive Mount Container", "RC-1"),
+    ],
+)
+def test_the_stock_rules_rt18_found_missing_are_read(rule: str, objective: str) -> None:
+    """rt18 M4."""
+    report = _run([_falco("Notice", rule=rule)])
+    assert _web(report)["objectives"][objective] == "undetermined"
+
+
+def test_an_invisible_character_in_a_stock_name_does_not_hide_it() -> None:
+    """rt18 L3."""
+    report = _run([_falco("Notice", rule="Terminal\u200b shell in container")])
+    assert report["verdict"] == "undetermined"

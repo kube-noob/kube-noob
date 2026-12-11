@@ -387,8 +387,11 @@ def _runtime(ran: object) -> tuple[str, bool]:
             groups.append(
                 "<h3>Tokens used where nobody could tell from where</h3><ul>"
                 + "".join(
-                    f"<li>{_t(u.get('pod'), 200)}: {_t(u.get('requests'), 12)} requests from "
-                    f"{_t(', '.join(str(a) for a in _items(u.get('sources')) or []), 200)}; "
+                    f"<li>{_t(u.get('pod'), 200)} "
+                    f"({_t(', '.join(str(r) for r in _items(u.get('workloads')) or []) or 'no workload here', 300)}): "
+                    f"{_t(u.get('requests'), 12)} requests from "
+                    f"{_t(', '.join(str(a) for a in _items(u.get('sources')) or []) or 'no address', 200)}"
+                    f"{' and ' + _t(u.get('sourcesWithheld'), 8) + ' more' if u.get('sourcesWithheld') else ''}; "
                     f"{_t(u.get('why'), 300)}</li>"
                     if isinstance(u, dict)
                     else '<li class="unreadable">an unreadable entry</li>'
@@ -431,7 +434,8 @@ def _sensors(sensed: object) -> tuple[str, bool]:
     else:
         rows = "".join(
             f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}"
-            f"{', a stock rule read by its name' if a.get('stock') is True else ''}) in "
+            f"{', a stock rule read by its name, on ' + _t(a.get('objective'), 8) if a.get('stock') is True else ''}"
+            ") in "
             f"{_t(a.get('pod'), 200) or 'no pod it names'} <time>{_t(a.get('at'), 60)}</time></li>"
             if isinstance(a, dict)
             else '<li class="unreadable">an unreadable entry</li>'

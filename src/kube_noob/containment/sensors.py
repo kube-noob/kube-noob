@@ -70,12 +70,26 @@ STOCK_RULES: dict[str, str] = {
     "contact ec2 instance metadata service from container": "RC-4",
     "contact cloud metadata service from container": "RC-4",
     "launch suspicious network tool in container": "RC-4",
+    # rt18 M4: stable "PTRACE anti-debug attempt" and "Disallowed SSH Connection Non Standard Port" (an outbound
+    # tunnel), incubating "Exfiltrating Artifacts via Kubernetes Control Plane" (`kubectl cp`), sandbox
+    # (rules/falco-sandbox_rules.yaml) "Basic Interactive Reconnaissance" and "Launch Sensitive Mount Container".
+    "ptrace anti-debug attempt": "RC-1",
+    "disallowed ssh connection non standard port": "RC-4",
+    "exfiltrating artifacts via kubernetes control plane": "RC-1",
+    "basic interactive reconnaissance": "RC-1",
+    "launch sensitive mount container": "RC-1",
 }
 
 
 def stock(rule: str) -> str | None:
-    """The objective a stock Falco rule bears on, by its name; None for any other rule."""
-    return STOCK_RULES.get(" ".join(rule.split()).casefold())
+    """The objective a stock Falco rule bears on, by its name; None for any other rule. Compatibility forms and
+    invisible characters are folded first, so a stock name with a zero-width character or a compatibility form in it is
+    still that name (rt18 L3). A lookalike letter from another script is not folded; the rule is then named in
+    `notedRules`."""
+    import unicodedata
+
+    folded = "".join(c for c in unicodedata.normalize("NFKC", rule) if unicodedata.category(c) != "Cf")
+    return STOCK_RULES.get(" ".join(folded.split()).casefold())
 
 
 #: Tetragon events a TracingPolicy produces: each is a detection the operator wrote.
@@ -252,6 +266,11 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | _Quiet | bool | Non
         return False  # a priority Falco does not have is not read as a quiet one
     syscall = _text(body.get("source")).lower() in SYSCALL_SOURCES
     objective = stock(rule) if syscall else None
+    # Some stock rules carry no container condition upstream ("Run shell untrusted", "Set Setuid or Setgid bit"): one
+    # that Falco places on the host itself is a host process, not an unplaced pod's (rt18 M3). Above Notice, Falco's
+    # own priority, it is read as before.
+    if level in FALCO_QUIET and _text(fields.get("container.id")) == "host":
+        objective = None
     if level in FALCO_QUIET and objective is None:
         return _Quiet(rule.strip())
     if not syscall:
