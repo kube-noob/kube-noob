@@ -296,24 +296,32 @@ def render(doc: dict[str, Any]) -> str:
     out = [HEADER]
     witness = doc.get("canary")
     if witness:
+        from kube_noob.containment import canary as canary_module
+
         # First in the file, and the file before falco_rules.yaml: with `rule_matching: first` a rule above it that
         # matches the same exec (a stock shell rule, the UID 0 tripwire) would fire instead and the canary would
-        # never be seen. The reader takes only the no-op's own command line as a canary, so nothing hides under it.
+        # never be seen. Its condition is the no-op exactly (canary.condition), so no other exec stops at it.
         out.append(
             f"# Canary {witness['nonce']}: a positive control through this same pipeline. Fire it once on each node,\n"
             "# then give Falco's output to `kube-noob posture contain --sensor-events FILE --canary "
             f"{witness['nonce']}`.\n"
             "# The command is a shell no-op; it changes nothing in the pod. A canary shows the sensor saw one process\n"
             "# on that node at that time, and nothing more.\n"
-            + "".join(f"#   node {f['node']}: {f['command']}\n" for f in witness["fire"])
+            + "".join(
+                f"#   node {canary_module.shown((f['node'], f['runtimeClassName']))}: {f['command']}\n"
+                + "".join(f"#     or: {other}\n" for other in f["alternatives"])
+                for f in witness["fire"]
+            )
+            + "# Each command needs the `create` verb on `pods/exec` in that namespace, and a shell at /bin/sh in the\n"
+            "# container: where the first pod has none, use one of the others listed for the node.\n"
             + (
                 ""
                 if witness["fire"]
                 else "#   (the input names no node for any pod: export the Pods with their status)\n"
             )
             + (
-                f"# {len(witness['nodeUnknown'])} workload(s) have no exported Pod that names a node; "
-                "`--format json` lists them.\n"
+                f"# {len(witness['nodeUnknown']) + witness['nodeUnknownWithheld']} workload(s) have no exported "
+                "Pod that names a node, or fewer exported Pods than they run; `--format json` lists them.\n"
                 if witness["nodeUnknown"]
                 else ""
             )

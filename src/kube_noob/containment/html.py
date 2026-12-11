@@ -487,10 +487,33 @@ def _canary(sensed: dict[str, Any]) -> str:
     for key, title in (
         ("nodesWithout", "Nodes that run a reviewed pod and showed no canary"),
         ("workloadsOnNodesWithout", "Workloads on a node that showed no canary"),
-        ("nodeUnknown", "Workloads whose node the input does not name"),
+        ("nodeUnknown", "Workloads whose node, or whose every pod&#39;s node, the input does not name"),
+        ("notRunning", "Workloads that run no pod, which no sensor could see (read again when they run)"),
     ):
         if witness.get(key):
-            out += f"<h4>{title}</h4><ul>{_list(witness.get(key), 300)}</ul>"
+            out += f"<h4>{title}</h4><ul>{_list(witness.get(key), 300)}{_more(witness.get(key + 'Withheld'))}</ul>"
+    short = _items(witness.get("podsNotExported"))
+    if short is None:
+        out += '<p class="unreadable">The list of pods not exported is unreadable; read the JSON report.</p>'
+    elif short:
+        out += (
+            "<h4>Workloads that run more pods than the input exports</h4><ul>"
+            + "".join(
+                f"<li>{_t(s.get('workload'), 300)}: {_t(s.get('exported'), 12)} of "
+                f"{_t(s.get('desired'), 12) if s.get('desired') is not None else 'a number the input does not give'}"
+                "</li>"
+                if isinstance(s, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for s in short
+            )
+            + f"{_more(witness.get('podsNotExportedWithheld'))}</ul>"
+        )
+    aside = _count(witness.get("auditExecsSetAside"))
+    if aside:
+        out += (
+            f"<p>{aside} exec(s) in the audit log ran the canary&#39;s no-op and nothing else: not read as a command "
+            "run in a pod.</p>"
+        )
     dropped = witness.get("notCounted")
     if isinstance(dropped, dict):
         counted = [f"{_t(k, 40)}: {_t(n, 12)}" for k, n in sorted(dropped.items()) if n]

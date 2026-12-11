@@ -49,10 +49,23 @@ CANARY_MARK = "kube-noob-canary-"
 NONCE = re.compile(r"^[a-z0-9]{8,32}\Z")
 #: The command line the printed command gives the process, as Falco writes `proc.cmdline` (the name, then the
 #: arguments) and as Tetragon writes `process.arguments` (which quotes an argument holding a space). Only this is a
-#: canary: a process that carries the token beside anything else is not the no-op, and stays an alert.
-_CANARY_CMDLINE = re.compile(r"^(?:sh|bash|ash|dash) -c : kube-noob-canary-([a-z0-9]{8,32})\Z")
+#: canary: a process that carries the token beside anything else is not the no-op, and stays an alert. Only `sh`: the
+#: printed command runs nothing else, and bash under its own name reads BASH_ENV (rt20 H1).
+_CANARY_CMDLINE = re.compile(r"^sh -c : kube-noob-canary-([a-z0-9]{8,32})\Z")
 _CANARY_ARGUMENTS = re.compile(r'^-c (?:": kube-noob-canary-([a-z0-9]{8,32})"|: kube-noob-canary-([a-z0-9]{8,32}))\Z')
-_SHELLS = frozenset({"sh", "bash", "ash", "dash", "busybox"})
+#: Where an image keeps its shell, and what `/bin/sh` resolves to there (dash, busybox, bash). The canary rule fires
+#: only for an executable at one of these, and Tetragon's `binary` must be one of them whole: `/tmp/x/sh` is not a
+#: shell the image shipped (rt20 H1, L3).
+SHELL_PATHS = (
+    "/bin/sh",
+    "/usr/bin/sh",
+    "/bin/dash",
+    "/usr/bin/dash",
+    "/bin/busybox",
+    "/usr/bin/busybox",
+    "/bin/bash",
+    "/usr/bin/bash",
+)
 NOT_WITNESSED = "not witnessed: run posture tripwires --canary"
 
 BASIS = "runtime sensor alerts (Falco, Tetragon), as read by kube_noob.containment.sensors"
@@ -282,18 +295,17 @@ def _drops(fields: dict[str, Any]) -> int:
 
 def _falco_canary(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> Canary | None:
     """The canary rule's alert about the no-op itself. The rule's name must carry a nonce, and the command line, when
-    the alert has one, must be the no-op with the same nonce and nothing else: with Falco's `rule_matching: first` the
-    canary rule answers for any process that carries its token, so one that carries it beside a real command would
-    otherwise be hidden under the canary's name."""
+    must be there and be the no-op with the same nonce and nothing else: an alert under the canary's name about any
+    other process (an older rules file, a rule somebody edited) is an alert like any other."""
     name = rule.strip()
     nonce = name[len(CANARY_RULE) :] if name.startswith(CANARY_RULE) else ""
     if not NONCE.match(nonce):
         return None
+    # The command line is required: an alert under the canary's name that does not show what ran is an alert (rt20 M5).
     cmdline = fields.get("proc.cmdline")
-    if cmdline is not None:
-        said = _CANARY_CMDLINE.match(cmdline.strip()) if isinstance(cmdline, str) else None
-        if said is None or said.group(1) != nonce:
-            return None
+    said = _CANARY_CMDLINE.match(cmdline.strip()) if isinstance(cmdline, str) else None
+    if said is None or said.group(1) != nonce:
+        return None
     return Canary(
         "falco",
         nonce,
@@ -353,7 +365,7 @@ def _tetragon_canary(body: dict[str, Any]) -> Canary | None:
     if not isinstance(process, dict):
         return None
     said = _CANARY_ARGUMENTS.match(_text(process.get("arguments")))
-    if said is None or _text(process.get("binary")).rpartition("/")[2] not in _SHELLS:
+    if said is None or _text(process.get("binary")) not in SHELL_PATHS:
         return None
     pod = process.get("pod")
     pod = pod if isinstance(pod, dict) else {}

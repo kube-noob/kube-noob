@@ -147,8 +147,29 @@ def assess_documents(
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away. ``canary``: the nonce of the
     positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count."""
-    if canary is not None and sensors is None:
-        raise ConfigError("a canary is looked for in the sensor's output (--sensor-events); give the sensor output too")
+    since: Any = None
+    exempted = 0
+    if canary is not None:
+        from kube_noob.containment import canary as canary_module
+
+        canary_module.check(canary)
+        if sensors is None:
+            raise ConfigError(
+                "a canary is looked for in the sensor's output (--sensor-events); give the sensor output too"
+            )
+        # Without it an old sensor file, and `--canary auto`'s unchanging nonce, would witness today (rt20 H2).
+        if not collected_at:
+            raise ConfigError(
+                "a canary counts from when the manifests were collected: give --collected-at (collected_at) with "
+                "--canary, so one from an older run of the sensor is not counted"
+            )
+        since = runtime.parse_time(collected_at)
+        if log is not None:
+            # The canary's own `kubectl exec` is not somebody entering a pod: the exact no-op, read from the request
+            # the API server recorded, is set aside and counted (rt20 M3).
+            kept = [e for e in log.events if not canary_module.is_exec(e, canary)]
+            exempted = len(log.events) - len(kept)
+            log = dataclasses.replace(log, events=kept)
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
@@ -207,16 +228,11 @@ def assess_documents(
     if sensors is not None:
         sensed = _sensed(sensors, named, merged)
         if canary is not None:
-            from kube_noob.containment import canary as canary_module
-
-            since = runtime.parse_time(collected_at) if collected_at else None
-            seen, why = canary_module.witness(sensors, named, merged, canary_module.check(canary), since)
+            seen, why, coverage = canary_module.witness(sensors, named, merged, canary, since)
+            seen["auditExecsSetAside"] = exempted
             sensed["canary"] = seen
             sensed["reasons"] = [*sensed["reasons"], *why]
-            sensed["coverage"] = (
-                f"canary {canary} seen on {len(seen['nodesSeen'])} node(s), missing on "
-                f"{len(seen['nodesWithout'])}; {canary_module.NOTE}"
-            )
+            sensed["coverage"] = coverage
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
@@ -681,17 +697,27 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         more_seen = max(0, len(witness["seen"]) - 10) + int(witness["seenWithheld"])
         if more_seen:
             out.append(f"  and {more_seen} more canaries; --format json lists the first 50")
-        if witness["nodesWithout"]:
-            out.append("  no canary on: " + ", ".join(f"'{flat(n)}'" for n in witness["nodesWithout"][:10]))
-        if witness["workloadsOnNodesWithout"]:
+        for key, title in (
+            ("nodesWithout", "no canary on"),
+            ("workloadsOnNodesWithout", "workloads on a node with no canary"),
+            ("nodeUnknown", "workloads whose node, or whose every pod's node, the input does not name"),
+            ("notRunning", "workloads that run no pod, which no sensor could see (read again when they run)"),
+        ):
+            listed = witness[key]
+            if listed:
+                more = max(0, len(listed) - 10) + int(witness[f"{key}Withheld"])
+                out.append(
+                    f"  {title}: "
+                    + ", ".join(f"'{flat(n)}'" for n in listed[:10])
+                    + (f" and {more} more" if more else "")
+                )
+        for s in witness["podsNotExported"][:10]:
+            wanted = s["desired"] if s["desired"] is not None else "a number the input does not give"
+            out.append(f"  pods not exported: '{flat(s['workload'])}' has {s['exported']} of {flat(wanted)}")
+        if witness["auditExecsSetAside"]:
             out.append(
-                "  workloads on a node with no canary: "
-                + ", ".join(f"'{flat(r)}'" for r in witness["workloadsOnNodesWithout"][:10])
-            )
-        if witness["nodeUnknown"]:
-            out.append(
-                "  workloads whose node the input does not name: "
-                + ", ".join(f"'{flat(r)}'" for r in witness["nodeUnknown"][:10])
+                f"  {witness['auditExecsSetAside']} exec(s) in the audit log ran the canary's no-op and nothing "
+                "else: not read as a command run in a pod"
             )
         dropped = {k: n for k, n in witness["notCounted"].items() if n}
         if dropped:

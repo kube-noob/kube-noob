@@ -2951,12 +2951,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--canary",
         default=None,
         metavar="NONCE",
-        help="add a canary: one Falco rule named `kube-noob canary NONCE` (first in the file) and, for each node a "
-        "reviewed pod runs on (exported Pods with their status), the `kubectl exec ... sh -c ': kube-noob-canary-"
-        "NONCE'` no-op that fires it; `posture contain --sensor-events FILE --canary NONCE` then says which nodes "
-        "the sensor saw it on. NONCE is 8 to 32 lowercase letters and digits, or `auto` for one made from the "
-        "manifests (the same manifests give the same nonce: give contain --collected-at with it). Tetragon needs "
-        "no policy: its exec events carry the canary",
+        help="add a canary: one Falco rule named `kube-noob canary NONCE` (first in the file; it matches the no-op "
+        "exactly and nothing else) and, for each node and runtime class a reviewed pod runs on (exported Pods with "
+        "their status), the `kubectl exec ... sh -c ': kube-noob-canary-NONCE'` no-op that fires it, with up to "
+        "three pods to choose from. Each needs `create` on `pods/exec` and a shell in the container. `posture contain "
+        "--sensor-events FILE --canary NONCE --collected-at TIME` then says which nodes the sensor saw it on. NONCE "
+        "is 8 to 32 lowercase letters and digits, or `auto` for one made from the manifests. Tetragon needs no "
+        "policy: its exec events carry the canary",
     )
     posub.add_parser(
         "controls",
@@ -3084,11 +3085,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--canary",
         default=None,
         metavar="NONCE",
-        help="the nonce `posture tripwires --canary` wrote: look for that canary in --sensor-events. None found "
-        "leaves the report undetermined; a node that runs a reviewed pod and shows none, while another does, leaves "
-        "that node's workloads undetermined; a workload the input names no node for is listed. A canary is never an "
-        "alert, and one of another nonce or from before --collected-at does not count. Without --canary nothing "
-        "changes, and the report says the sensor's coverage was not witnessed",
+        help="the nonce `posture tripwires --canary` wrote: look for that canary in --sensor-events; needs "
+        "--collected-at, and a canary from before it does not count. None found leaves the report undetermined; a "
+        "node (and runtime class) that runs a reviewed pod and shows none, while another does, leaves its workloads "
+        "undetermined; a workload the input names no node for, or with fewer exported Pods than it runs, is listed "
+        "and leaves the report undetermined; one that runs no pod is listed only. A canary is never an alert, counts "
+        "only from an exported pod on the node the sensor also names, and its own exec in --audit-log is not read as "
+        "a command run in a pod. Without --canary nothing changes, and the report says the sensor's coverage was "
+        "not witnessed",
     )
 
     prc = posub.add_parser(

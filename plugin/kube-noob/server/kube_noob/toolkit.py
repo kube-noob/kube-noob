@@ -726,8 +726,8 @@ class ContainmentIn(_In):
         max_length=32,
         description="The nonce `kube-noob posture tripwires --canary` wrote (8 to 32 lowercase letters and digits): "
         "look for that canary in sensor_events. None found leaves the report undetermined; a node that runs a "
-        "reviewed pod and shows none leaves that node's workloads undetermined. A canary is never an alert. Only "
-        "with sensor_events.",
+        "reviewed pod and shows none leaves that node's workloads undetermined. A canary is never an alert. Needs "
+        "sensor_events and collected_at: a canary from before the collection does not count.",
     )
     sensor_events: Annotated[str, Sized("sensor_events")] | None = Field(
         None,
