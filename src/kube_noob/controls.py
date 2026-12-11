@@ -1129,6 +1129,11 @@ def _runtime_controls() -> list[Control]:
                 "a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, "
                 "or a read of the node's own credentials",
                 "every rule warns and never blocks; an unfired tripwire proves nothing",
+                "with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon "
+                "TracingPolicyNamespaced files for the reviewed templates module-load and escape-writes, Override and "
+                "Sigkill on security_ hooks, scoped to each reviewed workload's own selector, written and never "
+                "applied; a scope that cannot be established, reverse-shell (monitor only) or an Override Tetragon "
+                "would not honour is refused",
             ),
             "kube-noob posture tripwires -f k8s/ --profile profile.yaml",
             ("T1611", "T1552.005"),

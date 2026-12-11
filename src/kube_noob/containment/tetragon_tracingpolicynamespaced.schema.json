@@ -1,0 +1,367 @@
+{
+ "$comment": "Vendored from cilium/tetragon at commit 7b8d2bd81c00a3dcdfb2a887569d60a3df06864e: pkg/k8s/apis/cilium.io/client/crds/v1alpha1/cilium.io_tracingpoliciesnamespaced.yaml (sha256 c59cbb8225f12261e38895ede4f80f3407255bc76f90cc520895e59f29eb51b7), spec.versions[v1alpha1].schema.openAPIV3Schema. Apache-2.0, Copyright Authors of Tetragon. Pruned to the fields kube-noob writes (G525): descriptions, defaults and x-kubernetes-* keys removed, and additionalProperties false on every kept object, so a field the API server would prune without an error is refused here. The CRD CEL rule (no spec.hostSelector) is held by that strictness, not run.",
+ "additionalProperties": false,
+ "properties": {
+  "apiVersion": {
+   "type": "string"
+  },
+  "kind": {
+   "type": "string"
+  },
+  "metadata": {
+   "type": "object"
+  },
+  "spec": {
+   "additionalProperties": false,
+   "properties": {
+    "kprobes": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "args": {
+        "items": {
+         "additionalProperties": false,
+         "properties": {
+          "index": {
+           "format": "int32",
+           "minimum": 0,
+           "type": "integer"
+          },
+          "type": {
+           "enum": [
+            "auto",
+            "int",
+            "sint8",
+            "int8",
+            "uint8",
+            "sint16",
+            "int16",
+            "uint16",
+            "uint32",
+            "sint32",
+            "int32",
+            "ulong",
+            "uint64",
+            "size_t",
+            "long",
+            "sint64",
+            "int64",
+            "char_buf",
+            "char_iovec",
+            "skb",
+            "sock",
+            "sockaddr",
+            "socket",
+            "sockaddr_un",
+            "string",
+            "fd",
+            "file",
+            "filename",
+            "path",
+            "nop",
+            "bpf_attr",
+            "perf_event",
+            "bpf_map",
+            "user_namespace",
+            "capability",
+            "kiocb",
+            "iov_iter",
+            "cred",
+            "const_buf",
+            "load_info",
+            "module",
+            "syscall64",
+            "kernel_cap_t",
+            "cap_inheritable",
+            "cap_permitted",
+            "cap_effective",
+            "linux_binprm",
+            "data_loc",
+            "net_device",
+            "bpf_cmd",
+            "dentry",
+            "bpf_prog"
+           ],
+           "type": "string"
+          }
+         },
+         "required": [
+          "index",
+          "type"
+         ],
+         "type": "object"
+        },
+        "type": "array"
+       },
+       "call": {
+        "type": "string"
+       },
+       "return": {
+        "type": "boolean"
+       },
+       "returnArg": {
+        "additionalProperties": false,
+        "properties": {
+         "index": {
+          "format": "int32",
+          "minimum": 0,
+          "type": "integer"
+         },
+         "type": {
+          "enum": [
+           "auto",
+           "int",
+           "sint8",
+           "int8",
+           "uint8",
+           "sint16",
+           "int16",
+           "uint16",
+           "uint32",
+           "sint32",
+           "int32",
+           "ulong",
+           "uint64",
+           "size_t",
+           "long",
+           "sint64",
+           "int64",
+           "char_buf",
+           "char_iovec",
+           "skb",
+           "sock",
+           "sockaddr",
+           "socket",
+           "sockaddr_un",
+           "string",
+           "fd",
+           "file",
+           "filename",
+           "path",
+           "nop",
+           "bpf_attr",
+           "perf_event",
+           "bpf_map",
+           "user_namespace",
+           "capability",
+           "kiocb",
+           "iov_iter",
+           "cred",
+           "const_buf",
+           "load_info",
+           "module",
+           "syscall64",
+           "kernel_cap_t",
+           "cap_inheritable",
+           "cap_permitted",
+           "cap_effective",
+           "linux_binprm",
+           "data_loc",
+           "net_device",
+           "bpf_cmd",
+           "dentry",
+           "bpf_prog"
+          ],
+          "type": "string"
+         }
+        },
+        "required": [
+         "index",
+         "type"
+        ],
+        "type": "object"
+       },
+       "selectors": {
+        "items": {
+         "additionalProperties": false,
+         "properties": {
+          "matchActions": {
+           "items": {
+            "additionalProperties": false,
+            "properties": {
+             "action": {
+              "enum": [
+               "Post",
+               "Sigkill",
+               "Override",
+               "GetUrl",
+               "DnsLookup",
+               "NoPost",
+               "Signal",
+               "TrackSock",
+               "UntrackSock",
+               "NotifyEnforcer",
+               "CleanupEnforcerNotification",
+               "Set",
+               "UpdateState"
+              ],
+              "type": "string"
+             },
+             "argError": {
+              "format": "int32",
+              "type": "integer"
+             }
+            },
+            "required": [
+             "action"
+            ],
+            "type": "object"
+           },
+           "maxItems": 3,
+           "type": "array"
+          },
+          "matchArgs": {
+           "items": {
+            "additionalProperties": false,
+            "properties": {
+             "index": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+             },
+             "operator": {
+              "enum": [
+               "Equal",
+               "NotEqual",
+               "Prefix",
+               "NotPrefix",
+               "Postfix",
+               "NotPostfix",
+               "GreaterThan",
+               "LessThan",
+               "GT",
+               "LT",
+               "Mask",
+               "SPort",
+               "NotSPort",
+               "SPortPriv",
+               "NotSportPriv",
+               "DPort",
+               "NotDPort",
+               "DPortPriv",
+               "NotDPortPriv",
+               "SAddr",
+               "NotSAddr",
+               "DAddr",
+               "NotDAddr",
+               "Protocol",
+               "Family",
+               "State",
+               "InMap",
+               "NotInMap",
+               "CapabilitiesGained",
+               "InRange",
+               "NotInRange",
+               "SubString",
+               "SubStringIgnCase",
+               "CelExpr",
+               "FileType",
+               "NotFileType"
+              ],
+              "type": "string"
+             },
+             "values": {
+              "items": {
+               "type": "string"
+              },
+              "type": "array"
+             }
+            },
+            "required": [
+             "operator"
+            ],
+            "type": "object"
+           },
+           "type": "array"
+          }
+         },
+         "type": "object"
+        },
+        "maxItems": 5,
+        "type": "array"
+       },
+       "syscall": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "call"
+      ],
+      "type": "object"
+     },
+     "maxItems": 128,
+     "type": "array"
+    },
+    "options": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "value": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "name"
+      ],
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "podSelector": {
+     "additionalProperties": false,
+     "properties": {
+      "matchExpressions": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "key": {
+          "type": "string"
+         },
+         "operator": {
+          "enum": [
+           "In",
+           "NotIn",
+           "Exists",
+           "DoesNotExist"
+          ],
+          "type": "string"
+         },
+         "values": {
+          "items": {
+           "type": "string"
+          },
+          "type": "array"
+         }
+        },
+        "required": [
+         "key",
+         "operator"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "matchLabels": {
+       "additionalProperties": {
+        "maxLength": 63,
+        "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$",
+        "type": "string"
+       },
+       "type": "object"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "type": "object"
+  }
+ },
+ "required": [
+  "metadata",
+  "spec"
+ ],
+ "type": "object"
+}
