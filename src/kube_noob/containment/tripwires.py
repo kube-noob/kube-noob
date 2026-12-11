@@ -29,6 +29,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import yaml
+
 from kube_noob import attack_paths as ap
 from kube_noob.containment import assess, network, profile
 from kube_noob.errors import ConfigError, KubeNoobError
@@ -370,17 +372,27 @@ def parse_rule(rule: str) -> tuple[str, str] | None:
 # ------------------------------------------------------------------------- runtime enforcement policy generation (G525)
 #
 # `posture tripwires --enforce` writes Tetragon TracingPolicyNamespaced files for a small reviewed set of templates, for
-# the same reviewed workloads the tripwires above are compiled for. It writes text: nothing here applies a policy or
-# reads a cluster, and without `--enforce` nothing above changes by a byte. Every Tetragon fact below was read from
-# cilium/tetragon at 7b8d2bd81c00a3dcdfb2a887569d60a3df06864e (2026-12-11); the path is cited where it is used.
+# the reviewed workloads whose verdict is contained. It writes text: nothing here applies a policy or reads a cluster,
+# and without `--enforce` nothing above changes by a byte. Every Tetragon fact below was read from cilium/tetragon at
+# 7b8d2bd81c00a3dcdfb2a887569d60a3df06864e (2026-12-11), and every kernel fact from torvalds/linux at the tag named;
+# the path is cited where it is used.
 
 ENFORCE_SCHEMA = "kube-noob/enforcement-policies v1"
 TP_API_VERSION = "cilium.io/v1alpha1"
 TP_KIND = "TracingPolicyNamespaced"
 #: The annotation prefix every generated policy carries its provenance and semantics under.
 ANNOTATION = "kube-noob.io/"
-#: kernel_read_file_id READING_MODULE and kernel_load_data_id LOADING_MODULE are both 2 (include/linux/
-#: kernel_read_file.h; Tetragon's examples/tracingpolicy/modules-nohost.yaml matches "2" on both).
+#: Tetragon's two policy modes, as the `policy-mode` option spells them (pkg/tracingpolicy/mode.go). In `monitor` the
+#: BPF program skips the enforcement actions and still posts the event (bpf/process/generic_calls.h do_actions:
+#: "if it is, skip enforcement actions"; `post` stays true), so a monitor-mode policy shows what it would have acted on.
+MODES = ("monitor", "enforce")
+#: Monitor first: `enforce` is written only when it is asked for by name (rt31 M4).
+DEFAULT_MODE = "monitor"
+#: kernel_read_file_id READING_MODULE and kernel_load_data_id LOADING_MODULE are 2 from Linux 5.10
+#: (include/linux/kernel_read_file.h at v5.10: UNKNOWN, FIRMWARE, MODULE; Tetragon's examples/tracingpolicy/
+#: modules-nohost.yaml matches "2"). Before 5.10 they were not: include/linux/fs.h at v5.4 has FIRMWARE_PREALLOC_BUFFER
+#: at 2 and MODULE at 3, and at v5.9 FIRMWARE_EFI_EMBEDDED moved MODULE to 4 (rt31 M1). So the module template states
+#: Linux 5.10 or later, and claims nothing on an older kernel.
 _MODULE_ID = "2"
 #: MAY_WRITE in security_file_permission's mask (examples/tracingpolicy/filename_monitoring.yaml: "0x02 is MAY_WRITE").
 #: Matched with `Mask` (docs/concepts/tracing-policy/selectors.md: "arg & value"), so a write with MAY_APPEND is one.
@@ -394,28 +406,55 @@ ESCAPE_SUFFIXES = (
     *(p.removeprefix("/proc") if p.startswith("/proc/") else p.removeprefix("/sys") for p in ESCAPE_WRITES),
     "/release_agent",
 )
-#: Every option a generated policy carries. Tetragon refuses an Override on a security_ hook while kprobe_multi is in
-#: use ("can't override ... with kprobe_multi, use --disable-kprobe-multi option": generickprobe.go validateOverride,
-#: and useMulti is on wherever the kernel has kprobe_multi), so the policy turns it off for itself
-#: (docs/concepts/tracing-policy/options.md). policy-mode is stated rather than left to the default, so the file says
-#: what it does (docs/concepts/tracing-policy/mode.md; "enforce" and "monitor" are the values pkg/tracingpolicy/mode.go
-#: parses).
-_OPTIONS = ({"name": "disable-kprobe-multi", "value": "1"}, {"name": "policy-mode", "value": "enforce"})
+#: A kube-noob limit, not Tetragon's: at most this many generated policies on one kernel function per file. Each
+#: policy's Override on a security_ hook is its own fmod_ret program on that function's BPF trampoline, and a
+#: trampoline holds at most BPF_MAX_TRAMP_LINKS programs of every kind together: 38, or 27 on s390x
+#: (include/linux/bpf.h at v6.12). 32 leaves room for the node's other programs; every one also runs on the hook's
+#: hot path, security_file_permission's on every read and write (rt31 L3).
+MAX_PER_HOOK = 32
+#: The option a generated policy always carries. Tetragon refuses an Override on a security_ hook while kprobe_multi
+#: is in use ("can't override ... with kprobe_multi, use --disable-kprobe-multi option": generickprobe.go
+#: validateOverride, and useMulti is on wherever the kernel has kprobe_multi), so the policy turns it off for itself
+#: (docs/concepts/tracing-policy/options.md). `policy-mode` is always stated as well (mode.md), never left to a default.
+_MULTI_OFF = {"name": "disable-kprobe-multi", "value": "1"}
 _PREREQUISITES = (
     "Tetragon's TracingPolicyNamespaced CRD with its OCI runtime hooks installed; without them Tetragon applies a "
     "namespaced policy best-effort from the API server, and a container's first processes can run before it applies "
     "(docs/concepts/tracing-policy/k8s-filtering.md)",
-    "Override on a security_ hook: a kernel of 5.7 or later with BTF and BPF modify-return (fmod_ret); Tetragon "
-    "refuses the policy where fmod_ret is not available (selectors.md, Override action; generickprobe.go "
-    "validateOverride)",
+    "Override on a security_ hook: a kernel of 5.7 or later with BTF and BPF modify-return (fmod_ret); on arm64 the "
+    "BPF trampoline fmod_ret needs arrived in Linux 6.0 (arch/arm64/net/bpf_jit_comp.c); Tetragon refuses the policy "
+    "where fmod_ret is not available (selectors.md, Override action; generickprobe.go validateOverride)",
     "kprobe_multi off for this policy: the disable-kprobe-multi option is set",
     "Sigkill: large BPF programs, normally Linux 5.3 or later (selectors.md, Sigkill action)",
+)
+_MODULE_KERNEL = (
+    "Linux 5.10 or later on every node it is applied to: before 5.10 the kernel numbered READING_MODULE and "
+    "LOADING_MODULE 3 or 4, and the id this policy matches (2) was FIRMWARE_PREALLOC_BUFFER, so on an older kernel it "
+    "acts on a firmware load and never on a module load. A RHEL 8 kernel (4.18; the OpenShift releases whose nodes run "
+    "it) is not supported by this template"
+)
+#: Service meshes that inject containers into a pod at admission (an init container that runs iptables with NET_ADMIN,
+#: a proxy): the label or annotation each documents for turning injection on, on the pod or its Namespace, and the
+#: names of the containers they add. A reviewed pod that gets containers nobody reviewed gets no policy (rt31 M2).
+_MESH_KEYS = (
+    "istio-injection",
+    "istio.io/rev",
+    "sidecar.istio.io/inject",
+    "linkerd.io/inject",
+    "kuma.io/sidecar-injection",
+    "consul.hashicorp.com/connect-inject",
+    "openservicemesh.io/sidecar-injection",
+)
+_MESH_OFF = frozenset({"false", "disabled"})
+_MESH_CONTAINERS = frozenset(
+    {"istio-init", "istio-proxy", "istio-validation", "linkerd-init", "linkerd-proxy", "kuma-init", "kuma-sidecar"}
 )
 
 
 @dataclass(frozen=True)
 class Template:
-    """One reviewed enforcement template. ``refusal`` set: it is never generated with --enforce, for that reason."""
+    """One reviewed enforcement template. ``refusal`` set: it is never generated with --enforce, for that reason.
+    ``default``: generated when --enforce-template is not given; one that is not is generated only when named."""
 
     name: str
     trigger: str
@@ -426,6 +465,8 @@ class Template:
     source: str
     probes: tuple[dict[str, Any], ...] = ()
     refusal: str = ""
+    default: bool = True
+    prerequisites: tuple[str, ...] = ()
 
 
 def _override_kill() -> list[dict[str, Any]]:
@@ -435,23 +476,23 @@ def _override_kill() -> list[dict[str, Any]]:
     return [{"action": "Override", "argError": _EPERM}, {"action": "Sigkill"}]
 
 
+def _module_probe(call: str, args: list[dict[str, Any]], selector: dict[str, Any]) -> dict[str, Any]:
+    """A hook of examples/tracingpolicy/modules-nohost.yaml, minus its host-PID-namespace filter: the scope here is the
+    pods a podSelector selects, and that filter would exempt a pod run with hostPID. `syscall: false` is written out:
+    the CRD defaults it to true, which would hook the wrong symbol."""
+    return {
+        "call": call,
+        "syscall": False,
+        "return": True,
+        "args": args,
+        "returnArg": {"index": 0, "type": "int"},
+        "selectors": [selector],
+    }
+
+
 def _module_probes() -> tuple[dict[str, Any], ...]:
-    """The hooks and selectors of examples/tracingpolicy/modules-nohost.yaml, minus its host-PID-namespace filter: the
-    scope here is the pods a podSelector selects, and that filter would exempt a pod run with hostPID."""
-
-    def probe(call: str, args: list[dict[str, Any]], selector: dict[str, Any]) -> dict[str, Any]:
-        # `syscall: false` written out: the CRD defaults it to true, which would hook the wrong symbol.
-        return {
-            "call": call,
-            "syscall": False,
-            "return": True,
-            "args": args,
-            "returnArg": {"index": 0, "type": "int"},
-            "selectors": [selector],
-        }
-
     return (
-        probe(
+        _module_probe(
             "security_kernel_read_file",
             [{"index": 0, "type": "file"}, {"index": 1, "type": "int"}],
             {
@@ -459,7 +500,7 @@ def _module_probes() -> tuple[dict[str, Any], ...]:
                 "matchActions": _override_kill(),
             },
         ),
-        probe(
+        _module_probe(
             "security_kernel_load_data",
             [{"index": 0, "type": "int"}],
             {
@@ -467,8 +508,13 @@ def _module_probes() -> tuple[dict[str, Any], ...]:
                 "matchActions": _override_kill(),
             },
         ),
-        # The kernel asking for a module on the process's behalf: the call that needed it fails, the process lives.
-        probe(
+    )
+
+
+def _autoload_probes() -> tuple[dict[str, Any], ...]:
+    """The kernel asking for a module on the process's behalf: the call that needed it fails, the process lives."""
+    return (
+        _module_probe(
             "security_kernel_module_request",
             [{"index": 0, "type": "string"}],
             {"matchActions": [{"action": "Override", "argError": _EPERM}]},
@@ -503,30 +549,47 @@ def _escape_probes() -> tuple[dict[str, Any], ...]:
 TEMPLATES: dict[str, Template] = {
     "module-load": Template(
         "module-load",
-        trigger="a process in a selected pod asks the kernel to load a kernel module: finit_module "
-        "(security_kernel_read_file, id READING_MODULE), init_module (security_kernel_load_data, id LOADING_MODULE), "
-        "or a call that makes the kernel request one (security_kernel_module_request)",
-        action="explicit load: Override argError -1 and Sigkill; a module the kernel requests: Override argError -1",
-        kills="yes: the process that calls init_module or finit_module is killed (Sigkill); a process whose call made "
-        "the kernel request a module is not killed, that call fails",
-        prevents="yes: Override makes the security hook return -EPERM, so the kernel does not load the module",
+        trigger="a process in a selected pod loads a kernel module: finit_module (security_kernel_read_file, id "
+        "READING_MODULE) or init_module (security_kernel_load_data, id LOADING_MODULE)",
+        action="Override argError -1 and Sigkill",
+        kills="the process that calls init_module or finit_module is killed (Sigkill)",
+        prevents="Override makes the security hook return -EPERM, so the kernel does not load the module; on Linux "
+        "5.10 or later only",
         false_positives=(
             "a pod that loads a module on purpose (a CNI, CSI, VPN or GPU driver agent); such a pod is normally "
             "privileged, found not contained, and given no policy",
-            "a pod whose call needs a module the node has not loaded (a socket of an uncommon family, an iptables or "
-            "nftables match, a filesystem type): that call fails with EPERM where the kernel would have loaded it",
         ),
         source="cilium/tetragon examples/tracingpolicy/modules-nohost.yaml, "
         "examples/tracingpolicy/host-changes/monitor-kernel-modules.yaml",
         probes=_module_probes(),
+        prerequisites=(_MODULE_KERNEL,),
+    ),
+    "module-autoload": Template(
+        "module-autoload",
+        trigger="a call in a selected pod makes the kernel request a module it has not loaded "
+        "(security_kernel_module_request)",
+        action="Override argError -1",
+        kills="no: the process lives, and the call that needed the module fails",
+        prevents="Override makes the request fail, so the kernel does not load the module",
+        false_positives=(
+            "LOUD: ordinary software needs modules the kernel loads on request: iptables or nftables run by an init "
+            "container with NET_ADMIN (a service mesh's), an SCTP, kTLS or AF_ALG socket, a filesystem type mounted in "
+            "the pod's own user namespace. Each of those calls fails where the kernel would have loaded the module, "
+            "and the caller reports it as its own error (EAFNOSUPPORT, EPROTONOSUPPORT or ENOENT), not as EPERM. "
+            "Not generated unless named",
+        ),
+        source="cilium/tetragon examples/tracingpolicy/modules-nohost.yaml, "
+        "examples/tracingpolicy/host-changes/monitor-kernel-modules.yaml",
+        probes=_autoload_probes(),
+        default=False,
     ),
     "escape-writes": Template(
         "escape-writes",
         trigger="a write the kernel is about to let through (security_file_permission, MAY_WRITE in its mask) to a "
         "file whose path ends like a node escape hatch: " + ", ".join(ESCAPE_SUFFIXES),
         action="Override argError -1 and Sigkill",
-        kills="yes: the writing process is killed (Sigkill)",
-        prevents="yes: Override makes security_file_permission return -EPERM, so the write does not happen",
+        kills="the writing process is killed (Sigkill)",
+        prevents="Override makes security_file_permission return -EPERM, so the write does not happen",
         false_positives=(
             "a pod that tunes its node on purpose (a sysctl or core dump handler agent); such a pod is normally "
             "privileged, found not contained, and given no policy",
@@ -551,10 +614,12 @@ TEMPLATES: dict[str, Template] = {
         "probes and ordinary scripts also match, so a kill would take down healthy pods on a false positive; and "
         "Sigkill does not stop the connection it is sent in (Tetragon docs/concepts/enforcement). Watch for it with "
         "posture tripwires and read it back with posture contain --sensor-events",
+        default=False,
     ),
 }
-#: Generated when --enforce-template is not given: every template that may be.
+#: Every template that may be generated, and the ones generated when --enforce-template is not given.
 ELIGIBLE = tuple(name for name, t in TEMPLATES.items() if not t.refusal)
+DEFAULT_TEMPLATES = tuple(name for name in ELIGIBLE if TEMPLATES[name].default)
 
 
 def override_problem(probe: dict[str, Any]) -> str | None:
@@ -602,10 +667,10 @@ def template_problem(t: Template) -> str | None:
 
 
 def choose_templates(names: str | None) -> tuple[str, ...]:
-    """The templates --enforce-template names (comma-separated), in catalogue order; every eligible one when None.
+    """The templates --enforce-template names (comma-separated), in catalogue order; the default ones when None.
     ConfigError on a name that is not a template, or on one that may not be enforced, with the reason."""
     if names is None:
-        chosen = list(ELIGIBLE)
+        chosen = list(DEFAULT_TEMPLATES)
     else:
         given = [n.strip() for n in names.split(",")]
         if not all(given):
@@ -613,7 +678,7 @@ def choose_templates(names: str | None) -> tuple[str, ...]:
         unknown = sorted({n for n in given if n not in TEMPLATES})
         if unknown:
             raise ConfigError(
-                f"--enforce-template: {', '.join(unknown)} is not a reviewed template; the templates are "
+                f"--enforce-template: {_safe(', '.join(unknown))} is not a reviewed template; the templates are "
                 + ", ".join(TEMPLATES)
             )
         chosen = [n for n in TEMPLATES if n in given]
@@ -629,51 +694,77 @@ _LABEL_KEY = re.compile(
     r"[A-Za-z0-9])?\Z"
 )
 _LABEL_VALUE = re.compile(r"^(?:(?:[A-Za-z0-9][-A-Za-z0-9_.]{0,61})?[A-Za-z0-9])?\Z")
+_PLAIN = re.compile(r"^[A-Za-z0-9][-A-Za-z0-9_./#\[\]]{0,600}\Z")
 
 
-def _match_labels(site: Any) -> tuple[dict[str, str], str]:
-    """The workload's podSelector, as matchLabels only, and where it came from; or ({}, why not). The controller's own
-    selector where it has one (immutable on a Deployment, so a rollout that changes the template's labels does not
-    silently move the policy off its pods); otherwise the pod's or the template's labels."""
-    obj, kind = site.obj, str(site.obj.get("kind"))
-    spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
-    selector = spec.get("selector") if kind != "Pod" else None
-    if isinstance(selector, dict) and ("matchLabels" in selector or "matchExpressions" in selector):
-        if selector.get("matchExpressions"):
-            return {}, "its selector has matchExpressions; kube-noob writes a podSelector of matchLabels only"
-        labels, origin = selector.get("matchLabels"), "spec.selector.matchLabels"
-    elif isinstance(selector, dict) and selector:
-        labels, origin = selector, "spec.selector"  # a ReplicationController's or DeploymentConfig's plain map
-    else:
-        labels, origin = site.template.labels(), "the pod's labels" if kind == "Pod" else "the pod template's labels"
-    if not isinstance(labels, dict) or not labels:
-        return {}, "it has no labels to select its pods by, and a namespace-wide policy is not this workload's scope"
-    out = {str(k): str(v) for k, v in labels.items()}
-    bad = sorted(k for k, v in out.items() if not (_LABEL_KEY.match(k) and _LABEL_VALUE.match(v)))
-    if bad:
-        return {}, f"its selector label {bad[0]!r} is not a plain Kubernetes label, so kube-noob will not write it"
-    return dict(sorted(out.items())), origin
+def _safe(text: str) -> str:
+    """Text from the input, as it may be shown in a message: as it is when it is plain, else JSON-quoted (one line)."""
+    return text if _PLAIN.match(text) else json.dumps(text)[:200]
 
 
-def _scope(
-    ref: str, site: Any, others: list[tuple[str, Any]], verdict: str | None
-) -> tuple[dict[str, Any] | None, str]:
-    """(scope, "") or (None, why the scope cannot be established)."""
-    from kube_noob.audit.podspec import selector_decides
-
-    ns, name = ap._ns(site.obj), ap._name(site.obj)
-    if "#" in ref:
+def _identity(ref: str, site: Any) -> tuple[tuple[str, str, str] | None, str]:
+    """(kind, namespace, name) as the manifest states them, or (None, why kube-noob will not write them). Checked for
+    every reviewed workload before anything else, its verdict included: nothing from the input reaches the file, a
+    comment or a message until it is a plain Kubernetes name (rt31 H1)."""
+    meta = site.obj.get("metadata") if isinstance(site.obj.get("metadata"), dict) else {}
+    kind, ns, name = site.obj.get("kind"), meta.get("namespace"), meta.get("name")
+    if not isinstance(ns, str) or not ns:
+        # Never `default`: a policy in a namespace the manifest did not state is a scope nobody reviewed (rt31 M5).
+        return None, "its namespace is not stated, and kube-noob does not assume one for an enforcement policy"
+    if not (isinstance(name, str) and _NAME.match(ns) and _NAME.match(name) and isinstance(kind, str)):
+        return None, "its namespace or name is not a plain Kubernetes name, so kube-noob will not write it"
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,62}", kind):
+        return None, "its kind is not a plain Kubernetes kind"
+    if ref != f"{kind}/{ns}/{name}" and "[" not in ref:
         return None, "the input holds two objects of this name, so which one was reviewed is not known"
     if "[" in ref or not site.template.labels_complete:
         return None, "an operator sets this pod's labels from objects the input does not hold"
-    if not (_NAME.match(ns) and _NAME.match(name)):
-        return None, "its namespace or name is not a plain Kubernetes name, so kube-noob will not write it"
-    labels, origin = _match_labels(site)
+    return (kind, ns, name), ""
+
+
+def _match_labels(kind: str, ref: str, site: Any) -> tuple[dict[str, str], str]:
+    """The workload's podSelector, as matchLabels only, and where it came from; or ({}, why not). A controller is
+    scoped by its own selector and nothing else (immutable on a Deployment, so a rollout that changes the template's
+    labels does not move the policy off its pods; rt31 L2); a Pod by its own labels."""
+    obj = site.obj
+    spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
+    if kind == "Pod":
+        meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+        labels, origin = meta.get("labels"), f"the labels of {ref}"
+    else:
+        selector = spec.get("selector")
+        if isinstance(selector, dict) and ("matchLabels" in selector or "matchExpressions" in selector):
+            if selector.get("matchExpressions"):
+                return {}, "its selector has matchExpressions; kube-noob writes a podSelector of matchLabels only"
+            labels, origin = selector.get("matchLabels"), f"spec.selector.matchLabels of {ref}"
+        elif isinstance(selector, dict) and selector:
+            labels, origin = selector, f"spec.selector of {ref}"  # a ReplicationController's or DeploymentConfig's map
+        else:
+            return {}, (
+                "it states no selector of its own (a Job's or CronJob's is generated by the API server), and a "
+                "controller is scoped only by its own selector, never by its template's labels"
+            )
+    if not isinstance(labels, dict) or not labels:
+        return {}, "it has no labels to select its pods by, and a namespace-wide policy is not this workload's scope"
+    for k, v in labels.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            # True would be written as 'True' and select nothing the API server would label (rt31 L1).
+            return {}, f"its selector label {_safe(str(k))} has a value that is not a string"
+        if not (_LABEL_KEY.match(k) and _LABEL_VALUE.match(v)):
+            return {}, f"its selector label {_safe(k)} is not a plain Kubernetes label, so kube-noob will not write it"
+    return dict(sorted(labels.items())), origin
+
+
+def _scope(ref: str, kind: str, ns: str, site: Any, others: list[tuple[str, Any]]) -> tuple[dict[str, Any] | None, str]:
+    """(scope, "") or (None, why the scope cannot be established)."""
+    from kube_noob.audit.podspec import selector_decides
+
+    labels, origin = _match_labels(kind, ref, site)
     if not labels:
         return None, origin
     selector = {"matchLabels": labels}
     if selector_decides(selector, site.template) is not True:
-        return None, f"its {origin} do not select its own pods"
+        return None, f"{origin} does not select its own pods"
     shared = sorted(
         other_ref
         for other_ref, other in others
@@ -681,16 +772,50 @@ def _scope(
     )
     if shared:
         return None, (
-            f"its selector ({_shown(labels)}) also selects the pods of {', '.join(shared[:5])}"
+            f"its selector ({_shown(labels)}) also selects the pods of {', '.join(_safe(s) for s in shared[:5])}"
             + (f" and {len(shared) - 5} more" if len(shared) > 5 else "")
             + ": the policy's scope would not be this workload's alone"
         )
-    return {
-        "namespace": ns,
-        "podSelector": selector,
-        "origin": origin,
-        "verdict": verdict or "",
-    }, ""
+    return {"podSelector": selector, "origin": origin}, ""
+
+
+def _injected(site: Any, namespaces: dict[str, dict[str, Any]], ns: str) -> str:
+    """Why this workload's pods get containers nobody reviewed, or "": a mesh injects an init container and a proxy at
+    admission, and a pod in its own user namespace may ask the kernel for modules for what it does inside it."""
+    spec = site.spec
+    if spec.get("hostUsers") is False:
+        return (
+            "it runs in its own user namespace (hostUsers: false), where the kernel loads modules on request for what "
+            "the pod may do inside it (a mount, a socket)"
+        )
+    nsobj = namespaces.get(ns, {})
+    marks = {
+        **_strs(nsobj.get("labels")),
+        **_strs(nsobj.get("annotations")),
+        **site.template.labels(),
+        **_template_annotations(site),
+    }
+    for key in _MESH_KEYS:
+        if key in marks and (key == "istio.io/rev" or str(marks[key]).lower() not in _MESH_OFF):
+            return f"a service mesh injects containers into its pods ({key}), and they were not reviewed"
+    names = {
+        str(c.get("name")) for k in ("initContainers", "containers") for c in spec.get(k) or [] if isinstance(c, dict)
+    }
+    if names & _MESH_CONTAINERS:
+        return f"it carries a service mesh's injected container ({sorted(names & _MESH_CONTAINERS)[0]})"
+    return ""
+
+
+def _strs(value: Any) -> dict[str, str]:
+    return {str(k): str(v) for k, v in value.items()} if isinstance(value, dict) else {}
+
+
+def _template_annotations(site: Any) -> dict[str, str]:
+    from kube_noob.yamlio import get_path
+
+    path = ("metadata",) if site.obj.get("kind") == "Pod" else site.template.template_metadata_path
+    meta = get_path(site.obj, path) if path is not None else None
+    return _strs(meta.get("annotations")) if isinstance(meta, dict) else {}
 
 
 def _belonging(named: list[tuple[str, Any]]) -> dict[str, set[str]]:
@@ -715,31 +840,39 @@ def _policy_name(template: str, kind: str, name: str) -> str:
     return base[:236].rstrip("-.") + "-" + hashlib.sha256(base.encode()).hexdigest()[:16]
 
 
-def _policy(t: Template, ref: str, scope: dict[str, Any], digest: str) -> dict[str, Any]:
+def _policy(
+    t: Template, ref: str, ident: tuple[str, str, str], scope: dict[str, Any], digest: str, mode: str
+) -> dict[str, Any]:
     from kube_noob import __version__
 
-    kind, _, rest = ref.partition("/")
-    ns, _, name = rest.partition("/")
+    kind, ns, name = ident
     pname = _policy_name(t.name, kind, name)
     sel = _shown(scope["podSelector"]["matchLabels"])
-    scope_text = (
-        f"TracingPolicyNamespaced in namespace {ns}, podSelector {sel} (from {ref}'s {scope['origin']}); no host "
-        "processes, no other namespace"
+    acting = mode == "enforce"
+    elided = (
+        "no, while policy-mode is monitor: Tetragon skips the action and still reports the match "
+        "(bpf/process/generic_calls.h do_actions); with policy-mode enforce: "
     )
     annotations = {
         "generated-by": f"kube-noob {__version__} runtime enforcement policy generation",
         "input-digest": f"sha256:{digest}",
         "workload": ref,
+        "verdict": "contained",
         "template": t.name,
+        "mode": mode,
         "trigger": t.trigger,
-        "scope": scope_text,
+        "scope": f"TracingPolicyNamespaced in namespace {ns}, podSelector {sel} (from {scope['origin']}); no host "
+        "processes, no other namespace",
         "validate-scope": f"kubectl get pods -n {ns} -l {sel}",
         "action": t.action,
-        "kills-process": t.kills,
-        "prevents-operation": t.prevents,
-        "prerequisites": "; ".join(_PREREQUISITES),
+        "kills-process": t.kills if acting else elided + t.kills,
+        "prevents-operation": t.prevents if acting else elided + t.prevents,
+        "prerequisites": "; ".join((*t.prerequisites, *_PREREQUISITES)),
         "false-positive-risks": "; ".join(t.false_positives),
         "source": t.source,
+        "promote": "reviewed in monitor mode first; re-run with --enforce-mode enforce to write policy-mode enforce"
+        if not acting
+        else "written in enforce mode; set policy-mode to monitor to stop the actions without removing the policy",
         "rollback": f"kubectl delete tracingpoliciesnamespaced.cilium.io {pname} -n {ns}",
     }
     return {
@@ -752,7 +885,7 @@ def _policy(t: Template, ref: str, scope: dict[str, Any], digest: str) -> dict[s
         },
         "spec": {
             "podSelector": json.loads(json.dumps(scope["podSelector"])),
-            "options": [dict(o) for o in _OPTIONS],
+            "options": [dict(_MULTI_OFF), {"name": "policy-mode", "value": mode}],
             "kprobes": json.loads(json.dumps(list(t.probes))),
         },
     }
@@ -767,13 +900,28 @@ def _schema() -> dict[str, Any]:
 
 
 _DNS_SUBDOMAIN = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*\Z")
+_REQUIRED_ANNOTATIONS = (
+    "generated-by",
+    "input-digest",
+    "verdict",
+    "mode",
+    "trigger",
+    "scope",
+    "action",
+    "kills-process",
+    "prevents-operation",
+    "prerequisites",
+    "false-positive-risks",
+    "rollback",
+)
 
 
 def validate_policy(policy: dict[str, Any]) -> list[str]:
     """Every reason this policy is not one kube-noob may write: the vendored TracingPolicyNamespaced schema (pruned
     from Tetragon's CRD to the fields written here, unknown fields refused, since the API server would drop one
     without a word), and what the schema cannot say: the kind, a namespace, a non-empty podSelector, an explicit
-    `syscall` on every hook, an Override Tetragon would accept, and the options it needs."""
+    `syscall` on every hook, an Override Tetragon would accept, the options it needs, and a mode the annotations and
+    the option agree on."""
     from jsonschema import Draft7Validator
 
     problems = [
@@ -786,19 +934,27 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         problems.append(f"not a {TP_API_VERSION} {TP_KIND}: node-wide policies are never generated")
     name, ns = str(meta.get("name", "")), str(meta.get("namespace", ""))
     if not (len(name) <= 253 and _DNS_SUBDOMAIN.match(name)):
-        problems.append(f"metadata.name {name!r} is not a DNS subdomain name")
+        problems.append(f"metadata.name {_safe(name)} is not a DNS subdomain name")
     if not _NAME.match(ns):
         problems.append("metadata.namespace is not a plain Kubernetes name")
     annotations = meta.get("annotations")
     if not isinstance(annotations, dict) or any(not isinstance(v, str) for v in annotations.values()):
         problems.append("metadata.annotations is not a map of strings")  # an empty map is caught as lacking below
+        annotations = {}
     elif missing := sorted({ANNOTATION + k for k in _REQUIRED_ANNOTATIONS} - set(annotations)):
         problems.append(f"metadata.annotations lacks {', '.join(missing)}")
+    if annotations.get(ANNOTATION + "verdict", "contained") != "contained":
+        problems.append("a policy is generated only for a workload whose verdict is contained")
     if not (isinstance(spec.get("podSelector"), dict) and spec["podSelector"].get("matchLabels")):
         problems.append("spec.podSelector.matchLabels is empty: the policy would select every pod in the namespace")
-    options = {(o.get("name"), o.get("value")) for o in spec.get("options") or [] if isinstance(o, dict)}
-    if not {(o["name"], o["value"]) for o in _OPTIONS} <= options:
-        problems.append("spec.options lacks disable-kprobe-multi or policy-mode")
+    options = [o for o in spec.get("options") or [] if isinstance(o, dict)]
+    modes = [o.get("value") for o in options if o.get("name") == "policy-mode"]
+    if (_MULTI_OFF["name"], _MULTI_OFF["value"]) not in {(o.get("name"), o.get("value")) for o in options}:
+        problems.append("spec.options lacks disable-kprobe-multi")
+    if len(modes) != 1 or modes[0] not in MODES:
+        problems.append(f"spec.options must state policy-mode once, as one of {', '.join(MODES)}")
+    elif annotations.get(ANNOTATION + "mode", modes[0]) != modes[0]:
+        problems.append("the mode annotation and the policy-mode option disagree")
     for i, probe in enumerate(spec.get("kprobes") or []):
         if not isinstance(probe, dict):
             continue
@@ -810,35 +966,40 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     return problems
 
 
-_REQUIRED_ANNOTATIONS = (
-    "generated-by",
-    "input-digest",
-    "trigger",
-    "scope",
-    "action",
-    "kills-process",
-    "prevents-operation",
-    "prerequisites",
-    "false-positive-risks",
-    "rollback",
-)
+def canonical_digest(docs: list[Any]) -> str:
+    """The input's digest whatever order its documents came in (rt31 L4)."""
+    each = sorted(json.dumps(d, sort_keys=True, default=str) for d in docs)
+    return hashlib.sha256(json.dumps(each).encode()).hexdigest()
 
 
 def compile_enforcement(
-    docs: list[Any], prof: profile.Profile, templates: tuple[str, ...], *, canary: str | None = None
+    docs: list[Any],
+    prof: profile.Profile,
+    templates: tuple[str, ...],
+    *,
+    mode: str = DEFAULT_MODE,
+    canary: str | None = None,
 ) -> dict[str, Any]:
     """Runtime enforcement policies for the reviewed workloads: one TracingPolicyNamespaced per workload and template,
-    for every workload the verdict did not find open. A workload already open gets none and is named (its cuts are the
-    work, as for a tripwire). A workload whose scope cannot be established is named under ``refused`` with the reason;
-    the command refuses the whole run then, so no file is written that leaves a reviewed workload out unseen."""
+    for every workload whose verdict is contained. Under ``refused``: a workload whose identity or scope cannot be
+    established -- the command refuses the whole run then, so no file leaves a reviewed workload out unseen. Under
+    ``notGenerated``, listed: a workload whose verdict is not contained, or whose pods get containers nobody
+    reviewed. ConfigError when a template may not be enforced, or a hook would carry more than MAX_PER_HOOK."""
+    if mode not in MODES:
+        raise ConfigError(f"--enforce-mode is one of {', '.join(MODES)}")
     for name in templates:
         why = template_problem(TEMPLATES[name])
         if why:
             raise ConfigError(f"runtime enforcement policy generation refused for {name}: {why}")
-    digest = hashlib.sha256(json.dumps(docs, sort_keys=True, default=str).encode()).hexdigest()
+    digest = canonical_digest(docs)
     report = assess.assess_documents(docs, prof, input_digest=digest)
     verdicts = {w["workload"]: w["verdict"] for w in report["workloads"]}
     data = [d for d in docs if isinstance(d, dict)]
+    namespaces = {
+        str(d["metadata"]["name"]): d["metadata"]
+        for d in data
+        if d.get("kind") == "Namespace" and isinstance(d.get("metadata"), dict) and d["metadata"].get("name")
+    }
     every = ap._sites(ap.Inventory.from_documents(data), owned=True)
     named = sorted(zip(network._refs(every), every, strict=True), key=lambda rs: rs[0])
     belongs = _belonging(named)
@@ -849,29 +1010,59 @@ def compile_enforcement(
         if belongs[ref]:
             # A ReplicaSet or Pod of a controller in the input: the controller's policy, by its selector, is its.
             continue
-        if verdicts.get(ref) == "not-contained":
+        ident, why = _identity(ref, site)
+        if ident is None:
+            refused.append({"workload": ref, "reason": why})
+            continue
+        verdict = verdicts.get(ref)
+        if verdict != "contained":
             not_generated.append(
-                {"workload": ref, "reason": "already not contained: the ledger's cuts are the work, not enforcement"}
+                {
+                    "workload": ref,
+                    "reason": "already not contained: the ledger's cuts are the work, not enforcement"
+                    if verdict == "not-contained"
+                    else f"its verdict is {verdict or 'not reached'}, not contained: enforcement is generated only "
+                    "where the verdict holds",
+                }
             )
             continue
+        injected = _injected(site, namespaces, ident[1])
+        if injected:
+            not_generated.append({"workload": ref, "reason": injected})
+            continue
         others = [(r, o) for r, o in named if r != ref and ref not in belongs[r]]
-        scope, why = _scope(ref, site, others, verdicts.get(ref))
+        scope, why = _scope(ref, ident[0], ident[1], site, others)
         if scope is None:
             refused.append({"workload": ref, "reason": why})
             continue
         for name in templates:
-            policy = _policy(TEMPLATES[name], ref, scope, report["inputDigest"])
+            policy = _policy(TEMPLATES[name], ref, ident, scope, report["inputDigest"], mode)
             problems = validate_policy(policy)
             if problems:
                 raise KubeNoobError(f"a generated policy failed its own validation, refused: {problems[0]}")
             policies.append({"workload": ref, "template": name, "policy": policy})
+    hooks: dict[str, int] = {}
+    for p in policies:
+        for probe in p["policy"]["spec"]["kprobes"]:
+            hooks[probe["call"]] = hooks.get(probe["call"], 0) + 1
+    over = {call: n for call, n in sorted(hooks.items()) if n > MAX_PER_HOOK}
+    if over:
+        raise ConfigError(
+            "runtime enforcement policy generation refused: "
+            + ", ".join(f"{n} policies on {call}" for call, n in over.items())
+            + f", over kube-noob's limit of {MAX_PER_HOOK} per kernel function (each is a program on that function's "
+            "BPF trampoline, which holds 38 of every kind together, and each runs on its hot path). Review fewer "
+            "workloads with -f, or fewer templates with --enforce-template"
+        )
     return {
         "schema": ENFORCE_SCHEMA,
         "engine": "tetragon",
+        "mode": mode,
         "inputDigest": report["inputDigest"],
         "verdict": report["verdict"],
         "templates": list(templates),
         "policies": policies,
+        "policiesPerHook": dict(sorted(hooks.items())),
         "notGenerated": not_generated,
         "refused": refused,
         "applied": False,
@@ -881,40 +1072,58 @@ def compile_enforcement(
 
 
 ENFORCE_HEADER = (
-    "# kube-noob runtime enforcement policy generation: Tetragon TracingPolicyNamespaced files.\n"
-    "# NOTHING HERE HAS BEEN APPLIED. kube-noob never applies a policy and never contacts a cluster.\n"
-    "# Each policy below can KILL a process (Sigkill) and make a kernel call fail (Override) in the pods it selects.\n"
-    "# Promotion path, never automatic: monitor (`posture tripwires` without --enforce) -> review the matches\n"
-    "# (`posture contain --sensor-events`) -> validate the scope (each policy's validate-scope annotation) ->\n"
-    "# approve -> apply this file. To load a policy without its actions first, set its policy-mode option to\n"
-    "# monitor: Tetragon then elides the enforcement and still reports the matches.\n"
-    "# Roll back: delete the policy (each policy's rollback annotation is the command).\n"
+    "kube-noob runtime enforcement policy generation: Tetragon TracingPolicyNamespaced files.\n"
+    "NOTHING HERE HAS BEEN APPLIED. kube-noob never applies a policy and never contacts a cluster.\n"
+    "With policy-mode enforce, each policy below can KILL a process (Sigkill) and make a kernel call fail (Override)\n"
+    "in the pods it selects; with policy-mode monitor, Tetragon reports the match and does neither.\n"
+    "Promotion path, never automatic: monitor (`posture tripwires` without --enforce, then this file as written in\n"
+    "monitor mode) -> review the matches (`posture contain --sensor-events`) -> validate the scope (each policy's\n"
+    "validate-scope annotation) -> approve -> re-run with --enforce-mode enforce and apply that file.\n"
+    "Roll back: delete the policy (each policy's rollback annotation is the command).\n"
 )
 
 
 def _comment(text: str) -> str:
-    return "".join(f"# {line}\n" for line in text.splitlines())
+    """Every line of ``text`` as a YAML comment. ``splitlines`` breaks on every line break YAML knows (\\r, \\x85,
+    \\u2028, \\u2029) and more, so no character in it can end the comment and start a document (rt31 H1)."""
+    return "".join(f"# {line}\n" for line in text.splitlines() or [""])
 
 
 def render_enforcement(doc: dict[str, Any]) -> str:
-    """The policies as one YAML stream, header first, each policy after a comment that says what it does."""
+    """The policies as one YAML stream, header first, each policy after a comment that says what it does. Refused
+    (KubeNoobError) unless the stream parses back to exactly the generated policies, so no text path can put a
+    document in the file that kube-noob did not generate and validate (rt31 H1)."""
     from kube_noob import __version__
     from kube_noob.yamlio import dump_yaml
 
-    out = [ENFORCE_HEADER, f"# Generated by kube-noob {__version__} from input sha256:{doc['inputDigest']}.\n"]
-    out += [f"# Not generated: {n['workload']}: {n['reason']}.\n" for n in doc["notGenerated"]]
+    out = [
+        _comment(ENFORCE_HEADER),
+        _comment(
+            f"Mode: policy-mode {doc['mode']}"
+            + (
+                " (monitor first: Tetragon reports and does not act; re-run with --enforce-mode enforce after the "
+                "matches were reviewed)."
+                if doc["mode"] == "monitor"
+                else " (Tetragon acts: Sigkill and Override run)."
+            )
+        ),
+        _comment(f"Generated by kube-noob {__version__} from input sha256:{doc['inputDigest']}."),
+    ]
+    out += [_comment(f"Not generated: {n['workload']}: {n['reason']}.") for n in doc["notGenerated"]]
     witness = doc.get("canary")
     if witness:
         out.append(
-            f"# Canary {witness['nonce']}: run once on each node, then give Tetragon's export to `kube-noob posture "
-            f"contain --sensor-events FILE --canary {witness['nonce']}`. It is a shell no-op: it loads no module and "
-            "writes no file,\n# so no policy here matches it. Nothing exempts it by name or path, which a payload "
-            "could copy.\n"
-            + "".join(f"#   node {f['node']}: {f['command']}\n" for f in witness["fire"])
+            _comment(
+                f"Canary {witness['nonce']}: run once on each node, then give Tetragon's export to `kube-noob posture "
+                f"contain --sensor-events FILE --canary {witness['nonce']}`. It is a shell no-op: it loads no module "
+                "and writes no file, so no policy here matches it. Nothing exempts it by name or path, which a payload "
+                "could copy."
+            )
+            + "".join(_comment(f"  node {f['node']}: {f['command']}") for f in witness["fire"])
             + (
                 ""
                 if witness["fire"]
-                else "#   (the input names no node for any pod: export the Pods with their status)\n"
+                else _comment("  (the input names no node for any pod: export the Pods with their status)")
             )
         )
     for p in doc["policies"]:
@@ -924,6 +1133,7 @@ def render_enforcement(doc: dict[str, Any]) -> str:
             "---\n"
             + _comment(
                 f"Policy {meta['name']} in namespace {meta['namespace']}, for {p['workload']} ({p['template']}).\n"
+                f"mode: policy-mode {notes['mode']}\n"
                 f"trigger: {notes['trigger']}\n"
                 f"scope: {notes['scope']}\n"
                 f"action: {notes['action']}\n"
@@ -936,4 +1146,21 @@ def render_enforcement(doc: dict[str, Any]) -> str:
             )
             + dump_yaml(p["policy"], sort_keys=False, default_flow_style=False, width=4096)
         )
-    return "".join(out)
+    text = "".join(out)
+    _holds_only_the_policies(text, doc)
+    return text
+
+
+def _holds_only_the_policies(text: str, doc: dict[str, Any]) -> None:
+    """The last word on the file: it parses to exactly the policies generated and validated, in order, every one a
+    TracingPolicyNamespaced -- whatever any comment, header or future text path wrote around them."""
+    try:
+        parsed = [d for d in yaml.safe_load_all(text) if d is not None]
+    except yaml.YAMLError as exc:
+        raise KubeNoobError(f"the enforcement file does not parse back, refused: {exc}") from exc
+    expected = [p["policy"] for p in doc["policies"]]
+    if parsed != expected or any(not isinstance(d, dict) or d.get("kind") != TP_KIND for d in parsed):
+        raise KubeNoobError(
+            "the enforcement file does not hold exactly the generated policies, refused: "
+            f"{len(parsed)} document(s) where {len(expected)} TracingPolicyNamespaced were generated"
+        )

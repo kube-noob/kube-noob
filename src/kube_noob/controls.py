@@ -1130,10 +1130,13 @@ def _runtime_controls() -> list[Control]:
                 "or a read of the node's own credentials",
                 "every rule warns and never blocks; an unfired tripwire proves nothing",
                 "with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon "
-                "TracingPolicyNamespaced files for the reviewed templates module-load and escape-writes, Override and "
-                "Sigkill on security_ hooks, scoped to each reviewed workload's own selector, written and never "
-                "applied; a scope that cannot be established, reverse-shell (monitor only) or an Override Tetragon "
-                "would not honour is refused",
+                "TracingPolicyNamespaced files for contained workloads only, in policy-mode monitor unless "
+                "--enforce-mode enforce is given, for the reviewed templates module-load (Linux 5.10 or later) and "
+                "escape-writes (module-autoload only when named): Override and Sigkill on security_ hooks, scoped to "
+                "the controller's own selector in the namespace the manifest states, written and never applied; an "
+                "identity or scope that cannot be established, reverse-shell (monitor only), an Override Tetragon "
+                "would not honour, or more than 32 policies on one kernel function is refused; a pod a service mesh "
+                "injects into, or with hostUsers: false, is listed and gets none",
             ),
             "kube-noob posture tripwires -f k8s/ --profile profile.yaml",
             ("T1611", "T1552.005"),
