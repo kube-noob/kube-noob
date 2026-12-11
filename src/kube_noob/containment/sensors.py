@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import posixpath
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import limits
@@ -115,6 +116,18 @@ STOCK_RULES: dict[str, str] = {
     # the node: what an escape from the pod reaches (RC-7). "Packet socket created in container" is above (RC-4).
     "linux kernel module injection detected": "RC-7",
     "bpf program not profiled": "RC-7",
+    # G522, as written in falcosecurity/rules at e7b066b (2026-10-22): stable "Detect release_agent File Container
+    # Escapes" (CRITICAL; open_write, so the open succeeded, of a file named release_agent by a thread holding
+    # CAP_SYS_ADMIN), incubating "Mount Launched in Privileged Container" (WARNING; the mount binary run), sandbox
+    # "Container Access to Host Sensitive Paths" (WARNING; a file under /host/, /rootfs/ or /hostfs/ opened): each RC-7.
+    # Stable "Find AWS Credentials" and "Search Private Keys or Passwords" (grep or find for credentials): RC-3.
+    # No stock rule watches core_pattern, sysrq-trigger, a ServiceAccount token, a cloud credential file or a
+    # kubeconfig: those are read from the `fd.name` of any alert (see `_falco_access`).
+    "detect release_agent file container escapes": "RC-7",
+    "mount launched in privileged container": "RC-7",
+    "container access to host sensitive paths": "RC-7",
+    "find aws credentials": "RC-3",
+    "search private keys or passwords": "RC-3",
 }
 
 
@@ -226,6 +239,251 @@ class Primitive:
     relation: str
     state: str
     what: str
+    #: Which reading wrote it, and so which runtime control it is evidence for (G522).
+    basis: str = KERNEL_BASIS
+
+
+#: G522: container escape writes, namespace joins and credential file reads. The kprobe hooks, by the `function_name`
+#: Tetragon writes, each one cilium/tetragon at 6c6e47f (2026-12-11) attaches a shipped policy or documented use case
+#: to: security_file_permission (a `file` and the int mask, 2 MAY_WRITE and 4 MAY_READ, with an int return:
+#: examples/quickstart/file_monitoring.yaml, tracingpolicy/filename_monitoring.yaml, docs/.../use-cases/
+#: filename-access.md), security_path_truncate (a `path`, an int return: the same files), fd_install (an int and a
+#: `file`, no return: an fd installed is an open that succeeded, in a mode it does not say; tracingpolicy/
+#: fd_install_*.yaml), sys_mount (syscall; string source and target, by position unless the policy labels them:
+#: tracingpolicy/sys_mount.yaml) and sys_setns (syscall; int fd and int nstype: docs/.../use-cases/process-lifecycle/
+#: namespace-access.md, whose own enforcing policy leaves out pid 0 and 1 in the container's namespace). A syscall is
+#: written with its architecture's prefix (hooks.md: "the event generated as output currently includes the prefix").
+#: NOT matched, not confirmed in any shipped policy: security_sb_mount, path_mount, security_file_open; the LSM hook
+#: file_open (tracingpolicy/lsm_file_open.yaml) is a `process_lsm` event, named as every LSM hook is. Falco's "Change
+#: thread namespace" is not read by its name (runc calls setns on every exec, G508); its `evt.type` setns is read as
+#: any alert's is, with the runtime's own processes and pid 1 left out as Tetragon's policy leaves them out.
+ESCAPE_BASIS = (
+    "container escape writes and credential file reads in runtime sensor events (Tetragon kprobes, Falco), as read by "
+    "kube_noob.containment.sensors"
+)
+FILE_HOOKS = frozenset({"security_file_permission", "security_path_truncate", "fd_install"})
+MOUNT_HOOKS = frozenset({"sys_mount"})
+SETNS_HOOKS = frozenset({"sys_setns"})
+ESCAPE_HOOKS = FILE_HOOKS | MOUNT_HOOKS | SETNS_HOOKS
+_ARCH_PREFIX = re.compile(r"^__(?:x64|arm64)_(?=sys_)")
+_MAY_WRITE, _MAY_READ = 2, 4
+#: Files a write to which runs code on, or acts on, the node: in a container they are read-only (/proc/sys, sysfs and
+#: /proc/sysrq-trigger are the runtime's read-only paths), so a write the kernel let through is one that reached it.
+ESCAPE_FILES = (
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/kernel/modprobe",
+    "/proc/sys/kernel/hotplug",
+    "/proc/sys/kernel/poweroff_cmd",
+    "/proc/sys/fs/binfmt_misc/register",
+    "/proc/sysrq-trigger",
+    "/sys/kernel/uevent_helper",
+)
+#: cgroup v1 files of the release_agent escape. Any file may carry the name, and cgroup v1 checks CAP_SYS_ADMIN in the
+#: node's own user namespace in the write handler, after security_file_permission (CVE-2022-0492): never holds.
+ESCAPE_NAMES = frozenset({"release_agent", "notify_on_release"})
+#: Another process's root or working directory, through /proc. `/proc/1/root` is the container's own root unless the
+#: pod shares the node's PID namespace (:func:`judged`).
+_OTHER_ROOT = re.compile(r"^/proc/([0-9]+)/(?:root|cwd)(?:/|\Z)")
+#: Prefixes that are the reading process's own root: stripped before a path is compared.
+_OWN_ROOTS = ("/proc/self/root", "/proc/thread-self/root")
+#: A mount source that is a block device on the node: a disk, a partition, a RAID or a device-mapper volume, a Ceph or
+#: ZFS volume, or the device a filesystem's UUID, LABEL or PARTUUID names.
+_BLOCK_DEVICE = re.compile(
+    r"^(?:/dev/(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|md[0-9]+|md/|rbd[0-9]+|zd[0-9]+"
+    r"|dm-[0-9]+|mapper/|disk/|root\Z)|(?:UUID|LABEL|PARTUUID|PARTLABEL)=)"
+)
+#: A loop or network block device may be backed by a file in the container itself: the node's, or not.
+_MAYBE_DEVICE = re.compile(r"^/dev/(?:loop[0-9]+|nbd[0-9]+)")
+#: Filesystems that give a container the node's cgroups, a new view of processes, the kernel's handlers or its debug
+#: and security interfaces.
+_NODE_FILESYSTEMS = frozenset({"cgroup", "cgroup2", "proc", "sysfs", "binfmt_misc", "debugfs", "securityfs", "tracefs"})
+#: Where a pod's own tokens are: the ServiceAccount token and projected tokens (custom, EKS IRSA, EKS Pod Identity,
+#: Azure Workload Identity), under /var/run and /run, which is the same directory.
+_SA_DIRS = tuple(f"{root}/secrets/kubernetes.io/serviceaccount/" for root in ("/var/run", "/run"))
+_CUSTOM_DIRS = tuple(f"{root}/secrets/tokens/" for root in ("/var/run", "/run"))
+#: Directories a cloud's admission webhook projects a token into: not in the manifest, so not being there is not drift.
+_WEBHOOK_DIRS = tuple(
+    f"{root}/secrets/{d}/"
+    for root in ("/var/run", "/run")
+    for d in ("eks.amazonaws.com", "pods.eks.amazonaws.com", "azure")
+)
+TOKEN_DIRS = (*_SA_DIRS, *_CUSTOM_DIRS, *_WEBHOOK_DIRS)
+#: The token files those directories hold, by name: anything else there (ca.crt, namespace, a `..2026_*` directory) is
+#: not a token read. A custom projected path is read from the pod spec (:func:`projected_tokens`).
+_TOKEN_FILES = frozenset({"token", "azure-identity-token", "eks-pod-identity-token"})
+#: Another pod's projected token, in the kubelet's own directory on the node.
+_OTHER_POD_TOKEN = re.compile(
+    r"^/var/lib/kubelet/pods/[^/]+/volumes/kubernetes\.io~projected/[^/]+/(?:\.\.[^/]+/)?[^/]+\Z"
+)
+#: The node's own credentials: the kubelet's client certificates and kubeconfig, and a control-plane node's.
+NODE_CREDENTIAL_DIRS = ("/var/lib/kubelet/pki/", "/etc/kubernetes/pki/")
+_NODE_KUBECONFIG = re.compile(r"^/etc/kubernetes/(?:[^/]+\.conf|kubeconfig)\Z|^/var/lib/kubelet/kubeconfig\Z")
+#: Host directories a write through a hostPath volume reaches the node by: its configuration (cron included), root's
+#: SSH keys, the kubelet's state, the cron spool.
+HOST_WRITES = ("/etc/", "/root/.ssh/", "/var/lib/kubelet/", "/var/spool/cron/")
+#: The container runtime's own processes join a container's namespaces for every exec (tripwires.RUNTIME).
+_RUNTIMES = re.compile(r"^(?:runc|crun)")
+
+
+@dataclass(frozen=True)
+class Access:
+    """A file a process opened, read, wrote or truncated, a mount, an unmount or a namespace join, as a sensor recorded
+    it (G522). ``ok`` is True when the event says the call went through, False when it says it did not, None when it
+    says neither. ``parent_*``: the immediate parent, when the event carries it."""
+
+    op: str  # "read", "write", "write-open", "open" (mode not recorded), "truncate", "mount", "umount", "setns"
+    path: str
+    ok: bool | None
+    binary: str
+    container: str
+    pid: int | None
+    source: str = ""
+    fstype: str = ""
+    #: What the reading needed and could not read, "" when nothing.
+    note: str = ""
+    parent_binary: str = ""
+    parent_pid: int | None = None
+
+
+def normal(path: str) -> str:
+    """A path as compared: absolute, `//`, `.` and `..` resolved, and the process's own root (`/proc/self/root`,
+    `/proc/thread-self/root`) taken off, so `TOKEN_DIR/../../etc/passwd` is /etc/passwd and no token."""
+    if not path:
+        return ""
+    out = posixpath.normpath(path if path.startswith("/") else "/" + path)
+    out = "/" + out.lstrip("/")
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _OWN_ROOTS:
+            if out == prefix or out.startswith(prefix + "/"):
+                out, changed = out[len(prefix) :] or "/", True
+    return out
+
+
+#: Whose a credential is: the pod's own ServiceAccount token, a token a cloud's webhook projects, a credential file
+#: in the container, the node's, another pod's.
+OWN, WEBHOOK, FILE, NODE, OTHER_POD = "own", "webhook", "file", "node", "other-pod"
+
+
+def credential(path: str) -> tuple[str, str] | None:
+    """(what the file is, whose: :data:`OWN`, :data:`WEBHOOK`, :data:`FILE`, :data:`NODE` or :data:`OTHER_POD`) for a
+    credential file at this (normalised) path; None otherwise."""
+    base = path.rsplit("/", 1)[-1]
+    if base in _TOKEN_FILES and path.startswith(_WEBHOOK_DIRS):
+        return "a token a cloud's webhook projects", WEBHOOK
+    if base in _TOKEN_FILES and path.startswith((*_SA_DIRS, *_CUSTOM_DIRS)):
+        return "a ServiceAccount or projected token", OWN
+    if path.endswith("/.aws/credentials") or "/.config/gcloud/" in path or "/.azure/" in path:
+        return "a cloud credential file", FILE
+    if path.endswith("/.kube/config"):
+        return "a kubeconfig", FILE
+    if _OTHER_POD_TOKEN.match(path):
+        return "another pod's projected token, in the kubelet's directory", OTHER_POD
+    if path.startswith(NODE_CREDENTIAL_DIRS):
+        return "the node's own credentials", NODE
+    if _NODE_KUBECONFIG.match(path):
+        return "the node's own kubeconfig", NODE
+    return None
+
+
+def projected_tokens(spec: dict[str, Any], container: str) -> set[str]:
+    """The paths a projected `serviceAccountToken` volume puts a token at in this container (every container when it
+    is not named), from the pod spec: the mountPath and the source's own `path`."""
+    from kube_noob.containment import processes
+
+    tokens: dict[str, list[str]] = {}
+    for v in spec.get("volumes") or []:
+        sources = (
+            v.get("projected", {}).get("sources")
+            if isinstance(v, dict) and isinstance(v.get("projected"), dict)
+            else None
+        )
+        for s in sources if isinstance(sources, list) else []:
+            tok = s.get("serviceAccountToken") if isinstance(s, dict) else None
+            if isinstance(tok, dict) and isinstance(v.get("name"), str):
+                tokens.setdefault(v["name"], []).append(_text(tok.get("path")))
+    every = processes._containers(spec)
+    chosen = [every[container]] if container in every else list(every.values())
+    out: set[str] = set()
+    for c in chosen:
+        for m in c.get("volumeMounts") or []:
+            if isinstance(m, dict) and m.get("name") in tokens and isinstance(m.get("mountPath"), str):
+                out |= {normal(posixpath.join(m["mountPath"], p)) for p in tokens[m["name"]] if p}
+    return out
+
+
+def _escape_file(path: str) -> tuple[str, bool] | None:
+    """(what the file is, whether a write the kernel let through reaches the node) for an escape file; else None."""
+    if path in ESCAPE_FILES:
+        return path, True
+    if path.rsplit("/", 1)[-1] in ESCAPE_NAMES:
+        return f"a cgroup v1 {path.rsplit('/', 1)[-1]} file ({path})", False
+    return None
+
+
+_VERBS = {
+    "write": "a write to",
+    "write-open": "an open for writing of",
+    "open": "an open, mode not recorded, of",
+    "truncate": "a truncate of",
+}
+
+
+def _mount_primitive(access: Access, why: str) -> _Read:
+    src, kind, target = access.source, access.fstype.lower(), access.path or "a target not recorded"
+    if access.op == "umount":
+        if access.path.startswith(("/proc/", "/sys/")) or access.path in {"/proc", "/sys"}:
+            what = f"{access.path} unmounted, which the runtime mounts read-only or masks"
+            return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
+        return _Read(None)
+    if _BLOCK_DEVICE.match(src):
+        state = "holds" if access.ok else "undetermined"
+        what = f"a block device on the node ({src}) mounted at {target}"
+        return _Read(Primitive("RC-7", "escapes-to-node", state, what, ESCAPE_BASIS), why)
+    if _MAYBE_DEVICE.match(src):
+        what = f"a loop or network block device ({src}) mounted at {target}, which may be the node's"
+        return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
+    if kind in _NODE_FILESYSTEMS or src in _NODE_FILESYSTEMS:
+        what = f"a {kind or src} filesystem mounted at {target}"
+        return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
+    if src == "/":
+        what = f"/ bind-mounted at {target}: the container's root, or the node's"
+        return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
+    return _Read(None, "" if src else "no source argument")
+
+
+def _access_primitive(access: Access) -> _Read:
+    """The primitive an access shows before the workload is known (G522). A credential read is RC-3 undetermined here:
+    whose process read it, and whose credential it is, are decided against the manifest (:func:`judged`)."""
+    why = "; ".join(x for x in (access.note, "its return value was not recorded" if access.ok is None else "") if x)
+    if access.op in {"mount", "umount"}:
+        return _mount_primitive(access, why)
+    if access.op == "setns":
+        # The runtime's own join, and the container's first process, are what every exec and start does.
+        if access.pid == 1 or _RUNTIMES.match(posixpath.basename(access.binary)):
+            return _Read(None)
+        what = (
+            f"a namespace joined (setns{', ' + access.path if access.path else ''}) by {access.binary or 'a process'}"
+        )
+        return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
+    if not access.path:
+        return _Read(None, "no file or path argument")
+    escape = _escape_file(access.path)
+    if escape is not None and access.op in _VERBS:
+        what, can_hold = escape
+        holds = can_hold and access.op == "write" and access.ok is True
+        state = "holds" if holds else "undetermined"
+        primitive = Primitive("RC-7", "escapes-to-node", state, f"{_VERBS[access.op]} {what}", ESCAPE_BASIS)
+        return _Read(primitive, why if can_hold and access.op == "write" else "")
+    if _OTHER_ROOT.match(access.path):
+        what = f"another process's root or working directory opened ({access.path})"
+        return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
+    found = credential(access.path)
+    if found is not None and access.op in {"read", "open"}:
+        what = f"a read of {found[0]} ({access.path})"
+        return _Read(Primitive("RC-3", "holds-token", "undetermined", what, ESCAPE_BASIS), why)
+    return _Read(None, why if access.op in {"write", "truncate"} else "")
 
 
 #: Destinations a forwarded flow out of a pod proves reached (G495). The metadata addresses are the cloud credential
@@ -341,6 +599,10 @@ class Alert:
     host: bool = False
     #: What a reading of a known hook needed and could not read (rt25 M2).
     unread: str = ""
+    #: A file access or mount the event shows (G522): judged against the workload's manifest when it is placed.
+    access: Access | None = None
+    #: A Falco rule below Warning, kept for what its access may show (rt28 H1): no edge unless a primitive is judged.
+    quiet: bool = False
 
 
 @dataclass
@@ -368,6 +630,8 @@ class SensorLog:
     unread_arguments: dict[str, int] = field(default_factory=dict)
     #: TracingPolicy event kinds read for no primitive, by kind (rt25 M3).
     unread_kinds: dict[str, int] = field(default_factory=dict)
+    #: Pod processes Tetragon places in the node's own namespaces (G522), judged against each pod's spec.
+    host_namespaces: dict[tuple[str, str, str, tuple[str, ...]], HostNamespace] = field(default_factory=dict)
 
     @property
     def reasons(self) -> list[str]:
@@ -383,11 +647,19 @@ class SensorLog:
         unplaced = sum(1 for a in self.alerts if not (a.pod and a.ns) and not a.host)
         if unplaced:
             out.append(f"{unplaced} alert(s): each names no pod, so kube-noob cannot tell which workload it concerns")
-        host = sum(1 for a in self.alerts if a.host)
+        host = sum(1 for a in self.alerts if a.host and (a.primitive is None or a.primitive.basis == KERNEL_BASIS))
         if host:
             out.append(
                 f"{host} kernel or socket primitive(s) in a process on the node itself (no pod, no container): what an "
                 "escape looks like once it is out, and kube-noob cannot tell which pod, if any, it came from"
+            )
+        escaped = sum(
+            1 for a in self.alerts if a.host and a.primitive is not None and a.primitive.basis == ESCAPE_BASIS
+        )
+        if escaped:
+            out.append(
+                f"{escaped} escape or credential primitive(s) in a process on the node itself (no pod, no container): "
+                "what an escape looks like once it is out, and kube-noob cannot tell which pod, if any, it came from"
             )
         return out
 
@@ -455,7 +727,87 @@ def _falco_primitive(rule: str, fields: dict[str, Any]) -> Primitive | None:
     if name == "packet socket created in container":
         # The same primitive as Tetragon's, on the same basis; RC-4 undetermined as before (rt25 L3).
         return Primitive("RC-4", "reaches", "undetermined", "a raw socket (AF_PACKET), which can read or forge frames")
+    # G522: each an attempt or a step, never an escape shown to have happened (see STOCK_RULES).
+    file = _text(fields.get("fd.name")) or "a file not recorded"
+    escapes = {
+        "detect release_agent file container escapes": f"a cgroup v1 release_agent file opened for writing ({file})",
+        "mount launched in privileged container": "the mount binary run in a privileged container",
+        "container access to host sensitive paths": f"a host path mounted into the container opened ({file})",
+    }
+    if name in escapes:
+        return Primitive("RC-7", "escapes-to-node", "undetermined", escapes[name], ESCAPE_BASIS)
+    if name in {"find aws credentials", "search private keys or passwords"}:
+        what = "a search for credentials with grep or find"
+        return Primitive("RC-3", "holds-token", "undetermined", what, ESCAPE_BASIS)
     return None
+
+
+_FALCO_OPENS = frozenset({"open", "openat", "openat2", "creat", "open_by_handle_at"})
+_FALCO_WRITES = frozenset({"write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"})
+_FALCO_MOUNTS = frozenset({"mount", "umount", "umount2"})
+
+
+def _falco_result(fields: dict[str, Any], keys: tuple[str, ...]) -> bool | None:
+    """Whether the call went through: `evt.res` (SUCCESS, or an errno name when it failed; a number is the raw result),
+    else the first of ``keys`` that is a number (>= 0); None when the output carries none of them."""
+    res = _text(fields.get("evt.res"))
+    if res:
+        number = _number(res)
+        return res == "SUCCESS" if number is None else number >= 0
+    for key in keys:
+        n = _number(fields.get(key))
+        if n is not None:
+            return n >= 0
+    return None
+
+
+def _falco_access(fields: dict[str, Any]) -> Access | None:
+    """A file open, a write, a mount, an unmount or a setns an alert's output fields show (G522), by `evt.type`. A
+    file is `fd.name`; the mode of an open is read from `evt.is_open_read` / `evt.is_open_write`, and a mount from
+    `evt.arg.dev`, `evt.arg.dir` and `evt.arg.type` (an unmount's target from `evt.arg.name`). The result is read from
+    `evt.res`, `evt.rawres` or, for an open, `fd.num`, when the rule's output carries them; a stock rule's output
+    usually carries neither, and then the call is one of unknown result."""
+    kind = _text(fields.get("evt.type")).lower()
+    who = (
+        _text(fields.get("proc.exepath")) or _text(fields.get("proc.name")),
+        _text(fields.get("container.name")),
+        _number(fields.get("proc.vpid")),
+    )
+    pb = _text(fields.get("proc.pexepath")) or _text(fields.get("proc.pname"))
+    pp = _number(fields.get("proc.pvpid"))
+    if kind in {"mount", "umount", "umount2"}:
+        ok = _falco_result(fields, ("evt.rawres",))
+        if kind == "mount":
+            dev, target = _text(fields.get("evt.arg.dev")), normal(_text(fields.get("evt.arg.dir")))
+            return Access(
+                "mount",
+                target,
+                ok,
+                *who,
+                source=dev,
+                fstype=_text(fields.get("evt.arg.type")),
+                parent_binary=pb,
+                parent_pid=pp,
+            )
+        return Access("umount", normal(_text(fields.get("evt.arg.name"))), ok, *who, parent_binary=pb, parent_pid=pp)
+    if kind == "setns":
+        return Access("setns", "", _falco_result(fields, ("evt.rawres",)), *who, parent_binary=pb, parent_pid=pp)
+    path = _text(fields.get("fd.name"))
+    if not path.startswith("/"):
+        return None
+    if kind in _FALCO_WRITES:
+        return Access(
+            "write", normal(path), _falco_result(fields, ("evt.rawres",)), *who, parent_binary=pb, parent_pid=pp
+        )
+    if kind not in _FALCO_OPENS:
+        return None
+    flag = {k: _text(str(fields.get(k, ""))).lower() for k in ("evt.is_open_read", "evt.is_open_write")}
+    # An open for writing is not a write the kernel let through: the write itself is not in the event.
+    writes = flag["evt.is_open_write"] == "true"
+    op = "write-open" if writes else "read" if flag["evt.is_open_read"] == "true" else "open"
+    return Access(
+        op, normal(path), _falco_result(fields, ("evt.rawres", "fd.num")), *who, parent_binary=pb, parent_pid=pp
+    )
 
 
 def _args(event: dict[str, Any]) -> list[dict[str, Any]]:
@@ -626,7 +978,18 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | b
     # own priority, it is read as before.
     if level in FALCO_QUIET and _text(fields.get("container.id")) == "host":
         objective = None
-    if level in FALCO_QUIET and objective is None:
+    primitive = _falco_primitive(rule, fields) if objective is not None and syscall else None
+    # G522: any alert's own file access, when no stock rule's name already says what it was -- below Warning too: a
+    # Notice rule that shows a shell reading the token is a token read, whatever priority it was written at (rt28 H1).
+    access = _falco_access(fields) if primitive is None and syscall else None
+    reading = _access_primitive(access) if access is not None else _Read(None)
+    primitive = primitive or reading.primitive
+    pod = _k8s(fields.get("k8s.pod.name"))
+    # Quiet and read for nothing: noted, as before. A write in a named pod may still be one through a hostPath, which
+    # only the pod's spec can tell (:func:`judged`); it is kept, and changes nothing unless it is.
+    written = access is not None and access.op in {"write", "write-open", "truncate"} and bool(pod)
+    quiet = level in FALCO_QUIET and objective is None
+    if quiet and primitive is None and not written:
         return _Quiet(rule.strip())
     if not syscall:
         return _Other()
@@ -640,7 +1003,12 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | b
         _text(body.get("hostname")),
         objective or "RC-1",
         objective is not None,
-        primitive=_falco_primitive(rule, fields) if objective is not None else None,
+        primitive=primitive,
+        # Falco writes `host` for a process on the node itself: never placed, never a pass (rt25 H1).
+        host=primitive is not None and primitive.basis == ESCAPE_BASIS and _text(fields.get("container.id")) == "host",
+        unread=reading.unread,
+        access=access,
+        quiet=quiet,
     )
 
 
@@ -698,6 +1066,12 @@ def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | No
     policy = _text(event.get("policy_name")) or kind
     hook = _text(event.get("function_name")) if kind in {"process_kprobe", "process_lsm"} else ""
     reading = _kprobe_primitive(hook, event) if kind == "process_kprobe" and hook in KNOWN_HOOKS else _Read(None)
+    access = _tetragon_access(hook, event, process) if kind == "process_kprobe" else None
+    if access is not None:
+        reading = _access_primitive(access)
+    elif kind == "process_kprobe" and _ARCH_PREFIX.sub("", hook) in ESCAPE_HOOKS:
+        missing = "no source argument" if _ARCH_PREFIX.sub("", hook) in MOUNT_HOOKS else "no file or path argument"
+        reading = _Read(None, missing)
     primitive = reading.primitive
     ns, name = _k8s(pod.get("namespace")), _k8s(pod.get("name"))
     # No pod field and no container field at all: a process Tetragon places on the node. Its docker field is a
@@ -717,6 +1091,125 @@ def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | No
         primitive=primitive,
         host=host,
         unread=reading.unread,
+        access=access,
+    )
+
+
+#: Labels a TracingPolicy may give sys_mount's string arguments (`label:` on an argument), read before their order.
+_MOUNT_LABELS = {
+    "source": ("source", "dev", "dev_name", "special"),
+    "target": ("target", "dir", "dir_name", "path"),
+    "fstype": ("type", "fstype", "filesystemtype"),
+}
+#: CLONE_NEW* flags of setns's nstype argument (linux/sched.h), as Tetragon's namespace-access use case names them.
+_NSTYPES = {0x20000: "mnt", 0x20000000: "pid", 0x40000000: "net", 0x08000000: "ipc", 0x04000000: "uts"}
+
+
+def _who(process: Any) -> tuple[str, str, int | None]:
+    process = process if isinstance(process, dict) else {}
+    pod = process.get("pod")
+    container = pod.get("container") if isinstance(pod, dict) else None
+    container = container if isinstance(container, dict) else {}
+    return _text(process.get("binary")), _text(container.get("name")), _number(container.get("pid"))
+
+
+def _mount_args(given: list[dict[str, Any]]) -> tuple[str, str, str] | None:
+    """(source, target, fstype) of sys_mount: by label when the policy labels them, else by position (source, target,
+    then the type when the policy reads a third string), as tracingpolicy/sys_mount.yaml declares them."""
+    strings = [(_text(a.get("label")).casefold(), _text(a.get("string_arg"))) for a in given if "string_arg" in a]
+    if not strings:
+        return None
+    labelled = {k: next((v for lab, v in strings if lab in names), None) for k, names in _MOUNT_LABELS.items()}
+    if labelled["source"] is not None or labelled["target"] is not None:
+        return labelled["source"] or "", labelled["target"] or "", labelled["fstype"] or ""
+    source, target, fstype = (*(v for _lab, v in strings), "", "")[:3]
+    return source, target, fstype
+
+
+def _tetragon_access(hook: str, event: dict[str, Any], process: Any) -> Access | None:
+    """The file access, mount or namespace join a kprobe on one of :data:`ESCAPE_HOOKS` shows (G522); None for any
+    other hook, or one with no argument to read (named by the caller)."""
+    name = _ARCH_PREFIX.sub("", hook)
+    if name not in ESCAPE_HOOKS:
+        return None
+    given = _args({"args": event.get("args")})
+    who = _who(process)
+    pb, _c, pp = _who(event.get("parent"))
+    has_return = "return" in event
+    ok, _why = _returned(event) if has_return else (False, "")
+    result: bool | None = ok if has_return and not _why else None
+    if name in SETNS_HOOKS:
+        ints = [n for _label, n in _ints(given)]
+        kinds = [v for flag, v in _NSTYPES.items() if len(ints) > 1 and ints[1] is not None and ints[1] & flag]
+        return Access("setns", ", ".join(kinds), result, *who, parent_binary=pb, parent_pid=pp)
+    if name in MOUNT_HOOKS:
+        found = _mount_args(given)
+        if found is None:
+            return None
+        source, target, fstype = found
+        return Access(
+            "mount", normal(target), result, *who, source=source, fstype=fstype, parent_binary=pb, parent_pid=pp
+        )
+    paths = [a[k] for a in given for k in ("file_arg", "path_arg") if isinstance(a.get(k), dict)]
+    # Some Tetragon versions write the path without its leading slash (docs: "usr/share/..."): normal() adds it.
+    path = normal(_text(paths[0].get("path")) if paths else "")
+    if not path:
+        return None
+    if name == "fd_install":
+        # An fd installed is an open that succeeded; its mode is not given.
+        return Access("open", path, True, *who, parent_binary=pb, parent_pid=pp)
+    if name == "security_path_truncate":
+        return Access("truncate", path, result, *who, parent_binary=pb, parent_pid=pp)
+    masks = [n for _label, n in _ints(given)]
+    mask = masks[0] if masks and masks[0] is not None else None
+    if mask is None:
+        return Access(
+            "open", path, result, *who, note="its mask argument could not be read", parent_binary=pb, parent_pid=pp
+        )
+    op = "write" if mask & _MAY_WRITE else "read" if mask & _MAY_READ else "open"
+    return Access(op, path, result, *who, parent_binary=pb, parent_pid=pp)
+
+
+#: Namespaces whose `is_host` (tetragon.proto `Namespace.is_host`) a pod's process can have only when its spec says so,
+#: and the field that says so; the mount namespace never.
+_HOST_NAMESPACES = {"mnt": "", "pid": "hostPID", "net": "hostNetwork", "ipc": "hostIPC", "uts": "hostNetwork"}
+
+
+@dataclass(frozen=True)
+class HostNamespace:
+    """A pod's process that Tetragon places in one or more of the node's own namespaces (`process.ns.*.is_host`)."""
+
+    ns: str
+    pod: str
+    container: str
+    binary: str
+    which: tuple[str, ...]
+    at: str
+    node: str
+
+
+def host_namespaces(body: dict[str, Any]) -> HostNamespace | None:
+    """The node's namespaces a Tetragon event's process from a pod is in (G522, rt28 L5), when Tetragon exports `ns`."""
+    kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET]
+    event = body.get(kinds[0]) if len(kinds) == 1 else None
+    process = event.get("process") if isinstance(event, dict) else None
+    if not isinstance(process, dict) or not isinstance(process.get("pod"), dict):
+        return None
+    spaces = process.get("ns")
+    spaces = spaces if isinstance(spaces, dict) else {}
+    which = tuple(k for k in _HOST_NAMESPACES if isinstance(spaces.get(k), dict) and spaces[k].get("is_host") is True)
+    if not which:
+        return None
+    binary, container, _pid = _who(process)
+    pod = process["pod"]
+    return HostNamespace(
+        _k8s(pod.get("namespace")),
+        _k8s(pod.get("name")),
+        container,
+        binary,
+        which,
+        _text(body.get("time")),
+        _text(body.get("node_name")),
     )
 
 
@@ -912,6 +1405,11 @@ def read(lines: Iterable[str]) -> SensorLog:
             found = _falco(body)
             if found is False:
                 found = _tetragon(body)
+                spaces = host_namespaces(body) if found is not False else None
+                if spaces is not None:
+                    # One per pod, container and set of namespaces: the same finding, however many events show it.
+                    key = (spaces.ns, spaces.pod, spaces.container, spaces.which)
+                    log.host_namespaces.setdefault(key, spaces)
             if found is False:
                 found = _hubble(body)
             if found is False:
@@ -952,8 +1450,16 @@ def _kernel(log: SensorLog, a: Alert) -> None:
     """Name what the kernel reading of a Tetragon alert did not read (G519, rt25): an unrecognised hook, an LSM hook,
     an event kind read for no primitive, an argument it needed, and a primitive on the node itself."""
     if a.sensor != "tetragon":
+        if a.unread:
+            _bump(log.unread_arguments, f"{a.rule}: {a.unread}")
+        if a.host and a.primitive is not None:
+            _bump(log.host_primitives, f"{a.primitive.what} ({a.rule})")
         return
-    if a.severity == "process_kprobe" and a.hook not in KNOWN_HOOKS:
+    if (
+        a.severity == "process_kprobe"
+        and a.hook not in KNOWN_HOOKS
+        and _ARCH_PREFIX.sub("", a.hook) not in ESCAPE_HOOKS
+    ):
         # Not a pass and not a primitive: still an alert on RC-1, and its hook is named (G519).
         _bump(log.unrecognised_hooks, a.hook or "(no function_name)")
     elif a.severity == "process_lsm":
@@ -964,6 +1470,192 @@ def _kernel(log: SensorLog, a: Alert) -> None:
         _bump(log.unread_arguments, f"{a.hook}: {a.unread}")
     if a.host and a.primitive is not None:
         _bump(log.host_primitives, f"{a.primitive.what} ({a.hook})")
+
+
+def _host_path(access: Access, spec: dict[str, Any]) -> tuple[str, bool]:
+    """(the node's path an access lands on through a hostPath volume, "" when none; whether the container is known),
+    from the pod spec. A container the event does not name, in a pod of several, is any of them."""
+    from kube_noob.containment import processes
+
+    volumes = {
+        v["name"]: v["hostPath"]["path"]
+        for v in spec.get("volumes") or []
+        if isinstance(v, dict)
+        and isinstance(v.get("name"), str)
+        and isinstance(v.get("hostPath"), dict)
+        and isinstance(v["hostPath"].get("path"), str)
+    }
+    every = processes._containers(spec)
+    named = every.get(access.container)
+    candidates = [named] if named is not None else list(every.values())
+    for c in candidates:
+        for m in c.get("volumeMounts") or []:
+            if not isinstance(m, dict) or m.get("name") not in volumes or not isinstance(m.get("mountPath"), str):
+                continue
+            mount = normal(m["mountPath"])
+            if access.path != mount and not access.path.startswith(mount.rstrip("/") + "/"):
+                continue
+            rest = access.path[len(mount) :].lstrip("/")
+            host = normal(posixpath.join(volumes[m["name"]], _text(m.get("subPath")), rest))
+            return host, named is not None or len(candidates) == 1
+    return "", False
+
+
+def _declared(spec: dict[str, Any], container: str) -> tuple[dict[str, Any] | None, str]:
+    """The container the manifest declares under this name (the only one, when the event names none), and why not."""
+    from kube_noob.containment import processes
+
+    every = processes._containers(spec)
+    ephemeral = {c.get("name") for c in spec.get("ephemeralContainers") or [] if isinstance(c, dict)}
+    plain = [n for n in every if n not in ephemeral]
+    name = container or (plain[0] if len(plain) == 1 and len(every) == 1 else "")
+    if name in ephemeral:
+        return None, f"container {name} is an ephemeral (debugging) container"
+    found = every.get(name)
+    if found is None:
+        return None, f"container {container or '(not named)'} is not one the manifest declares"
+    return found, ""
+
+
+def _own_process(access: Access, spec: dict[str, Any]) -> tuple[bool | None, str]:
+    """Whether the process is the container's own (True), determinably a shell or network tool that is not (False),
+    or neither can be told (None, and why). Own: the first process (pid 1 in the container's namespace) of a container
+    the manifest declares, when it is not a shell or tool; or the binary the manifest's `command` starts, when it is
+    not an interpreter and the event shows its parent is that same binary as pid 1 (a worker it forked). An ephemeral
+    container, or one the spec does not name, is never own (rt28 M2)."""
+    from kube_noob.containment import processes
+
+    c, why = _declared(spec, access.container)
+    if c is None:
+        return None, why
+    base = posixpath.basename(access.binary)
+    tool = base in processes.SHELLS or base in processes.NET_TOOLS
+    entry = processes._entry(c, None)
+    declared = bool(entry) and processes._matches(posixpath.normpath(access.binary), entry[0], None)
+    if access.pid == 1:
+        if not tool:
+            return True, ""
+        if declared or not entry:
+            return None, f"{access.binary} is the container's first process, and a shell or tool"
+        return False, ""
+    if not access.binary:
+        return None, "the process is not recorded"
+    if tool:
+        if declared and access.pid is None:
+            return (
+                None,
+                f"{access.binary} is the declared entrypoint, and the event does not say it is the first process",
+            )
+        return False, ""
+    if declared:
+        if processes._INTERPRETER.match(posixpath.basename(entry[0])):
+            return None, f"{entry[0]} is an interpreter: another process running it is not shown to be the entrypoint"
+        forked = (
+            access.parent_pid == 1
+            and bool(access.parent_binary)
+            and processes._matches(posixpath.normpath(access.parent_binary), entry[0], None)
+        )
+        if forked:
+            return True, ""
+        return None, f"{access.binary} is not shown to descend from the container's first process"
+    if not entry:
+        return None, "the container's entrypoint is not in the manifest"
+    return None, f"{access.binary} is not the container's entrypoint ({entry[0]})"
+
+
+def _host_pid(spec: dict[str, Any]) -> bool:
+    return spec.get("hostPID") is True
+
+
+def judged(a: Alert, spec: dict[str, Any], *, token_mounted: bool = True) -> Primitive | None:
+    """The primitive an alert shows about the workload whose pod spec is ``spec`` (G522). ``token_mounted``: whether
+    the spec gives the pod a ServiceAccount token (automount in effect, or a projected or Secret token volume).
+
+    A read of the pod's own token, cloud credentials or kubeconfig by the container's own process is no primitive --
+    unless it is the ServiceAccount token and the spec mounts none, which is drift (rt28 M1); by a shell or network
+    tool it holds RC-3 when the read went through; by any other process, or one that cannot be told, it is
+    undetermined and says why. The node's own credentials, another pod's token, and any credential reached through a
+    hostPath hold RC-3 whatever read them. A write through a hostPath to the node's /etc, root's SSH keys, the kubelet's
+    state, the cron spool or an escape file holds RC-7 when it went through. `/proc/1/root` is the container's own root
+    unless the pod shares the node's PID namespace."""
+    access = a.access
+    if access is None:
+        return a.primitive
+    other = _OTHER_ROOT.match(access.path)
+    if other is not None and other.group(1) == "1" and not _host_pid(spec):
+        # The container's own first process: its root is the container's, read as the path under it.
+        if not access.path.startswith("/proc/1/root/"):
+            return None
+        inner = replace(access, path=normal(access.path[len("/proc/1/root") :]))
+        again = replace(a, access=inner, primitive=_access_primitive(inner).primitive)
+        return judged(again, spec, token_mounted=token_mounted)
+    host, sure = _host_path(access, spec) if access.path else ("", False)
+    if host:
+        found = _through_host(access, host, sure)
+        if found is not None:
+            return found
+    prim = a.primitive
+    found_cred = credential(access.path) if access.op in {"read", "open"} else None
+    if found_cred is None and access.op in {"read", "open"} and access.path in projected_tokens(spec, access.container):
+        found_cred = ("a projected ServiceAccount token", OWN)
+    if found_cred is None:
+        return prim
+    what, whose = found_cred
+    # An argument the reading needed and could not read is never a read shown to have happened.
+    went = access.ok is True and not access.note
+    how = ""
+    if whose in {NODE, OTHER_POD}:
+        state = "holds" if went else "undetermined"
+    else:
+        own, how = _own_process(access, spec)
+        if own is True:
+            if whose != OWN or token_mounted:
+                return None
+            own, how = None, "a token is mounted that the manifest says is not"
+        state = "holds" if own is False and went else "undetermined"
+    return _credential_read(access, what, state, how, went)
+
+
+def _credential_read(access: Access, what: str, state: str, how: str, went: bool) -> Primitive:
+    who = access.binary or "a process not recorded"
+    text = f"a read of {what} ({access.path}) by {who}" + (f": {how}" if how else "")
+    if access.note:
+        text += f", and {access.note}"
+    elif not went:
+        text += ", whose result is not recorded" if access.ok is None else ", which was refused"
+    return Primitive("RC-3", "holds-token", state, text, ESCAPE_BASIS)
+
+
+def _through_host(access: Access, host: str, sure: bool) -> Primitive | None:
+    """What an access through a hostPath volume to the node's ``host`` path shows: a credential of the node's read, or
+    a write to where the node runs code or keeps its configuration (rt28 M3, L2)."""
+    went = access.ok is True and not access.note
+    if access.op in {"read", "open"}:
+        found = credential(host)
+        if found is None:
+            return None
+        text = f"the node's {host}, through a hostPath volume ({access.path}): {found[0]}"
+        return _credential_read(access, text, "holds" if went and sure else "undetermined", "", went)
+    if access.op not in {"write", "write-open", "truncate"}:
+        return None
+    if not ((host + "/").startswith(HOST_WRITES) or _escape_file(host) is not None):
+        return None
+    holds = sure and access.op in {"write", "truncate"} and went
+    verb = {"write": "a write", "write-open": "an open for writing", "truncate": "a truncate"}[access.op]
+    text = f"{verb} to the node's {host} through a hostPath volume ({access.path})"
+    return Primitive("RC-7", "escapes-to-node", "holds" if holds else "undetermined", text, ESCAPE_BASIS)
+
+
+def namespace_drift(h: HostNamespace, spec: dict[str, Any]) -> Primitive | None:
+    """RC-7 undetermined for a pod process in a node namespace its spec does not declare (rt28 L5); else None."""
+    undeclared = [k for k in h.which if not _HOST_NAMESPACES[k] or spec.get(_HOST_NAMESPACES[k]) is not True]
+    if not undeclared:
+        return None
+    what = (
+        f"{h.binary or 'a process'} in the node's own {', '.join(undeclared)} namespace(s), which the manifest does "
+        "not declare"
+    )
+    return Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS)
 
 
 def unheld(ns: str, pod: str, what: str) -> str:

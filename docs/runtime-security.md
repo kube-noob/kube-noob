@@ -260,6 +260,20 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-eve
   --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z
 ```
 
+### Escape writes and credential reads, and the node's own processes (G522)
+
+A Tetragon kprobe on `security_file_permission`, `security_path_truncate`, `fd_install`, `sys_mount` or `sys_setns`,
+and a Falco alert's own `fd.name`, `evt.type` and result fields at any priority, are read for a container escape
+(RC-7) or a credential read (RC-3) under RUN-ESCAPE (the catalogue below says exactly what holds and what is
+undetermined). A process with no pod and no container is never placed on a workload, and a primitive in one leaves
+the whole report undetermined, because that is what an escape looks like once it is out. So a policy that also
+watches the node's own processes makes reports undetermined for ordinary node work: the kubelet reading
+`/var/lib/kubelet/pki`, `systemd-sysctl` or apport writing `core_pattern`, `systemd-binfmt` registering a handler.
+Scope the policies whose events you hand to `--sensor-events` to pods, with what Tetragon offers for it
+(docs/concepts/tracing-policy/k8s-filtering.md): a `TracingPolicyNamespaced`, which applies only to the pods of its
+namespace; or a `podSelector` or `containerSelector` on a `TracingPolicy`, which selects no host workloads unless a
+`hostSelector` is also set. Leave the node's own processes to a policy whose events you read elsewhere.
+
 ## Fix, then re-read
 
 `--fix FILE` writes the manifests with `kube-noob fix`'s deterministic changes and containment's own (each field a
@@ -409,6 +423,82 @@ Those are the flags cosign's own reference pages for `attest-blob` and `verify-b
 (and the `sign-blob` and `verify-blob` flags) from `--help` for the cosign version you pin. Signing the statement
 signs every subject digest and the receipt inside it.
 
+### Since the last review
+
+The receipt is a strict gate: it fails on any drift. Between reviews a team asks a softer question, what got worse,
+and `--since PREVIOUS` answers it without ever turning a bad verdict into a good one. PREVIOUS is a JSON report an
+earlier `posture contain --format json` wrote, or a receipt or an attestation, whose reviewed verdicts it reads after
+the checks `--verify-receipt` and `--verify-attestation` make. The report gains a `since` section:
+
+- per workload, the previous verdict, this one and the change: `worse`, `not-decided-now` (a proven path out then, no
+  verdict now -- never `better`: what was proven was not shown gone), `better`, `same`, `new` or `gone`, with each
+  objective's change;
+- `pathsReappeared`: a proven path now whose key the previous report did not list for that workload. The key is the
+  objective, `from`, `relation` and destination, with the time and the pod name a piece of evidence writes taken out,
+  so the same flow seen a day later, from another pod of the workload, is the same path; the path as written is kept
+  beside it. A path on an objective that was contained is always one: a path that holds makes its objective not
+  contained;
+- `pathsNotCompared`: a proven path the previous file cannot show was absent. A receipt or an attestation records
+  verdicts, not paths, and a report that withheld some of a workload's reasons does not list all of its paths;
+- `pathsClosed`: listed before, not proven now, and **read absent now** -- this run has an edge for the path whose
+  reading is absent, on an objective it decided, with every evidence stream the previous run read and nothing it was
+  given left unread. It proves nothing. Every other path gone is in `pathsUnknown`: one nothing reads now (a flow a
+  sensor saw once, with the sensor file dropped or empty this time, is not an absent path), one read and not decided,
+  on an undetermined objective, after a stream was dropped, or in a run that could not read everything it was given;
+- `newNotContained`: a workload the previous file did not have, whose verdict is not contained;
+- `gapsNew`: a reason the report is undetermined (by its source and kind: an object refused, an evidence file not
+  read) that the previous report did not have -- on a bundle that was already not contained too;
+- `comparable: false` with `notComparable` when the previous file names another kube-noob release (or none: a report
+  written before this one carries `tool.version`), accepts other assumptions, declares another boundary, names another
+  CNI, or read other evidence streams. The comparison is still made.
+
+Workloads are compared by Kind/namespace/name: **a workload renamed is `gone` and `new`**. An exported Pod is its own
+workload, and its name changes at every rollout: a new Pod whose owner (found by its ownerReferences, as G516 finds it)
+was in the previous review is counted under that owner only when no objective of the Pod reads worse than the owner's
+and every path proven for the Pod is proven for the owner too. An ownerReference is the Pod's own claim: a Pod that
+claims an owner and does more than it is new and not contained like any other. A better verdict, and a closed path,
+are listed and prove nothing.
+
+`since.summary` holds the counts -- `worse`, `objectivesWorse`, `bundleWorse`, `notDecidedNow`,
+`objectivesNotDecidedNow`, `bundleNotDecidedNow`, `reappeared`, `newNotContained`, `gapsNew`, `notCompared`,
+`gapsNotCompared`, `unknown`, `better`, `closed`, `gone` -- and **two booleans a CI reads together**:
+
+- `regressed`: something observed got worse -- a workload, an objective or the bundle reads worse or is no longer
+  decided, a path reappeared, a new workload is not contained, or a gap is new;
+- `checked`: the comparison could be made in full -- `comparable`, and nothing in `notCompared`, `gapsNotCompared` or
+  `unknown`.
+
+**`checked: false` means "could not tell", never "no regression".** A receipt baseline cannot compare the paths of a
+workload that was already not contained, a fix whose path nothing reads absent now is unknown, and a dropped evidence
+stream makes the runs incomparable: each leaves `regressed` as it is and `checked` false. Better, closed and `gone` (a
+workload removed can be a deletion) are counted and decide neither.
+
+**The exit code of a `--since` run is always the assessment's.** A comparison neither raises it -- anything that got
+worse already makes the assessment exit 1 or 5, except a path that only the evidence-only objective RC-6 shows -- nor
+lowers it: a ratchet that passed a not-contained bundle because it was not contained last time too would be a pass
+on a bad verdict. A CI that wants to fail on what is new reads both booleans from the JSON:
+
+```bash
+kube-noob posture contain -f deployed/ --profile profile.yaml --since review-2026-12.json --format json | jq -e '.since.summary.regressed == false and .since.summary.checked == true'
+```
+
+Text leads with a `since` line that says `regressed` and `checked`, each `true` or `false`, and the counts, `gone`
+among them; JSON and YAML carry the `since` key; the page says the same in its placard and in a section; and SARIF puts the summary in the invocation's properties (`sinceSummary`), a
+`baselineState` on each result (`new`, `unchanged` or `updated`, SARIF 2.1.0 section 3.27.24; none where the previous
+file cannot show it, such as a receipt's not-contained objective) with `properties.since`, and `run.baselineGuid` over
+the previous file's bytes. OSCAL has no place for a comparison: `--since` with `--oscal` is refused, and so is `--since` with
+`--receipt`, `--attestation` or a verify flag, which bind or check the review itself. A previous file that is not one
+of the three, truncated, of another schema, inconsistent with itself, with a key given twice or over 64 MB is refused
+(exit 4); one that is not there is exit 2.
+
+The previous file is a reporting baseline: nothing but its shape is checked, so a gate holds a deployment to a review
+with `--verify-receipt`, not with `--since`.
+
+```bash
+kube-noob posture contain -f deployed/ --profile profile.yaml --format json > review-2026-12.json
+kube-noob posture contain -f deployed/ --profile profile.yaml --since review-2026-12.json
+```
+
 ## The controls catalogue
 
 `kube-noob posture controls` prints every control as a table; `--format json` prints the catalogue (schema
@@ -422,7 +512,7 @@ kube-noob posture controls --format json
 
 <!-- controls:begin (generated by scripts/controls_doc.py from the controls catalogue; do not edit) -->
 
-32 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
+33 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
 
 #### Image (build audit)
 
@@ -508,6 +598,7 @@ What each one checks:
 | RUN-POLICY | Could the log have shown what the verdict relies on it to show? | runtime | runtime-evidence | - | `kube-noob posture contain -f k8s/ --audit-log audit.log --audit-policy audit-policy.yaml` |
 | RUN-SENSOR | Did a sensor see something in a reviewed workload's pod, or a connection out of it? | runtime, lateral-movement, escape-to-node, credential-theft | runtime-evidence | [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture contain -f k8s/ --sensor-events falco.json` |
 | RUN-KERNEL | Did a reviewed pod load kernel code, or open a socket below the network policy's view? | escape-to-node, lateral-movement, credential-theft | runtime-evidence | [T1547.006](https://attack.mitre.org/techniques/T1547/006/), [T1611](https://attack.mitre.org/techniques/T1611/), [T1040](https://attack.mitre.org/techniques/T1040/) | `kube-noob posture contain -f k8s/ --sensor-events tetragon.json` |
+| RUN-ESCAPE | Did a reviewed pod write to a file that runs code on its node, mount the node's disk, or read a credential with a process that is not its own? | escape-to-node, credential-theft | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.001](https://attack.mitre.org/techniques/T1552/001/), [T1528](https://attack.mitre.org/techniques/T1528/) | `kube-noob posture contain -f k8s/ --sensor-events tetragon.json` |
 | RUN-PROCESS | Did anything run in the pod that its image or manifest does not account for? | runtime, supply-chain | runtime-evidence | [T1105](https://attack.mitre.org/techniques/T1105/), [T1059.004](https://attack.mitre.org/techniques/T1059/004/) | `kube-noob posture contain -f k8s/ --sensor-events tetragon.json --image-layout image/` |
 | RUN-CLOUD | Did a reviewed workload's account exchange its token for a cloud role? | cloud-role-abuse | runtime-evidence | [T1078.004](https://attack.mitre.org/techniques/T1078/004/) | `kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod` |
 | RUN-SEQUENCE | Did one pod's identity enter, look around, take its token elsewhere, escalate and reach a cloud role? | runtime, lateral-movement, privilege-escalation, credential-theft, cloud-role-abuse | runtime-evidence | [T1609](https://attack.mitre.org/techniques/T1609/), [T1550.001](https://attack.mitre.org/techniques/T1550/001/), [T1098.006](https://attack.mitre.org/techniques/T1098/006/) | `kube-noob posture contain -f k8s/ --audit-log audit.log --sensor-events falco.json` |
@@ -521,11 +612,12 @@ What each one checks:
 - **RUN-POLICY** The audit policy that wrote the log: each request the verdict relies on the log for (a command run in a pod, an ephemeral container, the kubelet's API, a token minted, a change to RBAC, a NetworkPolicy or a workload) put to the policy, for any user and any namespace; a rule that leaves one of them unwritten for anybody makes the report undetermined. (evidence that can take it away: `--audit-policy`)
 - **RUN-SENSOR** A runtime sensor's output: Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod; stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud metadata, remote copy tools) read by their name at any priority; any other quiet rule is named; a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the internet or a kubelet; a kube-noob tripwire alert, read back to the workload and the assumption it refutes; a canary (posture tripwires --canary, posture contain --canary --collected-at): the sensor's own pipeline shown to see a known no-op on each node and runtime class a reviewed pod runs on; none seen, none on a node, or a pod nobody exported, is undetermined; an alert that names no pod, or a line that is not an event: undetermined. (evidence that can take it away: `--sensor-events`)
 - **RUN-KERNEL** Kernel and raw socket primitives a sensor saw: a Tetragon kprobe on a module hook cilium/tetragon's own policies use (do_init_module, find_module_sections, security_kernel_read_file and security_kernel_load_data for a module, security_kernel_module_request, free_module): a module whose init ran holds RC-7, whatever action the policy took; a return below zero, any other module step, or an id that cannot be read leaves RC-7 undetermined; a kprobe on bpf_check: a program type that reads the node's kernel (kprobe, tracepoint, perf event, raw tracepoint, tracing, struct_ops, LSM) holds RC-7; any other, one that cannot be read, a BPF map or a perf event leaves it undetermined; a kprobe on a socket hook whose socket is AF_PACKET or AF_XDP, or SOCK_RAW or SOCK_PACKET in an IP family, and stock Falco 'Packet socket created in container': RC-4 undetermined; stock Falco 'Linux Kernel Module Injection Detected' (holds RC-7 only on a result of SUCCESS) and 'BPF Program Not Profiled' (RC-7 undetermined), at any priority; a kprobe or LSM hook not read for a primitive, a tracepoint, uprobe or USDT event, and a known hook whose argument cannot be read stay alerts and are named; a primitive in a process with no pod and no container field is never placed and never a pass: it leaves the report undetermined, and is named. (evidence that can take it away: `--sensor-events`)
+- **RUN-ESCAPE** Container escape writes and credential reads a sensor saw: a Tetragon kprobe on security_file_permission (a write, mask 2) the kernel let through to core_pattern, modprobe, hotplug, poweroff_cmd, binfmt_misc/register, sysrq-trigger or uevent_helper holds RC-7; a return not recorded, or a refused one, leaves it undetermined, and so does every write, truncate (security_path_truncate) or open (fd_install) of a cgroup v1 release_agent or notify_on_release, and any open of another process's root through /proc/PID/root (/proc/1/root is the container's own unless the pod has hostPID); paths are compared with ., .., // and /proc/self/root resolved; a sys_mount (arguments by label, else by position) of a block device on the node that returned success holds RC-7; a loop or nbd device, a cgroup, proc, sysfs, binfmt_misc, debugfs, securityfs or tracefs mount, a bind mount of /, or one whose return is not recorded, leaves it undetermined; a sys_setns by a container process other than pid 1 and the runtime's own, and a pod process Tetragon places in a node namespace (process.ns.*.is_host) its spec does not declare: RC-7 undetermined; a write through a hostPath volume to the node's /etc, /root/.ssh, /var/lib/kubelet, /var/spool/cron or an escape file that went through holds RC-7; a credential read through one holds RC-3; a read of the pod's ServiceAccount or projected token (the standard paths, and the spec's own projected paths), a cloud credential file or a kubeconfig: by the container's own process (pid 1 of a declared, non-ephemeral container that is not a shell or tool, or a fork of the manifest's command whose parent is that command as pid 1, never an interpreter's) nothing, unless the spec mounts no token (drift: undetermined); by a shell or network tool that went through, RC-3 holds; by any other process, or one that cannot be told, undetermined; the node's own credentials and another pod's token in the kubelet's directory hold RC-3 whatever read them; Falco: any alert's own fields, at any priority -- an open (fd.name; an open for writing is never a write), a write, pwrite or writev with its result, a mount, an unmount or a setns; stock 'Detect release_agent File Container Escapes', 'Mount Launched in Privileged Container' and 'Container Access to Host Sensitive Paths' (RC-7), 'Find AWS Credentials' and 'Search Private Keys or Passwords' (RC-3): undetermined, at any priority; a node escape (RC-7) in a pod the review does not hold leaves RC-7 undetermined for every reviewed workload that runs, or may run, on that node, or the report when the sensor names no node; a hook argument that cannot be read is named; a primitive in a process on the node itself is never placed and leaves the report undetermined. (evidence that can take it away: `--sensor-events`)
 - **RUN-PROCESS** What ran in each pod: Tetragon process_exec events, per pod, container and binary: how often, first and last, the parents; expected: the manifest's command (else the image's ENTRYPOINT), its exec probes and lifecycle hooks -- a bare word only as a file in a PATH directory, each exec only when it is the declared one -- and every file in the image when --image-layout gives it (every platform read, layers applied in order, whiteouts honoured); a path in the image is the image's only under a read-only root, else its content is not compared; a binary not in the image, one run from /tmp, /dev, /run, /var/tmp, a writable volume, memory or a deleted file, an exec that raised privileges, a path not recorded whole, or a pod that ran another image than the digest its manifest pins: undetermined; a shell, network tool, loader or interpreter handed code that no probe, hook or entrypoint ran: undetermined in a read-only or shell-less container, listed elsewhere; an image named by tag only, or a workload with no process seen: listed; a layout no reviewed pod ran: the report is undetermined. (evidence that can take it away: `--sensor-events`)
 - **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)
-- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked.
+- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked; posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS cannot show were absent, the new workloads not contained, the paths closed only where the objective is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, with since.summary's counts, regressed (something observed got worse) and checked (the comparison was made in full; false is 'could not tell'); the exit code is always the assessment's.
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing. (evidence that can take it away: `--sensor-events`)
 
 #### Assumptions a containment profile can accept
@@ -563,6 +655,7 @@ Which controls a containment objective or a runtime control gives evidence about
 | RUN-POLICY | **AU-2** Event Logging: which request types the audit policy logs; **AU-12** Audit Record Generation: whether the API server generates the records the verdict relies on | 4.3 Orchestrator Countermeasures |
 | RUN-SENSOR | **SI-4** System Monitoring: sensor alerts and forwarded flows from the reviewed pods | 4.4 Container Countermeasures |
 | RUN-KERNEL | **SI-4** System Monitoring: kernel module, BPF and raw socket calls from the reviewed pods are monitored events; **SC-39** Process Isolation: a module or a kernel-reading BPF program loaded from a pod leaves its execution domain; **CM-7** Least Functionality: loading kernel code or opening a raw socket is a function a workload does not need | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
+| RUN-ESCAPE | **SI-4** System Monitoring: escape-file writes, mounts and credential file reads in the reviewed pods are monitored events; **SC-39** Process Isolation: a write the kernel let through to a file that runs code on the node leaves the execution domain; **IA-5** Authenticator Management: a ServiceAccount token, a cloud credential or the node's own credentials read by another process; **AC-6** Least Privilege: a credential read by a process other than the one the workload runs is beyond its least privilege | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
 | RUN-PROCESS | **SI-7** Software, Firmware, and Information Integrity: a binary that ran and is not in the image is an unauthorized change to software; **CM-7** Least Functionality: what ran beyond the entrypoint, probes and hooks the manifest declares; **SI-4** System Monitoring: process executions in the pods are monitored events | 4.1 Image Countermeasures, 4.4 Container Countermeasures |
 | RUN-CLOUD | **AU-6** Audit Record Review, Analysis, and Reporting: cloud audit records are reviewed for role exchanges by the workload's account | 4.3 Orchestrator Countermeasures |
 | RUN-SEQUENCE | **AU-6** Audit Record Review, Analysis, and Reporting: audit, sensor and cloud records are correlated by pod identity; **IR-4** Incident Handling: steps that look like one intrusion are an input to detection and analysis | 4.3 Orchestrator Countermeasures, 4.4 Container Countermeasures |
@@ -575,7 +668,7 @@ Which controls a containment objective or a runtime control gives evidence about
 | Flag | Kind | Reader | Controls it can take a verdict away from |
 |---|---|---|---|
 | `--audit-log` | audit-log | `kube_noob.containment.runtime` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-AUDIT, RUN-SEQUENCE |
-| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-KERNEL, RUN-PROCESS, RUN-SEQUENCE, RUN-TRIPWIRE |
+| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-KERNEL, RUN-ESCAPE, RUN-PROCESS, RUN-SEQUENCE, RUN-TRIPWIRE |
 | `--cloud-events` | cloud-events | `kube_noob.containment.cloud` | RC-8, RUN-CLOUD, RUN-SEQUENCE |
 | `--audit-policy` | audit-policy | `kube_noob.containment.auditpolicy` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-POLICY |
 | `--evidence` | directory | `kube_noob.containment.evidence` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-EVIDENCE |
