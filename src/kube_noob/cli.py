@@ -3192,6 +3192,26 @@ def build_parser() -> argparse.ArgumentParser:
         "whose payloadDigest is not its receipt's, or that differs from the one kube-noob writes for its receipt "
         "is refused (exit 4)",
     )
+    pct.add_argument(
+        "--since",
+        default=None,
+        metavar="PREVIOUS",
+        help="compare with an earlier review: a JSON report `posture contain --format json` wrote, or the verdicts a "
+        "receipt (--receipt) or an attestation (--attestation) binds. Adds a since section: per workload the previous "
+        "verdict, this one and the change (worse, better, same, new, gone) with each objective's, the proven paths "
+        "that reappeared, the paths the previous file cannot show were absent (a receipt records no paths), the paths "
+        "closed (never proof; one whose objective is not decided now is unknown, not closed), the new workloads that "
+        "are not contained, and whether the two are comparable (release, assumptions, profile, CNI, evidence). A "
+        "workload is compared by Kind/namespace/name: one renamed is gone and new. The exit code is the assessment's. "
+        "A file that is not one of those, truncated, of another schema, with a key given twice or over 64 MB is "
+        "refused (exit 4)",
+    )
+    pct.add_argument(
+        "--fail-on-worse",
+        action="store_true",
+        help="with --since: exit 1 when a verdict or an objective is worse, a path reappeared or could not be "
+        "compared, or a new workload is not contained; an assessment that exits 5 still exits 5",
+    )
 
     prc = posub.add_parser(
         "reach",
@@ -5482,6 +5502,20 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             "an attestation carries a receipt, which binds the report a SARIF or OSCAL document replaces; write or "
             "check the attestation with --format text, json, yaml or html, then export in a run of its own"
         )
+    if a.fail_on_worse and not a.since:
+        raise ConfigError("--fail-on-worse fails on what got worse since an earlier review; give --since PREVIOUS too")
+    if a.since and a.oscal:
+        raise ConfigError(
+            "--since adds a comparison that an OSCAL document does not carry; compare with --format text, json, yaml, "
+            "html or sarif, and export OSCAL in a run of its own"
+        )
+    if a.since and (getattr(a, "receipt", None) or a.attestation or a.verify_receipt or a.verify_attestation):
+        raise ConfigError(
+            "--since is the view between reviews and a receipt or an attestation binds (or holds a run to) the review "
+            "itself; write or check those in a run of their own"
+        )
+    if a.since:
+        _refuse_since(a)
     if a.oscal:
         from kube_noob.oscal import check_import_ap
 
@@ -5518,6 +5552,12 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         found_statement, came = attestation.load(Path(a.verify_attestation))
         held_to = attestation.accept(found_statement, a.expect_digest)
         held_statement = (found_statement, came)
+    previous = None
+    if a.since:
+        from kube_noob.containment import since as since_module
+
+        # Refused before anything is assessed, as a receipt is: a previous file that is not one is never a baseline.
+        previous = since_module.load(Path(a.since))
     for flag, target, accept_existing, what in (
         ("--receipt", receipt_target, lambda t: contain_receipt.accept(receipt_module.load(t)), "receipt"),
         ("--attestation", attestation_target, lambda t: attestation.accept(attestation.load(t)[0]), "attestation"),
@@ -5676,8 +5716,9 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         else None,
         "canary": a.canary,
         "collected_at": a.collected_at if a.canary else None,
-        # The exports name each path that holds and the runtime control whose evidence wrote an edge (G518).
-        "keep_edges": exported,
+        # The exports name each path that holds and the runtime control whose evidence wrote an edge (G518), and
+        # --since compares every proven path, not the report's capped lists (G523).
+        "keep_edges": exported or previous is not None,
     }
     fixed_read: tuple[str, dict[str, Any]] | None = None
     try:
@@ -5695,6 +5736,20 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     code = int(report["exitCode"])
+    since_baseline: dict[str, Any] | None = None
+    if previous is not None:
+        report["since"], since_baseline = since_module.compare(
+            previous, report, owned_by=since_module.owners(given), fail_on_worse=a.fail_on_worse
+        )
+        if not exported:
+            # The edges were kept to compare with; the report is the one `--format json` always prints.
+            for w in report["workloads"]:
+                w.pop("edges", None)
+                w.pop("everyReason", None)
+        # The top-level exit code is the command's in every format, and the assessment's is kept beside it (rt23 H3).
+        code = since_module.exit_code(code, report["since"])
+        report["since"]["exitCode"] = code
+        report["assessmentExitCode"], report["exitCode"] = report["exitCode"], code
     if receipt_target is not None or attestation_target is not None:
         written = contain_receipt.build(
             report=report,
@@ -5787,12 +5842,18 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         from kube_noob.containment import export
 
         named = ["stdin" if f == "-" else f for f in a.file]
-        sarif_doc = export.sarif(report, where=_workload_places(a.file), files=named)
+        sarif_doc = export.sarif(report, where=_workload_places(a.file), files=named, baseline=since_baseline)
         _write_document(json_document(sarif_doc, indent=2) + "\n")  # ASCII, escaped
     elif a.format == "text":
-        # The gate's outcome first, when there is one: it is what the exit code says (rt23 H3).
+        # The gate's outcome first, when there is one: it is what the exit code says (rt23 H3). Then what changed
+        # since the previous review (G523).
         for line in contain_receipt.lines(report.get("receiptCheck")):
             _tprint(line)
+        if report.get("since"):
+            from kube_noob.containment import since as since_module
+
+            for line in since_module.lines(report["since"], code):
+                _tprint(line)
         for line in assess.render_text(report):
             _tprint(line)
         if a.fix:
@@ -5872,6 +5933,22 @@ def _contain_receipt_settings(a: argparse.Namespace) -> dict[str, Any]:
         "fix": a.fix,
         "fixPlatform": a.fix_platform,
     }
+
+
+def _refuse_since(a: argparse.Namespace) -> None:
+    """Refuse a ``--since`` file that is standard input, an input of this run or inside a directory it reads: the run
+    would read the previous report as a manifest or as evidence, and be undetermined because of it (G523)."""
+    if a.since == "-":
+        raise ConfigError("--since names the previous report's file, not standard input")
+    named = [*a.file, *a.evidence, *a.audit_log, *a.sensor_events, *a.cloud_events]
+    named += [p for p in (a.profile, a.audit_policy, a.fix) if p]
+    real = Path(a.since).resolve()
+    under = [g for g in [*a.file, *a.evidence] if g != "-" and Path(g).is_dir() and Path(g).resolve() in real.parents]
+    if _is_an_input(Path(a.since), named) or under:
+        raise ConfigError(
+            "--since names the previous review's file: not an input of this run, not --fix, and not inside a "
+            "directory this run reads"
+        )
 
 
 def _attestation_target(a: argparse.Namespace, receipt_target: Path | None) -> Path | None:

@@ -1022,6 +1022,108 @@ def _receipt(check: object) -> str:
     return head + body + "</section>"
 
 
+def _since_words(section: object) -> str:
+    """The comparison's headline sentence; an unreadable section is never read as nothing worse."""
+    if not isinstance(section, dict) or not isinstance(section.get("totals"), dict):
+        return "The comparison with the previous review is unreadable; read the JSON report, not this page"
+    t, p = _dict(section.get("totals")), _dict(section.get("previous"))
+    return (
+        f"Since {_text(p.get('file'), 200)} ({_text(p.get('kind'), 20)}, its verdict {_text(p.get('verdict'), 20)}): "
+        f"{_text(t.get('worse'), 8)} worse, {_text(t.get('objectivesWorse'), 8)} objective(s) worse, "
+        f"{_text(t.get('pathsReappeared'), 8)} path(s) reappeared, {_text(t.get('newNotContained'), 8)} new not "
+        "contained"
+    )
+
+
+def _since(section: object) -> str:
+    """`posture contain --since` (G523): what got worse since the previous review, then what is not proof."""
+    if section is None:
+        return ""
+    words = _esc(_since_words(section))
+    head = f'<section class="runtime"><h2>Since the previous review</h2><p class="lead"><b>{words}</b>.'
+    if not isinstance(section, dict) or not isinstance(section.get("totals"), dict):
+        return head + "</p></section>"
+    f = _dict(section.get("failOnWorse"))
+    if f.get("given"):
+        failed = ", ".join(_text(x, 40) for x in _items(f.get("worse")) or [])
+        head += f" --fail-on-worse: {'<b>failed</b> (' + _esc(failed) + ')' if f.get('failed') else 'nothing worse'}."
+    head += f" Exit code {_t(section.get('exitCode'), 4)}.</p>"
+
+    def block(key: str, title: str, show: Any, cls: str = "blind") -> str:
+        items = [x for x in _items(section.get(key)) or [] if isinstance(x, dict)]
+        if not items:
+            return ""
+        rows = "".join(f"<li>{show(x)}</li>" for x in items) + _more(section.get(f"{key}Withheld"))
+        return f'<div class="{cls}"><h3>{title}</h3><ul>{rows}</ul></div>'
+
+    body = block(
+        "worse",
+        "Worse",
+        lambda w: f"<b>{_t(w.get('workload'), 200)}</b> was {_t(w.get('was'), 20)}, now {_t(w.get('now'), 20)}",
+    )
+    body += block(
+        "objectivesWorse",
+        "Objectives worse",
+        lambda w: (
+            f"<b>{_t(w.get('workload'), 200)}</b> {_t(w.get('objective'), 10)} was {_t(w.get('was') or '-', 20)}, "
+            f"now {_t(w.get('now'), 20)}"
+        ),
+    )
+    body += block(
+        "pathsReappeared",
+        "Paths that reappeared",
+        lambda x: (
+            f"<b>{_t(x.get('workload'), 200)}</b> {_t(x.get('objective'), 10)}: <code>{_t(x.get('path'), 400)}</code>"
+        ),
+    )
+    body += block(
+        "newNotContained",
+        "New, and not contained",
+        lambda w: f"<b>{_t(w.get('workload'), 200)}</b>: {_t(w.get('verdict'), 20)}",
+    )
+    body += block(
+        "pathsNotCompared",
+        "Proven paths the previous file cannot show were absent",
+        lambda x: (
+            f"{_t(x.get('workload'), 200)} {_t(x.get('objective'), 10)}: <code>{_t(x.get('path'), 300)}</code>; "
+            f"{_t(x.get('why'), 200)}"
+        ),
+    )
+    why = _items(section.get("notComparable")) or []
+    if why:
+        body += f'<div class="blind"><h3>Not comparable</h3><ul>{_list(why, 400)}</ul></div>'
+    body += block(
+        "better",
+        "Better, and not proof",
+        lambda w: f"{_t(w.get('workload'), 200)} was {_t(w.get('was'), 20)}, now {_t(w.get('now'), 20)}",
+        "caveat",
+    )
+    body += block(
+        "pathsClosed",
+        "Paths closed, and not proof",
+        lambda x: f"{_t(x.get('workload'), 200)} {_t(x.get('objective'), 10)}: <code>{_t(x.get('path'), 300)}</code>",
+        "caveat",
+    )
+    body += block(
+        "pathsUnknown",
+        "Paths not proven now and not decided either",
+        lambda x: (
+            f"{_t(x.get('workload'), 200)} {_t(x.get('objective'), 10)}: <code>{_t(x.get('path'), 300)}</code>; "
+            f"{_t(x.get('why'), 200)}"
+        ),
+        "caveat",
+    )
+    c = _dict(section.get("counts"))
+    body += (
+        f"<p>Workloads: {_t(c.get('worse'), 8)} worse, {_t(c.get('better'), 8)} better, {_t(c.get('same'), 8)} the "
+        f"same, {_t(c.get('new'), 8)} new, {_t(c.get('gone'), 8)} gone.</p>"
+    )
+    notes = _items(section.get("notes")) or []
+    if notes:
+        body += f'<ul class="caveat">{_list(notes, 400)}</ul>'
+    return head + body + "</section>"
+
+
 def _profile(prof: object) -> str:
     if not isinstance(prof, dict):
         return '<p class="unreadable">The profile this verdict rests on is unreadable; read the JSON report.</p>'
@@ -1145,11 +1247,23 @@ def render_html(report: dict[str, Any]) -> str:
             attested = isinstance(check, dict) and "attestation" in check
             headlines = _ATTESTATION_HEADLINES if attested else _RECEIPT_HEADLINES
             headline, cls = headlines.get(str(status), ("Receipt unreadable", "unknown"))
+    if "since" in report:
+        section = report.get("since")
+        held += (
+            f'<p class="exit">{_esc(_since_words(section))}. The command exits {_t(report.get("exitCode"), 4)}; the '
+            f"containment verdict alone, {_esc(headline)}, is exit {_t(report.get('assessmentExitCode'), 4)}.</p>"
+        )
+        # --fail-on-worse decided the exit code: the page leads with it, as with a receipt that failed (rt23 H3).
+        failed = isinstance(section, dict) and _dict(section.get("failOnWorse")).get("failed")
+        if failed:
+            headline, cls = "Worse since the previous review", "open"
+        elif not isinstance(section, dict):
+            headline, cls = "Comparison unreadable", "unknown"
     body = (
         f'<header class="placard {cls}">'
         f'<h1>{_esc(headline)}</h1><p class="exit">Exit code {_t(report.get("exitCode"), 4)}. {_esc(tally)}.</p>'
         f'<p class="work">{_esc(work)}</p>{held}</header>'
-        f"<main>{_receipt(report.get('receiptCheck'))}{unread_html}{ne}"
+        f"<main>{_since(report.get('since'))}{_receipt(report.get('receiptCheck'))}{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
         f"{ev_html}{ran_html}{sensed_html}{cloud_html}{_remedy(report.get('remediation'))}"

@@ -389,10 +389,17 @@ def _locations(ref: str, where: dict[str, dict[str, Any]], files: list[str]) -> 
 
 
 def sarif(
-    report: dict[str, Any], *, where: dict[str, dict[str, Any]] | None = None, files: list[str] | None = None
+    report: dict[str, Any],
+    *,
+    where: dict[str, dict[str, Any]] | None = None,
+    files: list[str] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """SARIF 2.1.0 for a containment report. ``where``: workload -> ``{uri, line, document}`` for the workloads
-    whose manifest the caller can name; ``files``: the input files, for a result about no one workload."""
+    whose manifest the caller can name; ``files``: the input files, for a result about no one workload.
+    ``baseline``: what `since.compare` says of the previous review (G523): each result then carries
+    ``baselineState`` (SARIF 3.27.24: ``new``, ``unchanged`` or ``updated``; none where the previous file cannot show
+    it, never a guess) and ``properties.since``, and the run its ``baselineGuid``."""
     from kube_noob.containment.model import KNOWN_OBJECTIVES
     from kube_noob.gate import _SCORE, INFO_URI, SARIF_SCHEMA, _artifact
 
@@ -445,6 +452,11 @@ def sarif(
             "partialFingerprints": {"kubeNoob/v1": _fingerprint("containment", oid, ref)},
             "properties": props,
         }
+        was = (baseline or {}).get("rows", {}).get((ref, oid))
+        if was is not None:
+            if was["baselineState"]:
+                result["baselineState"] = was["baselineState"]
+            props["since"] = was["since"]
         if r["paths"]:
             props["paths"] = r["paths"][:MAX_LISTED]
             if len(r["paths"]) > MAX_LISTED:
@@ -495,8 +507,13 @@ def sarif(
             }
             if "workload" in g:
                 gap_props["workload"] = g["workload"]
+            gap_state: dict[str, str] = {}
+            gaps_were = (baseline or {}).get("gaps")
+            if gaps_were is not None and source != "workload":
+                gap_state["baselineState"] = "unchanged" if (source, why, g["n"]) in gaps_were else "new"
             results.append(
                 {
+                    **gap_state,
                     "ruleId": UNDETERMINED_RULE,
                     "ruleIndex": list(rules).index(UNDETERMINED_RULE),
                     "level": _LEVEL,
@@ -539,6 +556,9 @@ def sarif(
             ],
             "acceptedAssumptions": list(prof.get("accepted") or []),
             "notEvaluated": list(report.get("notEvaluated") or []),
+            # The comparison with the previous review, whole: what a result's baselineState is about (G523).
+            **({"since": report["since"]} if isinstance(report.get("since"), dict) else {}),
+            **({"assessmentExitCode": report["assessmentExitCode"]} if "assessmentExitCode" in report else {}),
         },
     }
     return {
@@ -555,6 +575,7 @@ def sarif(
                     }
                 },
                 "results": results,
+                **({"baselineGuid": baseline["guid"]} if baseline else {}),
                 "columnKind": "unicodeCodePoints",
                 # Content-derived, so two runs over the same input are the same run to a store keyed on it.
                 "automationDetails": {"id": f"kube-noob/posture-contain/{run}", "guid": run},
