@@ -167,6 +167,18 @@ class _Cluster:
             self.ask, self.known = None, set()
         self.admin_allows = _admin_allows(docs)
         self.labels_read = _policy_label_keys(docs)
+        # Indexed once (G507): each site's question and each peer's match used to walk every document and every site,
+        # which made the read grow with the square of the input (76 s at 5,000 workloads).
+        self.policies = [d for d in docs if d.get("kind") == "NetworkPolicy"]
+        self.by_ns: dict[str, list[int]] = {}
+        for n, (ns, _) in enumerate(self.where):
+            self.by_ns.setdefault(ns, []).append(n)
+        self._any_admin = any(d.get("kind") in _ADMIN_KINDS for d in docs)
+        self._ingress_by_ns: dict[str, list[Any]] = {}
+        for d in self.policies:
+            spec = d.get("spec")
+            if isinstance(spec, dict) and "Ingress" in (_list(spec.get("policyTypes")) or ["Ingress"]):
+                self._ingress_by_ns.setdefault(_ns(d), []).append(spec.get("podSelector"))
         self.shut = [self._may_deny(n) for n in range(len(self.sites))]
         # A policy of a kind the evaluator does not enforce here may allow what NetworkPolicy denies: a Cilium,
         # Calico or Antrea policy, or an admin tier. With one in the input, "denied" is not believed.
@@ -177,15 +189,9 @@ class _Cluster:
         """Whether any policy in the input isolates the ingress of site `n`: the evaluator is asked only then, because
         nothing else can deny a connection an egress rule allows (500 open pods took 28 s of asking)."""
         ns, labels = self.where[n]
-        for d in self.docs:
-            if d.get("kind") in _ADMIN_KINDS:
-                return True
-            spec = d.get("spec")
-            if d.get("kind") == "NetworkPolicy" and _ns(d) == ns and isinstance(spec, dict):
-                types = _list(spec.get("policyTypes")) or ["Ingress"]
-                if "Ingress" in types and selector_matches(spec.get("podSelector"), labels):
-                    return True
-        return False
+        if self._any_admin:
+            return True
+        return any(selector_matches(sel, labels) for sel in self._ingress_by_ns.get(ns, ()))
 
     def selects(self, peer: dict[str, Any], policy_ns: str, n: int) -> bool:
         """Whether a policy peer may select site `n`. A namespace whose labels the input does not carry, and a pod
@@ -373,7 +379,7 @@ def _say(peer: dict[str, Any], ns: str) -> str:
 def _network(c: _Cluster, i: int, digest: str, out: Sideways) -> None:
     ns, labels = c.where[i]
     me = f"workload:{c.refs[i]}"
-    policies = _egress_policies(c.docs, ns, labels)
+    policies = _egress_policies(c.policies, ns, labels)
     if not policies:
         out.edges.append(
             _edge(
@@ -431,7 +437,9 @@ def _network(c: _Cluster, i: int, digest: str, out: Sideways) -> None:
                     continue  # an empty peer matches nothing
                 if _dns_only(rule) and _a_cluster_resolver(peer):
                     continue  # the cluster resolver: `network` reports it as a relay, under its own assumption
-                matched = [j for j in range(len(c.sites)) if c.selects(peer, ns, j)]
+                # A peer with no namespaceSelector selects only pods of the policy's own namespace (`selects`).
+                among = range(len(c.sites)) if peer.get("namespaceSelector") is not None else c.by_ns.get(ns, ())
+                matched = [j for j in among if c.selects(peer, ns, j)]
                 who = _say(peer, ns)
                 # "Every namespace" that matches pods of this one only names pods the input does not hold.
                 wide = peer.get("namespaceSelector") is not None and not _only_names(peer["namespaceSelector"])
