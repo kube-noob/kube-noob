@@ -88,7 +88,9 @@ def stock(rule: str) -> str | None:
     `notedRules`."""
     import unicodedata
 
-    folded = "".join(c for c in unicodedata.normalize("NFKC", rule) if unicodedata.category(c) != "Cf")
+    from kube_noob.sanitize import visible
+
+    folded = visible(unicodedata.normalize("NFKC", rule), mark=False)
     return STOCK_RULES.get(" ".join(folded.split()).casefold())
 
 
