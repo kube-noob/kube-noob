@@ -207,12 +207,13 @@ def read(
     unlinked: list[dict[str, Any]] = []
     # Every Pod the input holds is a pod an entry or a cloud role can join, whether or not its token made a request
     # (rt19 H1: an exec into a pod that never called the API, beside a role its account took, was no chain).
+    called = {k[:3] for k in token_steps}
     for _ref, site in sites:
         if site.obj.get("kind") == "Pod":
             sa = str(site.spec.get("serviceAccountName") or site.spec.get("serviceAccount") or "default")
             uid = str((site.obj.get("metadata") or {}).get("uid") or "")
             key = (ap._ns(site.obj), ap._name(site.obj), sa, uid)
-            if not any(k[:3] == key[:3] for k in token_steps):
+            if key[:3] not in called:
                 pods.setdefault(key, [])
     with_uid = sorted(k for k in token_steps if k[3])
     for k in with_uid:
