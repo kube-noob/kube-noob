@@ -234,7 +234,7 @@ def assess_documents(
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
     sensed: dict[str, Any] | None = None
     if sensors is not None:
-        sensed = _sensed(sensors, named, merged, images or [], _arches(data))
+        sensed = _sensed(sensors, named, merged, images or [], _arches(data), inv)
         if canary is not None:
             seen, why, coverage = canary_module.witness(sensors, named, merged, canary, since)
             seen["auditExecsSetAside"] = exempted
@@ -349,6 +349,7 @@ def _sensed(
     merged: dict[str, Any],
     images: list[Any] | None = None,
     arches: dict[str, str] | None = None,
+    inv: ap.Inventory | None = None,
 ) -> dict[str, Any]:
     """Each alert about a reviewed workload's pod takes its RC-1 away; one about a pod the input does not hold, in a
     namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493. What ran in each
@@ -364,6 +365,9 @@ def _sensed(
     refuted: list[dict[str, str]] = []
     reviewed = {ap._ns(site.obj) for _, site in named}
     out_of_scope = 0
+    mounted = _token_mounted(named, inv)
+    # G522, rt28 H2: a node escape (RC-7, held or not) in a pod the review does not hold puts the node in doubt.
+    elsewhere: list[tuple[str, str, str, str, str]] = []  # (namespace/pod, node, what, sensor and hook, basis)
     for a in sensors.alerts:
         if not (a.pod and a.ns):
             continue
@@ -408,14 +412,22 @@ def _sensed(
         owners = w.of_pod(a.ns, a.pod)
         if not owners:
             unmatched.append(f"{a.ns}/{a.pod}")
-        # A stock Falco rule about the network takes RC-4 away, not RC-1 (G508).
+            if a.primitive is not None and a.primitive.objective == "RC-7":
+                how = f"{a.sensor} {a.hook or a.rule}"
+                elsewhere.append((f"{a.ns}/{a.pod}", a.node, a.primitive.what, how, a.primitive.basis))
+        # A stock Falco rule about the network takes RC-4 away, not RC-1 (G508). A rule below Warning kept for its
+        # file access (rt28 H1) takes nothing away on its own: only the primitive it shows does.
         targets = [(ref, a.objective, f"running:{what}") for ref in owners] or [
-            (ref, "RC-4", sensor_module.unheld(a.ns, a.pod, what)) for ref, _site in w.by_ns.get(a.ns, [])
+            (ref, "RC-4", sensor_module.unheld(a.ns, a.pod, what))
+            for ref, _site in w.by_ns.get(a.ns, [])
+            if not a.quiet
         ]
         # A module loaded, a BPF program, a raw socket (G519), an escape write or a credential read (G522): the
         # primitive's own edge, not the alert's. A file access is judged against each owner's pod spec: a read of
         # the pod's own token by its own process is no primitive, and the alert stays what it was before G522.
-        prims = {ref: sensor_module.judged(a, sites_by_ref[ref].spec) for ref in owners}
+        prims = {
+            ref: sensor_module.judged(a, sites_by_ref[ref].spec, token_mounted=mounted.get(ref, True)) for ref in owners
+        }
         how = f"{a.sensor} {a.hook or a.rule}, {a.at or 'an unknown time'}"
         where = {"RC-7": "node", "RC-3": "credential"}
         put: list[tuple[str, str, str, Any]] = []
@@ -429,6 +441,8 @@ def _sensed(
                 oid = "RC-1"  # the alert's own edge, on what it took away before G522
             put.append((ref, oid, dst, prim))
         for ref, oid, dst, prim in put:
+            if prim is None and a.quiet:
+                continue
             locator = f"{a.sensor} alert {a.at or '(no time)'}" + (f" {a.hook}" if a.hook else "")
             source = Source("export", sensors.digest, locator)
             if prim is not None:
@@ -436,6 +450,20 @@ def _sensed(
             else:
                 edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
+    for h in sensors.host_namespaces.values():
+        owners = w.of_pod(h.ns, h.pod) if h.ns and h.pod else []
+        drift = {ref: sensor_module.namespace_drift(h, sites_by_ref[ref].spec) for ref in owners}
+        if not owners:
+            what = f"{h.binary or 'a process'} in the node's own {', '.join(h.which)} namespace(s)"
+            elsewhere.append((f"{h.ns}/{h.pod}", h.node, what, "tetragon process.ns", sensor_module.ESCAPE_BASIS))
+        for ref, prim in drift.items():
+            if prim is None:
+                continue
+            source = Source("export", sensors.digest, f"tetragon process.ns {h.at or '(no time)'}")
+            dst = f"node:{prim.what} in pod {h.pod} (tetragon, {h.at or 'an unknown time'})"
+            edge = Edge(f"workload:{ref}", dst, prim.relation, prim.state, source, prim.basis)
+            merged.setdefault(ref, {}).setdefault("RC-7", ([], []))[0].append(edge)
+    unattributed = _escapes_elsewhere(elsewhere, w, merged, sensors.digest)
     by_address = _pod_by_address(named)
     placeless: list[str] = []
     for raw in sensors.flows:
@@ -474,6 +502,18 @@ def _sensed(
                 edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
                 merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
+    counted: dict[str, int] = {}
+    for pod, node, what, how, _basis in elsewhere:
+        key = f"{what} in pod {pod} ({how}, node {node or 'not named'})"
+        counted[key] = counted.get(key, 0) + 1
+    out["kernel"]["outOfScopePrimitives"] = sensor_module._counted(counted, "what")
+    out["kernel"]["outOfScopePrimitivesWithheld"] = max(0, len(counted) - sensor_module.MAX_LISTED)
+    if unattributed:
+        out["reasons"] = [
+            *out["reasons"],
+            f"{unattributed} node escape primitive(s) in a pod this review does not hold, on a node the sensor does "
+            "not name: any reviewed workload may share that node, and kube-noob cannot tell which",
+        ]
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
     from kube_noob.containment import processes
 
@@ -493,6 +533,40 @@ def _sensed(
             "the Pods with their status",
         ]
     return out
+
+
+def _token_mounted(named: list[tuple[str, Any]], inv: ap.Inventory | None) -> dict[str, bool]:
+    """Workload -> whether its pod spec gives it a ServiceAccount token (automount in effect, its ServiceAccount's
+    automount included when the input holds it, or a projected or Secret token volume), as the identity reader reads
+    it (G522, rt28 M1). Without the inventory, every workload is taken to hold one: no drift is claimed."""
+    if inv is None:
+        return {}
+    flags: dict[tuple[str, str], set[bool]] = {}
+    for sa in inv.of("ServiceAccount"):
+        flags.setdefault((ap._ns(sa), ap._name(sa)), set()).add(sa.get("automountServiceAccountToken") is False)
+    off = {key for key, seen in flags.items() if seen == {True}}
+    return {ref: bool(ap._tokens(off, site.obj, site.spec, site, inv.legacy_accounts)) for ref, site in named}
+
+
+def _escapes_elsewhere(
+    elsewhere: list[tuple[str, str, str, str, str]], w: Any, merged: dict[str, Any], digest: str
+) -> int:
+    """rt28 H2: a node escape in a pod the review does not hold (another namespace, or a pod no reviewed workload owns)
+    leaves RC-7 undetermined for every reviewed workload that runs, or may run, on that node; when the sensor names no
+    node, how many there were (each a report-level reason)."""
+    from kube_noob.containment.model import Edge, Source
+
+    unattributed = 0
+    for pod, node, what, how, basis in elsewhere:
+        if not node:
+            unattributed += 1
+            continue
+        for ref in runtime._on_node(w, node):
+            source = Source("export", digest, f"{how}, node {node}")
+            dst = f"node:{node}, where pod {pod}, which this review does not hold, showed {what}"
+            edge = Edge(f"workload:{ref}", dst, "escapes-to-node", "undetermined", source, basis)
+            merged.setdefault(ref, {}).setdefault("RC-7", ([], []))[0].append(edge)
+    return unattributed
 
 
 def _pod_by_address(named: list[tuple[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -824,6 +898,11 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         ),
         ("unreadArguments", "known hooks whose arguments could not be read", "what"),
         ("unreadEventKinds", "TracingPolicy event kinds read for no primitive (each still an alert on RC-1)", "kind"),
+        (
+            "outOfScopePrimitives",
+            "node escape primitives in pods this review does not hold (RC-7 undetermined on that node)",
+            "what",
+        ),
     ):
         listed = kernel.get(key) or []
         if listed:
@@ -844,7 +923,8 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         out.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in sensed["unmatched"][:10]))
     if sensed.get("outOfScope"):
         out.append(
-            f"  {sensed['outOfScope']} alert(s) in namespaces this review did not read: they change no verdict here"
+            f"  {sensed['outOfScope']} alert(s) in namespaces this review did not read: they change no verdict here, "
+            "except a node escape primitive, listed above"
         )
     if sensed.get("otherSources"):
         out.append(

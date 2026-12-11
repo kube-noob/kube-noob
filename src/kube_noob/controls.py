@@ -964,21 +964,32 @@ def _runtime_controls() -> list[Control]:
                 "core_pattern, modprobe, hotplug, poweroff_cmd, binfmt_misc/register, sysrq-trigger or uevent_helper "
                 "holds RC-7; a return not recorded, or a refused one, leaves it undetermined, and so does every write, "
                 "truncate (security_path_truncate) or open (fd_install) of a cgroup v1 release_agent or "
-                "notify_on_release, and any open of another process's root through /proc/PID/root",
-                "a sys_mount of a block device on the node that returned success holds RC-7; a cgroup, proc or sysfs "
-                "mount, or one whose return is not recorded, leaves it undetermined",
-                "a write through a hostPath volume to the node's /etc, /root/.ssh or /var/lib/kubelet that went "
-                "through holds RC-7",
-                "a read of the pod's ServiceAccount or projected token, a cloud credential file or a kubeconfig: by "
-                "the container's own process (pid 1, or the manifest's command) nothing; by a shell or network tool "
-                "that went through, RC-3 holds; by any other process, or one that cannot be told, undetermined; the "
-                "node's own credentials (/var/lib/kubelet/pki, /etc/kubernetes/*.conf) read from a pod hold RC-3",
-                "Falco: any alert's own fd.name, read the same way (an open for writing is never a write); stock "
+                "notify_on_release, and any open of another process's root through /proc/PID/root (/proc/1/root is "
+                "the container's own unless the pod has hostPID); paths are compared with ., .., // and "
+                "/proc/self/root resolved",
+                "a sys_mount (arguments by label, else by position) of a block device on the node that returned "
+                "success holds RC-7; a loop or nbd device, a cgroup, proc, sysfs, binfmt_misc, debugfs, securityfs or "
+                "tracefs mount, a bind mount of /, or one whose return is not recorded, leaves it undetermined",
+                "a sys_setns by a container process other than pid 1 and the runtime's own, and a pod process Tetragon "
+                "places in a node namespace (process.ns.*.is_host) its spec does not declare: RC-7 undetermined",
+                "a write through a hostPath volume to the node's /etc, /root/.ssh, /var/lib/kubelet, /var/spool/cron "
+                "or an escape file that went through holds RC-7; a credential read through one holds RC-3",
+                "a read of the pod's ServiceAccount or projected token (the standard paths, and the spec's own "
+                "projected paths), a cloud credential file or a kubeconfig: by the container's own process (pid 1 of a "
+                "declared, non-ephemeral container that is not a shell or tool, or a fork of the manifest's command "
+                "whose parent is that command as pid 1, never an interpreter's) nothing, unless the spec mounts no "
+                "token (drift: undetermined); by a shell or network tool that went through, RC-3 holds; by any other "
+                "process, or one that cannot be told, undetermined; the node's own credentials and another pod's "
+                "token in the kubelet's directory hold RC-3 whatever read them",
+                "Falco: any alert's own fields, at any priority -- an open (fd.name; an open for writing is never a "
+                "write), a write, pwrite or writev with its result, a mount, an unmount or a setns; stock "
                 "'Detect release_agent File Container Escapes', 'Mount Launched in Privileged Container' and "
                 "'Container Access to Host Sensitive Paths' (RC-7), 'Find AWS Credentials' and 'Search Private Keys "
                 "or Passwords' (RC-3): undetermined, at any priority",
-                "a hook argument that cannot be read is named; a primitive in a process on the node itself is never "
-                "placed and leaves the report undetermined",
+                "a node escape (RC-7) in a pod the review does not hold leaves RC-7 undetermined for every reviewed "
+                "workload that runs, or may run, on that node, or the report when the sensor names no node; a hook "
+                "argument that cannot be read is named; a primitive in a process on the node itself is never placed "
+                "and leaves the report undetermined",
             ),
             "kube-noob posture contain -f k8s/ --sensor-events tetragon.json",
             ("T1611", "T1552.001", "T1528"),
