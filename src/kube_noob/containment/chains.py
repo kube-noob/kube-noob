@@ -264,9 +264,10 @@ def read(
             continue
         if len(stages) < 2:
             continue
-        ordered = all(s.when is not None for s in steps) and all(
-            _RANK[a.stage] <= _RANK[b.stage] for a, b in pairwise(steps)
-        )
+        # Counted, not `all()`: a chain has two steps or more here, and an empty one must never read as in order.
+        untimed = sum(1 for s in steps if s.when is None)
+        backwards = sum(1 for a, b in pairwise(steps) if _RANK[a.stage] > _RANK[b.stage])
+        ordered = len(steps) >= 2 and untimed == 0 and backwards == 0
         sequence = [s.stage for i, s in enumerate(steps) if i == 0 or steps[i - 1].stage != s.stage]
         # The pod's own workload is the one that runs as the token's account (rt19 M2); a pod name that only looks
         # like another workload's keeps every match, so a mismatch blames too many, never none.
