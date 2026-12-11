@@ -149,18 +149,14 @@ def read(
             refused.setdefault(who, []).append(e)
         if _escalates(e, w):
             by_token(who, _Step("escalate", e.when, e.at, f"{e.verb} {e.what}", link))
-    away, _, _, uncompared = runtime._token_away(log, w)
+    # Only a token PROVEN used away is a step. A use nobody could compare is an unknown, which G509 already puts on
+    # the verdict; as a step it would join every pod a restart or a missing export left uncompared to its own writes.
+    away, _, _, _uncompared = runtime._token_away(log, w)
     for e, _ns, _pod in away:
         who = _bound(e)
         if who is not None:
             what = f"its token was used from {e.source}, which is neither the pod's address nor its node's"
             by_token(who, _Step("token away", e.when, e.at, what, "pod uid" if who[3] else "pod name and account"))
-    for (_ns, _pod), u in sorted(uncompared.items()):
-        for e in u.events:
-            who = _bound(e)
-            if who is not None:
-                what = f"its token was used from {e.source}, which could not be compared with the pod's own address"
-                by_token(who, _Step("token away", e.when, e.at, what, "pod uid" if who[3] else "pod name and account"))
     for who, forbidden in refused.items():
         step = _burst(forbidden, "pod uid" if who[3] else "pod name and account")
         if step is not None:

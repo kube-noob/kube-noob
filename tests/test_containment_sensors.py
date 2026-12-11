@@ -185,7 +185,7 @@ def test_the_text_and_the_page_show_the_alert() -> None:
     assert any("Terminal shell in container" in line for line in assess.render_text(report))
     page = html.render_html(report)
     assert "What a sensor saw" in page
-    assert "rule Terminal shell in container (Critical, a stock rule read by its name) in shop/" in page
+    assert "rule Terminal shell in container (Critical, a stock rule read by its name, on RC-1) in shop/" in page
 
 
 # -- fable red team: a sensor that says it missed something -----------------------------------------------------------

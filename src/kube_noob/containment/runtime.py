@@ -381,6 +381,8 @@ def _matters(e: Event) -> bool:
         e.verb in _WRITES
         or e.sub in {"exec", "attach", "proxy"}
         or (e.user.startswith("system:serviceaccount:") and bool(e.pod or e.reason))
+        # A request made with a pod's bound token, whoever it impersonated: the token was still presented (rt18 H1).
+        or bool(e.token[1])
     )
 
 
@@ -643,8 +645,10 @@ class _Workloads:
                 fits = [
                     (ref, name) for ref, name in self._owners.get(ns, []) if name and pod.startswith(f"{name}-"[:58])
                 ]
-                longest = max((len(name) for _, name in fits), default=0)
-                hit = [ref for ref, name in fits if len(name) == longest]
+                # Ranked by the part of the name the pod can carry: two names that agree on their first 58
+                # characters are the same to the pod, and both are named (rt18 M2).
+                longest = max((len(f"{name}-"[:58]) for _, name in fits), default=0)
+                hit = [ref for ref, name in fits if len(f"{name}-"[:58]) == longest]
             self._placed[(ns, pod)] = hit
         return list(hit)
 
@@ -830,8 +834,6 @@ class _Uncompared:
 
     requests: int = 0
     sources: set[str] = field(default_factory=set)
-    #: The requests themselves, for the attack-sequence reader (G512).
-    events: list[Event] = field(default_factory=list)
     why: str = "the input holds no status for that pod (export the Pods with their status)"
 
 
@@ -855,20 +857,34 @@ def _token_away(
     placed = {a for _, addresses in known.values() for a in addresses}
     candidates: list[tuple[Event, str, str, bool]] = []
     other_uid = 0
+
+    def unplaced(ns: str, pod: str, source: str, why: str) -> None:
+        seen = uncompared.setdefault((ns, pod), _Uncompared(why=why))
+        seen.requests += 1
+        if source:
+            seen.sources.add(source)
+
     for e in log.events:
         account, pod, token_uid = e.token
-        if not (pod and e.source):
+        if not pod:
             continue
         ns = account.removeprefix("system:serviceaccount:").partition(":")[0]
+        if not e.source:
+            unplaced(ns, pod, "", "the log does not say where the request came from")  # rt18 H2
+            continue
         if (ns, pod) not in known:
-            seen = uncompared.setdefault((ns, pod), _Uncompared())
-            seen.requests += 1
-            seen.sources.add(e.source)
-            seen.events.append(e)
+            unplaced(ns, pod, e.source, _Uncompared.why)
             continue
         uid, addresses = known[(ns, pod)]
         if uid and token_uid and uid != token_uid:
             other_uid += 1
+            # An earlier pod of the name, whose addresses the input does not hold: not compared (rt18 M1).
+            unplaced(
+                ns,
+                pod,
+                e.source,
+                "the token is an earlier pod's of that name (another UID), whose address the input does not hold",
+            )
             continue
         candidates.append((e, ns, pod, e.source in addresses))
     # A request by anybody from an address the input places -- a pod's, the thief's own pod's (rt4 F1), a kubelet's
@@ -883,7 +899,6 @@ def _token_away(
             seen = uncompared.setdefault((ns, pod), _Uncompared(why=hidden))
             seen.requests += 1
             seen.sources.add(e.source)
-            seen.events.append(e)
         return [], 0, other_uid, uncompared
     away = [(e, ns, pod) for e, ns, pod, home in candidates if not home]
     return away, len(candidates), other_uid, uncompared
@@ -902,7 +917,8 @@ def _token_use(
             "workloads": w.of_pod(ns, pod),
             "why": u.why,
         }
-        for (ns, pod), u in sorted((uncompared or {}).items())
+        # A reviewed workload's pod first: kube-system's pods must not push it past the cap (rt18 L2).
+        for (ns, pod), u in sorted((uncompared or {}).items(), key=lambda kv: (not w.of_pod(*kv[0]), kv[0]))
     ]
     out["uncompared"] = listed[:MAX_LISTED]
     out["uncomparedWithheld"] = max(0, len(listed) - MAX_LISTED)

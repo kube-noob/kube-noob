@@ -352,3 +352,11 @@ def test_shuffled_input_lines_give_the_same_chains_and_verdicts() -> None:
         assert [(w["workload"], w["objectives"]) for w in again["workloads"]] == [
             (w["workload"], w["objectives"]) for w in first["workloads"]
         ]
+
+
+def test_a_token_use_nobody_could_compare_is_not_a_step() -> None:
+    """Merged with rt18 M1: a token of an earlier pod of the name cannot be compared, and is undetermined by itself
+    (G509). Joined to that pod's own write it read as an intrusion; an unknown is not a step."""
+    report = _run([HOME, _bind(40, uid=UID2)])
+    assert report["runtime"]["chains"] == []
+    assert report["runtime"]["tokenUse"]["uncompared"]

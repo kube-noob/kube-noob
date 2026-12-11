@@ -579,7 +579,8 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         owners = ", ".join(f"'{flat(r)}'" for r in u["workloads"]) or "no workload here (listed only)"
         lines.append(
             f"  token use not compared: pod '{flat(u['pod'])}' ({owners}), {u['requests']} request(s) from "
-            f"{', '.join(flat(a) for a in u['sources'])}; {flat(u['why'])}"
+            f"{', '.join(flat(a) for a in u['sources']) or 'no address'}"
+            f"{' and ' + str(u['sourcesWithheld']) + ' more' if u.get('sourcesWithheld') else ''}; {flat(u['why'])}"
         )
     more = max(0, len(uncompared) - 10) + int(ran["tokenUse"].get("uncomparedWithheld", 0))
     if more:
