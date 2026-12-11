@@ -200,7 +200,7 @@ def assess_documents(
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
     sensed: dict[str, Any] | None = None
     if sensors is not None:
-        sensed = _sensed(sensors, named, merged, images or [])
+        sensed = _sensed(sensors, named, merged, images or [], _arches(data))
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
@@ -282,8 +282,28 @@ def assess_documents(
     }
 
 
+def _arches(data: list[dict[str, Any]]) -> dict[str, str]:
+    """Node name -> its CPU architecture, from Nodes in the input (`status.nodeInfo.architecture`, else the
+    `kubernetes.io/arch` label): which platform of a multi-platform image a pod on it ran."""
+    out: dict[str, str] = {}
+    for d in data:
+        if d.get("kind") != "Node":
+            continue
+        arch = _get_path(d, "status", "nodeInfo", "architecture") or _get_path(
+            d, "metadata", "labels", "kubernetes.io/arch"
+        )
+        name = _get_path(d, "metadata", "name")
+        if isinstance(arch, str) and arch and isinstance(name, str):
+            out[name] = arch
+    return out
+
+
 def _sensed(
-    sensors: SensorLog, named: list[tuple[str, Any]], merged: dict[str, Any], images: list[Any] | None = None
+    sensors: SensorLog,
+    named: list[tuple[str, Any]],
+    merged: dict[str, Any],
+    images: list[Any] | None = None,
+    arches: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Each alert about a reviewed workload's pod takes its RC-1 away; one about a pod the input does not hold, in a
     namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493. What ran in each
@@ -344,8 +364,7 @@ def _sensed(
             unmatched.append(f"{a.ns}/{a.pod}")
         # A stock Falco rule about the network takes RC-4 away, not RC-1 (G508).
         targets = [(ref, a.objective, f"running:{what}") for ref in owners] or [
-            (ref, "RC-4", f"running:a pod the input does not hold, {a.ns}/{a.pod}: {what}")
-            for ref, _site in w.by_ns.get(a.ns, [])
+            (ref, "RC-4", sensor_module.unheld(a.ns, a.pod, what)) for ref, _site in w.by_ns.get(a.ns, [])
         ]
         for ref, oid, dst in targets:
             source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
@@ -390,13 +409,16 @@ def _sensed(
                 merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
-    if sensors.processes.events or images:
-        from kube_noob.containment import processes
+    from kube_noob.containment import processes
 
-        drifted, out["processes"] = processes.judge(sensors.processes, named, images or [], digest=sensors.digest)
-        for ref, found in drifted.items():
-            merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[0].extend(found)
-        out["reasons"] = [*out["reasons"], *out["processes"]["reasons"]]
+    # Always, whatever the file held: a sensor file with no process event leaves every workload "no process seen".
+    drifted, out["processes"] = processes.judge(
+        sensors.processes, named, images or [], digest=sensors.digest, arches=arches
+    )
+    for ref, by_objective in drifted.items():
+        for oid, found in by_objective.items():
+            merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
+    out["reasons"] = [*out["reasons"], *out["processes"]["reasons"]]
     if placeless:
         out["reasons"] = [
             *out["reasons"],
@@ -708,12 +730,19 @@ def _process_lines(ran: dict[str, Any] | None) -> list[str]:
     if not ran:
         return []
     out = [
-        f"processes: {ran['events']} exec event(s), {ran['pods']} pod(s); {ran['note']}",
+        f"processes: {ran['events']} exec event(s), {ran['pods']} pod(s), {ran['hostEvents']} on the node itself, "
+        f"{ran['outOfScope']} in namespaces this review did not read; {flat(ran['note'])}",
     ]
+    out += [f"processes: {flat(reason)}" for reason in ran["reasons"]]
     for lay in ran["imageLayouts"]:
         state = "read whole" if lay["complete"] else "NOT read whole, so an absence from it proves nothing"
-        used = "" if lay["matched"] else "; no pod here ran it"
-        out.append(f"  image layout {flat(lay['manifest'])}: {lay['files']} file(s), {state}{used}")
+        used = "" if lay["matched"] else "; no reviewed pod ran it"
+        plat = f" ({flat(lay['platform'])})" if lay["platform"] else ""
+        out.append(
+            f"  image layout '{flat(lay['layout'])}'{plat} {flat(lay['manifest'])}: {lay['files']} file(s), "
+            f"{state}{used}"
+        )
+        out += [f"    not read: {flat(n)}" for n in lay["notRead"][:6]]
     for w in ran["workloads"][:10]:
         drift = w["drift"]
         out.append(
@@ -729,12 +758,19 @@ def _process_lines(ran: dict[str, Any] | None) -> list[str]:
             )
         more = max(0, len(drift) - 6) + int(w["driftWithheld"])
         if more:
-            out.append(f"    and {more} more; --format json lists the first 50")
+            out.append(f"    and {more} more drift; --format json lists the first 50")
         for b in w["binaries"][:6]:
+            parents = ", ".join(f"'{flat(p)}'" for p in b["parents"]) or "none recorded"
+            if b.get("moreParents"):
+                parents += " and more not kept"
             out.append(
                 f"    ran: '{flat(b['path'])}' in '{flat(b['container'])}' x{b['count']} from {flat(b['from'])}, "
-                f"first {flat(b['first'] or 'at an unknown time')}"
+                f"first {flat(b['first'] or 'at an unknown time')}, last {flat(b['last'] or 'at an unknown time')}, "
+                f"parents {parents}"
             )
+        more = max(0, len(w["binaries"]) - 6) + int(w["binariesWithheld"])
+        if more:
+            out.append(f"    and {more} more binaries; --format json lists the first 50")
     more = max(0, len(ran["workloads"]) - 10) + int(ran["workloadsWithheld"])
     if more:
         out.append(f"  and {more} more workloads; --format json lists the first 50")
@@ -747,9 +783,11 @@ def _process_lines(ran: dict[str, Any] | None) -> list[str]:
             + (f" and {rest} more" if rest > 0 else "")
         )
     if ran["unmatched"]:
+        rest = len(ran["unmatched"]) - 10 + int(ran["unmatchedWithheld"])
         out.append(
             "  pods no workload here owns, that ran something: "
             + ", ".join(f"'{flat(p)}'" for p in ran["unmatched"][:10])
+            + (f" and {rest} more" if rest > 0 else "")
         )
     return out
 

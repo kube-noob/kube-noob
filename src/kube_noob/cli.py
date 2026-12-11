@@ -3010,7 +3010,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="an OCI image layout of an image the pods run (the format `build audit --image-layout` reads: skopeo copy "
         "docker://IMAGE oci:DIR); repeat for several. Read offline, layer by layer, whiteouts honoured: a binary "
         "Tetragon's process_exec events (--sensor-events) show ran in a pod of that image and that is not in it takes "
-        "the workload's RC-1 away. Matched to a pod by the digest the sensor reports, or the one its manifest pins",
+        "the workload's RC-1 away. Matched to a pod by the digest the sensor reports, or the one its manifest pins; "
+        "every platform of a multi-platform index is read, and the one a pod ran is picked by its node's architecture "
+        "when Nodes are in the input (else a path must be in every platform). A layout no reviewed pod ran leaves the "
+        "report undetermined",
     )
     pct.add_argument(
         "--cloud-events",
@@ -5328,7 +5331,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             if not Path(d).is_dir():
                 raise ConfigError(f"--image-layout names a directory holding an OCI image layout: {d}")
             try:
-                images.append(oci.filesystem(Path(d)))
+                images.extend(oci.filesystems(Path(d)))
             except oci.LayoutError as exc:
                 raise ConfigError(f"--image-layout {d}: {exc}") from exc
     if a.cloud_cluster and not (a.cloud_events or ev_cloud):

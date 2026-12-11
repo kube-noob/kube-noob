@@ -680,14 +680,18 @@ def _runtime_controls() -> list[Control]:
             ("runtime", "supply-chain"),
             ("runtime-evidence",),
             (
-                "Tetragon process_exec events, per pod, container and binary: how often, first and last, the parent",
-                "expected: the manifest's command (else the image's ENTRYPOINT), its exec probes and lifecycle hooks, "
-                "and every file in the image when --image-layout gives it (layers applied in order, whiteouts "
-                "honoured)",
-                "a binary not in the image, one run from /tmp, /dev/shm, /var/tmp, an emptyDir mount, memory or a "
-                "deleted file, or a pod that ran another image than the digest its manifest pins: undetermined",
-                "a shell or network tool the entrypoint is not: undetermined in a read-only or shell-less container, "
-                "listed elsewhere; an image named by tag only, or a workload with no process seen: listed",
+                "Tetragon process_exec events, per pod, container and binary: how often, first and last, the parents",
+                "expected: the manifest's command (else the image's ENTRYPOINT), its exec probes and lifecycle hooks "
+                "-- a bare word only as a file in a PATH directory, each exec only when it is the declared one -- and "
+                "every file in the image when --image-layout gives it (every platform read, layers applied in order, "
+                "whiteouts honoured); a path in the image is the image's only under a read-only root, else its "
+                "content is not compared",
+                "a binary not in the image, one run from /tmp, /dev, /run, /var/tmp, a writable volume, memory or a "
+                "deleted file, an exec that raised privileges, a path not recorded whole, or a pod that ran another "
+                "image than the digest its manifest pins: undetermined",
+                "a shell, network tool, loader or interpreter handed code that no probe, hook or entrypoint ran: "
+                "undetermined in a read-only or shell-less container, listed elsewhere; an image named by tag only, "
+                "or a workload with no process seen: listed; a layout no reviewed pod ran: the report is undetermined",
             ),
             "kube-noob posture contain -f k8s/ --sensor-events tetragon.json --image-layout image/",
             ("T1105", "T1059.004"),

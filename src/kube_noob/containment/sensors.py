@@ -300,7 +300,7 @@ def _tetragon(body: dict[str, Any]) -> Alert | _Lost | Exec | bool | None:
         return False
     kind = kinds[0]
     if kind == "process_exec":
-        return exec_of(body[kind], _text(body.get("time")), _k8s)
+        return exec_of(body[kind], _text(body.get("time")), _text(body.get("node_name")), _k8s)
     if kind in TETRAGON_QUIET:
         return None
     if kind in TETRAGON_LOSS:
@@ -549,6 +549,12 @@ def read(lines: Iterable[str]) -> SensorLog:
             log.noted += 1
     log.digest = digest.hexdigest()
     return log
+
+
+def unheld(ns: str, pod: str, what: str) -> str:
+    """The path a pod the input does not hold, in a namespace it read, opens for that namespace's workloads: the
+    review did not see everything that runs beside them (G493; process drift, G515)."""
+    return f"running:a pod the input does not hold, {ns}/{pod}: {what}"
 
 
 def entry(a: Alert) -> dict[str, Any]:

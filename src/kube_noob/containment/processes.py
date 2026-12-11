@@ -8,33 +8,48 @@ Read: Tetragon's `process_exec` events, one JSON object per line from its export
 Tetragon API defines them (https://tetragon.io/docs/reference/grpc-api/, `ProcessExec` in
 https://github.com/cilium/tetragon/blob/main/api/v1/tetragon/tetragon.proto): `process_exec.process.binary` (the
 absolute path of the executed binary), `.arguments`, `.start_time`, `.flags`, `.pod.namespace`, `.pod.name`,
-`.pod.container.name`, `.pod.container.image.id` (the registry path and its sha256) and `.image.name`, and
-`.binary_properties.file` (set when the binary is a memfd or shared-memory file, or was deleted from the disk), and
-the immediate parent at `process_exec.parent.binary` -- not under `process`. Falco has no stock rule that fires on
-every exec (`spawned_process` is a macro, not a rule), so it cannot export this ledger without a rule the operator
-writes; its alerts are read by `containment.sensors` as before.
+`.pod.container.name`, `.pod.container.image.id` (the registry path and its sha256), `.pod.container.maybe_exec_probe`
+(the binary and arguments are a liveness or readiness probe's exec command), `.binary_properties.file` (a memfd or
+shared-memory file, or one deleted from the disk), `.binary_properties.setuid` and `.privileges_changed` (an exec that
+raised privileges), the event's `node_name`, and the immediate parent at `process_exec.parent.binary` -- not under
+`process`. Falco has no stock rule that fires on every exec (`spawned_process` is a macro, not a rule), so it cannot
+export this ledger without a rule the operator writes; its alerts are read by `containment.sensors` as before.
 
 What each workload is held to, per container:
 
 - **expected**: the manifest's `command` (else the image's ENTRYPOINT, else `args` or the image's CMD), its exec
-  probes and lifecycle hooks; and, when `--image-layout` supplies the image the pod ran, every file in that image.
-- **drift that takes RC-1 away** (undetermined, never proven): a binary that is not in the image (layout given and
-  read whole); a binary run from a writable path (`/tmp`, `/dev/shm`, `/var/tmp`, an emptyDir mount) or from memory
-  or a deleted file; a shell or network tool in a container declared readOnlyRootFilesystem or whose image has no
-  shell; a binary whose path Tetragon did not record whole; a pod that ran an image other than the digest its
-  manifest pins.
-- **listed only**: a shell or network tool anywhere else; an image referenced by tag only, or one the runtime named
-  by an ID no layout links to a digest (not compared, which is not a pass); a container the spec does not name; a
-  reviewed workload with no process seen while other pods have some (silence is not a clean bill).
+  probes and lifecycle hooks -- a bare command word only as a file in a PATH directory, never by its name alone --
+  and, when `--image-layout` supplies the image the pod ran, every file in that image. A path in the image is "the
+  image" only in a container whose root is read-only; in any other it is "a path in the image (content not
+  compared)", since the file there may have been overwritten.
+- **drift that takes RC-1 away** (undetermined, never proven): a binary not in the image (layout given and read
+  whole), whatever its name; a binary or a script run from a writable path (`/tmp`, `/dev`, `/run`, `/var/tmp`, a
+  volume mounted writable) or from memory or a deleted file; an exec that raised privileges (setuid, file
+  capabilities); a path Tetragon did not record whole, or one through /proc or a file descriptor; a shell, network
+  tool, loader or interpreter handed code, in a container declared readOnlyRootFilesystem or whose image has no shell,
+  unless this very exec is declared (a probe Tetragon matched, a hook or entrypoint launched by the runtime with its
+  declared arguments, or a child of one); a pod that ran an image other than the digest its manifest pins.
+- **listed only**: such a tool anywhere else; an image referenced by tag only, or one the runtime named by an ID no
+  layout links to a digest (not compared, which is not a pass); a container the spec does not name; a reviewed
+  workload with no process seen (silence is not a clean bill).
+- **the report is undetermined**: an image layout that matches no image a reviewed pod ran; process events not kept
+  past the caps (then every reviewed workload's RC-1 is undetermined).
+- **a pod the input does not hold**, in a reviewed namespace, that ran a shell or tool or a binary from a writable
+  path takes RC-4 away from that namespace's workloads, as a sensor alert about such a pod does (G493).
 
-Evidence only takes a verdict away: a pod that ran only what was expected changes nothing.
+Evidence only takes a verdict away: a pod that ran only what was expected changes nothing. The ledger keeps the
+smallest keys when it is full, and the smallest parents and arguments per binary, so the same events in another order
+give the same report.
 """
 
 from __future__ import annotations
 
+import bisect
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -43,22 +58,44 @@ if TYPE_CHECKING:
 
 BASIS = "Tetragon process_exec events against the image and the manifest, as read by kube_noob.containment.processes"
 NOTE = "a pod with no process seen is not a pod where nothing ran: the sensor may not export it"
-#: Distinct (pod, container, binary) records kept; the rest are counted and leave the report undetermined.
-MAX_KEYS = 50_000
+NO_EVENTS = (
+    "no process_exec event in the sensor output names a reviewed pod: Tetragon's export may filter them (an export "
+    "allowlist or denylist), and Falco cannot export them"
+)
+#: Distinct (namespace, pod, container, binary) records kept while reading; past it the largest keys are dropped.
+MAX_KEYS = 200_000
+#: Distinct (container, binary) records kept per reviewed pod.
+MAX_PER_POD = 500
 MAX_LISTED = 50
-#: Parents kept per record.
-MAX_PARENTS = 5
+#: Parents, argument lists, scripts, images and nodes kept per record: the smallest, so the order does not matter.
+MAX_KEPT = 8
 
-#: Paths a container can write to whatever its image holds (emptyDir mounts are added per container).
-WRITABLE = ("/tmp/", "/dev/shm/", "/var/tmp/")  # noqa: S108 - paths inside a container, compared, never opened
+#: Paths a container can write to whatever its image holds (writable volume mounts are added per container).
+WRITABLE = ("/tmp/", "/dev/", "/run/", "/var/tmp/")  # noqa: S108 - paths inside a container, compared, never opened
+#: Volumes the kubelet always mounts read-only, whatever the mount says.
+READ_ONLY_VOLUMES = frozenset({"configMap", "secret", "downwardAPI", "projected"})
 SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "busybox"})
-NET_TOOLS = frozenset({"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp"})
-#: Interpreters counted as a tool only when handed code on the command line (`python -c`, `perl -e`).
+NET_TOOLS = frozenset(
+    {"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp", "openssl"}
+)
+_LOADER = re.compile(r"^ld-(?:linux|musl)[-\w.]*\Z")
+#: Interpreters counted as a tool only when handed code on the command line (`python -c`, `perl -e`, `python -`).
 _INTERPRETER = re.compile(r"^(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|nodejs|lua[0-9.]*)\Z")
-_INLINE = frozenset({"-c", "-e", "-E", "-r", "--eval", "-p", "--print"})
+#: Single-letter options that hand an interpreter code or a module: python -c/-m, perl/ruby/node/lua -e, php -r,
+#: node -p. Read in a cluster (`-Bc`) and after other options (`-u -c`).
+_CODE_LETTERS = frozenset("cemrp")
+_CODE_LONG = ("--eval", "--print", "--command")
 #: Where a bare command word is looked up in an image (the default PATH of most base images).
 _PATH = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
+#: Programs that start a container's processes: a probe's or a hook's exec, and the entrypoint, are their children.
+_RUNNERS = re.compile(r"^(?:runc|crun|runsc|youki|conmon|containerd-shim[-\w.]*|containerd|crio|kata-[-\w]+)\Z")
 _DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
+_THROUGH_PROC = re.compile(r"^/proc/[^/]+/(?:root|cwd|fd|exe|map_files)(?:/|\Z)|^/dev/fd(?:/|\Z)")
+#: Tetragon flags that say the binary's path, or the directory it was resolved from, is not whole. Current Tetragon no
+#: longer sets `truncFilename`; it is read for older exports.
+_UNRECORDED_FLAGS = frozenset(
+    {"truncFilename", "errorFilename", "errorCWD", "noCWDSupport", "nocwd", "errorPathResolutionCwd"}
+)
 
 
 @dataclass(frozen=True)
@@ -73,11 +110,47 @@ class Exec:
     parent: str
     image_id: str
     image_name: str
+    args: str
     inline: bool
-    #: Why the binary is not a file on the disk ("a memfd file", "deleted"), "" when it is.
+    script: str
+    #: Why the binary is not a file on the disk, "" when it is.
     fileless: str
-    #: Tetragon says the path was truncated or could not be read.
-    unrecorded: bool
+    #: Why the path is not a path kube-noob can compare, "" when it is.
+    unrecorded: str
+    #: How the exec raised privileges, "" when it did not.
+    privileged: str
+    probe: bool
+    node: str
+
+
+def _keep(kept: set[str], value: str) -> bool:
+    """Add ``value``, keeping the :data:`MAX_KEPT` smallest; True when one was let go."""
+    if not value:
+        return False
+    kept.add(value)
+    if len(kept) > MAX_KEPT:
+        kept.discard(max(kept))
+        return True
+    return False
+
+
+def _instant(text: str) -> datetime | None:
+    """An RFC 3339 time as an instant; fractions past microseconds are cut (Tetragon writes nanoseconds)."""
+    from kube_noob.containment import runtime
+
+    cut = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    return runtime._time(cut[:-1] + "+00:00" if cut.endswith("Z") else cut)
+
+
+def _earlier(a: str, b: str) -> bool:
+    """Whether time ``a`` is before ``b``, compared as instants; a time that does not parse sorts after every one that
+    does, and two such by their text."""
+    ia, ib = _instant(a), _instant(b)
+    if ia is not None and ib is not None:
+        return (ia, a) < (ib, b)
+    if ia is not None or ib is not None:
+        return ia is not None
+    return a < b
 
 
 @dataclass
@@ -86,24 +159,60 @@ class Ran:
     first: str = ""
     last: str = ""
     parents: set[str] = field(default_factory=set)
+    parents_more: bool = False
+    args: set[str] = field(default_factory=set)
+    args_more: bool = False
+    scripts: set[str] = field(default_factory=set)
+    scripts_more: bool = False
     images: set[str] = field(default_factory=set)
     image_names: set[str] = field(default_factory=set)
+    nodes: set[str] = field(default_factory=set)
     inline: bool = False
+    probe_events: int = 0
+    no_parent: int = 0
     fileless: str = ""
-    unrecorded: bool = False
+    unrecorded: str = ""
+    privileged: str = ""
+
+    def add(self, e: Exec) -> None:
+        self.count += 1
+        if e.at:
+            if not self.first or _earlier(e.at, self.first):
+                self.first = e.at
+            if not self.last or _earlier(self.last, e.at):
+                self.last = e.at
+        if e.parent:
+            self.parents_more |= _keep(self.parents, e.parent)
+        else:
+            self.no_parent += 1
+        self.args_more |= _keep(self.args, " ".join(e.args.split()) or "(none)")
+        self.scripts_more |= _keep(self.scripts, e.script)
+        _keep(self.images, e.image_id)
+        _keep(self.image_names, e.image_name)
+        _keep(self.nodes, e.node)
+        self.inline = self.inline or e.inline
+        self.probe_events += int(e.probe)
+        self.fileless = max(self.fileless, e.fileless)
+        self.unrecorded = max(self.unrecorded, e.unrecorded)
+        self.privileged = max(self.privileged, e.privileged)
+
+
+Key = tuple[str, str, str, str]
 
 
 @dataclass
 class Ledger:
-    """Every exec in a pod, by (namespace, pod, container, binary). Order-free: times are kept as min and max, sets
-    are sorted when written out, so the same events in another order give the same ledger."""
+    """Every exec in a pod, by (namespace, pod, container, binary). Order-free: times are kept as the earliest and
+    latest instants, sets as their smallest members, and when it is full the largest keys are let go -- a key once let
+    go is larger than every key kept from then on, so the keys kept, and their counts, do not depend on the order."""
 
-    ran: dict[tuple[str, str, str, str], Ran] = field(default_factory=dict)
+    ran: dict[Key, Ran] = field(default_factory=dict)
     events: int = 0
     #: Execs that name no pod: the node's own processes, not a pod's.
     host: int = 0
-    #: Execs not kept past :data:`MAX_KEYS`.
+    #: Execs whose record was let go past :data:`MAX_KEYS`.
     dropped: int = 0
+    _sorted: list[Key] = field(default_factory=list)
 
     def add(self, e: Exec) -> None:
         self.events += 1
@@ -114,31 +223,16 @@ class Ledger:
         r = self.ran.get(key)
         if r is None:
             if len(self.ran) >= MAX_KEYS:
-                self.dropped += 1
-                return
+                if not self._sorted:
+                    self._sorted = sorted(self.ran)
+                if key > self._sorted[-1]:
+                    self.dropped += 1
+                    return
+                bisect.insort(self._sorted, key)
+                let_go = self._sorted.pop()
+                self.dropped += self.ran.pop(let_go).count
             r = self.ran[key] = Ran()
-        r.count += 1
-        if e.at:
-            r.first = min(r.first, e.at) if r.first else e.at
-            r.last = max(r.last, e.at)
-        if e.parent and (len(r.parents) < MAX_PARENTS or e.parent in r.parents):
-            r.parents.add(e.parent)
-        if e.image_id:
-            r.images.add(e.image_id)
-        if e.image_name:
-            r.image_names.add(e.image_name)
-        r.inline = r.inline or e.inline
-        r.fileless = max(r.fileless, e.fileless)
-        r.unrecorded = r.unrecorded or e.unrecorded
-
-    @property
-    def reasons(self) -> list[str]:
-        if not self.dropped:
-            return []
-        return [
-            f"{self.dropped} process event(s) past the first {MAX_KEYS} distinct binaries per pod were not kept: "
-            "what they ran is not in the verdict"
-        ]
+        r.add(e)
 
 
 def _text(value: Any) -> str:
@@ -149,7 +243,38 @@ def _obj(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def exec_of(event: dict[str, Any], at: str, k8s: Any) -> Exec | None:
+def clean_path(binary: str) -> tuple[str, str]:
+    """(the path folded as the kernel would read it, why it is not a path kube-noob can compare or "")."""
+    if not binary:
+        return "(no path recorded)", "Tetragon recorded no path for this binary"
+    if not binary.startswith("/"):
+        return binary, "a relative path, which names no one file"
+    folded = posixpath.normpath(re.sub(r"/+", "/", binary))
+    if _THROUGH_PROC.match(folded):
+        return folded, "a path through /proc or a file descriptor, which names no file in the image"
+    return folded, ""
+
+
+def _code(words: list[str]) -> tuple[bool, str]:
+    """(an interpreter or loader was handed code or a module on its command line, the script or program it runs)."""
+    for n, w in enumerate(words):
+        if w == "-":
+            return True, ""
+        if w == "--":
+            return False, words[n + 1] if n + 1 < len(words) else ""
+        if w.startswith("--"):
+            if w.startswith(_CODE_LONG):
+                return True, ""
+            continue
+        if w.startswith("-"):
+            if set(w[1:]) & _CODE_LETTERS:
+                return True, ""
+            continue
+        return False, w
+    return False, ""
+
+
+def exec_of(event: dict[str, Any], at: str, node: str, k8s: Callable[[Any], str]) -> Exec | None:
     """An :class:`Exec` from the body of a `process_exec` event, or None when it has no process. ``k8s`` checks a
     namespace or pod name as Kubernetes writes one (the sensors module's)."""
     process = event.get("process")
@@ -159,31 +284,78 @@ def exec_of(event: dict[str, Any], at: str, k8s: Any) -> Exec | None:
     container = _obj(pod.get("container"))
     image = _obj(container.get("image"))
     parent = _obj(event.get("parent"))
-    props = process.get("binary_properties")
-    file = props.get("file") if isinstance(props, dict) else None
+    props = _obj(process.get("binary_properties"))
     fileless = ""
-    if isinstance(file, dict):
-        where = _text(file.get("path"))
+    if isinstance(props.get("file"), dict):
+        where = _text(props["file"].get("path"))
         fileless = f"a file not on the disk ({where or 'no path'})"
-    binary = _text(process.get("binary"))
+    raised = props.get("privileges_changed")
+    privileged = ""
+    if props.get("setuid") is not None or props.get("setgid") is not None:
+        privileged = "a set-user-ID or set-group-ID binary"
+    if isinstance(raised, list) and raised:
+        privileged = "privileges raised: " + ", ".join(sorted(str(r) for r in raised))[:200]
+    binary, unrecorded = clean_path(_text(process.get("binary")))
     flags = set(_text(process.get("flags")).split())
-    args = _text(process.get("arguments")).split()
+    if flags & _UNRECORDED_FLAGS:
+        unrecorded = "Tetragon did not record this binary's path, or the directory it ran from, whole"
+    args = _text(process.get("arguments"))
+    inline, script = _code(args.split())
+    parent_binary = _text(parent.get("binary"))
     return Exec(
         ns=k8s(pod.get("namespace")),
         pod=k8s(pod.get("name")),
         container=_text(container.get("name")),
-        binary=binary or "(no path recorded)",
+        binary=binary,
         at=_text(process.get("start_time")) or at,
-        parent=_text(parent.get("binary")),
+        parent=clean_path(parent_binary)[0] if parent_binary else "",
         image_id=_text(image.get("id")),
         image_name=_text(image.get("name")),
-        inline=bool(args) and args[0] in _INLINE,
+        args=args,
+        inline=inline,
+        script=script,
         fileless=fileless,
-        unrecorded=not binary or bool(flags & {"truncFilename", "errorFilename"}),
+        unrecorded=unrecorded,
+        privileged=privileged,
+        probe=container.get("maybe_exec_probe") is True,
+        node=_text(node),
     )
 
 
 # ------------------------------------------------------------------------------------------------------ judging
+
+
+class _View:
+    """The images a container may have run, read together: a path is in it only when it is in every one of them (a
+    multi-platform index whose platform is not known), and it has no shell only when none of them has one."""
+
+    def __init__(self, images: list[ImageFiles]) -> None:
+        self.images = sorted(images, key=lambda i: (i.platform, i.manifest))
+        self.manifest = ", ".join(sorted({i.manifest for i in self.images}))
+        self.entrypoint = self._same(lambda i: i.entrypoint)
+        self.cmd = self._same(lambda i: i.cmd)
+
+    def _same(self, read: Callable[[ImageFiles], tuple[str, ...]]) -> tuple[str, ...]:
+        seen = {read(i) for i in self.images}
+        return next(iter(seen)) if len(seen) == 1 else ()
+
+    @property
+    def complete(self) -> bool:
+        unread = [i for i in self.images if not i.complete]
+        return not unread
+
+    def resolve(self, path: str) -> str | None:
+        found = {i.resolve(path) for i in self.images}
+        return next(iter(found)) if len(found) == 1 else None
+
+    def has_file(self, path: str) -> bool:
+        missing = [i for i in self.images if not i.has_file(path)]
+        return not missing
+
+    @property
+    def has_shell(self) -> bool:
+        shelled = [i for i in self.images if i.has_shell]
+        return bool(shelled)
 
 
 def _containers(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -196,81 +368,120 @@ def _containers(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _exec_command(handler: Any) -> str:
+def _words(value: Any) -> list[str]:
+    return [str(v) for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _handler(handler: Any) -> list[str]:
     run = handler.get("exec") if isinstance(handler, dict) else None
-    cmd = run.get("command") if isinstance(run, dict) else None
-    return str(cmd[0]) if isinstance(cmd, list) and cmd and isinstance(cmd[0], str) else ""
+    return _words(run.get("command")) if isinstance(run, dict) else []
 
 
-def _declared(c: dict[str, Any]) -> dict[str, str]:
-    """command word -> where the manifest declares it (a probe, a lifecycle hook)."""
-    out: dict[str, str] = {}
+def _hooks(c: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    """(where, command) of each exec probe and lifecycle hook the manifest declares."""
+    out: list[tuple[str, list[str]]] = []
     for key in ("livenessProbe", "readinessProbe", "startupProbe"):
-        word = _exec_command(c.get(key))
-        if word:
-            out.setdefault(word, "probe")
+        cmd = _handler(c.get(key))
+        if cmd:
+            out.append(("probe", cmd))
     life = c.get("lifecycle")
     for key in ("postStart", "preStop"):
-        word = _exec_command(life.get(key)) if isinstance(life, dict) else ""
-        if word:
-            out.setdefault(word, "lifecycle hook")
+        cmd = _handler(life.get(key)) if isinstance(life, dict) else []
+        if cmd:
+            out.append(("lifecycle hook", cmd))
     return out
 
 
-def _entry(c: dict[str, Any], image: ImageFiles | None) -> str:
-    """The first word the container runs, as Kubernetes builds it; "" when it cannot be known from what was given."""
-    command, args = c.get("command"), c.get("args")
-    if isinstance(command, list) and command and isinstance(command[0], str):
-        return command[0]
+def _entry(c: dict[str, Any], image: _View | None) -> list[str]:
+    """The command line the container starts with, as Kubernetes builds it; [] when it cannot be known."""
+    command, args = _words(c.get("command")), _words(c.get("args"))
+    if command:
+        return command + args
     if image is None:
-        return ""
+        return []
     if image.entrypoint:
-        return image.entrypoint[0]
-    if isinstance(args, list) and args and isinstance(args[0], str):
-        return args[0]
-    return image.cmd[0] if image.cmd else ""
+        return [*image.entrypoint, *(args or image.cmd)]
+    return args or list(image.cmd)
 
 
-def _matches(binary: str, word: str, image: ImageFiles | None) -> bool:
-    """Whether ``binary`` (an absolute path) is what the command word ``word`` runs."""
+def _matches(binary: str, word: str, image: _View | None) -> bool:
+    """Whether ``binary`` (a folded absolute path) is the file the command word ``word`` runs. A bare word is found
+    only in a PATH directory: in the image when it is given, else among the standard ones -- never by its name, which
+    any dropped file can have."""
     if not word:
         return False
     if "/" in word:
-        if posixpath.normpath(word) == binary:
+        if not word.startswith("/"):
+            return False
+        path = posixpath.normpath(word)
+        if path == binary:
             return True
-        return image is not None and image.resolve(word) == image.resolve(binary)
-    if posixpath.basename(binary) == word:
-        return True
+        target = image.resolve(path) if image is not None else None
+        return target is not None and image is not None and target == image.resolve(binary)
+    on_path = [f"/{d}/{word}" for d in _PATH]
     if image is None:
-        return False
+        return binary in on_path
     target = image.resolve(binary)
-    return target is not None and any(image.resolve(f"{d}/{word}") == target for d in _PATH)
+    hits = [p for p in on_path if image.has_file(p) and image.resolve(p) == target]
+    return target is not None and bool(hits)
 
 
-def _tool(binary: str, inline: bool) -> str:
+def _same_args(seen: set[str], more: bool, declared: list[str]) -> bool:
+    """Whether every argument list seen is the declared one (quotes and spacing aside)."""
+    if more or not seen:
+        return False
+    want = " ".join(" ".join(declared).replace('"', "").replace("'", "").split()) or "(none)"
+    odd = [a for a in seen if " ".join(a.replace('"', "").replace("'", "").split()) != want]
+    return not odd
+
+
+def _tool(binary: str, r: Ran) -> str:
     base = posixpath.basename(binary)
     if base in SHELLS:
         return "a shell"
     if base in NET_TOOLS:
         return "a network tool"
-    if inline and _INTERPRETER.match(base):
+    if _LOADER.match(base):
+        return "a dynamic loader"
+    if r.inline and _INTERPRETER.match(base):
         return "an interpreter handed code on its command line"
     return ""
 
 
-def _empty_dirs(spec: dict[str, Any], c: dict[str, Any]) -> list[str]:
+@dataclass
+class _Mount:
+    path: str
+    writable: bool
+    what: str
+
+
+def _mounts(spec: dict[str, Any], c: dict[str, Any] | None) -> list[_Mount]:
+    """The container's volume mounts, longest path first: writable unless the mount says readOnly or the kubelet
+    mounts that kind read-only."""
+    if c is None:
+        return []
     vols = spec.get("volumes")
-    empty = {
-        v.get("name")
-        for v in (vols if isinstance(vols, list) else [])
-        if isinstance(v, dict) and isinstance(v.get("emptyDir"), dict)
-    }
+    kinds: dict[str, str] = {}
+    for v in vols if isinstance(vols, list) else []:
+        if isinstance(v, dict) and isinstance(v.get("name"), str):
+            kinds[v["name"]] = next((str(k) for k in v if k != "name"), "unknown")
+    out: list[_Mount] = []
     mounts = c.get("volumeMounts")
-    return sorted(
-        str(m["mountPath"]).rstrip("/") + "/"
-        for m in (mounts if isinstance(mounts, list) else [])
-        if isinstance(m, dict) and m.get("name") in empty and isinstance(m.get("mountPath"), str)
-    )
+    for m in mounts if isinstance(mounts, list) else []:
+        if not (isinstance(m, dict) and isinstance(m.get("mountPath"), str) and m["mountPath"].startswith("/")):
+            continue
+        kind = kinds.get(str(m.get("name")), "an undefined")
+        writable = m.get("readOnly") is not True and kind not in READ_ONLY_VOLUMES
+        out.append(_Mount(posixpath.normpath(m["mountPath"]), writable, kind))
+    return sorted(out, key=lambda x: (-len(x.path), x.path))
+
+
+def _under(path: str, root: str) -> bool:
+    return root in {"/", path} or path.startswith(root + "/")
+
+
+def _writable_roots(k: _Container) -> list[str]:
+    return [*WRITABLE, *(m.path.rstrip("/") + "/" for m in k.mounts if m.writable)]
 
 
 def _digest(ref: str) -> str:
@@ -278,8 +489,8 @@ def _digest(ref: str) -> str:
     return found.group(0) if found else ""
 
 
-def _read_only(c: dict[str, Any]) -> bool:
-    sc = c.get("securityContext")
+def _read_only(c: dict[str, Any] | None) -> bool:
+    sc = c.get("securityContext") if c else None
     return isinstance(sc, dict) and sc.get("readOnlyRootFilesystem") is True
 
 
@@ -303,62 +514,137 @@ class _Finding:
         }
 
 
-def _classify(
-    binary: str,
-    r: Ran,
-    c: dict[str, Any] | None,
-    spec: dict[str, Any],
-    image: ImageFiles | None,
-    cname: str,
-    pod: str,
-) -> tuple[str, list[_Finding]]:
+#: How informative each origin is, worst first: a workload's binary takes the worst its pods gave it.
+_FROM_RANK = (
+    "not in the image",
+    "a writable volume",
+    "not compared",
+    "a mounted volume",
+    "a path in the image (content not compared)",
+    "the image",
+    "a lifecycle hook",
+    "a probe",
+    "the entrypoint",
+)
+
+
+@dataclass
+class _Container:
+    """What one container of one reviewed workload's pod is held to."""
+
+    ref: str
+    pod: str
+    name: str
+    spec: dict[str, Any] | None
+    image: _View | None
+    entry: list[str]
+    hooks: list[tuple[str, list[str]]]
+    mounts: list[_Mount]
+    read_only: bool
+
+
+def _launched(r: Ran) -> bool:
+    """Whether the runtime started every one of these execs (a probe's, a hook's or the container's first)."""
+    if r.parents_more or r.no_parent or not r.parents:
+        return False
+    odd = [p for p in r.parents if not _RUNNERS.match(posixpath.basename(p))]
+    return not odd
+
+
+def _declared_by(binary: str, r: Ran, k: _Container) -> str:
+    """Where the manifest declares this very exec -- "the entrypoint", "a probe", "a lifecycle hook" -- or "" when it
+    does not: the word must name this file, and each exec must be the declared one (Tetragon's probe match, or the
+    runtime as parent with the declared arguments)."""
+    entry = bool(k.entry) and _matches(binary, k.entry[0], k.image)
+    if entry and _launched(r) and _same_args(r.args, r.args_more, k.entry[1:]):
+        return "the entrypoint"
+    for where, cmd in k.hooks:
+        if not _matches(binary, cmd[0], k.image):
+            continue
+        if where == "probe" and r.probe_events == r.count:
+            return "a probe"
+        if _launched(r) and _same_args(r.args, r.args_more, cmd[1:]):
+            return "a " + where
+    return ""
+
+
+def _from_writable(paths: set[str], roots: list[str]) -> list[str]:
+    return sorted(s for s in paths if s.startswith("/") and [w for w in roots if posixpath.normpath(s).startswith(w)])
+
+
+def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tuple[str, list[_Finding]]:
     """Where one binary a container ran came from, and the drift it shows."""
     out: list[_Finding] = []
 
     def add(kind: str, what: str, decides: bool) -> None:
-        out.append(_Finding(kind, cname, pod, binary, what, decides))
+        out.append(_Finding(kind, k.name, k.pod, binary, what, decides))
 
-    entry, declared, writable, read_only = "", {}, list(WRITABLE), False
-    if c is None:
-        add("unnamed-container", f"ran in container '{cname or '(none named)'}', which the spec does not name", False)
-    else:
-        entry, declared = _entry(c, image), _declared(c)
-        writable = [*WRITABLE, *_empty_dirs(spec, c)]
-        read_only = _read_only(c)
+    if k.spec is None:
+        add("unnamed-container", f"ran in container '{k.name or '(none named)'}', which the spec does not name", False)
+    mount = next((m for m in k.mounts if _under(binary, m.path)), None)
+    # Named by the manifest only when this very exec is the declared one, not when any exec of the file is.
+    named = _declared_by(binary, r, k)
     origin = "not compared"
-    hooks = [where for word, where in declared.items() if _matches(binary, word, image)]
-    if _matches(binary, entry, image):
-        origin = "the entrypoint"
-    elif hooks:
-        origin = "a " + hooks[0]
-    elif image is not None and image.complete:
-        origin = "the image" if image.has_file(binary) else "not in the image"
     if r.unrecorded:
-        add("unrecorded-path", "Tetragon did not record this binary's path whole", True)
-    elif origin == "not in the image" and image is not None:
-        add("not-in-image", f"a binary not in its image ({image.manifest}) ran", True)
+        add("unrecorded-path", r.unrecorded, True)
+    elif mount is not None:
+        # A file under a mount is the volume's, never the image's.
+        origin = "a writable volume" if mount.writable else "a mounted volume"
+        if mount.writable:
+            add("writable-path", f"ran from {mount.path}, a {mount.what} volume the container can write to", True)
+    elif k.image is not None and k.image.complete:
+        if not k.image.has_file(binary):
+            origin = "not in the image"
+            add("not-in-image", f"a binary not in its image ({k.image.manifest}) ran", True)
+        elif named:
+            origin = named
+        else:
+            origin = "the image" if k.read_only else "a path in the image (content not compared)"
+    elif named:
+        origin = named
+    spot = next((p for p in WRITABLE if binary.startswith(p)), "")
+    if spot and not r.unrecorded and mount is None:
+        add("writable-path", f"ran from {spot.rstrip('/')}, which the container can write to", True)
     if r.fileless:
         add("fileless", f"ran from {r.fileless}", True)
-    spot = next((p for p in writable if binary.startswith(p)), "")
-    if spot:
-        add("writable-path", f"ran from {spot.rstrip('/')}, which the container can write to", True)
-    tool = _tool(binary, r.inline)
-    # An entrypoint that is a shell, or a shell script, runs a shell as part of what it is.
-    shell_entry = posixpath.basename(entry) in SHELLS or entry.endswith(".sh")
-    declared_here = origin in {"the entrypoint", "a probe", "a lifecycle hook"}
-    if tool and not declared_here and not (tool == "a shell" and shell_entry):
+    if r.privileged:
+        add("privilege", f"the exec raised privileges ({r.privileged})", True)
+    base = posixpath.basename(binary)
+    tool = _tool(binary, r)
+    if tool or _INTERPRETER.match(base):
+        risky = _from_writable(r.scripts, _writable_roots(k))
+        if risky:
+            add("writable-path", f"{tool or 'an interpreter'} ran {risky[0]}, from a path it can write to", True)
+        elif r.scripts_more and _INTERPRETER.match(base):
+            add("writable-path", "an interpreter ran more scripts than were kept; where from is not known", True)
+    if tool and not (named or parents_declared):
         why = ""
-        if read_only:
+        if k.read_only:
             why = "declared readOnlyRootFilesystem"
-        elif image is not None and image.complete and not image.has_shell:
+        elif k.image is not None and k.image.complete and not k.image.has_shell:
             why = "whose image has no shell"
-        text = f"{tool} ran in a container whose entrypoint is {entry or 'not known'}"
-        add("shell-or-tool", f"{text}, {why}" if why else text, bool(why))
+        start = k.entry[0] if k.entry else "not known"
+        text = f"{tool} ran in a container whose entrypoint is {start}, and no probe, hook or entrypoint ran it"
+        add("shell-or-tool", f"{text}; {why}" if why else text, bool(why))
     return origin, out
 
 
-#: How informative each origin is, worst first: a workload's binary takes the worst its pods gave it.
-_FROM_RANK = ("not in the image", "not compared", "the image", "a lifecycle hook", "a probe", "the entrypoint")
+def _candidates(
+    by_digest: dict[str, list[ImageFiles]], digests: set[str], nodes: set[str], arches: dict[str, str]
+) -> list[ImageFiles]:
+    """The images that may be what ran: every platform the digests name, narrowed to the node's architecture when
+    the input says what it is."""
+    found: dict[tuple[str, str], ImageFiles] = {}
+    for d in sorted(digests):
+        for img in by_digest.get(d, []):
+            found.setdefault((img.manifest, img.platform), img)
+    picked = list(found.values())
+    arch = {arches[n] for n in nodes if n in arches}
+    if len(arch) == 1 and len(picked) > 1:
+        want = next(iter(arch))
+        here = [i for i in picked if i.platform.split("/")[1:2] == [want]]
+        picked = here or picked
+    return picked
 
 
 def judge(
@@ -367,53 +653,107 @@ def judge(
     images: list[ImageFiles],
     *,
     digest: str,
-) -> tuple[dict[str, list[Edge]], dict[str, Any]]:
-    """The RC-1 edges each reviewed workload's process drift puts on it, and the report's `processes` section."""
+    arches: dict[str, str] | None = None,
+) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
+    """The edges each reviewed workload's process drift puts on it (objective -> edges), and the report's
+    `processes` section. ``arches``: node name -> architecture, from Nodes in the input."""
     from kube_noob import attack_paths as ap
     from kube_noob.containment import runtime
+    from kube_noob.containment import sensors as sensor_module
     from kube_noob.containment.model import Edge, Source
 
     w = runtime._Workloads(named)
     site_of = dict(named)
     reviewed = {ap._ns(site.obj) for _, site in named}
-    by_digest: dict[str, ImageFiles] = {}
+    by_digest: dict[str, list[ImageFiles]] = {}
     for img in images:
         for d in img.digests:
-            by_digest.setdefault(d, img)
-    used: set[str] = set()
-    findings: dict[str, list[_Finding]] = {}
-    binaries: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
-    pods: dict[str, set[str]] = {}
-    unmatched: set[str] = set()
+            by_digest.setdefault(d, []).append(img)
+    edges: dict[str, dict[str, list[Edge]]] = {}
+
+    def edge(ref: str, oid: str, dst: str, pod: str) -> None:
+        source = Source("export", digest, f"tetragon process_exec, pod {pod}")
+        edges.setdefault(ref, {}).setdefault(oid, []).append(
+            Edge(f"workload:{ref}", dst, "can", "undetermined", source, BASIS)
+        )
+
+    # Only reviewed namespaces are counted, and each pod keeps its smallest keys: the caps do not depend on the order.
     out_of_scope = 0
-    images_seen: dict[tuple[str, str, str], set[str]] = {}
-    for (ns, pod, cname, binary), r in sorted(ledger.ran.items()):
+    by_pod: dict[tuple[str, str], list[Key]] = {}
+    for key, r in ledger.ran.items():
+        if key[0] in reviewed:
+            by_pod.setdefault((key[0], key[1]), []).append(key)
+        else:
+            out_of_scope += r.count
+    dropped = ledger.dropped
+    kept: list[Key] = []
+    for pod_keys in by_pod.values():
+        pod_keys.sort()
+        kept += pod_keys[:MAX_PER_POD]
+        dropped += sum(ledger.ran[k].count for k in pod_keys[MAX_PER_POD:])
+    kept.sort()
+    groups: dict[tuple[str, str, str, str], list[Key]] = {}
+    unmatched: set[str] = set()
+    pods: dict[str, set[str]] = {}
+    for key in kept:
+        ns, pod, cname, binary = key
         owners = w.of_pod(ns, pod)
         if not owners:
-            if ns in reviewed:
-                unmatched.add(f"{ns}/{pod}")
-            else:
-                out_of_scope += 1
+            unmatched.add(f"{ns}/{pod}")
+            step = _unheld_step(binary, ledger.ran[key])
+            for ref, _site in w.by_ns.get(ns, []) if step else []:
+                edge(ref, "RC-4", sensor_module.unheld(ns, pod, step), f"{ns}/{pod}")
             continue
         for ref in owners:
             pods.setdefault(ref, set()).add(f"{ns}/{pod}")
-            images_seen.setdefault((ref, pod, cname), set()).update(r.images)
-            site = site_of[ref]
-            c = _containers(site.spec).get(cname)
-            found = findings.setdefault(ref, [])
-            # The image this container ran: the layout whose digests hold what the runtime reported, else the one the
-            # manifest pins when the runtime reported nothing.
-            ran_digests = {_digest(i) or i for i in r.images}
-            pinned = _digest(str(c.get("image", ""))) if c else ""
-            image = next((by_digest[d] for d in sorted(ran_digests) if d in by_digest), None)
-            if image is None and not ran_digests and pinned:
-                image = by_digest.get(pinned)
-            if image is not None:
-                used.add(image.manifest)
-            origin, rows = _classify(binary, r, c, site.spec, image, cname, f"{ns}/{pod}")
+            groups.setdefault((ref, ns, pod, cname), []).append(key)
+    used: set[str] = set()
+    findings: dict[str, list[_Finding]] = {}
+    binaries: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    running: dict[tuple[str, str, str], set[str]] = {}
+    for (ref, ns, pod, cname), keys in sorted(groups.items()):
+        site = site_of[ref]
+        specs = _containers(site.spec)
+        c = specs.get(cname)
+        records = {k[3]: ledger.ran[k] for k in keys}
+        ran_ids = {i for r in records.values() for i in r.images}
+        nodes = {n for r in records.values() for n in r.nodes}
+        running.setdefault((ref, pod, cname), set()).update(ran_ids)
+        wanted = {_digest(i) or i for i in ran_ids}
+        pinned = _digest(str(c.get("image", ""))) if c is not None else ""
+        if not wanted and pinned:
+            wanted = {pinned}
+        picked = _candidates(by_digest, wanted, nodes, arches or {})
+        if not picked and c is None:
+            # A container the spec does not name (a debug container) is held to the workload's own image.
+            own = {_digest(str(x.get("image", ""))) for x in specs.values()} - {""}
+            picked = _candidates(by_digest, own, nodes, arches or {})
+        view = _View(picked) if picked else None
+        used |= {i.source for i in picked}
+        k = _Container(
+            ref,
+            f"{ns}/{pod}",
+            cname,
+            c,
+            view,
+            _entry(c, view) if c is not None else [],
+            _hooks(c) if c is not None else [],
+            _mounts(site.spec, c),
+            _read_only(c),
+        )
+        # Processes the manifest declares in this container, whose children are its own: a probe's or a hook's exec
+        # the runtime started with its declared arguments, and an entrypoint that is a shell or a script.
+        declared = {b for b, r in records.items() if _declared_by(b, r, k)}
+        script_entry = bool(k.entry) and (posixpath.basename(k.entry[0]) in SHELLS or k.entry[0].endswith(".sh"))
+        found = findings.setdefault(ref, [])
+        for binary, r in sorted(records.items()):
+            strays = [
+                p for p in r.parents if p not in declared and not (script_entry and _matches(p, k.entry[0], view))
+            ]
+            parents_ok = bool(r.parents) and not (r.parents_more or r.no_parent or strays)
+            origin, rows = _classify(binary, r, k, parents_ok)
             found.extend(rows)
-            kinds = [f.kind for f in rows]
-            entry_row = binaries.setdefault(ref, {}).setdefault(
+            row = binaries.setdefault(ref, {}).setdefault(
                 (cname, binary),
                 {
                     "path": binary,
@@ -422,138 +762,57 @@ def judge(
                     "first": "",
                     "last": "",
                     "parents": set(),
+                    "moreParents": False,
                     "from": [],
                     "drift": set(),
                 },
             )
-            entry_row["count"] += r.count
-            if r.first:
-                entry_row["first"] = min(entry_row["first"], r.first) if entry_row["first"] else r.first
-            entry_row["last"] = max(entry_row["last"], r.last)
-            entry_row["parents"] |= r.parents
-            entry_row["from"].append(origin)
-            entry_row["drift"] |= set(kinds)
-    # (d) per container of each pod: the image it ran against the one its manifest names.
-    for (ref, pod, cname), ran in sorted(images_seen.items()):
-        site = site_of[ref]
-        c = _containers(site.spec).get(cname)
-        if c is None:
-            continue
-        ns = ap._ns(site.obj)
-        named_image = str(c.get("image", ""))
-        pinned = _digest(named_image)
-        found = findings.setdefault(ref, [])
-        if not pinned:
-            found.append(
-                _Finding(
-                    "tag-only",
-                    cname,
-                    f"{ns}/{pod}",
-                    "",
-                    f"the manifest names image '{named_image}' by tag only: the digest the pod ran could not be "
-                    "compared with it",
-                    False,
-                )
-            )
-            continue
-        if not ran:
-            found.append(
-                _Finding(
-                    "not-compared", cname, f"{ns}/{pod}", "", "the sensor named no image for this container", False
-                )
-            )
-            continue
-        known = by_digest.get(pinned)
-        for image_id in sorted(ran):
-            got = _digest(image_id)
-            if not got:
-                found.append(
-                    _Finding("not-compared", cname, f"{ns}/{pod}", "", f"the runtime named image '{image_id}'", False)
-                )
-            elif got == pinned or (known is not None and got in known.digests):
-                continue
-            elif "@" in image_id:
-                found.append(
-                    _Finding(
-                        "other-image",
-                        cname,
-                        f"{ns}/{pod}",
-                        "",
-                        f"the pod ran {image_id}, not the {pinned} its manifest pins",
-                        True,
-                    )
-                )
-            else:
-                # A bare image ID is the config's digest, not the manifest's: only a layout links the two.
-                found.append(
-                    _Finding(
-                        "not-compared",
-                        cname,
-                        f"{ns}/{pod}",
-                        "",
-                        f"the runtime named the image by its ID {image_id}, which no --image-layout links to {pinned}",
-                        False,
-                    )
-                )
-    edges: dict[str, list[Edge]] = {}
-    workloads: list[dict[str, Any]] = []
-    for ref in sorted(set(findings) | set(binaries)):
-        rows = sorted(
-            findings.get(ref, []),
-            key=lambda f: (not f.decides, f.kind, f.container, f.binary, f.pod, f.what),
-        )
-        # One edge per container, binary and kind: the path is the same however many pods took it.
+            row["count"] += r.count
+            if r.first and (not row["first"] or _earlier(r.first, row["first"])):
+                row["first"] = r.first
+            if r.last and (not row["last"] or _earlier(row["last"], r.last)):
+                row["last"] = r.last
+            row["parents"] |= r.parents
+            row["moreParents"] = row["moreParents"] or r.parents_more
+            row["from"].append(origin)
+            row["drift"] |= {f.kind for f in rows}
+    for (ref, pod, cname), ran in sorted(running.items()):
+        findings.setdefault(ref, []).extend(_image_drift(site_of[ref], pod, cname, ran, by_digest))
+    for ref, rows in sorted(findings.items()):
         firsts: dict[tuple[str, str, str], _Finding] = {}
-        for f in rows:
+        for f in sorted(rows, key=lambda f: (f.kind, f.container, f.binary, f.pod, f.what)):
             if f.decides:
                 firsts.setdefault((f.kind, f.container, f.binary), f)
         for (kind, cname, binary), f in sorted(firsts.items()):
             what = f"{binary}: {f.what}" if binary else f.what
-            dst = f"running:{kind} in container {cname} (pod {f.pod}): {what}"
-            source = Source("export", digest, f"tetragon process_exec, pod {f.pod}")
-            edges.setdefault(ref, []).append(Edge(f"workload:{ref}", dst, "can", "undetermined", source, BASIS))
-        bins = []
-        for (_cname, _path), b in sorted(binaries.get(ref, {}).items()):
-            worst = min(b["from"], key=lambda o: _FROM_RANK.index(o) if o in _FROM_RANK else 0)
-            bins.append(
-                {
-                    **b,
-                    "parents": sorted(b["parents"])[:MAX_PARENTS],
-                    "from": worst,
-                    "drift": sorted(b["drift"]),
-                }
-            )
-        bins.sort(key=lambda b: (not b["drift"], b["container"], b["path"]))
-        held = sorted(pods.get(ref, set()))
-        workloads.append(
-            {
-                "workload": ref,
-                "pods": held[:MAX_LISTED],
-                "podsWithheld": max(0, len(held) - MAX_LISTED),
-                "binaries": bins[:MAX_LISTED],
-                "binariesWithheld": max(0, len(bins) - MAX_LISTED),
-                "drift": [f.as_dict() for f in rows[:MAX_LISTED]],
-                "driftWithheld": max(0, len(rows) - MAX_LISTED),
-            }
+            edge(ref, "RC-1", f"running:{kind} in container {cname} (pod {f.pod}): {what}", f.pod)
+    reasons: list[str] = []
+    if dropped:
+        reasons.append(
+            f"{dropped} process event(s) past the caps ({MAX_KEYS} records, {MAX_PER_POD} binaries per pod) were not "
+            "kept: what they ran is not in the verdict, so no reviewed workload's RC-1 is settled"
         )
-
-    # Worst first: a workload whose drift takes RC-1 away, then one with drift listed, then the rest.
-    def rank(x: dict[str, Any]) -> tuple[int, str]:
-        deciding = [d for d in x["drift"] if d["decides"]]
-        return (0 if deciding else 1 if x["drift"] else 2, x["workload"])
-
-    workloads.sort(key=rank)
-    silent = sorted({ref for ref, _ in named} - set(pods)) if pods else []
+        for ref, _site in named:
+            edge(ref, "RC-1", f"running:process events not kept ({dropped} past the cap)", "(any)")
+    for src in sorted({i.source for i in images} - used):
+        reasons.append(
+            f"image layout '{src}' matches no image a reviewed pod ran (by the digest the sensor reported, or the one "
+            "the manifest pins): nothing was compared with it"
+        )
+    workloads = _workloads(findings, binaries, pods)
+    silent = sorted({ref for ref, _ in named} - set(pods))
     layouts = [
         {
+            "layout": img.source,
+            "platform": img.platform,
             "manifest": img.manifest,
             "digests": sorted(img.digests),
             "files": len(img.files),
             "complete": img.complete,
             "notRead": img.not_read[:MAX_LISTED],
-            "matched": img.manifest in used,
+            "matched": img.source in used,
         }
-        for img in sorted(images, key=lambda i: i.manifest)
+        for img in sorted(images, key=lambda i: (i.source, i.platform, i.manifest))
     ]
     section = {
         "events": ledger.events,
@@ -566,8 +825,107 @@ def judge(
         "unmatched": sorted(unmatched)[:MAX_LISTED],
         "unmatchedWithheld": max(0, len(unmatched) - MAX_LISTED),
         "outOfScope": out_of_scope,
+        "dropped": dropped,
         "imageLayouts": layouts,
-        "reasons": ledger.reasons,
-        "note": NOTE,
+        "reasons": reasons,
+        "note": NOTE if pods else NO_EVENTS,
     }
     return edges, section
+
+
+def _unheld_step(binary: str, r: Ran) -> str:
+    """What a pod the input does not hold ran that bears on the review: a shell or tool, or a binary from a writable
+    path or from memory; "" for anything else."""
+    tool = _tool(binary, r)
+    if tool:
+        return f"{tool} ran ({binary})"
+    if r.fileless:
+        return f"{binary} ran from {r.fileless}"
+    if next((p for p in WRITABLE if binary.startswith(p)), ""):
+        return f"{binary} ran from a path the container can write to"
+    return ""
+
+
+def _image_drift(
+    site: Any, pod: str, cname: str, ran: set[str], by_digest: dict[str, list[ImageFiles]]
+) -> list[_Finding]:
+    """(d): the image one container of a pod ran against the one its manifest names."""
+    from kube_noob import attack_paths as ap
+
+    c = _containers(site.spec).get(cname)
+    if c is None:
+        return []
+    where = f"{ap._ns(site.obj)}/{pod}"
+    named_image = str(c.get("image", ""))
+    pinned = _digest(named_image)
+    if not pinned:
+        what = (
+            f"the manifest names image '{named_image}' by tag only: the digest the pod ran could not be compared "
+            "with it"
+        )
+        return [_Finding("tag-only", cname, where, "", what, False)]
+    if not ran:
+        return [_Finding("not-compared", cname, where, "", "the sensor named no image for this container", False)]
+    linked = {d for img in by_digest.get(pinned, []) for d in img.digests}
+    out: list[_Finding] = []
+    for image_id in sorted(ran):
+        got = _digest(image_id)
+        if not got:
+            out.append(_Finding("not-compared", cname, where, "", f"the runtime named image '{image_id}'", False))
+        elif got == pinned or got in linked:
+            continue
+        elif "@" in image_id:
+            what = f"the pod ran {image_id}, not the {pinned} its manifest pins"
+            out.append(_Finding("other-image", cname, where, "", what, True))
+        else:
+            # A bare image ID is the config's digest, not the manifest's: only a layout links the two.
+            what = f"the runtime named the image by its ID {image_id}, which no --image-layout links to {pinned}"
+            out.append(_Finding("not-compared", cname, where, "", what, False))
+    return out
+
+
+def _workloads(
+    findings: dict[str, list[_Finding]],
+    binaries: dict[str, dict[tuple[str, str], dict[str, Any]]],
+    pods: dict[str, set[str]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ref in sorted(set(findings) | set(binaries)):
+        rows = sorted(
+            findings.get(ref, []),
+            key=lambda f: (not f.decides, f.kind, f.container, f.binary, f.pod, f.what),
+        )
+        bins = []
+        for (_cname, _path), b in sorted(binaries.get(ref, {}).items()):
+            worst = min(b["from"], key=lambda o: _FROM_RANK.index(o) if o in _FROM_RANK else 0)
+            parents = sorted(b["parents"])
+            bins.append(
+                {
+                    **b,
+                    "parents": parents[:MAX_KEPT],
+                    # Each pod keeps its smallest parents; past them, how many more is not known.
+                    "moreParents": b["moreParents"] or len(parents) > MAX_KEPT,
+                    "from": worst,
+                    "drift": sorted(b["drift"]),
+                }
+            )
+        bins.sort(key=lambda b: (not b["drift"], b["container"], b["path"]))
+        held = sorted(pods.get(ref, set()))
+        out.append(
+            {
+                "workload": ref,
+                "pods": held[:MAX_LISTED],
+                "podsWithheld": max(0, len(held) - MAX_LISTED),
+                "binaries": bins[:MAX_LISTED],
+                "binariesWithheld": max(0, len(bins) - MAX_LISTED),
+                "drift": [f.as_dict() for f in rows[:MAX_LISTED]],
+                "driftWithheld": max(0, len(rows) - MAX_LISTED),
+            }
+        )
+
+    def rank(x: dict[str, Any]) -> tuple[int, str]:
+        deciding = [d for d in x["drift"] if d["decides"]]
+        return (0 if deciding else 1 if x["drift"] else 2, x["workload"])
+
+    out.sort(key=rank)
+    return out

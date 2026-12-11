@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import posixpath
 import re
 import tarfile
 from dataclasses import dataclass, field
@@ -132,10 +133,7 @@ def _json(data: bytes, what: str) -> dict[str, Any]:
     return doc
 
 
-def _pick(
-    root: Path, index: dict[str, Any], platform: str | None, depth: int = 0, walked: list[str] | None = None
-) -> dict[str, Any]:
-    """The manifest for ``platform``; ``walked`` gets the digest of every index and manifest on the way to it."""
+def _pick(root: Path, index: dict[str, Any], platform: str | None, depth: int = 0) -> dict[str, Any]:
     manifests = [m for m in index.get("manifests") or [] if isinstance(m, dict)]
     if not manifests:
         raise LayoutError("index.json lists no manifests")
@@ -147,13 +145,10 @@ def _pick(
             chosen = m
             break
     chosen = chosen or manifests[0]
-    if walked is not None:
-        walked.append(str(chosen.get("digest")))
     if chosen.get("mediaType") in _INDEX_TYPES:
         if depth > 2:
             raise LayoutError("image indexes nested too deeply")
-        nested = _json(_small_blob(root, chosen.get("digest")), "image index")
-        return _pick(root, nested, platform, depth + 1, walked)
+        return _pick(root, _json(_small_blob(root, chosen.get("digest")), "image index"), platform, depth + 1)
     return chosen
 
 
@@ -353,6 +348,10 @@ class ImageFiles:
     links: dict[str, str] = field(default_factory=dict)
     not_read: list[str] = field(default_factory=list)
     layers: int = 0
+    #: `os/architecture[/variant]` from the index, "" when the layout names none.
+    platform: str = ""
+    #: The layout directory it was read from: every platform of one layout shares it.
+    source: str = ""
 
     @property
     def complete(self) -> bool:
@@ -398,19 +397,71 @@ def _words(value: Any) -> tuple[str, ...]:
     return tuple(str(v) for v in value if isinstance(v, str)) if isinstance(value, list) else ()
 
 
-def filesystem(layout: Path, platform: str | None = None) -> ImageFiles:
-    """The final filesystem of the image in an OCI layout (the format `build audit --image-layout` reads), read
-    offline from its layers in order: a whiteout (`.wh.NAME`) removes NAME and everything under it from the layers
-    below, an opaque whiteout (`.wh..wh..opq`) everything below in its directory (OCI image spec, layer.md,
-    "Whiteouts"). Each layer is checked against its digest; one that does not match, or that cannot be read, is named
-    in ``not_read`` and the view is incomplete. Bounded as :func:`scan` is, and by :data:`MAX_PATHS`."""
+def _fs_name(name: str) -> str:
+    """A tar member's name as a path under the image root: `..` cannot climb out of it, `.` and `//` are folded."""
+    return posixpath.normpath("/" + name).lstrip("/")
+
+
+#: Index entries that are not an image a container runs (BuildKit's provenance and SBOM attestations).
+_ATTESTATION = "attestation-manifest"
+
+
+def _leaves(
+    root: Path, index: dict[str, Any], chain: tuple[str, ...], out: list[tuple[dict[str, Any], tuple[str, ...]]]
+) -> None:
+    for m in index.get("manifests") or []:
+        if not isinstance(m, dict):
+            continue
+        digest = str(m.get("digest"))
+        if m.get("mediaType") in _INDEX_TYPES:
+            if len(chain) >= 3:
+                raise LayoutError("image indexes nested too deeply")
+            _leaves(root, _json(_small_blob(root, digest), "image index"), (*chain, digest), out)
+        else:
+            out.append((m, (*chain, digest)))
+
+
+def filesystems(layout: Path) -> list[ImageFiles]:
+    """The final filesystem of every image in an OCI layout (the format `build audit --image-layout` reads), one per
+    platform, read offline from its layers in order: a whiteout (`.wh.NAME`) removes NAME and everything under it
+    from the layers below, an opaque whiteout (`.wh..wh..opq`) everything below in its directory, and a directory, a
+    file or a link replaces what a lower layer had at that path (OCI image spec, layer.md). No platform is guessed:
+    each is read, and the caller picks by the digest a pod ran and the architecture of its node. An attestation, or
+    an entry for an unknown or non-Linux platform, is not an image a pod runs and is left out; a layout with nothing
+    else is refused. Each layer is checked against its digest; one that does not match, or that cannot be read, is
+    named in ``not_read`` and that view is incomplete. Bounded as :func:`scan` is, and by :data:`MAX_PATHS`."""
     root = layout
     if not (root / "oci-layout").is_file() or not (root / "index.json").is_file():
         raise LayoutError(f"{layout} is not an OCI image layout (no oci-layout and index.json)")
     if (root / "index.json").stat().st_size > MAX_MANIFEST:
         raise LayoutError("index.json is too large")
-    walked: list[str] = []
-    desc = _pick(root, _json((root / "index.json").read_bytes(), "index.json"), platform, walked=walked)
+    leaves: list[tuple[dict[str, Any], tuple[str, ...]]] = []
+    _leaves(root, _json((root / "index.json").read_bytes(), "index.json"), (), leaves)
+    out: list[ImageFiles] = []
+    left_out: list[str] = []
+    for desc, chain in leaves:
+        raw_notes = desc.get("annotations")
+        notes: dict[str, Any] = raw_notes if isinstance(raw_notes, dict) else {}
+        plat = desc.get("platform")
+        named = ""
+        if isinstance(plat, dict):
+            os_, arch = str(plat.get("os") or ""), str(plat.get("architecture") or "")
+            variant = f"/{plat['variant']}" if plat.get("variant") else ""
+            named = f"{os_}/{arch}{variant}"
+            if os_ != "linux" or arch in {"", "unknown"}:
+                left_out.append(f"{chain[-1]} ({named})")
+                continue
+        if notes.get("vnd.docker.reference.type") == _ATTESTATION:
+            left_out.append(f"{chain[-1]} (an attestation)")
+            continue
+        out.append(_filesystem(root, desc, chain, named, str(layout)))
+    if not out:
+        why = ", ".join(left_out[:5]) or "no manifests"
+        raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
+    return out
+
+
+def _filesystem(root: Path, desc: dict[str, Any], chain: tuple[str, ...], platform: str, source: str) -> ImageFiles:
     manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
     raw_desc = manifest.get("config")
     config_desc: dict[str, Any] = raw_desc if isinstance(raw_desc, dict) else {}
@@ -419,9 +470,11 @@ def filesystem(layout: Path, platform: str | None = None) -> ImageFiles:
     cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
     out = ImageFiles(
         manifest=str(desc.get("digest")),
-        digests=frozenset({*walked, str(desc.get("digest")), str(config_desc.get("digest"))}),
+        digests=frozenset({*chain, str(config_desc.get("digest"))}),
         entrypoint=_words(cfg.get("Entrypoint")),
         cmd=_words(cfg.get("Cmd")),
+        platform=platform,
+        source=source,
     )
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
     if len(layers) > MAX_LAYERS:
@@ -459,12 +512,14 @@ def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, un
                 members += 1
                 if members > MAX_MEMBERS:
                     raise LayoutError(f"more than {MAX_MEMBERS} files")
-                name = _norm(member.name)
+                name = _fs_name(member.name)
                 parent, _, base = name.rpartition("/")
                 if base == ".wh..wh..opq":
                     opaque.add(parent)
                 elif base.startswith(".wh."):
                     gone.add(f"{parent}/{base[4:]}".lstrip("/"))
+                elif not name:
+                    continue  # the root itself
                 elif member.isdir():
                     dirs.add(name)
                 elif member.issym():
@@ -475,20 +530,12 @@ def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, un
             pass
     if counted.sha.hexdigest() != digest.split(":", 1)[1]:
         raise LayoutError("does not match its digest; its files were not applied")
-
-    def removed(p: str) -> bool:
-        parts = p.split("/")
-        for n in range(1, len(parts) + 1):
-            head = "/".join(parts[:n])
-            if head in gone or (n < len(parts) and head in opaque):
-                return True
-        return "" in opaque  # an opaque whiteout at the root hides everything below
-
+    # What this layer puts at a path replaces what was there below: a directory over a link or a file, a file or a
+    # link over a directory (and everything under it). A directory over a directory merges.
+    gone |= {d for d in dirs if d in out.links or d in out.files}
+    gone |= {p for p in (*files, *links) if p in out.dirs}
     if gone or opaque:
-        for view in (out.files, out.links):
-            for p in [p for p in view if removed(p)]:
-                del view[p]
-        out.dirs -= {d for d in out.dirs if removed(d)}
+        _remove_below(out, gone, opaque)
     for p in files:
         out.links.pop(p, None)
     for p in links:
@@ -498,3 +545,26 @@ def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, un
     out.dirs |= dirs
     if len(out.files) + len(out.links) + len(out.dirs) > MAX_PATHS:
         raise LayoutError(f"the image holds more than {MAX_PATHS} paths; the rest were not kept")
+
+
+def _remove_below(out: ImageFiles, gone: set[str], opaque: set[str]) -> None:
+    """Remove from the layers below each path in ``gone`` with everything under it, and everything under each
+    directory in ``opaque``. One pass over the view, each path checked by its own ancestors."""
+    if "" in opaque:
+        out.files.clear()
+        out.links.clear()
+        out.dirs.clear()
+        return
+
+    def removed(p: str) -> bool:
+        parts = p.split("/")
+        for n in range(1, len(parts) + 1):
+            head = "/".join(parts[:n])
+            if head in gone or (n < len(parts) and head in opaque):
+                return True
+        return False
+
+    for view in (out.files, out.links):
+        for p in [p for p in view if removed(p)]:
+            del view[p]
+    out.dirs -= {d for d in out.dirs if removed(d)}

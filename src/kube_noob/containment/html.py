@@ -579,10 +579,12 @@ def _processes(sensed: object) -> tuple[str, bool]:
             parts.append('<p class="unreadable">an unreadable image layout entry</p>')
             continue
         whole = "read whole" if lay.get("complete") is True else "not read whole, so an absence from it proves nothing"
-        used = "" if lay.get("matched") is True else "; no pod here ran it"
+        used = "" if lay.get("matched") is True else "; no reviewed pod ran it"
+        unread = _items(lay.get("notRead")) or []
         parts.append(
-            f"<p>Image layout <code>{_t(lay.get('manifest'), 80)}</code>: {_t(lay.get('files'), 12)} files, "
-            f"{whole}{used}.</p>"
+            f"<p>Image layout {_t(lay.get('layout'), 200)} {_t(lay.get('platform'), 40)} "
+            f"<code>{_t(lay.get('manifest'), 80)}</code>: {_t(lay.get('files'), 12)} files, {whole}{used}.</p>"
+            + (f"<ul>{_list(unread, 300)}</ul>" if unread else "")
         )
     for w in workloads:
         if not isinstance(w, dict):
@@ -599,8 +601,11 @@ def _processes(sensed: object) -> tuple[str, bool]:
         )
         bins = "".join(
             f"<li><code>{_t(b.get('path'), 200)}</code> in {_t(b.get('container'), 120)}, "
-            f"{_t(b.get('count'), 12)} times, from {_t(b.get('from'), 40)}, first "
-            f"<time>{_t(b.get('first'), 60) or 'at an unknown time'}</time></li>"
+            f"{_t(b.get('count'), 12)} times, from {_t(b.get('from'), 60)}, first "
+            f"<time>{_t(b.get('first'), 60) or 'at an unknown time'}</time>, last "
+            f"<time>{_t(b.get('last'), 60) or 'at an unknown time'}</time>, parents "
+            f"{', '.join(_t(x, 200) for x in _items(b.get('parents')) or []) or 'none recorded'}"
+            f"{' and more not kept' if b.get('moreParents') is True else ''}</li>"
             if isinstance(b, dict)
             else '<li class="unreadable">an unreadable entry</li>'
             for b in _items(w.get("binaries")) or []
@@ -620,10 +625,23 @@ def _processes(sensed: object) -> tuple[str, bool]:
         )
     unmatched = _items(ran.get("unmatched")) or []
     if unmatched:
-        parts.append(f"<h3>Pods no workload here owns, that ran something</h3><ul>{_list(unmatched, 300)}</ul>")
-    lead = f"{_t(ran.get('events'), 12)} exec events in {_t(ran.get('pods'), 12)} pods."
+        parts.append(
+            "<h3>Pods no workload here owns, that ran something</h3>"
+            f"<ul>{_list(unmatched, 300)}{_more(ran.get('unmatchedWithheld'))}</ul>"
+        )
+    reasons = _items(ran.get("reasons")) or []
+    blind = (
+        f'<div class="blind"><h3>Why this leaves the report undetermined</h3><ul>{_list(reasons)}</ul></div>'
+        if reasons
+        else ""
+    )
+    lead = (
+        f"{_t(ran.get('events'), 12)} exec events in {_t(ran.get('pods'), 12)} pods; "
+        f"{_t(ran.get('hostEvents'), 12)} on the node itself, {_t(ran.get('outOfScope'), 12)} in namespaces this "
+        "review did not read."
+    )
     return (
-        f'<section class="runtime"><h2>What ran in each pod</h2><p class="lead">{lead}</p>{"".join(parts)}'
+        f'<section class="runtime"><h2>What ran in each pod</h2><p class="lead">{lead}</p>{blind}{"".join(parts)}'
         f'<p class="caveat">{_t(ran.get("note"))}.</p></section>',
         True,
     )
