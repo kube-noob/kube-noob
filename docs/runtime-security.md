@@ -172,7 +172,7 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-eve
 ```
 
 A sensor file with no alert in it does not say the sensor could have seen one. Add a canary, a positive control that
-goes through the sensor's own pipeline: `--canary NONCE` writes one more rule, named `kube-noob canary NONCE`, and
+goes through the sensor's own pipeline: `--canary NONCE` writes one more rule, named for the canary and its nonce, and
 prints a no-op to run in one pod on each node a reviewed pod runs on (Tetragon needs no rule: its exec events carry
 it). `posture contain --canary NONCE` then says which nodes the sensor saw it on; none at all, or none on a node that
 runs a reviewed pod, is undetermined. A canary shows the sensor saw one process on that node at that time, and

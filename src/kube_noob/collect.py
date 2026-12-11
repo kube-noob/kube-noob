@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from kube_noob.errors import ConfigError
+from kube_noob.sanitize import loads_bounded
 
 SCHEMA = "kube-noob/collect v1"
 PLATFORMS = ("kubernetes", "openshift", "eks", "aks", "gke")
@@ -1028,7 +1029,7 @@ def collection(paths: list[str]) -> dict[str, Any] | None:
                     "collect script again into a new directory"
                 )
             try:
-                data = json.loads((d / MARKER).read_text(encoding="utf-8"))
+                data = loads_bounded((d / MARKER).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise ConfigError(f"{d / MARKER} cannot be read as a collection marker ({type(exc).__name__})") from exc
             if (
