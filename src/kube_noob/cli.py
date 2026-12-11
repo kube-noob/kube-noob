@@ -14,7 +14,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -3163,6 +3163,34 @@ def build_parser() -> argparse.ArgumentParser:
         "reviewed commit). A receipt with another digest is refused (exit 4). The digest is a checksum, not a "
         "signature: anybody can recompute it for a receipt they edited, and pinning it is what stops that",
     )
+    pct.add_argument(
+        "--attestation",
+        default=None,
+        metavar="FILE",
+        help="write the review as an in-toto Statement v1 to FILE: one subject per manifest file read (name as "
+        "given, SHA-256 of its bytes) and the --fix output, predicateType https://kube-noob.com/attestations/"
+        "containment/v1, and the receipt --receipt writes as its predicate, with its payloadDigest, the verdict, "
+        "the exit code and signed: false. kube-noob holds no key: sign it with cosign and check it with "
+        "--verify-attestation. May be given with --receipt (two files, one payload)",
+    )
+    pct.add_argument(
+        "--attestation-format",
+        choices=("statement", "dsse"),
+        default=None,
+        help="with --attestation: the statement itself (the default), or a DSSE envelope (payloadType "
+        "application/vnd.in-toto+json, the statement's bytes in base64, signatures: [] -- unsigned)",
+    )
+    pct.add_argument(
+        "--verify-attestation",
+        default=None,
+        metavar="FILE",
+        help="the --verify-receipt check, on the receipt an attestation --attestation wrote carries (a statement or a "
+        "DSSE envelope; signatures are counted and NOT checked -- verify them with cosign first): the same exit "
+        "codes, and each reviewed subject's digest must be a manifest file read this run, and each file read a "
+        "reviewed subject, or it fails manifests-changed (exit 1). A statement of another _type or predicateType, "
+        "whose payloadDigest is not its receipt's, or that differs from the one kube-noob writes for its receipt "
+        "is refused (exit 4)",
+    )
 
     prc = posub.add_parser(
         "reach",
@@ -5441,55 +5469,53 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             "a receipt binds the report, which a SARIF or OSCAL document replaces; write or check the receipt with "
             "--format text, json, yaml or html, then export in a run of its own"
         )
+    if exported and (a.attestation or a.verify_attestation):
+        raise ConfigError(
+            "an attestation carries a receipt, which binds the report a SARIF or OSCAL document replaces; write or "
+            "check the attestation with --format text, json, yaml or html, then export in a run of its own"
+        )
     if a.oscal:
         from kube_noob.oscal import check_import_ap
 
         check_import_ap(a.oscal_import_ap)
     from kube_noob import collect
-    from kube_noob.containment import evidence
+    from kube_noob.containment import attestation, evidence
     from kube_noob.containment import receipt as contain_receipt
 
     receipt_target = _receipt_target(a)
+    attestation_target = _attestation_target(a, receipt_target)
     held_to = None
-    if a.expect_digest is not None and not (a.verify_receipt and re.fullmatch(r"[0-9a-f]{64}\Z", a.expect_digest)):
-        raise ConfigError("--expect-digest is the 64 lowercase hex digits --receipt printed, with --verify-receipt")
-    if a.verify_receipt:
-        if receipt_target is not None or a.fix:
+    held_statement: tuple[dict[str, Any], dict[str, Any]] | None = None
+    verifying = a.verify_receipt or a.verify_attestation
+    if a.expect_digest is not None and not (verifying and re.fullmatch(r"[0-9a-f]{64}\Z", a.expect_digest)):
+        raise ConfigError(
+            "--expect-digest is the 64 lowercase hex digits --receipt or --attestation printed, with "
+            "--verify-receipt or --verify-attestation"
+        )
+    if a.verify_receipt and a.verify_attestation:
+        raise ConfigError("--verify-receipt and --verify-attestation hold one run to one review; give one of them")
+    if verifying:
+        flag = "--verify-receipt" if a.verify_receipt else "--verify-attestation"
+        if receipt_target is not None or attestation_target is not None or a.fix:
             raise ConfigError(
-                "--verify-receipt holds the manifests given to a receipt; write a new receipt (--receipt, --fix) in "
-                "a run of its own"
+                f"{flag} holds the manifests given to a review; write a new receipt or attestation (--receipt, "
+                "--attestation, --fix) in a run of its own"
             )
+    if a.verify_receipt:
         # Refused before anything is read: a receipt that is not one is never a pass (exit 4; 2 when not there).
         held_to = receipt_module.load(Path(a.verify_receipt))
         contain_receipt.accept(held_to, a.expect_digest)
-    if receipt_target is not None:
-        named = [*a.file, *a.evidence, *a.audit_log, *a.sensor_events, *a.cloud_events]
-        named += [p for p in (a.profile, a.audit_policy) if p]
-        real = receipt_target.resolve()
-        # Not inside a directory it read either: the next run would read the receipt as a manifest nobody opened, or
-        # as evidence no reader reads, and be undetermined because of the receipt itself.
-        under = [
-            g for g in [*a.file, *a.evidence] if g != "-" and Path(g).is_dir() and Path(g).resolve() in real.parents
-        ]
-        if (
-            receipt_target.is_dir()
-            or _is_an_input(receipt_target, named)
-            or under
-            or (a.fix and Path(a.fix).resolve() == real)
-        ):
-            raise ConfigError(
-                "--receipt names a new file to write the receipt to: not an input, not --fix, not a directory and "
-                "not inside a directory the run reads"
-            )
-        if receipt_target.exists():
-            # Only a containment receipt is replaced: "a new file" must not silently overwrite notes.txt (rt23 L2).
-            try:
-                contain_receipt.accept(receipt_module.load(receipt_target))
-            except KubeNoobError as exc:
-                raise ConfigError(
-                    f"--receipt {receipt_target} exists and is not a containment receipt this kube-noob wrote, so it "
-                    "is not replaced; remove it or name another file"
-                ) from exc
+    elif a.verify_attestation:
+        # The same refusal for the receipt an attestation carries, and for the statement around it (G521).
+        found_statement, came = attestation.load(Path(a.verify_attestation))
+        held_to = attestation.accept(found_statement, a.expect_digest)
+        held_statement = (found_statement, came)
+    for flag, target, accept_existing, what in (
+        ("--receipt", receipt_target, lambda t: contain_receipt.accept(receipt_module.load(t)), "receipt"),
+        ("--attestation", attestation_target, lambda t: attestation.accept(attestation.load(t)[0]), "attestation"),
+    ):
+        if target is not None:
+            _refuse_review_target(a, flag, target, accept_existing, what)
 
     # A `kube-noob collect` run that did not finish is refused before anything is read, and a namespace-scoped one
     # cannot hold all of the RBAC that reaches its workloads, whatever a profile accepts (rt22 H1, H3).
@@ -5656,12 +5682,12 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
 
             fixed, report["remediation"] = remedy.remediate(given, prof, platform=a.fix_platform)
             Path(a.fix).write_text(fixed, encoding="utf-8")
-            if receipt_target is not None:
+            if receipt_target is not None or attestation_target is not None:
                 fixed_read = (fixed, assess.assess_text(fixed, prof, **kwargs))
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
     code = int(report["exitCode"])
-    if receipt_target is not None:
+    if receipt_target is not None or attestation_target is not None:
         written = contain_receipt.build(
             report=report,
             given=given,
@@ -5671,15 +5697,26 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             collection=run,
             fixed=fixed_read,
         )
-        receipt_module.write(receipt_target, written)
         digest = written["integrity"]["payloadDigest"]
-        print(
-            f"wrote {receipt_target}: a containment receipt, payloadDigest {digest}. SHA-256, unsigned -- it binds "
-            "what was reviewed and proves nothing about who reviewed it; keep the digest outside the file and check "
-            f"it with `kube-noob posture contain --verify-receipt {receipt_target} --expect-digest {digest}` and the "
-            "same flags, in another job.",
-            file=sys.stderr,
-        )
+        if receipt_target is not None:
+            receipt_module.write(receipt_target, written)
+            print(
+                f"wrote {receipt_target}: a containment receipt, payloadDigest {digest}. SHA-256, unsigned -- it binds "
+                "what was reviewed and proves nothing about who reviewed it; keep the digest outside the file and "
+                f"check it with `kube-noob posture contain --verify-receipt {receipt_target} --expect-digest {digest}` "
+                "and the same flags, in another job.",
+                file=sys.stderr,
+            )
+        if attestation_target is not None:
+            form = a.attestation_format or "statement"
+            receipt_module.write_text(attestation_target, attestation.text(written, form))
+            print(
+                f"wrote {attestation_target}: an in-toto Statement ({form}) of this review, "
+                f"payloadDigest {digest}. Unsigned -- kube-noob holds no key: sign it with cosign, verify the "
+                "signature with cosign, then check the content with `kube-noob posture contain --verify-attestation "
+                f"{attestation_target} --expect-digest {digest}` and the same flags, in another job.",
+                file=sys.stderr,
+            )
     if held_to is not None:
         read_evidence = [
             i
@@ -5698,6 +5735,14 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             settings=_contain_receipt_settings(a),
             collection=run,
         )
+        if held_statement is not None:
+            report["receiptCheck"] = attestation.hold(
+                report["receiptCheck"],
+                held=held_to,
+                came=held_statement[1],
+                now=[i for i in _contain_receipt_inputs(a, texts, profile_text, ev) if i.get("role") == "manifest"],
+                where=str(a.verify_attestation),
+            )
         code = int(report["receiptCheck"]["exitCode"])
         # The top-level exit code is the command's, in every format; the assessment's own is kept beside it, so no
         # renderer says exit 0 while the gate exits 1 (rt23 H3).
@@ -5807,6 +5852,50 @@ def _contain_receipt_settings(a: argparse.Namespace) -> dict[str, Any]:
         "fix": a.fix,
         "fixPlatform": a.fix_platform,
     }
+
+
+def _attestation_target(a: argparse.Namespace, receipt_target: Path | None) -> Path | None:
+    """The path ``--attestation`` names: a file of its own, never the report's stream or the receipt's file (G521)."""
+    if a.attestation is None:
+        if a.attestation_format is not None:
+            raise ConfigError("--attestation-format says how --attestation writes its file; give --attestation too")
+        return None
+    if a.attestation == "-":
+        raise ConfigError(
+            "--attestation takes a path: an attestation is a second document and stdout already carries the report"
+        )
+    target = Path(a.attestation)
+    if receipt_target is not None and target.resolve() == receipt_target.resolve():
+        raise ConfigError("--receipt and --attestation are two documents: name two files")
+    return target
+
+
+def _refuse_review_target(
+    a: argparse.Namespace, flag: str, target: Path, accept_existing: Callable[[Path], object], what: str
+) -> None:
+    """Refuse a path ``--receipt`` or ``--attestation`` would write that is an input, ``--fix``, a directory or
+    inside a directory the run reads, or an existing file that is not a containment ``what`` (G517, G521)."""
+    named = [*a.file, *a.evidence, *a.audit_log, *a.sensor_events, *a.cloud_events]
+    named += [p for p in (a.profile, a.audit_policy) if p]
+    real = target.resolve()
+    # Not inside a directory it read either: the next run would read the document as a manifest nobody opened, or
+    # as evidence no reader reads, and be undetermined because of the document itself.
+    under = [g for g in [*a.file, *a.evidence] if g != "-" and Path(g).is_dir() and Path(g).resolve() in real.parents]
+    if target.is_dir() or _is_an_input(target, named) or under or (a.fix and Path(a.fix).resolve() == real):
+        raise ConfigError(
+            f"{flag} names a new file to write the {what} to: not an input, not --fix, not a directory and "
+            "not inside a directory the run reads"
+        )
+    if target.exists():
+        # Only a containment receipt or attestation is replaced: "a new file" must not silently overwrite notes.txt
+        # (rt23 L2).
+        try:
+            accept_existing(target)
+        except KubeNoobError as exc:
+            raise ConfigError(
+                f"{flag} {target} exists and is not a containment {what} this kube-noob wrote, so it "
+                "is not replaced; remove it or name another file"
+            ) from exc
 
 
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:

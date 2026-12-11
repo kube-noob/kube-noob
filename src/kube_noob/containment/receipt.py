@@ -646,7 +646,9 @@ def headline(found: dict[str, Any]) -> str:
     """The gate's outcome in one line: the first line of the text view when a receipt was checked (rt23 H3)."""
     word = {"matches": "matches", "failed": "FAILED", "cannot-be-checked": "CANNOT BE CHECKED"}[found["status"]]
     why = ", ".join(found["failures"]) or "nothing moved since the receipt"
-    return f"receipt: {word} (exit {found['exitCode']}): {why}; reviewed {found['receipt']['reviewed']}"
+    # The same check, read from an attestation's receipt, says which document it held the run to (G521).
+    noun = "attestation" if "attestation" in found else "receipt"
+    return f"{noun}: {word} (exit {found['exitCode']}): {why}; reviewed {found['receipt']['reviewed']}"
 
 
 def lines(found: dict[str, Any] | None) -> list[str]:
@@ -655,7 +657,9 @@ def lines(found: dict[str, Any] | None) -> list[str]:
 
     if not found:
         return []
-    out = [headline(found)]
+    from kube_noob.containment import attestation
+
+    out = [headline(found), *attestation.lines(found)]
     m = found["manifests"]
     out.append(
         f"  manifests: {'CHANGED' if m['changed'] else 'unchanged'} (content digest {str(m['specDigestNow'])[:16]}, "
