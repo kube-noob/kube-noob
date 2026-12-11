@@ -298,6 +298,32 @@ def _workload(w: dict[str, Any]) -> str:
 _RUNTIME_KEYS = ("events", "from", "to", "reasons", "note")
 
 
+def _chain(c: dict[str, Any]) -> str:
+    """One chain: its pod, its sequence, whether it is in order, and its steps (G512)."""
+    sequence = _items(c.get("sequence"))
+    steps = _items(c.get("steps"))
+    if sequence is None or steps is None:
+        return f'{_t(c.get("pod"))}: <span class="unreadable">an unreadable sequence; read the JSON report</span>'
+    order = (
+        "in this order"
+        if c.get("ordered") is True
+        else "<b>not shown to be in this order</b> (a step has no time, or they are not)"
+    )
+    uid = f", uid {_t(c.get('uid'))}" if c.get("uid") else ""
+    rows = "".join(
+        f"<li>{_t(s.get('step'))} <time>{_t(s.get('at')) or 'an unknown time'}</time>: {_t(s.get('what'), 300)}</li>"
+        if isinstance(s, dict)
+        else '<li class="unreadable">an unreadable step</li>'
+        for s in steps
+    )
+    owners = ", ".join(_t(r) for r in _items(c.get("workloads")) or []) or "no workload here, listed only"
+    return (
+        f"<b>{_t(c.get('pod'))}</b> (account {_t(c.get('account'))}{uid}; workload {owners}): "
+        + " &rarr; ".join(_t(s) for s in sequence)
+        + f", {order}<ol>{rows}{_more(c.get('stepsWithheld'), ' steps')}</ol>"
+    )
+
+
 def _runtime(ran: object) -> tuple[str, bool]:
     """The audit-log section, and whether it was readable."""
     if ran is None:
@@ -333,6 +359,20 @@ def _runtime(ran: object) -> tuple[str, bool]:
         "Somebody entered a pod",
         "entered",
         lambda e: f"<b>{_t(e.get('by'))}</b> {_t(e.get('how'))}: {_t(e.get('pod'))} <time>{_t(e.get('at'))}</time>",
+    )
+    group("Steps that look like one intrusion", "chains", _chain)
+    group(
+        "Asked what it may do, and nothing else (changes no verdict)",
+        "recon",
+        lambda e: f"{_t(e.get('pod'))}: {_t(e.get('what'))} <time>{_t(e.get('at'))}</time>",
+    )
+    group(
+        "Steps that could not be linked to one pod",
+        "unlinked",
+        lambda e: (
+            f"{_t(e.get('step'))} by {_t(e.get('pod') or e.get('account'))}: {_t(e.get('what'), 300)} "
+            f"<time>{_t(e.get('at'))}</time>; {_t(e.get('why'), 300)}"
+        ),
     )
     group(
         "A pod's token was used away from it",

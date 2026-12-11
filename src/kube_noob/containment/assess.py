@@ -23,7 +23,7 @@ import hashlib
 from typing import Any
 
 from kube_noob import attack_paths as ap
-from kube_noob.containment import admission, identity, inpod, network, peers, runtime
+from kube_noob.containment import admission, chains, identity, inpod, network, peers, runtime
 from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
@@ -203,6 +203,12 @@ def assess_documents(
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
+    if log is not None and ran is not None:
+        # After every reader: one pod's steps, read together, may be one intrusion (G512).
+        found_chains, chained = chains.read(log, named, sensors=sensors, cloud_log=cloud, clusters=tuple(clusters))
+        for ref, chain_edges in found_chains.items():
+            merged.setdefault(ref, {}).setdefault("RC-2", ([], []))[0].extend(chain_edges)
+        ran.update(chained)
     # A pod's own verdict first, then the pods beside it: one that can act on a pod that is not contained is not.
     alone = {
         ref: decide([ObjectiveResult(o, tuple(e), tuple(u)) for o, (e, u) in objs.items()], accepted=prof.closes).state
@@ -579,7 +585,57 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
     more = max(0, len(uncompared) - 10) + int(ran["tokenUse"].get("uncomparedWithheld", 0))
     if more:
         lines.append(f"  and {more} more pods whose token use was not compared; --format json lists the first 50")
+    lines += _chain_lines(ran)
     return lines
+
+
+def _chain_lines(ran: dict[str, Any]) -> list[str]:
+    """One `sequence:` line per chain, the worst first, its steps under it; then recon alone and what was not linked
+    (G512)."""
+    from kube_noob.blast_radius import flat
+
+    out: list[str] = []
+    found = ran.get("chains") or []
+    for c in found[:10]:
+        uid = f", uid '{flat(c['uid'])}'" if c.get("uid") else ""
+        order = (
+            "in this order" if c["ordered"] else "NOT shown to be in this order (a step has no time, or they are not)"
+        )
+        owners = ", ".join(f"'{flat(r)}'" for r in c["workloads"]) or "no workload here (listed only)"
+        out.append(
+            f"  sequence: pod '{flat(c['pod'])}' (account '{flat(c['account'])}'{uid}; {owners}): "
+            + " -> ".join(flat(s) for s in c["sequence"])
+            + f", {order}"
+        )
+        for s in c["steps"][:6]:
+            out.append(f"    {flat(s['step'])} at {flat(s['at'] or 'an unknown time')}: {flat(s['what'])}")
+        more = max(0, len(c["steps"]) - 6) + int(c.get("stepsWithheld", 0))
+        if more:
+            out.append(f"    and {more} more steps; --format json lists the first {chains.MAX_STEPS}")
+    more = max(0, len(found) - 10) + int(ran.get("chainsWithheld", 0))
+    if more:
+        out.append(f"  and {more} more sequences; --format json lists the first 50")
+    recon = ran.get("recon") or []
+    for r in recon[:10]:
+        out.append(
+            f"  recon only, which changes no verdict: pod '{flat(r['pod'])}' {flat(r['what'])} "
+            f"at {flat(r['at'] or 'an unknown time')}"
+        )
+    for u in (ran.get("unlinked") or [])[:10]:
+        who = " ".join(
+            x
+            for x in (
+                f"pod '{flat(u['pod'])}'" if u["pod"] else "",
+                f"account '{flat(u['account'])}'" if u["account"] else "",
+            )
+            if x
+        )
+        out.append(f"  not linked to one pod: {flat(u['step'])} by {who}: {flat(u['what'])}; {flat(u['why'])}")
+    more = int(ran.get("reconWithheld", 0)) + max(0, len(recon) - 10)
+    more += int(ran.get("unlinkedWithheld", 0)) + max(0, len(ran.get("unlinked") or []) - 10)
+    if more:
+        out.append(f"  and {more} more recon or unlinked steps; --format json lists the first 50 of each")
+    return out
 
 
 def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:

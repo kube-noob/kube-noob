@@ -189,6 +189,8 @@ class Event:
     psa_violation: str = ""
     psa_exempt: str = ""
     vap_failed: tuple[str, ...] = ()
+    #: The authorizer's decision (`authorization.k8s.io/decision`): "forbid" on a request RBAC refused (G512).
+    decision: str = ""
 
     @property
     def dry_run(self) -> bool:
@@ -316,6 +318,7 @@ def _event(body: dict[str, Any]) -> Event:
         psa_violation=_annotation(notes, _PSA_VIOLATIONS),
         psa_exempt=_annotation(notes, _PSA_EXEMPT) or _annotation(notes, _PSA_ERROR),
         vap_failed=_vap_failed(notes.get(_VAP_FAILURE)) if isinstance(notes, dict) else (),
+        decision=_text(notes.get("authorization.k8s.io/decision")) if isinstance(notes, dict) else "",
     )
 
 
