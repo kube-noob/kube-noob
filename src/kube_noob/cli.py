@@ -3115,6 +3115,36 @@ def build_parser() -> argparse.ArgumentParser:
         "ClusterRoleBindings, its Services, Routes and Ingresses), so an absence in them counts as an answer",
     )
 
+    col = sub.add_parser(
+        "collect",
+        help="Print the read-only commands that collect what `posture contain` reads, for your platform (runs none)",
+        description="Prints one POSIX shell script of read-only commands (get, logs, api-resources, node-logs, "
+        "observe, filter-log-events, lookup-events, describe-cluster, log-analytics query, logging read) that writes "
+        "DIR/manifests (every kind the containment readers consume, Pods with their status), DIR/evidence (the API "
+        "audit log, runtime sensor output, CloudTrail -- only files a reader reads) and DIR/collected-at, then the "
+        "`kube-noob posture contain` command that reads them. --format json or yaml prints the same plan as data "
+        "(schema kube-noob/collect v1): each step's kind, command, what it writes, which reader reads it, and "
+        "whether it is required; each kind the platform cannot supply, with the reason. Reads nothing, runs "
+        "nothing, reaches no cluster. Exit 0, or 2 for a value the script could not carry.",
+    )
+    col.add_argument("--platform", required=True, choices=["kubernetes", "openshift", "eks", "aks", "gke"])
+    col.add_argument(
+        "--namespace",
+        dest="namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="collect the namespaced kinds from this namespace only; repeat for several (cluster-scoped kinds are "
+        "collected whole). posture contain reads at most 1000 objects",
+    )
+    col.add_argument(
+        "--since", default="24h", metavar="DURATION", help="how far back logs and trails go (24h, 90m, 7d)"
+    )
+    col.add_argument("--out", default="kube-noob-evidence", metavar="DIR", help="where the script writes")
+    col.add_argument("--cluster-name", default=None, metavar="NAME", help="the cluster's name (eks, aks, gke)")
+    col.add_argument("--workspace", default=None, metavar="GUID", help="the Log Analytics workspace ID (aks)")
+    col.add_argument("--project", default=None, metavar="ID", help="the Google Cloud project ID (gke)")
+
     opr = sub.add_parser(
         "operators",
         help="Operators installed through OLM: which, at what version, from which catalog and channel (read-only)",
@@ -4247,6 +4277,24 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             _print_upgrade_risks(out)
         else:
             _emit(out, fmt)
+        return 0
+
+    if a.cmd == "collect":
+        from kube_noob import collect
+
+        pl = collect.plan(
+            a.platform,
+            namespaces=a.namespaces,
+            since=a.since,
+            out=a.out,
+            cluster=a.cluster_name,
+            workspace=a.workspace,
+            project=a.project,
+        )
+        if a.format == "text":
+            _write_document(collect.render_text(pl))
+        else:
+            _emit(pl, fmt)
         return 0
 
     if a.cmd == "signals":

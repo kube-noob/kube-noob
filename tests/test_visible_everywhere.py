@@ -674,6 +674,9 @@ NOT_DRIVEN: dict[str, str] = {
         "tests/test_verify_hook.py"
     ),
     "hook install": "prints or writes a settings JSON built from closed-set options; it echoes no manifest text",
+    "collect": "reads no input: it prints a plan built from closed-set options, and every value it would carry into "
+    "the script is refused with exit 2 unless it is plain, held in "
+    "tests/test_collect.py::test_a_value_the_script_would_carry_is_refused_unless_plain",
     **dict.fromkeys(
         [
             "corpus advisories",

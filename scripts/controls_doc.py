@@ -77,8 +77,53 @@ def render(cat: dict[str, Any]) -> str:
     out.append("|---|---|---|---|")
     for e in cat["evidence"]:
         out.append(f"| `{e['flag']}` | {e['kind']} | `{e['reader']}` | {', '.join(e['controls']) or '-'} |")
+    out += _collect_section()
     out += ["", END]
     return "\n".join(out)
+
+
+#: The values each platform's plan needs, for the table only (the commands print them as given).
+_EXAMPLE = {
+    "kubernetes": {},
+    "openshift": {},
+    "eks": {"cluster": "prod"},
+    "aks": {"cluster": "prod", "workspace": "00000000-0000-0000-0000-000000000000"},
+    "gke": {"cluster": "prod", "project": "my-project"},
+}
+
+
+def _collect_section() -> list[str]:
+    """What `kube-noob collect` gathers per platform, from the plan it prints (G514)."""
+    from kube_noob import collect
+    from kube_noob.containment.evidence import KINDS
+
+    out = ["", "#### Collect the evidence", ""]
+    out.append(
+        "`kube-noob collect --platform eks --cluster-name prod` prints one POSIX shell script of read-only commands "
+        "that writes the manifests (Pods with their status) and every kind of evidence below that the platform can "
+        "supply, then the `kube-noob posture contain` command that reads them. It runs none of them. Per platform, "
+        "the command each kind comes from, or why it is not collected:"
+    )
+    out += ["", "| Platform | " + " | ".join(KINDS) + " |", "|---" * (len(KINDS) + 1) + "|"]
+    for platform in collect.PLATFORMS:
+        pl = collect.plan(platform, **_EXAMPLE[platform])  # type: ignore[arg-type]
+        cells = []
+        for kind in KINDS:
+            steps = [s for s in pl["steps"] if s["kind"] == kind]
+            shown = [
+                f"`{s['verb']}`" + ("" if s["required"] else " (if present)")
+                if s["inScript"]
+                else (
+                    "by hand: " + s["note"].split(":")[0] if s["command"] is None else "not in the script: not read yet"
+                )
+                for s in steps
+            ]
+            gaps = [
+                g["reason"].split(":")[0].split(";")[0] for g in pl["notCollected"] if g["kind"] == kind and not steps
+            ]
+            cells.append(_cell("; ".join(dict.fromkeys(shown + [f"not collected: {g}" for g in gaps]))))
+        out.append(f"| {platform} | " + " | ".join(cells) + " |")
+    return out
 
 
 def rewrite(text: str, region: str) -> str:

@@ -333,4 +333,16 @@ What each one checks:
 | `--audit-policy` | audit-policy | `kube_noob.containment.auditpolicy` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-POLICY |
 | `--evidence` | directory | `kube_noob.containment.evidence` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-EVIDENCE |
 
+#### Collect the evidence
+
+`kube-noob collect --platform eks --cluster-name prod` prints one POSIX shell script of read-only commands that writes the manifests (Pods with their status) and every kind of evidence below that the platform can supply, then the `kube-noob posture contain` command that reads them. It runs none of them. Per platform, the command each kind comes from, or why it is not collected:
+
+| Platform | audit-log | sensor-events | cloud-events | audit-policy |
+|---|---|---|---|---|
+| kubernetes | by hand: on each control-plane node, the file the kube-apiserver's --audit-log-path names (in its Pod's command, which manifests/pods.yaml holds on a kubeadm cluster; /var/log/kubernetes/audit/audit.log in the Kubernetes documentation's example) | `kubectl logs` (if present); `hubble observe` (if present) | not collected: kube-noob reads AWS CloudTrail exchanges (IRSA, EKS Pod Identity, ROSA with STS) | by hand: the file the kube-apiserver's --audit-policy-file names (/etc/kubernetes/audit-policy.yaml in the documentation's example), from the same node |
+| openshift | `oc adm node-logs`; `oc adm node-logs` (if present) | `oc logs` (if present); `hubble observe` (if present); `oc adm node-logs` (if present) | not collected: only ROSA with STS exchanges tokens through AWS | not collected: OpenShift renders its audit policy from the APIServer's audit profile (oc get apiserver cluster shows spec.audit) and exports no audit.k8s.io Policy file for kube-noob to read |
+| eks | `aws logs filter-log-events` | `kubectl logs` (if present); `hubble observe` (if present) | `aws cloudtrail lookup-events` | not collected: EKS runs its own audit policy on the control plane and exports no file of it |
+| aks | `az monitor log-analytics query` | `kubectl logs` (if present); `hubble observe` (if present) | not collected: kube-noob reads AWS CloudTrail | not collected: AKS runs its own audit policy and exports no file of it |
+| gke | not in the script: not read yet | `kubectl logs` (if present); `hubble observe` (if present); `gcloud logging read` (if present) | not collected: kube-noob reads AWS CloudTrail | not collected: GKE runs its own audit policy and exports no file of it |
+
 <!-- controls:end -->
