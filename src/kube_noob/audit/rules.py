@@ -19,7 +19,7 @@ from kube_noob.audit.argv import (
     _shown,
     shown_value,
 )
-from kube_noob.audit.controls import controls_for
+from kube_noob.audit.controls import NOT_ASKED_FOR, controls_for
 from kube_noob.audit.model import Finding, Severity, Stage
 from kube_noob.audit.names import judge as judge_name
 from kube_noob.audit.podspec import (
@@ -2662,10 +2662,12 @@ def _s036(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
         # No manifest states which registries an organisation has approved. Reporting every image as fine
         # because no policy was configured is the absence-read-as-pass failure this catalogue is built against,
         # so the rule declines and `run_rules` keeps it out of the evaluated list (G241).
+        # A check the caller did not ask for, not an unknown about the input: the reason says so in the words
+        # `controls.is_out_of_scope` reads, so it stays in the scope note and is not a warning on every run (G520).
         ctx.nothing_to_judge(
             r.rule_id,
-            "no registry allowlist is configured (audit.allowedRegistries), and without the policy no image can be "
-            "judged",
+            f"{NOT_ASKED_FOR}no registry allowlist was given (audit.allowedRegistries), and without the policy no "
+            "image can be judged",
         )
         return
     for d, pt in ctx.workloads():

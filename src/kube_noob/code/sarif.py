@@ -407,6 +407,9 @@ def _fingerprint(result: dict[str, Any], tool: str, rule_id: str, loc: Location,
 #: Result kinds that say the tool decided and nothing failed. `fail` is a finding; every other kind -- `review`,
 #: `open`, or one SARIF 2.1.0 does not define -- is a result the tool did not decide, and is not a pass (G465).
 _DECIDED_KINDS = frozenset({"pass", "notApplicable", "informational"})
+#: The classification kube-noob's SARIF gives a `kind: fail` result that says part of its input reached no verdict
+#: (`gate.EVIDENCE_GAP`, `containment.export.EVIDENCE_GAP`): the same string, held equal by a test.
+EVIDENCE_GAP = "evidence-gap"
 
 
 def _run_failed(run: dict[str, Any], tool: str) -> str:
@@ -486,6 +489,15 @@ def parse(
             kind = _s(result.get("kind"), 30) or "fail"
             if kind != "fail" and kind not in _DECIDED_KINDS:
                 undecided += 1
+            # kube-noob's own SARIF (and the containment export's) writes what reached no verdict as `kind: fail`
+            # with `properties.classification: evidence-gap`, since SARIF allows no other level beside another kind
+            # (G520). It is still a result the tool did not decide, not a finding: read it as `review` was read. One
+            # a waiver accepted carries `suppressions` and is excluded below like any suppressed result.
+            elif _s(_dict(result.get("properties")).get("classification"), 40) == EVIDENCE_GAP and not _suppressed(
+                result
+            ):
+                undecided += 1
+                continue
             loc = _location(result, run, bases, root_list)
             if loc is None:
                 unplaced += int(kind == "fail")
@@ -545,7 +557,7 @@ def parse(
         if undecided:
             out.incomplete.append(
                 f"{tool}: {undecided} results the tool left undecided (kind review, open or one SARIF does not "
-                "define), which are neither findings nor passes"
+                "define, or an evidence gap), which are neither findings nor passes"
             )
         if unresolved:
             out.notes.append(

@@ -1371,8 +1371,17 @@ def test_a_refused_object_is_undetermined_in_every_format_never_a_pass(
     assert [r["message"]["text"] for r in run["results"] if r["ruleId"] == gate.NOT_AUDITED_RULE] == [
         f"Deployment/shop/web: not audited, {rep['notAudited'][0]['why']}"
     ]
-    coverage = [r for r in run["results"] if r.get("kind") == "review"]
-    assert {r["ruleId"] for r in coverage} == {gate.NOT_AUDITED_RULE, gate.NOT_EVALUATED_RULE}
+    # Selected by classification since G520 (was `kind == "review"`, a pair with `note` SARIF 2.1.0 forbids). The
+    # audit's SARIF now also carries the undetermined result the gate's always had: it exits 1 for this input. And
+    # the rules whose reason is "1 Deployment not audited" are about an object that IS here, so they are their own
+    # `KN-NOT-DECIDED` result rather than part of the scope note (rt26).
+    coverage = [r for r in run["results"] if (r.get("properties") or {}).get("classification") == gate.EVIDENCE_GAP]
+    assert {r["ruleId"] for r in coverage} == {
+        gate.NOT_AUDITED_RULE,
+        gate.NOT_DECIDED_RULE,
+        gate.NOT_EVALUATED_RULE,
+        gate.UNDETERMINED_RULE,
+    }
 
     src = gate.Source(uri="bundle.yaml", text=text, lines=text.count("\n"))
     report = gate.run([src], fail_on="never")
@@ -1389,8 +1398,11 @@ def test_a_refused_object_is_undetermined_in_every_format_never_a_pass(
     assert [r["object"] for r in doc["runs"][0]["invocations"][0]["properties"]["notAudited"]] == [
         "Deployment/shop/web"
     ]
+    # Inverted by G520 (was `note`): the gate exits 1 for this object, so its result is an `error` a code-scanning
+    # check fails on, with `kind: "fail"` beside it as SARIF 2.1.0 requires.
     assert any(
-        r["level"] == "note" and "Deployment/shop/web" in r["message"]["text"] for r in doc["runs"][0]["results"]
+        (r["level"], r.get("kind")) == ("error", "fail") and "Deployment/shop/web" in r["message"]["text"]
+        for r in doc["runs"][0]["results"]
     )
     for blob in (json.dumps(report), md, page, json.dumps(doc)):
         assert "no pod spec in the input" not in blob
@@ -1933,12 +1945,13 @@ def test_the_not_audited_sarif_result_has_a_location_and_a_fingerprint(
     (d / "b.yaml").write_text(text, encoding="utf-8")
     _, out = _cli(capsys, "audit", "-f", str(d), "--format", "sarif")
     note = next(r for r in json.loads(out)["runs"][0]["results"] if r["ruleId"] == "KN-NOT-AUDITED")
-    assert note["kind"] == "review" and note["partialFingerprints"]["kubeNoob/v1"]
+    # Inverted by G520 (was `kind: "review"` at `note`, which SARIF 2.1.0 forbids): nothing accepted this object,
+    # and `audit` exits 1 for it.
+    assert (note["kind"], note["level"]) == ("fail", "error") and note["partialFingerprints"]["kubeNoob/v1"]
     loc = note["locations"][0]["physicalLocation"]
     assert loc["artifactLocation"]["uri"].endswith("b.yaml") and loc["region"]["startLine"] == CONFIGMAP.count("\n") + 1
     report = gate.run([gate.Source(uri="b.yaml", text=text, lines=text.count("\n"))], fail_on="never")
     note = next(r for r in gate.sarif(report)["runs"][0]["results"] if r["ruleId"] == "KN-NOT-AUDITED")
-    assert (
-        note["kind"] == "review"
-        and note["locations"][0]["physicalLocation"]["region"]["startLine"] == CONFIGMAP.count("\n") + 1
-    )
+    assert (note["kind"], note["level"]) == ("fail", "error") and note["locations"][0]["physicalLocation"]["region"][
+        "startLine"
+    ] == CONFIGMAP.count("\n") + 1

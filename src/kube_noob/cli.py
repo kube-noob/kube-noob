@@ -1378,6 +1378,7 @@ def _gate_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             platform=a.platform or s.default_platform,
             version=a.pversion,
             exceptions=_read(a.exceptions) if a.exceptions else None,
+            exceptions_file=gate.uri_of(a.exceptions) if a.exceptions and a.exceptions != "-" else None,
             fail_on=a.fail_on,
             chart_path=a.chart_path,
             data_dir=s.data_dir,
@@ -4079,7 +4080,14 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
 
                 # The document carries what was not read and not evaluated as notifications, and the operator
                 # still gets the notice on stderr: a partial audit must not look clean on either channel.
-                _write_document(json_document(sarif_of_audit(rep), indent=2) + "\n")  # ASCII, escaped
+                doc = sarif_of_audit(
+                    rep,
+                    fail_on=a.fail_on,
+                    source=a.file,
+                    files=[p for p, _ in sources] if sources else (["-"] if a.file == "-" else [a.file]),
+                    exceptions_file=a.exceptions if a.exceptions and a.exceptions != "-" else None,
+                )
+                _write_document(json_document(doc, indent=2) + "\n")  # ASCII, escaped
                 for b in unreadable:
                     print(f"not read: {b['path']} ({b['why']})", file=sys.stderr)
             elif a.format == "text":
