@@ -20,13 +20,23 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+from collections.abc import Container, Mapping
 from typing import Any
 
 from kube_noob import attack_paths as ap
 from kube_noob import limits
 from kube_noob.containment import admission, chains, identity, inpod, network, peers, runtime
 from kube_noob.containment.cloud import CloudLog
-from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
+from kube_noob.containment.model import (
+    EXIT_CODES,
+    REQUIRED_OBJECTIVES,
+    Absence,
+    Edge,
+    ObjectiveResult,
+    Source,
+    decide,
+    worst,
+)
 from kube_noob.containment.profile import Profile
 from kube_noob.containment.sensors import SensorLog
 from kube_noob.errors import ConfigError
@@ -146,10 +156,13 @@ def assess_documents(
     withhold: dict[str, str] | None = None,
     canary: str | None = None,
     collected_at: str | None = None,
+    close: Mapping[str, Container[tuple[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away. ``canary``: the nonce of the
-    positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count."""
+    positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count. ``close``:
+    workload -> the (objective, `since.path_key`) of each path a previous review proved, which `--since` compares;
+    each one this run reads closed gets an absent edge (G526). Give it with ``keep_edges``."""
     # The one place an accepted assumption is set aside: ``withhold`` names those the input itself cannot support
     # (a namespace-scoped collection and rbac-input-complete, rt22 H3), with the reason the report states. Every edge
     # resting on one is then undetermined, as if nobody had accepted it.
@@ -183,9 +196,19 @@ def assess_documents(
     limits.check_time("building the inventory")
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
+    # `--since` names the paths it compares (``close``): for those workloads the in-pod and RBAC readers also hand back
+    # each path class they read closed, named as its open edge, and `_absences` writes the ones `--since` asked about
+    # once every reader and every piece of evidence is in (G526). No other run writes any.
+    ruled: dict[str, list[Absence]] | None = {ref: [] for ref in close} if close else None
     readers = (
-        inpod.objectives(inv, input_digest=input_digest),
-        identity.objectives(inv, input_digest=input_digest, associated=_associated(data), relays=relays),
+        inpod.objectives(inv, input_digest=input_digest, ruled_out=ruled),
+        identity.objectives(
+            inv,
+            input_digest=input_digest,
+            associated=_associated(data),
+            relays=relays,
+            ruled_out=ruled,
+        ),
         network.objectives(data, input_digest=input_digest, cni=prof.cni),
         admission.objectives(data, input_digest=input_digest),
     )
@@ -262,6 +285,9 @@ def assess_documents(
     for ref, objs in merged.items():
         if ref in sideways:
             objs["RC-4"][0].extend(peers.edges_for(ref, sideways[ref], held, input_digest=input_digest))
+    if ruled and close:
+        limits.check_time("reading which compared paths are closed")
+        _absences(merged, ruled, close, prof.closes, input_digest)
     by_ref = {
         ref: [ObjectiveResult(oid, tuple(e), tuple(u)) for oid, (e, u) in sorted(objs.items())]
         for ref, objs in merged.items()
@@ -334,6 +360,76 @@ def assess_documents(
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
         "workloads": workloads,
     }
+
+
+#: The objectives a token's rights reach: evidence of a credential of the pod in use on any of them is no absence.
+_TOKEN_OBJECTIVES = ("RC-2", "RC-3", "RC-5")
+
+
+def _absences(
+    merged: dict[str, dict[str, tuple[list[Any], list[str]]]],
+    ruled: dict[str, list[Absence]],
+    close: Mapping[str, Container[tuple[str, str]]],
+    closes: frozenset[str],
+    digest: str,
+) -> None:
+    """Write an absent edge for each path class a reader ruled out (G526) that `--since` compares (``close``), only
+    where nothing this run read about the workload -- every reader and every piece of evidence -- leaves it open:
+
+    - no reading of an objective it names is undetermined, not followed, or absent under an assumption the profile
+      does not accept (rt32 M1: runtime state read after the in-pod reader); an in-pod one needs RC-1 and RC-7 both;
+    - nothing reads the same path already, in any state;
+    - the assumption it rests on is accepted (else it would be a reason of its own);
+    - a no-token one, only while nothing shows a credential of the pod in use: a token reading that is not absent, a
+      credential read, or any evidence on an objective a token reaches that is not absent (rt32 H1a).
+    """
+    from kube_noob.containment import since
+
+    for ref, found in ruled.items():
+        want = close.get(ref)
+        objs = merged.get(ref)
+        if not found or not want or not objs:
+            continue
+        unsure: set[str] = set()
+        seen: set[str] = set()
+        token_seen = False
+        for oid, (edges, unfollowed) in objs.items():
+            if unfollowed:
+                unsure.add(oid)
+            for e in edges:
+                seen.add(e.id)
+                if e.state == "undetermined" or (e.state == "absent" and set(e.assumptions) - closes):
+                    unsure.add(oid)
+                if e.state != "absent" and (
+                    e.relation == "holds-token"
+                    or e.dst.startswith("credential:")
+                    or (e.source.kind != "manifest" and oid in _TOKEN_OBJECTIVES)
+                ):
+                    token_seen = True
+        for a in found:
+            if a.group == "in-pod" and {"RC-1", "RC-7"} & unsure:
+                continue
+            if a.group == "no-token" and token_seen:
+                continue
+            if set(a.objectives) & unsure or set(a.assumptions) - closes:
+                continue
+            edge = Edge(
+                f"workload:{ref}",
+                a.dst,
+                a.relation,
+                "absent",
+                Source("manifest", digest, a.locator),
+                a.basis,
+                a.assumptions,
+            )
+            if edge.id in seen:
+                continue
+            key = since.path_key(edge.label)
+            if not any((oid, key) in want for oid in a.objectives):
+                continue
+            seen.add(edge.id)
+            for oid in a.objectives:
+                objs.setdefault(oid, ([], []))[0].append(edge)
 
 
 def _arches(data: list[dict[str, Any]]) -> dict[str, str]:
@@ -662,6 +758,7 @@ def assess_text(
     withhold: dict[str, str] | None = None,
     canary: str | None = None,
     collected_at: str | None = None,
+    close: Mapping[str, Container[tuple[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -683,6 +780,7 @@ def assess_text(
         withhold=withhold,
         canary=canary,
         collected_at=collected_at,
+        close=close,
     )
 
 
