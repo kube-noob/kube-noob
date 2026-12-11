@@ -171,6 +171,28 @@ kube-noob posture tripwires -f cluster-export/ --profile profile.yaml
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json
 ```
 
+A sensor file with no alert in it does not say the sensor could have seen one. Add a canary, a positive control that
+goes through the sensor's own pipeline: `--canary NONCE` writes one more rule, named `kube-noob canary NONCE`, and
+prints a no-op to run in one pod on each node a reviewed pod runs on (Tetragon needs no rule: its exec events carry
+it). `posture contain --canary NONCE` then says which nodes the sensor saw it on; none at all, or none on a node that
+runs a reviewed pod, is undetermined. A canary shows the sensor saw one process on that node at that time, and
+nothing more.
+
+The command is `kubectl exec -n NS POD -c CONTAINER -- sh -c ': kube-noob-canary-NONCE'`: it needs the `create` verb
+on `pods/exec` and a shell at `/bin/sh` in the container, and up to three pods are offered per node for images that
+ship none. The rule matches that no-op exactly, so no other exec stops at it. `--canary` needs `--collected-at`: a
+canary from before it does not count. A canary counts only from a Pod the input exports, on the node the sensor also
+names (Falco's `hostname` must be the node's name: set `FALCO_HOSTNAME` from `spec.nodeName` if it is not), and per
+`runtimeClassName`. Export every Pod: a controller with fewer exported Pods than it runs is not placed by them. With
+`--audit-log`, the canary's own exec (the exact no-op in the request URI) is counted and not read as a command run
+in a pod.
+
+```bash
+kube-noob posture tripwires -f cluster-export/ --profile profile.yaml --canary 7f3k9q2m4x1b > kube-noob-rules.yaml
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json \
+  --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z
+```
+
 ## Fix, then re-read
 
 `--fix FILE` writes the manifests with `kube-noob fix`'s deterministic changes and containment's own (each field a
@@ -303,7 +325,7 @@ What each one checks:
 
 - **RUN-AUDIT** The API server's audit log: a write after collection to something the verdict rests on (RBAC, NetworkPolicy, admission, a namespace, a workload); a command run in a pod, or an ephemeral container added; a request allowed under a binding the input does not hold, which refutes rbac-input-complete; a pod's token used from an address that is neither the pod's nor its node's (Pods exported with their status); a pod's token whose use could not be compared (no exported status, a log behind a load balancer, an earlier pod's token): undetermined, and the pod is named; a pod admitted with a Pod Security violation or exemption, or past an audit-only ValidatingAdmissionPolicy; an empty log, a line that cannot be read, or a log that ends before collection: undetermined. (evidence that can take it away: `--audit-log`)
 - **RUN-POLICY** The audit policy that wrote the log: each request the verdict relies on the log for (a command run in a pod, an ephemeral container, the kubelet's API, a token minted, a change to RBAC, a NetworkPolicy or a workload) put to the policy, for any user and any namespace; a rule that leaves one of them unwritten for anybody makes the report undetermined. (evidence that can take it away: `--audit-policy`)
-- **RUN-SENSOR** A runtime sensor's output: Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod; stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud metadata, remote copy tools) read by their name at any priority; any other quiet rule is named; a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the internet or a kubelet; a kube-noob tripwire alert, read back to the workload and the assumption it refutes; an alert that names no pod, or a line that is not an event: undetermined. (evidence that can take it away: `--sensor-events`)
+- **RUN-SENSOR** A runtime sensor's output: Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod; stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud metadata, remote copy tools) read by their name at any priority; any other quiet rule is named; a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the internet or a kubelet; a kube-noob tripwire alert, read back to the workload and the assumption it refutes; a canary (posture tripwires --canary, posture contain --canary --collected-at): the sensor's own pipeline shown to see a known no-op on each node and runtime class a reviewed pod runs on; none seen, none on a node, or a pod nobody exported, is undetermined; an alert that names no pod, or a line that is not an event: undetermined. (evidence that can take it away: `--sensor-events`)
 - **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)

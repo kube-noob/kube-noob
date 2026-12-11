@@ -623,6 +623,7 @@ class _Workloads:
         self.by_kind_ns_name: dict[tuple[Any, str, str], list[str]] = {}
         self._owners: dict[str, list[tuple[str, str]]] = {}
         self._placed: dict[tuple[str, str], list[str]] = {}
+        self._pods: dict[tuple[str, str], dict[str, Any]] = {}
         for ref, s in sites:
             sa = s.spec.get("serviceAccountName") or s.spec.get("serviceAccount") or "default"
             self.by_account.setdefault((_ns(s.obj), str(sa)), []).append(ref)
@@ -631,15 +632,36 @@ class _Workloads:
             self.by_kind_ns_name.setdefault((kind, ns, name), []).append(ref)
             if kind != "Pod":
                 self._owners.setdefault(ns, []).append((ref, name))
+            else:
+                self._pods[(ns, name)] = s.obj
+
+    def _controllers(self, ns: str, pod: str) -> list[str]:
+        """The workloads in the input that own an exported Pod, by its ownerReferences (G516): a ReplicaSet or Job the
+        input holds, else the Deployment or CronJob whose name the ReplicaSet's or Job's is made from."""
+        out: list[str] = []
+        refs = (self._pods.get((ns, pod)) or {}).get("metadata", {}) or {}
+        for owner in refs.get("ownerReferences") or []:
+            if not isinstance(owner, dict):
+                continue
+            kind, name = str(owner.get("kind") or ""), str(owner.get("name") or "")
+            direct = self.by_kind_ns_name.get((kind, ns, name), [])
+            if direct:
+                out += direct
+            elif kind in ("ReplicaSet", "Job") and "-" in name:
+                parent = "Deployment" if kind == "ReplicaSet" else "CronJob"
+                out += self.by_kind_ns_name.get((parent, ns, name.rsplit("-", 1)[0]), [])
+        return out
 
     def of_pod(self, ns: str, pod: str) -> list[str]:
-        """The workloads a pod of this name belongs to: the Pod itself when the input holds it, else the workload with
-        the longest name the pod's begins with."""
+        """The workloads a pod of this name belongs to: the Pod itself when the input holds it, together with the
+        workload that owns it (G516: an exported Pod used to keep its Deployment out of every runtime reading, so a
+        command run in it left the Deployment contained), else the workload with the longest name the pod's begins
+        with."""
         hit = self._placed.get((ns, pod))
         if hit is None:
             exact = self.by_kind_ns_name.get(("Pod", ns, pod), [])
             if exact:
-                hit = list(exact)
+                hit = list(dict.fromkeys([*exact, *self._controllers(ns, pod)]))
             else:
                 # A generated name is cut to 58 characters before its random suffix, so a long owner's name is cut.
                 fits = [

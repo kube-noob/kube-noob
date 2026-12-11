@@ -719,7 +719,15 @@ class ContainmentIn(_In):
         None,
         max_length=40,
         description="When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in "
-        "them. Only with audit_log.",
+        "them. Only with audit_log or canary: a canary from before it does not count.",
+    )
+    canary: str | None = Field(
+        None,
+        max_length=32,
+        description="The nonce `kube-noob posture tripwires --canary` wrote (8 to 32 lowercase letters and digits): "
+        "look for that canary in sensor_events. None found leaves the report undetermined; a node that runs a "
+        "reviewed pod and shows none leaves that node's workloads undetermined. A canary is never an alert. Needs "
+        "sensor_events and collected_at: a canary from before the collection does not count.",
     )
     sensor_events: Annotated[str, Sized("sensor_events")] | None = Field(
         None,
@@ -2155,8 +2163,10 @@ class Toolkit:
     def containment_assess(self, p: ContainmentIn) -> dict[str, Any]:
         from kube_noob.containment import assess, profile, runtime
 
-        if p.collected_at and p.audit_log is None:
-            raise ConfigError("collected_at says when the manifests were collected, for audit_log to count from")
+        if p.collected_at and p.audit_log is None and p.canary is None:
+            raise ConfigError(
+                "collected_at says when the manifests were collected, for audit_log or canary to count from"
+            )
         if p.audit_policy and p.audit_log is None:
             raise ConfigError("audit_policy says what wrote audit_log; give the log too")
         prof = profile.load(p.profile) if p.profile else profile.Profile()
@@ -2179,7 +2189,14 @@ class Toolkit:
 
             clouded = cloud.read(p.cloud_events)
         out = assess.assess_text(
-            p.manifests, prof, log=log, sensors=sensed, cloud=clouded, clusters=tuple(p.cloud_cluster)
+            p.manifests,
+            prof,
+            log=log,
+            sensors=sensed,
+            cloud=clouded,
+            clusters=tuple(p.cloud_cluster),
+            canary=p.canary,
+            collected_at=p.collected_at if p.canary else None,
         )
         if p.fix_platform != "kubernetes" and not p.fix:
             raise ConfigError("fix_platform says what fix writes fixes for; set fix too")
