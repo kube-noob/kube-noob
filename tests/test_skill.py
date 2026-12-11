@@ -81,13 +81,14 @@ def test_tools_run_offline_without_the_mcp_sdk(built: Path) -> None:
 
     # The plugin's server copy leaves out the must-gather reader (it reads the user's files), the Containerfile
     # audit (its detectors spell out download-and-run patterns), the SAST assessment that follows code into
-    # Containerfiles with it, and the containment verdict (its identity reader names cloud credential variables); the
-    # skill runs that copy, so it offers the rest.
+    # Containerfiles with it, the containment verdict (its identity reader names cloud credential variables) and the
+    # controls catalogue that reads it; the skill runs that copy, so it offers the rest.
     assert {s.name for s in tk.Toolkit(load_settings()).specs()} - names == {
         "analyze_must_gather",
         "code_report",
         "containerfile_audit",
         "containment_assess",
+        "list_controls",
     }
     assert names == set(re.findall(r"^## (\S+)$", (built / "references" / "tools.md").read_text(), re.M))
     probe = (

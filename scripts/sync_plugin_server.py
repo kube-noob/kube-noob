@@ -104,6 +104,9 @@ GUARDED_IMPORTS = frozenset(
         "kube_noob.containment.peers",
         "kube_noob.containment.profile",
         "kube_noob.containment.runtime",
+        # The controls catalogue reads the containment modules and the image audit above, so it goes with them (the
+        # plugin then does not offer list_controls rather than offering a tool that cannot import).
+        "kube_noob.controls",
     }
 )
 # LLM SDKs never ship in the plugin, even if one returns to the core dependencies; the plugin runs the MCP server only.

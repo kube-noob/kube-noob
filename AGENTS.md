@@ -46,6 +46,7 @@ Do not report a change as working until that exit status is 0. "The tests I wrot
 python scripts/sync_plugin_server.py
 python scripts/safety_contract.py --check
 python scripts/compliance_doc.py --check
+python scripts/controls_doc.py --check
 python scripts/doc_numbers.py --check
 python scripts/permissions_doc.py --check
 ```
@@ -65,6 +66,11 @@ rewrites only those three regions and leaves the prose alone, and it REFUSES rat
 whose shape has changed. A control the document evidences through posture rather than through a rule (`SC-13`,
 via `kube-noob doctor`) lives in `POSTURE_CONTROLS` in that script, because generating from `RULE_CONTROLS` alone
 would delete it.
+
+`scripts/controls_doc.py` does the same for the controls tables in `docs/runtime-security.md`: it rewrites only the
+region between its two markers, from `kube_noob.controls.catalogue` (what `kube-noob posture controls` prints and
+the `list_controls` tool returns). After adding an audit rule, an image check, an assumption, an objective or an
+evidence flag, regenerate it; `tests/test_controls_catalogue.py` holds the catalogue to the code it reads (G510).
 
 `scripts/permissions_doc.py` regenerates `docs/permissions.md`: which API resources each live capability reads,
 recorded by running it against a fixture cluster, and what the chart's read-only Role and ClusterRole grant. After a

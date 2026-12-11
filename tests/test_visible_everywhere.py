@@ -644,6 +644,7 @@ DRIVEN: dict[str, list[list[str]]] = {
     ],
     "posture contain": [["-f", "M"], ["--format", "yaml", "-f", "M"], ["--format", "json", "-f", "M"]],
     "posture tripwires": [["-f", "M"], ["--format", "json", "-f", "M"]],
+    "posture controls": [[], ["--format", "json"], ["--format", "yaml"]],
     "posture snapshot": [["-f", "M", "-o", "OUT"]],
     "posture reach": [
         ["deployment/web", "-n", "shop", "-f", "A"],

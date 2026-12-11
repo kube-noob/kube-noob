@@ -2947,6 +2947,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ptw.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     ptw.add_argument("--profile", default=None, help="the ContainmentProfile whose accepted assumptions to compile")
+    posub.add_parser(
+        "controls",
+        help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
+        "it assesses",
+        description="One entry per control: the attack classes it addresses (runtime, lateral movement, privilege "
+        "escalation, credential theft, escape to node, cloud role abuse, supply chain), the surface it assesses (an "
+        "image, a spec or deployment, a cluster export, runtime evidence), what it checks, a command that runs it, "
+        "and for a containment objective the assumptions it closes under and the evidence flags that can take its "
+        "verdict away. Read from the code, so it cannot drift from it. Text is a table by family; --format json or "
+        "yaml prints the catalogue (schema kube-noob/controls v1). Reads nothing. Exit 0.",
+    )
     pct = posub.add_parser(
         "contain",
         help="Containment verdict per workload: is every path out of its pods followed and closed (read-only)",
@@ -5379,6 +5390,15 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_contain(a, fmt)
     if a.posture_cmd == "tripwires":
         return _posture_tripwires(a, fmt)
+    if a.posture_cmd == "controls":
+        from kube_noob import controls
+
+        cat = controls.catalogue()
+        if a.format in {"json", "yaml"}:
+            _emit(cat, fmt)
+        else:
+            _write_document(controls.render_text(cat))
+        return 0
     if a.posture_cmd == "reach":
         return _posture_reach(a, s, fmt)
 

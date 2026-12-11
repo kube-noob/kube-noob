@@ -214,6 +214,8 @@ jobs:
         run: python scripts/build_skill.py --check
       - name: Compliance document's rule and control tables match the code
         run: python scripts/compliance_doc.py --check
+      - name: Runtime security guide's controls tables match the controls catalogue
+        run: python scripts/controls_doc.py --check
       - name: Documented measurements match what the commands produce
         run: python scripts/doc_numbers.py --check
       - name: FedRAMP KSI crosswalk matches the vendored dataset

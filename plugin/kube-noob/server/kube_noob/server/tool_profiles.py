@@ -81,6 +81,8 @@ _REVIEW = frozenset(
         "posture_reach",
         # Whether a workload is contained is a review verdict, read off the same manifests.
         "containment_assess",
+        # The catalogue of what the review tools check, and which attack each check addresses.
+        "list_controls",
         "threat_model",
         "vuln_report",
         "containerfile_audit",
@@ -107,6 +109,8 @@ _COMPLIANCE = frozenset(
         "verify_receipt",
         "policy_generate",
         "policy_migrate_check",
+        # An assessor maps the controls to the attack each addresses before reading the evidence.
+        "list_controls",
         "rhacs_compare",
         "rhacs_compare_live",
         "threat_model",
