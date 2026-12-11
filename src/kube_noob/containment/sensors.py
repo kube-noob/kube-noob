@@ -25,11 +25,19 @@ What holds the module up:
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from kube_noob.sanitize import loads_bounded
+
+#: A namespace or pod name as Kubernetes writes one. Falco writes `<NA>` or an empty string for a field it could not
+#: resolve (falco.org troubleshooting, missing fields): such an alert names no pod, never a pod called `<NA>`.
+_NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
+#: Falco sources whose alerts are about a pod's syscalls; any other (k8saudit, a cloud plugin) is about the API or a
+#: cloud, which its own reader reads (`--audit-log` for the API server).
+SYSCALL_SOURCES = frozenset({"syscall", ""})
 
 BASIS = "runtime sensor alerts (Falco, Tetragon), as read by kube_noob.containment.sensors"
 NOTE = "a sensor that raised no alert is not evidence that nothing happened"
@@ -43,6 +51,28 @@ TETRAGON_DETECTIONS = ("process_kprobe", "process_tracepoint", "process_uprobe",
 TETRAGON_QUIET = frozenset({"process_exec", "process_exit", "process_loader"})
 #: Records in which a sensor says it lost events (fable1): what it dropped is not in the file.
 TETRAGON_LOSS = frozenset({"rate_limit_info", "process_throttle"})
+
+
+#: Destinations a forwarded flow out of a pod proves reached (G495). The metadata addresses are the cloud credential
+#: endpoints the network reader asks about; `reserved:world` is Cilium's label for anything outside the cluster.
+METADATA = frozenset({"169.254.169.254", "fd00:ec2::254", "100.100.100.200"})
+KUBELET_PORTS = frozenset({10250, 10255})
+
+
+@dataclass(frozen=True)
+class Flow:
+    """A connection Cilium forwarded out of a pod to a destination that is a path out."""
+
+    what: str
+    ns: str
+    pod: str
+    dest: str
+    at: str
+    node: str
+
+
+class _Other:
+    """A Falco alert from a source other than syscalls (k8saudit, a cloud plugin)."""
 
 
 class _Lost:
@@ -66,8 +96,10 @@ class Alert:
 @dataclass
 class SensorLog:
     alerts: list[Alert] = field(default_factory=list)
+    flows: list[Flow] = field(default_factory=list)
     lost: list[str] = field(default_factory=list)
     noted: int = 0
+    other_sources: int = 0
     unread: int = 0
     lines: int = 0
     digest: str = ""
@@ -77,10 +109,12 @@ class SensorLog:
         """Why these alerts cannot all be placed, so the report cannot be contained."""
         out = []
         if self.unread:
-            out.append(f"{self.unread} line(s) of the sensor file could not be read as Falco or Tetragon events")
+            out.append(
+                f"{self.unread} line(s) of the sensor file could not be read as Falco, Tetragon or Hubble events"
+            )
         for where in self.lost[:MAX_LISTED]:
             out.append(f"the sensor dropped events ({where}): the alerts it would have raised are missing, not absent")
-        unplaced = sum(1 for a in self.alerts if not a.pod)
+        unplaced = sum(1 for a in self.alerts if not (a.pod and a.ns))
         if unplaced:
             out.append(f"{unplaced} alert(s): each names no pod, so kube-noob cannot tell which workload it concerns")
         return out
@@ -90,28 +124,35 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _k8s(value: Any) -> str:
+    """A namespace or pod name, or "" for anything Kubernetes would not write as one (`<NA>`, empty, missing)."""
+    text = _text(value)
+    return text if _NAME.match(text) else ""
+
+
 def _drops(fields: dict[str, Any]) -> int:
-    """The events a Falco record says were dropped: `n_drops` (syscall event drop) or `scap.n_drops*` (metrics)."""
-    total = 0
+    """How many of a Falco record's drop counts (`n_drops*`, `scap.n_drops*`) are not plainly zero. Each is judged
+    on its own: two that cancel, a fraction, or a count nobody can read are not "no loss" (rt8 F4)."""
+    lost = 0
     for key, value in fields.items():
         name = str(key).rpartition(".")[2]
-        if name == "n_drops" or (str(key).startswith("scap.n_drops") and name.startswith("n_drops")):
-            if isinstance(value, bool):
-                continue
-            try:
-                total += int(value)
-            except (TypeError, ValueError):
-                total += 1  # a count nobody can read is not zero
-    return total
+        if not name.startswith("n_drops"):
+            continue
+        plain = value if isinstance(value, int) and not isinstance(value, bool) else None
+        if isinstance(value, str) and value.strip().isdigit():
+            plain = int(value.strip())
+        if plain != 0:
+            lost += 1
+    return lost
 
 
-def _falco(body: dict[str, Any]) -> Alert | _Lost | bool | None:
+def _falco(body: dict[str, Any]) -> Alert | _Lost | _Other | bool | None:
     """An alert, a loss, None for a quiet event, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
     fields = body.get("output_fields")
     if not isinstance(rule, str) or not isinstance(priority, str) or not isinstance(fields, dict):
         return False
-    if rule.startswith("Falco internal:"):
+    if rule.startswith("Falco internal:") and _text(body.get("source")) in {"internal", ""}:
         dropped = _drops(fields)
         host = _text(body.get("hostname")) or _text(fields.get("falco.host")) or "an unnamed host"
         return (
@@ -122,12 +163,14 @@ def _falco(body: dict[str, Any]) -> Alert | _Lost | bool | None:
         return None
     if level not in FALCO_ALERTS:
         return False  # a priority Falco does not have is not read as a quiet one
+    if _text(body.get("source")).lower() not in SYSCALL_SOURCES:
+        return _Other()
     return Alert(
         "falco",
         rule.strip(),
         priority.strip(),
-        _text(fields.get("k8s.ns.name")),
-        _text(fields.get("k8s.pod.name")),
+        _k8s(fields.get("k8s.ns.name")),
+        _k8s(fields.get("k8s.pod.name")),
         _text(body.get("time")),
         _text(body.get("hostname")),
     )
@@ -145,8 +188,9 @@ def _tetragon(body: dict[str, Any]) -> Alert | _Lost | bool | None:
             f"tetragon on {_text(body.get('node_name')) or 'an unnamed node'}, {_text(body.get('time')) or 'no time'}"
         )
         if kind == "process_throttle":
-            started = str(body[kind].get("type", "")).upper().endswith("START")
-            return _Lost(f"{where}: throttling started") if started else None
+            # Only an explicit stop is no loss; a start, a number or no type at all is (rt8 F5).
+            stopped = body[kind].get("type") == "THROTTLE_STOP"
+            return None if stopped else _Lost(f"{where}: throttling, {body[kind].get('type')!s}")
         raw = body[kind].get("number_of_dropped_process_events")
         try:
             dropped = int(raw)
@@ -162,10 +206,61 @@ def _tetragon(body: dict[str, Any]) -> Alert | _Lost | bool | None:
         "tetragon",
         policy,
         kind,
-        _text(pod.get("namespace")),
-        _text(pod.get("name")),
+        _k8s(pod.get("namespace")),
+        _k8s(pod.get("name")),
         _text(body.get("time")),
         _text(body.get("node_name")),
+    )
+
+
+def _port(l4: Any) -> int | None:
+    for proto in ("TCP", "UDP", "SCTP"):
+        body = l4.get(proto) if isinstance(l4, dict) else None
+        port = body.get("destination_port") if isinstance(body, dict) else None
+        if isinstance(port, int) and not isinstance(port, bool):
+            return port
+    return None
+
+
+def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
+    """A Hubble flow (`hubble observe -o json`): a path out that was used, a loss, or nothing that bears on one."""
+    if isinstance(body.get("lost_events"), dict):
+        lost = body["lost_events"]
+        raw = lost.get("num_events_lost")
+        count = int(raw) if isinstance(raw, (int, str)) and str(raw).strip().isdigit() else None
+        if count == 0:
+            return None
+        return _Lost(f"hubble on {_text(body.get('node_name')) or 'an unnamed node'}: {raw!s} flow(s) lost")
+    flow = body.get("flow")
+    if not isinstance(flow, dict) or not isinstance(flow.get("verdict"), str):
+        return False
+    if flow["verdict"].upper() != "FORWARDED" or flow.get("is_reply") is True:
+        return None  # a dropped flow is the policy working; a reply is the other end's connection
+    src, dst = flow.get("source"), flow.get("destination")
+    src = src if isinstance(src, dict) else {}
+    dst = dst if isinstance(dst, dict) else {}
+    ip = flow.get("IP")
+    address = _text(ip.get("destination")) if isinstance(ip, dict) else ""
+    labels = (
+        {str(x) for x in dst.get("labels", []) if isinstance(x, str)} if isinstance(dst.get("labels"), list) else set()
+    )
+    port = _port(flow.get("l4"))
+    shown = f"{address}:{port}" if port is not None else address
+    if address in METADATA:
+        what = f"the cloud metadata endpoint {shown}"
+    elif "reserved:world" in labels:
+        what = f"the internet, {shown}"
+    elif labels & {"reserved:host", "reserved:remote-node"} and port in KUBELET_PORTS:
+        what = f"a node's kubelet, {shown}"
+    else:
+        return None  # traffic between pods, or to a node service that is not the kubelet: not a path out here
+    return Flow(
+        what,
+        _k8s(src.get("namespace")),
+        _k8s(src.get("pod_name")),
+        shown,
+        _text(flow.get("time")) or _text(body.get("time")),
+        _text(body.get("node_name")) or _text(flow.get("node_name")),
     )
 
 
@@ -174,26 +269,35 @@ def read(lines: Iterable[str]) -> SensorLog:
     log = SensorLog()
     digest = hashlib.sha256()
     for line in lines:
-        text = line.strip()
-        digest.update(text.encode("utf-8", "replace") + b"\n")
+        text = line.strip().removeprefix("\ufeff").strip()
         if not text:
-            continue
+            continue  # blank lines are not hashed, so a trailing newline does not change the digest
+        digest.update(text.encode("utf-8", "replace") + b"\n")
         log.lines += 1
         try:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | _Lost | bool | None = False
+        found: Alert | Flow | _Lost | _Other | bool | None = False
         if isinstance(body, dict):
             found = _falco(body)
             if found is False:
                 found = _tetragon(body)
+            if found is False:
+                found = _hubble(body)
         if found is False:
             log.unread += 1
         elif isinstance(found, Alert):
             log.alerts.append(found)
+        elif isinstance(found, Flow):
+            if found.pod and found.ns:
+                log.flows.append(found)
+            else:
+                log.noted += 1  # a flow from the host or an unresolved source: not a pod's path out
         elif isinstance(found, _Lost):
             log.lost.append(found.where)
+        elif isinstance(found, _Other):
+            log.other_sources += 1
         else:
             log.noted += 1
     log.digest = digest.hexdigest()
@@ -211,7 +315,7 @@ def entry(a: Alert) -> dict[str, str]:
     }
 
 
-def section(log: SensorLog, unmatched: list[str]) -> dict[str, Any]:
+def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict[str, Any]:
     alerts = [entry(a) for a in log.alerts]
     return {
         "lines": log.lines,
@@ -221,6 +325,10 @@ def section(log: SensorLog, unmatched: list[str]) -> dict[str, Any]:
         "unread": log.unread,
         "unmatched": sorted(set(unmatched))[:MAX_LISTED],
         "lost": log.lost[:MAX_LISTED],
+        "flows": [{"to": f.what, "pod": f"{f.ns}/{f.pod}", "at": f.at, "node": f.node} for f in log.flows[:MAX_LISTED]],
+        "flowsWithheld": max(0, len(log.flows) - MAX_LISTED),
+        "outOfScope": out_of_scope,
+        "otherSources": log.other_sources,
         "digest": log.digest,
         "reasons": log.reasons,
         "note": NOTE,

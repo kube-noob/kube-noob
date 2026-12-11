@@ -723,7 +723,8 @@ class ContainmentIn(_In):
     )
     sensor_events: Annotated[str, Sized("sensor_events")] | None = Field(
         None,
-        description="A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export). "
+        description="A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export, "
+        "`hubble observe -o json`). "
         "Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing.",
     )
     audit_policy: str | None = Field(
@@ -2142,7 +2143,8 @@ class Toolkit:
         if p.sensor_events is not None:
             from kube_noob.containment import sensors
 
-            sensed = sensors.read(p.sensor_events.splitlines())
+            # Lines are split on newlines only: splitlines() also splits inside a JSON string at U+2028 (rt8 F6).
+            sensed = sensors.read(p.sensor_events.split("\n"))
         out = assess.assess_text(p.manifests, prof, log=log, sensors=sensed)
         self._observe([f"contain:{out['verdict']}"])
         return out

@@ -229,3 +229,146 @@ def test_the_negative_control_a_sensor_that_says_it_dropped_nothing(event: Doc) 
 
 def test_a_tetragon_usdt_hit_is_a_detection() -> None:
     assert _web(_run([_tetragon("process_usdt")]))["objectives"]["RC-1"] == "undetermined"
+
+
+# -- red team rt8 -----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("pod", "ns"), [("<NA>", "<NA>"), (POD, None), (POD, ""), (POD, "<NA>"), ("", NS)])
+def test_an_alert_whose_pod_or_namespace_is_a_placeholder_is_unplaced_not_quiet(pod: Any, ns: Any) -> None:
+    """rt8 F1: `<NA>` and an empty or missing namespace read contained, exit 0, beside a Critical alert."""
+    event = _falco(pod=pod, ns=ns)
+    if ns is None:
+        del event["output_fields"]["k8s.ns.name"]
+    report = _run([event])
+    assert report["verdict"] == "undetermined"
+    assert any("names no pod" in r for r in report["sensors"]["reasons"])
+
+
+def test_an_alert_in_a_namespace_the_review_did_not_read_is_said_to_be_out_of_scope() -> None:
+    """rt8 F2: it changes no verdict here, and the report says why."""
+    report = _run([_falco(pod="x", ns="elsewhere")])
+    assert report["verdict"] == "contained"
+    assert report["sensors"]["outOfScope"] == 1
+    assert any("did not read" in line for line in assess.render_text(report))
+    from kube_noob.containment import html
+
+    assert "this review did not read" in html.render_html(report)
+
+
+def test_a_rule_that_borrows_the_internal_prefix_is_an_alert() -> None:
+    """rt8 F3: Falco's own records carry source internal; a rule named like one is a detection."""
+    event = _falco(rule="Falco internal: shell in web")
+    assert _run([event])["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"n_drops": 0.9}, {"scap.n_drops": 5, "scap.n_drops_buffer": -5}, {"n_drops": "0", "n_drops_buffer_total": "40"}],
+)
+def test_any_drop_count_that_is_not_plainly_zero_is_a_loss(fields: Doc) -> None:
+    """rt8 F4: counts were summed, so two that cancel, or a fraction, read as no loss."""
+    event = {
+        "rule": "Falco internal: syscall event drop",
+        "priority": "Debug",
+        "source": "internal",
+        "time": "t",
+        "output_fields": fields,
+    }
+    assert _run([event])["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize("kind", [1, "THROTTLE_UNKNOWN", None])
+def test_a_throttle_record_that_does_not_say_it_stopped_is_a_loss(kind: Any) -> None:
+    """rt8 F5."""
+    body: Doc = {"cgroup": "x"}
+    if kind is not None:
+        body["type"] = kind
+    assert _run([{"process_throttle": body, "node_name": "n1", "time": "t"}])["verdict"] == "undetermined"
+
+
+@pytest.mark.parametrize("source", ["k8s_audit", "k8saudit", "aws_cloudtrail", "okta"])
+def test_an_alert_from_another_falco_source_is_said_to_belong_to_its_own_reader(source: str) -> None:
+    """rt8 noise: k8saudit and plugin sources are about the API or a cloud, not a pod's syscalls; the audit-log reader
+    reads the former. They are counted, named, and change no verdict."""
+    event = _falco(pod=None, ns=None) | {"source": source}
+    report = _run([event])
+    assert report["verdict"] == "contained"
+    assert report["sensors"]["otherSources"] == 1
+
+
+def test_a_file_that_starts_with_a_byte_order_mark_is_read() -> None:
+    """rt8 F6."""
+    report = _run(["﻿" + json.dumps(_falco("Notice"))])
+    assert report["sensors"]["unread"] == 0
+
+
+# -- Cilium Hubble flows: a path out that was used (G495) ----------------------------------------------------------
+
+
+def _flow(
+    dst_ip: str = "169.254.169.254",
+    labels: list[str] | None = None,
+    verdict: str = "FORWARDED",
+    port: int = 80,
+    reply: bool = False,
+    pod: str = POD,
+) -> Doc:
+    return {
+        "flow": {
+            "time": "2026-12-08T11:00:00Z",
+            "verdict": verdict,
+            "IP": {"source": "10.244.1.7", "destination": dst_ip},
+            "l4": {"TCP": {"source_port": 40000, "destination_port": port}},
+            "source": {"namespace": NS, "pod_name": pod, "labels": ["k8s:app=web"]},
+            "destination": {"labels": labels or ["reserved:world"]},
+            "is_reply": reply,
+            "node_name": "n1",
+        },
+        "node_name": "n1",
+        "time": "2026-12-08T11:00:00Z",
+    }
+
+
+@pytest.mark.parametrize(
+    ("flow", "what"),
+    [
+        (_flow(), "metadata"),
+        (_flow("142.250.184.238", ["reserved:world"], port=443), "internet"),
+        (_flow("192.168.0.11", ["reserved:host"], port=10250), "kubelet"),
+    ],
+)
+def test_a_forwarded_flow_out_of_a_reviewed_pod_is_a_path_out_that_was_used(flow: Doc, what: str) -> None:
+    report = _run([flow])
+    web = _web(report)
+    assert web["verdict"] == "not-contained", web["reasons"]
+    assert any(what in r and "Hubble" in r for r in web["reasons"]), web["reasons"]
+
+
+@pytest.mark.parametrize(
+    "flow",
+    [
+        _flow(verdict="DROPPED"),
+        _flow(reply=True),
+        _flow("10.244.2.5", ["k8s:app=db"], port=5432),
+        _flow("192.168.0.11", ["reserved:host"], port=22),
+    ],
+)
+def test_the_negative_control_a_dropped_flow_a_reply_and_traffic_between_pods_change_nothing(flow: Doc) -> None:
+    report = _run([flow])
+    assert report["verdict"] == "contained", _web(report)["reasons"]
+    assert report["sensors"]["noted"] == 1
+
+
+def test_hubble_saying_it_lost_flows_is_a_loss() -> None:
+    lost = {
+        "lost_events": {"source": "OBSERVER_EVENTS_QUEUE", "num_events_lost": "12"},
+        "node_name": "n1",
+        "time": "2026-12-08T11:00:00Z",
+    }
+    assert _run([lost])["verdict"] == "undetermined"
+
+
+def test_a_flow_out_of_a_pod_the_input_does_not_hold_is_a_workload_the_review_never_saw() -> None:
+    report = _run([_flow(pod="stranger")])
+    assert _web(report)["objectives"]["RC-4"] == "undetermined"

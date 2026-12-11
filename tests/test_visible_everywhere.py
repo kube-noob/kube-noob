@@ -312,6 +312,10 @@ def test_the_mustgather_report_markdown(tmp_path: Path) -> None:
 #: (file, the exact source of the expression) -> why it may stay outside sanitize.py. One entry per pattern, not
 #: per file, so a second list added to an allowed file is still caught.
 ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
+    ("src/kube_noob/containment/sensors.py", 'line.strip().removeprefix("\\ufeff")'): (
+        "drops a byte-order mark at the start of a sensor line before it is parsed as JSON; an input normaliser that "
+        "shows nothing (rt8 F6)"
+    ),
     ("src/kube_noob/hook.py", "path.isprintable"): (
         "refuses a kube-noob path with a non-printing character for the settings entry; it cleans and shows nothing"
     ),
@@ -635,6 +639,7 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--format", "json", "-f", "M", "--fail-above", "30"],
     ],
     "posture contain": [["-f", "M"], ["--format", "yaml", "-f", "M"], ["--format", "json", "-f", "M"]],
+    "posture tripwires": [["-f", "M"], ["--format", "json", "-f", "M"]],
     "posture snapshot": [["-f", "M", "-o", "OUT"]],
     "posture reach": [
         ["deployment/web", "-n", "shop", "-f", "A"],

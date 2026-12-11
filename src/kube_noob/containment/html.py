@@ -415,6 +415,26 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         else ""
     )
     body = f"<h3>Alerts</h3><ul>{rows}{more}</ul>" if rows or more else "<p>No alert.</p>"
+    flows = _items(sensed.get("flows"))
+    if flows:
+        body += (
+            "<h3>Connections out that Cilium forwarded</h3><ul>"
+            + "".join(
+                f"<li>{_t(f.get('pod'), 200)} reached {_t(f.get('to'), 200)} <time>{_t(f.get('at'), 60)}</time></li>"
+                if isinstance(f, dict)
+                else '<li class="unreadable">an unreadable entry</li>'
+                for f in flows
+            )
+            + f"{_more(sensed.get('flowsWithheld'))}</ul>"
+        )
+    scope, other = _count(sensed.get("outOfScope")), _count(sensed.get("otherSources"))
+    if scope:
+        body += f"<p>{scope} alerts are in namespaces this review did not read, and change no verdict here.</p>"
+    if other:
+        body += (
+            f"<p>{other} alerts came from other Falco sources (k8saudit, cloud plugins): they are about the API "
+            "or a cloud, not a pod&#39;s syscalls. <code>--audit-log</code> reads the API server.</p>"
+        )
     noted = _count(sensed.get("noted"))
     lead = (
         f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "
