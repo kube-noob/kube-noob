@@ -922,8 +922,15 @@ def render_text(report: dict[str, Any]) -> list[str]:
     """The report as lines: the verdict, what was not evaluated, the evidence read, then each workload."""
     from kube_noob.blast_radius import flat
 
+    # With a receipt check the top-level exit code is the gate's, which the receipt's line above this one says; this
+    # line says the assessment's own, by name (G517 rt23 H3).
+    exit_said = (
+        f"assessment exit {report['assessmentExitCode']}"
+        if "assessmentExitCode" in report
+        else f"exit {report['exitCode']}"
+    )
     lines = [
-        f"containment: {report['verdict']} (exit {report['exitCode']}) for {report['input']['workloads']} workload(s)",
+        f"containment: {report['verdict']} ({exit_said}) for {report['input']['workloads']} workload(s)",
         "accepted assumptions: " + (", ".join(report["profile"]["accepted"]) or "none"),
     ]
     for w in report["profile"].get("withheld", []):

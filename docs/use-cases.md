@@ -1317,6 +1317,16 @@ made straight to a kubelet and what a process does inside its container are in n
 kube-noob posture contain -f k8s/ --profile containment.yaml --audit-log audit.log --collected-at 2026-12-08T10:00:00Z
 ```
 
+A review a change-control process can keep: `--receipt FILE` writes what the review read and found (the manifests'
+digests, the profile, each evidence file's SHA-256, each workload's verdict), with no clock in it, and
+`--verify-receipt FILE` in CI fails when what is deployed is not what was reviewed, when a verdict got worse, when the
+profile accepts more, or when bound evidence is gone. A better verdict is listed and proves nothing.
+
+```bash
+kube-noob posture contain -f k8s/ --profile containment.yaml --receipt containment-receipt.json
+kube-noob posture contain -f k8s/ --profile containment.yaml --verify-receipt containment-receipt.json
+```
+
 ### AI and GPU workloads: the pods an operator runs for you
 
 A KServe `InferenceService` or a KubeRay `RayCluster`, `RayService` or `RayJob` does not keep its pod spec at

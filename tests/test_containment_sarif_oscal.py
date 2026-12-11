@@ -1040,13 +1040,20 @@ def test_oscal_as_yaml_is_the_same_document(tmp_path: Path) -> None:
         (["--oscal", "--fix", "FIXED"], "--fix adds a remediation section"),
         (["--oscal-import-ap", "plans/ap.json"], "give --oscal too"),
         (["--oscal", "--oscal-import-ap", "C:\\plans\\ap.json"], "not a URI reference"),
+        # A receipt (G517) binds the report, which an export replaces: neither is written beside the other.
+        (["--format", "sarif", "--receipt", "RECEIPT"], "a receipt binds the report"),
+        (["--oscal", "--receipt", "RECEIPT"], "a receipt binds the report"),
+        (["--format", "sarif", "--verify-receipt", "RECEIPT"], "a receipt binds the report"),
+        (["--oscal", "--verify-receipt", "RECEIPT"], "a receipt binds the report"),
     ],
 )
 def test_what_neither_document_carries_is_refused_not_dropped(tmp_path: Path, extra: list[str], said: str) -> None:
     extra = [str(tmp_path / "fixed.yaml") if x == "FIXED" else x for x in extra]
+    extra = [str(tmp_path / "r.json") if x == "RECEIPT" else x for x in extra]
     rc, out, err = _run(["posture", "contain", *_files(tmp_path, MIXED), *extra])
     assert rc == 2 and out == "" and said in err, err
     assert not (tmp_path / "fixed.yaml").exists()
+    assert not (tmp_path / "r.json").exists()
 
 
 @pytest.mark.parametrize(
