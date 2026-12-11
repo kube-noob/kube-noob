@@ -207,12 +207,13 @@ def read(
     unlinked: list[dict[str, Any]] = []
     # Every Pod the input holds is a pod an entry or a cloud role can join, whether or not its token made a request
     # (rt19 H1: an exec into a pod that never called the API, beside a role its account took, was no chain).
+    called = {k[:3] for k in token_steps}
     for _ref, site in sites:
         if site.obj.get("kind") == "Pod":
             sa = str(site.spec.get("serviceAccountName") or site.spec.get("serviceAccount") or "default")
             uid = str((site.obj.get("metadata") or {}).get("uid") or "")
             key = (ap._ns(site.obj), ap._name(site.obj), sa, uid)
-            if not any(k[:3] == key[:3] for k in token_steps):
+            if key[:3] not in called:
                 pods.setdefault(key, [])
     with_uid = sorted(k for k in token_steps if k[3])
     for k in with_uid:
@@ -264,9 +265,10 @@ def read(
             continue
         if len(stages) < 2:
             continue
-        ordered = all(s.when is not None for s in steps) and all(
-            _RANK[a.stage] <= _RANK[b.stage] for a, b in pairwise(steps)
-        )
+        # Counted, not `all()`: a chain has two steps or more here, and an empty one must never read as in order.
+        untimed = sum(1 for s in steps if s.when is None)
+        backwards = sum(1 for a, b in pairwise(steps) if _RANK[a.stage] > _RANK[b.stage])
+        ordered = len(steps) >= 2 and untimed == 0 and backwards == 0
         sequence = [s.stage for i, s in enumerate(steps) if i == 0 or steps[i - 1].stage != s.stage]
         # The pod's own workload is the one that runs as the token's account (rt19 M2); a pod name that only looks
         # like another workload's keeps every match, so a mismatch blames too many, never none.
