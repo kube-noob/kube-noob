@@ -42,6 +42,14 @@ spec:
         image: nginx:1.27
         securityContext: {privileged: true}
 """
+#: The same, beside an AdminNetworkPolicy KN-N014 cannot judge without --cni: rules of both sorts not evaluated,
+#: those with no subject here (scope) and one with a subject here and a fact nobody gave (G520).
+WITH_AN_UNKNOWN = (
+    PRIVILEGED
+    + "---\napiVersion: policy.networking.k8s.io/v1alpha1\nkind: AdminNetworkPolicy\nmetadata: {name: deny-all}\n"
+    "spec:\n  priority: 10\n  subject: {namespaces: {}}\n  ingress:\n  - name: deny\n    action: Deny\n"
+    "    from: [{namespaces: {}}]\n"
+)
 
 
 def _audit(kit: Toolkit, text: str) -> dict[str, Any]:
@@ -80,7 +88,7 @@ def test_the_count_in_the_result_is_the_count_in_the_json(settings: Any) -> None
 
     The SARIF result is a renderer like any other, so it reads the one list and states its length.
     """
-    rep = _audit(Toolkit(settings), PRIVILEGED)
+    rep = _audit(Toolkit(settings), WITH_AN_UNKNOWN)
     rows = [r for r in rep["controlSummary"]["rulesNotEvaluated"] if r.get("ruleId")]
     expected = len(rows)
     assert expected > 1
@@ -98,7 +106,7 @@ def test_the_count_in_the_result_is_the_count_in_the_json(settings: Any) -> None
 
 def test_every_unevaluated_rule_id_is_named_in_the_result(settings: Any) -> None:
     """Not a count alone: the ids, so a reviewer can tell which control is unevidenced without the JSON."""
-    rep = _audit(Toolkit(settings), PRIVILEGED)
+    rep = _audit(Toolkit(settings), WITH_AN_UNKNOWN)
     doc = sarif_of_audit(rep)
     # Each id in the result for its sort (G520, rt26), and in no other: scope in the note, the rest in the warning.
     scope = _review(doc, NOT_EVALUATED_RULE)[0]["message"]["text"]

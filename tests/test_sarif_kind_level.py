@@ -37,17 +37,20 @@ import pytest
 import yaml
 
 from kube_noob import cli
+from kube_noob.audit.controls import NO_REASON_RECORDED
 from kube_noob.code import sarif as sarif_reader
 from kube_noob.containment import export, profile
 from kube_noob.gate import (
     EVIDENCE_GAP,
     EXCEPTION_INVALID_RULE,
+    FINDINGS_WITHHELD_RULE,
     NOT_AUDITED_RULE,
     NOT_DECIDED_RULE,
     NOT_EVALUATED_RULE,
     NOT_READ_RULE,
     UNDETERMINED_RULE,
     WAIVER_INVALID,
+    WITHHELD_BY_FILTER,
 )
 from tests.test_a_file_nobody_read_is_not_a_pass import DNS_POLICY, HARDENED_POD, REFUSED, UNPARSEABLE
 from tests.test_absent_kinds import DEPLOYMENT, EXC_NOT_AUDITED
@@ -228,6 +231,12 @@ CASES = [
     Case("gate/high findings at --fail-on critical", lambda t: _gate(t, EXAMPLE, fail_on="critical"), 0, True),
     Case("audit/a finding an exception accepted", lambda t: _audit(t, *_accepted_finding(t), fail_on="low"), 1, True),
     Case("gate/a finding an exception accepted", lambda t: _gate(t, *_accepted_finding(t), fail_on="low"), 1, True),
+    Case(
+        "audit/high findings withheld by --min-severity critical",
+        lambda t: _audit(t, EXAMPLE, "--min-severity", "critical", fail_on="high"),
+        1,
+        gap=True,
+    ),
     Case("audit/no CNI for an AdminNetworkPolicy", lambda t: _audit(t, _anp(t)), 0, gap=True),
     Case("gate/no CNI for an AdminNetworkPolicy", lambda t: _gate(t, _anp(t)), 0, gap=True),
     Case("contain/contained", lambda t: _contain(t, [_dep(), *BASE], ALL), 0, gap=False),
@@ -271,6 +280,7 @@ def _decides(result: Doc) -> bool:
     return result.get("level") == "error" and props.get("classification") in {
         EVIDENCE_GAP,
         WAIVER_INVALID,
+        WITHHELD_BY_FILTER,
         export.DEFICIENCY,
     }
 
@@ -466,3 +476,63 @@ def test_kube_noob_s_own_reader_keeps_its_gaps_as_coverage_and_not_findings(tmp_
     read = sarif_reader.parse(json.dumps(doc))
     assert not [f for f in read.findings + read.quality if f.rule_id in GAP_RULES]
     assert any("undecided" in why and "evidence gap" in why for why in read.incomplete), read.incomplete
+
+
+# -- the muted-alert rule: an alert on every repository is worse than the gap it replaces -------------------------
+
+#: Example manifests an ordinary run audits: nothing in them depends on a fact the caller has not given.
+ORDINARY_EXAMPLES = ("insecure-deployment.yaml", "exercise-answer.yaml", "netpol-shop.yaml", "verify-web.yaml")
+
+
+def _clean(tmp_path: Path) -> Path:
+    """rt26's `clean`: the hardened Pod and a default-deny NetworkPolicy, as a directory (a whole namespace)."""
+    return _write(tmp_path / "clean", pod_yaml=HARDENED_POD, netpol_yaml=DNS_POLICY)
+
+
+@pytest.mark.parametrize("run", [_audit, _gate], ids=["audit", "gate"])
+@pytest.mark.parametrize("target", ["clean", *ORDINARY_EXAMPLES])
+def test_an_ordinary_run_raises_no_not_decided_warning(
+    run: Callable[..., tuple[int, Doc]], target: str, tmp_path: Path
+) -> None:
+    """The negative control for `KN-NOT-DECIDED`. Its first cut fired on every run: KN-S038 and KN-S039 declined
+    with no recorded reason wherever no API server or etcd was in the input, KN-S036 declined for the registry
+    allowlist nobody configured, and one file of a namespace left the namespace rules undecided. None of those is
+    an unknown about the input: two are absent subjects, one a check the caller did not ask for, one a scope the
+    caller chose. They stay in the scope note, each with its reason."""
+    path = _clean(tmp_path) if target == "clean" else EXAMPLE.parent / target
+    _, doc = run(tmp_path, path)
+    assert _by_rule(doc, NOT_DECIDED_RULE) == [], _by_rule(doc, NOT_DECIDED_RULE)[0]["message"]["text"]
+    (scope,) = _by_rule(doc, NOT_EVALUATED_RULE)
+    assert NO_REASON_RECORDED not in scope["message"]["text"]
+    for rule, why in (
+        ("KN-S038", "no kube-apiserver"),
+        ("KN-S039", "no etcd"),
+        ("KN-S036", "not asked for: no registry allowlist was given"),
+    ):
+        assert why in scope["message"]["text"] and rule in scope["message"]["text"], (rule, why)
+
+
+@pytest.mark.parametrize("run", [_audit, _gate], ids=["audit", "gate"])
+def test_the_examples_admin_network_policy_still_raises_it(run: Callable[..., tuple[int, Doc]], tmp_path: Path) -> None:
+    """The positive control beside it: KN-N014's verdict needs the CNI's semantics, which nobody gave."""
+    _, doc = run(tmp_path, EXAMPLE.parent / "netpol-admin-tiers.yaml")
+    (undecided,) = _by_rule(doc, NOT_DECIDED_RULE)
+    assert "KN-N014" in undecided["message"]["text"] and undecided["level"] == "warning"
+
+
+def test_findings_the_view_withheld_that_fail_the_run_are_one_error(tmp_path: Path) -> None:
+    """`audit --min-severity critical --fail-on high` exits 1 on the high findings it does not show (G455), and the
+    SARIF had no result for them: the check passed on a run the command failed. One result carries the count and
+    the threshold; none when the withheld findings are below the threshold."""
+    rc, doc = _audit(tmp_path, EXAMPLE, "--min-severity", "critical", fail_on="high")
+    assert rc == 1
+    (withheld,) = _by_rule(doc, FINDINGS_WITHHELD_RULE)
+    assert (withheld["level"], withheld["kind"]) == ("error", "fail")
+    props = withheld["properties"]
+    assert props["classification"] == WITHHELD_BY_FILTER and props["failOn"] == "high"
+    assert props["withheld"] == {"high": 2} and "--min-severity" in withheld["message"]["text"]
+    assert withheld["partialFingerprints"]["kubeNoob/v1"]
+    rc, doc = _audit(tmp_path, EXAMPLE, "--min-severity", "high", fail_on="high")
+    assert rc == 1 and _by_rule(doc, FINDINGS_WITHHELD_RULE) == [], "nothing at the threshold was withheld"
+    rc, doc = _audit(tmp_path, EXAMPLE, "--min-severity", "critical", fail_on="critical")
+    assert rc == 0 and _by_rule(doc, FINDINGS_WITHHELD_RULE) == []

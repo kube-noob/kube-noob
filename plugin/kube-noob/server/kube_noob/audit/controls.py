@@ -10,6 +10,7 @@ Source: NIST SP 800-53 Rev. 5 (https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/fina
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -40,14 +41,33 @@ def grouped_reasons(summary: Mapping[str, Any]) -> list[tuple[str, list[str]]]:
     return [(why, sorted(ids)) for why, ids in sorted(by_reason.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
 
 
+#: The opening of a reason for a check the caller did not ask for: an opt-in setting (a registry allowlist) that was
+#: not given. Not an unknown about the input, so `is_out_of_scope` reads it as scope (G520).
+NOT_ASKED_FOR = "not asked for: "
+#: The opening of a reason a rule gives when one file of a namespace was passed and its question is about the
+#: namespace: the rest of it was not asked about (`cprules`, `rules`; `_partial_input` in the CLI).
+PART_OF_A_NAMESPACE = "part of a namespace was passed"
+#: An object a rule needs that is not in the input, in the wordings the rules use besides "no X in the input": a
+#: Service that selects no pod template here, a namespace the bundle defines no ServiceAccount in.
+_ABSENT_HERE = re.compile(r"\bno\b[^;]*? in (?:the|this) input|\Athe bundle defines no ")
+
+
 def is_out_of_scope(why: str) -> bool:
     """Whether a rule's not-evaluated reason is scope rather than an unknown about the input (G520).
 
-    "no <Kind> in the input" (the wording `evidence.py` and `oscal._is_absent_subject` read the same way) and "does
-    not apply on <platform>": nothing here is what the rule judges. Any other reason -- no CNI given, no registry
-    allowlist configured, a reason nobody recorded, an object not audited -- is about something that IS here.
+    By the kind of reason, never by rule id. Scope: the object the rule judges or reads beside it is not in the
+    input ("no <Kind> in the input", "selects no pod template in this input", "the bundle defines no
+    ServiceAccount ..."); the rule does not apply on the platform ("does not apply on ..."); one file of a
+    namespace was passed and the question is about the namespace (`PART_OF_A_NAMESPACE`); an opt-in check was not
+    asked for (`NOT_ASKED_FOR`). Anything else -- a fact about an object that IS here that the caller has not
+    supplied (no CNI given for an AdminNetworkPolicy), an object that could not be read, a reason nobody recorded
+    -- is an unknown about the input. OSCAL keeps its own, narrower reading (`oscal._is_absent_subject`).
     """
-    return (why.startswith("no ") and "in the input" in why) or why.startswith("does not apply on ")
+    return (
+        why.startswith(("does not apply on ", NOT_ASKED_FOR, PART_OF_A_NAMESPACE))
+        or (why.startswith("no ") and "in the input" in why)
+        or bool(_ABSENT_HERE.search(why))
+    )
 
 
 def coverage_line(summary: Mapping[str, Any], top: int = 3) -> str:

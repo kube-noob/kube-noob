@@ -1305,6 +1305,9 @@ UNDETERMINED_RULE = "kube-noob/undetermined"
 EXCEPTION_INVALID_RULE = "kube-noob/exception-invalid"
 #: Its classification: not a finding in the manifests and not a gap in the evidence, a waiver that does not hold.
 WAIVER_INVALID = "waiver-invalid"
+#: Findings `--min-severity` kept out of the view that still fail `--fail-on` (G455): one result says so (G520).
+FINDINGS_WITHHELD_RULE = "kube-noob/findings-withheld"
+WITHHELD_BY_FILTER = "withheld-by-filter"
 #: What tells a coverage result from a finding in SARIF: `properties.classification`, the word the containment
 #: export (G518) uses for the same thing. Not `kind`: SARIF 2.1.0 allows a `level` other than `none` only with
 #: `kind: fail` (3.27.9, 3.27.10), and these were `kind: review` at `note` and `warning`, which a strict validator
@@ -1901,7 +1904,59 @@ def sarif_of_audit(
             for r in rows[:MAX_UNDETERMINED_LOCATIONS]
         ] or _whole_run_locations(inputs)
         _add_undetermined(out["runs"][0], f"audit undetermined: {undetermined}", where)
+    if floor is not None:
+        _add_withheld(out["runs"][0], rep, str(fail_on), floor, _whole_run_locations(inputs))
     return out
+
+
+def _add_withheld(
+    run: dict[str, Any], rep: dict[str, Any], fail_on: str, floor: Severity, locations: list[dict[str, Any]]
+) -> None:
+    """The findings `--min-severity` withheld from this view that still fail `--fail-on`, as one `error` result.
+
+    The exit code counts them (`receipt.audit_exit_code`, G455) and the document had no result for them, so a
+    `--min-severity critical --fail-on high` run exited 1 beside a file a code-scanning check passed (G520). The
+    findings themselves are not here -- the caller asked not to see them -- so the result carries the count per
+    severity and the threshold, and says how to see them.
+    """
+    below = (rep.get("summary") or {}).get("belowMinSeverity") or {}
+    failing = {sev: int(n) for sev, n in below.items() if n and Severity.parse(sev) >= floor}
+    if not failing:
+        return
+    total = sum(failing.values())
+    named = ", ".join(f"{n} {sev}" for sev, n in failing.items())
+    text = (
+        f"{total} finding(s) at {fail_on} or above ({named}) were withheld from this view by --min-severity, and "
+        "this run fails on them: run again without --min-severity to see them"
+    )
+    run["tool"]["driver"].setdefault("rules", []).append(
+        {
+            "id": FINDINGS_WITHHELD_RULE,
+            "name": "FindingsWithheld",
+            "shortDescription": {"text": "Findings withheld from the view fail the run"},
+            "fullDescription": {
+                "text": "--min-severity kept findings out of this view that are at --fail-on or above."
+            },
+            "helpUri": INFO_URI,
+            "defaultConfiguration": {"level": "error"},
+            "properties": {"tags": ["kubernetes", "coverage"]},
+        }
+    )
+    key = "\x1f".join([FINDINGS_WITHHELD_RULE, fail_on, named])
+    run["results"].append(
+        {
+            "ruleId": FINDINGS_WITHHELD_RULE,
+            "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
+            "level": "error",
+            "kind": "fail",
+            "properties": {"classification": WITHHELD_BY_FILTER, "withheld": failing, "failOn": fail_on},
+            "message": {"text": text},
+            **({"locations": locations} if locations else {}),
+            "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
+        }
+    )
+    for inv in run.get("invocations") or []:
+        inv.setdefault("toolExecutionNotifications", []).append({"level": "error", "message": {"text": text}})
 
 
 def _input_uris(rep: dict[str, Any], uri: Any) -> list[str]:

@@ -72,11 +72,12 @@ def test_the_uploaded_file_says_what_the_run_did_not_evaluate() -> None:
     # result is `kind: "fail"` and says what it is in `properties.classification`.
     assert (rows[0]["kind"], rows[0]["properties"]["classification"]) == ("fail", gate.EVIDENCE_GAP)
     # Split by G520 (rt26): the rules with no subject here are this note; the ones that could not decide about what
-    # IS here are their own warning. Together they are every unevaluated rule, once.
+    # IS here would be their own warning. A lone Deployment is an ordinary input with none of the second sort, so
+    # every unevaluated rule is in this note and there is no warning beside it (the muted-alert rule).
     scope = [r for r in unevaluated if is_out_of_scope(str(r.get("why") or ""))]
-    assert rows[0]["message"]["text"].startswith(f"{len(scope)} rules reached no verdict")
-    (undecided,) = [r for r in doc["runs"][0]["results"] if r["ruleId"] == gate.NOT_DECIDED_RULE]
-    assert undecided["message"]["text"].startswith(f"{len(unevaluated) - len(scope)} rules reached no verdict")
+    assert len(scope) == len(unevaluated)
+    assert rows[0]["message"]["text"].startswith(f"{len(unevaluated)} rules reached no verdict")
+    assert [r for r in doc["runs"][0]["results"] if r["ruleId"] == gate.NOT_DECIDED_RULE] == []
     # The findings are untouched: the coverage alert is added beside them, never in place of one. Counted by what a
     # finding is not, an evidence gap, now that both are `kind: "fail"`.
     results = doc["runs"][0]["results"]
