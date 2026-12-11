@@ -1,0 +1,14 @@
+# Every assumption but one: nobody has vouched that this cluster's CNI enforces NetworkPolicy, so an egress policy
+# --fix writes can make a network path undetermined and never closed.
+apiVersion: kube-noob.dev/v1alpha1
+kind: ContainmentProfile
+spec:
+  acceptedAssumptions:
+    - admission-mutation-preserves-containment
+    - admission-sets-restricted-defaults
+    - cluster-dns-is-not-a-relay
+    - devices-do-not-reach-the-node
+    - mounted-secrets-hold-no-api-credentials
+    - rbac-input-complete
+    - websocket-upgrade-needs-create
+    - workload-input-complete

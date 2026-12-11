@@ -1,0 +1,21 @@
+{
+  "Records": [
+    {
+      "eventVersion": "1.08",
+      "userIdentity": {
+        "type": "WebIdentityUser",
+        "principalId": "arn:aws:iam::123456789012:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/0A1B2C3D4E5F60718293A4B5C6D7E8F9:sts.amazonaws.com:system:serviceaccount:shop:default",
+        "userName": "system:serviceaccount:shop:default",
+        "identityProvider": "arn:aws:iam::123456789012:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/0A1B2C3D4E5F60718293A4B5C6D7E8F9"
+      },
+      "eventTime": "2026-12-08T11:20:00Z",
+      "eventSource": "sts.amazonaws.com",
+      "eventName": "AssumeRoleWithWebIdentity",
+      "sourceIPAddress": "203.0.113.7",
+      "requestParameters": {
+        "roleArn": "arn:aws:iam::123456789012:role/payments-s3",
+        "roleSessionName": "botocore-session-1"
+      }
+    }
+  ]
+}

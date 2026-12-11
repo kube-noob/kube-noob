@@ -34,6 +34,7 @@ EXPECTED = {
     "mech-net-network-policy": {"mechanism/networkpolicy/complete": 0, "mechanism/networkpolicy/broken": 1},
     "mech-sec-rbac-and-serviceaccounts": {"mechanism/rbac/complete": 0, "mechanism/rbac/broken": 1},
     "mech-sec-one-pod-is-a-foothold": {"mechanism/foothold/complete": 0, "mechanism/foothold/broken": 1},
+    "mech-sec-a-pod-steps-up": {"mechanism/stepup/complete": 0, "mechanism/stepup/broken": 1},
 }
 
 

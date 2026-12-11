@@ -68,6 +68,23 @@ WALKS = {
 #: A hop the walk stopped before. `learn mechanism` prints no mark for one -- it prints the sentence the scene
 #: shows under the path -- so this is the one state the video names itself, and it is never `holds`.
 NOT_WALKED = ("not-walked", "not walked")
+#: The containment video (G511): `kube-noob posture contain` on the bundles in this directory, each run from
+#: inside its own bundle so that the command on screen is the command that ran. tests/fixtures/containment/README.md
+#: says what each one is for.
+CONTAIN = "tests/fixtures/containment"
+CONTAIN_ARGS = ("posture", "contain", "-f", "manifests.yaml", "--profile", "profile.yaml")
+#: What the runtime bundle's evidence needs beside the directory: the cluster the CloudTrail exchange names, and when
+#: its manifests were collected (the log's events before then are already in them).
+CONTAIN_EVIDENCE = (
+    "--evidence",
+    "evidence",
+    "--cloud-cluster",
+    "oidc.eks.eu-west-1.amazonaws.com/id/0A1B2C3D4E5F60718293A4B5C6D7E8F9",
+    "--collected-at",
+    "2026-12-08T10:00:00Z",
+)
+#: The four kinds of evidence the runtime scene says took the verdict away, as the report words each reason.
+CONTAIN_TAKEN = ("running:jane ran a command in it", "running:its token was used from", "running:falco rule", "cloud:")
 PLATFORM, VERSION = "openshift", "4.22"
 PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)(?::(words))?\}")
 RECORDING = re.compile(r"^@([a-z]+:[a-z]+)$")
@@ -247,6 +264,46 @@ def _change(c: dict[str, Any]) -> str:
     )
 
 
+def _contain_run(where: Path, *extra: str) -> tuple[list[str], dict[str, Any]]:
+    """`kube-noob posture contain` in ``where``, as text and as JSON: the lines it printed and the report.
+
+    Both runs must exit with the code the report names, and with one of the three answers the command has (0
+    contained, 1 a path out proven, 5 undetermined); anything else is a crash, not a verdict, and the video would be
+    drawn over it.
+    """
+    args = [*CONTAIN_ARGS, *extra]
+    runs = [
+        subprocess.run(
+            [sys.executable, "-m", "kube_noob", *args, *fmt],
+            cwd=where,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+            env={**os.environ, "KUBE_NOOB_LEARNING_ENABLED": "false"},
+        )
+        for fmt in ([], ["--format", "json"])
+    ]
+    as_text, as_json = runs
+    if as_json.returncode not in (0, 1, 5) or as_text.returncode != as_json.returncode or not as_json.stdout.strip():
+        raise FactError(
+            f"`kube-noob {' '.join(args)}` in {where} failed ({as_text.returncode}, {as_json.returncode}): "
+            f"{(as_json.stderr or as_text.stderr).strip()[:300]}"
+        )
+    report = json.loads(as_json.stdout)
+    if report["exitCode"] != as_json.returncode:
+        raise FactError(f"`kube-noob {' '.join(args)}` says exit {report['exitCode']} and exits {as_json.returncode}")
+    return as_text.stdout.splitlines(), report
+
+
+def _kept(lines: list[str], keep: Callable[[str], bool]) -> list[str]:
+    """The lines of a run a scene shows, in the order the command printed them, and a last line saying how many it
+    left out (a recording that is cut says so on screen, as @cli:audit does)."""
+    shown = [ln for ln in lines if ln.strip() and keep(ln)]
+    dropped = sum(1 for ln in lines if ln.strip()) - len(shown)
+    return shown + ([f"… {dropped} line(s) left out"] if dropped else [])
+
+
 class Facts:
     """The facts, each group computed the first time one of its names is asked for."""
 
@@ -267,6 +324,7 @@ class Facts:
             "tool": self._audit,
             "scan": self._scan,
             "walk": self._walk,
+            "contain": self._contain,
         }
         self._walks: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
@@ -525,6 +583,177 @@ class Facts:
         self._recordings["walk:bundle"] = [f"# {WALKS['complete']}/"] + [
             f"{d.get('kind')!s:<{width}}  {d['metadata'].get('namespace')}/{d['metadata']['name']}" for d in docs
         ]
+
+    def _contain(self) -> None:
+        """`posture contain` on the bundles the containment video shows, through the command itself.
+
+        Nothing here is typed: every verdict, exit code and count is what the command returned on that bundle, and
+        every terminal line is a line it printed -- but for the step-up scene's ledger, which is the report's own
+        `ledger.cut` (one line per field to change, as `--format json` lists it). The group refuses to render rather
+        than mislead: each scene's caption tells one story (paths out proven through the pod, its node and its token;
+        a contained pod made undetermined by the pod it may call; a contained pod made undetermined by what happened
+        while it ran; a fix that closes some paths, leaves some open and only makes others undetermined), and if the
+        command stops telling it, the caption would sit over a different one.
+        """
+        import shutil
+        import tempfile
+
+        root = PRODUCT / CONTAIN
+        for name in ("stepup", "lateral", "runtime"):
+            if not (root / name / "manifests.yaml").is_file():
+                where = os.environ.get("KN_PRODUCT_ROOT", "")
+                raise FactError(f"{root / name}/manifests.yaml not found (KN_PRODUCT_ROOT={where!r})")
+        command = f"$ kube-noob {' '.join(CONTAIN_ARGS)}"
+        not_assumptions = "accepted assumptions: "
+
+        # -- the step-up: privileged, the host's process namespace, escalation allowed, and a role that escalates
+        text, rep = _contain_run(root / "stepup")
+        (w,) = rep["workloads"]
+        objectives = w["objectives"]
+        if (
+            rep["exitCode"] != 1
+            or w["verdict"] != "not-contained"
+            or any(objectives.get(rc) != "not-contained" for rc in ("RC-1", "RC-3", "RC-7"))
+        ):
+            raise FactError(
+                f"{CONTAIN}/stepup no longer proves a step-up in the pod, through its token and to its node"
+            )
+        fields: dict[str, int] = {}
+        for cut in w["ledger"]["cut"]:
+            fields[cut["field"]] = fields.get(cut["field"], 0) + 1
+            if cut["closes"] != sum(c["field"] == cut["field"] for c in w["ledger"]["cut"]):
+                raise FactError(f"{CONTAIN}/stepup: the ledger's count for {cut['field']!r} is not its own lines")
+        self._recordings["contain:pod"] = self._contain_pod(root / "stepup" / "manifests.yaml")
+        self._recordings["contain:stepup"] = [
+            f"# {CONTAIN}/stepup/",
+            command,
+            *[ln for ln in text if ln.startswith(("containment:", "workloads:", "'"))],
+            "# the ledger: one line per field to change (--format json)",
+            *[f"  {n} path(s) out: change {field}" for field, n in fields.items()],
+            f"$ echo $?  -> {rep['exitCode']}",
+        ]
+        self._values.update(
+            {
+                "contain.stepup_exit": rep["exitCode"],
+                "contain.stepup_paths": len(w["ledger"]["cut"]),
+                "contain.stepup_fields": len(fields),
+            }
+        )
+
+        # -- lateral movement: web is contained on its own, and may call db, which is not
+        text, rep = _contain_run(root / "lateral")
+        by = {x["workload"]: x for x in rep["workloads"]}
+        web, db = by.get("Deployment/shop/web"), by.get("Deployment/shop/db")
+        if (
+            rep["exitCode"] != 1
+            or not web
+            or not db
+            or db["verdict"] != "not-contained"
+            or web["verdict"] != "undetermined"
+            or [rc for rc, state in web["objectives"].items() if state != "contained"] != ["RC-4"]
+            or not any(a.endswith("Deployment/shop/db") for a in web["ledger"]["accept"])
+        ):
+            raise FactError(
+                f"{CONTAIN}/lateral: web is no longer undetermined only because it may call db, which is not contained"
+            )
+        self._recordings["contain:lateral"] = [
+            f"# {CONTAIN}/lateral/",
+            command,
+            *_kept(text, lambda ln: not ln.startswith(not_assumptions)),
+            f"$ echo $?  -> {rep['exitCode']}",
+        ]
+        self._values.update({"contain.lateral_exit": rep["exitCode"]})
+
+        # -- runtime evidence: the same contained pod, and what happened while it ran
+        clean, before = _contain_run(root / "runtime")
+        text, rep = _contain_run(root / "runtime", *CONTAIN_EVIDENCE)
+        (w,) = rep["workloads"]
+        taken = [r for r in w["reasons"] if any(t in r for t in CONTAIN_TAKEN)]
+        files = rep["evidence"]["files"]
+        if before["exitCode"] != 0 or before["verdict"] != "contained":
+            raise FactError(f"{CONTAIN}/runtime is not contained on its own, so no evidence would take anything away")
+        if (
+            rep["exitCode"] != 5
+            or w["verdict"] != "undetermined"
+            or len(taken) != len(CONTAIN_TAKEN)
+            or not all(any(t in r for r in taken) for t in CONTAIN_TAKEN)
+            or rep["evidence"]["unrecognised"]
+            or sorted(f["kind"] for f in files) != ["audit-log", "audit-policy", "cloud-events", "sensor-events"]
+        ):
+            raise FactError(
+                f"{CONTAIN}/runtime/evidence no longer takes the verdict away by an exec, a token used elsewhere, a "
+                "Falco alert and a CloudTrail exchange, each file read by its own reader"
+            )
+        evidence_cmd = f"{command} {' '.join(CONTAIN_EVIDENCE)}"
+        self._recordings["contain:evidence"] = [
+            f"# {CONTAIN}/runtime/",
+            command,
+            *[ln for ln in clean if ln.startswith("containment:")],
+            evidence_cmd,
+            *_kept(text, lambda ln: ln.startswith(("containment:", "evidence:", "  read:"))),
+        ]
+        self._recordings["contain:taken"] = [
+            "# the same run, further down",
+            *_kept(text, lambda ln: ln.startswith(("audit log:", "'", "  not determined:"))),
+            f"$ echo $?  -> {rep['exitCode']}",
+        ]
+        self._values.update(
+            {
+                "contain.runtime_clean_exit": before["exitCode"],
+                "contain.runtime_exit": rep["exitCode"],
+                "contain.evidence_files": len(files),
+                "contain.taken": len(taken),
+            }
+        )
+
+        # -- --fix: written to a file beside a copy of the step-up bundle, and read again with the same profile
+        runs = []
+        for _ in range(2):  # text and JSON each write their own file; neither may overwrite
+            with tempfile.TemporaryDirectory(prefix="kn-contain-fix-") as tmp:
+                for name in ("manifests.yaml", "profile.yaml"):
+                    shutil.copyfile(root / "stepup" / name, Path(tmp) / name)
+                runs.append(_contain_run(Path(tmp), "--fix", "fixed.yaml"))
+        (text, _), (_, rep) = runs
+        fix = rep.get("remediation") or {}
+        (w,) = fix.get("workloads") or [{}]
+        if not (w.get("closed") and w.get("stillOpen") and w.get("nowUndetermined")):
+            raise FactError(
+                f"`--fix` on {CONTAIN}/stepup no longer closes some paths, leaves some open and only makes others "
+                "undetermined"
+            )
+        start = next(i for i, ln in enumerate(text) if ln.startswith("fix: "))
+        self._recordings["contain:fix"] = [
+            f"# a copy of {CONTAIN}/stepup/",
+            f"{command} --fix fixed.yaml",
+            *_kept(text[start:], lambda ln: not ln.startswith("  needs a person:")),
+            f"$ echo $?  -> {rep['exitCode']}",
+        ]
+        self._values.update(
+            {
+                "contain.fix_exit": rep["exitCode"],
+                "contain.fix_closed": len(w["closed"]),
+                "contain.fix_open": len(w["stillOpen"]),
+                "contain.fix_undetermined": len(w["nowUndetermined"]),
+            }
+        )
+
+    @staticmethod
+    def _contain_pod(path: Path) -> list[str]:
+        """The step-up bundle's own lines that make the step-up: each object that carries one, and its lines."""
+        import yaml
+
+        keys = ("hostPID:", "privileged:", "allowPrivilegeEscalation:", "resources:", "verbs:")
+        out = [f"# {CONTAIN}/stepup/manifests.yaml"]
+        text = path.read_text(encoding="utf-8")
+        docs = [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
+        for doc, chunk in zip(docs, [c for c in re.split(r"(?m)^---\n", text) if "kind:" in c], strict=True):
+            lines = [ln.strip() for ln in chunk.splitlines() if ln.strip().startswith(keys)]
+            if lines:
+                out.append(f"{doc['kind']} {doc['metadata'].get('namespace')}/{doc['metadata']['name']}")
+                out += [f"  {ln}" for ln in lines]
+        if not any("privileged: true" in ln for ln in out) or not any("escalate" in ln for ln in out):
+            raise FactError(f"{path} no longer holds the privileged container and the escalating role it is shown for")
+        return out
 
     def _protocol(self) -> None:
         text = _cli("demo", "protocol")

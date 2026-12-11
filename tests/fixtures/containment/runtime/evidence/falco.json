@@ -1,0 +1,1 @@
+{"output": "Critical Terminal shell in container", "priority": "Critical", "rule": "Terminal shell in container", "source": "syscall", "time": "2026-12-08T11:00:01.000000000Z", "hostname": "falco-n1", "output_fields": {"k8s.ns.name": "shop", "k8s.pod.name": "web", "container.id": "abc123", "proc.cmdline": "sh"}}
