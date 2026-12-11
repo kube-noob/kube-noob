@@ -620,6 +620,8 @@ def _runtime_controls() -> list[Control]:
                 "a request allowed under a binding the input does not hold, which refutes rbac-input-complete",
                 "a pod's token used from an address that is neither the pod's nor its node's (Pods exported with "
                 "their status)",
+                "a pod's token whose use could not be compared (no exported status, a log behind a load balancer, an "
+                "earlier pod's token): undetermined, and the pod is named",
                 "a pod admitted with a Pod Security violation or exemption, or past an audit-only "
                 "ValidatingAdmissionPolicy",
                 "an empty log, a line that cannot be read, or a log that ends before collection: undetermined",
@@ -654,6 +656,8 @@ def _runtime_controls() -> list[Control]:
             ("runtime-evidence",),
             (
                 "Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod",
+                "stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud "
+                "metadata, remote copy tools) read by their name at any priority; any other quiet rule is named",
                 "a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL "
                 "logs) to the metadata endpoint, the internet or a kubelet",
                 "a kube-noob tripwire alert, read back to the workload and the assumption it refutes",
@@ -679,6 +683,43 @@ def _runtime_controls() -> list[Control]:
             "kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod",
             ("T1078.004",),
             evidence=("--cloud-events",),
+        ),
+        Control(
+            "RUN-SEQUENCE",
+            "runtime-evidence",
+            "Steps that look like one intrusion",
+            "Did one pod's identity enter, look around, take its token elsewhere, escalate and reach a cloud role?",
+            ("runtime", "lateral-movement", "privilege-escalation", "credential-theft", "cloud-role-abuse"),
+            ("runtime-evidence",),
+            (
+                "per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may "
+                "do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod "
+                "created in any namespace, another pod entered), a cloud role taken",
+                "steps are joined only by the pod's UID, or its name and account, never by time alone; a step two "
+                "pods could have made is listed as unlinked",
+                "two or more kinds of step on one pod are one sequence, and its workload is undetermined",
+            ),
+            "kube-noob posture contain -f k8s/ --audit-log audit.log --sensor-events falco.json",
+            ("T1609", "T1550.001", "T1098.006"),
+            evidence=("--audit-log", "--sensor-events", "--cloud-events"),
+        ),
+        Control(
+            "RUN-EVIDENCE",
+            "runtime-evidence",
+            "A directory of evidence",
+            "Was every file in the evidence read by the reader that reads it?",
+            ("runtime",),
+            ("runtime-evidence",),
+            (
+                "each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read "
+                "whole, every member",
+                "a file no reader reads, an empty one, a link not followed or a file that changed while it was read: "
+                "undetermined, named",
+                "each file's kind, size and SHA-256 in the report, and the kinds not supplied",
+            ),
+            "kube-noob posture contain -f k8s/ --evidence collected/",
+            (),
+            evidence=("--evidence",),
         ),
         Control(
             "RUN-TRIPWIRE",
