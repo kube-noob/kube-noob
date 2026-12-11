@@ -733,6 +733,15 @@ class ContainmentIn(_In):
         "Each time a reviewed workload's ServiceAccount exchanged its token for an AWS role (IRSA, ROSA with STS, EKS "
         "Pod Identity) puts that role on its RC-8. Needs cloud_cluster; a trail with no exchange improves nothing.",
     )
+    fix: bool = Field(
+        False,
+        description="Also return the manifests with kube-noob fix's deterministic changes and containment's own cuts "
+        "applied (fixedManifests), re-read with the same profile (remediation: per workload, the proven paths the "
+        "re-read no longer finds, those still open, those only made undetermined). Nothing is applied to a cluster.",
+    )
+    fix_platform: Literal["kubernetes", "openshift", "rosa-classic", "rosa-hcp"] = Field(
+        "kubernetes", description="The platform the fixes are for. Only with fix."
+    )
     cloud_cluster: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(
         default_factory=list,
         max_length=8,
@@ -2167,6 +2176,12 @@ class Toolkit:
         out = assess.assess_text(
             p.manifests, prof, log=log, sensors=sensed, cloud=clouded, clusters=tuple(p.cloud_cluster)
         )
+        if p.fix_platform != "kubernetes" and not p.fix:
+            raise ConfigError("fix_platform says what fix writes fixes for; set fix too")
+        if p.fix:
+            from kube_noob.containment import remedy
+
+            out["fixedManifests"], out["remediation"] = remedy.remediate(p.manifests, prof, platform=p.fix_platform)
         self._observe([f"contain:{out['verdict']}"])
         return out
 

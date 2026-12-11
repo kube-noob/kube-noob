@@ -544,6 +544,37 @@ def _cloud(clouded: object) -> tuple[str, bool]:
     )
 
 
+def _remedy(section: object) -> str:
+    """What `--fix` closed, on the fixed manifests re-read (G505). Never a verdict of its own: the page's verdict is
+    the given manifests'."""
+    if section is None:
+        return ""
+    if not isinstance(section, dict) or not isinstance(section.get("workloads"), list):
+        return (
+            '<section class="runtime"><h2>The fix, re-read</h2><p class="unreadable">The remediation section of this '
+            "report is unreadable; read the JSON report.</p></section>"
+        )
+    after = _dict(section.get("after"))
+    rows = "".join(
+        f"<li><b>{_t(w.get('workload'), 200)}</b>: {_t(w.get('before'), 20)} to {_t(w.get('after'), 30)}; "
+        f"{len(_items(w.get('closed')) or [])} closed, {len(_items(w.get('stillOpen')) or [])} still open, "
+        f"{len(_items(w.get('nowUndetermined')) or [])} now undetermined, "
+        f"{len(_items(w.get('newlyOpen')) or [])} newly open, {len(_items(w.get('notShown')) or [])} not shown</li>"
+        if isinstance(w, dict)
+        else '<li class="unreadable">an unreadable entry</li>'
+        for w in section["workloads"]
+    )
+    manual = _items(section.get("manual")) or []
+    asks = f"<h3>Needs a person</h3><ul>{_list(manual, 400)}</ul>" if manual else ""
+    return (
+        '<section class="runtime"><h2>The fix, re-read</h2>'
+        f'<p class="lead">The fixed manifests read {_t(after.get("verdict"), 20)}. They were written to a file and '
+        "nothing was applied to a cluster.</p>"
+        f"<ul>{rows}</ul>{asks}"
+        f'<p class="caveat">{_t(section.get("note"), 400)}.</p></section>'
+    )
+
+
 def _profile(prof: object) -> str:
     if not isinstance(prof, dict):
         return '<p class="unreadable">The profile this verdict rests on is unreadable; read the JSON report.</p>'
@@ -640,7 +671,7 @@ def render_html(report: dict[str, Any]) -> str:
         f"<main>{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
-        f"{ran_html}{sensed_html}{cloud_html}"
+        f"{ran_html}{sensed_html}{cloud_html}{_remedy(report.get('remediation'))}"
         f'<section class="profile"><h2>What this verdict rests on</h2>{_profile(report.get("profile"))}'
         '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
         f"Input digest <code>{_t(report.get('inputDigest'), 80)}</code>, report schema "

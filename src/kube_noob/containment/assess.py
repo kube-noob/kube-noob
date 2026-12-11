@@ -138,6 +138,7 @@ def assess_documents(
     sensors: SensorLog | None = None,
     cloud: CloudLog | None = None,
     clusters: tuple[str, ...] = (),
+    keep_edges: bool = False,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away."""
@@ -235,6 +236,9 @@ def assess_documents(
                 "reasons": body["reasons"][:LEDGER_CAP],
                 "contradictions": body["contradictions"],
                 "ledger": _ledger(edges, prof.closes),
+                # Every edge, for a caller that must read each path's own state (remedy.compare): the ledger lists
+                # what to do, and a path resting on an unaccepted assumption carries no path in it (G505 rt16 F1).
+                **({"edges": edges} if keep_edges else {}),
             }
         )
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
@@ -458,6 +462,7 @@ def assess_text(
     sensors: SensorLog | None = None,
     cloud: CloudLog | None = None,
     clusters: tuple[str, ...] = (),
+    keep_edges: bool = False,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -466,7 +471,14 @@ def assess_text(
     ap.refuse_if_no_objects(docs)
     digest = hashlib.sha256(text.encode()).hexdigest()
     return assess_documents(
-        [d.data for d in docs], prof, input_digest=digest, log=log, sensors=sensors, cloud=cloud, clusters=clusters
+        [d.data for d in docs],
+        prof,
+        input_digest=digest,
+        log=log,
+        sensors=sensors,
+        cloud=cloud,
+        clusters=clusters,
+        keep_edges=keep_edges,
     )
 
 
