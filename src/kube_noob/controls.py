@@ -255,10 +255,10 @@ NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
 }
 
 
-def nist_of(control: str) -> dict[str, list[dict[str, str]]] | None:
+def nist_of(control: str) -> dict[str, Any] | None:
     """The NIST references of one catalogue control from :data:`NIST`, or None when the table maps it to none:
-    ``{"800-53": [{id, title, why}], "800-190": [{section, title}]}``. None, never empty lists: an empty list
-    would read as "checked, and it maps to nothing"."""
+    ``{"800-53": [{id, title, why}], "800-190": [{section, title}], "checked": {framework: day or None}}``.
+    None, never empty lists: an empty list would read as "checked, and it maps to nothing"."""
     row = NIST.get(control)
     if row is None:
         return None
@@ -266,6 +266,9 @@ def nist_of(control: str) -> dict[str, list[dict[str, str]]] | None:
     return {
         "800-53": [{"id": cid, "title": NIST_800_53[cid], "why": why} for cid, why in found],
         "800-190": [{"section": s, "title": SP800_190[s]} for s in sections],
+        # Per control, so a reader of one entry sees it without the catalogue's `nist` list: the day each
+        # framework's ids were checked against its publisher, or null for one nobody checked (rt24 L1).
+        "checked": {framework: src["checked"] for framework, src in NIST_SOURCES.items()},
     }
 
 
@@ -408,7 +411,7 @@ class Control:
         return out
 
 
-def _nist_of_rules(rules: tuple[str, ...]) -> dict[str, list[dict[str, str]]] | None:
+def _nist_of_rules(rules: tuple[str, ...]) -> dict[str, Any] | None:
     """The 800-53 controls the audit's own table (`audit.controls.RULE_CONTROLS`) maps a control's rules to: read,
     never written again here. None for a control none of whose checks is an audit rule (the image checks)."""
     from kube_noob.audit.controls import RULE_CONTROLS, TITLES
@@ -1101,8 +1104,11 @@ def render_text(cat: dict[str, Any]) -> str:
                 lines.append(f"  {'':<17} ATT&CK: {', '.join(t['id'] for t in c['attack'])}")
             for framework, key in (("800-53", "id"), ("800-190", "section")):
                 refs = (c.get("nist") or {}).get(framework) or []
+                # A framework whose ids nobody compared with the publication says so on its own line (rt24 L1).
+                checked = ((c.get("nist") or {}).get("checked") or {framework: True}).get(framework)
+                mark = "" if checked else " (unverified)"
                 if refs:
-                    lines.append(f"  {'':<17} NIST SP {framework}: {', '.join(r[key] for r in refs)}")
+                    lines.append(f"  {'':<17} NIST SP {framework}{mark}: {', '.join(r[key] for r in refs)}")
             lines.append(f"  {'':<17} run: {c['command']}")
     lines += ["", "An absence is never a pass, and evidence can only take a verdict away."]
     return "\n".join(lines) + "\n"

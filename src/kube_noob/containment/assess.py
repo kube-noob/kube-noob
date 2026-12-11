@@ -282,11 +282,15 @@ def assess_documents(
                 "verdict": v.state,
                 "objectives": dict(sorted(objectives.items())),
                 "reasons": body["reasons"][:LEDGER_CAP],
+                # How many reasons the cap above left out: a reader of this list must be able to tell an objective
+                # with no reason from one whose reasons were cut (G518 rt24 H1). Absent when none were.
+                **({"reasonsWithheld": len(body["reasons"]) - LEDGER_CAP} if len(body["reasons"]) > LEDGER_CAP else {}),
                 "contradictions": body["contradictions"],
                 "ledger": _ledger(edges, prof.closes),
                 # Every edge, for a caller that must read each path's own state (remedy.compare): the ledger lists
                 # what to do, and a path resting on an unaccepted assumption carries no path in it (G505 rt16 F1).
-                **({"edges": edges} if keep_edges else {}),
+                # With them every reason, uncapped: the SARIF and OSCAL exports give each objective its own.
+                **({"edges": edges, "everyReason": body["reasons"]} if keep_edges else {}),
             }
         )
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}

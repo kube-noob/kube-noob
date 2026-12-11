@@ -2054,8 +2054,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="output format. `sarif` (SARIF 2.1.0) is for `audit` and `posture contain` only: it is a format for "
         "findings, and a command with none to put in it refuses rather than print something else under that name "
-        "(`posture contain` writes one result per workload objective that is not contained, an undetermined one "
-        "included). `mermaid` is for "
+        "(`posture contain` writes one error result per workload objective that is not contained, an undetermined "
+        "one included). `mermaid` is for "
         "`posture reach` only, for the same reason: it draws a graph. `html` is for `learn mechanism` and "
         "`posture contain` only: one self-contained page (the walk hop by hop, or the containment verdict)",
     )
@@ -3099,8 +3099,9 @@ def build_parser() -> argparse.ArgumentParser:
         "(`posture controls` lists the mapping) -- not-satisfied on a proven path out, satisfied only when every "
         "mapped workload objective is contained and nothing about the report is undetermined. A control with an "
         "undetermined objective is named under exclude-controls and never reported satisfied. Every uuid is a v5 "
-        "uuid over the report. The exit code is unchanged. `--format sarif` writes SARIF 2.1.0 instead: one result "
-        "per workload objective that is not contained",
+        "uuid over the report, and with --collected-at every timestamp is that time (else the wall clock; the "
+        "`clock` property says which). The exit code is unchanged. `--format sarif` writes SARIF 2.1.0 instead: one "
+        "result per workload objective that is not contained, an undetermined one included, each an error",
     )
     pct.add_argument(
         "--oscal-import-ap",
@@ -5347,28 +5348,39 @@ def _is_an_input(target: Path, inputs: list[str]) -> bool:
 
 def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
     """Workload (`Kind/namespace/name`) -> the file it was read from, the line its document starts on and the
-    document's index in that file, for a SARIF location. Only what is known: a file named with -f (not standard
-    input, which is read once, and not a directory, whose lines are lines of no one file), and a name the input
-    holds once -- two objects of one name are two workloads, and a line for either would be a guess."""
+    document's index in that file, for a SARIF location.
+
+    Only what is known. Every document the verdict read is counted, the files inside a directory given with -f
+    included, and a name the input holds more than once gets NO location: two objects of one name are two
+    workloads, and a file for either would be a guess -- counting only the named files anchored a privileged
+    Deployment in a directory at line 1 of another file that held its name (rt24 H3). Standard input is read once
+    and has no path, so with it in the input nothing is located at all."""
     from kube_noob import attack_paths as ap
     from kube_noob.yamlio import load_documents
 
+    if "-" in files:
+        return {}
     seen: dict[str, int] = {}
     places: dict[str, dict[str, Any]] = {}
     for f in files:
-        if f == "-" or not Path(f).is_file():
-            continue
-        # The same text the verdict was just reached from, so it parses; a file that changed since is an error.
-        for d in load_documents(_read(f)):
-            if not isinstance(d.data, dict):
-                continue
-            ref = ap._ref(d.data)
-            seen[ref] = seen.get(ref, 0) + 1
-            places[ref] = {"uri": f, "line": d.start_line, "document": d.index}
+        if Path(f).is_dir():
+            texts = [(str(Path(f) / rel), text) for rel, text in _dir_yaml(Path(f))[0]]
+        else:
+            texts = [(f, _read(f))]
+        for path, text in texts:
+            # The same text the verdict was just reached from, so it parses; a file that changed since is an error.
+            for d in load_documents(text):
+                if not isinstance(d.data, dict):
+                    continue
+                ref = ap._ref(d.data)
+                seen[ref] = seen.get(ref, 0) + 1
+                places[ref] = {"uri": path, "line": d.start_line, "document": d.index}
     return {ref: at for ref, at in places.items() if seen[ref] == 1}
 
 
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
+    import hashlib
+
     from kube_noob import attack_paths as ap
     from kube_noob.containment import assess, profile, runtime
 
@@ -5438,10 +5450,14 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             [*(["--audit-policy " + a.audit_policy] if a.audit_policy else []), *(f.shown for f in ev_policy)]
         )
         raise ConfigError(f"more than one audit policy ({names}): name the one that wrote the log, and remove the rest")
-    if a.collected_at and not (a.audit_log or ev_audit or a.canary):
+    if a.collected_at and not (a.audit_log or ev_audit or a.canary or a.oscal):
         raise ConfigError(
-            "--collected-at says when the manifests were collected, for --audit-log or --canary to count from"
+            "--collected-at says when the manifests were collected, for --audit-log or --canary to count from, or "
+            "for --oscal to date its document by"
         )
+    # Parsed here, before anything is read: a time --oscal dates its document by is refused as a usage error.
+    collected_when = runtime.parse_time(a.collected_at) if a.collected_at else None
+    policy_digest = ""
     if a.audit_policy and not (a.audit_log or ev_audit):
         raise ConfigError("--audit-policy says what wrote --audit-log; give the log too")
     if ev_policy and not (a.audit_log or ev_audit):
@@ -5463,6 +5479,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             from kube_noob.containment import auditpolicy
 
             policy_text = _read(a.audit_policy) if a.audit_policy else evidence.text(ev_policy[0])
+            policy_digest = hashlib.sha256(policy_text.encode("utf-8", "replace")).hexdigest()
             log.blind = auditpolicy.blind(auditpolicy.load(policy_text))
     sensed = None
     if a.sensor_events or ev_sensor:
@@ -5557,16 +5574,28 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             Path(a.fix).write_text(fixed, encoding="utf-8")
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
+    if exported:
+        # What the caller said about this run and no digest in the report covers: part of the run's identity, so
+        # two runs that could reach different verdicts never share an id (rt24 M1).
+        report["run"] = {
+            "collectedAt": a.collected_at or "",
+            "cloudClusters": sorted(a.cloud_cluster),
+            "canary": a.canary or "",
+            "imageDigests": sorted({d for img in images for d in img.digests}),
+            "auditPolicySha256": policy_digest,
+            "evidenceIgnore": sorted(a.evidence_ignore),
+        }
     if a.oscal:
         from kube_noob.containment import export
 
-        _emit(export.assessment_results(report, import_ap=a.oscal_import_ap), "json" if a.format == "text" else fmt)
+        doc = export.assessment_results(report, import_ap=a.oscal_import_ap, collected_at=collected_when)
+        _emit(doc, "json" if a.format == "text" else fmt)
     elif a.format == "sarif":
         from kube_noob.containment import export
 
         named = ["stdin" if f == "-" else f for f in a.file]
-        doc = export.sarif(report, where=_workload_places(a.file), files=named)
-        _write_document(json_document(doc, indent=2) + "\n")  # ASCII, escaped
+        sarif_doc = export.sarif(report, where=_workload_places(a.file), files=named)
+        _write_document(json_document(sarif_doc, indent=2) + "\n")  # ASCII, escaped
     elif a.format == "text":
         for line in assess.render_text(report):
             _tprint(line)

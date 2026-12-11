@@ -1295,9 +1295,9 @@ kube-noob --format json posture contain -f k8s/ -f rbac-export.yaml --profile co
 ```
 
 **For an authorization package.** `--format sarif` writes the verdict as SARIF 2.1.0 (a result per workload
-objective that is not contained; an undetermined one is a `warning` result, never an absence) and `--oscal` as an
+objective that is not contained; an undetermined one is an `error` result marked `evidence-gap`, never an absence) and `--oscal` as an
 OSCAL assessment-results document with the NIST SP 800-53 Rev. 5 controls each objective gives evidence about
-(never `satisfied` while a mapped objective is undetermined). The mapping is in
+(nothing is `satisfied` while anything in the report is undetermined). The mapping is in
 [runtime-security.md](runtime-security.md#the-controls-catalogue).
 
 ```bash

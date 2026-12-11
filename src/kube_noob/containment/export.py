@@ -9,8 +9,9 @@ What survives the export, because a list of results says "nothing found" only by
 
 - a workload objective that is ``not-contained`` is an ``error`` result (``kind: fail``) naming each path that holds;
 - one that is anything else but ``contained`` -- ``undetermined``, ``contradicted``, ``not evaluated``, or a word this
-  module does not know -- is a ``warning`` result with ``kind: review``, as the audit's SARIF writes a file it did not
-  read, and ``properties.state`` says which. It is never dropped and never a pass;
+  module does not know -- is an ``error`` result too, whose message starts "Undetermined:", whose
+  ``properties.state`` says which and whose ``properties.classification`` is ``evidence-gap``. It is never dropped,
+  never a pass, and never a level a code-scanning check stays green on;
 - a reason the REPORT is undetermined that belongs to no workload (an object refused, an evidence file nobody read,
   no workload at all) is a result too, under :data:`UNDETERMINED_RULE`;
 - ``contained`` writes no result, and the run's invocation carries every workload's verdict, the report's verdict,
@@ -20,7 +21,8 @@ What survives the export, because a list of results says "nothing found" only by
 In OSCAL every row is an observation whose ``state`` property is the report's own word. A finding is per NIST SP
 800-53 control, because a finding may target only a control's objective: ``not-satisfied`` when a mapped objective
 has a proven path out on any workload, ``satisfied`` only when every mapped row is contained and nothing about the
-report is undetermined, and otherwise NO finding -- the control is named under ``exclude-controls`` and in a
+report is undetermined (its verdict, any workload's, any row, any report-level gap), and otherwise NO finding:
+the control is named under ``exclude-controls`` and in a
 ``control-not-determined`` property, which is `kube_noob.oscal`'s rule for evidence that was not gathered (G335).
 
 Three things an assessor asks of either document, and where each is (G518):
@@ -32,8 +34,8 @@ Three things an assessor asks of either document, and where each is (G518):
   assumptions and the release, so the same inputs give the same id and nothing in SARIF is a clock or a random
   number (OSCAL's schema requires one timestamp; every uuid in it is derived from content);
 - *deficiency or gap*: ``classification`` is ``deficiency`` for a proven path out and ``evidence-gap`` for
-  everything else that is not contained. A gap is never a failed control: SARIF says ``kind: review``, and OSCAL
-  writes no finding for it at all.
+  everything else that is not contained. Both are ``error`` results in SARIF, because an exit-5 bundle must not
+  leave a check green; a gap is never a failed CONTROL, and OSCAL writes no finding for it at all.
 
 The rule metadata, the ATT&CK ids and the NIST ids come from the controls catalogue (`kube_noob.controls`), the one
 table; a framework whose ids nobody checked against its publisher is not cited here (`controls.nist_evidence`).
@@ -53,11 +55,11 @@ UNDETERMINED_RULE = "kube-noob/containment-undetermined"
 #: How many paths, reasons and report-level locations one result lists; the rest is a count beside them.
 MAX_LISTED = 50
 MAX_LOCATIONS = 100
-#: (level, kind) for the one state that is a proven defect; every other state that is not CONTAINED reads
-#: :data:`_OPEN`. The audit's SARIF gives `warning` and `kind: review` to a file it could not read (gate.py,
-#: NOT_READ_RULE): no verdict was reached about it, a reviewer must look, and it is not a pass.
-_PROVEN = {"not-contained": ("error", "fail")}
-_OPEN = ("warning", "review")
+#: (level, kind) of EVERY result here, a deficiency and an evidence gap alike (rt24 M5). SARIF 2.1.0 allows a level
+#: other than `none` only with `kind: fail` (3.27.9, 3.27.10), and a code-scanning check reads levels: an exit-5
+#: bundle whose results were warnings left the check green. What tells the two apart is
+#: ``properties.classification`` and the message, which starts "Undetermined:" for a gap.
+_LEVEL, _KIND = "error", "fail"
 CONTAINED = "contained"
 _PATH_OUT = "path out: "
 #: What a not-contained state is, to a reader deciding what to do with it: a confirmed deficiency, or evidence
@@ -129,20 +131,33 @@ def digests(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_id(report: dict[str, Any]) -> str:
-    """A reproducible identifier for this run: a v5 uuid over what was read and under which assumptions, by
-    which release. The same manifests, evidence and profile give the same id on any machine, at any time."""
+    """A reproducible identifier for this run: a v5 uuid over everything the verdict was reached from, by which
+    release. The same inputs give the same id on any machine, at any time, and two runs that could differ in their
+    verdict never share one (rt24 M1): the manifests' digest, every evidence digest, the WHOLE profile (accepted
+    assumptions, boundary, CNI, what was withheld), what the caller said about the run (``report["run"]``: when the
+    manifests were collected, the cloud clusters, the canary, image and audit-policy digests), and every workload
+    objective's state -- so an input this function does not know of still changes the id when it changes an answer.
+    """
+    import json
+
     from kube_noob.oscal import _uuid
 
     read = digests(report)
     prof: dict[str, Any] = report["profile"] if isinstance(report.get("profile"), dict) else {}
+    said: dict[str, Any] = report["run"] if isinstance(report.get("run"), dict) else {}
     return _uuid(
         "containment-run",
         __version__,
         str(report.get("schema") or ""),
-        read["manifests"],
-        *(f"{k}={read[k]}" for k in ("audit-log", "sensor-events", "cloud-events") if k in read),
-        *(f"{f['path']}={f['sha256']}" for f in read.get("files") or []),
-        *sorted(str(a) for a in prof.get("accepted") or []),
+        json.dumps(read, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str),
+        json.dumps(prof, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str),
+        json.dumps(said, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str),
+        str(report.get("verdict")),
+        *(
+            f"{w.get('workload')}|{w.get('verdict')}|{o}|{st}"
+            for w in report.get("workloads") or []
+            for o, st in sorted((w.get("objectives") or {}).items())
+        ),
     )
 
 
@@ -169,7 +184,11 @@ def rows(report: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for w in report.get("workloads") or []:
         ref = str(w.get("workload"))
-        reasons = [str(r) for r in w.get("reasons") or []]
+        # Every reason when the report kept them (`keep_edges`, which the CLI asks for); else the report's capped
+        # list, and then how many it cut: an objective whose reasons were cut must say so, never "no reason" (rt24 H1).
+        every = w.get("everyReason")
+        reasons = [str(r) for r in (every if isinstance(every, list) else w.get("reasons") or [])]
+        cut = 0 if isinstance(every, list) else _count(w.get("reasonsWithheld"))
         edges = [e for e in w.get("edges") or [] if isinstance(e, dict)]
         for oid, state in sorted((w.get("objectives") or {}).items()):
             mine = [r.removeprefix(f"{oid}: ") for r in reasons if r.startswith(f"{oid}: ")]
@@ -189,6 +208,14 @@ def rows(report: dict[str, Any]) -> list[dict[str, Any]]:
                     if r.startswith(_PATH_OUT):
                         label = r.removeprefix(_PATH_OUT)
                         paths.setdefault(label, {"path": label, "field": ""})
+            details = [_detail(r, by_label, by_basis) for r in mine]
+            if cut and str(state) != CONTAINED:
+                note = (
+                    f"the report lists the first {len(reasons)} reasons of this workload and withheld {cut}: "
+                    "reasons of this objective may be among those withheld"
+                )
+                mine = [*mine, note]
+                details.append({"kind": "reasons-withheld", "text": note, "withheld": cut})
             out.append(
                 {
                     "workload": ref,
@@ -196,12 +223,17 @@ def rows(report: dict[str, Any]) -> list[dict[str, Any]]:
                     "state": str(state),
                     "verdict": str(w.get("verdict")),
                     "reasons": mine,
-                    "details": [_detail(r, by_label, by_basis) for r in mine],
+                    "details": details,
                     "paths": [paths[k] for k in sorted(paths)],
                     "runtime": sorted({by_basis[str(e.get("basis"))] for e in here if e.get("basis") in by_basis}),
                 }
             )
     return out
+
+
+def _count(value: object) -> int:
+    """A count the report states, or 0 for anything that is not one."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def counts(report: dict[str, Any]) -> dict[str, int]:
@@ -212,16 +244,21 @@ def counts(report: dict[str, Any]) -> dict[str, int]:
     return dict(sorted(out.items()))
 
 
-def gaps(report: dict[str, Any]) -> list[tuple[str, str]]:
-    """(where, why) for each reason the REPORT is not `contained` that is no one workload's: the report's own lists,
-    read once. A report whose verdict is not `contained` with no workload row and no reason to show for it gets one
-    row saying so, so a section this module does not know cannot make the export read clean."""
-    found: list[tuple[str, str]] = []
+def gaps(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each reason the report is not `contained` that no workload objective carries, as a record: ``source`` (where
+    the report states it), ``why``, ``kind``, and ``n``, its position among identical reasons -- two documents
+    refused for the same reason are two gaps, and may not share an id (rt24 M4).
+
+    From the report's own lists, read once; a workload whose verdict is not `contained` while none of its objectives
+    says why (``workload`` names it, rt24 L3); and, when the report's verdict is not `contained` with nothing at all
+    to show for it, one record saying so -- a section this module does not know cannot make the export read clean.
+    """
+    found: list[tuple[str, str, str]] = []
     inp: dict[str, Any] = report["input"] if isinstance(report.get("input"), dict) else {}
     if not report.get("workloads"):
-        found.append(("input", "no workload in the input: nothing was assessed, which is not a contained verdict"))
-    found += [("input", f"refused: {r}") for r in inp.get("refused") or []]
-    found += [("input", f"not read: {r}") for r in inp.get("notRead") or []]
+        found.append(("input", "no workload in the input: nothing was assessed, which is not a contained verdict", ""))
+    found += [("input", f"refused: {r}", "") for r in inp.get("refused") or []]
+    found += [("input", f"not read: {r}", "") for r in inp.get("notRead") or []]
     for key, label in (
         ("runtime", "audit log"),
         ("sensors", "sensor events"),
@@ -230,12 +267,27 @@ def gaps(report: dict[str, Any]) -> list[tuple[str, str]]:
     ):
         section = report.get(key)
         if isinstance(section, dict):
-            found += [(label, str(r)) for r in section.get("reasons") or []]
+            found += [(label, str(r), "") for r in section.get("reasons") or []]
+    table = rows(report)
+    explained = {r["workload"] for r in table if r["state"] != CONTAINED}
+    for w in report.get("workloads") or []:
+        ref, said = str(w.get("workload")), str(w.get("verdict"))
+        if said != CONTAINED and ref not in explained:
+            found.append(("workload", f"{ref}: its verdict is {said} and none of its objectives says why", ref))
     verdict = str(report.get("verdict"))
-    open_rows = [r for r in rows(report) if r["state"] != CONTAINED]
-    if verdict != CONTAINED and len(found) == 0 and len(open_rows) == 0:
-        found.append(("report", f"the report's verdict is {verdict} and it names no workload or input as the reason"))
-    return found
+    if verdict != CONTAINED and len(found) == 0 and len(explained) == 0:
+        why = f"the report's verdict is {verdict} and it names no workload or input as the reason"
+        found.append(("report", why, ""))
+    out: list[dict[str, Any]] = []
+    seen: dict[tuple[str, str], int] = {}
+    for source, why, ref in found:
+        n = seen.get((source, why), 0)
+        seen[(source, why)] = n + 1
+        gap: dict[str, Any] = {"source": source, "why": why, "kind": _gap_kind(source, why), "n": n}
+        if ref:
+            gap["workload"] = ref
+        out.append(gap)
+    return out
 
 
 #: A report-level reason's kind, by where the report states it.
@@ -246,6 +298,7 @@ _GAP_KINDS = {
     "cloud events": "evidence-not-usable",
     "evidence": "evidence-not-read",
     "report": "reason-not-recorded",
+    "workload": "reason-not-recorded",
 }
 
 
@@ -267,7 +320,7 @@ def _catalogue() -> dict[str, Any]:
     return {c.id: c for c in controls.controls()}
 
 
-def _rule(c: Any, level: str) -> dict[str, Any]:
+def _rule(c: Any) -> dict[str, Any]:
     """A SARIF reportingDescriptor for one catalogue control: its question, what it checks, ATT&CK and NIST ids."""
     from kube_noob import controls
     from kube_noob.gate import INFO_URI
@@ -282,7 +335,12 @@ def _rule(c: Any, level: str) -> dict[str, Any]:
         "An undetermined result is not a pass: supply the input or accept the assumption the report names, and run "
         f"`{c.command}` again."
     )
+    from kube_noob.gate import _SCORE
+
     props: dict[str, Any] = {
+        # What GitHub code scanning ranks an alert by, in the audit SARIF's own format: high, as its rules are for
+        # a privileged container. Without it the results are not shown as security alerts at all.
+        "security-severity": _SCORE["high"],
         "tags": [
             "security",
             "kubernetes",
@@ -308,7 +366,7 @@ def _rule(c: Any, level: str) -> dict[str, Any]:
         "fullDescription": {"text": c.question},
         "help": {"text": " ".join(helps)[:4000]},
         "helpUri": INFO_URI + "/blob/main/docs/runtime-security.md",
-        "defaultConfiguration": {"level": level},
+        "defaultConfiguration": {"level": _LEVEL},
         "properties": props,
     }
 
@@ -335,23 +393,23 @@ def sarif(
     """SARIF 2.1.0 for a containment report. ``where``: workload -> ``{uri, line, document}`` for the workloads
     whose manifest the caller can name; ``files``: the input files, for a result about no one workload."""
     from kube_noob.containment.model import KNOWN_OBJECTIVES
-    from kube_noob.gate import INFO_URI, SARIF_SCHEMA, _artifact
+    from kube_noob.gate import _SCORE, INFO_URI, SARIF_SCHEMA, _artifact
 
     where, files = where or {}, [f for f in files or [] if f]
     cat = _catalogue()
     table = rows(report)
     run = run_id(report)
-    rules: dict[str, dict[str, Any]] = {oid: _rule(cat[oid], "error") for oid in KNOWN_OBJECTIVES}
+    rules: dict[str, dict[str, Any]] = {oid: _rule(cat[oid]) for oid in KNOWN_OBJECTIVES}
     used = {rc for r in table for rc in r["runtime"]}
     for cid in cat:
         if cid in used:
-            rules[cid] = _rule(cat[cid], "warning")
+            rules[cid] = _rule(cat[cid])
     results: list[dict[str, Any]] = []
     for r in table:
         if r["state"] == CONTAINED:
             continue
-        level, kind = _PROVEN.get(r["state"], _OPEN)
         oid, ref = r["objective"], r["workload"]
+        gap = classification(r["state"]) == EVIDENCE_GAP
         if oid not in rules:  # an objective this release's catalogue does not name is still a result
             rules[oid] = {"id": oid, "shortDescription": {"text": f"Containment objective {oid}"}}
         shown = "; ".join(r["reasons"][:3]) or "the report gives no reason"
@@ -379,9 +437,9 @@ def sarif(
         result: dict[str, Any] = {
             "ruleId": oid,
             "ruleIndex": list(rules).index(oid),
-            "level": level,
-            "kind": kind,
-            "message": {"text": f"{ref}: {oid} is {r['state']}: {shown}{more}"[:2000]},
+            "level": _LEVEL,
+            "kind": _KIND,
+            "message": {"text": f"{'Undetermined: ' * gap}{ref}: {oid} is {r['state']}: {shown}{more}"[:2000]},
             "locations": locations,
             "partialFingerprints": {"kubeNoob/v1": _fingerprint("containment", oid, ref)},
             "properties": props,
@@ -417,30 +475,37 @@ def sarif(
                 "the absence of a path out in the rest of the input is not a contained verdict."
             },
             "helpUri": INFO_URI + "/blob/main/docs/runtime-security.md",
-            "defaultConfiguration": {"level": _OPEN[0]},
-            "properties": {"tags": ["kubernetes", "containment", "coverage"]},
+            "defaultConfiguration": {"level": _LEVEL},
+            "properties": {"security-severity": _SCORE["high"], "tags": ["kubernetes", "containment", "coverage"]},
         }
         anchors = [{"physicalLocation": {"artifactLocation": _artifact(u)}} for u in files[:MAX_LOCATIONS]] or [
             {"physicalLocation": {"artifactLocation": _artifact("manifests")}}
         ]
-        for source, why in open_report:
+        for g in open_report:
+            source, why = g["source"], g["why"]
+            gap_props: dict[str, Any] = {
+                "state": "undetermined",
+                "classification": EVIDENCE_GAP,
+                "source": source,
+                "reasons": [why],
+                "reasonDetails": [{"kind": g["kind"], "text": why, "source": {"kind": source}}],
+                "inputDigest": report.get("inputDigest"),
+                "runId": run,
+            }
+            if "workload" in g:
+                gap_props["workload"] = g["workload"]
             results.append(
                 {
                     "ruleId": UNDETERMINED_RULE,
                     "ruleIndex": list(rules).index(UNDETERMINED_RULE),
-                    "level": _OPEN[0],
-                    "kind": _OPEN[1],
-                    "message": {"text": f"containment undetermined ({source}): {why}"[:2000]},
-                    "locations": anchors,
-                    "partialFingerprints": {"kubeNoob/v1": _fingerprint("containment", UNDETERMINED_RULE, source, why)},
-                    "properties": {
-                        "state": "undetermined",
-                        "classification": EVIDENCE_GAP,
-                        "source": source,
-                        "reasonDetails": [{"kind": _gap_kind(source, why), "text": why, "source": {"kind": source}}],
-                        "inputDigest": report.get("inputDigest"),
-                        "runId": run,
+                    "level": _LEVEL,
+                    "kind": _KIND,
+                    "message": {"text": f"Undetermined: ({source}) {why}"[:2000]},
+                    "locations": _locations(g["workload"], where, files) if "workload" in g else anchors,
+                    "partialFingerprints": {
+                        "kubeNoob/v1": _fingerprint("containment", UNDETERMINED_RULE, source, why, str(g["n"]))
                     },
+                    "properties": gap_props,
                 }
             )
     prof: dict[str, Any] = report["profile"] if isinstance(report.get("profile"), dict) else {}
@@ -448,8 +513,8 @@ def sarif(
         "executionSuccessful": True,
         "exitCode": int(report.get("exitCode", 5)),
         "toolExecutionNotifications": [
-            {"level": "warning", "message": {"text": f"containment undetermined ({source}): {why}"[:2000]}}
-            for source, why in open_report
+            {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
+            for g in open_report
         ],
         "properties": {
             "schema": report.get("schema"),
@@ -458,6 +523,7 @@ def sarif(
             "inputDigest": report.get("inputDigest"),
             "runId": run,
             "digests": digests(report),
+            "inputs": dict(report.get("run") or {}) if isinstance(report.get("run"), dict) else {},
             "workloadObjectives": counts(report),
             "deficiencies": len([r for r in table if classification(r["state"]) == DEFICIENCY]),
             "evidenceGaps": len([r for r in table if r["state"] != CONTAINED and r["state"] != "not-contained"])
@@ -500,38 +566,77 @@ def sarif(
 # ---------------------------------------------------------------------------------------------------------- OSCAL
 
 
-def _control_states(table: list[dict[str, Any]], open_report: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+#: An objective its reader writes only when it finds the objective's subject, and the objective that same reader
+#: writes for every workload it reads. `identity.objectives` writes RC-8 only for a workload whose account carries a
+#: cloud identity (and then never as contained), and RC-2 always: a workload with an RC-2 row and no RC-8 row was
+#: read and has none, which is the one case where a mapped objective with no row is not missing evidence.
+_ONLY_WHEN_FOUND = {"RC-8": "RC-2"}
+
+
+def _undetermined_anywhere(report: dict[str, Any], table: list[dict[str, Any]], open_report: list[Any]) -> bool:
+    """True when anything about the report is undetermined: its verdict is neither word a decided report has, a
+    workload objective is in a state that is neither, or a report-level gap exists. While that is so NO control is
+    reported satisfied (rt24 M3): the missing evidence may be about any of them."""
+    decided_words = {CONTAINED, "not-contained"}
+    unsettled = [r for r in table if r["state"] not in decided_words]
+    verdicts = [str(report.get("verdict")), *(str(w.get("verdict")) for w in report.get("workloads") or [])]
+    undecided = [v for v in verdicts if v not in decided_words]
+    return len(unsettled) + len(undecided) + len(open_report) > 0
+
+
+def _control_states(
+    report: dict[str, Any], table: list[dict[str, Any]], open_report: list[Any]
+) -> dict[str, dict[str, Any]]:
     """NIST SP 800-53 control -> what the rows mapped to it say, and the ONE decision every part of the OSCAL
     document reads: ``status`` is ``not-satisfied`` (a mapped objective has a proven path out), ``satisfied`` (every
     mapped row is contained and nothing about the report is undetermined) or ``not-determined`` (anything else,
-    which gets an exclusion and no finding)."""
+    which gets an exclusion and no finding).
+
+    ``objectives`` are the mapped objectives that HAVE a row; one with none is never named as contained (rt24 H2).
+    A workload that lacks a row for a mapped objective is missing evidence -- the control is not determined --
+    unless the objective is one its reader writes only when it finds something (:data:`_ONLY_WHEN_FOUND`) and that
+    reader did report the workload: those are listed under ``notReported``, with nothing claimed about them.
+    """
     from kube_noob import controls
 
+    blocked = _undetermined_anywhere(report, table, open_report)
+    have = {(r["workload"], r["objective"]) for r in table}
+    workloads = sorted({r["workload"] for r in table})
     out: dict[str, dict[str, Any]] = {}
     for cid in controls.NIST_800_53:
-        objectives = [
+        mapped_to = [
             oid
             for oid in controls.NIST
             if oid.startswith("RC-") and cid in controls.nist_evidence(oid).get("800-53", ())
         ]
-        if not objectives:
+        if not mapped_to:
             continue
-        mapped = [r for r in table if r["objective"] in objectives]
+        mapped = [r for r in table if r["objective"] in mapped_to]
+        reported = [oid for oid in mapped_to if oid in {r["objective"] for r in mapped}]
+        missing = 0
+        for ref in workloads:
+            for oid in mapped_to:
+                if (ref, oid) in have:
+                    continue
+                reader_reported = (ref, _ONLY_WHEN_FOUND.get(oid, "")) in have
+                missing += 0 if reader_reported else 1
         proven = [r for r in mapped if r["state"] == "not-contained"]
         closed = [r for r in mapped if r["state"] == CONTAINED]
         unsettled = len(mapped) - len(proven) - len(closed)
         if proven:
             status = "not-satisfied"
-        elif len(mapped) == 0 or unsettled > 0 or len(open_report) > 0:
+        elif len(mapped) == 0 or unsettled > 0 or missing > 0 or blocked:
             status = "not-determined"
         else:
             status = "satisfied"
         out[cid] = {
-            "objectives": objectives,
+            "objectives": reported,
+            "notReported": [oid for oid in mapped_to if oid not in reported],
             "rows": mapped,
             "proven": len(proven),
             "closed": len(closed),
             "unsettled": unsettled,
+            "missing": missing,
             "status": status,
         }
     return out
@@ -559,11 +664,26 @@ def _reason_props(d: dict[str, Any]) -> dict[str, Any] | None:
     return prop
 
 
+def _line(text: object) -> str:
+    """One line: OSCAL's titles are single-line fields, and a Kubernetes name can hold a newline (rt24 M2). Every
+    run of whitespace becomes one space, as `oscal._prop` does for a property's value."""
+    return " ".join(str(text).split())
+
+
 def assessment_results(
-    report: dict[str, Any], *, timestamp: datetime | None = None, import_ap: str | None = None
+    report: dict[str, Any],
+    *,
+    timestamp: datetime | None = None,
+    import_ap: str | None = None,
+    collected_at: datetime | None = None,
 ) -> dict[str, Any]:
     """An OSCAL 1.2.3 assessment-results document for a containment report: the model, the uuid scheme and the
-    rule for evidence that was not gathered are `kube_noob.oscal`'s."""
+    rule for evidence that was not gathered are `kube_noob.oscal`'s.
+
+    The schema requires timestamps and the report has none of its own. ``collected_at`` -- when the manifests were
+    collected, which the caller knows -- is used for all of them when given, and the document is then the same bytes
+    on every run; otherwise they are ``timestamp`` or the wall clock. The ``clock`` property says which (rt24 L2).
+    """
     from kube_noob import controls
     from kube_noob.oscal import (
         _NOT_A_COMPLIANCE_CLAIM,
@@ -576,7 +696,8 @@ def assessment_results(
         objective_id,
     )
 
-    collected = _stamp(timestamp or datetime.now(UTC))
+    collected = _stamp(collected_at or timestamp or datetime.now(UTC))
+    clock = "collected-at" if collected_at else ("caller" if timestamp else "wall")
     cat = _catalogue()
     table = rows(report)
     open_report = gaps(report)
@@ -591,7 +712,8 @@ def assessment_results(
             str(report.get("inputDigest") or ""),
             verdict,
             *(f"{r['workload']}|{r['objective']}|{r['state']}" for r in table),
-            *(f"{s}|{w}" for s, w in open_report),
+            *(f"{g['source']}|{g['why']}|{g['n']}" for g in open_report),
+            run_id(report),
             *accepted,
             import_ap or NO_PLAN,
         ]
@@ -630,35 +752,37 @@ def assessment_results(
         observations.append(
             {
                 "uuid": uid,
-                "title": f"{oid} {title}: {ref}",
-                "description": f"{ref}: {oid} is {r['state']}. {said}",
+                "title": _line(f"{oid} {title}: {ref}"),
+                "description": _line(f"{ref}: {oid} is {r['state']}. {said}"),
                 # EXAMINE: manifests, exports and logs were read. Nothing was exercised, so TEST would overstate it.
                 "methods": ["EXAMINE"],
                 "props": [p for p in props if p is not None],
                 "collected": collected,
             }
         )
-    for source, why in open_report:
+    for g in open_report:
+        source, why = g["source"], g["why"]
         props = [
-            _prop("scope", "report"),
+            _prop("scope", "workload" if "workload" in g else "report"),
+            _prop("workload", g["workload"]) if "workload" in g else None,
             _prop("state", "undetermined"),
             _prop("classification", EVIDENCE_GAP),
             _prop("source", source),
-            _prop("reason", _gap_kind(source, why)),
+            _prop("reason", g["kind"]),
             _prop("input-digest", report.get("inputDigest") or ""),
         ]
         observations.append(
             {
-                "uuid": _uuid("containment-gap", scope, source, why),
+                "uuid": _uuid("containment-gap", scope, source, why, str(g["n"])),
                 "title": "Containment report undetermined",
-                "description": f"The report is undetermined ({source}): {why}",
+                "description": _line(f"The report is undetermined ({source}): {why}"),
                 "methods": ["EXAMINE"],
                 "props": [p for p in props if p is not None],
                 "collected": collected,
             }
         )
 
-    decided = _control_states(table, open_report)
+    decided = _control_states(report, table, open_report)
     findings: list[dict[str, Any]] = []
     for cid, d in decided.items():
         if d["status"] == "not-determined":
@@ -681,13 +805,15 @@ def assessment_results(
             _prop("workload-objectives-not-contained", d["proven"]),
             _prop("workload-objectives-not-determined", d["unsettled"]),
             *(_prop("containment-objective", o) for o in d["objectives"]),
+            # Mapped to this control and written by no reader for any workload: named, and nothing claimed of it.
+            *(_prop("containment-objective-not-reported", o) for o in d["notReported"]),
             *(_prop("assumption-accepted", a) for a in accepted),
         ]
         findings.append(
             {
                 "uuid": _uuid("containment-finding", scope, cid),
-                "title": f"{cid} {title}",
-                "description": f"{description} {_NOT_A_COMPLIANCE_CLAIM}",
+                "title": _line(f"{cid} {title}"),
+                "description": _line(f"{description} {_NOT_A_COMPLIANCE_CLAIM}"),
                 "props": [p for p in props if p is not None],
                 "target": {
                     "type": "objective-id",
@@ -730,6 +856,7 @@ def assessment_results(
     read = digests(report)
     result_props = [
         _prop("run-id", run_id(report)),
+        _prop("clock", clock),
         _prop("input-digest", read["manifests"]),
         *(_prop(f"{k}-digest", read[k]) for k in ("audit-log", "sensor-events", "cloud-events") if k in read),
         *(_prop("evidence-file", f"{f['kind']} sha256:{f['sha256']} {f['path']}") for f in read.get("files") or []),
@@ -758,7 +885,7 @@ def assessment_results(
         result["observations"] = sorted(observations, key=lambda o: o["uuid"])
     if findings:
         result["findings"] = findings
-    remarks = [f"The report is undetermined ({source}): {why}" for source, why in open_report]
+    remarks = [f"The report is undetermined ({g['source']}): {g['why']}" for g in open_report]
     if accepted:
         remarks.append("Assumptions the profile accepts, which a contained state may rest on: " + ", ".join(accepted))
     if remarks:

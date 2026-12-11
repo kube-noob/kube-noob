@@ -115,33 +115,40 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml --oscal > co
 ```
 
 - **SARIF 2.1.0** (`--format sarif`): one rule per objective RC-1 to RC-8, and one per runtime control whose
-  evidence wrote an edge. One result per workload objective that is not contained: `not-contained` is an `error`
-  with each path that holds under `relatedLocations` and `properties.paths`; `undetermined` (and `contradicted`,
-  and `not evaluated`) is a `warning` with `kind: review`, and `properties.state` says which. What leaves the whole
-  report undetermined (an object refused, an evidence file nobody read, no workload) is a result under
-  `kube-noob/containment-undetermined`. A contained workload writes no result: `runs[0].invocations[0]` carries
+  evidence wrote an edge, each with a `security-severity`. One result per workload objective that is not contained,
+  every one an `error`, so a code-scanning check does not stay green on an exit-5 report: `not-contained` names each
+  path that holds under `relatedLocations` and `properties.paths`; `undetermined` (and `contradicted`, and
+  `not evaluated`) has a message that starts `Undetermined:`, and `properties.state` says which. What leaves the
+  whole report undetermined (an object refused, an evidence file nobody read, no workload, a workload whose verdict
+  none of its objectives explains) is a result under `kube-noob/containment-undetermined`. A workload is located in
+  its file, a file inside a `-f` directory included, only when the input holds its name once. A contained workload writes no result: `runs[0].invocations[0]` carries
   `exitCode` and, under `properties`, the report's `verdict`, every workload's verdict and the count of workload
   objectives by state, so an empty `results` is read beside the verdict and never instead of it.
 - **OSCAL 1.2.3 assessment-results** (`--oscal`, `--oscal-import-ap HREF`): one observation per workload objective,
   whose `state` property is the report's word. One finding per NIST SP 800-53 control: `not-satisfied` when a mapped
   objective has a proven path out, `satisfied` only when every mapped workload objective is contained and nothing
-  about the report is undetermined. A control with an undetermined objective gets no finding: it is under
-  `exclude-controls` and in a `control-not-determined` property, never satisfied.
+  about the report is undetermined -- one undetermined objective on any workload, or one report-level gap, and no
+  control is satisfied. A control that is not determined gets no finding: it is under `exclude-controls` and in a
+  `control-not-determined` property. A finding names only the objectives that have a row; RC-8, which is written
+  only for a workload with a cloud identity, is listed as `containment-objective-not-reported` where none has one.
+  With `--collected-at` every timestamp is that time and the document is the same bytes on every run; without it
+  they are the wall clock, and the `clock` property says which.
 
 In both documents:
 
 - **A deficiency and an evidence gap are different things.** `classification` is `deficiency` for a proven path out
-  and `evidence-gap` for an objective that is undetermined, contradicted or not evaluated. Only a deficiency is a
-  failed result (SARIF `kind: fail`) or a `not-satisfied` finding (OSCAL); a gap is something to supply, not a
-  weakness to plan a remediation for.
+  and `evidence-gap` for an objective that is undetermined, contradicted or not evaluated. Both fail a check in
+  SARIF; only a deficiency is a `not-satisfied` finding in OSCAL. A gap is something to supply, not a weakness to
+  plan a remediation for.
 - **Every reason is a record.** SARIF `properties.reasonDetails` and the OSCAL `reason` properties give each
   reason's kind (`path-out`, `assumption-not-accepted`, `evidence-undetermined`, `path-not-followed`,
   `no-path-followed`, `not-evaluated`, `readings-disagree`), the path it is about, the assumptions nobody accepted,
-  and the source it was read from with its locator and SHA-256.
+  and the source it was read from with its locator and SHA-256. Every reason of every objective is there: the
+  report's own list stops at 50 per workload and says how many it withheld (`reasonsWithheld`).
 - **The run is identified by what it read.** `runId` (SARIF `automationDetails.guid`, OSCAL `run-id`) is a v5 uuid
-  over the manifests' digest, every evidence digest, the accepted assumptions and the release; the digests are
-  beside it. SARIF holds no clock; OSCAL's schema requires one timestamp, and every uuid in it is derived from
-  content.
+  over the manifests' digest, every evidence digest, the whole profile, `--collected-at`, `--cloud-cluster`, the
+  canary, the image and audit-policy digests, every objective's state and the release; the digests are beside it.
+  SARIF holds no clock, and every uuid in the OSCAL document is derived from content.
 
 The exit code is the report's in both. `--fix` is refused with either, because neither carries its remediation
 section.

@@ -130,16 +130,19 @@ def test_the_negative_control_a_contained_report_has_no_result_and_states_its_ve
 
 
 def test_an_undetermined_workload_objective_is_its_own_result_marked_as_such(tmp_path: Path) -> None:
-    """No assumption accepted: RC-2 to RC-5 are undetermined. Each is a result a consumer of `results` sees, at a
-    level that is not the proven one, with the report's own word in `properties.state`."""
+    """No assumption accepted: RC-2 to RC-5 are undetermined. Each is a result a consumer of `results` sees, with
+    the report's own word in `properties.state`. It is an `error` with `kind: fail` (rt24 M5): SARIF allows a level
+    other than `none` only with `fail`, and a check that reads levels stayed green on this exit-5 bundle while the
+    results were warnings. `classification` and the message say it is a gap, not a proven path."""
     rc, run = _sarif(tmp_path, [_dep(), *BASE], accepted=frozenset())
     assert rc == 5
     found = {r["ruleId"]: r for r in run["results"]}
     assert set(found) == {"RC-2", "RC-3", "RC-4", "RC-5"}
     for oid, r in found.items():
-        assert r["level"] == "warning" and r["kind"] == "review", oid
+        assert r["level"] == "error" and r["kind"] == "fail", oid
         assert r["properties"]["state"] == "undetermined" and r["properties"]["workload"] == WEB
-        assert "undetermined" in r["message"]["text"] and r["properties"]["reasons"], oid
+        assert r["properties"]["classification"] == "evidence-gap"
+        assert r["message"]["text"].startswith("Undetermined: ") and r["properties"]["reasons"], oid
         assert "relatedLocations" not in r and "paths" not in r["properties"], "no path was proven"
     (inv,) = run["invocations"]
     assert inv["exitCode"] == 5 and inv["properties"]["verdict"] == "undetermined"
@@ -153,6 +156,7 @@ def test_a_proven_path_out_is_an_error_that_names_each_path_and_its_field(tmp_pa
     assert set(by_rule) == {(BAD, "RC-1"), (BAD, "RC-7")}, "the contained workload wrote no result"
     r = by_rule[(BAD, "RC-1")]
     assert r["level"] == "error" and r["kind"] == "fail" and r["properties"]["state"] == "not-contained"
+    assert r["properties"]["classification"] == "deficiency" and not r["message"]["text"].startswith("Undetermined")
     (path,) = r["properties"]["paths"]
     assert path["field"] == "spec.template.spec.containers[0].securityContext.privileged"
     (related,) = r["relatedLocations"]
@@ -179,8 +183,9 @@ def test_what_leaves_the_whole_report_undetermined_is_a_result_too(tmp_path: Pat
     rc, run = _sarif(tmp_path, [BASE[0]])
     assert rc == 5
     (r,) = run["results"]
-    assert r["ruleId"] == export.UNDETERMINED_RULE and r["level"] == "warning" and r["kind"] == "review"
+    assert r["ruleId"] == export.UNDETERMINED_RULE and r["level"] == "error" and r["kind"] == "fail"
     assert r["properties"]["state"] == "undetermined" and "no workload" in r["message"]["text"]
+    assert r["properties"]["classification"] == "evidence-gap" and r["message"]["text"].startswith("Undetermined: ")
     assert run["invocations"][0]["properties"]["verdict"] == "undetermined"
     assert run["invocations"][0]["toolExecutionNotifications"]
 
@@ -200,7 +205,8 @@ def test_a_state_the_export_has_no_word_for_is_a_result_never_a_pass(word: str) 
     report["workloads"][0]["objectives"]["RC-4"] = word
     run = export.sarif(report)["runs"][0]
     (r,) = [r for r in run["results"] if r["ruleId"] == "RC-4"]
-    assert r["level"] == "warning" and r["kind"] == "review" and r["properties"]["state"] == word
+    assert r["level"] == "error" and r["kind"] == "fail" and r["properties"]["state"] == word
+    assert r["properties"]["classification"] == "evidence-gap" and r["message"]["text"].startswith("Undetermined: ")
     result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
     satisfied = [f["title"].split(" ")[0] for f in result.get("findings", [])]
     for cid in ("SC-7", "SC-7(5)", "AC-4"):
@@ -302,8 +308,12 @@ def test_a_deficiency_and_an_evidence_gap_are_told_apart_in_both_documents() -> 
     }
     assert seen == {
         ("not-contained", "deficiency", "error", "fail"),
-        ("undetermined", "evidence-gap", "warning", "review"),
+        ("undetermined", "evidence-gap", "error", "fail"),
     }
+    starts = {
+        r["properties"]["classification"]: r["message"]["text"].startswith("Undetermined: ") for r in run["results"]
+    }
+    assert starts == {"deficiency": False, "evidence-gap": True}
     said = run["invocations"][0]["properties"]
     assert said["deficiencies"] == 2 and said["evidenceGaps"] == 8
     result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
@@ -352,6 +362,231 @@ def test_an_evidence_reading_names_its_own_digest_not_the_manifests() -> None:
         "export"
     }
     assert export.run_id(report) != export.run_id(_report([_dep(), *BASE])), "other evidence, another run"
+
+
+# -- red team rt24 ---------------------------------------------------------------------------------------------------
+
+
+def _many() -> list[Doc]:
+    """One workload with a host namespace (RC-1 and RC-7 proven) and forty rights: more reasons than the cap."""
+    from tests.test_containment_sideways import _grant
+
+    rules = [{"apiGroups": [f"g{i}.example.com"], "resources": [f"things{i}"], "verbs": ["create"]} for i in range(40)]
+    d = _dep(spec={"automountServiceAccountToken": True, "hostPID": True})
+    return [d, *BASE, *_grant(rules)]
+
+
+def test_no_objective_loses_its_reasons_to_the_reports_cap(tmp_path: Path) -> None:
+    """The report lists 50 reasons per workload. Split by objective afterwards, RC-5 was a result with no reason and
+    no path, RC-7 an error saying "the report gives no reason", RC-3 had 9 of its 40 (rt24 H1)."""
+    rc, run = _sarif(tmp_path, _many())
+    assert rc == 1
+    by_rule = {r["ruleId"]: r for r in run["results"]}
+    assert set(by_rule) >= {"RC-1", "RC-2", "RC-3", "RC-5", "RC-7"}
+    for oid, r in by_rule.items():
+        props = r["properties"]
+        assert props["reasons"] and "the report gives no reason" not in r["message"]["text"], oid
+        assert len(props["reasonDetails"]) == len(props["reasons"]), oid
+        assert [d for d in props["reasonDetails"] if d["kind"] == "reasons-withheld"] == [], oid
+    assert len(by_rule["RC-3"]["properties"]["reasons"]) == 40
+    assert by_rule["RC-7"]["properties"]["paths"] and by_rule["RC-7"]["properties"]["classification"] == "deficiency"
+    _, result = _oscal(tmp_path, _many())
+    for o in result["observations"]:
+        if _props(o, "state") != ["contained"]:
+            assert _props(o, "reason"), o["title"]
+            assert "the report gives no reason" not in o["description"]
+
+
+def test_a_capped_report_says_how_many_reasons_it_withheld_and_so_does_each_open_row() -> None:
+    """A caller that hands the export a report without every reason (the JSON a pipeline kept): the report states
+    the count it cut, and every open row carries that as a reason of its own, never as silence."""
+    capped = assess.assess_documents(copy.deepcopy(_many()), profile.Profile(ALL), input_digest="d" * 64)
+    (w,) = capped["workloads"]
+    assert len(w["reasons"]) == assess.LEDGER_CAP and w["reasonsWithheld"] > 0 and "everyReason" not in w
+    quiet = assess.assess_documents(copy.deepcopy([_dep(), *BASE]), profile.Profile(ALL), input_digest="d" * 64)
+    assert "reasonsWithheld" not in quiet["workloads"][0], "the negative control: nothing cut, nothing said"
+    run = export.sarif(capped)["runs"][0]
+    assert len(run["results"]) >= 5
+    for r in run["results"]:
+        (note,) = [d for d in r["properties"]["reasonDetails"] if d["kind"] == "reasons-withheld"]
+        assert note["withheld"] == w["reasonsWithheld"] and note["text"] in r["properties"]["reasons"]
+        assert "the report gives no reason" not in r["message"]["text"]
+    full = _report(_many())
+    assert len(full["workloads"][0]["everyReason"]) == len(w["reasons"]) + w["reasonsWithheld"]
+
+
+def test_a_workload_named_twice_across_a_directory_and_a_file_is_located_in_neither(tmp_path: Path) -> None:
+    """`-f dir -f file`: the privileged `bad` in the directory was anchored at line 1 of the file that also held a
+    `bad`, because only the named files were counted (rt24 H3). A name that is not unique has no location."""
+    d = tmp_path / "k8s"
+    d.mkdir()
+    (d / "a.yaml").write_text(yaml.safe_dump_all([_dep("bad", container=PRIVILEGED), *BASE]), encoding="utf-8")
+    (d / "b.yaml").write_text(yaml.safe_dump_all([_dep("only")]), encoding="utf-8")
+    other = tmp_path / "c.yaml"
+    other.write_text(yaml.safe_dump_all([_dep(), _dep("bad")]), encoding="utf-8")
+    places = cli._workload_places([str(d), str(other)])
+    assert "Deployment/shop/bad" not in places
+    assert places[WEB] == {"uri": str(other), "line": 1, "document": 0}
+    assert places["Deployment/shop/only"]["uri"] == str(d / "b.yaml"), "a file inside the directory is a location"
+    rc, out, _ = _run(["posture", "contain", "-f", str(d), "-f", str(other), "--format", "sarif"])
+    assert rc in {1, 5}
+    for r in json.loads(out)["runs"][0]["results"]:
+        if str(r["properties"].get("workload", "")).startswith("Deployment/shop/bad"):
+            (loc,) = r["locations"]
+            assert loc["physicalLocation"] == {"artifactLocation": {"uri": "manifests", "uriBaseId": "%SRCROOT%"}}
+            assert "document" not in r["properties"]
+    assert cli._workload_places(["-", str(other)]) == {}, "standard input has no path, and may hold any name"
+
+
+def test_two_runs_that_reach_different_verdicts_never_share_a_run_id() -> None:
+    """A profile's `boundary` flipped undetermined to contained under one `automationDetails.guid` (rt24 M1)."""
+    from tests.test_containment_sideways import P8080, _np
+
+    docs = [_dep(), *BASE, _np([{"to": [{"ipBlock": {"cidr": "10.9.9.9/32"}}], "ports": P8080}], "x")]
+    without = assess.assess_documents(copy.deepcopy(docs), profile.Profile(ALL), input_digest="d" * 64)
+    within = assess.assess_documents(
+        copy.deepcopy(docs), profile.Profile(ALL, boundary=("cidr 10.9.9.9/32",)), input_digest="d" * 64
+    )
+    assert (without["verdict"], within["verdict"]) == ("undetermined", "contained")
+    assert without["profile"]["accepted"] == within["profile"]["accepted"]
+    assert export.run_id(without) != export.run_id(within)
+    base = _report(MIXED)
+    seen = {export.run_id(base)}
+    for key, value in (
+        ("collectedAt", "2026-12-08T10:00:00Z"),
+        ("cloudClusters", ["prod"]),
+        ("canary", "abc123"),
+        ("imageDigests", ["sha256:" + "a" * 64]),
+        ("auditPolicySha256", "b" * 64),
+    ):
+        other = copy.deepcopy(base)
+        other["run"] = {key: value}
+        seen.add(export.run_id(other))
+    cni = copy.deepcopy(base)
+    cni["profile"]["cni"] = "calico"
+    flipped = copy.deepcopy(base)
+    flipped["workloads"][0]["objectives"]["RC-4"] = "undetermined"
+    seen |= {export.run_id(cni), export.run_id(flipped)}
+    assert len(seen) == 8, "each of these is another run"
+    assert export.run_id(copy.deepcopy(base)) == export.run_id(base)
+
+
+def test_the_command_puts_what_it_was_told_about_the_run_into_its_id(tmp_path: Path) -> None:
+    files = _files(tmp_path, MIXED)
+    ids = []
+    for at in ("2026-12-08T10:00:00Z", "2026-12-09T10:00:00Z"):
+        _, out, err = _run(["posture", "contain", *files, "--oscal", "--collected-at", at])
+        assert err == ""
+        ids.append(_props(json.loads(out)["assessment-results"]["results"][0], "run-id")[0])
+    assert ids[0] != ids[1]
+
+
+def test_a_newline_in_a_workload_name_leaves_every_oscal_title_one_line(tmp_path: Path) -> None:
+    """An observation's title is a single-line field in the schema; `web\nx` made the document invalid (rt24 M2)."""
+    odd = _dep()
+    odd["metadata"]["name"] = "web\nx\ty"
+    report = _report([odd, *BASE], accepted=frozenset())
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    assert any("web x y" in o["title"] for o in result["observations"])
+    for o in result["observations"]:
+        for field in ("title", "description"):
+            assert not re.search(r"[\n\r\t]", o[field]), o[field]
+        for p in o["props"]:
+            assert not re.search(r"[\n\r\t]", p["value"] + p.get("remarks", "")), p
+    assert not re.search(r"[\n\r\t]", result["title"] + result.get("remarks", ""))
+
+
+def test_two_documents_refused_for_the_same_reason_are_two_results_with_two_ids() -> None:
+    """Two strings where manifests should be: one sentence twice. They shared an observation uuid and a
+    fingerprint, so a store keyed on either held one of them (rt24 M4)."""
+    report = _report([_dep(), NOT_AN_OBJECT, NOT_AN_OBJECT, *BASE])
+    refused = report["input"]["refused"]
+    assert len(refused) == 2 and refused[0] == refused[1]
+    run = export.sarif(report)["runs"][0]
+    prints = [r["partialFingerprints"]["kubeNoob/v1"] for r in run["results"]]
+    assert len(prints) == 2 == len(set(prints))
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    ids = [o["uuid"] for o in result["observations"]]
+    assert len(ids) == len(set(ids))
+    assert len([o for o in result["observations"] if _props(o, "scope") == ["report"]]) == 2
+
+
+def test_no_result_pairs_a_level_with_a_kind_sarif_forbids_and_every_rule_has_a_severity() -> None:
+    """SARIF 2.1.0 3.27.10: with a `kind` other than `fail`, `level` may only be `none`. And GitHub shows a result
+    as a security alert only when its rule carries `security-severity` (rt24 M5)."""
+    for name, report in _cases().items():
+        run = export.sarif(report)["runs"][0]
+        for r in run["results"]:
+            assert r["kind"] == "fail" and r["level"] == "error", name
+        for rule in run["tool"]["driver"]["rules"]:
+            assert rule["properties"]["security-severity"] == "8.0", (name, rule["id"])
+            assert rule["defaultConfiguration"]["level"] == "error", (name, rule["id"])
+        if report["exitCode"] != 0:
+            assert run["results"], f"{name}: exit {report['exitCode']} with nothing a check would fail on"
+
+
+def test_the_oscal_document_is_dated_by_when_the_manifests_were_collected_or_says_it_read_the_clock(
+    tmp_path: Path,
+) -> None:
+    """Every timestamp was the wall clock, so no two runs wrote the same bytes (rt24 L2)."""
+    files = _files(tmp_path, MIXED)
+    argv = ["posture", "contain", *files, "--oscal", "--collected-at", "2026-12-08T10:00:00Z"]
+    first, second = _run(argv), _run(argv)
+    assert first == second and first[2] == "" and first[0] == 1
+    ar = json.loads(first[1])["assessment-results"]
+    result = ar["results"][0]
+    stamps = {ar["metadata"]["last-modified"], result["start"], result["end"]}
+    stamps |= {o["collected"] for o in result["observations"]}
+    assert stamps == {"2026-12-08T10:00:00Z"} and _props(result, "clock") == ["collected-at"]
+    _, out, _ = _run(["posture", "contain", *files, "--oscal"])
+    assert _props(json.loads(out)["assessment-results"]["results"][0], "clock") == ["wall"]
+    rc, out, err = _run(["posture", "contain", *files, "--oscal", "--collected-at", "yesterday"])
+    assert rc == 2 and out == "" and "not a time with a zone" in err
+    rc, out, err = _run(["posture", "contain", *files, "--collected-at", "2026-12-08T10:00:00Z"])
+    assert rc == 2 and "--collected-at" in err, "still refused where nothing reads it"
+
+
+@pytest.mark.parametrize("verdict", ["undetermined", "not-contained", "contradicted"])
+def test_a_workload_that_is_not_contained_and_has_no_objective_to_say_why_is_a_result(verdict: str) -> None:
+    """A workload with an empty `objectives` has no row, and had no result (rt24 L3)."""
+    report = _report([_dep(), _dep("api"), *BASE])
+    report["workloads"][0]["objectives"] = {}
+    report["workloads"][0]["verdict"] = verdict
+    ref = report["workloads"][0]["workload"]
+    run = export.sarif(report, where={ref: {"uri": "k8s/api.yaml", "line": 4, "document": 1}})["runs"][0]
+    (r,) = [r for r in run["results"] if r["properties"].get("workload") == ref]
+    assert r["ruleId"] == export.UNDETERMINED_RULE and r["level"] == "error" and verdict in r["message"]["text"]
+    assert r["locations"][0]["physicalLocation"]["region"] == {"startLine": 4}
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    (o,) = [o for o in result["observations"] if _props(o, "scope") == ["workload"]]
+    assert _props(o, "workload") == [ref]
+    assert "satisfied" not in [f["target"]["status"]["state"] for f in result.get("findings", [])]
+
+
+def test_the_red_teams_invariants_hold_on_every_case() -> None:
+    """rt24's checker, as it ran over every report the suite builds: here over this file's cases, the capped one
+    included."""
+    cases = _cases()
+    cases["capped"] = assess.assess_documents(copy.deepcopy(_many()), profile.Profile(ALL), input_digest="d" * 64)
+    cases["refused-twice"] = _report([_dep(), NOT_AN_OBJECT, NOT_AN_OBJECT, *BASE])
+    for name, report in cases.items():
+        run = export.sarif(report)["runs"][0]
+        result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+        results = run["results"]
+        assert (report["verdict"] == "contained") == (results == []), name
+        named = {r["properties"].get("workload") for r in results}
+        for w in report["workloads"]:
+            assert w["verdict"] == "contained" or w["workload"] in named, (name, w["workload"])
+        said = " ".join(r["message"]["text"] for r in results)
+        for key in ("runtime", "sensors", "cloud", "evidence"):
+            for why in (report.get(key) or {}).get("reasons") or []:
+                assert str(why)[:200] in said, (name, key)
+        for r in results:
+            assert r["properties"]["reasons"] or r["properties"].get("paths"), (name, r["ruleId"])
+        ids = [o["uuid"] for o in result["observations"]]
+        assert len(ids) == len(set(ids)), name
+        satisfied = [f for f in result.get("findings", []) if f["target"]["status"]["state"] == "satisfied"]
+        assert report["verdict"] != "undetermined" or satisfied == [], name
 
 
 # -- the rules come from the catalogue -----------------------------------------------------------------------------
@@ -425,25 +660,89 @@ def test_oscal_is_not_satisfied_on_a_proven_path_and_satisfied_only_on_contained
 
 def test_oscal_never_marks_a_control_satisfied_while_a_mapped_objective_is_undetermined(tmp_path: Path) -> None:
     """RC-2 to RC-5 are undetermined, so every control they map to has no finding at all: it is excluded and named
-    in a property, as `kube_noob.oscal` excludes a control whose evidence was not gathered."""
+    in a property, as `kube_noob.oscal` excludes a control whose evidence was not gathered. And because the report
+    is undetermined, no OTHER control is satisfied either (rt24 M3): RC-1 and RC-7 are contained here, and CM-7,
+    SC-4 and SC-39 read `satisfied` in an exit-5 report before."""
     rc, result = _oscal(tmp_path, [_dep(), *BASE], accepted=frozenset())
     assert rc == 5
     rows = export.rows(_report([_dep(), *BASE], accepted=frozenset()))
     undetermined = {r["objective"] for r in rows if r["state"] == "undetermined"}
     assert undetermined == {"RC-2", "RC-3", "RC-4", "RC-5"}
-    touched = {cid for oid in undetermined for cid, _why in controls.NIST[oid][0]}
-    judged = {f["title"].split(" ")[0]: f["target"]["status"]["state"] for f in result.get("findings", [])}
-    assert touched and touched.isdisjoint(judged), sorted(touched & set(judged))
+    assert {r["state"] for r in rows if r["objective"] in {"RC-1", "RC-7"}} == {"contained"}
+    assert "findings" not in result
     selection = result["reviewed-controls"]["control-selections"][0]
+    assert "include-controls" not in selection and selection["include-all"] == {}
     excluded = {c["control-id"] for c in selection["exclude-controls"]}
-    assert {oscal.control_id(c) for c in touched} <= excluded
+    touched = {cid for oid in undetermined for cid, _why in controls.NIST[oid][0]}
+    assert {oscal.control_id(c) for c in touched} <= excluded and {"cm-7", "sc-4", "sc-39"} <= excluded
     assert set(_props(result, "control-not-determined")) == excluded
-    assert {c["control-id"] for c in selection["include-controls"]}.isdisjoint(excluded)
-    # What IS satisfied rests only on rows that are contained.
-    for cid, state in judged.items():
-        mapped = [r for r in rows if cid in [c for c, _ in controls.NIST[r["objective"]][0]]]
-        assert state == "satisfied" and {r["state"] for r in mapped} == {"contained"}, cid
     assert _props(result, "verdict") == ["undetermined"]
+
+
+def test_a_proven_path_elsewhere_does_not_unsay_a_control_whose_rows_are_all_contained() -> None:
+    """The other side of the rule above, so it is not read as "satisfied only in a contained report": a report
+    that is `not-contained` with nothing undetermined decided every row, and RC-4 contained on every workload is
+    evidence about SC-7 whatever RC-1 found."""
+    report = _report(MIXED)
+    assert report["verdict"] == "not-contained" and "undetermined" not in export.counts(report)
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    state = {f["title"].split(" ")[0]: f["target"]["status"]["state"] for f in result["findings"]}
+    assert state["SC-7"] == "satisfied" and state["SC-39"] == "not-satisfied"
+
+
+@pytest.mark.parametrize("where", ["row", "workload", "report", "gap"])
+def test_anything_undetermined_anywhere_leaves_no_control_satisfied(where: str) -> None:
+    report = _report(MIXED)
+    if where == "row":
+        report["workloads"][0]["objectives"]["RC-5"] = "undetermined"
+    elif where == "workload":
+        report["workloads"][1]["verdict"] = "contradicted"
+    elif where == "report":
+        report["verdict"] = "undetermined"
+    else:
+        report["input"]["notRead"] = ["a Role a binding names"]
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    states = [f["target"]["status"]["state"] for f in result.get("findings", [])]
+    assert "satisfied" not in states and "not-satisfied" in states, "the proven path is still a finding"
+
+
+def test_an_objective_no_workload_reports_is_never_named_as_contained() -> None:
+    """RC-8 is written only for a workload whose account carries a cloud identity. AC-6 and IA-5 map to it, and
+    the finding said "RC-1, RC-2, RC-3, RC-8 ... are contained" of a report with no RC-8 row (rt24 H2)."""
+    report = _report([_dep(), *BASE])
+    assert "RC-8" not in {r["objective"] for r in export.rows(report)}
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    for f in result["findings"]:
+        label = f["title"].split(" ")[0]
+        named = _props(f, "containment-objective")
+        assert "RC-8" not in named and "RC-8" not in f["description"], label
+        assert ("RC-8" in _props(f, "containment-objective-not-reported")) == (label in {"AC-6", "IA-5"}), label
+        assert f["target"]["status"]["state"] == "satisfied"
+        observed = {u["observation-uuid"] for u in f["related-observations"]}
+        rows_named = [
+            o for o in result["observations"] if o["uuid"] in observed and _props(o, "objective")[0] not in named
+        ]
+        assert rows_named == [], label
+
+
+@pytest.mark.parametrize(
+    ("drop", "undecided"),
+    [
+        (
+            "RC-7",
+            {"SC-4", "SC-39"},
+        ),  # the in-pod reader always writes RC-7 beside RC-1: a workload without it was not read
+        ("RC-2", {"AC-3", "AC-6", "IA-5"}),  # and with no RC-2 row nothing shows the identity reader looked for RC-8
+    ],
+)
+def test_a_workload_missing_a_mapped_objective_leaves_its_controls_undetermined(drop: str, undecided: set[str]) -> None:
+    report = _report([_dep(), _dep("api"), *BASE])
+    assert report["verdict"] == "contained"
+    del report["workloads"][0]["objectives"][drop]
+    result = export.assessment_results(report, timestamp=WHEN)["assessment-results"]["results"][0]
+    state = {f["title"].split(" ")[0]: f["target"]["status"]["state"] for f in result.get("findings", [])}
+    assert undecided.isdisjoint(state), sorted(undecided & set(state))
+    assert state.get("SC-7") == "satisfied", "the negative control: RC-4 has a row on every workload"
 
 
 def test_oscal_satisfies_nothing_while_the_report_itself_is_undetermined() -> None:
@@ -535,8 +834,15 @@ def test_the_catalogue_prints_each_controls_nist_ids(capsys: pytest.CaptureFixtu
         assert [n["section"] for n in nist["800-190"]] == list(sections)
     assert by_id["SPEC-RBAC"]["nist"]["800-53"], "an audit control's ids come from the audit's own table"
     assert "nist" not in by_id["IMG-USER"], "no mapping is absent, not an empty list"
+    # Each entry says, on its own, which framework's ids nobody checked (rt24 L1): in JSON and on the text line.
+    checked = by_id["RC-1"]["nist"]["checked"]
+    assert checked == {s["framework"]: s["checked"] for s in cat["nist"]} and checked["800-53"]
     assert cli.main(["posture", "controls"]) == 0
-    assert "NIST SP 800-53: AC-6, CM-7, SC-39" in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert "NIST SP 800-53: AC-6, CM-7, SC-39" in text
+    mark = "" if checked["800-190"] else " (unverified)"
+    assert f"NIST SP 800-190{mark}: 4.4, 4.5" in text
+    assert ("NIST SP 800-190: " in text) == bool(checked["800-190"]), "an unchecked framework is never printed bare"
 
 
 def test_the_guide_holds_the_table_and_the_export_commands() -> None:
@@ -641,7 +947,11 @@ def _cases() -> dict[str, Doc]:
 
     events = [OPENING, _event("create", "pods", "web-5d8f-x7k2q", sub="exec")]
     log = runtime.read([json.dumps(e) for e in events], since="2026-12-08T10:00:00Z")
+    odd = _dep()
+    odd["metadata"]["name"] = "web\nx"  # a name YAML can carry and OSCAL's single-line title cannot (rt24 M2)
     return {
+        "newline-name": _report([odd, *BASE], accepted=frozenset()),
+        "many-reasons": _report(_many()),
         "contained": _report([_dep(), *BASE]),
         "mixed": _report(MIXED),
         "undetermined": _report(MIXED, accepted=frozenset()),
