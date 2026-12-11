@@ -820,15 +820,32 @@ def _pod_addresses(w: _Workloads) -> dict[tuple[str, str], tuple[str, set[str]]]
     return out
 
 
-def _token_away(log: Log, w: _Workloads) -> tuple[list[tuple[Event, str, str]], int, int]:
+@dataclass
+class _Uncompared:
+    """Requests made with the bound token of a pod the input holds no status for (G509): nothing says where that pod
+    is, so where its token was used cannot be compared."""
+
+    requests: int = 0
+    sources: set[str] = field(default_factory=set)
+    why: str = "the input holds no status for that pod (export the Pods with their status)"
+
+
+def _token_away(
+    log: Log, w: _Workloads
+) -> tuple[list[tuple[Event, str, str]], int, int, dict[tuple[str, str], _Uncompared]]:
     """Requests made with a pod's bound token from an address that is neither the pod's nor its node's (G487):
     (event, namespace, pod) for each, how many requests were compared, how many named an earlier pod of the name.
 
     Every request counts, refused or not, and whenever it was made: a refused request still presented the token, and
     a token taken before the review stays valid after it. Nothing is compared unless at least one request in the log
     came from its own pod's address or node's: otherwise something between the pods and the API server (a load
-    balancer, NAT) hides where requests come from, and every request would read as one from elsewhere."""
+    balancer, NAT) hides where requests come from, and every request would read as one from elsewhere.
+
+    The fourth answer is each pod whose token was used and that the input holds no status for (G509): one compared
+    pod used to vouch for every other, and a log read without exported Pods compared nothing and said so only in a
+    note, while the verdict stayed contained (Fable lead round 4, FP-2)."""
     known = _pod_addresses(w)
+    uncompared: dict[tuple[str, str], _Uncompared] = {}
     #: Every address the input places, any pod's or node's. A load balancer or NAT cannot produce one of them.
     placed = {a for _, addresses in known.values() for a in addresses}
     candidates: list[tuple[Event, str, str, bool]] = []
@@ -839,6 +856,9 @@ def _token_away(log: Log, w: _Workloads) -> tuple[list[tuple[Event, str, str]], 
             continue
         ns = account.removeprefix("system:serviceaccount:").partition(":")[0]
         if (ns, pod) not in known:
+            seen = uncompared.setdefault((ns, pod), _Uncompared())
+            seen.requests += 1
+            seen.sources.add(e.source)
             continue
         uid, addresses = known[(ns, pod)]
         if uid and token_uid and uid != token_uid:
@@ -848,12 +868,39 @@ def _token_away(log: Log, w: _Workloads) -> tuple[list[tuple[Event, str, str]], 
     # A request by anybody from an address the input places -- a pod's, the thief's own pod's (rt4 F1), a kubelet's
     # from its node -- shows that the log sees where requests come from.
     if not candidates or not log.sources & placed:
-        return [], 0, other_uid
-    return [(e, ns, pod) for e, ns, pod, home in candidates if not home], len(candidates), other_uid
+        # Nothing could be compared: every request with a pod's token is one nobody placed (G509).
+        hidden = (
+            "no request in the log came from a pod's own address or node's, so something between the pods and the "
+            "API server (a load balancer, NAT) hides where requests come from"
+        )
+        for e, ns, pod, _home in candidates:
+            seen = uncompared.setdefault((ns, pod), _Uncompared(why=hidden))
+            seen.requests += 1
+            seen.sources.add(e.source)
+        return [], 0, other_uid, uncompared
+    away = [(e, ns, pod) for e, ns, pod, home in candidates if not home]
+    return away, len(candidates), other_uid, uncompared
 
 
-def _token_use(compared: int, other_uid: int, w: _Workloads) -> dict[str, Any]:
+def _token_use(
+    compared: int, other_uid: int, w: _Workloads, uncompared: dict[tuple[str, str], _Uncompared] | None = None
+) -> dict[str, Any]:
     out: dict[str, Any] = {"compared": compared, "earlierPod": other_uid}
+    listed = [
+        {
+            "pod": f"{ns}/{pod}",
+            "requests": u.requests,
+            "sources": sorted(u.sources)[:3],
+            "sourcesWithheld": max(0, len(u.sources) - 3),
+            "workloads": w.of_pod(ns, pod),
+            "why": u.why,
+        }
+        for (ns, pod), u in sorted((uncompared or {}).items())
+    ]
+    out["uncompared"] = listed[:MAX_LISTED]
+    out["uncomparedWithheld"] = max(0, len(listed) - MAX_LISTED)
+    if compared:
+        out["sameNode"] = "a pod's node counts as its own, so the token used from the same node is not told apart"
     if not compared:
         out["notCompared"] = (
             "the input holds no Pod with its status (a cluster export's), so no address to compare with"
@@ -938,11 +985,21 @@ def judge(
         for oid in oids:
             edges.setdefault(ref, {}).setdefault(oid, []).append(e)
 
-    away, compared, other_uid = _token_away(log, w)
+    away, compared, other_uid, uncompared = _token_away(log, w)
     for e, ns, pod in away:
         for ref in w.of_pod(ns, pod):
             dst = f"running:its token was used from {e.source}, which is neither pod {pod}'s address nor its node's"
             add(ref, ("RC-2",), "can", dst, f"audit event {e.at or '(no time)'}")
+    for (ns, pod), u in sorted(uncompared.items()):
+        # Where the token was used cannot be told: the review holds no status for the pod (G509). Its own workload
+        # is undetermined on RC-2; a pod no reviewed workload owns is listed and changes nothing here.
+        sources = ", ".join(sorted(u.sources)[:3]) + (f" and {len(u.sources) - 3} more" if len(u.sources) > 3 else "")
+        for ref in w.of_pod(ns, pod):
+            dst = (
+                f"running:pod {pod}'s token was used in {u.requests} request(s) from {sources}, and whether that is "
+                f"the pod's own address cannot be told: {u.why}"
+            )
+            add(ref, ("RC-2",), "can", dst, "audit log")
     for e in log.events:
         if not _after(log, e):
             continue
@@ -1069,7 +1126,7 @@ def judge(
         "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
-        "tokenUse": _token_use(compared, other_uid, w),
+        "tokenUse": _token_use(compared, other_uid, w, uncompared),
         "reasons": log.reasons,
         "policy": (
             {"given": True, "unwritten": len(log.blind)}

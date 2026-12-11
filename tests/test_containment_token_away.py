@@ -154,12 +154,17 @@ def test_a_refused_request_still_shows_where_the_token_is() -> None:
 
 
 def test_a_log_that_never_shows_a_pod_its_own_address_compares_nothing_and_says_so() -> None:
-    """Behind a load balancer every request comes from the balancer: nothing can be compared, and nothing is claimed
-    either way."""
+    """Behind a load balancer every request comes from the balancer: nothing can be compared. This test used to
+    assert `contained` here, which claimed the token was used nowhere else when nobody could tell (G509): the
+    workload whose token was used is undetermined on RC-2, and the report names the pod and why."""
     report = _run([_use([OTHER], n=1), _use([OTHER], n=2)])
-    assert report["verdict"] == "contained"
+    assert report["verdict"] == "undetermined"
+    assert _web(report)["objectives"]["RC-2"] == "undetermined"
     use = report["runtime"]["tokenUse"]
     assert use["compared"] == 0 and "hides" in use["notCompared"]
+    (entry,) = use["uncompared"]
+    assert (entry["pod"], entry["requests"], entry["sources"]) == ("shop/web", 2, [OTHER])
+    assert "load balancer" in entry["why"]
     assert any("token" in line and "not compared" in line for line in assess.render_text(report))
 
 
@@ -169,10 +174,12 @@ def test_a_token_of_an_earlier_pod_of_the_same_name_is_not_compared_with_this_on
 
 
 def test_a_pod_without_status_is_not_compared() -> None:
-    """A manifest from git has no addresses; the check needs a cluster export's Pods."""
+    """A manifest from git has no addresses; the check needs a cluster export's Pods. Its token was used, and where
+    cannot be told, so the workload is undetermined on RC-2, not contained (G509; this test used to assert it was)."""
     report = _run([_use([OTHER], n=2)], _docs(_pod(status=False)))
-    assert report["verdict"] == "contained"
+    assert report["verdict"] == "undetermined"
     assert report["runtime"]["tokenUse"]["compared"] == 0
+    assert "no status" in report["runtime"]["tokenUse"]["uncompared"][0]["why"]
 
 
 def test_an_impersonated_request_is_not_a_token_out_of_its_pod() -> None:
@@ -255,9 +262,12 @@ def test_a_kubelet_on_its_node_shows_the_log_sees_addresses() -> None:
     nothing hides where requests come from, so the token used from outside is caught."""
     kubelet = {**OPENING, "auditID": "kubelet", "user": {"username": "system:node:n1"}, "sourceIPs": [NODE_IP]}
     assert _run([kubelet, _use([OTHER], n=2)])["verdict"] == "undetermined"
-    # Behind a load balancer the kubelet's requests come from the balancer too: still nothing is compared.
+    # Behind a load balancer the kubelet's requests come from the balancer too: still nothing is compared, and the
+    # token's use is undetermined, not clean (G509).
     hidden = {**kubelet, "sourceIPs": ["10.0.0.4"]}
-    assert _run([hidden, _use([OTHER], n=2)])["verdict"] == "contained"
+    report = _run([hidden, _use([OTHER], n=2)])
+    assert report["verdict"] == "undetermined"
+    assert report["runtime"]["tokenUse"]["compared"] == 0 and report["runtime"]["tokenUse"]["uncompared"]
 
 
 def test_a_workloads_account_that_impersonated_somebody_shows_a_right_the_input_may_not_hold() -> None:

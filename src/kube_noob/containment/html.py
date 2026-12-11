@@ -379,6 +379,23 @@ def _runtime(ran: object) -> tuple[str, bool]:
             f'<p class="caveat">Where each pod&#39;s token was used: not compared. '
             f"{_t(use.get('notCompared'), 400)}.</p>"
         )
+    if isinstance(use, dict):
+        uncompared = _items(use.get("uncompared"))
+        if uncompared is None:
+            groups.append('<p class="unreadable">The pods whose token use was not compared are unreadable.</p>')
+        elif uncompared:
+            groups.append(
+                "<h3>Tokens used where nobody could tell from where</h3><ul>"
+                + "".join(
+                    f"<li>{_t(u.get('pod'), 200)}: {_t(u.get('requests'), 12)} requests from "
+                    f"{_t(', '.join(str(a) for a in _items(u.get('sources')) or []), 200)}; "
+                    f"{_t(u.get('why'), 300)}</li>"
+                    if isinstance(u, dict)
+                    else '<li class="unreadable">an unreadable entry</li>'
+                    for u in uncompared
+                )
+                + f"{_more(use.get('uncomparedWithheld'), ' pods')}</ul>"
+            )
     reasons = _list(ran.get("reasons"))
     policy = _dict(ran.get("policy"))
     lead = (

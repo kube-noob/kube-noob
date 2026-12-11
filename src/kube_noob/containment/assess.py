@@ -566,6 +566,18 @@ def _runtime_lines(ran: dict[str, Any] | None) -> list[str]:
         lines.append(f"  and {away_more} more tokens used away from their pods")
     if "notCompared" in ran["tokenUse"]:
         lines.append(f"  where each pod's token was used: not compared; {ran['tokenUse']['notCompared']}")
+    elif ran["tokenUse"].get("sameNode"):
+        lines.append(f"  where each pod's token was used: compared; {ran['tokenUse']['sameNode']}")
+    uncompared = ran["tokenUse"].get("uncompared") or []
+    for u in uncompared[:10]:
+        owners = ", ".join(f"'{flat(r)}'" for r in u["workloads"]) or "no workload here (listed only)"
+        lines.append(
+            f"  token use not compared: pod '{flat(u['pod'])}' ({owners}), {u['requests']} request(s) from "
+            f"{', '.join(flat(a) for a in u['sources'])}; {flat(u['why'])}"
+        )
+    more = max(0, len(uncompared) - 10) + int(ran["tokenUse"].get("uncomparedWithheld", 0))
+    if more:
+        lines.append(f"  and {more} more pods whose token use was not compared; --format json lists the first 50")
     return lines
 
 
