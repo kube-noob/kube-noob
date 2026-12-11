@@ -26,7 +26,7 @@ from kube_noob.cli import build_parser, main
 from kube_noob.containment import profile, tripwires
 from kube_noob.errors import ConfigError, KubeNoobError
 from tests.test_containment_canary import DOCS as CANARY_DOCS
-from tests.test_containment_sideways import ALL, BASE, NS, _dep
+from tests.test_containment_sideways import ALL, BASE, NS, _dep, _np, _sa
 
 Doc = dict[str, Any]
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,7 +95,7 @@ def test_the_negative_control_without_enforce_the_output_is_the_bytes_it_was(
 
 
 def test_the_module_load_policy_overrides_and_kills_an_explicit_load() -> None:
-    pol = _policy(_plan(), "module-load")
+    pol = _policy(_plan(mode="enforce"), "module-load")
     assert (pol["apiVersion"], pol["kind"]) == ("cilium.io/v1alpha1", "TracingPolicyNamespaced")
     assert pol["metadata"]["namespace"] == NS
     assert pol["spec"]["podSelector"] == {"matchLabels": {"app": "web"}}
@@ -114,7 +114,7 @@ def test_the_module_load_policy_overrides_and_kills_an_explicit_load() -> None:
 
 
 def test_the_escape_writes_policy_overrides_and_kills_a_write_to_an_escape_hatch() -> None:
-    pol = _policy(_plan(), "escape-writes")
+    pol = _policy(_plan(mode="enforce"), "escape-writes")
     (probe,) = pol["spec"]["kprobes"]
     assert probe["call"] == "security_file_permission" and probe["syscall"] is False
     (sel,) = probe["selectors"]
@@ -128,7 +128,7 @@ def test_the_escape_writes_policy_overrides_and_kills_a_write_to_an_escape_hatch
 def test_every_policy_says_what_it_does_where_and_from_what(template: str) -> None:
     from kube_noob import __version__
 
-    plan = _plan(templates=(template,), mode="enforce")
+    plan = _plan([_dep(), _dep("api"), _namespace(), *BASE], templates=(template,), mode="enforce")
     pol = _policy(plan, template)
     notes = {k.removeprefix("kube-noob.io/"): v for k, v in pol["metadata"]["annotations"].items()}
     assert set(tripwires._REQUIRED_ANNOTATIONS) <= set(notes)
@@ -173,14 +173,14 @@ def test_every_generated_policy_holds_to_the_vendored_crd_schema_and_parses_back
         (lambda p: p["metadata"]["annotations"].pop("kube-noob.io/rollback"), "lacks kube-noob.io/rollback"),
         (lambda p: p["spec"].update(options=[{"name": "disable-kprobe-multi", "value": "1"}]), "policy-mode once"),
         (lambda p: p["spec"]["options"][1].update(value="kill"), "policy-mode once"),
-        (lambda p: p["metadata"]["annotations"].update({"kube-noob.io/mode": "enforce"}), "disagree"),
+        (lambda p: p["metadata"]["annotations"].update({"kube-noob.io/mode": "monitor"}), "disagree"),
         (lambda p: p["metadata"]["annotations"].update({"kube-noob.io/verdict": "undetermined"}), "contained"),
     ],
 )
 def test_the_validator_refuses_what_tetragon_or_the_api_server_would_not_take_as_written(
     break_it: Any, said: str
 ) -> None:
-    pol = copy.deepcopy(_policy(_plan(), "module-load"))
+    pol = copy.deepcopy(_policy(_plan(mode="enforce"), "module-load"))
     break_it(pol)
     assert any(said in why for why in tripwires.validate_policy(pol))
 
@@ -409,7 +409,7 @@ def test_generation_opens_no_connection_and_runs_no_process(
     code, out, _ = _run(
         ["posture", "tripwires", "-f", str(m), "--profile", str(p), "--enforce", "--canary", "auto"], capsys
     )
-    assert code == 0 and "kind: TracingPolicyNamespaced" in out
+    assert code == 0 and '"kind": "TracingPolicyNamespaced"' in out
 
 
 def test_there_is_no_apply_path() -> None:
@@ -526,7 +526,9 @@ def test_module_load_states_its_kernel_and_claims_nothing_before_5_10() -> None:
 def test_a_module_the_kernel_requests_is_its_own_template_generated_only_when_named() -> None:
     assert "module-autoload" in tripwires.ELIGIBLE and "module-autoload" not in tripwires.DEFAULT_TEMPLATES
     assert {p["template"] for p in _plan()["policies"]} == {"module-load", "escape-writes"}
-    pol = _policy(_plan(templates=("module-autoload",)), "module-autoload")
+    pol = _policy(
+        _plan([_dep(), _namespace(), *BASE], templates=("module-autoload",), mode="enforce"), "module-autoload"
+    )
     (probe,) = pol["spec"]["kprobes"]
     assert probe["call"] == "security_kernel_module_request"
     assert [a for s in probe["selectors"] for a in s["matchActions"]] == [{"action": "Override", "argError": -1}]
@@ -684,3 +686,172 @@ def test_more_policies_on_one_kernel_function_than_the_limit_are_refused() -> No
 def test_the_order_of_the_input_documents_does_not_change_the_bytes() -> None:
     docs = [_dep(), _dep("api"), *BASE]
     assert tripwires.render_enforcement(_plan(docs)) == tripwires.render_enforcement(_plan(list(reversed(docs))))
+
+
+# -- red team rt33 -----------------------------------------------------------------------------------------------------
+
+#: rt33's scalars: each is a string in the input, and a bool, a number or null to a YAML 1.1 loader when unquoted.
+YAML11_SCALARS = {
+    "y": "bool",
+    "n": "bool",
+    "N": "bool",
+    "yes": "bool",
+    "no": "bool",
+    "on": "bool",
+    "off": "bool",
+    "true": "bool",
+    "0o17": "int",
+    "0x1F": "int",
+    "0B1": "int",
+    "1e3": "float",
+    "1E3": "float",
+    "1e-3": "float",
+    "~": "null",
+    "null": "null",
+}
+
+
+@pytest.mark.parametrize(("scalar", "kind"), sorted(YAML11_SCALARS.items()))
+def test_the_yaml_1_1_resolver_types_what_go_yaml_would(scalar: str, kind: str) -> None:
+    assert tripwires.yaml11_type(scalar) == kind
+    assert tripwires.yaml11_type("web") == tripwires.yaml11_type("v1") == "str"
+    assert tripwires.yaml11_type("-1") == "int" and tripwires.yaml11_type("false") == "bool"
+
+
+def _with(where: str, scalar: str) -> list[Doc]:
+    dep = _dep()
+    if where == "namespace":
+        dep["metadata"]["namespace"] = scalar
+        return [dep, _np(ns=scalar), _sa(ns=scalar), *BASE[2:]]
+    labels = {"app": "web", scalar: "x"} if where == "label-key" else {"app": "web", "k": scalar}
+    dep["spec"]["selector"]["matchLabels"] = dict(labels)
+    dep["spec"]["template"]["metadata"]["labels"] = dict(labels)
+    return [dep, *BASE]
+
+
+@pytest.mark.parametrize("where", ["label-key", "label-value", "namespace"])
+@pytest.mark.parametrize("scalar", sorted(YAML11_SCALARS))
+def test_every_string_in_a_policy_is_quoted_and_loads_as_the_string_it_was(where: str, scalar: str) -> None:
+    plan = _plan(_with(where, scalar), mode="enforce")
+    if plan["refused"]:
+        assert not plan["policies"]  # not a plain name or label: never written at all
+        return
+    assert plan["policies"] and plan["notGenerated"] == []
+    text = tripwires.render_enforcement(plan)
+    for pol in (p["policy"] for p in plan["policies"]):
+        if where == "namespace":
+            assert pol["metadata"]["namespace"] == scalar
+        elif where == "label-key":
+            assert pol["spec"]["podSelector"]["matchLabels"][scalar] == "x"
+        else:
+            assert pol["spec"]["podSelector"]["matchLabels"]["k"] == scalar
+    assert f'"{scalar}"' in text
+    body = [line for line in text.splitlines() if line and not line.startswith(("#", "---"))]
+    for line in body:
+        key = line.strip().removeprefix("- ").split(": ", 1)[0]
+        assert key.startswith('"') or key.lstrip("-").isdigit() or key in ("true", "false"), line
+    for node in yaml.compose_all(text):
+        if node is not None:
+            _assert_no_plain_string(node)
+
+
+def _assert_no_plain_string(node: Any) -> None:
+    if isinstance(node, yaml.MappingNode):
+        for k, v in node.value:
+            assert k.style == '"', k.value
+            _assert_no_plain_string(v)
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            _assert_no_plain_string(item)
+    elif node.style is None:
+        assert tripwires.yaml11_type(node.value) in ("int", "bool"), node.value
+
+
+def test_a_plain_scalar_a_yaml_1_1_loader_would_retype_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kube_noob.yamlio import TerminalSafeDumper
+
+    plan = _plan(_with("label-value", "y"), mode="enforce")
+    assert plan["policies"]
+    monkeypatch.setattr(tripwires, "_PolicyDumper", TerminalSafeDumper)  # PyYAML writes `y` plain: a 1.2 string
+    with pytest.raises(KubeNoobError, match=r"would not load as written under YAML 1\.1"):
+        tripwires.render_enforcement(plan)
+
+
+def _actions(plan: Doc) -> set[str]:
+    return {
+        a["action"]
+        for p in plan["policies"]
+        for probe in p["policy"]["spec"]["kprobes"]
+        for sel in probe.get("selectors", [])
+        for a in sel.get("matchActions", [])
+    }
+
+
+def test_a_monitor_file_carries_no_enforcement_action_so_no_tetragon_version_can_run_one() -> None:
+    every = ("module-load", "escape-writes", "module-autoload")
+    docs = [_dep(), _dep("api"), _namespace(), *BASE]
+    monitor, enforce = _plan(docs, templates=every), _plan(docs, templates=every, mode="enforce")
+    assert _actions(monitor) == set() and _actions(enforce) == {"Override", "Sigkill"}
+    for p in monitor["policies"]:
+        spec = json.dumps(p["policy"]["spec"])
+        assert "Sigkill" not in spec and "Override" not in spec and "matchActions" not in spec
+        assert {"name": "policy-mode", "value": "monitor"} in p["policy"]["spec"]["options"]
+        assert tripwires.validate_policy(p["policy"]) == []
+    autoload = _policy(monitor, "module-autoload")
+    assert "selectors" not in autoload["spec"]["kprobes"][0]  # every call of the hook is posted
+    escape = _policy(monitor, "escape-writes")["spec"]["kprobes"][0]["selectors"][0]
+    assert escape["matchArgs"][1]["values"] == ["2"]  # still only the writes it would act on
+    bad = copy.deepcopy(_policy(monitor, "module-load"))
+    bad["spec"]["kprobes"][0]["selectors"][0]["matchActions"] = [{"action": "Sigkill"}]
+    assert any("a monitor policy carries Sigkill" in why for why in tripwires.validate_policy(bad))
+    text = tripwires.render_enforcement(monitor)
+    assert "tetra tracingpolicy list" in text and "tetra tp set-mode" in text
+
+
+def test_module_autoload_needs_the_namespace_object_to_rule_out_a_mesh(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    every = ("module-load", "module-autoload")
+    plan = _plan([_dep(), *BASE], templates=every)
+    assert {p["template"] for p in plan["policies"]} == {"module-load"}
+    assert plan["notGenerated"] == [
+        {
+            "workload": "Deployment/shop/web",
+            "template": "module-autoload",
+            "reason": "its Namespace object is not in the input, so mesh injection cannot be ruled out",
+        }
+    ]
+    assert {p["template"] for p in _plan([_dep(), _namespace(), *BASE], templates=every)["policies"]} == set(every)
+    m, p = _files(tmp_path, [_dep(), *BASE])
+    argv = [
+        "posture",
+        "tripwires",
+        "-f",
+        str(m),
+        "--profile",
+        str(p),
+        "--enforce",
+        "--enforce-template",
+        ",".join(every),
+    ]
+    code, out, err = _run(argv, capsys)
+    assert code == 0 and "# Not generated: Deployment/shop/web (module-autoload): its Namespace object" in out
+    assert "mesh injection cannot be ruled out" in err
+
+
+def test_the_file_says_its_scope_was_checked_against_the_input_only_and_what_a_hook_costs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _plan(mode="enforce")
+    for p in plan["policies"]:
+        assert "checked against the objects given only" in p["policy"]["metadata"]["annotations"]["kube-noob.io/scope"]
+    escape = _policy(plan, "escape-writes")["metadata"]["annotations"]
+    assert "every read and write by every process on the node" in escape["kube-noob.io/node-cost"]
+    assert "kube-noob.io/node-cost" not in _policy(plan, "module-load")["metadata"]["annotations"]
+    text = tripwires.render_enforcement(plan)
+    assert "Scope was checked against the objects given only" in text and "every read and write" in text
+    m, p = _files(tmp_path)
+    code, _, err = _run(
+        ["posture", "tripwires", "-f", str(m), "--profile", str(p), "--enforce", "--enforce-mode", "enforce"], capsys
+    )
+    assert code == 0 and "checked against the objects given only" in err and "tetra tracingpolicy list" in err

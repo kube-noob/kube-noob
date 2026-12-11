@@ -5515,6 +5515,13 @@ def _posture_enforce(a: argparse.Namespace, data: list[Any], prof: Any) -> int:
             f"{len(plan['notGenerated'])} workload(s) got no enforcement policy: {listed(plan['notGenerated'])}",
             file=sys.stderr,
         )
+    if mode == "enforce":
+        print(
+            "policy-mode enforce: these policies kill and override. Their scope was "
+            + tripwires._SCOPE_CHECKED
+            + f". {tripwires._CONFIRM_MODE[0].upper()}{tripwires._CONFIRM_MODE[1:]}.",
+            file=sys.stderr,
+        )
     print(
         f"policy-mode {mode}; policies per kernel function (kube-noob's limit is {tripwires.MAX_PER_HOOK}): "
         + ", ".join(f"{call} {n}" for call, n in plan["policiesPerHook"].items()),

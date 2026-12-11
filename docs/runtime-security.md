@@ -278,8 +278,11 @@ namespace; or a `podSelector` or `containerSelector` on a `TracingPolicy`, which
 
 `posture tripwires --enforce` writes Tetragon `TracingPolicyNamespaced` files that can act: with `policy-mode`
 `enforce` they kill a process (`Sigkill`) and make a kernel call fail (`Override`) in the pods they select. It is
-opt-in, it generates text, it writes `policy-mode: monitor` unless `--enforce-mode enforce` is given, and it generates
-only a small set of reviewed templates. Without `--enforce` the command writes the warning-only Falco rules above,
+opt-in, it generates text, and it generates only a small set of reviewed templates. Unless `--enforce-mode enforce`
+is given it writes them in monitor mode: `policy-mode: monitor`, and no `Sigkill` and no `Override` anywhere in the
+file, so it cannot act even on a Tetragon that does not know `policy-mode` (Tetragon ignores an option it does not
+know without a word: `pkg/sensors/tracing/options.go`, `getSpecOptions`). Each selector keeps what it matches and
+posts its event. Without `--enforce` the command writes the warning-only Falco rules above,
 byte for byte as before.
 
 ```bash
@@ -305,7 +308,12 @@ generated from. The digest does not depend on the order of the input documents, 
 bytes. Each policy is checked against Tetragon's own CRD schema (vendored, pruned to the fields written, with every
 other field refused, because the API server would drop an unknown one without a word) and against what that schema
 cannot say: an explicit `syscall: false` (the CRD defaults it to true), an `Override` Tetragon would accept, and one
-`policy-mode`. The whole file is then parsed back and refused unless it holds exactly the generated policies.
+`policy-mode`. Every string in a policy, key and value, is written double-quoted, because kubectl and Tetragon load
+YAML with a YAML 1.1 resolver (sigs.k8s.io/yaml over go-yaml v2) that reads an unquoted `y`, `on`, `0o17`, `1e3` or
+`~` as a bool, a number or null: a selector `{y: web}` would load as a different selector. The whole file is then
+parsed back and refused unless it holds exactly the generated policies, and unless every unquoted scalar in it is one
+a YAML 1.1 loader types as kube-noob wrote it (the YAML 1.1 bool, int, float and null forms, with go-yaml's `0o`, `0b`
+and `0x` prefixes and exponents without a dot).
 
 | Template | Default | Hooks | Action | Kills | Prevents |
 |---|---|---|---|---|---|
@@ -318,7 +326,9 @@ The hooks are the ones cilium/tetragon's own policies use (`examples/tracingpoli
 `examples/quickstart/file_monitoring_enforce.yaml`, `docs/content/en/docs/use-cases/filename-access.md`). Reverse-shell
 indicators stay monitor only: a reverse shell is recognised by heuristics that `kubectl exec` sessions, exec probes and
 ordinary scripts also match, and a kill on a heuristic takes down healthy pods. `module-autoload` is not generated
-unless named because ordinary software needs modules the kernel loads on request.
+unless named because ordinary software needs modules the kernel loads on request, and a workload whose Namespace
+object is not in the input gets no `module-autoload` policy (listed): a mesh is turned on for a namespace on that
+object, so its absence cannot rule one out.
 
 **What it never does.** It never applies a policy and never contacts a cluster: there is no flag that would, and the
 output is a file you apply yourself. It never generates a node-wide policy (`TracingPolicy`, a `hostSelector`, an empty
@@ -344,9 +354,15 @@ run that would generate nothing, since an empty file must not read as enforcemen
    (`bpf/process/generic_calls.h`, `do_actions`).
 2. Review the matches: `posture contain --sensor-events` reads them back to the workload. A match on a workload you
    meant to enforce on is a false positive to resolve first.
-3. Validate the scope: run each policy's `kube-noob.io/validate-scope` command on the cluster; pods the input does not
-   hold that carry the same labels are selected too.
-4. Approve, re-run with `--enforce-mode enforce`, and apply that file in place of the monitor one.
+3. Validate the scope: the scope was checked against the objects given only, so a DaemonSet, StatefulSet or Pod with
+   the same labels in the namespace that was not given is selected too. Run each policy's
+   `kube-noob.io/validate-scope` command on the cluster before applying.
+4. Approve, re-run with `--enforce-mode enforce`, and apply that file in place of the monitor one. Then run
+   `tetra tracingpolicy list` and confirm each policy's MODE. A mode given when the policy is loaded (`tetra
+   tracingpolicy add --mode`) or set at runtime (`tetra tp set-mode`) overrides the policy's own `policy-mode`
+   (Tetragon's `docs/concepts/tracing-policy/mode.md`), and the BPF side runs the actions when it cannot read the
+   policy's mode at all (`bpf/process/generic_calls.h`, `do_actions`), which is why a monitor file carries none. Which
+   Tetragon release first read `policy-mode` was not confirmed here; the MODE column is the check.
 
 **Semantics and prerequisites.** `Sigkill` terminates the process synchronously but does not guarantee the operation is
 prevented: "a SIGKILL sent in a write() system call does not guarantee that the data will not be written"
@@ -369,7 +385,9 @@ this template.
 
 Each `Override` on a `security_` hook is its own `fmod_ret` program on that kernel function's BPF trampoline, which
 holds at most 38 programs of every kind together (27 on s390x: `BPF_MAX_TRAMP_LINKS`, `include/linux/bpf.h`), and each
-runs on the function's hot path -- `security_file_permission`'s on every read and write. kube-noob refuses a file with
+runs on the function's hot path -- `security_file_permission`'s on every read and write by every process on the
+node, before the program checks its `podSelector` (the file's header and each `escape-writes` policy's
+`kube-noob.io/node-cost` say so). kube-noob refuses a file with
 more than 32 policies on one function (its own limit, leaving room for the node's other programs) and prints the count
 per function on stderr.
 
@@ -735,7 +753,7 @@ What each one checks:
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)
 - **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked; posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS cannot show were absent, the new workloads not contained, the paths closed only where the objective is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, with since.summary's counts, regressed (something observed got worse) and checked (the comparison was made in full; false is 'could not tell'); the exit code is always the assessment's.
-- **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing; with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon TracingPolicyNamespaced files for contained workloads only, in policy-mode monitor unless --enforce-mode enforce is given, for the reviewed templates module-load (Linux 5.10 or later) and escape-writes (module-autoload only when named): Override and Sigkill on security_ hooks, scoped to the controller's own selector in the namespace the manifest states, written and never applied; an identity or scope that cannot be established, reverse-shell (monitor only), an Override Tetragon would not honour, or more than 32 policies on one kernel function is refused; a pod a service mesh injects into, or with hostUsers: false, is listed and gets none. (evidence that can take it away: `--sensor-events`)
+- **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing; with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon TracingPolicyNamespaced files for contained workloads only, in monitor mode (no Sigkill or Override at all) unless --enforce-mode enforce is given, every string double-quoted, for the reviewed templates module-load (Linux 5.10 or later) and escape-writes (module-autoload only when named): Override and Sigkill on security_ hooks, scoped to the controller's own selector in the namespace the manifest states, written and never applied; an identity or scope that cannot be established, reverse-shell (monitor only), an Override Tetragon would not honour, or more than 32 policies on one kernel function is refused; a pod a service mesh injects into, or with hostUsers: false, is listed and gets none. (evidence that can take it away: `--sensor-events`)
 
 #### Assumptions a containment profile can accept
 

@@ -34,6 +34,7 @@ import yaml
 from kube_noob import attack_paths as ap
 from kube_noob.containment import assess, network, profile
 from kube_noob.errors import ConfigError, KubeNoobError
+from kube_noob.yamlio import TerminalSafeDumper
 
 SCHEMA = "kube-noob/tripwires v1"
 PREFIX = "kube-noob tripwire: "
@@ -386,8 +387,23 @@ ANNOTATION = "kube-noob.io/"
 #: BPF program skips the enforcement actions and still posts the event (bpf/process/generic_calls.h do_actions:
 #: "if it is, skip enforcement actions"; `post` stays true), so a monitor-mode policy shows what it would have acted on.
 MODES = ("monitor", "enforce")
-#: Monitor first: `enforce` is written only when it is asked for by name (rt31 M4).
+#: Monitor first: `enforce` is written only when it is asked for by name (rt31 M4). A monitor file carries no
+#: enforcement action at all, so it cannot act on any Tetragon version: one that does not know `policy-mode` ignores
+#: the option without a word (pkg/sensors/tracing/options.go getSpecOptions skips a name it does not know) and would
+#: otherwise run the actions (rt33 M1). A selector with no matchActions posts its event (do_actions: `post` starts
+#: true); the BPF side also falls back to enforce when it cannot read the policy's mode (do_actions: `enforce_mode`
+#: stays true when the policy_conf lookup fails), which a file with no actions does not care about either.
 DEFAULT_MODE = "monitor"
+_ENFORCING_ACTIONS = frozenset({"Sigkill", "Override", "Signal", "NotifyEnforcer"})
+_CONFIRM_MODE = (
+    "after applying, run `tetra tracingpolicy list` and confirm that this policy's MODE column reads as written; "
+    "`tetra tracingpolicy add --mode` and `tetra tp set-mode` override the policy's own policy-mode "
+    "(docs/concepts/tracing-policy/mode.md)"
+)
+_SCOPE_CHECKED = (
+    "checked against the objects given only: a DaemonSet, StatefulSet or Pod with the same labels in this namespace "
+    "that was not given is selected too; run the validate-scope command before applying"
+)
 #: kernel_read_file_id READING_MODULE and kernel_load_data_id LOADING_MODULE are 2 from Linux 5.10
 #: (include/linux/kernel_read_file.h at v5.10: UNKNOWN, FIRMWARE, MODULE; Tetragon's examples/tracingpolicy/
 #: modules-nohost.yaml matches "2"). Before 5.10 they were not: include/linux/fs.h at v5.4 has FIRMWARE_PREALLOC_BUFFER
@@ -467,6 +483,8 @@ class Template:
     refusal: str = ""
     default: bool = True
     prerequisites: tuple[str, ...] = ()
+    #: What the policy costs every process on the node, not only the pods it selects.
+    node_cost: str = ""
 
 
 def _override_kill() -> list[dict[str, Any]]:
@@ -600,6 +618,8 @@ TEMPLATES: dict[str, Template] = {
         source="cilium/tetragon examples/quickstart/file_monitoring_enforce.yaml, "
         "examples/tracingpolicy/filename_monitoring.yaml, docs/content/en/docs/use-cases/filename-access.md",
         probes=_escape_probes(),
+        node_cost="security_file_permission runs on every read and write by every process on the node, and the "
+        "policy's program runs on each of them before its podSelector is checked; MAX_PER_HOOK bounds how many",
     ),
     "reverse-shell": Template(
         "reverse-shell",
@@ -849,10 +869,9 @@ def _policy(
     pname = _policy_name(t.name, kind, name)
     sel = _shown(scope["podSelector"]["matchLabels"])
     acting = mode == "enforce"
-    elided = (
-        "no, while policy-mode is monitor: Tetragon skips the action and still reports the match "
-        "(bpf/process/generic_calls.h do_actions); with policy-mode enforce: "
-    )
+    probes: list[dict[str, Any]] = json.loads(json.dumps(list(t.probes)))
+    if not acting:
+        probes = [_monitored(probe) for probe in probes]
     annotations = {
         "generated-by": f"kube-noob {__version__} runtime enforcement policy generation",
         "input-digest": f"sha256:{digest}",
@@ -861,15 +880,24 @@ def _policy(
         "template": t.name,
         "mode": mode,
         "trigger": t.trigger,
+        "confirm-mode": _CONFIRM_MODE,
         "scope": f"TracingPolicyNamespaced in namespace {ns}, podSelector {sel} (from {scope['origin']}); no host "
-        "processes, no other namespace",
+        f"processes, no other namespace; {_SCOPE_CHECKED}",
         "validate-scope": f"kubectl get pods -n {ns} -l {sel}",
-        "action": t.action,
-        "kills-process": t.kills if acting else elided + t.kills,
-        "prevents-operation": t.prevents if acting else elided + t.prevents,
+        "action": t.action
+        if acting
+        else f"none in this file (monitor mode): a match is posted as an event; --enforce-mode enforce writes: "
+        f"{t.action}",
+        "kills-process": t.kills
+        if acting
+        else f"no: this file carries no Sigkill (monitor mode); --enforce-mode enforce writes one: {t.kills}",
+        "prevents-operation": t.prevents
+        if acting
+        else f"no: this file carries no Override (monitor mode); --enforce-mode enforce writes one: {t.prevents}",
         "prerequisites": "; ".join((*t.prerequisites, *_PREREQUISITES)),
         "false-positive-risks": "; ".join(t.false_positives),
         "source": t.source,
+        **({"node-cost": t.node_cost} if t.node_cost else {}),
         "promote": "reviewed in monitor mode first; re-run with --enforce-mode enforce to write policy-mode enforce"
         if not acting
         else "written in enforce mode; set policy-mode to monitor to stop the actions without removing the policy",
@@ -886,9 +914,23 @@ def _policy(
         "spec": {
             "podSelector": json.loads(json.dumps(scope["podSelector"])),
             "options": [dict(_MULTI_OFF), {"name": "policy-mode", "value": mode}],
-            "kprobes": json.loads(json.dumps(list(t.probes))),
+            "kprobes": probes,
         },
     }
+
+
+def _monitored(probe: dict[str, Any]) -> dict[str, Any]:
+    """The probe with every action taken out: each selector keeps what it matches and posts its event; a selector
+    that only acted is dropped, and a probe left with none posts every call of its hook (as Tetragon's own
+    monitor-kernel-modules.yaml hooks security_kernel_module_request)."""
+    out = dict(probe)
+    kept = [{k: v for k, v in sel.items() if k != "matchActions"} for sel in probe.get("selectors") or []]
+    kept = [sel for sel in kept if sel]
+    if kept:
+        out["selectors"] = kept
+    else:
+        out.pop("selectors", None)
+    return out
 
 
 def _schema() -> dict[str, Any]:
@@ -905,6 +947,7 @@ _REQUIRED_ANNOTATIONS = (
     "input-digest",
     "verdict",
     "mode",
+    "confirm-mode",
     "trigger",
     "scope",
     "action",
@@ -955,6 +998,22 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         problems.append(f"spec.options must state policy-mode once, as one of {', '.join(MODES)}")
     elif annotations.get(ANNOTATION + "mode", modes[0]) != modes[0]:
         problems.append("the mode annotation and the policy-mode option disagree")
+    elif modes[0] == "monitor":
+        acting = sorted(
+            {
+                str(a.get("action"))
+                for probe in spec.get("kprobes") or []
+                if isinstance(probe, dict)
+                for sel in probe.get("selectors") or []
+                if isinstance(sel, dict)
+                for a in sel.get("matchActions") or []
+                if isinstance(a, dict) and a.get("action") in _ENFORCING_ACTIONS
+            }
+        )
+        if acting:
+            problems.append(
+                f"a monitor policy carries {', '.join(acting)}: a Tetragon that does not know policy-mode would run it"
+            )
     for i, probe in enumerate(spec.get("kprobes") or []):
         if not isinstance(probe, dict):
             continue
@@ -1030,12 +1089,23 @@ def compile_enforcement(
         if injected:
             not_generated.append({"workload": ref, "reason": injected})
             continue
+        chosen = list(templates)
+        if "module-autoload" in chosen and ident[1] not in namespaces:
+            # A mesh is turned on for a namespace on its Namespace object: absent, it cannot be ruled out (rt33 M2).
+            chosen.remove("module-autoload")
+            not_generated.append(
+                {
+                    "workload": ref,
+                    "template": "module-autoload",
+                    "reason": "its Namespace object is not in the input, so mesh injection cannot be ruled out",
+                }
+            )
         others = [(r, o) for r, o in named if r != ref and ref not in belongs[r]]
         scope, why = _scope(ref, ident[0], ident[1], site, others)
         if scope is None:
             refused.append({"workload": ref, "reason": why})
             continue
-        for name in templates:
+        for name in chosen:
             policy = _policy(TEMPLATES[name], ref, ident, scope, report["inputDigest"], mode)
             problems = validate_policy(policy)
             if problems:
@@ -1074,8 +1144,15 @@ def compile_enforcement(
 ENFORCE_HEADER = (
     "kube-noob runtime enforcement policy generation: Tetragon TracingPolicyNamespaced files.\n"
     "NOTHING HERE HAS BEEN APPLIED. kube-noob never applies a policy and never contacts a cluster.\n"
-    "With policy-mode enforce, each policy below can KILL a process (Sigkill) and make a kernel call fail (Override)\n"
-    "in the pods it selects; with policy-mode monitor, Tetragon reports the match and does neither.\n"
+    "Written with --enforce-mode enforce, each policy below can KILL a process (Sigkill) and make a kernel call fail\n"
+    "(Override) in the pods it selects. Written in monitor mode (the default), a policy carries no Sigkill and no\n"
+    "Override at all, so it cannot act on any Tetragon version, and it says policy-mode monitor as well.\n"
+    "After applying, run `tetra tracingpolicy list` and confirm each policy's MODE; `tetra tracingpolicy add --mode`\n"
+    "and `tetra tp set-mode` override a policy's own policy-mode.\n"
+    "Scope was checked against the objects given only: a DaemonSet, StatefulSet or Pod with the same labels in a\n"
+    "policy's namespace that was not given is selected too. Run each policy's validate-scope command first.\n"
+    "Cost: a security_file_permission policy (escape-writes) runs on every read and write by every process on the\n"
+    "node, before its podSelector is checked.\n"
     "Promotion path, never automatic: monitor (`posture tripwires` without --enforce, then this file as written in\n"
     "monitor mode) -> review the matches (`posture contain --sensor-events`) -> validate the scope (each policy's\n"
     "validate-scope annotation) -> approve -> re-run with --enforce-mode enforce and apply that file.\n"
@@ -1094,7 +1171,6 @@ def render_enforcement(doc: dict[str, Any]) -> str:
     (KubeNoobError) unless the stream parses back to exactly the generated policies, so no text path can put a
     document in the file that kube-noob did not generate and validate (rt31 H1)."""
     from kube_noob import __version__
-    from kube_noob.yamlio import dump_yaml
 
     out = [
         _comment(ENFORCE_HEADER),
@@ -1109,7 +1185,14 @@ def render_enforcement(doc: dict[str, Any]) -> str:
         ),
         _comment(f"Generated by kube-noob {__version__} from input sha256:{doc['inputDigest']}."),
     ]
-    out += [_comment(f"Not generated: {n['workload']}: {n['reason']}.") for n in doc["notGenerated"]]
+    out += [
+        _comment(
+            f"Not generated: {n['workload']}"
+            + (f" ({n['template']})" if n.get("template") else "")
+            + f": {n['reason']}."
+        )
+        for n in doc["notGenerated"]
+    ]
     witness = doc.get("canary")
     if witness:
         out.append(
@@ -1144,7 +1227,7 @@ def render_enforcement(doc: dict[str, Any]) -> str:
                 f"generated by: {notes['generated-by']}, input {notes['input-digest']}\n"
                 f"rollback: {notes['rollback']}"
             )
-            + dump_yaml(p["policy"], sort_keys=False, default_flow_style=False, width=4096)
+            + yaml.dump(p["policy"], Dumper=_PolicyDumper, sort_keys=False, default_flow_style=False, width=4096)
         )
     text = "".join(out)
     _holds_only_the_policies(text, doc)
@@ -1164,3 +1247,80 @@ def _holds_only_the_policies(text: str, doc: dict[str, Any]) -> None:
             "the enforcement file does not hold exactly the generated policies, refused: "
             f"{len(parsed)} document(s) where {len(expected)} TracingPolicyNamespaced were generated"
         )
+    nodes = [n for n in yaml.compose_all(text) if n is not None]
+    for node, policy in zip(nodes, expected, strict=True):
+        why = _typed_as_written(node, policy, "")
+        if why:
+            raise KubeNoobError(f"the enforcement file would not load as written under YAML 1.1, refused: {why}")
+
+
+class _PolicyDumper(TerminalSafeDumper):
+    """Every string double-quoted, keys and values alike, so no YAML 1.1 loader types one as a bool, a number or
+    null (rt33 H1). Only the policies are written through it; the Falco rules keep their own writer, byte for byte."""
+
+
+def _quoted_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+
+_PolicyDumper.add_representer(str, _quoted_str)
+
+#: The YAML 1.1 implicit types a plain scalar takes in sigs.k8s.io/yaml, which kubectl and Tetragon load a policy
+#: with (go-yaml v2's YAML 1.1 resolver). From the YAML 1.1 type pages (https://yaml.org/type/bool.html, int.html,
+#: float.html, null.html; written from them, not fetched this session), widened to what go-yaml v2 also accepts: Go's
+#: base prefixes (0o, 0b, 0x in either case, through strconv.ParseInt with base 0) and an exponent without a dot
+#: (strconv.ParseFloat), which rt33 saw load as numbers.
+_YAML11 = (
+    ("bool", re.compile(r"y|Y|yes|Yes|YES|n|N|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF")),
+    ("null", re.compile(r"~|null|Null|NULL|")),
+    (
+        "int",
+        re.compile(
+            r"[-+]?(?:0[bB][0-1_]+|0[oO]?[0-7_]+|0|[1-9][0-9_]*|0[xX][0-9a-fA-F_]+|[1-9][0-9_]*(?::[0-5]?[0-9])+)"
+        ),
+    ),
+    (
+        "float",
+        re.compile(
+            r"[-+]?(?:[0-9][0-9_]*)?\.[0-9_]*(?:[eE][-+]?[0-9]+)?|[-+]?[0-9][0-9_]*[eE][-+]?[0-9]+"
+            r"|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"
+        ),
+    ),
+)
+
+
+def yaml11_type(plain: str) -> str:
+    """What a YAML 1.1 loader makes of this plain (unquoted) scalar: bool, null, int, float, or str."""
+    for name, pattern in _YAML11:
+        if pattern.fullmatch(plain):
+            return name
+    return "str"
+
+
+def _typed_as_written(node: Any, value: Any, where: str) -> str:
+    """Why ``node`` (as composed from the emitted text) would not load as ``value`` under YAML 1.1, or "". A string
+    must be quoted; a plain scalar must be one whose YAML 1.1 type is the value's own (a bool written plain must read
+    as a bool, an int as an int)."""
+    if isinstance(node, yaml.MappingNode) and isinstance(value, dict):
+        for key_node, value_node in node.value:
+            key = key_node.value
+            if key_node.style is None:
+                return f"{where or '(root)'}: the key {key!r} is not quoted"
+            why = _typed_as_written(value_node, value.get(key), f"{where}.{key}" if where else key)
+            if why:
+                return why
+        return ""
+    if isinstance(node, yaml.SequenceNode) and isinstance(value, list):
+        for i, (item, item_value) in enumerate(zip(node.value, value, strict=True)):
+            why = _typed_as_written(item, item_value, f"{where}.{i}")
+            if why:
+                return why
+        return ""
+    if isinstance(node, yaml.ScalarNode):
+        if isinstance(value, str):
+            return "" if node.style in ('"', "'") else f"{where}: the string {value!r} is not quoted"
+        wanted = "bool" if isinstance(value, bool) else "int" if isinstance(value, int) else "?"
+        if node.style is not None or yaml11_type(node.value) != wanted:
+            return f"{where}: {node.value!r} would load as {yaml11_type(node.value)}, not {wanted}"
+        return ""
+    return f"{where}: an unexpected node"
