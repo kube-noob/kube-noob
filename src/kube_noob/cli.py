@@ -5698,6 +5698,17 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             fixed=fixed_read,
         )
         digest = written["integrity"]["payloadDigest"]
+        absolute = sorted(
+            {str(i["path"]) for i in written["payload"]["inputs"] if i["path"] != "-" and Path(i["path"]).is_absolute()}
+        )
+        if absolute:
+            # A path is bound as given: an absolute one names this checkout, and a verification anywhere else does
+            # not read it (rt27 M3).
+            print(
+                f"warning: absolute paths bind this checkout ({len(absolute)}, e.g. {absolute[0]}); a check run "
+                "from another checkout will not find them. Use relative paths, from the repository's root.",
+                file=sys.stderr,
+            )
         if receipt_target is not None:
             receipt_module.write(receipt_target, written)
             print(
@@ -5714,7 +5725,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
                 f"wrote {attestation_target}: an in-toto Statement ({form}) of this review, "
                 f"payloadDigest {digest}. Unsigned -- kube-noob holds no key: sign it with cosign, verify the "
                 "signature with cosign, then check the content with `kube-noob posture contain --verify-attestation "
-                f"{attestation_target} --expect-digest {digest}` and the same flags, in another job.",
+                f"{attestation_target} --expect-digest {digest}` and the same flags and relative paths, in another "
+                "job.",
                 file=sys.stderr,
             )
     if held_to is not None:
@@ -5875,6 +5887,9 @@ def _refuse_review_target(
 ) -> None:
     """Refuse a path ``--receipt`` or ``--attestation`` would write that is an input, ``--fix``, a directory or
     inside a directory the run reads, or an existing file that is not a containment ``what`` (G517, G521)."""
+    if not target.parent.is_dir():
+        # Said before anything is assessed, not after it as a raw error naming a temporary file (rt27 L5).
+        raise ConfigError(f"{flag} {target}: the directory {target.parent} does not exist")
     named = [*a.file, *a.evidence, *a.audit_log, *a.sensor_events, *a.cloud_events]
     named += [p for p in (a.profile, a.audit_policy) if p]
     real = target.resolve()

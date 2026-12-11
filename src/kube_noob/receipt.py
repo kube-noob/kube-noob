@@ -443,7 +443,9 @@ def load(path: Path) -> dict[str, Any]:
         # been given yet is that, not a refused document.
         raise ConfigError(f"{path}: {exc.strerror or exc}") from exc
     try:
-        doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE)
+        # A key given twice is refused: json.loads keeps the last copy, and the digest is taken over what was kept,
+        # so a reader of the file's first copy would read what nothing checked (G521 rt27 M2).
+        doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE, object_pairs_hook=sanitize.unique_keys)
     except sanitize.JsonTooDeep as exc:
         raise ReceiptError(f"{path}: {exc}") from exc
     except ValueError as exc:
