@@ -159,3 +159,51 @@ def test_the_help_and_the_refusal_name_the_flag() -> None:
     a = parser.parse_args(["posture", "contain", "-f", "x"])
     assert a.max_bytes is None
     assert "--max-bytes" in budget.ADVICE["byte"] and "max-bytes" not in budget.MCP_ADVICE["byte"]
+
+
+# --- rt36 ---
+
+
+def test_a_file_over_the_budget_is_refused_by_its_size_before_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """rt36 L1: the file was read whole and then refused (256 MB cost 563 MB of memory to say no)."""
+    path = _write(tmp_path, _bundle(30))
+    size = path.stat().st_size
+    opened: list[str] = []
+    real = Path.read_text
+
+    def spy(self: Path, *args: object, **kwargs: object) -> str:
+        opened.append(self.name)
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--max-bytes", str(size - 1)])
+    assert code == 4 and out == "" and "in the manifests given with -f" in err
+    assert path.name not in opened
+    # Two files that fit one by one and not together are refused the same way.
+    other = _write(tmp_path, _bundle(30), name="more.yaml")
+    code, _, err = _run(["posture", "contain", "-f", str(path), "-f", str(other), "--max-bytes", str(size + 10)])
+    assert code == 4 and f"observed {size + other.stat().st_size:,} bytes" in err and "more.yaml" not in opened
+    # The negative control: under the budget the file is read.
+    assert _run(["posture", "contain", "-f", str(path), "--max-bytes", str(size), "--format", "json"])[0] != 4
+    assert path.name in opened
+
+
+def test_the_help_says_the_byte_budget_is_the_flags_and_counts_manifests_only(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """rt36 L2, L3: the description still said "more than 16,000,000 bytes", and nothing said that evidence is not
+    counted or what bounds it instead (cloud.MAX_EXPANDED, evidence.MAX_POLICY, evidence.MAX_FILES)."""
+    from kube_noob import cli
+    from kube_noob.containment import cloud, evidence
+
+    monkeypatch.setenv("COLUMNS", "4000")  # one line per option: argparse breaks a narrow line at a hyphen
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["posture", "contain", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "more bytes of manifest text than --max-bytes" in text and "more than 16,000,000 bytes" not in text
+    assert "It counts manifests only" in text and "under --time-budget" in text
+    assert cloud.MAX_EXPANDED == 512 * 1024 * 1024 and "512 MiB expanded" in text
+    assert evidence.MAX_POLICY == 1024 * 1024 and "past 1 MiB" in text
+    assert evidence.MAX_FILES == 1000 and "--evidence past 1,000 files" in text

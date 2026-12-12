@@ -109,7 +109,8 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml --format htm
 default (every item of every list counts; `--max-objects` up to 50,000), a YAML node budget scaled with it,
 32,000,000 bytes of manifest text (`--max-bytes` up to 256,000,000; its own budget since G528, where every other
 command reads 16,000,000), and 180 seconds (`--time-budget`, up to 3,600; 900 with `--fix`, which re-reads
-the manifests after each pass), evidence included. Whatever runs out, the review
+the manifests after each pass), evidence included. Files over the byte budget are refused by their size, before
+one is read, and it counts manifests, not evidence. Whatever runs out, the review
 exits 4 with one line naming the budget, the limit and what was observed, and nothing else is written -- no
 report, no SARIF or OSCAL, no `--fix` file, no receipt: an exhausted budget is never a verdict on the part that
 fitted. Memory is measured, not enforced. The measurements behind the defaults are in
@@ -272,17 +273,24 @@ no verdict, because no verdict rested on the file, and it is not a pass.
 
 | Source | Lost: the report is undetermined | Proven when | Never shown by the file |
 |---|---|---|---|
-| audit log | a silence longer than 300 seconds and 20 times the log's own median interval, inside the window (after `--collected-at`); a line that stops mid-event; a policy rule that writes nothing for a request the verdict relies on, or omits every stage the reader keeps; a policy key the reader does not know | 100 or more dated events with no such silence; every line read; the log spans `--collected-at`; the policy writes every relied-on request for everybody | what the API server's audit backend dropped: it counts that in its metrics, not in the log |
-| Falco | a `Falco internal: syscall event drop`, a metrics snapshot whose drop counter is not zero, or one whose output queue dropped alerts -- by node, with Falco's own count | a `Falco internal: metrics snapshot` from that host counting no drop; a canary seen on the node | a host with neither: a file with no drop event is the same file whether nothing was dropped or Falco was not told to write one |
+| audit log | in one file, a silence longer than 20 times that file's median interval and longer than 30 seconds, inside the window (after `--collected-at`); a stretch no file covers; a file that ends well before the others end, or begins well after they begin, with no file taking over; a line that stops mid-event; a policy rule that writes nothing for a request the verdict relies on, or omits every stage the reader keeps; a policy key the reader does not know | per file: 100 or more dated events at a median interval of 15 seconds or less with no such silence (the longest and its multiple of the median are given); every line read; the log begins before `--collected-at` and goes on after it; the policy writes every relied-on request for everybody | what the API server's audit backend dropped (counted in its metrics, not in the log); which server wrote what in a file that merges several; when an event with no time was written |
+| Falco | a `Falco internal: syscall event drop` (whatever its `source`), a metrics snapshot whose drop counter or drop rate is not zero, or one whose output queue dropped alerts -- by node, with Falco's own count | two or more dated `Falco internal: metrics snapshot` records from that host, each carrying both the kernel drop counter and the output-queue counter at zero, with no restart between them: no drop between the first and the last; a canary seen on the node | before the first snapshot, after the last, and across a restart; a host with one snapshot or none: a file with no drop event is the same file whether nothing was dropped or Falco was not told to write one |
 | Tetragon | `rate_limit_info` with its count; a `process_throttle` that starts, or that stops without having started in the file | a canary seen on the node | what the kernel ring buffer lost: counted in Tetragon's Prometheus metrics, in no exported record |
-| Hubble | a `lost_events` record | - | a flow the datapath never handed it |
+| Hubble | a `lost_events` record | - | a flow the datapath never handed it, one an export allow or deny filter left out, flows an aggregation setting folded into one |
 | CloudTrail | an empty or unreadable file | - | a log file that was never downloaded: the trail's digest files are not read |
 
-The audit log's holes are read from timestamps, because audit IDs carry no order and rotated files may be given in
-any order. A log of fewer than 100 dated events has no rhythm to compare a silence with, so its holes are reported
-as not proven rather than found or ruled out; give every rotated file of the window. `omitManagedFields` in the
-policy is noted and costs nothing: it removes `metadata.managedFields` from request and response bodies, and no
-check reads a body, which is also why `Metadata` is level enough for every request the verdict relies on.
+The audit log's holes are read from timestamps, because audit IDs carry no order, and file by file, because each
+API server of a highly available control plane writes its own log: merged into one timeline, a server whose log
+stopped is filled in by the ones that went on. Give each `--audit-log` file as it is. Rotated files follow one
+another and read as one log; a file that stops with nothing taking over does not. A hole is a silence longer than
+20 times the file's own median interval and longer than 30 seconds -- an API server restarting is quiet for
+seconds, and a rule that fired on that would fire on every cluster. A file needs a rhythm for a silence to mean
+anything: under 100 dated events, or at a median interval over 15 seconds (every kubelet renews its Lease every
+10, so a log whose policy writes what the verdict relies on is far denser), it is sparse or filtered, and its
+holes are reported as not proven -- never found, and never ruled out. So the longest silence that is not a hole is
+300 seconds. `omitManagedFields` in the policy is noted and costs nothing: it removes `metadata.managedFields`
+from request and response bodies, and no check reads a body, which is also why `Metadata` is level enough for
+every request the verdict relies on.
 
 What a sensor says it dropped on a node leaves `RC-1` undetermined for every reviewed workload that runs on that
 node, or that the input places on no node, with the count; the report as a whole is undetermined too, since a pod
@@ -292,7 +300,10 @@ the input does not hold may have been what was missed. For Falco to write its dr
 about drops until a canary does.
 
 In SARIF each loss is a result under the undetermined rule, each thing not proven is a `note` among
-`toolExecutionNotifications`, and the whole section is `invocations[0].properties.evidenceCompleteness`.
+`toolExecutionNotifications`, and the whole section is `invocations[0].properties.evidenceCompleteness`. In OSCAL
+each source is an observation titled `Evidence completeness: <source>`, whose `evidence-completeness` property is
+its state and whose `evidence-lost`, `evidence-proven` and `evidence-not-proven` properties carry each line in
+their remarks; the result carries one `evidence-completeness` property per source (`falco=incomplete`).
 
 ### Escape writes and credential reads, and the node's own processes (G522)
 

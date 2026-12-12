@@ -628,6 +628,11 @@ class _Beat:
     host: str
     at: str
     counted: bool
+    #: It carries the output queue's drop counter, and that is zero.
+    queued: bool = False
+    #: `scap.n_evts` and `falco.start_ts`, which only grow or stay while one Falco runs: a restart shows in them.
+    events: int | None = None
+    started: str = ""
 
 
 @dataclass
@@ -639,6 +644,13 @@ class Heartbeat:
     last: str = ""
     #: Snapshots that carried no kernel drop counter: they show Falco ran, and nothing about what it dropped.
     uncounted: int = 0
+    #: Snapshots that carried no output-queue drop counter (rt36 M3): nothing is known of the alerts it dropped.
+    unqueued: int = 0
+    #: Times its counters fell, or its start time changed, between two snapshots: Falco restarted, and what it
+    #: dropped before it did is in no snapshot (rt36 M3).
+    restarts: int = 0
+    events: int | None = None
+    started: str = ""
 
 
 @dataclass(frozen=True)
@@ -744,6 +756,22 @@ def _k8s(value: Any) -> str:
     return text if _NAME.match(text) else ""
 
 
+def _zero(value: Any) -> bool:
+    """Plainly zero: the whole number 0, a string of digits that is 0, or the double 0.0. Falco writes
+    `scap.n_drops_perc` and its rates as doubles in every metrics snapshot, and reading 0.0 as a loss made every
+    snapshot of a Falco that dropped nothing a drop (G528). 0.9, a negative, a boolean and anything unreadable are
+    not zero."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    return isinstance(value, str) and value.strip().isdigit() and int(value.strip()) == 0
+
+
+#: Rates a metrics snapshot gives that are a loss when they are not zero, whatever the counters beside them say.
+FALCO_DROP_RATES = ("scap.evts_drop_rate_sec",)
+
+
 def _drops(fields: dict[str, Any]) -> int:
     """How many of a Falco record's drop counts (`n_drops*`, `scap.n_drops*`) are not plainly zero. Each is judged
     on its own: two that cancel, a fraction, or a count nobody can read are not "no loss" (rt8 F4)."""
@@ -752,14 +780,7 @@ def _drops(fields: dict[str, Any]) -> int:
         name = str(key).rpartition(".")[2]
         if not name.startswith("n_drops"):
             continue
-        plain = value if isinstance(value, int) and not isinstance(value, bool) else None
-        if isinstance(value, str) and value.strip().isdigit():
-            plain = int(value.strip())
-        if isinstance(value, float) and value == 0:
-            # Falco writes `scap.n_drops_perc` as a double in every metrics snapshot: 0.0 is zero, and reading it
-            # as a loss made every snapshot of a Falco that dropped nothing a drop (G528). 0.9 is still one.
-            plain = 0
-        if plain != 0:
+        if not _zero(value):
             lost += 1
     return lost
 
@@ -786,7 +807,14 @@ def _falco_internal(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> 
         count = given if given is not None and given > 0 else None
         shown = f"{count:,} syscall event(s)" if count is not None else "syscall events, a number it does not give"
         return _Lost(f"{where}: {shown}, {at or 'no time'}", Loss("falco", host, count, at, "syscall events"))
-    if queued is not None and _whole(queued) != 0:
+    rates = [k for k in FALCO_DROP_RATES if k in fields and not _zero(fields[k])]
+    if rates:
+        # A drop rate beside counters that read zero: the counters are not believed over it (rt36 M3).
+        return _Lost(
+            f"{where}: syscall events, at a drop rate of {fields[rates[0]]!s:.40} a second, {at or 'no time'}",
+            Loss("falco", host, None, at, "syscall events"),
+        )
+    if queued is not None and not _zero(queued):
         count = _whole(queued)
         shown = f"{count:,}" if count is not None and count > 0 else "a number it does not give of"
         return _Lost(
@@ -794,7 +822,14 @@ def _falco_internal(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> 
             Loss("falco", host, count if count is not None and count > 0 else None, at, "alerts (output queue)"),
         )
     if rule.strip() == FALCO_HEARTBEAT:
-        return _Beat(host, at, _whole(fields.get("scap.n_drops")) == 0)
+        return _Beat(
+            host,
+            at,
+            "scap.n_drops" in fields and _zero(fields["scap.n_drops"]),
+            queued is not None and _zero(queued),
+            _whole(fields.get("scap.n_evts")),
+            str(fields.get("falco.start_ts") or ""),
+        )
     return None
 
 
@@ -1068,6 +1103,10 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Q
     if not isinstance(rule, str) or not isinstance(priority, str) or not isinstance(fields, dict):
         return False
     if rule.startswith("Falco internal:") and _text(body.get("source")) in {"internal", ""}:
+        return _falco_internal(rule, body, fields)
+    if rule.strip() == FALCO_DROP and _drops(fields):
+        # The drop event under another source (a forwarder that rewrites it): its counters still say what was lost,
+        # and a rule that only borrows the name carries none and stays an alert (rt36 L4, rt8 F3).
         return _falco_internal(rule, body, fields)
     level = priority.strip().lower()
     if level not in FALCO_ALERTS and level not in FALCO_QUIET:
@@ -1573,6 +1612,12 @@ def read(lines: Iterable[str]) -> SensorLog:
             beat = log.heartbeats.setdefault(found.host, Heartbeat())
             beat.snapshots += 1
             beat.uncounted += 0 if found.counted else 1
+            beat.unqueued += 0 if found.queued else 1
+            fell = beat.events is not None and found.events is not None and found.events < beat.events
+            if fell or (beat.started and found.started and found.started != beat.started):
+                beat.restarts += 1
+            beat.events = found.events if found.events is not None else beat.events
+            beat.started = found.started or beat.started
             beat.first, beat.last = beat.first or found.at, found.at or beat.last
         elif isinstance(found, _Other):
             log.other_sources += 1

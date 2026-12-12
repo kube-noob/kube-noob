@@ -215,6 +215,13 @@ both ceilings together -- 50,000 objects in 256 MB -- was not measured: at the 5
 realistic mix it would be near 3 GB, so raise the two with the machine in mind. Other commands are unchanged: they
 read 16,000,000 bytes and 1,000 objects.
 
+Files given with `-f` are refused by their sizes together, before any of them is read: a file one byte over the
+ceiling used to be read whole (563 MB of memory) to be refused. A directory is counted file by file as it is
+walked, and standard input once it has been read. The byte budget counts manifests only. Evidence has bounds of
+its own: an audit log and a sensor's output are read a line at a time and held to `--time-budget`, not to a size;
+a CloudTrail file, or any file of `--evidence`, is refused past 512 MiB expanded; an audit policy found in
+`--evidence` past 1 MiB; and `--evidence` past 1,000 files.
+
 The adversarial shapes: `tiny` is that many minimal ServiceAccounts; `fanout` binds one workload's ServiceAccount
 from half the objects, each binding to a Role of its own; `namespaces` is a third Namespaces, a third
 NetworkPolicies and a third Pods, one of each per namespace; `huge` is eight objects near the byte cap. The

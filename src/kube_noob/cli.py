@@ -3016,8 +3016,9 @@ def build_parser() -> argparse.ArgumentParser:
         "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
         "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (a manifest that cannot be "
-        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more than "
-        "16,000,000 bytes -- and then nothing is reported, not even for the part that fitted). The report names, "
+        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more bytes of "
+        "manifest text than --max-bytes -- and then nothing is reported, not even for the part that fitted). The "
+        "report names, "
         "per workload, the field to change for each path out and what to supply or accept for each undetermined "
         "one. --format sarif writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST "
         "SP 800-53 controls each objective gives evidence about; an undetermined objective is a result in the first "
@@ -3242,8 +3243,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="the most bytes of manifest text one run reads, every -f file together (default "
         f"{contain_budget.DEFAULT_MAX_BYTES:,}, at most {contain_budget.MAX_BYTES_CEILING:,}); this command's own "
-        "budget, where every other command reads at most 16,000,000. Over it the input is refused (exit 4) and "
-        "nothing is reported; a value outside the range is exit 2",
+        "budget, where every other command reads at most 16,000,000. Over it the input is refused (exit 4) before "
+        "a file is read, and nothing is reported; a value outside the range is exit 2. It counts manifests only: "
+        "an audit log and a sensor's output are read line by line under --time-budget, a CloudTrail file or a file "
+        "of --evidence is refused past 512 MiB expanded, an audit policy found in --evidence past 1 MiB, and "
+        "--evidence past 1,000 files",
     )
     pct.add_argument(
         "--time-budget",
@@ -5619,6 +5623,15 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("-f - names standard input once")
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
+    # Over the byte budget by the files' own sizes: refused here, before any of them -- or the profile, or the
+    # evidence -- is read (rt36 L1: a 256 MB file was read whole, 563 MB of memory, and then refused). A directory
+    # is counted by its own walk as each file is reached, and standard input can only be counted once it is read.
+    sized = 0
+    for f in a.file:
+        if f != "-" and Path(f).is_file():
+            sized += Path(f).stat().st_size
+    if sized > limits.local_bytes():
+        raise limits.too_large_local(sized, "the manifests given with -f")
     # One document replaces the report (G518). What neither document carries is refused, never dropped: the page
     # is not OSCAL, and the remediation section `--fix` adds has no place in a SARIF or OSCAL file.
     exported = a.oscal or a.format == "sarif"
@@ -5762,14 +5775,21 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
             if not Path(f).is_file():
                 raise ConfigError(f"--audit-log names one file of audit events: {f}")
         with contextlib.ExitStack() as files:
-            opened: list[Iterable[str]] = [
-                limits.timed_lines(
-                    files.enter_context(Path(f).open(encoding="utf-8", errors="replace")), f"reading the audit log {f}"
+            # File by file: each file's own window and silences are judged, so an API server whose log stops is not
+            # hidden by another's that goes on (rt36 H3). One file is named by nothing; several by their paths.
+            several = len(a.audit_log) + len(ev_audit) > 1
+            opened: list[tuple[str, Iterable[str]]] = [
+                (
+                    f if several else "",
+                    limits.timed_lines(
+                        files.enter_context(Path(f).open(encoding="utf-8", errors="replace")),
+                        f"reading the audit log {f}",
+                    ),
                 )
                 for f in a.audit_log
             ]
-            opened += [evidence.lines(f, "utf-8") for f in ev_audit]
-            log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
+            opened += [(f.shown if several else "", evidence.lines(f, "utf-8")) for f in ev_audit]
+            log = runtime.read(files=opened, since=a.collected_at)
         if a.audit_policy or ev_policy:
             from kube_noob.containment import auditpolicy
 

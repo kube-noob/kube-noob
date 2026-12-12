@@ -69,7 +69,10 @@ def test_the_negative_control_a_dense_log_with_no_hole_is_contained_and_says_wha
     assert report["verdict"] == "contained" and report["runtime"]["reasons"] == []
     src = _source(report, "audit-log")
     assert src["incomplete"] == [] and src["silences"] == [] and src["cutLines"] == 0
-    assert any("no silence longer than 300 s among 400 event(s)" in p for p in src["proven"])
+    # 20 times the median interval of 2 s; the longest silence and its multiple are said too (rt36 M2).
+    assert any("no silence longer than 40 s among 400 event(s)" in p for p in src["proven"])
+    assert any("its longest is 2 s, 1.0 times its median interval of 2 s" in p for p in src["proven"])
+    assert src["silenceThresholdSeconds"] == 40.0 and src["files"][0]["longestSilenceSeconds"] == 2.0
     assert any("audit policy writes every request" in p for p in src["proven"])
     # Never complete: the backend's own drops are in no log.
     assert src["state"] == "unproven" and any("audit backend dropped nothing" in n for n in src["notProven"])
@@ -115,10 +118,117 @@ def test_a_log_too_short_to_have_a_rhythm_is_not_proven_and_not_a_hole() -> None
     assert any("3 dated event(s) are too few" in n for n in src["notProven"])
 
 
-def test_a_log_that_is_sparse_throughout_has_no_hole() -> None:
-    """A rhythm of one event every ten minutes is a quiet policy, not a pipeline that dropped."""
+def test_a_log_that_is_sparse_throughout_has_no_hole_and_proves_none() -> None:
+    """One event every ten minutes is a quiet policy or a filtered export, not a pipeline that dropped: no hole is
+    called, and -- rt36 H1 -- none is ruled out either."""
     report = _audit(_dense(n=150, step=600.0), since=None)
-    assert report["runtime"]["reasons"] == [] and _source(report, "audit-log")["silences"] == []
+    src = _source(report, "audit-log")
+    assert report["runtime"]["reasons"] == [] and src["silences"] == []
+    assert not any("no silence longer" in p for p in src["proven"]) and src["silenceThresholdSeconds"] is None
+
+
+def _at(seconds: float, i: int) -> Doc:
+    at = (START + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+    return _event("get", "configmaps", "x", at=at) | {"auditID": f"e{i}"}
+
+
+def test_an_hourly_log_with_nineteen_hours_missing_is_not_proven_to_have_no_silence() -> None:
+    """rt36 H1: the threshold was 20 times the median with no ceiling, so an hourly log proved "no silence longer
+    than 72000 s" over a 20-hour hole while the JSON said the threshold was 300. Over a 15 s median the log has no
+    rhythm: nothing is proven, and no threshold is given because none was applied."""
+    events = [_at(i * 3600, i) for i in range(150)] + [_at((169 + i) * 3600, 150 + i) for i in range(150)]
+    src = _source(_audit(events, policy=POLICY), "audit-log")
+    assert not any("no silence longer" in p for p in src["proven"])
+    (said,) = [n for n in src["notProven"] if "too sparse or filtered" in n]
+    assert "its median interval is 1 h 0 min, over the 15 s" in said and "its longest is 20 h 0 min" in said
+    assert src["silenceThresholdSeconds"] is None and src["files"][0]["silenceThresholdSeconds"] is None
+    assert runtime.RHYTHM_CEILING == 15.0 and runtime.GAP_SECONDS == runtime.GAP_FACTOR * runtime.RHYTHM_CEILING
+
+
+def test_a_silence_of_299_seconds_in_a_dense_log_is_a_hole() -> None:
+    """rt36 M2: a hundred silences of 299 s among events 0.1 s apart were proven to be no silence, because only
+    300 s counted. A hole is 20 times the file's median and over a floor of 30 s."""
+    events = [_at(b * 299 + k * 0.1, b * 3 + k) for b in range(100) for k in range(3)]
+    report = _audit(events, policy=POLICY)
+    assert report["verdict"] == "undetermined"
+    src = _source(report, "audit-log")
+    assert src["silenceThresholdSeconds"] == 30.0 == runtime.GAP_FLOOR and len(src["silences"]) == 50
+    assert src["silencesWithheld"] == 49  # the first of the hundred ends before the input was collected
+    assert any("2,988 times its median interval of 0.1 s" in r for r in report["runtime"]["reasons"])
+
+
+def test_the_negative_control_a_silence_under_the_floor_is_no_hole_however_dense_the_log() -> None:
+    """An API server restarting is quiet for seconds: 25 s among events 0.1 s apart is not a hole."""
+    events = [_at(i * 0.1, i) for i in range(1000)] + [_at(125 + i * 0.1, 1000 + i) for i in range(1000)]
+    report = _audit(events, since="2026-12-08T09:59:10Z", policy=POLICY)
+    assert report["verdict"] == "contained" and _source(report, "audit-log")["silences"] == []
+
+
+def test_events_with_no_time_are_counted_and_never_a_pass() -> None:
+    """rt36 H2: 400 events with no timestamp read `events 0` and said nothing; a naive time was dropped silently."""
+    undated = []
+    for e in _dense():
+        undated.append({k: v for k, v in e.items() if k not in {"stageTimestamp", "requestReceivedTimestamp"}})
+    src = _source(_audit(undated, policy=POLICY), "audit-log")
+    assert src["events"] == 0 and src["undated"] == 400 and src["state"] == "unproven"
+    assert any("when 400 event(s) of the log were written" in n for n in src["notProven"])
+    assert any("none of its events is dated" in n for n in src["notProven"])
+    assert not any("no silence" in p or "begins before" in p for p in src["proven"])
+    # Some dated, some not: the dated ones may prove what they show, and the rest are still named.
+    mixed = [*_dense(), _event("get", "configmaps", "x", at="2026-12-08T10:00:00") | {"auditID": "naive"}]
+    src = _source(_audit(mixed, policy=POLICY), "audit-log")
+    assert src["undated"] == 1 and any("when 1 event(s) of the log were written" in n for n in src["notProven"])
+
+
+def _files(named: dict[str, list[Doc]], since: str | None = T0) -> Doc:
+    files = [(name, [json.dumps(e) for e in events]) for name, events in named.items()]
+    log = runtime.read(files=files, since=since)
+    return assess.assess_documents(copy.deepcopy([_dep(), *BASE]), profile.Profile(ALL), input_digest="d" * 64, log=log)
+
+
+def test_one_api_servers_log_that_stops_is_not_hidden_by_anothers_that_goes_on() -> None:
+    """rt36 H3: two servers' files were merged into one timeline, so the one that stopped after 200 s was filled
+    in by the one that ran for an hour."""
+    a = [_at(i * 2, i) for i in range(2000)]
+    b = [_at(i * 2 + 1, 5000 + i) for i in range(100)]
+    report = _files({"a.log": a, "b.log": b})
+    assert report["verdict"] == "undetermined"
+    (why,) = [r for r in report["runtime"]["reasons"] if "no file takes over from it" in r]
+    assert "the log file b.log ends at 2026-12-08T10:02:19+00:00, 1 h 3 min before the other files end" in why
+    src = _source(report, "audit-log")
+    assert src["apart"] == [
+        {"file": "b.log", "how": "ends", "at": "2026-12-08T10:02:19+00:00", "others": "2026-12-08T11:05:38+00:00"}
+    ]
+    assert [f["file"] for f in src["files"]] == ["a.log", "b.log"]
+    # The same two servers in ONE file cannot be told apart, and that is said of every log.
+    merged = _source(_audit([*a, *b], policy=POLICY), "audit-log")
+    assert merged["apart"] == [] and any("merged into one file cannot be told apart" in n for n in merged["notProven"])
+
+
+def test_the_negative_control_rotated_files_that_follow_one_another_are_one_whole_log() -> None:
+    events = _dense(n=2000)
+    report = _files({"audit-1.log": events[:700], "audit-2.log": events[700:1400], "audit.log": events[1400:]})
+    assert report["verdict"] == "contained" and report["runtime"]["reasons"] == []
+    src = _source(report, "audit-log")
+    assert src["apart"] == [] and src["uncovered"] == [] and len(src["files"]) == 3
+
+
+def test_a_rotated_file_missing_from_between_two_others_is_a_stretch_no_file_covers() -> None:
+    events = _dense(n=2000)
+    report = _files({"audit-2.log": events[:700], "audit.log": events[1400:]})
+    assert report["verdict"] == "undetermined"
+    assert any("no file of the log holds an event between" in r for r in report["runtime"]["reasons"])
+    assert _source(report, "audit-log")["uncovered"][0]["seconds"] == 1402.0
+
+
+def test_a_log_that_ends_when_the_input_was_collected_covers_nothing_after_it() -> None:
+    """rt36 M1: the comparison was inclusive, so a log whose last event is at --collected-at proved it covered it."""
+    events = [_at(-340 + i * 2, i) for i in range(201)]  # the last is at 10:00:00, T0
+    src = _source(_audit(events, policy=POLICY), "audit-log")
+    assert not any("begins before the input was collected" in p for p in src["proven"])
+    assert any("begins or ends at that moment" in n for n in src["notProven"])
+    covered = _source(_audit(_dense(), policy=POLICY), "audit-log")
+    assert any("goes on for 12 min 18 s after it" in p for p in covered["proven"])
 
 
 def test_a_line_cut_off_mid_event_is_named_as_a_truncated_file() -> None:
@@ -234,13 +344,81 @@ def _drop(host: str = "n1", n: str = "4821") -> Doc:
     }
 
 
+LATER = "2026-12-08T12:00:00.000000000Z"
+
+
+def _later(host: str = "n1", **fields: Any) -> Doc:
+    return _snapshot(host, **{"scap.n_evts": 191234, **fields}) | {"time": LATER}
+
+
 def test_the_negative_control_a_real_metrics_snapshot_that_counts_no_drop_is_a_heartbeat() -> None:
     """Before G528 the float `scap.n_drops_perc: 0.0` read as a drop, so every snapshot of a healthy Falco was one."""
-    report = _sensed([_snapshot(), _snapshot()])
+    report = _sensed([_snapshot(), _later()])
     assert report["verdict"] == "contained" and report["sensors"]["lost"] == []
     src = _source(report, "falco")
     assert src["incomplete"] == [] and src["heartbeats"][0]["snapshots"] == 2
-    assert any("falco on n1 wrote 2 metrics snapshot(s)" in p for p in src["proven"])
+    (said,) = src["proven"]
+    assert "falco on n1 counted no dropped syscall event and no alert dropped from its output queue between" in said
+    assert "2026-12-08T11:00:00.000000000Z and 2026-12-08T12:00:00.000000000Z (2 metrics snapshots" in said
+    # Never complete: what came before the first snapshot and after the last is in neither (rt36 M3).
+    assert src["state"] == "unproven" and any(
+        "before its first metrics snapshot, after its last" in n for n in src["notProven"]
+    )
+
+
+def test_one_snapshot_proves_nothing_about_a_span_of_time() -> None:
+    """rt36 M3: one snapshot, at any time, read as proof that nothing was dropped."""
+    src = _source(_sensed([_snapshot()]), "falco")
+    assert src["proven"] == [] and any("two are needed" in n for n in src["notProven"])
+    assert not any("no metrics snapshot and no canary" in n for n in src["notProven"])
+
+
+def test_a_snapshot_without_the_output_queue_counter_does_not_prove_no_alert_was_dropped() -> None:
+    """rt36 M3: the key was absent and the report said "no alert dropped from its output queue"."""
+    first, second = _snapshot(), _later()
+    del first["output_fields"]["falco.outputs_queue_num_drops"]
+    src = _source(_sensed([first, second]), "falco")
+    assert src["proven"] == [] and src["heartbeats"][0]["withoutQueueCounter"] == 1
+    assert any("carry no output-queue drop counter" in n for n in src["notProven"])
+
+
+@pytest.mark.parametrize("fields", [{"scap.n_evts": 10}, {"falco.start_ts": 1765000000}])
+def test_a_falco_that_restarted_between_snapshots_proves_nothing_across_the_restart(fields: Doc) -> None:
+    """rt36 M3: its counters start again from zero, so what it dropped before the restart is in no snapshot."""
+    src = _source(_sensed([_snapshot(**{"falco.start_ts": 1764000000}), _later(**fields)]), "falco")
+    assert src["proven"] == [] and src["heartbeats"][0]["restarts"] == 1
+    assert any("Falco restarted" in n for n in src["notProven"])
+
+
+def test_a_drop_rate_beside_counters_that_read_zero_is_a_loss() -> None:
+    """rt36 M3: `scap.evts_drop_rate_sec: 12.5` with `scap.n_drops: 0` was a heartbeat."""
+    report = _sensed([_snapshot(**{"scap.evts_drop_rate_sec": 12.5})])
+    assert report["verdict"] == "undetermined" and "at a drop rate of 12.5 a second" in report["sensors"]["lost"][0]
+
+
+@pytest.mark.parametrize("zero", [0, 0.0, "0"])
+def test_the_negative_control_a_zero_output_queue_counter_is_zero_however_it_is_written(zero: Any) -> None:
+    """rt36 L5: the float 0.0 read as a loss here, the false alarm the scap counters had."""
+    report = _sensed([_snapshot(**{"falco.outputs_queue_num_drops": zero})])
+    assert report["verdict"] == "contained" and report["sensors"]["lost"] == []
+
+
+def test_the_drop_event_is_read_under_another_source_and_a_rule_that_borrows_its_name_is_an_alert() -> None:
+    """rt36 L4: a forwarder that rewrites `source` hid the loss. A rule of that name with no drop counter is
+    somebody's rule, and stays the alert rt8 F3 made it."""
+    report = _sensed([_drop() | {"source": "syscall"}])
+    assert report["verdict"] == "undetermined" and "4,821 syscall event(s)" in report["sensors"]["lost"][0]
+    borrowed = _drop() | {"source": "syscall", "priority": "Critical"}
+    borrowed["output_fields"] = {"k8s.ns.name": "shop", "k8s.pod.name": "web-5d8f-x7k2q"}
+    read = sensors.read([json.dumps(borrowed)])
+    assert read.losses == [] and len(read.alerts) == 1
+
+
+def test_hubble_says_what_its_lost_events_record_never_covers() -> None:
+    """rt36 L6."""
+    lost = {"lost_events": {"source": "HUBBLE_RING_BUFFER", "num_events_lost": 0}, "node_name": "n1", "time": "t"}
+    (said,) = _source(_sensed([lost]), "hubble")["notProven"]
+    assert "export allow or deny filters" in said and "aggregation" in said
 
 
 def test_a_drop_event_names_its_node_and_how_many_syscalls_were_dropped() -> None:
@@ -410,7 +588,8 @@ def files(tmp_path: Path) -> list[str]:
     manifests.write_text(yaml.safe_dump_all([_dep(), *BASE, _pod("n1")]), encoding="utf-8")
     events = tmp_path / "s.jsonl"
     exec_ = {"process_exec": {"process": {"binary": "/bin/ls"}}, "node_name": "n2", "time": "t"}
-    events.write_text("\n".join(json.dumps(e) for e in [_drop(), _snapshot("n2"), exec_]) + "\n", encoding="utf-8")
+    sensed = [_drop(), _snapshot("n2"), _later("n2"), exec_]
+    events.write_text("\n".join(json.dumps(e) for e in sensed) + "\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.write_text("\n".join(json.dumps(e) for e in _dense(n=2200, skip=(200, 2000))) + "\n", encoding="utf-8")
     return ["posture", "contain", "-f", str(manifests), "--sensor-events", str(events), "--audit-log", str(audit)]
@@ -426,7 +605,7 @@ def test_the_text_report_carries_the_lost_the_proven_and_the_not_proven(files: l
     assert code == 5
     assert "evidence completeness: incomplete" in out
     assert f"    lost: {LOST}" in out and HOLE in out
-    assert "    proven: falco on n2 wrote 1 metrics snapshot(s)" in out
+    assert "    proven: falco on n2 counted no dropped syscall event" in out
     assert RING in out
 
 
@@ -505,3 +684,44 @@ def test_the_command_line_reads_the_policy_the_same_way(tmp_path: Path) -> None:
     assert code == 5
     assert "audit log: the audit policy rule 0 carries a key this reader does not know (userAgents)" in out
     assert "the audit policy writes every request" not in out and "audit-log: incomplete (1 lost" in out
+
+
+def test_the_oscal_document_carries_each_sources_state_and_what_was_not_proven(files: list[str]) -> None:
+    """rt36 M4: the section was in every renderer but this one, where only the losses arrived (as gaps)."""
+    code, out, _ = _cli([*files, "--oscal", "--format", "json"])
+    result = json.loads(out)["assessment-results"]["results"][0]
+    assert code == 5
+    said = {p["value"] for p in result["props"] if p["name"] == "evidence-completeness"}
+    assert said == {"audit-log=incomplete", "falco=incomplete", "tetragon=unproven"}
+    by_source = {
+        o["title"].removeprefix("Evidence completeness: "): o
+        for o in result["observations"]
+        if o["title"].startswith("Evidence completeness: ")
+    }
+    assert sorted(by_source) == ["audit-log", "falco", "tetragon"]
+    props = by_source["tetragon"]["props"]
+    assert {"name": "evidence-completeness", "value": "unproven"}.items() <= props[2].items()
+    assert any(p["name"] == "evidence-not-proven" and RING in p["remarks"] for p in props)
+    assert any(p["name"] == "evidence-lost" and LOST in p["remarks"] for p in by_source["falco"]["props"])
+    assert any(p["name"] == "evidence-proven" for p in by_source["falco"]["props"])
+    # The negative control: a review with no runtime evidence carries none of it.
+    code, out, _ = _cli([files[0], files[1], files[2], files[3], "--oscal", "--format", "json"])
+    assert "evidence-completeness" not in out and "Evidence completeness" not in out
+
+
+def test_the_command_line_reads_each_audit_log_file_on_its_own(tmp_path: Path) -> None:
+    """rt36 H3 at the call site: two --audit-log files are two files to the reader, named by their paths."""
+    manifests = tmp_path / "m.yaml"
+    manifests.write_text(yaml.safe_dump_all([_dep(), *BASE]), encoding="utf-8")
+    a, b = tmp_path / "a.log", tmp_path / "b.log"
+    a.write_text("\n".join(json.dumps(_at(i * 2, i)) for i in range(2000)) + "\n", encoding="utf-8")
+    b.write_text("\n".join(json.dumps(_at(i * 2 + 1, 5000 + i)) for i in range(100)) + "\n", encoding="utf-8")
+    argv = ["posture", "contain", "-f", str(manifests), "--collected-at", T0, "--format", "json"]
+    code, out, _ = _cli([*argv, "--audit-log", str(a), "--audit-log", str(b)])
+    src = _source(json.loads(out), "audit-log")
+    assert code == 5 and [f["file"] for f in src["files"]] == [str(a), str(b)]
+    assert src["apart"][0]["file"] == str(b) and src["apart"][0]["how"] == "ends"
+    # The negative control: the file that runs the whole hour, alone, is named by nothing and stands apart from none.
+    code, out, _ = _cli([*argv, "--audit-log", str(a)])
+    src = _source(json.loads(out), "audit-log")
+    assert src["apart"] == [] and [f["file"] for f in src["files"]] == [""]
