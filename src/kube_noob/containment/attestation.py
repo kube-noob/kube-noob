@@ -199,7 +199,12 @@ def load(path: Path) -> tuple[Any, dict[str, Any]]:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError(f"{path}: {exc.strerror or exc}") from exc
-    doc = _json(raw, str(path))
+    return read(_json(raw, str(path)), path)
+
+
+def read(doc: Any, path: Path | str) -> tuple[Any, dict[str, Any]]:
+    """`load` on a document already read as JSON (with ``sanitize.unique_keys``): `posture contain --since` reads the
+    file once and dispatches on its shape (G523)."""
     if not isinstance(doc, dict):
         raise _refuse(f"{path} is not a JSON object")
     if "_type" in doc:
@@ -341,4 +346,14 @@ def lines(found: dict[str, Any]) -> list[str]:
     return out
 
 
-__all__ = ["DSSE_PAYLOAD_TYPE", "PREDICATE_TYPE", "STATEMENT_TYPE", "accept", "hold", "load", "statement", "text"]
+__all__ = [
+    "DSSE_PAYLOAD_TYPE",
+    "PREDICATE_TYPE",
+    "STATEMENT_TYPE",
+    "accept",
+    "hold",
+    "load",
+    "read",
+    "statement",
+    "text",
+]

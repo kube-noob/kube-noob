@@ -1106,6 +1106,12 @@ def _runtime_controls() -> list[Control]:
                 "subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for "
                 "byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a "
                 "signature is counted and not checked",
+                "posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and "
+                "objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS "
+                "cannot show were absent, the new workloads not contained, the paths closed only where the objective "
+                "is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, "
+                "with since.summary's counts, regressed (something observed got worse) and checked (the comparison "
+                "was made in full; false is 'could not tell'); the exit code is always the assessment's",
             ),
             "kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json",
             (),
