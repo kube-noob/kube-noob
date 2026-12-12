@@ -299,6 +299,14 @@ NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
         ),
         ("4.4",),
     ),
+    "RUN-NETPOL": (
+        (
+            ("SC-7(5)", "each rule a NetworkPolicy allows is held against the connections observed through it"),
+            ("AC-4", "the flows a workload's policies permit, compared peer by peer with the flows it made"),
+            ("AC-6", "a path allowed and never used over a witnessed window is beyond least privilege"),
+        ),
+        ("4.3",),
+    ),
 }
 
 
@@ -1181,6 +1189,44 @@ def _runtime_controls() -> list[Control]:
             "syscall-recorder --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z --out profiles/",
             ("T1611",),
             evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-NETPOL",
+            "runtime-evidence",
+            "Least-privilege NetworkPolicy from observed traffic",
+            "Which paths do a workload's NetworkPolicies allow that no observed connection used?",
+            ("lateral-movement", "cloud-role-abuse"),
+            ("cluster-export", "runtime-evidence"),
+            (
+                "per workload and direction, each rule's peer and port against the connections `hubble observe -o "
+                "json` shows: allowed and used, allowed and never seen, observed and denied (policy drops), observed "
+                "and unexplained (forwarded with no NetworkPolicy in the input that allows it, a policy drop of what "
+                "they allow, a peer no selector can name)",
+                "'never seen' only over a window that was stated and that the flow source's own records witness: "
+                "the operator asserting the export unfiltered (--flows-unfiltered, an assertion that overrides no "
+                "check), every line read, every pod exported with its node and created before the window and none "
+                "named by a "
+                "flow that the input does not hold, a forwarded record in each direction from each node at or before "
+                "the start and at or after the end, no loss record whose first-to-last span reaches into it, each "
+                "pod itself the subject of a forwarded record, and the node's records not all sharing what one "
+                "namespace, pod or port filter would give them; otherwise 'not observed in an unwitnessed window' and "
+                "nothing is tightened (exit 5)",
+                "a proposed NetworkPolicy that keeps exactly the observed connections, peers by the observed "
+                "workloads' own selector labels, an outside address as its exact /32 or /128 (a managed API server "
+                "is never pinned), the DNS the current policies allow kept seen or not, on UDP and TCP, named ports "
+                "included; written only to --write-policy FILE with every string quoted and "
+                "read back before it is kept, its header stating the window, each flow file's SHA-256, what it "
+                "replaces and cuts and what breaks if the window missed rare traffic; never applied",
+                "a workload whose policies cannot be evaluated refuses the run (exit 2): an admin-tier policy with no "
+                "--cni, an undocumented one or one in force, a Cilium, Calico or OpenShift egress policy, a "
+                "NetworkPolicy that cannot be read or whose names and labels are not plain, a Namespace not in the "
+                "input; "
+                "a connection to a node or another Cilium entity is undecided, never matched by an ipBlock",
+            ),
+            "kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered "
+            "--window-start "
+            "2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --write-policy proposed-netpol.yaml",
+            ("T1552.005",),
         ),
     ]
 

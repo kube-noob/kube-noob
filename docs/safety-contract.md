@@ -329,6 +329,7 @@ Where it is applied (found in the code):
 - `kube_noob/containment/attestation.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/containment/harden.py` `seccomp_text` calls `sanitize.loads_bounded`
 - `kube_noob/containment/html.py` `_text` calls `sanitize.one_line`
+- `kube_noob/containment/observed.py` `holds_only_the_policies` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/containment/since.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/containment/syscalls.py` `table` calls `sanitize.loads_bounded`
 - `kube_noob/containment/tripwires.py` `_holds_only_the_policies` calls `sanitize.safe_load_all_bounded`

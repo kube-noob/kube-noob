@@ -181,19 +181,23 @@ def test_the_node_budget_is_scaled_to_the_object_budget(tmp_path: Path) -> None:
     assert code in {0, 1, 5} and json.loads(out)["verdict"]
 
 
-# --- the byte budget: the command line's own cap, named as a budget ---
+# --- the byte budget: contain's own since G528, named as a budget ---
 
 
 def test_the_byte_budget_is_named_with_its_limit_and_what_was_seen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Until G528 the budget was the command line's shared cap, and this test lowered that cap and expected contain
+    to be refused by it with "no flag raises the byte budget". That was the defect: the shared 16,000,000 bytes
+    refused a 20,000-object export that --max-objects had been told to read. The budget is contain's own now, so the
+    refusal is asked for with --max-bytes and names that flag (tests/test_containment_byte_budget.py holds the rest)."""
     monkeypatch.setattr(limits, "MAX_LOCAL_BYTES", 2_000)
     path = _write(tmp_path, _bundle(30))
     size = len(path.read_text(encoding="utf-8").encode())
-    code, out, err = _run(["posture", "contain", "-f", str(path), "--format", "sarif"])
+    code, out, err = _run(["posture", "contain", "-f", str(path), "--format", "sarif", "--max-bytes", "2000"])
     assert code == 4 and out == ""
     assert f"byte budget exceeded, limit 2,000 bytes, observed {size:,} bytes" in err, err
-    assert "no flag raises the byte budget" in err
+    assert "give --max-bytes" in err
     # The negative control: another command over the same cap says what it always said.
     code, _, err = _run(["audit", "-f", str(path)])
     assert code == 4 and "budget" not in err and "one run reads at most 2,000" in err

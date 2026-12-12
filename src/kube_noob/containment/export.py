@@ -292,6 +292,34 @@ def gaps(report: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def completeness_sources(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """The sources of the report's ``evidenceCompleteness``, or none when it has no such section."""
+    section = report.get("evidenceCompleteness")
+    sources = section.get("sources") if isinstance(section, dict) else None
+    return [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
+
+
+def _noted(name: str, value: str, text: object) -> dict[str, Any] | None:
+    from kube_noob.oscal import _prop
+
+    prop: dict[str, Any] | None = _prop(name, value)
+    remarks = " ".join(str(text).split())
+    if prop is not None and remarks:
+        prop["remarks"] = remarks
+    return prop
+
+
+def not_proven(report: dict[str, Any]) -> list[tuple[str, str]]:
+    """(source, what could not be shown either way) from the report's ``evidenceCompleteness`` (G528)."""
+    section = report.get("evidenceCompleteness")
+    sources = section.get("sources") if isinstance(section, dict) else None
+    out: list[tuple[str, str]] = []
+    for s in sources if isinstance(sources, list) else []:
+        if isinstance(s, dict):
+            out += [(str(s.get("source")), str(x)) for x in s.get("notProven") or []]
+    return out
+
+
 #: A report-level reason's kind, by where the report states it.
 _GAP_KINDS = {
     "input": "input-not-read",
@@ -532,8 +560,20 @@ def sarif(
         "executionSuccessful": True,
         "exitCode": int(report.get("exitCode", 5)),
         "toolExecutionNotifications": [
-            {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
-            for g in open_report
+            *(
+                {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
+                for g in open_report
+            ),
+            # G528: what no record in the evidence could show either way. A note, never a result: it takes no
+            # verdict away, and a reader of this file must still be able to tell it from "checked and complete".
+            *(
+                {
+                    "level": "note",
+                    "message": {"text": f"Evidence not proven complete: ({source}) {text}"[:2000]},
+                    "properties": {"source": source, "kind": "evidence-not-proven-complete"},
+                }
+                for source, text in not_proven(report)
+            ),
         ],
         "properties": {
             "schema": report.get("schema"),
@@ -557,6 +597,12 @@ def sarif(
             ],
             "acceptedAssumptions": list(prof.get("accepted") or []),
             "notEvaluated": list(report.get("notEvaluated") or []),
+            # Per source of runtime evidence: lost, proven, not proven (G528). What was lost is a result above too.
+            **(
+                {"evidenceCompleteness": report["evidenceCompleteness"]}
+                if isinstance(report.get("evidenceCompleteness"), dict)
+                else {}
+            ),
             # The comparison with the previous review: its summary first (`regressed` and the counts), then whole --
             # what a result's baselineState is about (G523).
             **(
@@ -585,6 +631,174 @@ def sarif(
                 # Content-derived, so two runs over the same input are the same run to a store keyed on it.
                 "automationDetails": {"id": f"kube-noob/posture-contain/{run}", "guid": run},
                 "invocations": [invocation],
+            }
+        ],
+    }
+
+
+#: `posture netpol` (G529). A path that is allowed and was never seen over a witnessed window is a finding to act on,
+#: not a gap: a note, on a run that exits 0. A window that was not witnessed, and a connection the input's policies
+#: do not explain, are evidence gaps: errors, on a run that exits 5.
+NEVER_SEEN_RULE = "kube-noob/netpol-allowed-never-seen"
+UNWITNESSED_RULE = "kube-noob/netpol-window-unwitnessed"
+UNEXPLAINED_RULE = "kube-noob/netpol-observed-unexplained"
+LEAST_PRIVILEGE = "least-privilege"
+_NETPOL_RULES = {
+    NEVER_SEEN_RULE: (
+        "NetworkPolicyAllowedNeverSeen",
+        "A NetworkPolicy allows a path no observed connection used",
+        "Over a window that was stated and that the flow source's own records witness for this workload, no "
+        "forwarded connection went through this rule's peer and port. It can be removed; the proposal `kube-noob "
+        "posture netpol --write-policy FILE` writes keeps only what was seen. Traffic rarer than the window was "
+        "not seen either.",
+        "note",
+        "low",
+    ),
+    UNWITNESSED_RULE: (
+        "NetworkPolicyWindowUnwitnessed",
+        "The observation window was not witnessed for this workload",
+        "The flow source's records do not show that it watched this workload's pods and nodes for the whole "
+        "window, so nothing is said to be never seen and nothing is tightened. Each reason names what is missing.",
+        "error",
+        "high",
+    ),
+    UNEXPLAINED_RULE: (
+        "NetworkPolicyObservedUnexplained",
+        "An observed connection is not explained by the NetworkPolicies in the input",
+        "A connection was forwarded that no NetworkPolicy in the input allows, or dropped for policy where they "
+        "allow it, or its peer is one no NetworkPolicy selector can name: the input is not what decides on the "
+        "cluster, and no policy is proposed.",
+        "error",
+        "high",
+    ),
+}
+
+
+def sarif_observed(report: dict[str, Any], *, files: list[str] | None = None) -> dict[str, Any]:
+    """SARIF 2.1.0 for a `posture netpol` report (`containment.observed`): one note per workload and direction with
+    paths that are allowed and were never seen, one error per workload whose window was not witnessed, and one per
+    workload and direction with a connection the input does not explain. Every result is `kind: fail`."""
+    from kube_noob.gate import _SCORE, INFO_URI, SARIF_SCHEMA
+
+    files = [f for f in files or [] if f]
+    digest = str(report.get("inputDigest"))
+    evidence = [str(e.get("sha256")) for e in report.get("evidence") or []]
+    from kube_noob.oscal import _uuid
+
+    run = _uuid("posture-netpol-run", __version__, digest, *evidence, str(report.get("window")))
+    rules = {
+        rid: {
+            "id": rid,
+            "name": name,
+            "shortDescription": {"text": short},
+            "fullDescription": {"text": full},
+            "help": {"text": full},
+            "helpUri": INFO_URI + "/blob/main/docs/runtime-security.md",
+            "defaultConfiguration": {"level": level},
+            "properties": {"security-severity": _SCORE[score], "tags": ["security", "kubernetes", "networkpolicy"]},
+        }
+        for rid, (name, short, full, level, score) in _NETPOL_RULES.items()
+    }
+    results: list[dict[str, Any]] = []
+
+    def add(rid: str, ref: str, text: str, classed: str, props: dict[str, Any], *where: str) -> None:
+        results.append(
+            {
+                "ruleId": rid,
+                "ruleIndex": list(rules).index(rid),
+                "level": _NETPOL_RULES[rid][3],
+                "kind": _KIND,
+                "message": {"text": text[:2000]},
+                "locations": _locations(ref, {}, files),
+                "partialFingerprints": {"kubeNoob/v1": _fingerprint("posture-netpol", rid, ref, *where)},
+                "properties": {
+                    "workload": ref,
+                    "classification": classed,
+                    "inputDigest": digest,
+                    "runId": run,
+                    "window": report.get("window"),
+                    **props,
+                },
+            }
+        )
+
+    for w in report.get("workloads") or []:
+        ref = str(w.get("workload"))
+        if not w.get("witnessed"):
+            reasons = list(w.get("unwitnessed") or [])
+            add(
+                UNWITNESSED_RULE,
+                ref,
+                f"Undetermined: {ref}: the window was not witnessed, so nothing is 'never seen' and nothing is "
+                f"tightened: {'; '.join(reasons[:3]) or 'no reason given'}",
+                EVIDENCE_GAP,
+                {"state": "undetermined", "reasons": reasons[:MAX_LISTED]},
+            )
+        for direction, d in (w.get("directions") or {}).items():
+            never = list(d.get("allowedNeverSeen") or [])
+            if never:
+                paths = [str(row.get("path")) for row in never]
+                add(
+                    NEVER_SEEN_RULE,
+                    ref,
+                    f"{ref}: {len(paths) + int(d.get('allowedNeverSeenWithheld') or 0)} {direction} path(s) allowed "
+                    f"and never seen in the witnessed window: {'; '.join(paths[:3])}",
+                    LEAST_PRIVILEGE,
+                    {
+                        "direction": direction,
+                        "paths": never[:MAX_LISTED],
+                        "pathsWithheld": int(d.get("allowedNeverSeenWithheld") or 0),
+                        "proposal": (w.get("proposal") or {}).get("state"),
+                    },
+                    direction,
+                )
+            strange = list(d.get("observedUnexplained") or [])
+            if strange:
+                add(
+                    UNEXPLAINED_RULE,
+                    ref,
+                    f"Undetermined: {ref}: {len(strange) + int(d.get('observedUnexplainedWithheld') or 0)} "
+                    f"{direction} connection(s) observed and not explained: "
+                    + "; ".join(f"{row.get('connection')} ({row.get('why')})" for row in strange[:3]),
+                    EVIDENCE_GAP,
+                    {"state": "undetermined", "direction": direction, "connections": strange[:MAX_LISTED]},
+                    direction,
+                )
+    code = int(report.get("exitCode", 5))
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "kube-noob",
+                        "version": __version__,
+                        "informationUri": INFO_URI,
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": results,
+                "columnKind": "unicodeCodePoints",
+                "automationDetails": {"id": f"kube-noob/posture-netpol/{run}", "guid": run},
+                "invocations": [
+                    {
+                        "executionSuccessful": True,
+                        "exitCode": code,
+                        "properties": {
+                            "schema": report.get("schema"),
+                            "exitCode": code,
+                            "inputDigest": digest,
+                            "runId": run,
+                            "window": report.get("window"),
+                            "evidence": report.get("evidence"),
+                            "summary": report.get("summary"),
+                            "assertions": report.get("assertions"),
+                            "written": report.get("written"),
+                            "applied": False,
+                        },
+                    }
+                ],
             }
         ],
     }
@@ -809,6 +1023,36 @@ def assessment_results(
             }
         )
 
+    # One observation per source of runtime evidence (G528, rt36 M4): its state, and each thing lost, proven and
+    # not proven as a property whose value a program branches on and whose remarks carry the line. What was lost
+    # is a gap observation above too; what was not proven is nowhere else in this document.
+    complete = completeness_sources(report)
+    for src in complete:
+        name, state = str(src.get("source")), str(src.get("state"))
+        props = [
+            _prop("scope", "report"),
+            _prop("source", name),
+            _prop("evidence-completeness", state),
+            _prop("input-digest", report.get("inputDigest") or ""),
+            *(_noted("evidence-lost", "lost", x) for x in src.get("incomplete") or []),
+            *(_noted("evidence-proven", "proven", x) for x in src.get("proven") or []),
+            *(_noted("evidence-not-proven", "not-proven", x) for x in src.get("notProven") or []),
+        ]
+        observations.append(
+            {
+                "uuid": _uuid("containment-evidence-completeness", scope, name),
+                "title": f"Evidence completeness: {name}",
+                "description": _line(
+                    f"Whether the {name} evidence is all of it: {state}. {len(src.get('incomplete') or [])} lost, "
+                    f"{len(src.get('proven') or [])} proven, {len(src.get('notProven') or [])} not proven. No source "
+                    "is ever reported complete, and what is not proven is not a pass."
+                ),
+                "methods": ["EXAMINE"],
+                "props": [p for p in props if p is not None],
+                "collected": collected,
+            }
+        )
+
     decided = _control_states(report, table, open_report)
     findings: list[dict[str, Any]] = []
     for cid, d in decided.items():
@@ -893,6 +1137,7 @@ def assessment_results(
         *(_prop("workload-objectives-" + state.replace(" ", "-"), n) for state, n in tally.items()),
         *(_prop("workload-verdict", f"{w.get('workload')}={w.get('verdict')}") for w in report.get("workloads") or []),
         *(_prop("control-not-determined", control_id(c)) for c in excluded),
+        *(_prop("evidence-completeness", f"{src.get('source')}={src.get('state')}") for src in complete),
     ]
     result: dict[str, Any] = {
         "uuid": _uuid("containment-result", scope),

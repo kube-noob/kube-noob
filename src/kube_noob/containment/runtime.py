@@ -29,8 +29,11 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import itertools
 import posixpath
 import re
+import statistics
+from array import array
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -50,6 +53,82 @@ NOTE = "a log that shows nothing is not evidence that nothing happened"
 #: How many entries each list of the report carries.
 MAX_LISTED = 50
 MAX_SOURCES = 100_000
+#: G528, rt36. A silence in an audit log is a hole -- a rotated file that was not given, or a pipeline that dropped
+#: -- when it is longer than ``GAP_FACTOR`` times the file's own median interval between events and longer than
+#: ``GAP_FLOOR`` seconds. It is judged per file, because several API servers each write their own, and one that stopped
+#: is hidden by the others in a merged timeline. Audit IDs are random, so the order is read from the timestamps.
+GAP_FACTOR = 20
+#: No silence shorter than this is called a hole, however dense the log: an API server restarting, or a leader
+#: election, is quiet for seconds, and a rule that fires on those fires on every cluster.
+GAP_FLOOR = 30
+#: A file whose median interval is above this has no rhythm to judge a silence by: it is sparse, or filtered. Every
+#: kubelet renews its node's Lease every 10 seconds and controllers read on shorter loops, so an API server whose
+#: policy writes what the verdict relies on (a ServiceAccount's requests, any verb) writes far more often than once
+#: in 15 seconds. Above it nothing is proven about holes and none is claimed (rt36 H1: without the ceiling an
+#: hourly log with 19 hours missing read "no silence longer than 72000 s").
+RHYTHM_CEILING = 15.0
+#: The longest a silence can be without being a hole: ``GAP_FACTOR`` times the ceiling. Also what "well before" means
+#: for a file with no rhythm that ends, or begins, apart from the others.
+GAP_SECONDS = int(GAP_FACTOR * RHYTHM_CEILING)
+#: Fewer timestamps than this say nothing about a file's rhythm: a silence in them is not told from a quiet cluster
+#: or a filtered export, so it is reported as not proven, never as a hole and never as none.
+GAP_MIN_EVENTS = 100
+#: Holes named one by one in the reasons; the section lists up to MAX_LISTED.
+GAP_REASONS = 3
+
+
+@dataclass
+class Span:
+    """One file of the audit log (rt36 H3): when each event in it was written, and how many carry no time."""
+
+    name: str = ""
+    #: When every audit event read from the file was written (any stage, kept or not), in seconds.
+    times: array[float] = field(default_factory=lambda: array("d"))
+    #: Events with no time, or one that is not RFC 3339 with a zone: they are in no window and fill no silence.
+    undated: int = 0
+    _ordered: list[float] | None = field(default=None, repr=False)
+
+    @property
+    def ordered(self) -> list[float]:
+        if self._ordered is None or len(self._ordered) != len(self.times):
+            self._ordered = sorted(self.times)
+        return self._ordered
+
+    @property
+    def window(self) -> tuple[float, float] | None:
+        return (self.ordered[0], self.ordered[-1]) if len(self.times) else None
+
+    @property
+    def median(self) -> float | None:
+        """The median interval between its events; None with fewer than ``GAP_MIN_EVENTS``."""
+        if len(self.times) < GAP_MIN_EVENTS:
+            return None
+        return statistics.median(b - a for a, b in itertools.pairwise(self.ordered))
+
+    @property
+    def rhythm(self) -> float | None:
+        """The median interval, when the file has enough events and is dense enough for one to mean anything."""
+        median = self.median
+        return median if median is not None and median <= RHYTHM_CEILING else None
+
+    @property
+    def threshold(self) -> float | None:
+        """The silence that is a hole in this file, in seconds; None when it has no rhythm."""
+        rhythm = self.rhythm
+        return max(float(GAP_FLOOR), GAP_FACTOR * rhythm) if rhythm is not None else None
+
+    @property
+    def longest(self) -> float | None:
+        """Its longest silence, whether or not it is a hole."""
+        return max((b - a for a, b in itertools.pairwise(self.ordered)), default=None)
+
+    def holes(self, since: float | None) -> list[tuple[float, float]]:
+        least = self.threshold
+        if least is None:
+            return []
+        return [(a, b) for a, b in itertools.pairwise(self.ordered) if b - a > least and (since is None or b > since)]
+
+
 _WRITES = frozenset({"create", "update", "patch", "delete", "deletecollection"})
 _NETWORK_GROUPS = frozenset(
     {
@@ -234,6 +313,85 @@ class Log:
     blind: list[str] | None = None
     #: What a managed service's envelopes said about the log as a whole (G501): an admin-only category, a page.
     export_notes: set[str] = field(default_factory=set)
+    #: G528, rt36 H3. The log file by file: several rotated files may be given in any order, and several API servers
+    #: each write their own.
+    spans: list[Span] = field(default_factory=list)
+    #: Lines that begin a JSON object and stop before it closes: a file cut off while it was written or copied.
+    cut: int = 0
+    #: What of the audit policy this reader could not read (an unknown key): None when no policy was given.
+    policy_unread: list[str] | None = None
+    #: What the policy sets that changes nothing here, said so nobody has to wonder (`omitManagedFields`).
+    policy_notes: list[str] = field(default_factory=list)
+
+    @property
+    def dated(self) -> int:
+        return sum(len(sp.times) for sp in self.spans)
+
+    @property
+    def undated(self) -> int:
+        return sum(sp.undated for sp in self.spans)
+
+    @property
+    def window(self) -> tuple[float, float] | None:
+        """The first and last time any event in any file was written."""
+        found = [w for sp in self.spans if (w := sp.window) is not None]
+        return (min(w[0] for w in found), max(w[1] for w in found)) if found else None
+
+    @property
+    def _since(self) -> float | None:
+        return self.since.timestamp() if self.since is not None else None
+
+    @property
+    def holes(self) -> list[tuple[str, float, float, float]]:
+        """(file, from, to, the file's median interval) for each silence inside one file that is a hole there, in
+        the claimed window (after the input was collected, when that is known), longest first. A file with no
+        rhythm has none found: that is said as not proven (`completeness`), never as no hole."""
+        found = [(sp.name, a, b, float(sp.rhythm or 0.0)) for sp in self.spans for a, b in sp.holes(self._since)]
+        found.sort(key=lambda g: (g[1] - g[2], g[1], g[0]))
+        return found
+
+    def _apart(self, sp: Span) -> float:
+        """What "well apart" is for this file: its own hole threshold, or the widest one when it has no rhythm."""
+        return sp.threshold or float(GAP_SECONDS)
+
+    @property
+    def between(self) -> list[tuple[float, float]]:
+        """Stretches no file covers, between the first and last event of them all: a rotated file that was not given
+        (rt36 H3 keeps what the merged timeline used to catch). (from, to), inside the claimed window."""
+        placed = sorted((w, self._apart(sp)) for sp in self.spans if (w := sp.window) is not None)
+        out: list[tuple[float, float]] = []
+        if not placed:
+            return out
+        end, least = placed[0][0][1], placed[0][1]
+        for (start, stop), apart in placed[1:]:
+            if start - end > min(least, apart) and (self._since is None or start > self._since):
+                out.append((end, start))
+            if stop > end:
+                end, least = stop, apart
+        return out
+
+    @property
+    def lopsided(self) -> list[tuple[str, str, float, float]]:
+        """(file, "ends" or "begins", its time, the others' time) for a file that ends well before the others end,
+        with no file taking over where it stops, or begins well after they begin with none leading up to it: one API
+        server of several whose log stops (rt36 H3). Rotated files follow one another and are not this."""
+        whole = self.window
+        out: list[tuple[str, str, float, float]] = []
+        if whole is None or len(self.spans) < 2:
+            return out
+        for sp in self.spans:
+            mine = sp.window
+            if mine is None:
+                continue
+            apart = self._apart(sp)
+            others = [w for o in self.spans if o is not sp and (w := o.window) is not None]
+            ends_early = whole[1] - mine[1] > apart and (self._since is None or whole[1] > self._since)
+            if ends_early and not any(abs(w[0] - mine[1]) <= apart for w in others):
+                out.append((sp.name, "ends", mine[1], whole[1]))
+            begins_late = mine[0] - whole[0] > apart and (self._since is None or mine[0] > self._since)
+            if begins_late and not any(abs(w[1] - mine[0]) <= apart for w in others):
+                out.append((sp.name, "begins", mine[0], whole[0]))
+        return out
 
     @property
     def reasons(self) -> list[str]:
@@ -254,11 +412,59 @@ class Log:
             )
         if "page" in self.export_notes:
             out.append("the export is one page of a longer answer (it carries a next token): the rest is not in it")
+        if self.cut:
+            out.append(
+                f"{self.cut} line(s) of the log stop in the middle of an event: the file was cut off while it was "
+                "written or copied, and what followed is not in it"
+            )
+        holes = self.holes
+        for name, start, end, rhythm in holes[:GAP_REASONS]:
+            beside = (
+                f"{(end - start) / rhythm:,.0f} times its median interval of {rhythm:.3g} s"
+                if rhythm
+                else "in a file whose events otherwise come within the same instant"
+            )
+            out.append(
+                f"the log{_in(name)} holds no event between {_shown(start)} and {_shown(end)} ({_span(end - start)}), "
+                f"{beside}: a rotated file that was not given, or events the pipeline dropped, so what happened then "
+                "is not in it"
+            )
+        if len(holes) > GAP_REASONS:
+            out.append(f"and {len(holes) - GAP_REASONS} more silence(s) in the log that are holes by the same rule")
+        for start, end in self.between[:GAP_REASONS]:
+            out.append(
+                f"no file of the log holds an event between {_shown(start)} and {_shown(end)} ({_span(end - start)}): "
+                "a rotated file that was not given, so what happened then is not in it"
+            )
+        for name, how, mine, theirs in self.lopsided[:GAP_REASONS]:
+            away = abs(theirs - mine)
+            out.append(
+                f"the log{_in(name)} {how} at {_shown(mine)}, {_span(away)} "
+                + ("before the other files end" if how == "ends" else "after the other files begin")
+                + f" ({_shown(theirs)}), and no file takes over from it: if it is one API server's log among several, "
+                "what that server served then is not in it"
+            )
+        for unread in (self.policy_unread or [])[:MAX_LISTED]:
+            out.append(f"the audit policy {unread}, so what the log shows cannot be told from it")
         for gap in (self.blind or [])[:MAX_LISTED]:
             out.append(f"the audit policy does not write {gap}, so the log cannot show it")
         if self.blind and len(self.blind) > MAX_LISTED:
             out.append(f"and {len(self.blind) - MAX_LISTED} more requests the audit policy does not write")
         return out
+
+
+def _in(name: str) -> str:
+    return f" file {name}" if name else ""
+
+
+def _shown(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, UTC).isoformat()
+
+
+def _span(seconds: float) -> str:
+    whole = int(seconds)
+    hours, minutes = whole // 3600, (whole % 3600) // 60
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min {whole % 60} s"
 
 
 def _time(value: Any) -> datetime | None:
@@ -450,13 +656,24 @@ def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list
     return [body]
 
 
-def read(lines: Iterable[str], *, since: str | None = None) -> Log:
-    """An audit log, one event per line (or an EventList on one line). ``since`` is when the input was collected."""
+def _named(files: Iterable[tuple[str, Iterable[str]]], log: Log) -> Iterable[str]:
+    """Every line of every file in turn, opening a :class:`Span` in ``log`` as each file begins."""
+    for name, lines in files:
+        log.spans.append(Span(name))
+        yield from lines
+
+
+def read(
+    lines: Iterable[str] = (), *, since: str | None = None, files: Iterable[tuple[str, Iterable[str]]] | None = None
+) -> Log:
+    """An audit log, one event per line (or an EventList on one line). ``since`` is when the input was collected.
+    ``files``: the same log as (name, lines) per file, so that each file's own window and silences are judged
+    (rt36 H3); ``lines`` alone is one file."""
     log = Log(since=parse_time(since) if since is not None else None)
     digest = hashlib.sha256()
     seen: set[str] = set()
     received: list[Event] = []
-    for n, line in enumerate(lines, start=1):
+    for n, line in enumerate(_named(files if files is not None else [("", lines)], log), start=1):
         if not n % 4096:
             # Under a run's budget the evidence counts against its time too (G524, rt30 M3); nothing without one.
             limits.check_time("reading the audit log", evidence=True)
@@ -470,11 +687,18 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             body = loads_bounded(text[start:]) if start >= 0 else None
         except (ValueError, RecursionError):
             body = None
+            if start >= 0 and not text.endswith(("}", "]")):
+                # Begun and never closed: cut off, not merely unreadable (G528). Counted under `unread` too.
+                log.cut += 1
         for item in _unwrapped(body, notes=log.export_notes):
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
             event = _event(item)
+            if event.when is not None:
+                log.spans[-1].times.append(event.when.timestamp())
+            else:
+                log.spans[-1].undated += 1
             if event.source and len(log.sources) < MAX_SOURCES:
                 log.sources.add(event.source)
             if item.get("stage") == "RequestReceived":

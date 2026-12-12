@@ -768,3 +768,46 @@ def test_the_yaml_plan_quotes_every_string(tmp_path: Path, capsys: pytest.Captur
         if isinstance(node, yaml.ScalarToken) and node.plain and tripwires.yaml11_type(node.value) == "str"
     ]
     assert plain == [], plain[:5]
+
+
+def _falco_own(rule: str, fields: Doc, source: str = "internal") -> Doc:
+    return {
+        "rule": rule,
+        "priority": "Debug",
+        "source": source,
+        "time": AFTER,
+        "hostname": "n2",
+        "output_fields": fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "lost",
+    [
+        _falco_own(sensors.FALCO_DROP, {"n_drops": 7}),
+        _falco_own(sensors.FALCO_DROP, {"n_drops": 7}, source="syscall"),  # the drop event under another source
+        _falco_own(sensors.FALCO_HEARTBEAT, {sensors.FALCO_DROP_RATES[0]: 2.5}),
+        _falco_own(sensors.FALCO_HEARTBEAT, {sensors.FALCO_QUEUE_DROPS: 3}),
+        {"rate_limit_info": {"number_of_dropped_process_events": 3}, "node_name": "n2", "time": AFTER},
+        {"process_throttle": {"type": "THROTTLE_START", "cgroup": "c1"}, "node_name": "n2", "time": AFTER},
+        # A stop this file never saw start: what was held back before it is in no file given.
+        {"process_throttle": {"type": "THROTTLE_STOP", "cgroup": "c1"}, "node_name": "n2", "time": AFTER},
+        {"lost_events": {"num_events_lost": 4, "first": T_START, "last": T_END}, "node_name": "n2", "time": AFTER},
+    ],
+    ids=[
+        "falco-drop",
+        "falco-drop-other-source",
+        "falco-rate",
+        "falco-queue",
+        "rate-limit",
+        "throttle",
+        "stop",
+        "hubble",
+    ],
+)
+def test_every_kind_of_loss_record_takes_its_nodes_profiles(lost: Doc) -> None:
+    """G528 gave a loss a structure; the node it names is read from that structure, for every record that is one."""
+    assert sensors.read([json.dumps(lost)]).lost_nodes == {"n2"}
+    plan = _plan([*_canaries(), *_recording(), lost])
+    assert [s["workload"] for s in plan["seccomp"]] == [WEB]
+    assert "dropped events on n2" in _why(plan, DB, "both")

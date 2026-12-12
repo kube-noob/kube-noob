@@ -112,7 +112,7 @@ def _dir_yaml(d: Path) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
             # Counted before the file is opened: the files are joined into one text for the audit, and a directory
             # that is too large in all is refused here rather than after every file in it has been parsed.
             total += f.stat().st_size
-            if total > limits.MAX_LOCAL_BYTES:
+            if total > limits.local_bytes():
                 raise limits.too_large_local(total, f"the manifests under {d}")
             text = f.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError) as exc:
@@ -641,7 +641,11 @@ def _print_upgrade_risks(out: dict[str, Any]) -> None:
     edge, counts = out["edge"], out["counts"]
     arch = f" ({edge['architecture']})" if edge["architecture"] else ""
     summary = ", ".join(f"{n} {v}" for v, n in counts.items() if n) or "none"
-    _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
+    if out.get("covered") is False:
+        # Not looked up is not zero risks (G527): the header must not read "0 declared risks (none)".
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: NOT LOOKED UP -- outside the bundled snapshot")
+    else:
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
     for r in out["risks"]:
         _tprint()
         _tprint(f"{r['verdict'].upper()}  {r['name']}")
@@ -2058,7 +2062,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=["text", "json", "yaml", "sarif", "mermaid", "html"],
         default=argparse.SUPPRESS,
-        help="output format. `sarif` (SARIF 2.1.0) is for `audit` and `posture contain` only: it is a format for "
+        help="output format. `sarif` (SARIF 2.1.0) is for `audit`, `posture contain` and `posture netpol` only: it "
+        "is a format for "
         "findings, and a command with none to put in it refuses rather than print something else under that name "
         "(`posture contain` writes one error result per workload objective that is not contained, an undetermined "
         "one included). `mermaid` is for "
@@ -2771,6 +2776,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="List the risks Red Hat declares for updating from one OpenShift version to another (conditional "
         "updates in github.com/openshift/cincinnati-graph-data), from a bundled snapshot: whether each applies, the "
         "read-only check that decides it, or its PromQL when that cannot be evaluated offline. "
+        "Exits 0 when the snapshot covers the target (with or without risks) and 5 when it does not -- a target "
+        "older than 4.18, newer than every target, of a minor the snapshot holds no data for, or newer than the newest "
+        "release of its minor in the data -- because a target not looked up is not one with no risk. "
         "Example: kube-noob upgrade-risks --from 4.20.3 --to 4.21.4",
     )
     upr.add_argument("--from", dest="from_version", required=True, help="the version the cluster runs, e.g. 4.20.3")
@@ -3088,8 +3096,9 @@ def build_parser() -> argparse.ArgumentParser:
         "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
         "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (a manifest that cannot be "
-        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more than "
-        "16,000,000 bytes -- and then nothing is reported, not even for the part that fitted). The report names, "
+        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more bytes of "
+        "manifest text than --max-bytes -- and then nothing is reported, not even for the part that fitted). The "
+        "report names, "
         "per workload, the field to change for each path out and what to supply or accept for each undetermined "
         "one. --format sarif writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST "
         "SP 800-53 controls each objective gives evidence about; an undetermined objective is a result in the first "
@@ -3308,6 +3317,19 @@ def build_parser() -> argparse.ArgumentParser:
         "is refused (exit 4) and nothing is reported; a value outside the range is exit 2",
     )
     pct.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the most bytes of manifest text one run reads, every -f file together (default "
+        f"{contain_budget.DEFAULT_MAX_BYTES:,}, at most {contain_budget.MAX_BYTES_CEILING:,}); this command's own "
+        "budget, where every other command reads at most 16,000,000. Over it the input is refused (exit 4) before "
+        "a file is read, and nothing is reported; a value outside the range is exit 2. It counts manifests only: "
+        "an audit log and a sensor's output are read line by line under --time-budget, a CloudTrail file or a file "
+        "of --evidence is refused past 512 MiB expanded, an audit policy found in --evidence past 1 MiB, and "
+        "--evidence past 1,000 files",
+    )
+    pct.add_argument(
         "--time-budget",
         type=float,
         default=None,
@@ -3331,6 +3353,80 @@ def build_parser() -> argparse.ArgumentParser:
         "and says regressed: true or false. The exit code is always the assessment's, raised and lowered by nothing. "
         "A file that is not one of those, truncated, of another schema, with a key given twice or over 64 MB is "
         "refused (exit 4)",
+    )
+
+    pnp = posub.add_parser(
+        "netpol",
+        help="Compare what NetworkPolicies allow with the traffic a flow source observed, and propose a "
+        "least-privilege NetworkPolicy as a file (read-only)",
+        description="Per reviewed workload and direction: the rule paths that were allowed and used, allowed and "
+        "never seen, observed and denied (policy drops), and observed and unexplained (a forwarded connection no "
+        "NetworkPolicy in the input allows, a peer no selector can name). 'Never seen' is said only over a window "
+        "that was stated and that the flow source's own records witness for the workload's pods and nodes; "
+        "otherwise the same paths read 'not observed in an unwitnessed window' and nothing is tightened for that "
+        "workload. For a workload with a witnessed window and no unexplained connection, a NetworkPolicy keeping "
+        "exactly the observed connections (and the DNS its policies allow) is proposed, and written only to "
+        "--write-policy FILE: never applied, and kube-noob contacts no cluster. Exit 0 every reviewed workload was "
+        "compared over a witnessed window; 5 a window was not witnessed or a connection is unexplained (the report "
+        "is still printed); 2 a reviewed workload's current policies cannot be evaluated (an admin-tier policy "
+        "without --cni or in force, a Cilium, Calico or OpenShift egress policy, a NetworkPolicy that cannot be "
+        "read, a Namespace not in the input) -- then nothing is printed or written. --format json or yaml prints "
+        "the report (schema kube-noob/observed-policy v1), --format sarif SARIF 2.1.0.",
+    )
+    pnp.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
+    pnp.add_argument(
+        "--flows",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the flow source's output for the window: `hubble observe -o json` (one record per line), every "
+        "verdict and both directions, with its lost-events records; repeat for several. GKE and OVN-Kubernetes logs "
+        "carry no loss record and are not read: a line that is not a Hubble record leaves every window unwitnessed",
+    )
+    pnp.add_argument(
+        "--flows-unfiltered",
+        action="store_true",
+        help="assert that --flows was exported with no hubble observe filter (no --namespace, --pod, --label, --port, "
+        "--verdict or other selection). No file shows that, so without this flag nothing is 'never seen', nothing "
+        "is proposed or written, and the run exits 5. It is recorded as an operator assertion, not as evidence, and "
+        "it overrides nothing: records that all share one namespace, pod or port still leave a window unwitnessed",
+    )
+    pnp.add_argument(
+        "--window-start",
+        default=None,
+        metavar="TIME",
+        help="when the observation window starts (2026-12-01T00:00:00Z); needs --window-end",
+    )
+    pnp.add_argument(
+        "--window-end",
+        default=None,
+        metavar="TIME",
+        help="when the observation window ends. Without a window nothing is 'never seen' and nothing is proposed",
+    )
+    pnp.add_argument(
+        "-n",
+        "--namespace",
+        dest="review_namespaces",
+        action="append",
+        default=[],
+        help="review only the workloads of this namespace; repeat for several. The rest of the input still names "
+        "the peers. Default: every workload in the input",
+    )
+    pnp.add_argument(
+        "--cni",
+        default=None,
+        help="the cluster's CNI as NAME or NAME:VERSION (calico:3.32, ovn-kubernetes, cilium:1.18): with an "
+        "AdminNetworkPolicy, BaselineAdminNetworkPolicy or ClusterNetworkPolicy in the input, the run is refused "
+        "(exit 2) unless the CNI named is documented as ignoring that tier",
+    )
+    pnp.add_argument(
+        "--write-policy",
+        default=None,
+        metavar="FILE",
+        help="write the proposed NetworkPolicies to FILE (YAML, every string quoted, read back before it is kept): "
+        "its header states the window, each flow file and its SHA-256, what each policy replaces and cuts, and what "
+        "breaks if the window missed rare traffic. Nothing is written when nothing is proposed. Dry-run it first "
+        "(kubectl apply --dry-run=server -f FILE); kube-noob never applies it",
     )
 
     prc = posub.add_parser(
@@ -4074,14 +4170,19 @@ def _main(a: argparse.Namespace) -> int:
     for key, value in GLOBAL_DEFAULTS.items():
         if not hasattr(a, key):
             setattr(a, key, value)
-    if a.format == "sarif" and a.cmd != "audit" and (a.cmd, getattr(a, "posture_cmd", None)) != ("posture", "contain"):
+    if (
+        a.format == "sarif"
+        and a.cmd != "audit"
+        and (a.cmd, getattr(a, "posture_cmd", None)) not in {("posture", "contain"), ("posture", "netpol")}
+    ):
         # `--format` is shared by every command, so argparse accepts this. Printing YAML under the name would hand
         # a caller a file called .sarif that is not SARIF; the gate writes its own with `gate --sarif PATH`. The
         # containment verdict has its own SARIF (G518); no other posture command does.
         sub = getattr(a, f"{a.cmd}_cmd", None)
         command = f"{a.cmd} {sub}" if isinstance(sub, str) and sub else a.cmd
         print(
-            f"error: --format sarif is for `kube-noob audit` and `kube-noob posture contain`; `{command}` has no "
+            f"error: --format sarif is for `kube-noob audit`, `kube-noob posture contain` and `kube-noob posture "
+            f"netpol`; `{command}` has no "
             "findings to put in a SARIF document (the gate writes one with `kube-noob gate --sarif PATH`)",
             file=sys.stderr,
         )
@@ -4566,7 +4667,9 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             _print_upgrade_risks(out)
         else:
             _emit(out, fmt)
-        return 0
+        # A target the snapshot does not cover was not looked up: that is incomplete evidence (5), never the 0 of
+        # "no risk declared" (G527). Covered with no risk stays 0.
+        return 5 if out.get("covered") is False else 0
 
     if a.cmd == "collect":
         from kube_noob import collect
@@ -5755,6 +5858,82 @@ def _write_all_or_nothing(out_dir: Path, files: dict[str, str]) -> list[str]:
     return sorted(files)
 
 
+def _posture_netpol(a: argparse.Namespace, fmt: str) -> int:
+    """`posture netpol` (G529): what the NetworkPolicies allow against what a flow source observed, and a
+    least-privilege proposal written to a file and nowhere else. A reviewed workload whose policies cannot be
+    evaluated refuses the run (exit 2) before anything is printed or written."""
+    from kube_noob import attack_paths as ap
+    from kube_noob.containment import observed, tripwires
+    from kube_noob.yamlio import load_documents
+
+    if not a.file:
+        raise ConfigError("pass the manifests with -f (repeat for several)")
+    if (a.window_start is None) != (a.window_end is None):
+        raise ConfigError("a window has a start and an end: give --window-start and --window-end together")
+    _check_cni(a.cni)
+    target = Path(a.write_policy) if a.write_policy else None
+    if target is not None and (a.write_policy == "-" or target.is_dir() or _is_an_input(target, [*a.file, *a.flows])):
+        raise ConfigError("--write-policy names a file to write, not standard input, a directory or one of the inputs")
+    if target is not None:
+        # A file that does not exist yet is no input today and is one tomorrow: written inside a directory given
+        # with -f, the next run reads the proposal as a policy in force (rt35 L1).
+        real = target.resolve()
+        for given in a.file:
+            if given != "-" and Path(given).is_dir() and Path(given).resolve() in real.parents:
+                raise ConfigError(
+                    f"--write-policy {target} is inside {given}, which -f reads: the next run would read the proposal "
+                    "as a policy in force; write it somewhere else"
+                )
+    for f in a.flows:
+        if not Path(f).is_file():
+            raise ConfigError(f"--flows names one file of flow records: {f}")
+    docs = load_documents("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file))
+    try:
+        ap.refuse_if_no_objects(docs)
+    except ap.ScanError as exc:
+        raise ConfigError(str(exc)) from exc
+    logs = []
+    for f in a.flows:
+        with Path(f).open("rb") as handle:
+            logs.append(observed.read(f, handle))
+    window = (a.window_start, a.window_end) if a.window_start is not None else None
+    doc = observed.compile_documents(
+        [d.data for d in docs],
+        logs,
+        window=window,
+        cni=a.cni,
+        namespaces=tuple(a.review_namespaces),
+        unfiltered=a.flows_unfiltered,
+    )
+    if doc["refused"]:
+        rows = doc["refused"]
+        shown = [f"{tripwires._safe(r['workload'])}: {r['reason']}" for r in rows[:20]]
+        raise ConfigError(
+            f"posture netpol refused: the current policies of {len({r['workload'] for r in rows})} reviewed "
+            "workload(s) cannot be evaluated, and nothing was written -- "
+            + "; ".join(shown)
+            + (f"; and {len(rows) - len(shown)} more" if len(rows) > len(shown) else "")
+            + ". Review fewer workloads with -n, name the CNI with --cni, or add what is missing to -f"
+        )
+    # Rendered, read back and checked before a byte of anything is written.
+    text = observed.render_policies(doc) if target is not None and doc["summary"]["proposed"] else None
+    doc["written"] = str(target) if text is not None else None
+    if a.format == "sarif":
+        from kube_noob.containment import export
+
+        page = json_document(export.sarif_observed(doc, files=list(a.file)), indent=2) + "\n"
+    if text is not None and target is not None:
+        target.write_text(text, encoding="utf-8")
+    if a.format == "sarif":
+        _write_document(page)
+    elif a.format in {"json", "yaml"}:
+        _emit(doc, fmt)
+    else:
+        for line in observed.render_text(doc, doc["written"]):
+            _tprint(line)
+    return int(doc["exitCode"])
+
+
 def _is_an_input(target: Path, inputs: list[str]) -> bool:
     """Whether writing ``target`` would overwrite one of the inputs, however either is spelt: a relative or absolute
     path, a symlink, or a file inside a directory given with -f (G505 rt16 F3)."""
@@ -5811,7 +5990,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     # --fix reads the manifests again after each pass, so it gets more time by default (rt30 M1).
     fixing = bool(a.fix)
     budget.check(a.max_objects, a.time_budget, fixing=fixing)
-    with budget.applied(a.max_objects, a.time_budget, fixing=fixing):
+    budget.check_bytes(a.max_bytes)
+    with budget.applied(a.max_objects, a.time_budget, fixing=fixing, max_bytes=a.max_bytes):
         return _posture_contain_run(a, fmt)
 
 
@@ -5829,6 +6009,15 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("-f - names standard input once")
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
+    # Over the byte budget by the files' own sizes: refused here, before any of them -- or the profile, or the
+    # evidence -- is read (rt36 L1: a 256 MB file was read whole, 563 MB of memory, and then refused). A directory
+    # is counted by its own walk as each file is reached, and standard input can only be counted once it is read.
+    sized = 0
+    for f in a.file:
+        if f != "-" and Path(f).is_file():
+            sized += Path(f).stat().st_size
+    if sized > limits.local_bytes():
+        raise limits.too_large_local(sized, "the manifests given with -f")
     # One document replaces the report (G518). What neither document carries is refused, never dropped: the page
     # is not OSCAL, and the remediation section `--fix` adds has no place in a SARIF or OSCAL file.
     exported = a.oscal or a.format == "sarif"
@@ -5972,20 +6161,29 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
             if not Path(f).is_file():
                 raise ConfigError(f"--audit-log names one file of audit events: {f}")
         with contextlib.ExitStack() as files:
-            opened: list[Iterable[str]] = [
-                limits.timed_lines(
-                    files.enter_context(Path(f).open(encoding="utf-8", errors="replace")), f"reading the audit log {f}"
+            # File by file: each file's own window and silences are judged, so an API server whose log stops is not
+            # hidden by another's that goes on (rt36 H3). One file is named by nothing; several by their paths.
+            several = len(a.audit_log) + len(ev_audit) > 1
+            opened: list[tuple[str, Iterable[str]]] = [
+                (
+                    f if several else "",
+                    limits.timed_lines(
+                        files.enter_context(Path(f).open(encoding="utf-8", errors="replace")),
+                        f"reading the audit log {f}",
+                    ),
                 )
                 for f in a.audit_log
             ]
-            opened += [evidence.lines(f, "utf-8") for f in ev_audit]
-            log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
+            opened += [(f.shown if several else "", evidence.lines(f, "utf-8")) for f in ev_audit]
+            log = runtime.read(files=opened, since=a.collected_at)
         if a.audit_policy or ev_policy:
             from kube_noob.containment import auditpolicy
 
             policy_text = _read(a.audit_policy) if a.audit_policy else evidence.text(ev_policy[0])
             policy_digest = hashlib.sha256(policy_text.encode("utf-8", "replace")).hexdigest()
-            log.blind = auditpolicy.blind(auditpolicy.load(policy_text))
+            policy = auditpolicy.load(policy_text)
+            log.blind = auditpolicy.blind(policy)
+            log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
     sensed = None
     if a.sensor_events or ev_sensor:
         from kube_noob.containment import sensors
@@ -6385,6 +6583,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_tripwires(a, fmt)
     if a.posture_cmd == "harden":
         return _posture_harden(a, fmt)
+    if a.posture_cmd == "netpol":
+        return _posture_netpol(a, fmt)
     if a.posture_cmd == "controls":
         from kube_noob import controls
 

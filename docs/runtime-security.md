@@ -106,9 +106,11 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml --format htm
 ### How much one review reads
 
 `posture contain` has budgets of its own, not the 1,000 objects every other command reads: 5,000 objects by
-default (every item of every list counts; `--max-objects` up to 50,000), a YAML node budget scaled with it, the
-command line's 16,000,000 bytes, and 180 seconds (`--time-budget`, up to 3,600; 900 with `--fix`, which re-reads
-the manifests after each pass), evidence included. Whatever runs out, the review
+default (every item of every list counts; `--max-objects` up to 50,000), a YAML node budget scaled with it,
+32,000,000 bytes of manifest text (`--max-bytes` up to 256,000,000; its own budget since G528, where every other
+command reads 16,000,000), and 180 seconds (`--time-budget`, up to 3,600; 900 with `--fix`, which re-reads
+the manifests after each pass), evidence included. Files over the byte budget are refused by their size, before
+one is read, and it counts manifests, not evidence. Whatever runs out, the review
 exits 4 with one line naming the budget, the limit and what was observed, and nothing else is written -- no
 report, no SARIF or OSCAL, no `--fix` file, no receipt: an exhausted budget is never a verdict on the part that
 fitted. Memory is measured, not enforced. The measurements behind the defaults are in
@@ -259,6 +261,49 @@ kube-noob posture tripwires -f cluster-export/ --profile profile.yaml --canary 7
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json \
   --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z
 ```
+
+### Is the evidence all of it? (G528)
+
+A quiet file is not a quiet cluster when what wrote the file was dropping. Each report that was given runtime
+evidence carries `evidenceCompleteness`: per source, what the source itself shows was **lost** (each a reason the
+report is undetermined), which checks were made and **proven**, and what no record in the file could have shown
+either way, **not proven**. A source's state is `incomplete`, `unproven` or `no gap found`, and never "complete":
+every source has a way to lose events that it does not write down, and the section says which. `unproven` changes
+no verdict, because no verdict rested on the file, and it is not a pass.
+
+| Source | Lost: the report is undetermined | Proven when | Never shown by the file |
+|---|---|---|---|
+| audit log | in one file, a silence longer than 20 times that file's median interval and longer than 30 seconds, inside the window (after `--collected-at`); a stretch no file covers; a file that ends well before the others end, or begins well after they begin, with no file taking over; a line that stops mid-event; a policy rule that writes nothing for a request the verdict relies on, or omits every stage the reader keeps; a policy key the reader does not know | per file: 100 or more dated events at a median interval of 15 seconds or less with no such silence (the longest and its multiple of the median are given); every line read; the log begins before `--collected-at` and goes on after it; the policy writes every relied-on request for everybody | what the API server's audit backend dropped (counted in its metrics, not in the log); which server wrote what in a file that merges several; when an event with no time was written |
+| Falco | a `Falco internal: syscall event drop` (whatever its `source`), a metrics snapshot whose drop counter or drop rate is not zero, or one whose output queue dropped alerts -- by node, with Falco's own count | two or more dated `Falco internal: metrics snapshot` records from that host, each carrying both the kernel drop counter and the output-queue counter at zero, with no restart between them: no drop between the first and the last; a canary seen on the node | before the first snapshot, after the last, and across a restart; a host with one snapshot or none: a file with no drop event is the same file whether nothing was dropped or Falco was not told to write one |
+| Tetragon | `rate_limit_info` with its count; a `process_throttle` that starts, or that stops without having started in the file | a canary seen on the node | what the kernel ring buffer lost: counted in Tetragon's Prometheus metrics, in no exported record |
+| Hubble | a `lost_events` record | - | a flow the datapath never handed it, one an export allow or deny filter left out, flows an aggregation setting folded into one |
+| CloudTrail | an empty or unreadable file | - | a log file that was never downloaded: the trail's digest files are not read |
+
+The audit log's holes are read from timestamps, because audit IDs carry no order, and file by file, because each
+API server of a highly available control plane writes its own log: merged into one timeline, a server whose log
+stopped is filled in by the ones that went on. Give each `--audit-log` file as it is. Rotated files follow one
+another and read as one log; a file that stops with nothing taking over does not. A hole is a silence longer than
+20 times the file's own median interval and longer than 30 seconds -- an API server restarting is quiet for
+seconds, and a rule that fired on that would fire on every cluster. A file needs a rhythm for a silence to mean
+anything: under 100 dated events, or at a median interval over 15 seconds (every kubelet renews its Lease every
+10, so a log whose policy writes what the verdict relies on is far denser), it is sparse or filtered, and its
+holes are reported as not proven -- never found, and never ruled out. So the longest silence that is not a hole is
+300 seconds. `omitManagedFields` in the policy is noted and costs nothing: it removes `metadata.managedFields`
+from request and response bodies, and no check reads a body, which is also why `Metadata` is level enough for
+every request the verdict relies on.
+
+What a sensor says it dropped on a node leaves `RC-1` undetermined for every reviewed workload that runs on that
+node, or that the input places on no node, with the count; the report as a whole is undetermined too, since a pod
+the input does not hold may have been what was missed. For Falco to write its drops at all, set
+`syscall_event_drops.actions` to include `alert`, or `metrics.enabled` with `metrics.output_rule` and
+`metrics.kernel_event_counters_enabled`; `metrics.enabled` is off by default, so most Falco files prove nothing
+about drops until a canary does.
+
+In SARIF each loss is a result under the undetermined rule, each thing not proven is a `note` among
+`toolExecutionNotifications`, and the whole section is `invocations[0].properties.evidenceCompleteness`. In OSCAL
+each source is an observation titled `Evidence completeness: <source>`, whose `evidence-completeness` property is
+its state and whose `evidence-lost`, `evidence-proven` and `evidence-not-proven` properties carry each line in
+their remarks; the result carries one `evidence-completeness` property per source (`falco=incomplete`).
 
 ### Escape writes and credential reads, and the node's own processes (G522)
 
@@ -503,6 +548,122 @@ Exit 0 when at least one file is proposed, 5 when the evidence supports none (no
 error, a `--out` that is a symbolic link, or a profile path no filesystem holds. stderr always says how many files
 were proposed and how many containers were not. The files are written beside `--out` and renamed into place, so a
 write that fails leaves nothing behind.
+## Least-privilege NetworkPolicy from observed traffic
+
+`posture netpol` compares what a workload's NetworkPolicies allow with what a flow source saw, and proposes the
+NetworkPolicy that keeps only what was seen. It reads files, writes one file when asked, applies nothing and contacts
+no cluster (G529).
+
+```bash
+kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z
+kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z -n shop --write-policy proposed-netpol.yaml
+kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --format sarif
+```
+
+`--flows` is `hubble observe -o json`, one record per line, with every verdict, both traffic directions and Hubble's
+own lost-events records left in. The manifests are the export `posture contain` reads: the workloads, their
+NetworkPolicies, the Namespaces, and the Pods with their status.
+
+**Four classes, per workload and direction.** A rule is read as its cells: one peer and one port entry.
+
+| Class | What it is |
+|---|---|
+| allowed and used | a cell a forwarded connection went through, with what else the cell allows (`alsoAllows`: every port where one was seen, a /0 where one address was seen, other workloads its selector matches) |
+| allowed, never seen | a cell no forwarded connection went through, over a witnessed window only; a direction no NetworkPolicy isolates is one cell, "every connection" |
+| observed and denied | a connection dropped for policy (`POLICY_DENIED`, `POLICY_DENY`, `AUTH_REQUIRED`). A drop for another reason is counted under `droppedOtherwise` and decides nothing |
+| observed and unexplained | forwarded where no NetworkPolicy in the input allows it; dropped for policy where they do; a peer no selector can name (a pod the input does not hold, ICMP, and a node, the in-cluster API server or another Cilium entity, whatever ipBlock a rule has: Cilium matches an ipBlock against those only under `policy-cidr-match-mode`, which no file here states, so NodeLocal DNSCache at 169.254.20.10 is undecided, not kept); a verdict or a direction this does not read |
+
+An egress record is about its source pod and an ingress record about its destination pod, as the node that wrote it
+saw it. A reply is the other end's connection. Traffic from a pod's own node is always allowed by NetworkPolicy: it
+is counted (`fromOwnNode`) and is nobody's rule.
+
+**"Never seen" needs a witnessed window.** Silence is not evidence that a flow source was watching. A window is
+witnessed for a workload only when the source's own records show all of this; otherwise the same cells are listed as
+`notObservedUnwitnessed` ("not observed in an unwitnessed window"), nothing is tightened for that workload, and the
+run exits 5:
+
+- a window was stated (`--window-start` and `--window-end`);
+- the operator asserted the export unfiltered (`--flows-unfiltered`). Whether `hubble observe` was given a filter is
+  not in its output: records can show a filter, never its absence. Without the flag the report says "flow export not
+  asserted unfiltered", nothing is proposed or written, and the run exits 5. With it, the assertion is recorded in
+  the report (`assertions.flowsUnfiltered`) and in the proposal's header as an operator assertion, not as evidence,
+  and it overrides nothing: every check below still runs, the filter test included;
+- every line of every flow file was read as a Hubble record. GKE Dataplane V2 and OVN-Kubernetes logs carry no loss
+  record (GKE drops past 500 connections a second per node, OVN past 20 lines a second), so no window of theirs can
+  be witnessed: a line of theirs is a line nobody read;
+- each of the workload's running pods is exported with its node (every one: a pod that names no node is not
+  excused by a sibling that does), as many as the controller runs, and was created before the window started;
+- no flow names a pod of the workload that the input does not hold: a replica an autoscaler removed before the
+  export ran on a node nothing here can bracket;
+- each such node shows a **forwarded** record in each direction at or before the window's start and at or after
+  its end (Hubble names a node alone or as `cluster/node`). An export of drops alone (`hubble observe --verdict
+  DROPPED`) brackets a window and shows no connection that was allowed;
+- no lost-events record from that node, or from a node the record does not name, reaches into the window. Hubble
+  writes one LostEvent for many, after the fact, with the time of the `first` and the `last` event lost
+  ([flow API, LostEvent](https://docs.cilium.io/en/stable/_api/v1/flow/README/)): the loss is that span and the
+  record's own time, not the record's time alone, and a record that does not say when the loss began is clear of
+  the window only when it was written before the window started;
+- each pod is itself the subject of at least one forwarded record from its own node;
+- the node's records do not all share what a `hubble observe` filter would give them: one source namespace or pod,
+  one destination namespace or pod, one destination port, or a namespace or pod at one end of every record other
+  than the workload's own (an export filtered to the workload itself holds all of its connections).
+
+That last test is evidence about filtering, not proof of its absence. A filtered export is one whose records all
+match the filter, so sharing one of those things is read as a filter; it cannot be told from a node so quiet that
+it runs one thing, and either way silence about every other peer is not evidence. It does **not** see a filter that
+names several namespaces, pods or ports at once, or one by label or identity: those leave records that share
+nothing, which is why the operator's `--flows-unfiltered` is required as well. Export a node's flows unfiltered.
+
+The G513 canary witnesses a process sensor (Falco, Tetragon), not a flow source, and is not read here. What no flow
+file can show is stated in the proposal's header rather than assumed away: an export filtered by several
+namespaces, pods or ports, by label or by identity; an agent that restarted inside the window without a loss record;
+a pod that ran on another node before the creation time it was exported with; a policy that is not in the input.
+
+**The proposal.** For a workload with a witnessed window, no unexplained connection, and something to tighten, one
+`networking.k8s.io/v1` NetworkPolicy named `kube-noob-observed-<kind>-<name>`, scoped by the workload's own selector
+(refused, as `tripwires --enforce` refuses it, when that selector also selects another workload). It isolates both
+directions and keeps exactly the forwarded connections: a peer workload by its own selector labels (with a
+`namespaceSelector` on `kubernetes.io/metadata.name` when it is in another namespace), an address outside the cluster
+as its exact /32 or /128 and never a wider range, ports as the numbers seen. An outside address is pinned to what
+was observed, so an endpoint whose addresses rotate (a SaaS API, a CDN) breaks when they do; a managed API server
+(`reserved:kube-apiserver` outside the cluster) is never pinned, and a workload that reached one gets no proposal
+and the reason. So does a workload that resolves through NodeLocal DNSCache: its resolver at 169.254.20.10 is the
+node itself (`reserved:host`), which no selector names and which an ipBlock matches on Cilium only under
+`policy-cidr-match-mode: nodes`, so that connection is unexplained and blocks the proposal rather than being kept
+on a guess. DNS is kept explicitly: a DNS rule that was used becomes the resolvers seen; a resolver kept on UDP
+53 is kept on TCP 53 too (and the reverse) where the current policies allow it, since a reply too long for UDP is
+asked again over TCP rarely enough to miss a window; and a DNS rule that was not seen is kept as the current policy
+wrote it and listed as such -- port 53 or 5353, a named port that a selected workload of the input declares on one
+of them (`dns-tcp`), or a name starting `dns` that nothing in the input declares, kept by name. A policy that already allows what was observed and nothing else gets `no-change`, and no
+file. A pod on the host network gets none: NetworkPolicy does not govern it.
+
+The proposal is written only to `--write-policy FILE`, never to standard output, and no file is written when nothing
+is proposed. A FILE inside a directory `-f` reads is refused (exit 2): the next run would read the proposal as a
+policy in force. Every string in it is double-quoted, and the file is parsed back and must hold exactly the proposed
+policies before it is kept (the G525 guard). Its header states the window, each flow file with its SHA-256, the
+input's digest, and what breaks if the window missed rare traffic: a monthly job, a failover path, a certificate
+renewal or an idle client was not seen and is dropped. Each policy lists the NetworkPolicies it replaces
+(NetworkPolicies add up, so beside the old ones the new one changes nothing), any other workload those also select,
+and every path it cuts. Dry-run it first: `kubectl apply --dry-run=server -f FILE` shows that the API server accepts
+it, not what it would drop; where the CNI has a policy audit mode, run under that.
+
+**Refused (exit 2), with nothing printed or written**, when a reviewed workload's current policies cannot be
+evaluated: an AdminNetworkPolicy, BaselineAdminNetworkPolicy or ClusterNetworkPolicy in the input with no `--cni`,
+with a CNI whose enforcement of that tier nobody documents, or with one that enforces it (this comparison reads the
+NetworkPolicy tier only; `--cni calico:3.32`, which ignores AdminNetworkPolicy, goes ahead); a
+CiliumClusterwideNetworkPolicy or Calico GlobalNetworkPolicy anywhere; a CiliumNetworkPolicy, EgressFirewall or
+EgressNetworkPolicy in the workload's namespace; a NetworkPolicy there that cannot be read rule by rule, or whose
+name, labels or port names are not plain Kubernetes ones (nothing of a policy is shown or written until it is); a
+podSelector over a label a controller adds; a Namespace the input does not hold (the workload's own, or a peer's
+where a rule selects namespaces by label). `-n` reviews fewer workloads; the rest of the input still names the
+peers.
+
+Exit 0: every reviewed workload was compared over a witnessed window. Exit 5: a window was not witnessed or a
+connection is unexplained; the report is still printed. `--format json` and `yaml` print the report (schema
+`kube-noob/observed-policy v1`). `--format sarif` writes one `note` per workload and direction with paths allowed and
+never seen (`kube-noob/netpol-allowed-never-seen`, on a run that exits 0), and an `error` for a window that was not
+witnessed or a connection that is not explained, each `kind: fail` with `properties.classification`
+(`least-privilege` or `evidence-gap`).
 
 ## Fix, then re-read
 
@@ -770,7 +931,7 @@ kube-noob posture controls --format json
 
 <!-- controls:begin (generated by scripts/controls_doc.py from the controls catalogue; do not edit) -->
 
-34 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
+35 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
 
 #### Image (build audit)
 
@@ -864,6 +1025,7 @@ What each one checks:
 | RUN-RECEIPT | Is what is deployed still what the containment review read, with no verdict worse than it recorded? | supply-chain, runtime | spec, cluster-export, runtime-evidence | - | `kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json` |
 | RUN-TRIPWIRE | Would an accepted assumption be seen when it breaks? | runtime, escape-to-node, credential-theft, lateral-movement | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture tripwires -f k8s/ --profile profile.yaml` |
 | RUN-HARDEN | What may each container ask of the kernel and run, going by what it was recorded doing? | runtime, escape-to-node | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/) | `kube-noob posture harden -f cluster-export/ --sensor-events tetragon.json --syscall-policy syscall-recorder --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z --out profiles/` |
+| RUN-NETPOL | Which paths do a workload's NetworkPolicies allow that no observed connection used? | lateral-movement, cloud-role-abuse | cluster-export, runtime-evidence | [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --write-policy proposed-netpol.yaml` |
 
 What each one checks:
 
@@ -879,6 +1041,7 @@ What each one checks:
 - **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked; posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS cannot show were absent, the new workloads not contained, the paths closed only where the objective is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, with since.summary's counts, regressed (something observed got worse) and checked (the comparison was made in full; false is 'could not tell'); the exit code is always the assessment's.
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing; with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon TracingPolicyNamespaced files for contained workloads only, in monitor mode (no Sigkill or Override at all) unless --enforce-mode enforce is given, every string double-quoted, for the reviewed templates module-load (Linux 5.10 or later) and escape-writes (module-autoload only when named): Override and Sigkill on security_ hooks, scoped to the controller's own selector in the namespace the manifest states, written and never applied; an identity or scope that cannot be established, reverse-shell (monitor only), an Override Tetragon would not honour, or more than 32 policies on one kernel function is refused; a pod a service mesh injects into, or with hostUsers: false, is listed and gets none. (evidence that can take it away: `--sensor-events`)
 - **RUN-HARDEN** Runtime profile synthesis: a seccomp Localhost profile per container (runtime-spec JSON), allowing the syscalls a Tetragon raw_syscalls sys_enter recorder named with --syscall-policy saw it make; default action SCMP_ACT_LOG, or SCMP_ACT_ERRNO only with --profile-mode enforce: then with the calls runc's init makes after loading the filter always allowed, and only when the container's own start is inside the recording; an executable allowlist per container: a Tetragon TracingPolicyNamespaced in monitor form (no action of any kind) that reports an exec of a file the container did not run, each path resolved in the image given with --image-layout, written with the enforcement policies' dumper, scope rules and parse-back guard; proposed only over a witnessed window: the canary seen on every node the workload runs on, no event dropped there, every exported pod recorded for ten minutes or more around the canary, no sensor line unread, no alert about the workload and nothing the process ledger holds against it; anything less gets no file and a reason; Falco's evt.type is never a recording, and a tracepoint policy nobody named is read as a detection; not gated on the containment verdict; written and never applied. (evidence that can take it away: `--sensor-events`)
+- **RUN-NETPOL** Least-privilege NetworkPolicy from observed traffic: per workload and direction, each rule's peer and port against the connections `hubble observe -o json` shows: allowed and used, allowed and never seen, observed and denied (policy drops), observed and unexplained (forwarded with no NetworkPolicy in the input that allows it, a policy drop of what they allow, a peer no selector can name); 'never seen' only over a window that was stated and that the flow source's own records witness: the operator asserting the export unfiltered (--flows-unfiltered, an assertion that overrides no check), every line read, every pod exported with its node and created before the window and none named by a flow that the input does not hold, a forwarded record in each direction from each node at or before the start and at or after the end, no loss record whose first-to-last span reaches into it, each pod itself the subject of a forwarded record, and the node's records not all sharing what one namespace, pod or port filter would give them; otherwise 'not observed in an unwitnessed window' and nothing is tightened (exit 5); a proposed NetworkPolicy that keeps exactly the observed connections, peers by the observed workloads' own selector labels, an outside address as its exact /32 or /128 (a managed API server is never pinned), the DNS the current policies allow kept seen or not, on UDP and TCP, named ports included; written only to --write-policy FILE with every string quoted and read back before it is kept, its header stating the window, each flow file's SHA-256, what it replaces and cuts and what breaks if the window missed rare traffic; never applied; a workload whose policies cannot be evaluated refuses the run (exit 2): an admin-tier policy with no --cni, an undocumented one or one in force, a Cilium, Calico or OpenShift egress policy, a NetworkPolicy that cannot be read or whose names and labels are not plain, a Namespace not in the input; a connection to a node or another Cilium entity is undecided, never matched by an ipBlock.
 
 #### Assumptions a containment profile can accept
 
@@ -923,6 +1086,7 @@ Which controls a containment objective or a runtime control gives evidence about
 | RUN-RECEIPT | **CA-7** Continuous Monitoring: the reviewed state is re-assessed in CI and drift from it fails the run; **SI-7** Software, Firmware, and Information Integrity: the manifests, evidence and verdict reviewed are bound by digest and checked unchanged | - |
 | RUN-TRIPWIRE | **SI-4** System Monitoring: Falco rules that watch for the event an accepted assumption rules out; **CA-7** Continuous Monitoring: an accepted assumption is monitored for the day it stops holding | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
 | RUN-HARDEN | **CM-7** Least Functionality: a seccomp profile and an executable allowlist proposed from what each container was seen to need; **SI-4** System Monitoring: the allowlist reports an exec outside what was recorded, and acts on nothing | 4.4 Container Countermeasures |
+| RUN-NETPOL | **SC-7(5)** Boundary Protection \| Deny by Default — Allow by Exception: each rule a NetworkPolicy allows is held against the connections observed through it; **AC-4** Information Flow Enforcement: the flows a workload's policies permit, compared peer by peer with the flows it made; **AC-6** Least Privilege: a path allowed and never used over a witnessed window is beyond least privilege | 4.3 Orchestrator Countermeasures |
 
 #### Evidence flags of `kube-noob posture contain`
 
