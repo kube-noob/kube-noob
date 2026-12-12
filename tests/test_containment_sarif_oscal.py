@@ -1069,4 +1069,5 @@ def test_every_other_command_still_refuses_sarif(tmp_path: Path, argv: list[str]
     (m,) = _files(tmp_path, MIXED, None)[1:]
     rc, out, err = _run([m if x == "M" else x for x in argv])
     assert rc == 2 and out == ""
-    assert "--format sarif is for `kube-noob audit` and `kube-noob posture contain`" in err
+    # `posture netpol` has its own SARIF since G529; every command with no findings to put in one still refuses.
+    assert "--format sarif is for `kube-noob audit`, `kube-noob posture contain` and `kube-noob posture netpol`" in err

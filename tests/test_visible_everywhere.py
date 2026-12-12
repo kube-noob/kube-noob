@@ -609,9 +609,33 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         f"  validate-image-tag: 'validation error: Using a mutable image tag e.g. latest {plain} is not allowed.'\n",
         encoding="utf-8",
     )
+    # `posture netpol` (G529) on a window its flows witness, so the run exits 0: the poison is in what a flow file
+    # names and the report repeats -- a pod the input does not hold, and a drop reason.
+    import yaml
+
+    from tests import test_containment_observed_netpol as fx
+
+    reviewed = tmp_path / "netpol.yaml"
+    reviewed.write_text(yaml.safe_dump_all(fx.cluster(fx.WIDE, fx.EXACT[1])), encoding="utf-8")
+    stranger = {"namespace": "shop", "pod_name": f"ghost{plain}\ud800", "labels": [f"k8s:app=x{plain}"]}
+    flows = tmp_path / "flows.json"
+    flows.write_text(
+        "".join(
+            line + "\n"
+            for line in (
+                *fx.WIDE_TRAFFIC,
+                fx.flow(fx.WEB, stranger, 9, "egress", verdict="DROPPED", drop_reason_desc="POLICY_DENIED"),
+                fx.flow(fx.WEB, fx.API, 8080, "egress", verdict="DROPPED", drop_reason_desc=f"full{plain}"),
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert json.loads(flows.read_text(encoding="utf-8").splitlines()[-1])["flow"]["drop_reason_desc"].startswith("full")
     return {
         "M": str(manifest),
         "A": str(anchored),
+        "NP": str(reviewed),
+        "NF": str(flows),
         "CO": str(compliance),
         "EV": str(events),
         "DEN": str(denial),
@@ -652,6 +676,11 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--oscal", "--format", "yaml", "-f", "M"],
     ],
     "posture tripwires": [["-f", "M"], ["--format", "json", "-f", "M"]],
+    "posture netpol": [
+        [*fmt, "-f", "NP", "--flows", "NF", "-n", "shop", "--window-start", "2026-12-01T00:00:00Z"]
+        + ["--window-end", "2026-12-08T00:00:00Z", "--flows-unfiltered"]
+        for fmt in ([], ["--format", "json"], ["--format", "yaml"], ["--format", "sarif"])
+    ],
     "posture controls": [[], ["--format", "json"], ["--format", "yaml"]],
     "posture snapshot": [["-f", "M", "-o", "OUT"]],
     "posture reach": [
