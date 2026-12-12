@@ -328,6 +328,7 @@ Where it is applied (found in the code):
 - `kube_noob/code/ship.py` `_args` calls `sanitize.loads_bounded`
 - `kube_noob/containment/attestation.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/containment/html.py` `_text` calls `sanitize.one_line`
+- `kube_noob/containment/since.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/debug/diagnose.py` `_selector` calls `sanitize.loads_bounded`
 - `kube_noob/debug/diagnose.py` `bundle_markdown` calls `sanitize.visible_lines`
 - `kube_noob/debug/diagnose.py` `render_text.shown` calls `sanitize.one_line`

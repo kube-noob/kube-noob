@@ -303,8 +303,13 @@ def assess_documents(
     if evidence and evidence["reasons"]:
         states.append("undetermined")
     state = worst(states)
+    from kube_noob import __version__
+
     return {
         "schema": SCHEMA,
+        # Which release reached this verdict: `--since` says a comparison with another release's report may be the
+        # readers' change and not the cluster's (G523).
+        "tool": {"name": "kube-noob", "version": __version__},
         "verdict": state,
         "exitCode": EXIT_CODES[state],
         "profile": {
