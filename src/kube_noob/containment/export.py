@@ -292,6 +292,34 @@ def gaps(report: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def completeness_sources(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """The sources of the report's ``evidenceCompleteness``, or none when it has no such section."""
+    section = report.get("evidenceCompleteness")
+    sources = section.get("sources") if isinstance(section, dict) else None
+    return [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
+
+
+def _noted(name: str, value: str, text: object) -> dict[str, Any] | None:
+    from kube_noob.oscal import _prop
+
+    prop: dict[str, Any] | None = _prop(name, value)
+    remarks = " ".join(str(text).split())
+    if prop is not None and remarks:
+        prop["remarks"] = remarks
+    return prop
+
+
+def not_proven(report: dict[str, Any]) -> list[tuple[str, str]]:
+    """(source, what could not be shown either way) from the report's ``evidenceCompleteness`` (G528)."""
+    section = report.get("evidenceCompleteness")
+    sources = section.get("sources") if isinstance(section, dict) else None
+    out: list[tuple[str, str]] = []
+    for s in sources if isinstance(sources, list) else []:
+        if isinstance(s, dict):
+            out += [(str(s.get("source")), str(x)) for x in s.get("notProven") or []]
+    return out
+
+
 #: A report-level reason's kind, by where the report states it.
 _GAP_KINDS = {
     "input": "input-not-read",
@@ -532,8 +560,20 @@ def sarif(
         "executionSuccessful": True,
         "exitCode": int(report.get("exitCode", 5)),
         "toolExecutionNotifications": [
-            {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
-            for g in open_report
+            *(
+                {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
+                for g in open_report
+            ),
+            # G528: what no record in the evidence could show either way. A note, never a result: it takes no
+            # verdict away, and a reader of this file must still be able to tell it from "checked and complete".
+            *(
+                {
+                    "level": "note",
+                    "message": {"text": f"Evidence not proven complete: ({source}) {text}"[:2000]},
+                    "properties": {"source": source, "kind": "evidence-not-proven-complete"},
+                }
+                for source, text in not_proven(report)
+            ),
         ],
         "properties": {
             "schema": report.get("schema"),
@@ -557,6 +597,12 @@ def sarif(
             ],
             "acceptedAssumptions": list(prof.get("accepted") or []),
             "notEvaluated": list(report.get("notEvaluated") or []),
+            # Per source of runtime evidence: lost, proven, not proven (G528). What was lost is a result above too.
+            **(
+                {"evidenceCompleteness": report["evidenceCompleteness"]}
+                if isinstance(report.get("evidenceCompleteness"), dict)
+                else {}
+            ),
             # The comparison with the previous review: its summary first (`regressed` and the counts), then whole --
             # what a result's baselineState is about (G523).
             **(
@@ -977,6 +1023,36 @@ def assessment_results(
             }
         )
 
+    # One observation per source of runtime evidence (G528, rt36 M4): its state, and each thing lost, proven and
+    # not proven as a property whose value a program branches on and whose remarks carry the line. What was lost
+    # is a gap observation above too; what was not proven is nowhere else in this document.
+    complete = completeness_sources(report)
+    for src in complete:
+        name, state = str(src.get("source")), str(src.get("state"))
+        props = [
+            _prop("scope", "report"),
+            _prop("source", name),
+            _prop("evidence-completeness", state),
+            _prop("input-digest", report.get("inputDigest") or ""),
+            *(_noted("evidence-lost", "lost", x) for x in src.get("incomplete") or []),
+            *(_noted("evidence-proven", "proven", x) for x in src.get("proven") or []),
+            *(_noted("evidence-not-proven", "not-proven", x) for x in src.get("notProven") or []),
+        ]
+        observations.append(
+            {
+                "uuid": _uuid("containment-evidence-completeness", scope, name),
+                "title": f"Evidence completeness: {name}",
+                "description": _line(
+                    f"Whether the {name} evidence is all of it: {state}. {len(src.get('incomplete') or [])} lost, "
+                    f"{len(src.get('proven') or [])} proven, {len(src.get('notProven') or [])} not proven. No source "
+                    "is ever reported complete, and what is not proven is not a pass."
+                ),
+                "methods": ["EXAMINE"],
+                "props": [p for p in props if p is not None],
+                "collected": collected,
+            }
+        )
+
     decided = _control_states(report, table, open_report)
     findings: list[dict[str, Any]] = []
     for cid, d in decided.items():
@@ -1061,6 +1137,7 @@ def assessment_results(
         *(_prop("workload-objectives-" + state.replace(" ", "-"), n) for state, n in tally.items()),
         *(_prop("workload-verdict", f"{w.get('workload')}={w.get('verdict')}") for w in report.get("workloads") or []),
         *(_prop("control-not-determined", control_id(c)) for c in excluded),
+        *(_prop("evidence-completeness", f"{src.get('source')}={src.get('state')}") for src in complete),
     ]
     result: dict[str, Any] = {
         "uuid": _uuid("containment-result", scope),

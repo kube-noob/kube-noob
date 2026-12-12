@@ -10,7 +10,10 @@ thousand -- so a whole-cluster review was refused. It has its own budgets now, e
 - YAML nodes: the parser's alias-bomb budget, scaled with the object cap (``NODES_PER_OBJECT`` per object, the
   ratio the parser's own two caps have), so a cap of 20,000 objects is not refused by a node budget sized for
   1,000;
-- bytes: the command line's own cap, ``limits.MAX_LOCAL_BYTES``, unchanged;
+- bytes: ``DEFAULT_MAX_BYTES`` of manifest text, every file together, ``--max-bytes`` up to ``MAX_BYTES_CEILING``
+  (G528). It was the command line's shared cap, ``limits.MAX_LOCAL_BYTES``, which no flag raised: 20,000 objects of
+  the realistic mix are 23 MB, so that cap refused the input ``--max-objects 20000`` had just been told to read.
+  Every other command keeps the shared cap;
 - seconds: ``DEFAULT_TIME_BUDGET``, ``--time-budget`` up to ``TIME_BUDGET_CEILING``, checked between phases and once
   per object in the loops that grow with the input -- never a signal or a thread.
 
@@ -42,6 +45,17 @@ DEFAULT_MAX_OBJECTS = 5_000
 MAX_OBJECTS_CEILING = 50_000
 #: YAML nodes allowed per object: the ratio of the parser's own node budget to its object cap.
 NODES_PER_OBJECT = yamlio.MAX_NODE_VISITS // yamlio.MAX_DOCUMENTS
+#: UTF-8 bytes of manifest text one run reads by default, every file together (G528): the default object budget at
+#: ``BYTES_PER_OBJECT``. The realistic mix measures 1,148 bytes an object (5,738,752 for 5,000, 11,526,175 for
+#: 10,000, ``bench/contain.json``), and a real export carries more per object than the synthetic one -- status,
+#: annotations, a last-applied configuration -- so the budget allows 6,400, five and a half times the measurement.
+#: A byte budget below what the object budget admits would only refuse first, which is what the shared cap did.
+BYTES_PER_OBJECT = 6_400
+DEFAULT_MAX_BYTES = DEFAULT_MAX_OBJECTS * BYTES_PER_OBJECT
+#: The most ``--max-bytes`` may ask for: 50,000 objects (``MAX_OBJECTS_CEILING``) at 5,120 bytes each. Measured at
+#: 5,000 objects padded to 255.8 MB: 140 s and 1,060 MB, because bytes alone are cheap (about 3 MB of memory per MB
+#: of text) and objects are not. Both ceilings at once were not measured, and docs/limits.md says so.
+MAX_BYTES_CEILING = 256_000_000
 #: Seconds one run may take by default: at least three times the slowest recorded run at the default object cap, for
 #: a slower or busier machine. A larger --max-objects needs a larger --time-budget.
 DEFAULT_TIME_BUDGET = 180
@@ -59,7 +73,7 @@ ADVICE = {
     "object": f"give --max-objects (at most {MAX_OBJECTS_CEILING:,}) to read more, or {_FEWER}",
     "YAML node": f"the node budget is {NODES_PER_OBJECT} YAML nodes per object of --max-objects: raise --max-objects, "
     "or look for anchors and aliases that expand into far more than the text holds",
-    "byte": f"no flag raises the byte budget, which every command line run shares: {_FEWER}",
+    "byte": f"give --max-bytes (at most {MAX_BYTES_CEILING:,}) to read more, or {_FEWER}",
     "time": f"give --time-budget (at most {TIME_BUDGET_CEILING:,} s), or {_FEWER}",
     "evidence": f"give a shorter window of evidence (fewer or smaller files, a shorter `kube-noob collect --since`), "
     f"or --time-budget (at most {TIME_BUDGET_CEILING:,} s)",
@@ -80,6 +94,16 @@ MCP_ADVICE = {
 def default_seconds(*, fixing: bool = False) -> float:
     """The time budget a run gets when it names none: more with --fix, which reads the manifests again per pass."""
     return float(min(DEFAULT_TIME_BUDGET * (FIX_TIME_FACTOR if fixing else 1), TIME_BUDGET_CEILING))
+
+
+def check_bytes(max_bytes: int | None) -> int:
+    """The byte budget a run asked for, or ``ConfigError`` (exit 2) for one outside its range (G528)."""
+    size = DEFAULT_MAX_BYTES if max_bytes is None else max_bytes
+    if not 1 <= size <= MAX_BYTES_CEILING:
+        raise ConfigError(
+            f"--max-bytes is {size:,}; it is at least 1 and at most {MAX_BYTES_CEILING:,} in this release"
+        )
+    return size
 
 
 def check(max_objects: int | None, seconds: float | None, *, fixing: bool = False) -> tuple[int, float]:
@@ -104,11 +128,14 @@ def applied(
     fixing: bool = False,
     owner: str = OWNER,
     advice: dict[str, str] | None = None,
+    max_bytes: int | None = None,
 ) -> Iterator[limits.Budget]:
     """Inside: every manifest parse counts against this run's budgets, and ``limits.check_time`` refuses once the
     time is spent. ``owner`` and ``advice`` are what a refusal says, for a surface that is not the command line."""
     objects, secs = check(max_objects, seconds, fixing=fixing)
+    size = check_bytes(max_bytes)
     with limits.budget(
+        max_bytes=size,
         owner=owner,
         max_objects=objects,
         max_nodes=objects * NODES_PER_OBJECT,

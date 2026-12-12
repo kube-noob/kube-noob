@@ -221,7 +221,6 @@ def test_a_sensor_that_says_it_dropped_events_is_not_a_quiet_one(event: Doc) -> 
     "event",
     [
         {"rate_limit_info": {"number_of_dropped_process_events": "0"}, "node_name": "n1", "time": "t"},
-        {"process_throttle": {"type": "THROTTLE_STOP"}, "node_name": "n1", "time": "t"},
         {
             "rule": "Falco internal: metrics snapshot",
             "priority": "Informational",
@@ -231,6 +230,9 @@ def test_a_sensor_that_says_it_dropped_events_is_not_a_quiet_one(event: Doc) -> 
     ],
 )
 def test_the_negative_control_a_sensor_that_says_it_dropped_nothing(event: Doc) -> None:
+    """A lone THROTTLE_STOP was a third case here until G528, and it encoded a false pass: a throttle that stops
+    without having started in this file began before the file did, so what it held back is in no file given. It is
+    now a loss (tests/test_containment_evidence_completeness.py); a stop after its own start is still none."""
     assert _run([event])["verdict"] == "contained"
 
 

@@ -112,7 +112,7 @@ def _dir_yaml(d: Path) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
             # Counted before the file is opened: the files are joined into one text for the audit, and a directory
             # that is too large in all is refused here rather than after every file in it has been parsed.
             total += f.stat().st_size
-            if total > limits.MAX_LOCAL_BYTES:
+            if total > limits.local_bytes():
                 raise limits.too_large_local(total, f"the manifests under {d}")
             text = f.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError) as exc:
@@ -641,7 +641,11 @@ def _print_upgrade_risks(out: dict[str, Any]) -> None:
     edge, counts = out["edge"], out["counts"]
     arch = f" ({edge['architecture']})" if edge["architecture"] else ""
     summary = ", ".join(f"{n} {v}" for v, n in counts.items() if n) or "none"
-    _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
+    if out.get("covered") is False:
+        # Not looked up is not zero risks (G527): the header must not read "0 declared risks (none)".
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: NOT LOOKED UP -- outside the bundled snapshot")
+    else:
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
     for r in out["risks"]:
         _tprint()
         _tprint(f"{r['verdict'].upper()}  {r['name']}")
@@ -2772,6 +2776,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="List the risks Red Hat declares for updating from one OpenShift version to another (conditional "
         "updates in github.com/openshift/cincinnati-graph-data), from a bundled snapshot: whether each applies, the "
         "read-only check that decides it, or its PromQL when that cannot be evaluated offline. "
+        "Exits 0 when the snapshot covers the target (with or without risks) and 5 when it does not -- a target "
+        "older than 4.18, newer than every target, of a minor the snapshot holds no data for, or newer than the newest "
+        "release of its minor in the data -- because a target not looked up is not one with no risk. "
         "Example: kube-noob upgrade-risks --from 4.20.3 --to 4.21.4",
     )
     upr.add_argument("--from", dest="from_version", required=True, help="the version the cluster runs, e.g. 4.20.3")
@@ -3017,8 +3024,9 @@ def build_parser() -> argparse.ArgumentParser:
         "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
         "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (a manifest that cannot be "
-        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more than "
-        "16,000,000 bytes -- and then nothing is reported, not even for the part that fitted). The report names, "
+        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more bytes of "
+        "manifest text than --max-bytes -- and then nothing is reported, not even for the part that fitted). The "
+        "report names, "
         "per workload, the field to change for each path out and what to supply or accept for each undetermined "
         "one. --format sarif writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST "
         "SP 800-53 controls each objective gives evidence about; an undetermined objective is a result in the first "
@@ -3235,6 +3243,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="the most objects one run reads, every item of every list counted (default "
         f"{contain_budget.DEFAULT_MAX_OBJECTS:,}, at most {contain_budget.MAX_OBJECTS_CEILING:,}). Over it the input "
         "is refused (exit 4) and nothing is reported; a value outside the range is exit 2",
+    )
+    pct.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the most bytes of manifest text one run reads, every -f file together (default "
+        f"{contain_budget.DEFAULT_MAX_BYTES:,}, at most {contain_budget.MAX_BYTES_CEILING:,}); this command's own "
+        "budget, where every other command reads at most 16,000,000. Over it the input is refused (exit 4) before "
+        "a file is read, and nothing is reported; a value outside the range is exit 2. It counts manifests only: "
+        "an audit log and a sensor's output are read line by line under --time-budget, a CloudTrail file or a file "
+        "of --evidence is refused past 512 MiB expanded, an audit policy found in --evidence past 1 MiB, and "
+        "--evidence past 1,000 files",
     )
     pct.add_argument(
         "--time-budget",
@@ -4574,7 +4595,9 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             _print_upgrade_risks(out)
         else:
             _emit(out, fmt)
-        return 0
+        # A target the snapshot does not cover was not looked up: that is incomplete evidence (5), never the 0 of
+        # "no risk declared" (G527). Covered with no risk stays 0.
+        return 5 if out.get("covered") is False else 0
 
     if a.cmd == "collect":
         from kube_noob import collect
@@ -5746,7 +5769,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     # --fix reads the manifests again after each pass, so it gets more time by default (rt30 M1).
     fixing = bool(a.fix)
     budget.check(a.max_objects, a.time_budget, fixing=fixing)
-    with budget.applied(a.max_objects, a.time_budget, fixing=fixing):
+    budget.check_bytes(a.max_bytes)
+    with budget.applied(a.max_objects, a.time_budget, fixing=fixing, max_bytes=a.max_bytes):
         return _posture_contain_run(a, fmt)
 
 
@@ -5764,6 +5788,15 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("-f - names standard input once")
     if a.profile and a.profile != "-" and Path(a.profile).is_dir():
         raise ConfigError("--profile names one file, not a directory")
+    # Over the byte budget by the files' own sizes: refused here, before any of them -- or the profile, or the
+    # evidence -- is read (rt36 L1: a 256 MB file was read whole, 563 MB of memory, and then refused). A directory
+    # is counted by its own walk as each file is reached, and standard input can only be counted once it is read.
+    sized = 0
+    for f in a.file:
+        if f != "-" and Path(f).is_file():
+            sized += Path(f).stat().st_size
+    if sized > limits.local_bytes():
+        raise limits.too_large_local(sized, "the manifests given with -f")
     # One document replaces the report (G518). What neither document carries is refused, never dropped: the page
     # is not OSCAL, and the remediation section `--fix` adds has no place in a SARIF or OSCAL file.
     exported = a.oscal or a.format == "sarif"
@@ -5907,20 +5940,29 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
             if not Path(f).is_file():
                 raise ConfigError(f"--audit-log names one file of audit events: {f}")
         with contextlib.ExitStack() as files:
-            opened: list[Iterable[str]] = [
-                limits.timed_lines(
-                    files.enter_context(Path(f).open(encoding="utf-8", errors="replace")), f"reading the audit log {f}"
+            # File by file: each file's own window and silences are judged, so an API server whose log stops is not
+            # hidden by another's that goes on (rt36 H3). One file is named by nothing; several by their paths.
+            several = len(a.audit_log) + len(ev_audit) > 1
+            opened: list[tuple[str, Iterable[str]]] = [
+                (
+                    f if several else "",
+                    limits.timed_lines(
+                        files.enter_context(Path(f).open(encoding="utf-8", errors="replace")),
+                        f"reading the audit log {f}",
+                    ),
                 )
                 for f in a.audit_log
             ]
-            opened += [evidence.lines(f, "utf-8") for f in ev_audit]
-            log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
+            opened += [(f.shown if several else "", evidence.lines(f, "utf-8")) for f in ev_audit]
+            log = runtime.read(files=opened, since=a.collected_at)
         if a.audit_policy or ev_policy:
             from kube_noob.containment import auditpolicy
 
             policy_text = _read(a.audit_policy) if a.audit_policy else evidence.text(ev_policy[0])
             policy_digest = hashlib.sha256(policy_text.encode("utf-8", "replace")).hexdigest()
-            log.blind = auditpolicy.blind(auditpolicy.load(policy_text))
+            policy = auditpolicy.load(policy_text)
+            log.blind = auditpolicy.blind(policy)
+            log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
     sensed = None
     if a.sensor_events or ev_sensor:
         from kube_noob.containment import sensors

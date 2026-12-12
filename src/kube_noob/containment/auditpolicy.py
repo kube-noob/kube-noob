@@ -126,6 +126,35 @@ class Rule:
 class Policy:
     rules: tuple[Rule, ...]
     omitted: frozenset[str]
+    #: G528. Keys `audit.k8s.io/v1` does not define, by where they stand: a key this reader does not know may narrow
+    #: what a rule matches, so a rule read without it may be credited with requests it never wrote.
+    unknown: tuple[str, ...] = ()
+    #: Where `omitManagedFields` is set (the policy, or a rule by index). It drops `metadata.managedFields` from the
+    #: request and response bodies of Request and RequestResponse events; this reader reads neither body.
+    managed_fields_omitted: tuple[str, ...] = ()
+
+
+#: The keys of `audit.k8s.io/v1` Policy, PolicyRule and GroupResources (k8s.io/apiserver/pkg/apis/audit/v1/types.go).
+_POLICY_KEYS = frozenset({"apiVersion", "kind", "metadata", "rules", "omitStages", "omitManagedFields"})
+_RULE_KEYS = frozenset(
+    {
+        "level",
+        "users",
+        "userGroups",
+        "verbs",
+        "resources",
+        "namespaces",
+        "nonResourceURLs",
+        "omitStages",
+        "omitManagedFields",
+    }
+)
+_GROUP_KEYS = frozenset({"group", "resources", "resourceNames"})
+
+
+def _extra(found: Any, known: frozenset[str], where: str) -> list[str]:
+    extra = sorted(k for k in map(str, found) if k not in known)
+    return [f"{where} carries a key this reader does not know ({k:.80})" for k in extra]
 
 
 def _strs(value: Any, where: str) -> tuple[str, ...]:
@@ -144,13 +173,19 @@ def parse(doc: Any) -> Policy:
     if not isinstance(raw, list):
         raise ConfigError("audit policy: rules is not a list")
     rules: list[Rule] = []
+    unknown = _extra(doc, _POLICY_KEYS, "the policy")
+    managed = ["the policy"] if doc.get("omitManagedFields") is not None else []
     for i, r in enumerate(raw):
         if not isinstance(r, dict) or r.get("level") not in _LEVELS:
             raise ConfigError(f"audit policy: rule {i} has no level of None, Metadata, Request or RequestResponse")
+        unknown += _extra(r, _RULE_KEYS, f"rule {i}")
+        if r.get("omitManagedFields") is not None:
+            managed.append(f"rule {i}")
         resources: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
         for g in r.get("resources") or []:
             if not isinstance(g, dict):
                 raise ConfigError(f"audit policy: rule {i} resources holds something that is not a group")
+            unknown += _extra(g, _GROUP_KEYS, f"rule {i}'s resources")
             group = g.get("group") or ""
             if not isinstance(group, str):
                 raise ConfigError(f"audit policy: rule {i} names a group that is not a string")
@@ -172,7 +207,7 @@ def parse(doc: Any) -> Policy:
                 omitted=policy_omit | frozenset(_strs(r.get("omitStages"), f"rule {i} omitStages")),
             )
         )
-    return Policy(tuple(rules), policy_omit)
+    return Policy(tuple(rules), policy_omit, tuple(unknown), tuple(managed))
 
 
 def load(text: str) -> Policy:
@@ -301,3 +336,20 @@ def _who(rule: Rule, probe: Probe) -> str:
     if rule.namespaces and probe.namespaced:
         parts.append("namespaces " + ", ".join(rule.namespaces))
     return f" for {'; '.join(parts)}" if parts else ""
+
+
+def unread(policy: Policy) -> list[str]:
+    """What of the policy this reader could not read (G528): each key `audit.k8s.io/v1` does not define. The log it
+    wrote cannot support a verdict, because what such a rule matched is not known."""
+    return sorted(set(policy.unknown))
+
+
+def notes(policy: Policy) -> list[str]:
+    """What the policy sets that changes nothing this reader reads, said so that it is not left to be wondered at."""
+    if not policy.managed_fields_omitted:
+        return []
+    where = ", ".join(policy.managed_fields_omitted[:5]) + (", ..." if len(policy.managed_fields_omitted) > 5 else "")
+    return [
+        f"omitManagedFields is set ({where}): it leaves metadata.managedFields out of request and response bodies, "
+        "and no check here reads a body, so nothing the verdict relies on is lost to it"
+    ]
