@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import limits
+from kube_noob.containment import syscalls as syscall_module
 from kube_noob.containment.processes import Exec, Ledger, exec_of
 from kube_noob.sanitize import loads_bounded
 
@@ -573,8 +574,10 @@ class _Quiet:
 class _Lost:
     """A sensor's own record that it dropped events."""
 
-    def __init__(self, where: str) -> None:
+    def __init__(self, where: str, node: str = "") -> None:
         self.where = where
+        #: The node the sensor names for itself, "" when it names none (G530).
+        self.node = node
 
 
 @dataclass(frozen=True)
@@ -632,6 +635,11 @@ class SensorLog:
     unread_kinds: dict[str, int] = field(default_factory=dict)
     #: Pod processes Tetragon places in the node's own namespaces (G522), judged against each pod's spec.
     host_namespaces: dict[tuple[str, str, str, tuple[str, ...]], HostNamespace] = field(default_factory=dict)
+    #: The node each loss record names, "" for one that names none (G530): `lost`, by where.
+    lost_nodes: set[str] = field(default_factory=set)
+    #: The syscalls each container was recorded making (G530): read by `containment.harden`, and by nothing that
+    #: decides a verdict.
+    syscalls: syscall_module.Recorded = field(default_factory=syscall_module.Recorded)
 
     @property
     def reasons(self) -> list[str]:
@@ -961,9 +969,12 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | b
         return False
     if rule.startswith("Falco internal:") and _text(body.get("source")) in {"internal", ""}:
         dropped = _drops(fields)
-        host = _text(body.get("hostname")) or _text(fields.get("falco.host")) or "an unnamed host"
+        named = _text(body.get("hostname")) or _text(fields.get("falco.host"))
+        host = named or "an unnamed host"
         return (
-            _Lost(f"falco on {host}: {dropped} event(s), {_text(body.get('time')) or 'no time'}") if dropped else None
+            _Lost(f"falco on {host}: {dropped} event(s), {_text(body.get('time')) or 'no time'}", named)
+            if dropped
+            else None
         )
     level = priority.strip().lower()
     if level not in FALCO_ALERTS and level not in FALCO_QUIET:
@@ -1046,19 +1057,20 @@ def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | No
     if kind in TETRAGON_QUIET:
         return None
     if kind in TETRAGON_LOSS:
+        node = _text(body.get("node_name"))
         where = (
             f"tetragon on {_text(body.get('node_name')) or 'an unnamed node'}, {_text(body.get('time')) or 'no time'}"
         )
         if kind == "process_throttle":
             # Only an explicit stop is no loss; a start, a number or no type at all is (rt8 F5).
             stopped = body[kind].get("type") == "THROTTLE_STOP"
-            return None if stopped else _Lost(f"{where}: throttling, {body[kind].get('type')!s}")
+            return None if stopped else _Lost(f"{where}: throttling, {body[kind].get('type')!s}", node)
         raw = body[kind].get("number_of_dropped_process_events")
         try:
             dropped = int(raw)
         except (TypeError, ValueError):
             dropped = 1
-        return _Lost(f"{where}: {dropped} process event(s)") if dropped else None
+        return _Lost(f"{where}: {dropped} process event(s)", node) if dropped else None
     event = body[kind]
     process = event.get("process")
     pod = process.get("pod") if isinstance(process, dict) else None
@@ -1230,7 +1242,10 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
         count = int(raw) if isinstance(raw, (int, str)) and str(raw).strip().isdigit() else None
         if count == 0:
             return None
-        return _Lost(f"hubble on {_text(body.get('node_name')) or 'an unnamed node'}: {raw!s} flow(s) lost")
+        return _Lost(
+            f"hubble on {_text(body.get('node_name')) or 'an unnamed node'}: {raw!s} flow(s) lost",
+            _text(body.get("node_name")),
+        )
     flow = body.get("flow")
     if not isinstance(flow, dict) or not isinstance(flow.get("verdict"), str):
         return False
@@ -1403,8 +1418,15 @@ def read(lines: Iterable[str]) -> SensorLog:
             body, found = None, _ovn(message)  # a log forwarder's envelope around an OVN line (rt14 F7)
         if isinstance(body, dict):
             found = _falco(body)
+            if found is not False:
+                typed = syscall_module.of_falco(body, _k8s)
+                if typed is not None:
+                    log.syscalls.add_falco(*typed)
             if found is False:
                 found = _tetragon(body)
+                call = syscall_module.of_tetragon(body, _k8s) if found is not False else None
+                if call is not None:
+                    log.syscalls.add(call)
                 spaces = host_namespaces(body) if found is not False else None
                 if spaces is not None:
                     # One per pod, container and set of namespaces: the same finding, however many events show it.
@@ -1428,6 +1450,7 @@ def read(lines: Iterable[str]) -> SensorLog:
                 log.noted += 1  # a flow from the host or an unresolved source: not a pod's path out
         elif isinstance(found, _Lost):
             log.lost.append(found.where)
+            log.lost_nodes.add(found.node)
         elif isinstance(found, _Other):
             log.other_sources += 1
         elif isinstance(found, Exec):

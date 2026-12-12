@@ -289,6 +289,16 @@ NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
         ),
         ("4.4", "4.5"),
     ),
+    "RUN-HARDEN": (
+        (
+            (
+                "CM-7",
+                "a seccomp profile and an executable allowlist proposed from what each container was seen to need",
+            ),
+            ("SI-4", "the allowlist reports an exec outside what was recorded, and acts on nothing"),
+        ),
+        ("4.4",),
+    ),
 }
 
 
@@ -390,7 +400,7 @@ FAMILIES: dict[str, str] = {
     "spec": "Spec and deployment (audit, gate, verify, fix)",
     "attack-path": "Attack paths (posture scan, posture reach)",
     "containment": "Containment objectives (posture contain)",
-    "runtime-evidence": "Runtime evidence (posture contain evidence flags, posture tripwires)",
+    "runtime-evidence": "Runtime evidence (posture contain evidence flags, posture tripwires, posture harden)",
 }
 
 
@@ -1141,6 +1151,32 @@ def _runtime_controls() -> list[Control]:
             ),
             "kube-noob posture tripwires -f k8s/ --profile profile.yaml",
             ("T1611", "T1552.005"),
+            evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-HARDEN",
+            "runtime-evidence",
+            "Runtime profile synthesis",
+            "What may each container ask of the kernel and run, going by what it was recorded doing?",
+            ("runtime", "escape-to-node"),
+            ("runtime-evidence",),
+            (
+                "a seccomp Localhost profile per container (runtime-spec JSON), allowing the syscalls a Tetragon "
+                "raw_syscalls sys_enter recorder named with --syscall-policy saw it make; default action "
+                "SCMP_ACT_LOG, or SCMP_ACT_ERRNO only with --profile-mode enforce and never without execve",
+                "an executable allowlist per container: a Tetragon TracingPolicyNamespaced in monitor form (no "
+                "action of any kind) that reports an exec of a file the container did not run, each path resolved "
+                "in the image given with --image-layout, written with the enforcement policies' dumper, scope rules "
+                "and parse-back guard",
+                "proposed only over a witnessed window: the canary seen on every node the workload runs on, no "
+                "event dropped there, every exported pod recorded, no sensor line unread, no alert about the "
+                "workload and nothing the process ledger holds against it; anything less gets no file and a reason",
+                "Falco's evt.type is never a recording, and a tracepoint policy nobody named is read as a detection",
+                "not gated on the containment verdict; written and never applied",
+            ),
+            "kube-noob posture harden -f cluster-export/ --sensor-events tetragon.json --syscall-policy "
+            "syscall-recorder --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z --out profiles/",
+            ("T1611",),
             evidence=("--sensor-events",),
         ),
     ]

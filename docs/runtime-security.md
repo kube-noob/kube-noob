@@ -409,6 +409,86 @@ or command line, which a payload could copy.
 each policy's `kube-noob.io/rollback` annotation. The policy was the only thing applied, so deleting it is the whole
 rollback. To stop an enforcing policy's actions without removing it, set its `policy-mode` option to `monitor`.
 
+## Runtime profile synthesis
+
+`posture harden` (G530) reads the same sensor file for the opposite question: not what went wrong in a container,
+but what it needs. From what was recorded it proposes two kinds of file per container, and applies neither.
+
+- A **seccomp profile**: a Localhost profile in the runtime-spec's JSON (`defaultAction`, `architectures`, one
+  `syscalls` rule of `names` with `SCMP_ACT_ALLOW`, and nothing else in the file), allowing the syscalls recorded for
+  that container. `--profile-mode log` (the default) writes `SCMP_ACT_LOG`: a call outside the list is logged and
+  runs, so nothing breaks. `--profile-mode enforce` writes `SCMP_ACT_ERRNO`: it fails with EPERM.
+- An **executable allowlist**: a Tetragon `TracingPolicyNamespaced` in monitor form -- no `matchActions` at all --
+  on `security_bprm_check`, which posts an event for an exec of any file that is not one the container ran. It is
+  scoped to the workload's pods by its own selector and to the one container by `containerSelector`, and written
+  with the enforcement policies' dumper and parse-back guard (every string quoted, the file refused unless it parses
+  back to exactly the generated policies). kube-noob writes no enforcing form of it.
+
+```bash
+kube-noob posture harden -f cluster-export/ --sensor-events tetragon.json --syscall-policy syscall-recorder --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z --image-layout image/ --out profiles/
+```
+
+It writes `seccomp/kube-noob/NAMESPACE/KIND-NAME/CONTAINER.json` for each profile, `exec-allowlist.yaml`, and
+`kube-noob-profiles.json`: the plan, with the header, each profile's SHA-256 and every container that got nothing
+and why. `--out` must not exist yet or be empty; without it the plan is printed and no file is written.
+
+**The recording.** Tetragon records a syscall only under a policy that hooks it. A seccomp profile is written only
+from `raw_syscalls`/`sys_enter` events that carry a `syscall_id`, from a policy you name with `--syscall-policy`:
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: syscall-recorder
+  namespace: shop
+spec:
+  tracepoints:
+  - subsystem: raw_syscalls
+    event: sys_enter
+    args:
+    - index: 4
+      type: syscall64
+```
+
+That is Tetragon's own `examples/tracingpolicy/raw_syscalls.yaml`, namespaced. It has no selector, so it records
+every call; kube-noob sees only the events and cannot tell that, which is why you name the policy. It is expensive:
+run it for the window and remove it. A tracepoint policy nobody named is read as what `posture contain` reads it as,
+a detection. Falco's `evt.type` names the one call that matched a rule, so it can add a name to a recorded container
+and is never a recording.
+
+**What a container needs before it gets a file**, each one listed with its reason when it is missing:
+
+| Needed | Else |
+|---|---|
+| the canary (`posture tripwires --canary`, then `--canary NONCE --collected-at TIME` here) seen on every node the workload's pods run on | no file: nothing shows the sensor was watching there |
+| no loss record (`rate_limit_info`, `process_throttle`, Falco's drop counters) on those nodes; none on a node the input does not place | no file for that node's workloads; for every workload when the node is not known |
+| every line of the sensor file read, and no alert that names no pod | no file for any workload |
+| no alert about the workload in the file | no file: a profile learned beside a detection would allow it |
+| every exported pod of the workload recorded for that container, each call naming its container | no seccomp profile |
+| one ABI, x64 or arm64, and every number in kube-noob's table | no seccomp profile |
+| under `enforce`: `execve` in the recording (runc loads the filter before it starts the entrypoint) | no enforcing profile |
+| `--image-layout` holding every binary the container ran, and nothing the process ledger (G515) holds against it | no allowlist |
+
+The containment verdict is not one of them. A profile narrows what a container may ask of the kernel whatever its
+verdict; and the recorder's events are TracingPolicy events, which `posture contain` reads as detections, so a
+verdict computed over the recording would never be `contained`. Keep the recording in its own file.
+
+**Before applying anything.** A Localhost profile is a file on the node: copy each one to every node its pods can
+run on, under the kubelet's seccomp directory (`/var/lib/kubelet/seccomp` unless the kubelet's root directory was
+moved), keeping its path, then name it in the container's `securityContext.seccompProfile` (`type: Localhost`,
+`localhostProfile:` the path the plan shows). `SCMP_ACT_LOG` needs Linux 4.14 and `log` in
+`/proc/sys/kernel/seccomp/actions_logged`. Every architecture of the node's family is listed in both modes, because
+libseccomp kills a call under an architecture the filter does not name.
+
+"Not used" means not recorded in this window, and nothing more. A call the container makes only on a rare path --
+an error, a signal, shutdown, a load the window did not see -- is not in the profile, and under `enforce` it fails.
+Run the log-mode profile first and read what it logs. The syscall names and the profile's fields were checked
+against opencontainers/runtime-spec `config-linux.md` and libseccomp's `syscalls.csv`; kube-noob loads no profile
+into a runtime, so that check is structural.
+
+Exit 0 when at least one file is proposed, 5 when the evidence supports none (nothing is written), 2 on a usage
+error.
+
 ## Fix, then re-read
 
 `--fix FILE` writes the manifests with `kube-noob fix`'s deterministic changes and containment's own (each field a
@@ -675,7 +755,7 @@ kube-noob posture controls --format json
 
 <!-- controls:begin (generated by scripts/controls_doc.py from the controls catalogue; do not edit) -->
 
-33 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
+34 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
 
 #### Image (build audit)
 
@@ -753,7 +833,7 @@ What each one checks:
 - **RC-7** What an escape would reach: the consequence of an RC-1 escape: the node's own credentials and the token of every pod scheduled beside this one; no escape route reads as no node credentials; an escape the input cannot rule out is undetermined.
 - **RC-8** No cloud role: an IRSA or Workload Identity annotation on the ServiceAccount, an exported EKS PodIdentityAssociation, a cloud credential in an environment variable; with --cloud-events: each CloudTrail exchange of the account's token for an AWS role (IRSA, ROSA with STS, EKS Pod Identity). (evidence that can take it away: `--audit-log`, `--audit-policy`, `--evidence`, `--cloud-events`)
 
-#### Runtime evidence (posture contain evidence flags, posture tripwires)
+#### Runtime evidence (posture contain evidence flags, posture tripwires, posture harden)
 
 | Control | Question | Attacks | Assesses | ATT&CK | Run |
 |---|---|---|---|---|---|
@@ -768,6 +848,7 @@ What each one checks:
 | RUN-EVIDENCE | Was every file in the evidence read by the reader that reads it? | runtime | runtime-evidence | - | `kube-noob posture contain -f k8s/ --evidence collected/` |
 | RUN-RECEIPT | Is what is deployed still what the containment review read, with no verdict worse than it recorded? | supply-chain, runtime | spec, cluster-export, runtime-evidence | - | `kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json` |
 | RUN-TRIPWIRE | Would an accepted assumption be seen when it breaks? | runtime, escape-to-node, credential-theft, lateral-movement | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture tripwires -f k8s/ --profile profile.yaml` |
+| RUN-HARDEN | What may each container ask of the kernel and run, going by what it was recorded doing? | runtime, escape-to-node | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/) | `kube-noob posture harden -f cluster-export/ --sensor-events tetragon.json --syscall-policy syscall-recorder --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z --out profiles/` |
 
 What each one checks:
 
@@ -782,6 +863,7 @@ What each one checks:
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)
 - **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked; posture contain --since PREVIOUS (a JSON report, a receipt or an attestation) lists per workload and objective what got worse, better, new or gone, the proven paths that reappeared or that PREVIOUS cannot show were absent, the new workloads not contained, the paths closed only where the objective is decided with nothing unread (else unknown; never proof) and whether the two runs are comparable, with since.summary's counts, regressed (something observed got worse) and checked (the comparison was made in full; false is 'could not tell'); the exit code is always the assessment's.
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing; with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon TracingPolicyNamespaced files for contained workloads only, in monitor mode (no Sigkill or Override at all) unless --enforce-mode enforce is given, every string double-quoted, for the reviewed templates module-load (Linux 5.10 or later) and escape-writes (module-autoload only when named): Override and Sigkill on security_ hooks, scoped to the controller's own selector in the namespace the manifest states, written and never applied; an identity or scope that cannot be established, reverse-shell (monitor only), an Override Tetragon would not honour, or more than 32 policies on one kernel function is refused; a pod a service mesh injects into, or with hostUsers: false, is listed and gets none. (evidence that can take it away: `--sensor-events`)
+- **RUN-HARDEN** Runtime profile synthesis: a seccomp Localhost profile per container (runtime-spec JSON), allowing the syscalls a Tetragon raw_syscalls sys_enter recorder named with --syscall-policy saw it make; default action SCMP_ACT_LOG, or SCMP_ACT_ERRNO only with --profile-mode enforce and never without execve; an executable allowlist per container: a Tetragon TracingPolicyNamespaced in monitor form (no action of any kind) that reports an exec of a file the container did not run, each path resolved in the image given with --image-layout, written with the enforcement policies' dumper, scope rules and parse-back guard; proposed only over a witnessed window: the canary seen on every node the workload runs on, no event dropped there, every exported pod recorded, no sensor line unread, no alert about the workload and nothing the process ledger holds against it; anything less gets no file and a reason; Falco's evt.type is never a recording, and a tracepoint policy nobody named is read as a detection; not gated on the containment verdict; written and never applied. (evidence that can take it away: `--sensor-events`)
 
 #### Assumptions a containment profile can accept
 
@@ -825,13 +907,14 @@ Which controls a containment objective or a runtime control gives evidence about
 | RUN-EVIDENCE | **CA-7** Continuous Monitoring: every file of collected monitoring evidence is read or named as unread | - |
 | RUN-RECEIPT | **CA-7** Continuous Monitoring: the reviewed state is re-assessed in CI and drift from it fails the run; **SI-7** Software, Firmware, and Information Integrity: the manifests, evidence and verdict reviewed are bound by digest and checked unchanged | - |
 | RUN-TRIPWIRE | **SI-4** System Monitoring: Falco rules that watch for the event an accepted assumption rules out; **CA-7** Continuous Monitoring: an accepted assumption is monitored for the day it stops holding | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
+| RUN-HARDEN | **CM-7** Least Functionality: a seccomp profile and an executable allowlist proposed from what each container was seen to need; **SI-4** System Monitoring: the allowlist reports an exec outside what was recorded, and acts on nothing | 4.4 Container Countermeasures |
 
 #### Evidence flags of `kube-noob posture contain`
 
 | Flag | Kind | Reader | Controls it can take a verdict away from |
 |---|---|---|---|
 | `--audit-log` | audit-log | `kube_noob.containment.runtime` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-AUDIT, RUN-SEQUENCE |
-| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-KERNEL, RUN-ESCAPE, RUN-PROCESS, RUN-SEQUENCE, RUN-TRIPWIRE |
+| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-KERNEL, RUN-ESCAPE, RUN-PROCESS, RUN-SEQUENCE, RUN-TRIPWIRE, RUN-HARDEN |
 | `--cloud-events` | cloud-events | `kube_noob.containment.cloud` | RC-8, RUN-CLOUD, RUN-SEQUENCE |
 | `--audit-policy` | audit-policy | `kube_noob.containment.auditpolicy` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-POLICY |
 | `--evidence` | directory | `kube_noob.containment.evidence` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-EVIDENCE |
