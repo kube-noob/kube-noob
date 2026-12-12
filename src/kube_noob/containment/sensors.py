@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import limits
+from kube_noob.containment import syscalls as syscall_module
 from kube_noob.containment.processes import Exec, Ledger, exec_of
 from kube_noob.sanitize import loads_bounded
 
@@ -714,6 +715,11 @@ class SensorLog:
     unread_kinds: dict[str, int] = field(default_factory=dict)
     #: Pod processes Tetragon places in the node's own namespaces (G522), judged against each pod's spec.
     host_namespaces: dict[tuple[str, str, str, tuple[str, ...]], HostNamespace] = field(default_factory=dict)
+    #: The node each loss record names, "" for one that names none (G530): `lost`, by where.
+    lost_nodes: set[str] = field(default_factory=set)
+    #: The syscalls each container was recorded making (G530): read by `containment.harden`, and by nothing that
+    #: decides a verdict.
+    syscalls: syscall_module.Recorded = field(default_factory=syscall_module.Recorded)
 
     @property
     def reasons(self) -> list[str]:
@@ -1562,10 +1568,16 @@ def read(lines: Iterable[str]) -> SensorLog:
             found = _falco(body)
             if found is not False:
                 log.seen.setdefault("falco", set()).add(_text(body.get("hostname")))
+                typed = syscall_module.of_falco(body, _k8s)
+                if typed is not None:
+                    log.syscalls.add_falco(*typed)
             if found is False:
                 found = _tetragon(body)
                 if found is not False:
                     log.seen.setdefault("tetragon", set()).add(_text(body.get("node_name")))
+                call = syscall_module.of_tetragon(body, _k8s) if found is not False else None
+                if call is not None:
+                    log.syscalls.add(call)
                 spaces = host_namespaces(body) if found is not False else None
                 if spaces is not None:
                     # One per pod, container and set of namespaces: the same finding, however many events show it.
@@ -1591,6 +1603,8 @@ def read(lines: Iterable[str]) -> SensorLog:
                 log.noted += 1  # a flow from the host or an unresolved source: not a pod's path out
         elif isinstance(found, _Lost):
             log.lost.append(found.where)
+            # The node the loss names, "" for a record that names none or carries no structure (G530).
+            log.lost_nodes.add(found.loss.node if found.loss is not None else "")
             if found.loss is not None:
                 log.losses.append(found.loss)
                 if found.loss.cgroup or found.loss.what.startswith("events of cgroup"):
@@ -1607,6 +1621,7 @@ def read(lines: Iterable[str]) -> SensorLog:
                     "this file never saw start"
                 )
                 log.losses.append(Loss("tetragon", found.node, None, found.at, what, found.cgroup))
+                log.lost_nodes.add(found.node)
         elif isinstance(found, _Beat):
             log.noted += 1
             beat = log.heartbeats.setdefault(found.host, Heartbeat())

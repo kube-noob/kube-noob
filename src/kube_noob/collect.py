@@ -114,6 +114,14 @@ MANIFESTS: tuple[Manifest, ...] = (
         True,
         note="with status: without it a token used from another address reads undetermined (G509)",
     ),
+    Manifest(
+        "runtimeclasses.node.k8s.io",
+        "RuntimeClass",
+        "kube_noob.containment.harden",
+        False,
+        note="the handler each runtimeClassName names: an enforce seccomp profile is held to runc's floor only "
+        "when the handler is runc (G530)",
+    ),
     Manifest("deployments.apps", "Deployment", INVENTORY, True),
     Manifest("statefulsets.apps", "StatefulSet", INVENTORY, True),
     Manifest("daemonsets.apps", "DaemonSet", INVENTORY, True),
