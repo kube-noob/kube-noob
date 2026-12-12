@@ -23,6 +23,15 @@ Pod-level settings apply to every container that does not set its own (`runAsNon
 RC-7 is the consequence of an RC-1 escape: the node's own credentials and the token of every pod scheduled beside
 this one. An escape is never the end of a path.
 
+With ``ruled_out`` (G526), every path class a field of this pod spec decides closed -- `privileged: false` or unset,
+no `hostPID`, `allowPrivilegeEscalation: false`, a confined seccomp profile -- is also handed back as an `Absence`,
+named exactly as the ``holds`` edge the same field writes had it opened the path, for `--since` to read the path
+closed (G523): "node:no escape route" names no path a previous review proved. Only a field of the shape the API
+requires decides one, and a container's field on its effective value (its own, else the pod's); a field left to
+admission (an assumption) decides none, and a class whose name carries what opened it (a hostPath's path, the
+capabilities added, a host port, a sysctl, an SELinux label) has none: a pod spec that no longer opens it cannot give
+the previous path's name. Whether one is written is `assess._absences`'s to decide, after every reader and evidence.
+
 The inventory is not changed.
 """
 
@@ -51,7 +60,7 @@ from kube_noob.attack_paths import (
 )
 from kube_noob.audit.podspec import EMBEDDED_CONTAINER_KEYS, INJECTED_CONTAINERS
 from kube_noob.audit.rules import DANGEROUS_CAPS, PSS_RESTRICTED_ALLOWED_ADD
-from kube_noob.containment.model import Edge, ObjectiveResult, Source
+from kube_noob.containment.model import Absence, Edge, ObjectiveResult, Source
 from kube_noob.yamlio import get_path
 
 ADMISSION_DEFAULTS = "admission-sets-restricted-defaults"
@@ -141,6 +150,8 @@ class _Builder:
         self.loose = loose or []
         self.rc1: list[Edge] = []
         self.rc7: list[Edge] = []
+        #: (what, at) of each in-pod step a field decided closed: handed back as `Absence` only with ``ruled_out``.
+        self.decided: list[tuple[str, str]] = []
 
     def add(
         self, rc: list[Edge], relation: str, dst: str, state: str, at: str, assumptions: tuple[str, ...] = ()
@@ -164,6 +175,10 @@ class _Builder:
 
     def closed(self, what: str, at: str) -> None:
         self.add(self.rc1, "can", f"in-pod:{what} ({at})", "absent", at)
+
+    def ruled_out(self, what: str, at: str) -> None:
+        """A step a field of the required shape decides closed, by the name `holds` gives it when it is open."""
+        self.decided.append((what, at))
 
 
 def _caps(value: Any) -> set[str] | None:
@@ -248,9 +263,11 @@ def _container(
     inherited = pod_sc or {}
 
     def eff(key: str) -> tuple[Any, str]:
-        if key in sc:
+        # An explicit null is unset, as the API reads it: the pod's value applies (rt32 L2: a container's
+        # `seccompProfile: null` hid the pod's Unconfined).
+        if sc.get(key) is not None:
             return sc[key], f"{at}.securityContext.{key}"
-        if key in inherited:
+        if inherited.get(key) is not None:
             return inherited[key], f"{pod_at}securityContext.{key}"
         return None, f"{at}.securityContext.{key}"
 
@@ -263,6 +280,8 @@ def _container(
         pass
     elif ape is True:
         b.holds("privilege escalation allowed", ape_at)
+    elif ape is False:
+        b.ruled_out("privilege escalation allowed", ape_at)
     elif ape is None:
         b.defaulted("allowPrivilegeEscalation", ape_at)
     elif ape is not False:
@@ -277,6 +296,8 @@ def _container(
         b.unknown("spec:malformed runAsNonRoot", nonroot_at)
     elif uid == 0:
         b.holds("runs as UID 0", uid_at)
+    elif (isinstance(uid, int) and uid > 0) or (uid is None and nonroot is True):
+        b.ruled_out("runs as UID 0", uid_at)
     elif uid is None and nonroot is False:
         # Set, not unset: admission does not override it, and the image's USER -- which this input does not show --
         # decides whether the container runs as root.
@@ -301,6 +322,8 @@ def _container(
             b.defaulted("capabilities.drop", f"{caps_at}.drop")
         elif "ALL" not in drop:
             b.holds("keeps the default capabilities (drop without ALL)", f"{caps_at}.drop")
+        else:
+            b.ruled_out("keeps the default capabilities (drop without ALL)", f"{caps_at}.drop")
         if add is None:
             b.unknown("spec:malformed capabilities.add", f"{caps_at}.add")
         else:
@@ -318,6 +341,8 @@ def _container(
         b.unknown("spec:malformed seccompProfile", seccomp_at)
     elif seccomp["type"] == "Unconfined":
         b.holds("seccomp unconfined", seccomp_at)
+    else:
+        b.ruled_out("seccomp unconfined", seccomp_at)
 
     # AppArmor: the field, or the annotation for this container.
     apparmor, apparmor_at = eff("appArmorProfile")
@@ -327,6 +352,8 @@ def _container(
             b.holds("AppArmor unconfined", apparmor_at)
         elif kind not in {"RuntimeDefault", "Localhost"}:
             b.unknown("spec:malformed appArmorProfile", apparmor_at)
+        else:
+            b.ruled_out("AppArmor unconfined", apparmor_at)
     name = c.get("name")
     key = f"{_APPARMOR_ANNOTATION}{name}"
     if isinstance(name, str) and key in annotations and not windows:
@@ -336,6 +363,8 @@ def _container(
             b.holds("AppArmor unconfined (annotation)", note_at)
         elif not (note == "runtime/default" or (isinstance(note, str) and note.startswith("localhost/"))):
             b.unknown("AppArmor annotation outside runtime/default and localhost/*", note_at)
+        else:
+            b.ruled_out("AppArmor unconfined (annotation)", note_at)
 
     # SELinux: a type outside the container types, or any user or role.
     selinux, selinux_at = eff("seLinuxOptions")
@@ -394,8 +423,57 @@ def _devices(spec: dict[str, Any], site: _Site, base: str) -> list[tuple[str, st
     return out
 
 
-def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, ObjectiveResult]]:
-    """RC-1 and RC-7 results for every pod spec in the inventory, keyed like `identity.objectives`."""
+#: The escapes `attack_paths._node_capabilities` names by a fixed name, by the field that opens each (G526).
+HOST_PROCESS_POD = "Windows HostProcess pod: privileged access to the host"
+HOST_PROCESS_CONTAINER = "Windows HostProcess container: privileged access to the host"
+UNMASKED_PROC = "unmasked /proc: host kernel interfaces"
+PRIVILEGED = "privileged container: full access to the node"
+HOST_NAMESPACES = ("hostPID", "hostNetwork", "hostIPC")
+
+
+def _off(value: Any) -> bool:
+    """False, or not there at all: a field a pod spec leaves out is false by the API's own default."""
+    return value is None or value is False
+
+
+def _ruled_out_escapes(spec: dict[str, Any], site: _Site, base: str) -> list[tuple[str, str]]:
+    """(name, field) of each escape with a fixed name that this pod spec decides closed with a field of the shape the
+    API requires, named as `_node_capabilities` names it when it is open. A field of another shape decides nothing, and
+    a container's HostProcess is decided on its effective value: unset in the container, the pod's applies (rt32 M2)."""
+    out: list[tuple[str, str]] = []
+    pod_sc = spec.get("securityContext")
+    pod_off: bool | None = None  # None: the pod's own value cannot be read
+    if pod_sc is None or isinstance(pod_sc, dict):
+        options = (pod_sc or {}).get("windowsOptions")
+        if options is None or (isinstance(options, dict) and _off(options.get("hostProcess"))):
+            pod_off = True
+            out.append((HOST_PROCESS_POD, f"{base}securityContext.windowsOptions.hostProcess"))
+        elif isinstance(options, dict) and options.get("hostProcess") is True:
+            pod_off = False
+    for fld in HOST_NAMESPACES:
+        if fld not in spec or spec[fld] is False:
+            out.append((f"host namespace {fld}", f"{base}{fld}"))
+    for at, c in _located_containers(spec, site):
+        sc = c.get("securityContext")
+        if sc is not None and not isinstance(sc, dict):
+            continue
+        sc = sc or {}
+        options = sc.get("windowsOptions")
+        own = options.get("hostProcess") if isinstance(options, dict) else None
+        if (options is None or isinstance(options, dict)) and (own is False or (own is None and pod_off is True)):
+            out.append((HOST_PROCESS_CONTAINER, f"{at}.securityContext.windowsOptions.hostProcess"))
+        if sc.get("procMount") in (None, "Default"):
+            out.append((UNMASKED_PROC, f"{at}.securityContext.procMount"))
+        if "privileged" not in sc or sc["privileged"] is False:
+            out.append((PRIVILEGED, f"{at}.securityContext.privileged"))
+    return out
+
+
+def objectives(
+    inv: Inventory, *, input_digest: str, ruled_out: dict[str, list[Absence]] | None = None
+) -> dict[str, dict[str, ObjectiveResult]]:
+    """RC-1 and RC-7 results for every pod spec in the inventory, keyed like `identity.objectives`. ``ruled_out``: for
+    each workload named among its keys, every path class a field decides closed is appended as an `Absence` (G526)."""
     out: dict[str, dict[str, ObjectiveResult]] = {}
     book = _role_book(inv)
     loose_of: dict[tuple[str, str], list[str]] = {}
@@ -450,5 +528,18 @@ def objectives(inv: Inventory, *, input_digest: str) -> dict[str, dict[str, Obje
             b.add(b.rc7, "escapes-to-node", "node:no escape route, so no node credentials", "absent", base or "/")
         if any(e.state == "undetermined" for e in b.rc1):
             b.add(b.rc7, "escapes-to-node", "node:an escape the input cannot rule out", "undetermined", base or "/")
+        if ruled_out is not None and ref in ruled_out:
+            opened = {(cap.name, cap.at) for cap in escapes}
+            found = ruled_out[ref]
+            for name, at in _ruled_out_escapes(spec, site, base):
+                if (name, at) in opened:
+                    continue
+                found.append(Absence(("RC-1",), "escapes-to-node", f"node:{name} ({at})", at, BASIS, "in-pod"))
+                consequence = f"node:credentials of {node} and the tokens of every co-tenant pod, after {name} ({at})"
+                found.append(Absence(("RC-7",), "escapes-to-node", consequence, at, BASIS, "in-pod"))
+            held = {e.dst for e in b.rc1 if e.state == "holds"}
+            for what, at in dict.fromkeys(b.decided):
+                if f"in-pod:{what} ({at})" not in held:
+                    found.append(Absence(("RC-1",), "can", f"in-pod:{what} ({at})", at, BASIS, "in-pod"))
         out[ref] = {"RC-1": ObjectiveResult("RC-1", tuple(b.rc1)), "RC-7": ObjectiveResult("RC-7", tuple(b.rc7))}
     return out

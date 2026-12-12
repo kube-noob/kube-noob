@@ -5769,6 +5769,8 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
         # The exports name each path that holds and the runtime control whose evidence wrote an edge (G518), and
         # --since compares every proven path, not the report's capped lists (G523).
         "keep_edges": exported or previous is not None,
+        # The paths --since compares, which the in-pod and RBAC readers may read closed by name (G526).
+        "close": since_module.compared(previous) if previous is not None else None,
     }
     fixed_read: tuple[str, dict[str, Any]] | None = None
     fixed = ""

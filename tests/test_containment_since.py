@@ -188,18 +188,20 @@ def test_each_change_is_named_per_workload_and_objective(tmp_path: Path) -> None
     assert {(p["workload"], p["objective"]) for p in s["pathsReappeared"]} == {(WEB, "RC-1"), (WEB, "RC-7")}
     assert s["better"] == [{"workload": BAD, "was": "not-contained", "now": "contained"}]
     assert since.BETTER_IS_NOT_PROOF in s["notes"] and since.RENAMED in s["notes"]
-    # BAD's privileged path is gone, and nothing this run reads says it is absent: unknown, so not checked.
+    # BAD's privileged path is gone, and since G526 the in-pod reader reads it absent by name (`privileged` unset):
+    # closed on RC-1 and RC-7, so nothing is unknown. Before G526 it was unknown -- the reader wrote only "no escape
+    # route" -- and the comparison unchecked (tests/test_containment_absent_edges.py holds the closing).
     assert s["summary"] == _summary(
         regressed=True,
-        checked=False,
         worse=1,
         objectivesWorse=2,
         reappeared=2,
         newNotContained=1,
         better=1,
-        unknown=2,
+        closed=2,
         gone=1,
     )
+    assert {(p["workload"], p["objective"]) for p in s["pathsClosed"]} == {(BAD, "RC-1"), (BAD, "RC-7")}
     assert code == 1 == _plain(run, now)
 
 
@@ -238,7 +240,9 @@ def test_a_path_reappeared_beside_another_on_an_objective_that_was_already_not_c
 
 def test_a_path_is_closed_only_where_this_run_reads_it_absent(tmp_path: Path) -> None:
     """A NetworkPolicy added: each destination the network reader reads is read absent now, so those paths closed.
-    The RBAC path a Role removed is not read at all now: nothing says it is absent, so it is unknown (rt29 H2)."""
+    A Role removed: since G526 the RBAC reader reads each right absent by name, so that path is closed too. A hostPath
+    volume removed is not read at all now -- its path is in its name, which a spec without it cannot give -- so
+    nothing says it is absent and it is unknown (rt29 H2)."""
     run = Run(tmp_path)
     open_egress = [d for d in BASE if d.get("kind") != "NetworkPolicy"]
     previous = run.review([_dep(), *open_egress])
@@ -252,7 +256,13 @@ def test_a_path_is_closed_only_where_this_run_reads_it_absent(tmp_path: Path) ->
     previous = run.review([_dep("web", TOKEN), *BASE, *SECRETS], name="rbac.json")
     code, report, _ = run.since(previous, [_dep("web", TOKEN), *BASE])
     s = report["since"]
-    assert s["pathsClosed"] == [] and {p["objective"] for p in s["pathsUnknown"]} == {"RC-2", "RC-3"}
+    assert s["pathsUnknown"] == [] and {p["objective"] for p in s["pathsClosed"]} == {"RC-2", "RC-3"}
+    assert (s["summary"]["regressed"], s["summary"]["checked"], s["summary"]["closed"]) == (False, True, 2)
+    host = {"volumes": [{"name": "h", "hostPath": {"path": "/srv"}}]}
+    previous = run.review([_dep("web", host), *BASE], name="hostpath.json")
+    code, report, _ = run.since(previous, [_dep("web"), *BASE])
+    s = report["since"]
+    assert s["pathsClosed"] == [] and {p["objective"] for p in s["pathsUnknown"]} == {"RC-1", "RC-7"}
     assert {"nothing read now says the path is absent" in p["why"] for p in s["pathsUnknown"]} == {True}
     assert (s["summary"]["regressed"], s["summary"]["checked"], s["summary"]["unknown"]) == (False, False, 2)
 

@@ -1130,8 +1130,10 @@ def judge(
             tns, _, tname = account.removeprefix("system:serviceaccount:").partition(":")
             for ref in w.of_pod(tns, pod):
                 if ref in tokenless and ref in w.by_account.get((tns, tname), []):
-                    # The same path the static reading calls absent: two readings that disagree are a contradiction.
-                    add(ref, ("RC-2",), "holds-token", "serviceaccount-token:any", where)
+                    # The same path the static reading calls absent: two readings that disagree are a contradiction,
+                    # on every objective that token's rights reach -- escalation, a new identity, a guardrail write.
+                    # RC-2 alone left RC-3 and RC-5 contained on the static reading (rt32 H1b).
+                    add(ref, ("RC-2", "RC-3", "RC-5"), "holds-token", "serviceaccount-token:any", where)
         if not e.user.startswith("system:serviceaccount:") or e.refused:
             continue
         ns, _, account = e.user.removeprefix("system:serviceaccount:").partition(":")
