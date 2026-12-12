@@ -239,7 +239,7 @@ def test_coverage_is_decided_per_minor_never_by_the_newest_target_of_the_snapsho
         assert "channel" in out["channelNote"]
     # The tool and the command line carry it; the text header never reads "0 declared risks".
     assert tk.Toolkit(load_settings()).upgrade_risks(tk.UpgradeRisksIn(current="4.22.17", target="4.23.1")) == gap
-    assert cli_main(["upgrade-risks", "--from", "4.22.17", "--to", "4.23.1"]) == 0
+    assert cli_main(["upgrade-risks", "--from", "4.22.17", "--to", "4.23.1"]) == 5
     text = capsys.readouterr().out
     assert (
         "NOT LOOKED UP" in text and "declared risks" not in text and "no upgrade-risk data for OpenShift 4.23" in text
@@ -550,3 +550,25 @@ def test_a_refresh_reports_a_risk_the_new_commit_no_longer_holds_and_fails(
     capsys.readouterr()
     assert run("--accept-absent") == 0
     assert "ABSENT blocked-edges/4.21.2-Risk.yaml" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("current", "target", "code"),
+    [
+        ("4.20.6", "4.20.7", 0),  # negative control: covered, no risk declared
+        ("4.20.3", "4.21.4", 0),  # covered, a risk applies: still 0, the command reports, it does not gate
+        ("4.16.1", "4.17.2", 5),  # older than the snapshot's 4.18
+        ("5.0.1", "5.1.1", 5),  # newer than every target
+        ("4.22.17", "4.23.1", 5),  # a minor the snapshot holds no data for
+        ("4.22.10", "4.22.30", 5),  # newer than the newest 4.22 release in the data
+    ],
+)
+def test_a_target_not_looked_up_exits_5_in_every_format(
+    current: str, target: str, code: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """G527: `upgrade-risks` exited 0 for a target it never looked up, the code of "no risk declared"."""
+    for fmt in ("text", "json"):
+        assert cli_main(["upgrade-risks", "--from", current, "--to", target, "--format", fmt]) == code, fmt
+        out = capsys.readouterr().out
+        if fmt == "json":
+            assert json.loads(out)["covered"] is (code == 0)
