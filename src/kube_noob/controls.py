@@ -132,6 +132,7 @@ SURFACES: tuple[Surface, ...] = (
             "kube-noob posture scan -f cluster-export/",
             "kube-noob posture reach deployment/web -n shop -f cluster-export/",
             "kube-noob posture contain -f cluster-export/ --profile profile.yaml",
+            "kube-noob collect --platform kubernetes --namespace shop",
         ),
     ),
     Surface(
@@ -142,6 +143,7 @@ SURFACES: tuple[Surface, ...] = (
         (
             "kube-noob posture contain -f cluster-export/ --evidence evidence/",
             "kube-noob posture tripwires -f cluster-export/ --profile profile.yaml",
+            "kube-noob collect --platform eks --cluster-name prod",
         ),
     ),
 )

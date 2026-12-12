@@ -781,6 +781,13 @@ def _profile(prof: object) -> str:
         )
     if unused:
         out.append(f'<p>Boundary entries that matched nothing:</p><ul class="accepted">{_list(unused, 200)}</ul>')
+    withheld = prof.get("withheld") or []
+    if isinstance(withheld, list) and withheld:
+        shown = [f"{w.get('assumption')}: {w.get('reason')}" if isinstance(w, dict) else str(w) for w in withheld]
+        out.append(
+            "<p>Accepted in the profile and set aside, because the input cannot support them:</p>"
+            f'<ul class="accepted">{_list(shown, 400)}</ul>'
+        )
     if cni:
         out.append(f"<p>The network plugin the profile names: <code>{_t(cni, 80)}</code>.</p>")
     if accepted is None or boundary is None or unused is None:
