@@ -3007,7 +3007,8 @@ def build_parser() -> argparse.ArgumentParser:
         "The workload's containment verdict is not asked for. Prints the plan (--format json or yaml; text is the "
         "header and a list); with --out DIR also writes seccomp/kube-noob/NAMESPACE/KIND-NAME/CONTAINER.json, "
         "exec-allowlist.yaml and kube-noob-profiles.json there. Nothing is applied and no cluster is contacted. "
-        "Exit 0 when at least one file is proposed, 5 when the evidence supports none.",
+        "Exit 0 when at least one file is proposed, 5 when the evidence supports none, 2 for a usage error or a "
+        "path no filesystem holds.",
     )
     phd.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     phd.add_argument(
@@ -3056,7 +3057,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="log",
         help="the seccomp profiles' default action. log (the default): SCMP_ACT_LOG, a call outside the list is "
         "logged and runs. enforce: SCMP_ACT_ERRNO, it fails with EPERM -- a call the window did not record will "
-        "fail",
+        "fail. An enforcing profile always allows what runc's init calls after loading the filter (runc only), and is "
+        "written only when the container's own start is inside the recording",
     )
     phd.add_argument(
         "--out",
@@ -5622,10 +5624,17 @@ def _posture_harden(a: argparse.Namespace, fmt: str) -> int:
     if a.collected_at and not a.canary:
         raise ConfigError("--collected-at says when the manifests were collected, for --canary to count from")
     out_dir = Path(a.out) if a.out else None
-    if out_dir is not None and (
-        (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))) or _is_an_input(out_dir, a.file)
-    ):
-        raise ConfigError("--out names a directory that does not exist yet, or an empty one: nothing is overwritten")
+    if out_dir is not None:
+        # A symbolic link is refused whatever it points at, a dangling one included: the files would be written
+        # through it, somewhere the command line does not name (rt34 L2).
+        if out_dir.is_symlink():
+            raise ConfigError(
+                "--out names a symbolic link: give the directory itself, so nothing is written through one"
+            )
+        if (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))) or _is_an_input(out_dir, a.file):
+            raise ConfigError(
+                "--out names a directory that does not exist yet, or an empty one: nothing is overwritten"
+            )
     docs = load_documents("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file))
     try:
         ap.refuse_if_no_objects(docs)
@@ -5661,14 +5670,25 @@ def _posture_harden(a: argparse.Namespace, fmt: str) -> int:
         syscall_policies=tuple(dict.fromkeys(a.syscall_policy)),
     )
     proposed = len(plan["seccomp"]) + len(plan["execAllowlist"])
+    too_long = [n for n in plan["notGenerated"] if n["reason"].startswith(harden._PATH_TOO_LONG)]
+    if not proposed and too_long:
+        raise ConfigError(
+            f"no profile can be written: {too_long[0]['reason']} ({harden._safe(too_long[0]['workload'])})"
+        )
     written: list[str] = []
     if out_dir is not None and proposed:
-        for rel, text in sorted(harden.files(plan).items()):
-            target = out_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
-            written.append(rel)
-    if a.format in ("json", "yaml"):
+        written = _write_all_or_nothing(out_dir, harden.files(plan))
+    if a.format == "yaml":
+        # Every string quoted, as the policies are: a container named 1e3 or yes must read back as a string under
+        # YAML 1.1 too (rt34 L1).
+        import yaml
+
+        from kube_noob.containment import tripwires
+
+        _write_document(
+            yaml.dump(plan, Dumper=tripwires._PolicyDumper, sort_keys=False, default_flow_style=False, width=4096)
+        )
+    elif a.format == "json":
         _emit(plan, fmt)
     else:
         lines = list(plan["header"])
@@ -5692,6 +5712,13 @@ def _posture_harden(a: argparse.Namespace, fmt: str) -> int:
             "the log-mode profiles first and read what they log.",
             file=sys.stderr,
         )
+    done = plan["summary"]
+    # Always, on stderr: a run that proposed some files and left containers out must not read as a whole one.
+    print(
+        f"{done['proposed']} file(s) proposed ({done['seccompProfiles']} seccomp, {done['execAllowlists']} "
+        f"allowlist); {done['containersNotGenerated']} container(s) or workload(s) not generated (see notGenerated)",
+        file=sys.stderr,
+    )
     if not proposed:
         print(
             "no profile is proposed: the evidence supports none (see refused and notGenerated); nothing was written",
@@ -5699,6 +5726,33 @@ def _posture_harden(a: argparse.Namespace, fmt: str) -> int:
         )
         return 5
     return 0
+
+
+def _write_all_or_nothing(out_dir: Path, files: dict[str, str]) -> list[str]:
+    """Every file under ``out_dir``, or none of them: written into a new directory beside it and renamed into place,
+    so a write that fails part-way leaves ``out_dir`` as it was, absent or empty (rt34 M3). The rename is the check
+    as well: it fails on a directory that gained a file since it was looked at."""
+    import shutil
+    import tempfile
+
+    parent = out_dir.parent
+    if not parent.is_dir():
+        raise ConfigError(f"--out: the directory to create it in is not there: {parent}")
+    staged = Path(tempfile.mkdtemp(prefix=".kube-noob-harden-", dir=parent))
+    try:
+        for rel, text in sorted(files.items()):
+            target = staged / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        staged.chmod(0o755)
+        try:
+            os.rename(staged, out_dir)  # onto nothing, or onto an empty directory; never onto one that holds a file
+        except OSError as exc:
+            raise ConfigError(f"--out could not be put in place, and nothing was written: {exc}") from exc
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return sorted(files)
 
 
 def _is_an_input(target: Path, inputs: list[str]) -> bool:

@@ -79,6 +79,95 @@ _CONTAINER = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
 #: neither call never lets the entrypoint start.
 _EXEC_CALLS = frozenset({"execve", "execveat"})
 
+#: The shortest recording a profile is written from, per pod: ten minutes, with the canary inside it (rt34 H2). A
+#: kube-noob number, not a measured one: long enough that one event is not a recording, and no claim that it is
+#: long enough for the workload.
+MIN_SPAN_SECONDS = 600
+#: What `runc init` itself calls between loading the filter and exec'ing the container's process, by reading
+#: opencontainers/runc at f3608812ea7ad02d3763eb28698b8ccaf9f80c66 -- not by tracing it. The filter is loaded at
+#: libcontainer/standard_init_linux.go:199 (no_new_privs off: then finalizeNamespace and everything after it runs
+#: under the filter) or :247 (no_new_privs on: only the tail does); the floor is the union of both. Each entry: the
+#: call, and where runc makes it. An enforcing profile always allows these (rt34 H1); a name the ABI does not have
+#: is left out. The last group is the Go runtime's own, which no line of runc names: runc init is a Go program, and
+#: its scheduler, garbage collector, signal handling and file descriptors make these whenever they need to.
+RUNC_FLOOR: tuple[tuple[str, str], ...] = (
+    ("close_range", "libcontainer/utils/utils_unix.go:79 CloseExecFrom (init_linux.go:304), and UnsafeCloseFrom"),
+    ("fcntl", "libcontainer/utils/utils_unix.go:23 the close_range probe; the fallback loop marks each fd"),
+    ("getdents64", "libcontainer/utils/utils_unix.go fdRangeFrom, the fallback when close_range fails"),
+    ("chdir", "libcontainer/init_linux.go:314 and :353 finalizeNamespace"),
+    ("capget", "libcontainer/init_linux.go:336 capabilities.New (moby/sys/capability capability_linux.go:395)"),
+    ("capset", "libcontainer/init_linux.go:341 ApplyBoundingSet and ApplyCaps (capability_linux.go:414)"),
+    (
+        "prctl",
+        "internal/linux/linux.go:133 and :142 keep-caps; internal/sys/linux.go:40 and :49 pdeath; the bounding set",
+    ),
+    ("fstat", "libcontainer/init_linux.go:521 fixStdioPermissions"),
+    ("fchown", "libcontainer/init_linux.go fixStdioPermissions, when stdio is not the container user's"),
+    ("setgroups", "libcontainer/init_linux.go:495 setupUser"),
+    ("setgid", "libcontainer/init_linux.go:500 setupUser"),
+    ("setuid", "libcontainer/init_linux.go:506 setupUser"),
+    ("getcwd", "libcontainer/init_linux.go:273 verifyCwd"),
+    ("getppid", "libcontainer/standard_init_linux.go:231"),
+    ("getpid", "libcontainer/standard_init_linux.go:232 and :290"),
+    ("kill", "libcontainer/standard_init_linux.go:232, when the parent died"),
+    ("newfstatat", "libcontainer/standard_init_linux.go:236 exec.LookPath"),
+    ("stat", "libcontainer/standard_init_linux.go:236 exec.LookPath, where the ABI has stat"),
+    ("faccessat", "libcontainer/standard_init_linux.go:236 exec.LookPath"),
+    ("faccessat2", "libcontainer/standard_init_linux.go:236 exec.LookPath"),
+    ("access", "libcontainer/standard_init_linux.go:236 exec.LookPath, where the ABI has access"),
+    ("openat", "libcontainer/standard_init_linux.go:269 pathrs.Reopen of the exec fifo; init_linux.go:479 setgroups"),
+    ("openat2", "libcontainer/standard_init_linux.go:269 pathrs.Reopen; init_linux.go:479 pathrs.ProcSelfOpen"),
+    ("readlinkat", "internal/linux/linux.go:98, pathrs checking what it opened"),
+    ("fstatfs", "pathrs checking that /proc is procfs"),
+    ("statfs", "pathrs checking that /proc is procfs"),
+    ("read", "libcontainer/init_linux.go:479 the setgroups file; init_linux.go:464 readSync"),
+    ("write", "libcontainer/standard_init_linux.go:274 the exec fifo; init_linux.go:460 writeSyncArg"),
+    ("sendmsg", "libcontainer/init_linux.go:460 writeSyncArg passes the seccomp fd"),
+    ("close", "libcontainer/standard_init_linux.go:259, :263, :283, :284; init_linux.go:449"),
+    ("execve", "internal/linux/linux.go:20, from libcontainer/standard_init_linux.go:310"),
+    *(
+        (name, "the Go runtime under runc init (scheduler, memory, signals, threads, the poller)")
+        for name in (
+            "futex",
+            "rt_sigreturn",
+            "rt_sigprocmask",
+            "rt_sigaction",
+            "sigaltstack",
+            "mmap",
+            "munmap",
+            "mprotect",
+            "madvise",
+            "brk",
+            "nanosleep",
+            "clock_nanosleep",
+            "clock_gettime",
+            "sched_yield",
+            "sched_getaffinity",
+            "clone",
+            "clone3",
+            "set_robust_list",
+            "rseq",
+            "gettid",
+            "tgkill",
+            "tkill",
+            "getrandom",
+            "epoll_create1",
+            "epoll_ctl",
+            "epoll_pwait",
+            "epoll_wait",
+            "pipe2",
+            "restart_syscall",
+            "exit",
+            "exit_group",
+        )
+    ),
+)
+RUNC_ONLY = (
+    "an enforcing profile was derived for runc only (its init, read at f3608812): crun, a CRI-O conmon set-up, "
+    "gVisor and Kata make other calls between loading the filter and starting the container"
+)
+_PATH_TOO_LONG = "a path component of its profile would be longer than 255 bytes"
+
 PREREQUISITES = (
     f"a Localhost profile is a file on the node: copy each seccomp/ file to every node its pods can run on, under "
     f"the kubelet's seccomp directory ({KUBELET_SECCOMP_DIR} unless the kubelet's root directory was moved), keeping "
@@ -96,8 +185,11 @@ LIMITS = (
     "a profile is what the window recorded and nothing else: a call the container makes only on a rare path (an "
     "error, a signal, a log rotation, shutdown, a load it did not see) is not in it, and under --profile-mode "
     "enforce that call fails with EPERM. Run the log-mode profile first and read what it logs",
-    "the container runtime's own calls between loading the filter and starting the entrypoint are in a profile only "
-    "if the sensor recorded them in that container; a container that does not start under enforce is this",
+    "under enforce, the calls runc's init makes between loading the filter and starting the container are always "
+    "allowed (a list read from runc's source, not traced), and the container's own start must be inside the "
+    "recording; " + RUNC_ONLY,
+    f"a recording shorter than {MIN_SPAN_SECONDS // 60} minutes in a pod, one that does not hold the canary, or one "
+    "with an event that has no time or is from before the collection, gets no profile",
     "a shell or a debug session started in the container later (kubectl exec) is held to the same profile",
     "every architecture of the node's family is listed, so a 32-bit call of a listed name is allowed, as in the "
     "runtime's default profile; a profile is per node architecture and per image: regenerate it for a new image",
@@ -300,8 +392,21 @@ def compile_profiles(
     w = runtime._Workloads(named)
     placed = canary_module.placement(named)
     witnessed: set[tuple[str, str]] = set()
+    #: pod -> when the canary was seen on that pod's node.
+    canary_at: dict[tuple[str, str], list[str]] = {}
     if canary is not None and since is not None:
-        witnessed, _seen, _skipped = canary_module.seen_on(log, placed, canary, since)
+        witnessed, sightings, _skipped = canary_module.seen_on(log, placed, canary, since)
+        for (pns, ppod), (node, runtime_class, _first) in placed.pods.items():
+            where = canary_module.shown((node, runtime_class))
+            canary_at[(pns, ppod)] = sorted(x["at"] for x in sightings if x["node"] == where)
+    handlers = {
+        str(d["metadata"].get("name")): d.get("handler")
+        for d in data
+        if d.get("kind") == "RuntimeClass" and isinstance(d.get("metadata"), dict)
+    }
+    pod_specs = {
+        (ap._ns(site.obj), ap._name(site.obj)): site.spec for _ref, site in named if site.obj.get("kind") == "Pod"
+    }
     all_nodes = {key[0] for on in placed.keys.values() for key in on}
 
     # ---- what stops everything: evidence that cannot be placed says nothing about which workload it concerns.
@@ -381,6 +486,7 @@ def compile_profiles(
     )
     resolved: dict[tuple[str, str, str, str], str] = detail.get("resolved", {})
     deciding: dict[str, list[str]] = detail.get("deciding", {})
+    started: dict[tuple[str, str, str], list[str]] = detail.get("started", {})
 
     digests = {"input": digest, "sensor": log.digest}
     seccomp: list[dict[str, Any]] = []
@@ -420,12 +526,21 @@ def compile_profiles(
             continue
         on = sorted(canary_module.shown(k) for k in placed.keys[ref])
         pods = sorted(pods_of.get(ref, set()))
-        containers = [
-            str(c.get("name", ""))
-            for k in ("initContainers", "containers")
-            for c in site.spec.get(k) or []
-            if isinstance(c, dict)
-        ]
+        containers = _names(site.spec, ("initContainers", "containers"))
+        # A container that runs in its pods and is not in the reviewed manifest (a mesh's sidecar, a debug
+        # container) is listed, never passed over (rt34 L4).
+        beside = set(_names(site.spec, ("ephemeralContainers",)))
+        for held in pods:
+            beside |= set(_names(pod_specs.get(held, {}), ("initContainers", "containers", "ephemeralContainers")))
+        beside |= {c for (r, c) in recorded if r == ref} | {c for (r, _p, c, _b) in resolved if r == ref and c}
+        for extra in sorted(beside - set(containers)):
+            no(
+                ref,
+                "both",
+                "not in the reviewed manifest: it runs in the workload's pods, and nobody reviewed it",
+                _safe(extra),
+            )
+        runtime_problem = _not_runc(site.spec, placed.keys[ref], handlers)
         others = [(r, o) for r, o in named if r != ref and ref not in belongs[r]]
         scope, scope_why = tripwires._scope(ref, kind, ns, site, others)
         for cname in containers:
@@ -434,8 +549,21 @@ def compile_profiles(
                 continue
             # ------------------------------------------------------------------------------- the seccomp profile
             why, built = _seccomp_for(
-                ref, cname, pods, recorded.get((ref, cname), {}), log, mode, syscall_policies, unvouched
+                cname,
+                pods,
+                recorded.get((ref, cname), {}),
+                log,
+                mode,
+                syscall_policies,
+                unvouched,
+                since=since,
+                canary_at=canary_at,
+                started={pod: t for (r, pod, c), t in started.items() if r == ref and c == cname},
+                runtime_problem=runtime_problem,
             )
+            parts = (ns, f"{kind.lower()}-{name}", f"{cname}.json")
+            if not why and any(len(part.encode()) > 255 for part in parts):
+                why = f"{_PATH_TOO_LONG}, which no filesystem holds: give the workload a shorter name"
             if not why and seccomp_stop:
                 why = seccomp_stop[0]
             if not why and unplaced_calls.get(ref):
@@ -481,8 +609,8 @@ def compile_profiles(
                 raise KubeNoobError(f"a generated executable allowlist failed its own validation: {problems[0]}")
             allowlists.append({"workload": ref, "container": cname, "template": "exec-allowlist", "policy": policy})
 
-    firsts = [s["window"]["first"] for s in seccomp if s["window"]["first"]]
-    lasts = [s["window"]["last"] for s in seccomp if s["window"]["last"]]
+    firsts = sorted((s["window"]["first"] for s in seccomp), key=_when)
+    lasts = sorted((s["window"]["last"] for s in seccomp), key=_when)
     plan: dict[str, Any] = {
         "schema": SCHEMA,
         "mode": mode,
@@ -494,8 +622,8 @@ def compile_profiles(
             "canary": canary,
             "collectedAt": since.isoformat() if since is not None else None,
             "nodesWitnessed": sorted(canary_module.shown(k) for k in witnessed),
-            "firstSyscallEvent": min(firsts) if firsts else None,
-            "lastSyscallEvent": max(lasts) if lasts else None,
+            "firstSyscallEvent": firsts[0] if firsts else None,
+            "lastSyscallEvent": lasts[-1] if lasts else None,
             "sensorLines": log.lines,
         },
         "syscallPolicies": list(syscall_policies),
@@ -506,11 +634,56 @@ def compile_profiles(
         "notGenerated": not_generated,
         "prerequisites": list(PREREQUISITES),
         "limits": list(LIMITS),
+        "summary": {
+            "proposed": len(seccomp) + len(allowlists),
+            "seccompProfiles": len(seccomp),
+            "execAllowlists": len(allowlists),
+            "notGenerated": len(not_generated),
+            "containersNotGenerated": len({(n["workload"], n.get("container", "")) for n in not_generated}),
+        },
+        "minimumSpanSeconds": MIN_SPAN_SECONDS,
         "applied": False,
         "note": "written and never applied: kube-noob applies nothing and contacts no cluster",
     }
     plan["header"] = header(plan)
     return plan
+
+
+def _when(text: str) -> datetime:
+    found = syscall_module.instant(text)
+    if found is None:  # every time kept in a plan was read as an instant first
+        raise KubeNoobError("a recording's time is not an instant, refused")
+    return found
+
+
+def _names(spec: Any, keys: tuple[str, ...]) -> list[str]:
+    spec = spec if isinstance(spec, dict) else {}
+    return [str(c.get("name", "")) for k in keys for c in spec.get(k) or [] if isinstance(c, dict)]
+
+
+def _not_runc(spec: dict[str, Any], on: set[tuple[str, str]], handlers: dict[str, Any]) -> str:
+    """Why an enforcing profile is not written for this workload's runtime, or "". No runtime class is the node's
+    default, which the input cannot name: the header says the profile was derived for runc."""
+    classes = {rc for _node, rc in on if rc}
+    if isinstance(spec.get("runtimeClassName"), str) and spec["runtimeClassName"]:
+        classes.add(spec["runtimeClassName"])
+    for rc in sorted(classes):
+        if handlers.get(rc) != "runc":
+            return (
+                f"its pods run under runtimeClassName {_safe(rc)}, "
+                + (
+                    f"whose handler is {_safe(str(handlers[rc]))}, not runc"
+                    if rc in handlers
+                    else "and the input holds no RuntimeClass that says its handler is runc"
+                )
+                + f": {RUNC_ONLY}"
+            )
+    return ""
+
+
+def runc_floor(abi: str) -> list[str]:
+    """The floor's calls this ABI has."""
+    return sorted({name for name, _where in RUNC_FLOOR} & syscall_module.names(abi))
 
 
 def _arches(data: list[dict[str, Any]]) -> dict[str, str]:
@@ -523,8 +696,12 @@ def _merge(into: syscall_module.Seen, seen: syscall_module.Seen) -> None:
     for abi, ids in seen.ids.items():
         into.ids.setdefault(abi, set()).update(ids)
     into.events += seen.events
-    into.first = min(x for x in (into.first, seen.first) if x) if (into.first or seen.first) else ""
-    into.last = max(into.last, seen.last)
+    into.no_id += seen.no_id
+    into.untimed += seen.untimed
+    if seen.first and (not into.first or syscall_module.earlier(seen.first, into.first)):
+        into.first = seen.first
+    if seen.last and (not into.last or syscall_module.earlier(into.last, seen.last)):
+        into.last = seen.last
     into.nodes |= seen.nodes
     into.overflow = into.overflow or seen.overflow
     for p, n in seen.policies.items():
@@ -569,7 +746,6 @@ def _unwitnessed(
 
 
 def _seccomp_for(
-    ref: str,
     cname: str,
     pods: list[tuple[str, str]],
     per_pod: dict[tuple[str, str], syscall_module.Seen],
@@ -577,11 +753,16 @@ def _seccomp_for(
     mode: str,
     policies: tuple[str, ...],
     unvouched: dict[str, int],
+    *,
+    since: datetime | None,
+    canary_at: dict[tuple[str, str], list[str]],
+    started: dict[str, list[str]],
+    runtime_problem: str,
 ) -> tuple[str, tuple[dict[str, Any], str, dict[str, Any]] | None]:
     """("", (profile, abi, what it rests on)) or (why no profile is proposed for this container, None)."""
-    falco = set()
+    falco: set[str] = set()
     for ns, pod in pods:
-        falco |= log.syscalls.falco.get((ns, pod, cname), set()) | log.syscalls.falco.get((ns, pod, ""), set())
+        falco |= log.syscalls.falco.get((ns, pod, cname), set())
     if not per_pod:
         why = "the evidence records no syscalls for this container"
         if not policies:
@@ -608,6 +789,55 @@ def _seccomp_for(
             + (f" and {len(missing) - 1} more" if len(missing) > 1 else "")
             + ": the recording does not cover every pod of the workload"
         ), None
+    # A Falco event that names the pod and no container: its call is some container's, and which is not known. It
+    # is added to none, and no container of that pod gets a profile beside it (rt34 M1).
+    loose = [f"{ns}/{pod}" for ns, pod in pods if log.syscalls.falco.get((ns, pod, ""))]
+    if loose:
+        return (
+            f"a Falco event about pod {_safe(loose[0])} carries an evt.type and names no container: which container "
+            "made that call cannot be told"
+        ), None
+    # ---- the recording is bound to the window, pod by pod (rt34 H2).
+    spans: list[dict[str, Any]] = []
+    for (ns, pod), seen in sorted(per_pod.items()):
+        where = f"{ns}/{pod}"
+        if (ns, pod) not in pods:
+            return f"calls were recorded for it in pod {_safe(where)}, which the input does not place on a node", None
+        if seen.untimed:
+            return (
+                f"{seen.untimed} recorded call(s) in pod {_safe(where)} carry no time: they cannot be placed in the "
+                "window"
+            ), None
+        first, last = _when(seen.first), _when(seen.last)
+        if since is None or first < since:
+            return (
+                f"the recording in pod {_safe(where)} begins at {seen.first}, before the collection"
+                + (f" ({since.isoformat()})" if since is not None else "")
+                + ": events from outside the window are not evidence about it"
+            ), None
+        inside = [t for t in canary_at.get((ns, pod), []) if first <= _when(t) <= last]
+        if not inside:
+            return (
+                f"the recording in pod {_safe(where)} ({seen.first} to {seen.last}) does not hold the canary seen on "
+                "its node: nothing shows the sensor was watching while it was made"
+            ), None
+        span = (last - first).total_seconds()
+        if span < MIN_SPAN_SECONDS:
+            return (
+                f"the recording in pod {_safe(where)} spans {int(span)} second(s) over {seen.events} event(s), under "
+                f"kube-noob's minimum of {MIN_SPAN_SECONDS}: that is not a recording of what the container does"
+            ), None
+        spans.append(
+            {
+                "pod": where,
+                "events": seen.events,
+                "first": seen.first,
+                "last": seen.last,
+                "spanSeconds": int(span),
+                "canarySeenAt": inside[0],
+                "distinctCalls": sum(len(ids) for ids in seen.ids.values()),
+            }
+        )
     total = syscall_module.Seen()
     for seen in per_pod.values():
         _merge(total, seen)
@@ -632,16 +862,58 @@ def _seccomp_for(
             "would refuse a call the container makes"
         ), None
     names = {table[n] for n in total.ids[abi]}
+    # ---- replicas that disagree: the one that lacks a call the other made did not record everything it does.
+    diverge: list[dict[str, Any]] = []
+    each = {f"{ns}/{pod}": {table[n] for n in seen.ids.get(abi, set())} for (ns, pod), seen in sorted(per_pod.items())}
+    for where, held in each.items():
+        lacking = sorted(names - held)
+        if lacking:
+            diverge.append({"pod": where, "lacks": lacking[:20], "lacksCount": len(lacking)})
+    floor: list[str] = []
+    if mode == "enforce":
+        if diverge:
+            return (
+                f"its replicas were recorded making different calls: pod {_safe(diverge[0]['pod'])} lacks "
+                f"{', '.join(diverge[0]['lacks'][:5])}"
+                + (f" and {diverge[0]['lacksCount'] - 5} more" if diverge[0]["lacksCount"] > 5 else "")
+                + f", which {', '.join(_safe(p) for p in each if p != diverge[0]['pod'])[:200]} made; a recording that "
+                "lacks a call a replica makes is not complete, and an enforcing profile is not written from it"
+            ), None
+        if total.no_id:
+            return (
+                f"{total.no_id} recorded call(s) carry no syscall number: Tetragon's exporter leaves out a number of "
+                "0, which cannot be told from a record that lost its number, so the call is not named and an "
+                "enforcing profile is not written beside it"
+            ), None
+        if runtime_problem:
+            return runtime_problem, None
+        # The container's own start, inside the recording: without it the recording began after the entrypoint
+        # ran, and what it called while starting is not in it (rt34 H1). Any execve will not do.
+        for (ns, pod), seen in sorted(per_pod.items()):
+            where = f"{ns}/{pod}"
+            first, last = _when(seen.first), _when(seen.last)
+            if not [t for t in started.get(where, []) if syscall_module.instant(t) and first <= _when(t) <= last]:
+                return (
+                    f"the container's own start is not inside the recording in pod {_safe(where)}: no process_exec "
+                    "of its entrypoint (the manifest's command, or the image's ENTRYPOINT with --image-layout) falls "
+                    "between its first and last recorded call, so what it calls while starting was not recorded"
+                ), None
+        floor = [n for n in runc_floor(abi) if n not in names]
     added = sorted(k for k in falco if k in syscall_module.names(abi) and k not in names)
+    listed = names | set(added) | set(floor)
     info = {
-        "syscalls": len(names) + len(added),
+        "syscalls": len(listed),
+        "recorded": len(names),
         "falcoAdded": added,
         "falcoNotSyscalls": sorted(k for k in falco if k not in syscall_module.names(abi))[:50],
+        "runcFloorAdded": floor,
+        "recordsWithoutId": total.no_id,
+        "replicasDiverge": diverge,
         "window": {"first": total.first, "last": total.last, "events": total.events},
-        "pods": [f"{ns}/{pod}" for ns, pod in sorted(per_pod)],
+        "pods": spans,
         "policies": dict(sorted(total.policies.items())),
     }
-    return "", (seccomp_profile(names | set(added), abi, mode), abi, info)
+    return "", (seccomp_profile(listed, abi, mode), abi, info)
 
 
 def _allowlist_for(
@@ -733,6 +1005,15 @@ def header(plan: dict[str, Any]) -> list[str]:
         f"({win['sensorLines']} line(s))"
         + (f"; image layouts {', '.join(plan['imageLayouts'])}" if plan["imageLayouts"] else "; no image layout")
         + ".",
+        f"A recording counts per pod only when it spans at least {MIN_SPAN_SECONDS // 60} minutes, begins after the "
+        "collection, holds the canary seen on its node, and every event in it has a time.",
+        (
+            "Enforce: " + RUNC_ONLY + ". The calls runc's init makes after loading the filter are always allowed "
+            "(read from its source, not traced)."
+            if mode == "enforce"
+            else "Log: a call with no number in the export (Tetragon leaves out 0) is not named; replicas that "
+            "differ are listed under replicasDiverge, and neither is accepted under enforce."
+        ),
         "Syscall recorder, as the operator named it (kube-noob cannot check that it has no selector): "
         + (", ".join(_safe(p) for p in plan["syscallPolicies"]) or "(none named)")
         + ".",
@@ -742,6 +1023,11 @@ def header(plan: dict[str, Any]) -> list[str]:
         "What the window cannot show:",
         *(f"  - {p}" for p in plan["limits"]),
     ]
+    done = plan["summary"]
+    lines.append(
+        f"{done['proposed']} file(s) proposed ({done['seccompProfiles']} seccomp, {done['execAllowlists']} "
+        f"allowlist); {done['containersNotGenerated']} container(s) or workload(s) not generated."
+    )
     lines += [f"Refused for every workload: {r}" for r in plan["refused"]]
     lines += [
         f"Not generated: {_safe(n['workload'])}"

@@ -1163,13 +1163,16 @@ def _runtime_controls() -> list[Control]:
             (
                 "a seccomp Localhost profile per container (runtime-spec JSON), allowing the syscalls a Tetragon "
                 "raw_syscalls sys_enter recorder named with --syscall-policy saw it make; default action "
-                "SCMP_ACT_LOG, or SCMP_ACT_ERRNO only with --profile-mode enforce and never without execve",
+                "SCMP_ACT_LOG, or SCMP_ACT_ERRNO only with --profile-mode enforce: then with the calls runc's init "
+                "makes after loading the filter always allowed, and only when the container's own start is inside "
+                "the recording",
                 "an executable allowlist per container: a Tetragon TracingPolicyNamespaced in monitor form (no "
                 "action of any kind) that reports an exec of a file the container did not run, each path resolved "
                 "in the image given with --image-layout, written with the enforcement policies' dumper, scope rules "
                 "and parse-back guard",
                 "proposed only over a witnessed window: the canary seen on every node the workload runs on, no "
-                "event dropped there, every exported pod recorded, no sensor line unread, no alert about the "
+                "event dropped there, every exported pod recorded for ten minutes or more around the canary, "
+                "no sensor line unread, no alert about the "
                 "workload and nothing the process ledger holds against it; anything less gets no file and a reason",
                 "Falco's evt.type is never a recording, and a tracepoint policy nobody named is read as a detection",
                 "not gated on the containment verdict; written and never applied",

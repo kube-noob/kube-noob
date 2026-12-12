@@ -25,7 +25,7 @@ import yaml
 from kube_noob.build import oci
 from kube_noob.cli import main
 from kube_noob.containment import harden, sensors, syscalls, tripwires
-from kube_noob.errors import KubeNoobError
+from kube_noob.errors import ConfigError, KubeNoobError
 from tests.test_containment_canary import AFTER, COLLECTED, DB_POD, NONCE, WEB_POD, _pod, _tetragon_canary
 from tests.test_containment_process_drift import _exec, _image, _pinned
 from tests.test_containment_sideways import BASE, NS, _dep
@@ -34,8 +34,10 @@ Doc = dict[str, Any]
 WEB, DB = f"Deployment/{NS}/web", f"Deployment/{NS}/db"
 RECORDER = "syscall-recorder"
 NODES = {WEB_POD: "n1", DB_POD: "n2"}
-#: x64 numbers: read, write, close, execve, exit_group.
-CALLS = (0, 1, 3, 59, 231)
+#: x64 numbers: write, close, execve, exit_group, openat. Not 0: the exporter writes no `id` for it (rt34 L3).
+CALLS = (1, 3, 59, 231, 257)
+#: A recording that holds the canary (AFTER, 11:00) and spans fifteen minutes.
+T_START, T_END = "2026-12-10T10:55:00Z", "2026-12-10T11:10:00Z"
 
 
 def _docs(image: str | None = None) -> list[Doc]:
@@ -57,7 +59,7 @@ def _call(
     abi: str = "x64",
     policy: str = RECORDER,
     event: str = "sys_enter",
-    at: str = AFTER,
+    at: str | None = T_END,
 ) -> Doc:
     """One raw_syscalls sys_enter event as Tetragon's protojson exporter writes it: `id` 0 is not written at all."""
     held: Doc = {"namespace": NS, "name": pod}
@@ -73,12 +75,30 @@ def _call(
             "policy_name": policy,
         },
         "node_name": NODES.get(pod, "n1"),
-        "time": at,
+        **({"time": at} if at is not None else {}),
     }
 
 
-def _recording(pods: tuple[str, ...] = (WEB_POD, DB_POD), calls: tuple[int, ...] = CALLS, **kw: Any) -> list[Doc]:
-    return [_call(n, pod=pod, **kw) for pod in pods for n in calls]
+def _recording(
+    pods: tuple[str, ...] = (WEB_POD, DB_POD),
+    calls: tuple[int, ...] = CALLS,
+    times: tuple[str | None, ...] = (T_START, T_END),
+    **kw: Any,
+) -> list[Doc]:
+    """Every call at the start and at the end of the window, in every pod."""
+    return [_call(n, pod=pod, at=at, **kw) for pod in pods for at in times for n in calls]
+
+
+def _started(pods: tuple[str, ...] = (WEB_POD, DB_POD), at: str = AFTER) -> list[Doc]:
+    """The container's own entrypoint exec'd by the runtime, as Tetragon records it."""
+    out = [_exec("/app/server", pod=pod, parent="/usr/bin/runc", at=at) for pod in pods]
+    for e, pod in zip(out, pods, strict=True):
+        e["node_name"] = NODES[pod]
+    return out
+
+
+#: Manifests that state the command, so the entrypoint is known without an image.
+COMMANDED = "example.invalid/app:1"
 
 
 def _canaries(pods: tuple[str, ...] = (WEB_POD, DB_POD)) -> list[Doc]:
@@ -134,7 +154,7 @@ def test_a_tracepoint_policy_nobody_named_is_not_a_recorder() -> None:
     # Unnamed, its events are what `posture contain` reads them as: detections. The reason says how to name it.
     assert "no policy was named as the syscall recorder" in _why(plan, WEB, "both")
     assert plan["execAllowlist"] == []
-    assert plan["tracepointPoliciesNotNamed"] == [{"policy": RECORDER, "events": 10}]
+    assert plan["tracepointPoliciesNotNamed"] == [{"policy": RECORDER, "events": 20}]
 
 
 def test_without_a_canary_nothing_is_proposed() -> None:
@@ -237,38 +257,178 @@ def test_a_witnessed_recording_becomes_a_log_mode_profile() -> None:
     assert got["profile"] == {
         "defaultAction": "SCMP_ACT_LOG",
         "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"],
-        "syscalls": [{"names": ["close", "execve", "exit_group", "read", "write"], "action": "SCMP_ACT_ALLOW"}],
+        "syscalls": [{"names": ["close", "execve", "exit_group", "openat", "write"], "action": "SCMP_ACT_ALLOW"}],
     }
     assert got["localhostProfile"] == f"kube-noob/{NS}/deployment-web/a.json"
-    assert got["window"] == {"first": AFTER, "last": AFTER, "events": 5}
+    assert got["window"] == {"first": T_START, "last": T_END, "events": 10}
+    assert got["pods"] == [
+        {
+            "pod": f"{NS}/{WEB_POD}",
+            "events": 10,
+            "first": T_START,
+            "last": T_END,
+            "spanSeconds": 900,
+            "canarySeenAt": AFTER,
+            "distinctCalls": 5,
+        }
+    ]
+    assert got["runcFloorAdded"] == [] and plan["summary"]["seccompProfiles"] == 2
     assert harden.validate_seccomp(got["profile"], "x64", "log") == []
 
 
-def test_an_id_the_exporter_left_out_is_syscall_zero_and_no_abi_is_not_read() -> None:
-    assert syscalls.of_tetragon(_call(None), sensors._k8s).number == 0  # type: ignore[union-attr]
+def test_a_record_with_no_id_is_not_read_as_syscall_zero() -> None:
+    """protojson leaves out a zero `id`, which cannot be told from a record that lost its number (rt34 L3)."""
+    assert syscalls.of_tetragon(_call(None), sensors._k8s).number == -1  # type: ignore[union-attr]
     bare = _call(5)
     bare["process_tracepoint"]["args"] = [{"syscall_id": {"id": 5}}]
     assert syscalls.of_tetragon(bare, sensors._k8s).readable is False  # type: ignore[union-attr]
+    events = [*_canaries(), *_recording(), *_started(), _call(None)]
+    got = _seccomp(_plan(events, _docs(COMMANDED)))
+    assert got["recordsWithoutId"] == 1 and "read" not in got["profile"]["syscalls"][0]["names"]
+    enforced = _plan(events, _docs(COMMANDED), mode="enforce")
+    assert [s["workload"] for s in enforced["seccomp"]] == [DB]
+    assert "carry no syscall number" in _why(enforced, WEB)
 
 
 def test_enforce_is_written_only_when_asked_and_says_so() -> None:
-    plan = _plan([*_canaries(), *_recording()], mode="enforce")
+    plan = _plan([*_canaries(), *_recording(), *_started()], _docs(COMMANDED), mode="enforce")
     assert _seccomp(plan)["profile"]["defaultAction"] == "SCMP_ACT_ERRNO"
-    assert any("FAILS with EPERM" in line for line in plan["header"])
-    assert any("rare path" in line for line in plan["header"])
+    text = "\n".join(plan["header"])
+    assert "FAILS with EPERM" in text and "rare path" in text and "derived for runc only" in text
 
 
-def test_an_enforcing_profile_without_execve_is_not_proposed() -> None:
-    events = [*_canaries(), *_recording(calls=(0, 1, 3))]
-    assert "the window did not record the container starting" in _why(_plan(events, mode="enforce"), WEB)
-    assert len(_plan(events)["seccomp"]) == 2  # log mode refuses nothing, so the same recording is proposed
+def test_an_enforcing_profile_always_allows_what_runc_init_calls_after_the_filter() -> None:
+    events = [*_canaries(), *_recording(), *_started()]
+    got = _seccomp(_plan(events, _docs(COMMANDED), mode="enforce"))
+    names = set(got["profile"]["syscalls"][0]["names"])
+    floor = set(harden.runc_floor("x64"))
+    assert floor <= names and {"capset", "close_range", "setuid", "getppid", "futex", "rt_sigreturn"} <= floor
+    assert set(got["runcFloorAdded"]) == floor - {"write", "close", "execve", "exit_group", "openat"}
+    assert got["recorded"] == 5 and got["syscalls"] == len(names)
+    # Log mode refuses nothing, so it adds nothing: the profile is the recording.
+    assert _seccomp(_plan(events, _docs(COMMANDED)))["syscalls"] == 5
+    # Every name of the floor is one the tables hold for some ABI, and arm64 gets only its own.
+    every = syscalls.names("x64") | syscalls.names("arm64")
+    assert {n for n, _where in harden.RUNC_FLOOR} <= every
+    assert "stat" not in harden.runc_floor("arm64") and "newfstatat" in harden.runc_floor("arm64")
+
+
+def test_any_execve_will_not_do_the_containers_own_start_must_be_in_the_recording() -> None:
+    """rt34 H1: the canary's `sh -c :` is an execve in the container, and the entrypoint ran before the file began."""
+    canaries = _canaries()
+    for c in canaries:
+        c["process_exec"]["process"]["pod"]["container"] = {"name": "a"}
+    events = [*canaries, *_recording()]
+    plan = _plan(events, _docs(COMMANDED), mode="enforce")
+    assert plan["seccomp"] == []
+    assert "the container's own start is not inside the recording" in _why(plan, WEB)
+    assert len(_plan(events, _docs(COMMANDED))["seccomp"]) == 2  # log mode refuses nothing, so it is proposed
+    # The entrypoint exec'd before the recording began is not inside it either.
+    early = [*_canaries(), *_recording(), *_started(at="2026-12-10T10:30:00Z")]
+    assert "own start is not inside the recording" in _why(_plan(early, _docs(COMMANDED), mode="enforce"), WEB)
+
+
+def test_enforce_is_refused_for_a_runtime_class_that_is_not_shown_to_be_runc() -> None:
+    def docs(handler: str | None) -> list[Doc]:
+        out = _docs(COMMANDED)
+        for d in out:
+            if d["kind"] == "Pod" and d["metadata"]["name"] == WEB_POD:
+                d["spec"]["runtimeClassName"] = "sandboxed"
+        if handler:
+            out.append(
+                {
+                    "apiVersion": "node.k8s.io/v1",
+                    "kind": "RuntimeClass",
+                    "metadata": {"name": "sandboxed"},
+                    "handler": handler,
+                }
+            )
+        return out
+
+    events = [*_canaries(), *_recording(), *_started()]
+    for handler, said in ((None, "holds no RuntimeClass"), ("runsc", "whose handler is runsc, not runc")):
+        plan = _plan(events, docs(handler), mode="enforce")
+        assert [s["workload"] for s in plan["seccomp"]] == [DB]
+        assert said in _why(plan, WEB) and "derived for runc only" in _why(plan, WEB)
+    assert len(_plan(events, docs("runc"), mode="enforce")["seccomp"]) == 2
+    assert len(_plan(events, docs(None))["seccomp"]) == 2  # log mode
+
+
+# ------------------------------------------------------------------------ the recording is bound to the window
+
+
+@pytest.mark.parametrize(
+    ("recording", "said"),
+    [
+        (_recording((WEB_POD,), times=("2025-06-01T10:00:00Z", "2025-06-01T11:00:00Z")), "before the collection"),
+        (_recording((WEB_POD,), times=("2025-06-01T10:00:00Z", T_END)), "before the collection"),
+        (_recording((WEB_POD,), times=(T_START, None)), "carry no time"),
+        (_recording((WEB_POD,), times=(AFTER,)), "spans 0 second(s) over 5 event(s)"),
+        (_recording((WEB_POD,), times=("2026-12-10T10:52:00Z", "2026-12-10T10:59:00Z")), "does not hold the canary"),
+        (_recording((WEB_POD,), times=("2026-12-10T10:56:00Z", "2026-12-10T11:04:00Z")), "spans 480 second(s)"),
+    ],
+)
+def test_a_recording_outside_the_window_is_not_evidence_about_it(recording: list[Doc], said: str) -> None:
+    plan = _plan([*_canaries(), *recording, *_recording((DB_POD,))])
+    assert [s["workload"] for s in plan["seccomp"]] == [DB]
+    assert said in _why(plan, WEB)
+
+
+def _two_replicas() -> list[Doc]:
+    docs = _docs(COMMANDED)
+    docs[0]["spec"]["replicas"] = 2
+    second = _pod("web-5d8f-zzzzz", "n1", "web")
+    second["spec"]["containers"] = copy.deepcopy(docs[1]["spec"]["containers"])
+    return [*docs, second]
+
+
+def test_replicas_that_made_different_calls_are_listed_and_refused_under_enforce() -> None:
+    other = "web-5d8f-zzzzz"
+    events = [*_canaries(), *_recording(), *_recording((other,), calls=(*CALLS, 41))]
+    events += [*_started(), *[{**e, "node_name": "n1"} for e in _started((WEB_POD,))]]
+    events[-1]["process_exec"]["process"]["pod"]["name"] = other
+    got = _seccomp(_plan(events, _two_replicas()))
+    assert got["replicasDiverge"] == [{"pod": f"{NS}/{WEB_POD}", "lacks": ["socket"], "lacksCount": 1}]
+    assert "socket" in got["profile"]["syscalls"][0]["names"]
+    enforced = _plan(events, _two_replicas(), mode="enforce")
+    assert [s["workload"] for s in enforced["seccomp"]] == [DB]
+    why = _why(enforced, WEB)
+    assert f"pod {NS}/{WEB_POD} lacks socket" in why and f"{NS}/{other}" in why
+    # The control: the same two replicas with the same calls are accepted under enforce.
+    same = [e for e in events if e not in _recording((other,), calls=(41,))]
+    assert len(_plan(same, _two_replicas(), mode="enforce")["seccomp"]) == 2
+
+
+def test_a_falco_event_that_names_no_container_adds_to_none_and_takes_the_pods_profiles() -> None:
+    fields = {"k8s.ns.name": NS, "k8s.pod.name": WEB_POD, "evt.type": "ptrace"}
+    loose = {"rule": "my notice", "priority": "Debug", "source": "syscall", "time": AFTER, "output_fields": fields}
+    plan = _plan([*_canaries(), *_recording(), loose])
+    assert [s["workload"] for s in plan["seccomp"]] == [DB]
+    assert "names no container" in _why(plan, WEB)
+    assert "ptrace" not in json.dumps(plan["seccomp"])
+
+
+def test_a_container_in_the_pod_and_not_in_the_manifest_is_listed() -> None:
+    docs = _docs()
+    for d in docs:
+        if d["kind"] == "Pod" and d["metadata"]["name"] == WEB_POD:
+            d["spec"]["containers"].append({"name": "istio-proxy", "image": "x"})
+            d["spec"]["ephemeralContainers"] = [{"name": "debugger-x", "image": "x"}]
+    plan = _plan([*_canaries(), *_recording(), *_recording((WEB_POD,), container="recorded-only")], docs)
+    listed = {n.get("container"): n["reason"] for n in plan["notGenerated"] if n["workload"] == WEB}
+    assert set(listed) >= {"istio-proxy", "debugger-x", "recorded-only"}
+    assert all("not in the reviewed manifest" in listed[c] for c in ("istio-proxy", "debugger-x", "recorded-only"))
+    assert plan["summary"]["containersNotGenerated"] == len(
+        {(n["workload"], n.get("container", "")) for n in plan["notGenerated"]}
+    )
 
 
 def test_the_header_states_the_window_the_evidence_and_what_a_node_needs() -> None:
     plan = _plan([*_canaries(), *_recording()])
     text = "\n".join(plan["header"])
     assert "NOTHING HERE HAS BEEN APPLIED" in text
-    assert f"canary {NONCE}" in text and "2 node(s)" in text and AFTER in text
+    assert f"canary {NONCE}" in text and "2 node(s)" in text and T_START in text and T_END in text
+    assert "at least 10 minutes" in text and "2 file(s) proposed" in text
     assert f"sha256:{plan['inputDigest']}" in text and f"sha256:{plan['sensorEventsDigest']}" in text
     assert "/var/lib/kubelet/seccomp" in text and "actions_logged" in text
 
@@ -297,7 +457,10 @@ def test_the_table_is_the_kernels_and_a_profile_naming_anything_else_is_refused(
 def _ran(img: oci.ImageFiles, *binaries: str, pods: tuple[str, ...] = (WEB_POD, DB_POD)) -> list[Doc]:
     out = []
     for pod in pods:
-        out += [_exec(b, pod=pod, parent="/usr/bin/runc" if b == "/app/server" else "/app/server") for b in binaries]
+        out += [
+            _exec(b, pod=pod, at=AFTER, parent="/usr/bin/runc" if b == "/app/server" else "/app/server")
+            for b in binaries
+        ]
         for e in out[-len(binaries) :]:
             e["node_name"] = NODES[pod]
     return out
@@ -399,7 +562,10 @@ def test_the_command_writes_the_files_and_nothing_else(tmp_path: Path, capsys: p
     argv = ["posture", "harden", "-f", str(manifests), "--sensor-events", str(sensed), "--syscall-policy", RECORDER]
     argv += ["--canary", NONCE, "--collected-at", COLLECTED, "--image-layout", str(layout), "--out", str(out)]
     assert main(argv) == 0
-    capsys.readouterr()
+    assert "4 file(s) proposed (2 seccomp, 2 allowlist); 0 container(s) or workload(s) not generated" in (
+        capsys.readouterr().err
+    )
+    assert not list(tmp_path.glob(".kube-noob-harden-*"))
     written = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
     assert written == [
         "exec-allowlist.yaml",
@@ -435,9 +601,9 @@ def test_falco_adds_a_call_to_a_recorded_container_and_names_what_is_not_one() -
         fields = {"k8s.ns.name": NS, "k8s.pod.name": WEB_POD, "container.name": "a", "evt.type": kind}
         return {"rule": "my notice", "priority": "Notice", "source": "syscall", "time": AFTER, "output_fields": fields}
 
-    got = _seccomp(_plan([*_canaries(), *_recording(), quiet("openat"), quiet("pwrite")]))
-    assert got["falcoAdded"] == ["openat"] and got["falcoNotSyscalls"] == ["pwrite"]
-    assert "openat" in got["profile"]["syscalls"][0]["names"]
+    got = _seccomp(_plan([*_canaries(), *_recording(), quiet("socket"), quiet("pwrite")]))
+    assert got["falcoAdded"] == ["socket"] and got["falcoNotSyscalls"] == ["pwrite"]
+    assert "socket" in got["profile"]["syscalls"][0]["names"]
     assert "pwrite" not in got["profile"]["syscalls"][0]["names"]
 
 
@@ -465,7 +631,98 @@ def test_hostile_names_reach_no_output_and_no_file(
 def test_no_pod_to_hold_the_recording_to_is_not_every_pod_covered() -> None:
     """`every pod is recorded` is true of no pods at all: a workload with none placed gets nothing, whatever the
     file records (the empty collection is not the flattering answer)."""
-    why, built = harden._seccomp_for(WEB, "a", [], {(NS, WEB_POD): syscalls.Seen()}, sensors.SensorLog(), "log", (), {})
+    why, built = harden._seccomp_for(
+        "a",
+        [],
+        {(NS, WEB_POD): syscalls.Seen()},
+        sensors.SensorLog(),
+        "log",
+        (),
+        {},
+        since=None,
+        canary_at={},
+        started={},
+        runtime_problem="",
+    )
     assert built is None and "no pod of it on a node" in why
     why, paths, _ = harden._allowlist_for(WEB, "a", [], {(WEB, f"{NS}/{WEB_POD}", "a", "/x"): "/x"}, {}, {}, True)
     assert paths == [] and "no pod of it on a node" in why
+
+
+def _argv(tmp_path: Path, events: list[Doc], docs: list[Doc]) -> list[str]:
+    manifests, sensed = _write(tmp_path, events, docs)
+    argv = ["posture", "harden", "-f", str(manifests), "--sensor-events", str(sensed), "--syscall-policy", RECORDER]
+    return [*argv, "--canary", NONCE, "--collected-at", COLLECTED]
+
+
+def test_a_run_that_left_a_container_out_says_so_on_stderr(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    argv = _argv(tmp_path, [*_canaries(), *_recording((WEB_POD,))], _docs())
+    assert main([*argv, "--format", "json"]) == 0
+    said = capsys.readouterr()
+    assert "1 file(s) proposed (1 seccomp, 0 allowlist); 2 container(s) or workload(s) not generated" in said.err
+    assert json.loads(said.out)["summary"]["seccompProfiles"] == 1
+
+
+def test_a_write_that_fails_leaves_out_absent_and_no_staging_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kube_noob import cli
+
+    out = tmp_path / "out"
+    with pytest.raises(OSError, match="too long"):
+        cli._write_all_or_nothing(out, {"a.json": "{}", "x" * 300 + "/b.json": "{}"})
+    assert not out.exists() and not list(tmp_path.glob(".kube-noob-harden-*"))
+    # A directory that gained a file after it was looked at is never written into: the rename is the check.
+    out.mkdir()
+    (out / "theirs").write_text("kept")
+    with pytest.raises(ConfigError, match="nothing was written"):
+        cli._write_all_or_nothing(out, {"a.json": "{}"})
+    assert sorted(p.name for p in out.iterdir()) == ["theirs"] and not list(tmp_path.glob(".kube-noob-harden-*"))
+    capsys.readouterr()
+
+
+def test_a_name_no_filesystem_holds_is_refused_before_anything_is_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """rt34 M3: a 253-character workload name makes a path component past NAME_MAX."""
+    long = "w" * 253
+    pod = f"{long[:50]}-5d8f-x7k2q"
+    dep, held = _dep(long), _pod(pod, "n1", long)
+    held["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": long, "controller": True}]
+    events = [_tetragon_canary(pod), *_recording((pod,))]
+    out = tmp_path / "out"
+    assert main([*_argv(tmp_path, events, [dep, held, *BASE]), "--out", str(out)]) == 2
+    assert "longer than 255 bytes" in capsys.readouterr().err and not out.exists()
+    plan = _plan(events, [dep, held, *BASE, *_docs()[2:4]])
+    assert "longer than 255 bytes" in _why(plan, f"Deployment/{NS}/{long}")
+
+
+def test_a_symbolic_link_is_never_written_through(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    argv = _argv(tmp_path, [*_canaries(), *_recording()], _docs())
+    real = tmp_path / "real"
+    real.mkdir()
+    for name, target in (("to-empty", real), ("dangling", tmp_path / "nowhere")):
+        link = tmp_path / name
+        link.symlink_to(target)
+        assert main([*argv, "--out", str(link)]) == 2
+        assert "symbolic link" in capsys.readouterr().err
+    assert not any(real.iterdir()) and not (tmp_path / "nowhere").exists()
+
+
+def test_the_yaml_plan_quotes_every_string(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """rt34 L1: a container named 1e3 is a float to a YAML 1.1 loader unless it is quoted."""
+    docs = _docs()
+    for d in docs[:2]:
+        spec = d["spec"]["template"]["spec"] if d["kind"] == "Deployment" else d["spec"]
+        spec["containers"][0]["name"] = "1e3"
+    argv = _argv(tmp_path, [*_canaries(), *_recording(container="1e3")], docs)
+    assert main(["--format", "yaml", *argv]) == 0
+    text = capsys.readouterr().out
+    assert '"container": "1e3"' in text and "container: 1e3" not in text
+    assert yaml.safe_load(text)["seccomp"][0]["container"] == "1e3"
+    plain = [
+        node.value
+        for node in yaml.scan(text)
+        if isinstance(node, yaml.ScalarToken) and node.plain and tripwires.yaml11_type(node.value) == "str"
+    ]
+    assert plain == [], plain[:5]

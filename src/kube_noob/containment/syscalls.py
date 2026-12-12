@@ -6,7 +6,9 @@ Two records carry a syscall, and they are not the same kind of evidence:
   (`{"id": 59, "abi": "x64"}`; the argument type `syscall64` of examples/tracingpolicy/raw_syscalls.yaml, exported
   by pkg/grpc/tracing/tracing.go as `KprobeArgument.syscall_id`, api/v1/tetragon/tetragon.proto `SyscallId`). The
   exporter is protojson without EmitUnpopulated (pkg/encoder/encoder.go), so `id` 0 -- `read` on x64 -- is written
-  as no `id` at all: a `syscall_id` object with an `abi` and no `id` is syscall 0, and one with no `abi` is not read.
+  as no `id` at all. Such a record cannot be told from one that lost its `id`, so it is not read as 0 (rt34 L3): it
+  is counted per container (`Seen.no_id`), named in the plan, and an enforcing profile is refused beside it. A
+  record with no `abi` is not a recording at all.
   A policy that hooks sys_enter with no selector records every call of the pods it selects, so it is a *recording*:
   but only the operator knows that their policy has no selector, which is why a recording is taken only from the
   policies named with `--syscall-policy`.
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import cache
 from typing import Any
 
@@ -77,6 +80,10 @@ class Seen:
     policies: dict[str, int] = field(default_factory=dict)
     #: A number past :data:`MAX_IDS` was let go.
     overflow: bool = False
+    #: Records with an `abi` and no `id`: syscall 0 as the exporter writes it, or a record that lost its number.
+    no_id: int = 0
+    #: Records with no time, or one that is not an instant: they cannot be placed in any window (rt34 H2).
+    untimed: int = 0
 
 
 @dataclass
@@ -88,7 +95,8 @@ class Recorded:
     #: policy name -> `process_tracepoint` events of that policy that are not a readable raw_syscalls sys_enter
     #: record: a policy that writes these is not only a recorder.
     other: dict[str, int] = field(default_factory=dict)
-    #: container -> the `evt.type` values Falco's events about it carry (the pod's, when Falco names no container).
+    #: container -> the `evt.type` values Falco's events about it carry; container "" when Falco names none, which
+    #: adds to no container and takes that pod's seccomp profiles away (rt34 M1).
     falco: dict[Key, set[str]] = field(default_factory=dict)
     #: Records let go past :data:`MAX_CONTAINERS`.
     dropped: int = 0
@@ -105,14 +113,21 @@ class Recorded:
                 return
             seen = per[found.key] = Seen()
         held = seen.ids.setdefault(found.abi, set())
-        if found.number in held or len(held) < MAX_IDS:
+        if found.number < 0:
+            seen.no_id += 1
+        elif found.number in held or len(held) < MAX_IDS:
             held.add(found.number)
         else:
             seen.overflow = True
         seen.events += 1
-        if found.at:
-            seen.first = min(seen.first, found.at) if seen.first else found.at
-            seen.last = max(seen.last, found.at)
+        if instant(found.at) is None:
+            seen.untimed += 1
+        else:
+            # Compared as instants: Tetragon writes nanoseconds and any zone, which do not sort as text.
+            if not seen.first or earlier(found.at, seen.first):
+                seen.first = found.at
+            if not seen.last or earlier(seen.last, found.at):
+                seen.last = found.at
         if found.node:
             seen.nodes.add(found.node)
         seen.policies[found.policy] = seen.policies.get(found.policy, 0) + 1
@@ -146,6 +161,19 @@ def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def instant(text: str) -> datetime | None:
+    """An RFC 3339 time with a zone as an instant, or None."""
+    from kube_noob.containment import processes
+
+    found = processes._instant(text) if text else None
+    return found if found is not None and found.tzinfo is not None else None
+
+
+def earlier(a: str, b: str) -> bool:
+    ia, ib = instant(a), instant(b)
+    return ia is not None and ib is not None and ia < ib
+
+
 def _obj(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -169,8 +197,13 @@ def of_tetragon(body: dict[str, Any], k8s: Any) -> Call | None:
     ids = [a["syscall_id"] for a in args if isinstance(a, dict) and "syscall_id" in a] if isinstance(args, list) else []
     if len(ids) != 1 or not isinstance(ids[0], dict):
         return unread
-    abi, number = ids[0].get("abi"), ids[0].get("id", 0)
-    if not isinstance(abi, str) or not abi or isinstance(number, bool) or not isinstance(number, int) or number < 0:
+    abi = ids[0].get("abi")
+    if not isinstance(abi, str) or not abi:
+        return unread
+    if "id" not in ids[0]:
+        return Call(policy, key, abi, -1, at, node)  # no `id`: counted and named, never read as syscall 0
+    number = ids[0]["id"]
+    if isinstance(number, bool) or not isinstance(number, int) or number < 0:
         return unread
     return Call(policy, key, abi, number, at, node)
 
