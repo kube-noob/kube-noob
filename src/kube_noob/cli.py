@@ -641,7 +641,11 @@ def _print_upgrade_risks(out: dict[str, Any]) -> None:
     edge, counts = out["edge"], out["counts"]
     arch = f" ({edge['architecture']})" if edge["architecture"] else ""
     summary = ", ".join(f"{n} {v}" for v, n in counts.items() if n) or "none"
-    _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
+    if out.get("covered") is False:
+        # Not looked up is not zero risks (G527): the header must not read "0 declared risks (none)".
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: NOT LOOKED UP -- outside the bundled snapshot")
+    else:
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
     for r in out["risks"]:
         _tprint()
         _tprint(f"{r['verdict'].upper()}  {r['name']}")
@@ -2771,6 +2775,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="List the risks Red Hat declares for updating from one OpenShift version to another (conditional "
         "updates in github.com/openshift/cincinnati-graph-data), from a bundled snapshot: whether each applies, the "
         "read-only check that decides it, or its PromQL when that cannot be evaluated offline. "
+        "Exits 0 when the snapshot covers the target (with or without risks) and 5 when it does not -- a target "
+        "older than 4.18, newer than every target, of a minor the snapshot holds no data for, or newer than the newest "
+        "release of its minor in the data -- because a target not looked up is not one with no risk. "
         "Example: kube-noob upgrade-risks --from 4.20.3 --to 4.21.4",
     )
     upr.add_argument("--from", dest="from_version", required=True, help="the version the cluster runs, e.g. 4.20.3")
@@ -4494,7 +4501,9 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             _print_upgrade_risks(out)
         else:
             _emit(out, fmt)
-        return 0
+        # A target the snapshot does not cover was not looked up: that is incomplete evidence (5), never the 0 of
+        # "no risk declared" (G527). Covered with no risk stays 0.
+        return 5 if out.get("covered") is False else 0
 
     if a.cmd == "collect":
         from kube_noob import collect

@@ -1706,10 +1706,23 @@ def insight(kit: Any, text: str, platform: str | None = None, version: str | Non
                             "title": title,
                             "fix": "kube-noob upgrade-risks for the per-risk evidence and the read-only check for "
                             "each one that needs a fact about the cluster.",
-                            "rank": 2 if counts["applies"] else (4 if counts["check"] else 16),
+                            # An edge the snapshot does not cover was not looked up: an unknown, ranked with the
+                            # risks that need a fact checked, never at 16 beside an edge with no risk (G527).
+                            "rank": 2 if counts["applies"] else (4 if counts["check"] or not rep["covered"] else 16),
+                            **({} if rep["covered"] else {"verdict": "not looked up"}),
                         }
                     )
                     context["upgradeRisk"] = rep
+                    if not rep["covered"]:
+                        # Like an undetermined audit (G329): `ran: upgrade-risk` beside no risk reads as checked and
+                        # clean, so what was not looked up is also in the list of what this answer did not analyse.
+                        skipped.append(
+                            {
+                                "kind": "upgrade-risk",
+                                "why": "not looked up, so no risk listed here is not a clean result: "
+                                + str(rep.get("note") or "the target is outside the bundled snapshot")[:400],
+                            }
+                        )
             elif _VERSION_LOOSE.search(query):
                 skipped.append(
                     {
