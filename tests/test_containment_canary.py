@@ -128,7 +128,8 @@ def test_the_negative_control_without_canary_nothing_changes_but_a_note() -> Non
     assert with_one["sensors"]["coverage"].startswith("not witnessed: run posture tripwires --canary")
     # The one thing the section gained is the note.
     before = sensors.section(sensors.read([]), [])
-    assert set(quiet["sensors"]) - {"refuted"} == set(before)
+    # `processes` is the process ledger assess adds beside the sensor section (G515), with or without a canary.
+    assert set(quiet["sensors"]) - {"refuted", "processes"} == set(before)
 
 
 def test_a_canary_on_every_node_adds_no_reason() -> None:

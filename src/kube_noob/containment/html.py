@@ -621,6 +621,99 @@ def _sensors(sensed: object) -> tuple[str, bool]:
     )
 
 
+def _processes(sensed: object) -> tuple[str, bool]:
+    """What ran in each pod against its image and manifest (G515), and whether that section was readable."""
+    ran = _dict(sensed).get("processes")
+    if ran is None:
+        return "", True
+    keys = ("workloads", "noProcessSeen", "imageLayouts", "note")
+    if not isinstance(ran, dict) or any(k not in ran for k in keys):
+        return (
+            '<section class="runtime"><h2>What ran in each pod</h2><p class="unreadable">The process section of '
+            "this report is unreadable; read the JSON report.</p></section>",
+            False,
+        )
+    workloads = _items(ran.get("workloads"))
+    if workloads is None:
+        return (
+            '<section class="runtime"><h2>What ran in each pod</h2><p class="unreadable">The list of workloads is '
+            "unreadable; read the JSON report.</p></section>",
+            False,
+        )
+    parts: list[str] = []
+    for lay in _items(ran.get("imageLayouts")) or []:
+        if not isinstance(lay, dict):
+            parts.append('<p class="unreadable">an unreadable image layout entry</p>')
+            continue
+        whole = "read whole" if lay.get("complete") is True else "not read whole, so an absence from it proves nothing"
+        used = "" if lay.get("matched") is True else "; no reviewed pod ran it"
+        unread = _items(lay.get("notRead")) or []
+        parts.append(
+            f"<p>Image layout {_t(lay.get('layout'), 200)} {_t(lay.get('platform'), 40)} "
+            f"<code>{_t(lay.get('manifest'), 80)}</code>: {_t(lay.get('files'), 12)} files, {whole}{used}.</p>"
+            + (f"<ul>{_list(unread, 300)}</ul>" if unread else "")
+        )
+    for w in workloads:
+        if not isinstance(w, dict):
+            parts.append('<p class="unreadable">an unreadable workload entry</p>')
+            continue
+        drift = _items(w.get("drift")) or []
+        rows = "".join(
+            f"<li><b>{_t(d.get('kind'), 40)}</b> ({'takes RC-1 away' if d.get('decides') is True else 'listed'}) "
+            f"in container {_t(d.get('container'), 120)} of pod {_t(d.get('pod'), 200)}: "
+            f"{_t(d.get('binary'), 200) + ': ' if d.get('binary') else ''}{_t(d.get('what'), 300)}</li>"
+            if isinstance(d, dict)
+            else '<li class="unreadable">an unreadable entry</li>'
+            for d in drift
+        )
+        bins = "".join(
+            f"<li><code>{_t(b.get('path'), 200)}</code> in {_t(b.get('container'), 120)}, "
+            f"{_t(b.get('count'), 12)} times, from {_t(b.get('from'), 60)}, first "
+            f"<time>{_t(b.get('first'), 60) or 'at an unknown time'}</time>, last "
+            f"<time>{_t(b.get('last'), 60) or 'at an unknown time'}</time>, parents "
+            f"{', '.join(_t(x, 200) for x in _items(b.get('parents')) or []) or 'none recorded'}"
+            f"{' and more not kept' if b.get('moreParents') is True else ''}</li>"
+            if isinstance(b, dict)
+            else '<li class="unreadable">an unreadable entry</li>'
+            for b in _items(w.get("binaries")) or []
+        )
+        parts.append(
+            f"<h3>{_name(w.get('workload'))}</h3>"
+            + (f'<div class="blind"><h4>Drift</h4><ul>{rows}{_more(w.get("driftWithheld"))}</ul></div>' if rows else "")
+            + f"<h4>Binaries</h4><ul>{bins}{_more(w.get('binariesWithheld'), ' binaries')}</ul>"
+        )
+    silent = _items(ran.get("noProcessSeen")) or []
+    if silent:
+        parts.append(
+            "<h3>No process seen, which is not a clean bill</h3><ul>"
+            + _list(silent, 300)
+            + _more(ran.get("noProcessSeenWithheld"))
+            + "</ul>"
+        )
+    unmatched = _items(ran.get("unmatched")) or []
+    if unmatched:
+        parts.append(
+            "<h3>Pods no workload here owns, that ran something</h3>"
+            f"<ul>{_list(unmatched, 300)}{_more(ran.get('unmatchedWithheld'))}</ul>"
+        )
+    reasons = _items(ran.get("reasons")) or []
+    blind = (
+        f'<div class="blind"><h3>Why this leaves the report undetermined</h3><ul>{_list(reasons)}</ul></div>'
+        if reasons
+        else ""
+    )
+    lead = (
+        f"{_t(ran.get('events'), 12)} exec events in {_t(ran.get('pods'), 12)} pods; "
+        f"{_t(ran.get('hostEvents'), 12)} on the node itself, {_t(ran.get('outOfScope'), 12)} in namespaces this "
+        "review did not read."
+    )
+    return (
+        f'<section class="runtime"><h2>What ran in each pod</h2><p class="lead">{lead}</p>{blind}{"".join(parts)}'
+        f'<p class="caveat">{_t(ran.get("note"))}.</p></section>',
+        True,
+    )
+
+
 def _cloud(clouded: object) -> tuple[str, bool]:
     """The cloud roles the trail shows this cluster's accounts held, and whether that section was readable (G496)."""
     if clouded is None:
@@ -808,6 +901,9 @@ def render_html(report: dict[str, Any]) -> str:
     dropped = (len(raw) - len(workloads)) if isinstance(raw, list) else (0 if raw is None else 1)
     ran_html, ran_ok = _runtime(report.get("runtime"))
     sensed_html, sensed_ok = _sensors(report.get("sensors"))
+    ran_in_pods, ran_in_pods_ok = _processes(report.get("sensors"))
+    sensed_html += ran_in_pods
+    sensed_ok = sensed_ok and ran_in_pods_ok
     cloud_html, cloud_ok = _cloud(report.get("cloud"))
     ev_html, ev_ok = _evidence(report.get("evidence"))
     ran_ok = ran_ok and sensed_ok and cloud_ok and ev_ok
