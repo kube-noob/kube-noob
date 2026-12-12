@@ -323,6 +323,15 @@ def assess_documents(
                 **({"edges": edges, "everyReason": body["reasons"]} if keep_edges else {}),
             }
         )
+    from kube_noob.containment import completeness
+
+    complete = completeness.section(
+        log=log if ran is not None else None,
+        sensed=sensors,
+        witness=sensed.get("canary") if sensed else None,
+        cloud_log=cloud,
+        cloud_reasons=clouded["reasons"] if clouded else None,
+    )
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
     states = [w["verdict"] for w in workloads]
     if not workloads or refused or not_read or (ran is not None and ran["reasons"]) or (sensed and sensed["reasons"]):
@@ -357,6 +366,8 @@ def assess_documents(
         "sensors": sensed,
         "cloud": clouded,
         **({"evidence": evidence} if evidence is not None else {}),
+        # Per source: what it shows was lost, which checks passed, and what no record could show (G528).
+        **({"evidenceCompleteness": complete} if complete is not None else {}),
         "notEvaluated": [f"{o}: no reader reported it for every workload" for o in not_evaluated],
         "workloads": workloads,
     }
@@ -606,6 +617,12 @@ def _sensed(
                 dst = f"running:a pod the input does not hold, {f.ns}/{who}, connected to {f.what}"
                 edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
                 merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
+    # G528: what a sensor says it dropped on a node is missing for every workload that runs, or may run, there.
+    from kube_noob.containment import completeness
+
+    for node, said in sorted(completeness.losses_by_node(sensors).items()):
+        for ref in runtime._on_node(w, node):
+            merged.setdefault(ref, {}).setdefault("RC-1", ([], []))[1].append(said)
     out = sensor_module.section(sensors, unmatched, out_of_scope)
     counted: dict[str, int] = {}
     for pod, node, what, how, _basis in elsewhere:
@@ -926,6 +943,28 @@ def _chain_lines(ran: dict[str, Any]) -> list[str]:
     return out
 
 
+def _completeness_lines(complete: dict[str, Any] | None) -> list[str]:
+    """Per source of runtime evidence: what it shows was lost, what was checked and passed, what could not be shown
+    (G528). The lost are the source's own reasons, printed above with it; here they are counted, not repeated."""
+    from kube_noob.blast_radius import flat
+
+    if not complete:
+        return []
+    out = [f"evidence completeness: {flat(complete['state'])}; {flat(complete['note'])}"]
+    for s in complete["sources"]:
+        out.append(
+            f"  {flat(s['source'])}: {flat(s['state'])} ({len(s['incomplete'])} lost, {len(s['proven'])} proven, "
+            f"{len(s['notProven'])} not proven)"
+        )
+        out += [f"    lost: {flat(x)}" for x in s["incomplete"][:10]]
+        out += [f"    proven: {flat(x)}" for x in s["proven"][:10]]
+        out += [f"    not proven: {flat(x)}" for x in s["notProven"][:10]]
+        more = sum(max(0, len(s[k]) - 10) for k in ("incomplete", "proven", "notProven")) + int(s["withheld"])
+        if more:
+            out.append(f"    and {more} more; --format json lists the first 50 of each")
+    return out
+
+
 def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     from kube_noob.blast_radius import flat
 
@@ -1178,6 +1217,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
     lines += _runtime_lines(report["runtime"])
     lines += _sensor_lines(report.get("sensors"))
     lines += _cloud_lines(report.get("cloud"))
+    lines += _completeness_lines(report.get("evidenceCompleteness"))
     # Worst first, and every contained workload on one line: at a thousand workloads the ones to act on came last,
     # between hundreds that need nothing (G502). Nothing that is not contained is ever folded away.
     rank = {"not-contained": 0, "contradicted": 1, "undetermined": 2, "contained": 3}

@@ -372,8 +372,24 @@ GUARDS: tuple[tuple[Path, str, str, str], ...] = (
     (LIMITS, r"objects, in ([\d,]+) seconds and [\d,]+ MB\. 10,000", "bench_default_seconds", "the default's time"),
     (LIMITS, r"objects, in [\d,]+ seconds and ([\d,]+) MB\. 10,000", "bench_default_rss", "the default's memory"),
     (LIMITS, r"MB\. 10,000 took ([\d,]+) seconds", "bench_10k_seconds", "10,000 objects' time"),
-    (LIMITS, r"alone it took ([\d,]+) seconds and", "bench_lifted_seconds", "20,000 objects' time, cap lifted"),
-    (LIMITS, r"seconds and\n([\d,]+) MB\. With `--fix`", "bench_lifted_rss", "20,000 objects' memory, cap lifted"),
+    (LIMITS, r"its own byte budget it took ([\d,]+) seconds and", "bench_20k_seconds", "20,000 objects' time"),
+    (LIMITS, r"seconds and\n([\d,]+) MB\. With `--fix`", "bench_20k_rss", "20,000 objects' memory"),
+    # contain's own byte budget (G528).
+    (LIMITS, r"\| bytes of manifest text, every file together \| ([\d,]+) \|", "contain_bytes", "contain's bytes"),
+    (LIMITS, r"\| `--max-bytes N` \| ([\d,]+) \|", "contain_bytes_ceiling", "contain's byte ceiling (table)"),
+    (LIMITS, r"allows ([\d,]+) bytes an object", "contain_bytes_per_object", "contain's bytes per object"),
+    (
+        ROOT / "docs" / "runtime-security.md",
+        r"([\d,]+) bytes of manifest text \(`--max-bytes`",
+        "contain_bytes",
+        "contain's bytes in the runtime guide",
+    ),
+    (
+        ROOT / "docs" / "runtime-security.md",
+        r"bytes of manifest text \(`--max-bytes` up to ([\d,]+);",
+        "contain_bytes_ceiling",
+        "contain's byte ceiling in the runtime guide",
+    ),
     (LIMITS, r"5,000 objects took ([\d,]+) seconds: remediation", "bench_fix_seconds", "the default's time with --fix"),
     (
         ROOT / "docs" / "runtime-security.md",
@@ -395,7 +411,7 @@ GUARDS: tuple[tuple[Path, str, str, str], ...] = (
     ),
     (
         ROOT / "docs" / "runtime-security.md",
-        r"16,000,000 bytes, and ([\d,]+) seconds \(`--time-budget`",
+        r"16,000,000\), and ([\d,]+) seconds \(`--time-budget`",
         "contain_seconds",
         "contain's time budget in the runtime guide",
     ),
@@ -459,8 +475,11 @@ def counted() -> dict[str, int]:
         "bench_default_seconds": _whole(_bench("realistic", budget.DEFAULT_MAX_OBJECTS)["secondsMedian"]),
         "bench_default_rss": _bench("realistic", budget.DEFAULT_MAX_OBJECTS)["rssMedianMB"],
         "bench_10k_seconds": _whole(_bench("realistic", 10_000)["secondsMedian"]),
-        "bench_lifted_seconds": _whole(_bench("realistic", 20_000, lifted=True)["secondsMedian"]),
-        "bench_lifted_rss": _bench("realistic", 20_000, lifted=True)["rssMedianMB"],
+        "bench_20k_seconds": _whole(_bench("realistic", 20_000)["secondsMedian"]),
+        "bench_20k_rss": _bench("realistic", 20_000)["rssMedianMB"],
+        "contain_bytes": budget.DEFAULT_MAX_BYTES,
+        "contain_bytes_ceiling": budget.MAX_BYTES_CEILING,
+        "contain_bytes_per_object": budget.BYTES_PER_OBJECT,
         "bench_fix_seconds": round(
             _bench("realistic", budget.DEFAULT_MAX_OBJECTS, ("fix", "receipt"))["secondsMedian"]
         ),

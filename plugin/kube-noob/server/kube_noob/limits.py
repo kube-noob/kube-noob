@@ -84,7 +84,7 @@ def too_large_local(size: int, what: str = "the input", limit: int | None = None
     budget, as its other refusals name theirs (G524)."""
     held = _BUDGET.get()
     if held is not None:
-        return held.refuse("byte", f"{limit or MAX_LOCAL_BYTES:,} bytes", f"{size:,} bytes in {what}")
+        return held.refuse("byte", f"{limit or local_bytes():,} bytes", f"{size:,} bytes in {what}")
     return InputTooLarge(
         f"{what} is {size:,} bytes and one run reads at most {limit or MAX_LOCAL_BYTES:,}, so none of it was audited: "
         "split it into smaller files and audit each, or audit the chart by part "
@@ -109,7 +109,8 @@ def check(text: str, what: str = "the input", *, local_allowed: bool = True) -> 
         return text
     if local_allowed and mode == _LOCAL:
         # Characters never outnumber bytes, so most inputs are decided without encoding them.
-        if len(text) > MAX_LOCAL_BYTES or (len(text) * 4 > MAX_LOCAL_BYTES and utf8_len(text) > MAX_LOCAL_BYTES):
+        cap = local_bytes()
+        if len(text) > cap or (len(text) * 4 > cap and utf8_len(text) > cap):
             raise too_large_local(utf8_len(text))
         return text
     if len(text) > MAX_REQUEST_CHARS:
@@ -167,6 +168,9 @@ class Budget:
     started: float
     advice: dict[str, str]
     waited: float = 0.0
+    #: UTF-8 bytes of manifest text the run reads, every file together; None is the command line's own cap,
+    #: ``MAX_LOCAL_BYTES`` (G528).
+    max_bytes: int | None = None
 
     def refuse(self, budget: str, limit: str, observed: str, *, advice: str | None = None) -> BudgetExceeded:
         said = self.advice.get(advice or budget, "")
@@ -183,10 +187,19 @@ def _now() -> float:
 
 
 @contextmanager
-def budget(*, owner: str, max_objects: int, max_nodes: int, seconds: float, advice: dict[str, str]) -> Iterator[Budget]:
-    """Inside: the parser counts against ``max_objects`` and ``max_nodes`` instead of its own caps, and
-    ``check_time`` refuses once ``seconds`` have passed since entry."""
-    held = Budget(owner, max_objects, max_nodes, seconds, _now(), advice)
+def budget(
+    *,
+    owner: str,
+    max_objects: int,
+    max_nodes: int,
+    seconds: float,
+    advice: dict[str, str],
+    max_bytes: int | None = None,
+) -> Iterator[Budget]:
+    """Inside: the parser counts against ``max_objects`` and ``max_nodes`` instead of its own caps, the manifest
+    text against ``max_bytes`` instead of ``MAX_LOCAL_BYTES`` when one is given (G528), and ``check_time`` refuses
+    once ``seconds`` have passed since entry."""
+    held = Budget(owner, max_objects, max_nodes, seconds, _now(), advice, max_bytes=max_bytes)
     token = _BUDGET.set(held)
     try:
         yield held
@@ -209,6 +222,13 @@ def not_counted() -> Iterator[None]:
     finally:
         if held is not None:
             held.waited += _now() - began
+
+
+def local_bytes() -> int:
+    """The bytes of manifest text one run reads from this machine's files: the run's own byte budget when it set
+    one (``posture contain``, G528), else ``MAX_LOCAL_BYTES``, which every other command keeps."""
+    held = _BUDGET.get()
+    return held.max_bytes if held is not None and held.max_bytes is not None else MAX_LOCAL_BYTES
 
 
 def max_objects(default: int) -> int:

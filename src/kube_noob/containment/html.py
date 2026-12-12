@@ -824,6 +824,42 @@ def _cloud(clouded: object) -> tuple[str, bool]:
     )
 
 
+def _completeness(complete: object) -> tuple[str, bool]:
+    """Per source of runtime evidence: what it shows was lost, what was checked and passed, and what no record
+    could show (G528). An unreadable section is said to be, and the page is then not a pass."""
+    if complete is None:
+        return "", True
+    head = '<section class="runtime"><h2>Is the evidence all of it?</h2>'
+    sources = complete.get("sources") if isinstance(complete, dict) else None
+    if not isinstance(complete, dict) or not isinstance(sources, list) or "state" not in complete:
+        return (
+            f'{head}<p class="unreadable">The evidence completeness section of this report is unreadable; read the '
+            "JSON report.</p></section>",
+            False,
+        )
+    ok = True
+    body = f"<p>Taken together: <b>{_t(complete.get('state'), 30)}</b>.</p>"
+    for src in sources:
+        lists = [src.get(k) for k in ("incomplete", "proven", "notProven")] if isinstance(src, dict) else []
+        if not isinstance(src, dict) or any(not isinstance(x, list) for x in lists):
+            ok = False
+            body += '<p class="unreadable">A source in this section is unreadable; read the JSON report.</p>'
+            continue
+        body += f"<h3>{_t(src.get('source'), 40)}: {_t(src.get('state'), 30)}</h3>"
+        if src["incomplete"]:
+            body += (
+                '<div class="blind"><h4>Lost, so the report is undetermined</h4><ul>'
+                f"{_list(src['incomplete'], 600)}</ul></div>"
+            )
+        if src["proven"]:
+            body += f"<h4>Checked, and passed</h4><ul>{_list(src['proven'], 600)}</ul>"
+        if src["notProven"]:
+            body += f"<h4>Not proven either way</h4><ul>{_list(src['notProven'], 600)}</ul>"
+        more = _more(src.get("withheld"), " entries")
+        body += f"<ul>{more}</ul>" if more else ""
+    return f'{head}{body}<p class="caveat">{_t(complete.get("note"), 400)}.</p></section>', ok
+
+
 def _evidence(ev: object) -> tuple[str, bool]:
     """What --evidence read, what it could not, and whether that section was readable (G506)."""
     if ev is None:
@@ -1197,7 +1233,8 @@ def render_html(report: dict[str, Any]) -> str:
     sensed_ok = sensed_ok and ran_in_pods_ok
     cloud_html, cloud_ok = _cloud(report.get("cloud"))
     ev_html, ev_ok = _evidence(report.get("evidence"))
-    ran_ok = ran_ok and sensed_ok and cloud_ok and ev_ok
+    complete_html, complete_ok = _completeness(report.get("evidenceCompleteness"))
+    ran_ok = ran_ok and sensed_ok and cloud_ok and ev_ok and complete_ok
     verdict = report.get("verdict")
     stated = _state(verdict)
     drawn = [_drawn(w)[0] for w in workloads]
@@ -1285,7 +1322,7 @@ def render_html(report: dict[str, Any]) -> str:
         f"<main>{_since(report.get('since'))}{_receipt(report.get('receiptCheck'))}{unread_html}{ne}"
         f'<section class="workloads"><h2>Workloads, the worst first</h2>'
         f'<ul class="legend" aria-label="How a seal is drawn">{legend}</ul>{rows}</section>'
-        f"{ev_html}{ran_html}{sensed_html}{cloud_html}{_remedy(report.get('remediation'))}"
+        f"{ev_html}{ran_html}{sensed_html}{cloud_html}{complete_html}{_remedy(report.get('remediation'))}"
         f'<section class="profile"><h2>What this verdict rests on</h2>{_profile(report.get("profile"))}'
         '<p class="digest">Written by <code>kube-noob posture contain --format html</code>. '
         f"Input digest <code>{_t(report.get('inputDigest'), 80)}</code>, report schema "

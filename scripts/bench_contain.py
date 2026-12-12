@@ -22,8 +22,8 @@ Shapes:
                 its own (the other half)
     namespaces  a third Namespaces, a third NetworkPolicies (one per namespace), a third Pods (one per namespace)
 
-`run` times the real command line in a child process, `posture contain -f <bundle> --format json` with the object
-and time budgets at their ceilings, so a measurement is never cut short by the budget it is measuring. Wall time is
+`run` times the real command line in a child process, `posture contain -f <bundle> --format json` with the object,
+byte and time budgets at their ceilings, so a measurement is never cut short by the budget it is measuring. Wall time is
 the child's; peak memory is the child's own maximum resident set from `os.wait4` (Linux reports KiB, macOS bytes).
 The bundle is generated in a process of its own, because the child of a large process inherits that process's peak
 on Linux, so neither includes this script. Standard library and PyYAML only. Linux and macOS.
@@ -378,9 +378,12 @@ def _peak_bytes(ru_maxrss: int) -> int:
 #: For --lift-byte-cap: the command line, with the byte cap raised in that child process only. A measurement of what
 #: a bundle over 16,000,000 bytes WOULD cost, to inform the cap; never how kube-noob runs.
 _LIFTED = (
-    "import sys; from kube_noob import limits; limits.MAX_LOCAL_BYTES = 10**9; "
+    "import sys; from kube_noob.containment import budget; budget.MAX_BYTES_CEILING = 10**9; "
     "from kube_noob.cli import main; sys.exit(main(sys.argv[1:]))"
 )
+#: `--max-bytes` at its ceiling (``budget.MAX_BYTES_CEILING``, G528; a test holds the two equal), as the object and
+#: time budgets are at theirs.
+MAX_BYTES = 256_000_000
 
 
 def measure(
@@ -400,6 +403,8 @@ def measure(
         "json",
         "--max-objects",
         "50000",
+        "--max-bytes",
+        str(10**9 if lift_byte_cap else MAX_BYTES),
         "--time-budget",
         str(seconds),
     ]
@@ -483,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument(
         "--lift-byte-cap",
         action="store_true",
-        help="raise the 16,000,000-byte cap in the measured child only, to see what a larger bundle would cost",
+        help="raise the ceiling of --max-bytes in the measured child only, to see what a larger bundle would cost",
     )
     run.add_argument(
         "--time-budget",
