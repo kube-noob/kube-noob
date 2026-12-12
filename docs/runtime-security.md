@@ -465,10 +465,10 @@ and is never a recording.
 | every line of the sensor file read, and no alert that names no pod | no file for any workload |
 | no alert about the workload in the file | no file: a profile learned beside a detection would allow it |
 | every exported pod of the workload recorded for that container, each call naming its container | no seccomp profile |
-| in each pod: every recorded event has a time, none is from before `--collected-at`, the canary was seen on its node between the first and the last, and they are at least ten minutes apart | no seccomp profile: the recording is not bound to the window |
+| in each pod: every recorded event has a time, the recording overlaps or follows `--collected-at` (one that ended before it is refused), the canary was seen on its node between the first and the last, and they are at least ten minutes apart | no seccomp profile: the recording is not bound to the window |
 | no Falco event that names the pod and no container | no seccomp profile for that pod's containers |
 | one ABI, x64 or arm64, and every number in kube-noob's table | no seccomp profile |
-| under `enforce`: the container's own entrypoint exec (the manifest's command, or the image's ENTRYPOINT with `--image-layout`) inside each pod's recording; replicas recorded making the same calls; every record carrying a syscall number; no `runtimeClassName` the input does not show to be runc | no enforcing profile (the log-mode one is still proposed, and lists what differed) |
+| under `enforce`: the container's own entrypoint exec (the manifest's command, or the image's ENTRYPOINT with `--image-layout`) inside each pod's recording; replicas recorded making the same calls; every record naming a syscall; no `runtimeClassName` the input does not show to be runc | no enforcing profile (the log-mode one is still proposed, and lists what differed) |
 | `--image-layout` holding every binary the container ran, and nothing the process ledger (G515) holds against it | no allowlist |
 
 The containment verdict is not one of them. A profile narrows what a container may ask of the kernel whatever its
@@ -488,8 +488,10 @@ entrypoint, so a profile of the workload's calls alone stops the container from 
 therefore adds a fixed list, read from runc's source at f3608812 (each entry cites the file and line in
 `kube_noob.containment.harden.RUNC_FLOOR`) together with the calls its Go runtime makes; `runcFloorAdded` names what
 was added. It was read, not traced, and it is runc's: crun, CRI-O's conmon, gVisor and Kata differ. Tetragon's
-exporter writes no number for syscall 0 (`read` on x64), which cannot be told from a record that lost its number,
-so that call is never named from a recording and an enforcing profile is refused beside such a record.
+exporter writes no number for syscall 0, so a record with an ABI and no number is read as that ABI's syscall 0
+(`read` on x64); a record with no ABI, or a number that is not one, names no call, is counted under
+`recordsWithoutId`, and an enforcing profile is refused beside it. Two objects of one name in the input get no
+profile, either of them.
 
 "Not used" means not recorded in this window, and nothing more. A call the container makes only on a rare path --
 an error, a signal, shutdown, a load the window did not see -- is not in the profile, and under `enforce` it fails.

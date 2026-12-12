@@ -188,8 +188,8 @@ LIMITS = (
     "under enforce, the calls runc's init makes between loading the filter and starting the container are always "
     "allowed (a list read from runc's source, not traced), and the container's own start must be inside the "
     "recording; " + RUNC_ONLY,
-    f"a recording shorter than {MIN_SPAN_SECONDS // 60} minutes in a pod, one that does not hold the canary, or one "
-    "with an event that has no time or is from before the collection, gets no profile",
+    f"a recording shorter than {MIN_SPAN_SECONDS // 60} minutes in a pod, one that does not hold the canary, one "
+    "with an event that has no time, or one that ended before the collection, gets no profile",
     "a shell or a debug session started in the container later (kubectl exec) is held to the same profile",
     "every architecture of the node's family is listed, so a 32-bit call of a listed name is allowed, as in the "
     "runtime's default profile; a profile is per node architecture and per image: regenerate it for a new image",
@@ -498,10 +498,14 @@ def compile_profiles(
             {"workload": ref, **({"container": container} if container else {}), "profile": kind, "reason": reason}
         )
 
+    twice = {site.ref for ref, site in named if ref != site.ref and "[" not in site.ref}
     for ref, site in named:
         if belongs[ref]:
             continue  # a ReplicaSet or Pod of a controller in the input: the controller's profile is its
         ident, why = tripwires._identity(ref, site)
+        if ident is not None and site.ref in twice:
+            # Every copy, not only the second: which of them was reviewed, and whose pods these are, is not known.
+            ident, why = None, "the input holds two objects of this name, so which one was reviewed is not known"
         if ident is None:
             no(ref, "both", why)
             continue
@@ -809,11 +813,14 @@ def _seccomp_for(
                 "window"
             ), None
         first, last = _when(seen.first), _when(seen.last)
-        if since is None or first < since:
+        # The recording must overlap or follow the reviewed state: one that begins before the collection is kept
+        # when it runs on past it (the pod is in the snapshot, and the canary rule below holds it to the window);
+        # one that ended before the collection is about pods nobody reviewed.
+        if since is None or last < since:
             return (
-                f"the recording in pod {_safe(where)} begins at {seen.first}, before the collection"
+                f"the recording in pod {_safe(where)} ends at {seen.last}, before the collection"
                 + (f" ({since.isoformat()})" if since is not None else "")
-                + ": events from outside the window are not evidence about it"
+                + ": it neither overlaps nor follows what was reviewed, so it is not evidence about it"
             ), None
         inside = [t for t in canary_at.get((ns, pod), []) if first <= _when(t) <= last]
         if not inside:
@@ -834,6 +841,7 @@ def _seccomp_for(
                 "first": seen.first,
                 "last": seen.last,
                 "spanSeconds": int(span),
+                "beginsBeforeCollection": first < since,
                 "canarySeenAt": inside[0],
                 "distinctCalls": sum(len(ids) for ids in seen.ids.values()),
             }
@@ -844,6 +852,8 @@ def _seccomp_for(
     if total.overflow:
         return f"more than {syscall_module.MAX_IDS} distinct syscall numbers were recorded: not a recording", None
     abis = sorted(total.ids)
+    if not abis:
+        return f"none of its {total.no_id} recorded call(s) names a syscall number and an ABI", None
     other = [a for a in abis if a not in syscall_module.ARCHITECTURES]
     if other:
         known = other[0] in syscall_module.OTHER_ABIS
@@ -881,9 +891,8 @@ def _seccomp_for(
             ), None
         if total.no_id:
             return (
-                f"{total.no_id} recorded call(s) carry no syscall number: Tetragon's exporter leaves out a number of "
-                "0, which cannot be told from a record that lost its number, so the call is not named and an "
-                "enforcing profile is not written beside it"
+                f"{total.no_id} recorded call(s) name no syscall (no ABI, or a number that is not one): a call the "
+                "container made is not in the profile, and an enforcing profile is not written beside it"
             ), None
         if runtime_problem:
             return runtime_problem, None
@@ -1005,14 +1014,14 @@ def header(plan: dict[str, Any]) -> list[str]:
         f"({win['sensorLines']} line(s))"
         + (f"; image layouts {', '.join(plan['imageLayouts'])}" if plan["imageLayouts"] else "; no image layout")
         + ".",
-        f"A recording counts per pod only when it spans at least {MIN_SPAN_SECONDS // 60} minutes, begins after the "
-        "collection, holds the canary seen on its node, and every event in it has a time.",
+        f"A recording counts per pod only when it spans at least {MIN_SPAN_SECONDS // 60} minutes, overlaps or "
+        "follows the collection, holds the canary seen on its node, and every event in it has a time.",
         (
             "Enforce: " + RUNC_ONLY + ". The calls runc's init makes after loading the filter are always allowed "
             "(read from its source, not traced)."
             if mode == "enforce"
-            else "Log: a call with no number in the export (Tetragon leaves out 0) is not named; replicas that "
-            "differ are listed under replicasDiverge, and neither is accepted under enforce."
+            else "Log: a record that names no syscall is counted under recordsWithoutId, and replicas that differ "
+            "are listed under replicasDiverge; neither is accepted under enforce."
         ),
         "Syscall recorder, as the operator named it (kube-noob cannot check that it has no selector): "
         + (", ".join(_safe(p) for p in plan["syscallPolicies"]) or "(none named)")

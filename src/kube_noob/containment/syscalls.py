@@ -6,9 +6,9 @@ Two records carry a syscall, and they are not the same kind of evidence:
   (`{"id": 59, "abi": "x64"}`; the argument type `syscall64` of examples/tracingpolicy/raw_syscalls.yaml, exported
   by pkg/grpc/tracing/tracing.go as `KprobeArgument.syscall_id`, api/v1/tetragon/tetragon.proto `SyscallId`). The
   exporter is protojson without EmitUnpopulated (pkg/encoder/encoder.go), so `id` 0 -- `read` on x64 -- is written
-  as no `id` at all. Such a record cannot be told from one that lost its `id`, so it is not read as 0 (rt34 L3): it
-  is counted per container (`Seen.no_id`), named in the plan, and an enforcing profile is refused beside it. A
-  record with no `abi` is not a recording at all.
+  as no `id` at all: a `syscall_id` with a valid `abi` and no `id` is syscall 0 of that ABI. A `syscall_id` with no
+  `abi`, or with an `id` that is not a number, names no call: it is counted per container (`Seen.no_id`), named in
+  the plan, and an enforcing profile is refused beside it.
   A policy that hooks sys_enter with no selector records every call of the pods it selects, so it is a *recording*:
   but only the operator knows that their policy has no selector, which is why a recording is taken only from the
   policies named with `--syscall-policy`.
@@ -80,7 +80,7 @@ class Seen:
     policies: dict[str, int] = field(default_factory=dict)
     #: A number past :data:`MAX_IDS` was let go.
     overflow: bool = False
-    #: Records with an `abi` and no `id`: syscall 0 as the exporter writes it, or a record that lost its number.
+    #: Records whose `syscall_id` names no call: no `abi`, or an `id` that is not a number.
     no_id: int = 0
     #: Records with no time, or one that is not an instant: they cannot be placed in any window (rt34 H2).
     untimed: int = 0
@@ -112,13 +112,14 @@ class Recorded:
                 self.dropped += 1
                 return
             seen = per[found.key] = Seen()
-        held = seen.ids.setdefault(found.abi, set())
         if found.number < 0:
             seen.no_id += 1
-        elif found.number in held or len(held) < MAX_IDS:
-            held.add(found.number)
         else:
-            seen.overflow = True
+            held = seen.ids.setdefault(found.abi, set())
+            if found.number in held or len(held) < MAX_IDS:
+                held.add(found.number)
+            else:
+                seen.overflow = True
         seen.events += 1
         if instant(found.at) is None:
             seen.untimed += 1
@@ -198,13 +199,16 @@ def of_tetragon(body: dict[str, Any], k8s: Any) -> Call | None:
     if len(ids) != 1 or not isinstance(ids[0], dict):
         return unread
     abi = ids[0].get("abi")
-    if not isinstance(abi, str) or not abi:
-        return unread
-    if "id" not in ids[0]:
-        return Call(policy, key, abi, -1, at, node)  # no `id`: counted and named, never read as syscall 0
-    number = ids[0]["id"]
-    if isinstance(number, bool) or not isinstance(number, int) or number < 0:
-        return unread
+    # proto3 JSON leaves out a field that holds its zero value unless the encoder is told to emit it
+    # (protobuf.dev/programming-guides/json: "the field will be omitted by default"; Tetragon's exporter sets only
+    # UseProtoNames, pkg/encoder/encoder.go), and `SyscallId.id` is a uint32 (api/v1/tetragon/tetragon.proto,
+    # `message SyscallId { uint32 id = 1; string abi = 2; }`). So a `syscall_id` with a valid `abi` and no `id` IS
+    # syscall 0 of that ABI -- `read` on x64, `io_setup` on arm64 -- and not a damaged record: a line cut short does
+    # not parse as JSON at all, and is counted as unread. The same rule leaves out an empty `abi`, which Tetragon
+    # never writes for a call it could name: that record, and one whose `id` is not a number, name no call.
+    number = ids[0].get("id", 0)
+    if not isinstance(abi, str) or not abi or isinstance(number, bool) or not isinstance(number, int) or number < 0:
+        return Call(policy, key, "", -1, at, node)  # counted and named (Seen.no_id), never guessed
     return Call(policy, key, abi, number, at, node)
 
 

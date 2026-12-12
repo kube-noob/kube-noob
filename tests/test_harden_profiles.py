@@ -268,6 +268,7 @@ def test_a_witnessed_recording_becomes_a_log_mode_profile() -> None:
             "first": T_START,
             "last": T_END,
             "spanSeconds": 900,
+            "beginsBeforeCollection": False,
             "canarySeenAt": AFTER,
             "distinctCalls": 5,
         }
@@ -276,18 +277,35 @@ def test_a_witnessed_recording_becomes_a_log_mode_profile() -> None:
     assert harden.validate_seccomp(got["profile"], "x64", "log") == []
 
 
-def test_a_record_with_no_id_is_not_read_as_syscall_zero() -> None:
-    """protojson leaves out a zero `id`, which cannot be told from a record that lost its number (rt34 L3)."""
-    assert syscalls.of_tetragon(_call(None), sensors._k8s).number == -1  # type: ignore[union-attr]
-    bare = _call(5)
-    bare["process_tracepoint"]["args"] = [{"syscall_id": {"id": 5}}]
-    assert syscalls.of_tetragon(bare, sensors._k8s).readable is False  # type: ignore[union-attr]
+def test_an_id_the_exporter_left_out_is_syscall_zero_and_a_record_that_names_no_call_is_counted() -> None:
+    """protojson leaves out a zero `id`, so an `abi` with no `id` is syscall 0 of that ABI. A `syscall_id` with no
+    `abi`, or a number that is not one, names no call: counted, and no enforcing profile beside it."""
+    zero = syscalls.of_tetragon(_call(None), sensors._k8s)
+    assert zero is not None and (zero.number, zero.abi, zero.readable) == (0, "x64", True)
+    assert syscalls.table()["x64"][0] == "read" and syscalls.table()["arm64"][0] == "io_setup"
     events = [*_canaries(), *_recording(), *_started(), _call(None)]
-    got = _seccomp(_plan(events, _docs(COMMANDED)))
-    assert got["recordsWithoutId"] == 1 and "read" not in got["profile"]["syscalls"][0]["names"]
-    enforced = _plan(events, _docs(COMMANDED), mode="enforce")
-    assert [s["workload"] for s in enforced["seccomp"]] == [DB]
-    assert "carry no syscall number" in _why(enforced, WEB)
+    for mode in ("log", "enforce"):
+        got = _seccomp(_plan(events, _docs(COMMANDED), mode=mode))
+        assert got["recordsWithoutId"] == 0 and "read" in got["profile"]["syscalls"][0]["names"]
+        assert "read" not in got["runcFloorAdded"]  # recorded, not lent by the floor
+
+    def nameless(syscall_id: Doc) -> Doc:
+        event = _call(5)
+        event["process_tracepoint"]["args"] = [{"syscall_id": syscall_id}]
+        return event
+
+    for syscall_id in ({"id": 5}, {}, {"abi": "x64", "id": "5"}, {"abi": "x64", "id": -1}):
+        found = syscalls.of_tetragon(nameless(syscall_id), sensors._k8s)
+        assert found is not None and found.number == -1 and found.readable, syscall_id
+        bad = [*events, nameless(syscall_id)]
+        logged = _seccomp(_plan(bad, _docs(COMMANDED)))
+        assert logged["recordsWithoutId"] == 1 and "fstat" not in logged["profile"]["syscalls"][0]["names"]
+        enforced = _plan(bad, _docs(COMMANDED), mode="enforce")
+        assert [s["workload"] for s in enforced["seccomp"]] == [DB], syscall_id
+        assert "name no syscall" in _why(enforced, WEB)
+    # Nothing but nameless records is no recording at all, in either mode.
+    only = [*_canaries(), *_recording((DB_POD,)), *[nameless({}) | {"time": t} for t in (T_START, T_END)]]
+    assert "names a syscall number and an ABI" in _why(_plan(only), WEB)
 
 
 def test_enforce_is_written_only_when_asked_and_says_so() -> None:
@@ -361,7 +379,6 @@ def test_enforce_is_refused_for_a_runtime_class_that_is_not_shown_to_be_runc() -
     ("recording", "said"),
     [
         (_recording((WEB_POD,), times=("2025-06-01T10:00:00Z", "2025-06-01T11:00:00Z")), "before the collection"),
-        (_recording((WEB_POD,), times=("2025-06-01T10:00:00Z", T_END)), "before the collection"),
         (_recording((WEB_POD,), times=(T_START, None)), "carry no time"),
         (_recording((WEB_POD,), times=(AFTER,)), "spans 0 second(s) over 5 event(s)"),
         (_recording((WEB_POD,), times=("2026-12-10T10:52:00Z", "2026-12-10T10:59:00Z")), "does not hold the canary"),
@@ -372,6 +389,31 @@ def test_a_recording_outside_the_window_is_not_evidence_about_it(recording: list
     plan = _plan([*_canaries(), *recording, *_recording((DB_POD,))])
     assert [s["workload"] for s in plan["seccomp"]] == [DB]
     assert said in _why(plan, WEB)
+
+
+def test_a_recording_that_began_before_the_collection_and_runs_past_it_is_kept() -> None:
+    """It overlaps the reviewed state: the pod is in the snapshot, and the canary and the span hold it to the window.
+    One that ended before the collection (above) is about pods nobody reviewed."""
+    events = [*_canaries(), *_recording(times=("2026-12-10T09:30:00Z", T_END)), *_started()]
+    for mode in ("log", "enforce"):
+        got = _seccomp(_plan(events, _docs(COMMANDED), mode=mode))
+        assert got["pods"][0]["beginsBeforeCollection"] is True and got["pods"][0]["spanSeconds"] == 6000
+    # Ending a minute before the collection is no overlap, however long it ran.
+    ended = _recording((WEB_POD,), times=("2026-12-10T08:00:00Z", "2026-12-10T09:59:00Z"))
+    plan = _plan([*_canaries(), *ended, *_recording((DB_POD,))])
+    assert "ends at 2026-12-10T09:59:00Z, before the collection" in _why(plan, WEB)
+
+
+def test_two_objects_of_one_name_get_no_profile_either_of_them() -> None:
+    """Which copy was reviewed, and whose pods these are, is not known: both are refused, not only the second."""
+    docs = _docs()
+    other = copy.deepcopy(docs[0])
+    other["spec"]["template"]["spec"]["containers"][0]["image"] = "example.invalid/other:2"
+    plan = _plan([*_canaries(), *_recording()], [*docs, other])
+    assert [s["workload"] for s in plan["seccomp"]] == [DB]
+    refused = {n["workload"]: n["reason"] for n in plan["notGenerated"] if n["workload"].startswith(WEB)}
+    assert set(refused) == {WEB, f"{WEB}#2"}
+    assert all("two objects of this name" in why for why in refused.values())
 
 
 def _two_replicas() -> list[Doc]:
