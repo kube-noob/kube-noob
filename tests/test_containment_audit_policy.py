@@ -18,6 +18,7 @@ import yaml
 
 from kube_noob.containment import assess, auditpolicy, profile, runtime
 from kube_noob.errors import ConfigError
+from tests.containment_as_read import as_read
 from tests.test_containment_runtime import BASE, OPENING, QUIET, T0, _dep
 
 Doc = dict[str, Any]
@@ -32,7 +33,7 @@ def _run(policy: auditpolicy.Policy | None) -> Doc:
     log = runtime.read([json.dumps(OPENING), json.dumps(QUIET)], since=T0)
     if policy is not None:
         log.blind = auditpolicy.blind(policy)
-    return assess.assess_documents(
+    return as_read(
         [_dep(), *BASE], profile.Profile(frozenset(profile.KNOWN_ASSUMPTIONS)), input_digest="d" * 64, log=log
     )
 

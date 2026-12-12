@@ -157,12 +157,14 @@ def assess_documents(
     canary: str | None = None,
     collected_at: str | None = None,
     close: Mapping[str, Container[tuple[str, str]]] | None = None,
+    accept_unproven: bool = False,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away. ``canary``: the nonce of the
     positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count. ``close``:
     workload -> the (objective, `since.path_key`) of each path a previous review proved, which `--since` compares;
-    each one this run reads closed gets an absent edge (G526). Give it with ``keep_edges``."""
+    each one this run reads closed gets an absent edge (G526). Give it with ``keep_edges``. ``accept_unproven``: also
+    say what the report would read if the unproven evidence were trusted -- beside the verdict, never as it (G531)."""
     # The one place an accepted assumption is set aside: ``withhold`` names those the input itself cannot support
     # (a namespace-scoped collection and rbac-input-complete, rt22 H3), with the reason the report states. Every edge
     # resting on one is then undetermined, as if nobody had accepted it.
@@ -340,6 +342,13 @@ def assess_documents(
         states.append("undetermined")
     # A file in --evidence no reader could read may be what would have taken a verdict away (G506).
     if evidence and evidence["reasons"]:
+        states.append("undetermined")
+    # G531: an objective that reads contained beside a source that could not show it lost nothing was passed on that
+    # source's silence. Decided last, so `ifUnprovenTrusted` is everything else the report already is.
+    unproven = completeness.rely(complete, workloads)
+    if complete is not None and unproven and accept_unproven:
+        complete["ifUnprovenTrusted"] = {"wouldRead": worst(states), "note": completeness.NOT_A_VERDICT}
+    if unproven:
         states.append("undetermined")
     state = worst(states)
     from kube_noob import __version__
@@ -776,6 +785,7 @@ def assess_text(
     canary: str | None = None,
     collected_at: str | None = None,
     close: Mapping[str, Container[tuple[str, str]]] | None = None,
+    accept_unproven: bool = False,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -798,6 +808,7 @@ def assess_text(
         canary=canary,
         collected_at=collected_at,
         close=close,
+        accept_unproven=accept_unproven,
     )
 
 
@@ -962,6 +973,21 @@ def _completeness_lines(complete: dict[str, Any] | None) -> list[str]:
         more = sum(max(0, len(s[k]) - 10) for k in ("incomplete", "proven", "notProven")) + int(s["withheld"])
         if more:
             out.append(f"    and {more} more; --format json lists the first 50 of each")
+        if s.get("state") == "unproven" and s.get("effect") == "caveat":
+            out.append("    a caveat: no objective this report passed reads this source, so it changes no verdict")
+    # G531: said in capitals, because the line above each of these reads like a caveat and is not one.
+    out += [f"  UNDETERMINED: {flat(r)}" for r in complete.get("undetermined") or []]
+    trusted = complete.get("ifUnprovenTrusted")
+    if isinstance(trusted, dict):
+        out.append(
+            f"  UNDETERMINED all the same (--accept-unproven): trusting the unproven evidence, the report would "
+            f"read '{flat(trusted.get('wouldRead'))}'; {flat(trusted.get('note'))}"
+        )
+    elif complete.get("undetermined"):
+        out.append(
+            "  give what is not proven and run again; --accept-unproven also says what the report would read if it "
+            "were trusted, and stays undetermined"
+        )
     return out
 
 

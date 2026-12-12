@@ -52,6 +52,8 @@ from kube_noob import __version__
 
 #: The rule for what leaves the report undetermined and belongs to no one workload.
 UNDETERMINED_RULE = "kube-noob/containment-undetermined"
+#: Where a gap says it came from when a source of runtime evidence an objective was passed on is unproven (G531).
+UNPROVEN_SOURCE = "evidence completeness"
 #: How many paths, reasons and report-level locations one result lists; the rest is a count beside them.
 MAX_LISTED = 50
 MAX_LOCATIONS = 100
@@ -270,6 +272,10 @@ def gaps(report: dict[str, Any]) -> list[dict[str, Any]]:
         section = report.get(key)
         if isinstance(section, dict):
             found += [(label, str(r), "") for r in section.get("reasons") or []]
+    # G531: an unproven source an objective was passed on. Never from a section that is not the shape it should be.
+    complete = report.get("evidenceCompleteness")
+    unproven = complete.get("undetermined") if isinstance(complete, dict) else None
+    found += [(UNPROVEN_SOURCE, str(r), "") for r in (unproven if isinstance(unproven, list) else [])]
     table = rows(report)
     explained = {r["workload"] for r in table if r["state"] != CONTAINED}
     for w in report.get("workloads") or []:
@@ -290,6 +296,16 @@ def gaps(report: dict[str, Any]) -> list[dict[str, Any]]:
             gap["workload"] = ref
         out.append(gap)
     return out
+
+
+def if_unproven_trusted(report: dict[str, Any]) -> tuple[str, str] | None:
+    """(what the report would read, the note saying that is not a verdict) when ``--accept-unproven`` was given and
+    an unproven source left the report undetermined (G531); else None."""
+    section = report.get("evidenceCompleteness")
+    trusted = section.get("ifUnprovenTrusted") if isinstance(section, dict) else None
+    if not isinstance(trusted, dict) or not isinstance(trusted.get("wouldRead"), str):
+        return None
+    return trusted["wouldRead"], str(trusted.get("note") or "")
 
 
 def completeness_sources(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -322,6 +338,7 @@ def not_proven(report: dict[str, Any]) -> list[tuple[str, str]]:
 
 #: A report-level reason's kind, by where the report states it.
 _GAP_KINDS = {
+    UNPROVEN_SOURCE: "evidence-unproven",
     "input": "input-not-read",
     "audit log": "evidence-not-usable",
     "sensor events": "evidence-not-usable",
@@ -573,6 +590,20 @@ def sarif(
                     "properties": {"source": source, "kind": "evidence-not-proven-complete"},
                 }
                 for source, text in not_proven(report)
+            ),
+            # G531, --accept-unproven: what the report would read, as a note that says it is not the verdict. The
+            # results above and this invocation's exitCode are the verdict.
+            *(
+                {
+                    "level": "note",
+                    "message": {
+                        "text": f"Undetermined all the same: trusting the unproven evidence, the report would read "
+                        f"'{trusted[0]}'; {trusted[1]}"[:2000]
+                    },
+                    "properties": {"kind": "if-unproven-trusted", "wouldRead": trusted[0], "verdict": "undetermined"},
+                }
+                for trusted in [if_unproven_trusted(report)]
+                if trusted is not None
             ),
         ],
         "properties": {
@@ -1033,6 +1064,9 @@ def assessment_results(
             _prop("scope", "report"),
             _prop("source", name),
             _prop("evidence-completeness", state),
+            # G531: whether an objective the report passed read this source: undetermined, a caveat, or none.
+            *([_prop("evidence-completeness-effect", str(src["effect"]))] if src.get("effect") else []),
+            *(_prop("evidence-relied-on-for", str(o)) for o in src.get("reliedOnFor") or []),
             _prop("input-digest", report.get("inputDigest") or ""),
             *(_noted("evidence-lost", "lost", x) for x in src.get("incomplete") or []),
             *(_noted("evidence-proven", "proven", x) for x in src.get("proven") or []),
@@ -1138,6 +1172,12 @@ def assessment_results(
         *(_prop("workload-verdict", f"{w.get('workload')}={w.get('verdict')}") for w in report.get("workloads") or []),
         *(_prop("control-not-determined", control_id(c)) for c in excluded),
         *(_prop("evidence-completeness", f"{src.get('source')}={src.get('state')}") for src in complete),
+        # G531, --accept-unproven: beside the verdict property, never in place of it.
+        *(
+            [_noted("if-unproven-trusted", trusted[0], trusted[1])]
+            if (trusted := if_unproven_trusted(report)) is not None
+            else []
+        ),
     ]
     result: dict[str, Any] = {
         "uuid": _uuid("containment-result", scope),

@@ -28,6 +28,7 @@ import pytest
 import yaml
 
 from kube_noob.containment import assess, profile, sensors
+from tests.containment_as_read import as_read
 from tests.test_containment_sideways import ALL, BASE, NS, _dep
 
 Doc = dict[str, Any]
@@ -60,7 +61,7 @@ def _run(events: list[Any] | None, docs: list[Doc] | None = None) -> Doc:
     if events is not None:
         read = sensors.read(json.dumps(e) if not isinstance(e, str) else e for e in events)
     given = copy.deepcopy(docs if docs is not None else [_dep(), *BASE])
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read)
+    return as_read(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read)
 
 
 def _web(report: Doc) -> Doc:
@@ -553,7 +554,7 @@ def _acl(
 
 def _pod_report(lines: list[str], docs: list[Doc] | None = None) -> Doc:
     given = copy.deepcopy(docs if docs is not None else [_exported_pod(), *BASE])
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=sensors.read(lines))
+    return as_read(given, profile.Profile(ALL), input_digest="d" * 64, sensors=sensors.read(lines))
 
 
 def _pod_web(report: Doc) -> Doc:

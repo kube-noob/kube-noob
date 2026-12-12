@@ -721,6 +721,12 @@ class ContainmentIn(_In):
         description="When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in "
         "them. Only with audit_log or canary: a canary from before it does not count.",
     )
+    accept_unproven: bool = Field(
+        False,
+        description="For an exploratory run: when evidence an objective was passed on is unproven, also return what "
+        "the report would read if it were trusted (evidenceCompleteness.ifUnprovenTrusted). The verdict stays "
+        "undetermined and exitCode stays 5; this is never a pass.",
+    )
     canary: str | None = Field(
         None,
         max_length=32,
@@ -2210,6 +2216,7 @@ class Toolkit:
             clusters=tuple(p.cloud_cluster),
             canary=p.canary,
             collected_at=p.collected_at if p.canary else None,
+            accept_unproven=p.accept_unproven,
         )
         if p.fix_platform != "kubernetes" and not p.fix:
             raise ConfigError("fix_platform says what fix writes fixes for; set fix too")

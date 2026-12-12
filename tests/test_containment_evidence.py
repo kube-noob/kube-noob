@@ -23,6 +23,7 @@ import io
 import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,8 @@ from kube_noob import cli
 from kube_noob.containment import evidence, profile
 from tests.test_containment_audit_policy import CATCH_ALL
 from tests.test_containment_cloudtrail import ISSUER, _irsa
-from tests.test_containment_runtime import EXEC, OPENING, QUIET, T0
+from tests.test_containment_evidence_completeness import _later, _snapshot
+from tests.test_containment_runtime import EXEC, OPENING, QUIET, T0, _event
 from tests.test_containment_sensors import QUIET_RULE, _falco
 from tests.test_containment_sideways import BASE, _dep
 
@@ -60,10 +62,25 @@ def _lines(*docs: Doc) -> str:
 
 
 POLICY = yaml.safe_dump({"apiVersion": "audit.k8s.io/v1", "kind": "Policy", "rules": [CATCH_ALL]})
-QUIET_LOG = _lines(OPENING, QUIET)
-EXEC_LOG = _lines(OPENING, EXEC)
+# G531: evidence that can show it lost nothing, so that "a clean directory" is one. Two events, or one alert, read
+# contained before it on what they could not have shown; `tests/test_containment_unproven_evidence.py` holds that
+# they no longer do. The log has a rhythm (an event every 10 s from before the collection to two hours after it,
+# no silence in it), and the Falco host wrote two metrics snapshots that count no drop.
+_FROM = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)
+RHYTHM = [
+    _event("get", "configmaps", "x", at=(_FROM + timedelta(seconds=10 * i)).isoformat().replace("+00:00", "Z"))
+    | {"auditID": f"rhythm-{i}"}
+    for i in range(1, 727)
+]
+HEARTBEAT = [_snapshot("falco-x7k2q"), _later("falco-x7k2q")]
+QUIET_LOG = _lines(OPENING, *RHYTHM, QUIET)
+EXEC_LOG = _lines(OPENING, *RHYTHM, EXEC)
 ALERT = _lines(_falco("Critical"))
-NOTICE = _lines(_falco("Notice", rule=QUIET_RULE))
+ONE_NOTICE = _lines(_falco("Notice", rule=QUIET_RULE))
+NOTICE = ONE_NOTICE + _lines(*HEARTBEAT)
+#: The same file with one more alert in it: other bytes, and as proven (the snapshots are not written twice, which
+#: would read as a Falco whose counters fell).
+NOTICE_CHANGED = ONE_NOTICE + NOTICE
 TRAIL = json.dumps({"Records": [_irsa()]}, indent=2)
 
 
@@ -214,7 +231,10 @@ def test_what_the_command_reads_as_something_else_is_skipped_and_a_second_name_r
     for name in ("m.yaml", "p.yaml"):
         os.link(tmp_path / name, d / name)
     os.symlink(d / "falco.json", d / "falco-again.json")
-    rc, report = _contain([*argv, "--evidence", str(d), "--audit-log", str(d / "audit.log")])
+    # G531: with the policy that wrote the log and when the input was collected, or the log is unproven and exit 5.
+    (tmp_path / "policy.yaml").write_text(POLICY)
+    proven = ["--audit-policy", str(tmp_path / "policy.yaml"), "--collected-at", T0]
+    rc, report = _contain([*argv, "--evidence", str(d), "--audit-log", str(d / "audit.log"), *proven])
     assert rc == 0, report
     ev = report["evidence"]
     assert ev["unrecognised"] == []
@@ -226,7 +246,8 @@ def test_what_the_command_reads_as_something_else_is_skipped_and_a_second_name_r
         str(d / "p.yaml"): "the profile, not evidence",
     }
     assert [f["path"] for f in ev["files"]] == [str(d / "falco-again.json")]
-    assert report["sensors"]["lines"] == 1
+    # Read once: the alert and the two metrics snapshots of the one file, not six lines.
+    assert report["sensors"]["lines"] == 3
 
 
 def test_a_manifest_directory_beside_the_evidence_is_skipped(tmp_path: Path) -> None:
@@ -363,7 +384,7 @@ def test_a_gzip_bomb_is_never_expanded_into_memory(tmp_path: Path) -> None:
     bomb = tmp_path / "bomb.gz"
     bomb.write_bytes(gzip.compress(b"\n" * (64 * 1024 * 1024)))
     falco = tmp_path / "falco.gz"
-    falco.write_bytes(gzip.compress((NOTICE * 200_000).encode()))
+    falco.write_bytes(gzip.compress((ONE_NOTICE * 200_000).encode()))
     tracemalloc.start()
     try:
         assert evidence.kind_of(bomb)[0] is None

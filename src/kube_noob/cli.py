@@ -3174,6 +3174,14 @@ def build_parser() -> argparse.ArgumentParser:
         "the log to show, and the policy leaves unwritten for anybody, makes the report undetermined",
     )
     pct.add_argument(
+        "--accept-unproven",
+        action="store_true",
+        help="for an exploratory run: when evidence an objective was passed on is unproven (a log too sparse to "
+        "have a hole found in it, a Falco host with fewer than two metrics snapshots), also say what the report "
+        "would read if that evidence were trusted. The verdict stays undetermined and the exit code stays 5; this "
+        "never yields exit 0",
+    )
+    pct.add_argument(
         "--evidence",
         action="append",
         default=[],
@@ -6274,6 +6282,8 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
         "keep_edges": exported or previous is not None,
         # The paths --since compares, which the in-pod and RBAC readers may read closed by name (G526).
         "close": since_module.compared(previous) if previous is not None else None,
+        # Said beside the verdict, never as it: the exit code is the verdict's (G531).
+        "accept_unproven": a.accept_unproven,
     }
     fixed_read: tuple[str, dict[str, Any]] | None = None
     fixed = ""

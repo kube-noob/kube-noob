@@ -1319,6 +1319,17 @@ made straight to a kubelet and what a process does inside its container are in n
 kube-noob posture contain -f k8s/ --profile containment.yaml --audit-log audit.log --collected-at 2026-12-08T10:00:00Z
 ```
 
+A log that cannot show it lost nothing does not hold `contained` up either: one too short or too sparse to have a
+hole found in it, events with no time, no `--audit-policy` to say what was written at all, a Falco host with fewer
+than two metrics snapshots. The report is then undetermined (exit 5) and names the source and what it could not
+prove. For a first look, `--accept-unproven` also says what the report would read if that evidence were trusted;
+the verdict stays undetermined and the exit code stays 5, so it is never what a pipeline passes on.
+
+```bash
+kube-noob posture contain -f k8s/ --profile containment.yaml --audit-log audit.log --audit-policy audit-policy.yaml --collected-at 2026-12-08T10:00:00Z
+kube-noob posture contain -f k8s/ --profile containment.yaml --audit-log audit.log --collected-at 2026-12-08T10:00:00Z --accept-unproven
+```
+
 A review a change-control process can keep: `--receipt FILE` writes what the review read and found (the manifests'
 digests, the profile, each evidence file's SHA-256, each workload's verdict), with no clock in it, and
 `--verify-receipt FILE` in CI fails when what is deployed is not what was reviewed, when a verdict got worse, when the

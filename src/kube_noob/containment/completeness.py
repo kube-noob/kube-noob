@@ -10,10 +10,17 @@ a reviewer needs side by side:
   under the source's own ``reasons`` too; this is the same list, never a second opinion.
 - ``proven``: each check that was made and passed, with what it covered. Nothing wider than the check.
 - ``notProven``: what no record in the file could show either way, and why -- what to give, or what to turn on.
+  Its last lines, repeated under ``neverShown``, are what no file of that source can show, whatever is given.
 
-``state`` is ``incomplete`` when anything was lost, else ``unproven`` when something could not be shown, else
-``no gap found``. It is never "complete": every source here has a way to lose events that it does not write down, and
-each says which. ``unproven`` changes no verdict -- the verdict never rested on the file -- and it is never a pass.
+``state`` is ``incomplete`` when anything was lost; else ``unproven`` when a check that a better file would have
+passed could not be made, or when no check passed at all; else ``no gap found``. It is never "complete": every source
+here has a way to lose events that it does not write down, and each says which (``neverShown``).
+
+G531: ``unproven`` used to change no verdict, on the ground that no verdict rested on the file. One did. An objective
+that reads `contained` in a report given an audit log is contained *as far as that log shows*, and a log too sparse to
+have a hole found in it shows nothing. So an unproven source that an objective the report passed reads
+(:data:`READS`, :func:`rely`) leaves the report undetermined, naming the source and the first line it could not
+prove. An unproven source no passed objective reads stays a caveat, said and changing nothing.
 """
 
 from __future__ import annotations
@@ -27,9 +34,40 @@ from kube_noob.containment.sensors import SensorLog
 MAX_LISTED = 50
 NOTE = (
     "no source is ever reported complete: 'no gap found' means each check under proven passed, and nothing wider; "
-    "what is under notProven changes no verdict and is not a pass"
+    "what is under notProven is not a pass, and an unproven source that an objective the report passed reads leaves "
+    "the report undetermined"
 )
 INCOMPLETE, UNPROVEN, NO_GAP = "incomplete", "unproven", "no gap found"
+#: Which objectives each source's reader can take away from a workload: the only assertions that source's silence can
+#: be holding up (G531). Read from the readers, and `tests/test_containment_unproven_evidence.py` holds each row to
+#: the objective ids its reader's module names:
+#:
+#: - ``audit-log``: `runtime.judge` and `runtime._touches` (an exec, attach or port-forward into a pod and a kubelet
+#:   proxy are RC-1; a token minted or used from elsewhere, an impersonation, a write to RBAC or a CSR approval are
+#:   RC-2, RC-3 and RC-5; a write to a network policy, or a workload the input does not hold, is RC-4; a write to an
+#:   admission control, a namespace or an APIService is RC-5; a write to a cloud identity kind is RC-8), and
+#:   `chains.read`, which needs the audit log and takes RC-2 away.
+#: - ``falco``: `assess._sensed` (an alert in a reviewed pod is RC-1, a network rule or a pod the input does not hold
+#:   RC-4, a credential read RC-3, a node-escape primitive or a tripwire RC-7 and RC-1) and `canary.witness` (RC-1).
+#: - ``tetragon``: the same alerts and primitives from kprobes, `processes.judge` (what ran against the image, RC-1;
+#:   a process in a pod the input does not hold, RC-4) and `sensors.namespace_drift` (RC-7).
+#: - ``hubble``: flows only, RC-4.
+#: - ``cloud-events``: `assess._clouded`, RC-8 only. RC-8 is not a required objective: a workload nothing reported it
+#:   for carries no RC-8 assertion, so there the trail is read by nothing the report passed.
+#:
+#: RC-6 is in no row: it is evidence-only and decides nothing.
+READS: dict[str, tuple[str, ...]] = {
+    "audit-log": ("RC-1", "RC-2", "RC-3", "RC-4", "RC-5", "RC-8"),
+    "falco": ("RC-1", "RC-3", "RC-4", "RC-7"),
+    "tetragon": ("RC-1", "RC-3", "RC-4", "RC-7"),
+    "hubble": ("RC-4",),
+    "cloud-events": ("RC-8",),
+}
+#: What the report says beside the state it would have had with ``--accept-unproven``: never a verdict.
+NOT_A_VERDICT = (
+    "not a verdict: what the report would read if every unproven source were trusted to have lost nothing; the "
+    "verdict is undetermined and the exit code is 5"
+)
 #: The sensors whose own records of loss are read, and what each can never show in its exported file.
 _SENSOR_BLIND = {
     "falco": "what Falco dropped before its first metrics snapshot, after its last, or before a restart reset its "
@@ -44,18 +82,26 @@ _SENSOR_BLIND = {
 }
 
 
-def _state(incomplete: list[str], not_proven: list[str]) -> str:
-    return INCOMPLETE if incomplete else UNPROVEN if not_proven else NO_GAP
+def _state(incomplete: list[str], proven: list[str], not_proven: list[str]) -> str:
+    """``not_proven``: the checks a better file would have passed, without what no file can show. A source nothing
+    was proven about found no gap because it looked for none: unproven, never "no gap found" (G531)."""
+    return INCOMPLETE if incomplete else UNPROVEN if not_proven or not proven else NO_GAP
 
 
-def _source(name: str, incomplete: list[str], proven: list[str], not_proven: list[str], **more: Any) -> dict[str, Any]:
+def _source(
+    name: str, incomplete: list[str], proven: list[str], not_proven: list[str], never: list[str], **more: Any
+) -> dict[str, Any]:
+    """``never``: what no file of this source can show, whatever is given. Listed last under ``notProven`` and again
+    under ``neverShown``; alone, and beside a check that passed, it does not make the source unproven."""
+    said = [*not_proven, *never]
     return {
         "source": name,
-        "state": _state(incomplete, not_proven),
+        "state": _state(incomplete, proven, not_proven),
         "proven": proven[:MAX_LISTED],
-        "notProven": not_proven[:MAX_LISTED],
+        "notProven": said[:MAX_LISTED],
+        "neverShown": never[:MAX_LISTED],
         "incomplete": incomplete[:MAX_LISTED],
-        "withheld": sum(max(0, len(x) - MAX_LISTED) for x in (incomplete, proven, not_proven)),
+        "withheld": sum(max(0, len(x) - MAX_LISTED) for x in (incomplete, proven, said)),
         **more,
     }
 
@@ -151,20 +197,19 @@ def audit(log: runtime.Log) -> dict[str, Any]:
             "namespace, at Metadata or above and at a stage this reader keeps"
         )
     proven += log.policy_notes
-    not_proven.append(
+    never = [
         "that one file holds one API server's log: several servers' events merged into one file cannot be told "
-        "apart, and a server that stopped writing is hidden by the others (give each server's files as they are)"
-    )
-    not_proven.append(
+        "apart, and a server that stopped writing is hidden by the others (give each server's files as they are)",
         "that the API server's audit backend dropped nothing: a batching or webhook backend that overflows drops "
-        "events, counts them in the API server's metrics, and writes nothing about it in the log"
-    )
+        "events, counts them in the API server's metrics, and writes nothing about it in the log",
+    ]
     thresholds = [f["silenceThresholdSeconds"] for f in files if f["silenceThresholdSeconds"] is not None]
     return _source(
         "audit-log",
         incomplete,
         proven,
         not_proven,
+        never,
         events=log.dated,
         undated=log.undated,
         **{
@@ -293,14 +338,13 @@ def sensors(log: SensorLog, witness: dict[str, Any] | None) -> list[dict[str, An
                 "was dropped or Falco was not told to write one (syscall_event_drops.actions: alert, or "
                 "metrics.enabled with metrics.output_rule; or run `posture tripwires --canary`)"
             )
-        if _SENSOR_BLIND[sensor]:
-            not_proven.append(_SENSOR_BLIND[sensor])
         out.append(
             _source(
                 sensor,
                 incomplete,
                 proven,
                 not_proven,
+                [_SENSOR_BLIND[sensor]],
                 nodes=sorted(n for n in nodes if n)[:MAX_LISTED],
                 dropped=dropped[:MAX_LISTED],
                 droppedEvents=sum(d["events"] for d in dropped),
@@ -328,6 +372,7 @@ def cloud(log: CloudLog, reasons: list[str]) -> dict[str, Any]:
     return _source(
         "cloud-events",
         list(reasons),
+        [],
         [],
         [
             "that the trail delivered every record: CloudTrail's digest files, which say which log files a period "
@@ -380,3 +425,42 @@ def section(
         "sources": sources,
         "note": NOTE,
     }
+
+
+def rely(section: dict[str, Any] | None, workloads: list[dict[str, Any]]) -> list[str]:
+    """Which sources the report's passed objectives read, written onto each source, and one reason per unproven
+    source among them: each leaves the report undetermined (G531).
+
+    An assertion is one objective of one workload that the report states as ``contained``. A source is relied on by
+    the assertions on the objectives its reader can take away (:data:`READS`): had the source shown an event, that
+    objective would not read ``contained``, so its silence is what the pass rests on. An objective that is already
+    open, or that nothing reported, rests on no source. No reader here offers a second, independent source for one
+    assertion, so one source's proven state never stands in for another's.
+    """
+    if section is None:
+        return []
+    passed: dict[str, int] = {}
+    for w in workloads:
+        for oid, state in w["objectives"].items():
+            if state == "contained":
+                passed[oid] = passed.get(oid, 0) + 1
+    reasons: list[str] = []
+    for src in section["sources"]:
+        reads = READS.get(str(src["source"]), ())
+        relied = [o for o in reads if o in passed]
+        src["reads"] = list(reads)
+        src["reliedOnFor"] = relied
+        if src["state"] == INCOMPLETE:
+            src["effect"] = "undetermined"
+        elif src["state"] == UNPROVEN and relied:
+            src["effect"] = "undetermined"
+            first = next(iter(src["notProven"]), "nothing about it was proven")
+            most = max(passed[o] for o in relied)
+            reasons.append(
+                f"{src['source']} is unproven and {', '.join(relied)} read contained for {most:,} workload(s) on what "
+                f"it did not show; not proven: {first}"
+            )
+        else:
+            src["effect"] = "caveat" if src["state"] == UNPROVEN else "none"
+    section["undetermined"] = reasons
+    return reasons

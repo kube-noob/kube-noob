@@ -22,6 +22,7 @@ import json
 from typing import Any
 
 from kube_noob.containment import assess, profile, runtime
+from tests.containment_as_read import as_read
 from tests.test_containment_sideways import ALL, BASE, NS, _dep
 
 Doc = dict[str, Any]
@@ -112,7 +113,7 @@ def _run(events: list[Doc], docs: list[Doc] | None = None) -> Doc:
     text = "\n".join(json.dumps(e) for e in [OPENING, *events, CLOSING])
     log = runtime.read(text.splitlines(), since=T0)
     given = copy.deepcopy(docs if docs is not None else _docs())
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, log=log)
+    return as_read(given, profile.Profile(ALL), input_digest="d" * 64, log=log)
 
 
 def _web(report: Doc) -> Doc:

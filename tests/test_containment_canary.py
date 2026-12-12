@@ -22,6 +22,7 @@ import yaml
 
 from kube_noob.containment import assess, canary, html, profile, runtime, sensors, tripwires
 from kube_noob.errors import ConfigError
+from tests.containment_as_read import as_read
 from tests.test_containment_sideways import ALL, BASE, NS, _dep
 
 Doc = dict[str, Any]
@@ -94,7 +95,7 @@ def _run(
     read = sensors.read(json.dumps(e) for e in events)
     given = copy.deepcopy(docs if docs is not None else DOCS)
     log = runtime.read([json.dumps(e) for e in audit], since=since) if audit is not None else None
-    return assess.assess_documents(
+    return as_read(
         given,
         profile.Profile(ALL),
         input_digest="d" * 64,
@@ -611,10 +612,14 @@ def test_every_renderer_says_the_coverage_was_not_witnessed_without_canary(
 
     argv = [*_files(tmp_path, []), "--sensor-events", str(tmp_path / "falco.json")]
     (tmp_path / "falco.json").write_text(json.dumps({"process_exit": {}, "node_name": "n1", "time": AFTER}) + "\n")
-    assert main(argv) == 0
+    # G531 inverted this from exit 0: a Tetragon file with no canary seen has passed no check, and the workloads'
+    # RC-1 read contained on what it did not show. "Not witnessed" was printed beside a pass; now it is the reason
+    # there is none (tests/test_containment_unproven_evidence.py).
+    assert main(argv) == 5
     text = capsys.readouterr().out
     assert "sensor coverage: not witnessed: run posture tripwires --canary" in text
-    assert main(["--format", "json", *argv]) == 0
+    assert "UNDETERMINED: tetragon is unproven and RC-1, RC-3, RC-4, RC-7 read contained" in text
+    assert main(["--format", "json", *argv]) == 5
     report = json.loads(capsys.readouterr().out)
     assert "not witnessed: run posture tripwires --canary" in html.render_html(report)
 

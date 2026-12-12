@@ -268,8 +268,9 @@ A quiet file is not a quiet cluster when what wrote the file was dropping. Each 
 evidence carries `evidenceCompleteness`: per source, what the source itself shows was **lost** (each a reason the
 report is undetermined), which checks were made and **proven**, and what no record in the file could have shown
 either way, **not proven**. A source's state is `incomplete`, `unproven` or `no gap found`, and never "complete":
-every source has a way to lose events that it does not write down, and the section says which. `unproven` changes
-no verdict, because no verdict rested on the file, and it is not a pass.
+every source has a way to lose events that it does not write down, and the section says which (`neverShown`, the
+last column below). `unproven` means a check a better file would have passed could not be made, or that no check
+passed at all; `no gap found` means every check that could be made was, and passed.
 
 | Source | Lost: the report is undetermined | Proven when | Never shown by the file |
 |---|---|---|---|
@@ -291,6 +292,58 @@ holes are reported as not proven -- never found, and never ruled out. So the lon
 300 seconds. `omitManagedFields` in the policy is noted and costs nothing: it removes `metadata.managedFields`
 from request and response bodies, and no check reads a body, which is also why `Metadata` is level enough for
 every request the verdict relies on.
+
+#### An unproven source does not hold `contained` up (G531)
+
+An objective that reads `contained` in a report given an audit log is contained as far as that log shows. So an
+`unproven` source leaves the report **undetermined, exit 5**, when an objective the report passed reads it, and the
+reason names the source and the first thing it could not prove:
+
+```text
+  UNDETERMINED: audit-log is unproven and RC-1, RC-2, RC-3, RC-4, RC-5 read contained for 1 workload(s) on what
+  it did not show; not proven: that the log has no hole: 2 dated event(s) are too few to tell a silence from a
+  quiet cluster (a rhythm is read from 100 or more)
+```
+
+"Reads" is decided per objective, not per file given. Each source's reader can take these objectives away from a
+workload, and no others; an assertion is one objective of one workload that the report states as `contained`:
+
+| Source | In the report | Objectives its reader can take away |
+|---|---|---|
+| audit log | `audit-log` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8 |
+| Falco | `falco` | RC-1, RC-3, RC-4, RC-7 |
+| Tetragon | `tetragon` | RC-1, RC-3, RC-4, RC-7 |
+| Hubble | `hubble` | RC-4 |
+| CloudTrail | `cloud-events` | RC-8 |
+
+Not every line under "never shown" above is a limit of the source. Events with no time, a file with no rhythm, a
+log that ends at `--collected-at`, no `--audit-policy`, and a Falco host with one metrics snapshot or none are
+checks a better file passes: each makes the source `unproven`. What the audit backend dropped, which server wrote
+what in a merged file, and what a sensor lost before its first record are in no file of that kind; they are
+listed under `neverShown` and, beside a check that passed, leave the source at `no gap found`.
+
+A source none of whose objectives the report passed for any workload is a **caveat**: it is still listed as
+`unproven`, and it changes nothing. CloudTrail is the usual one -- `RC-8` is not a required objective, and a
+workload nothing reported it for carries no `RC-8` assertion for the trail to hold up -- and so is Hubble beside
+workloads whose `RC-4` is already open. Each source in the section carries `reads`, `reliedOnFor` (the objectives
+of that row that some workload passed) and `effect` (`undetermined`, `caveat` or `none`). One source's proof does
+not stand in for another's: Falco proven and Tetragon not, both reading `RC-1`, is undetermined, because no reader
+offers one as a second source for the other's assertion. A path out that is proven is still exit 1.
+
+What makes each source `no gap found`: for the audit log, a file with a rhythm and no hole, `--collected-at`
+inside it, and `--audit-policy`; for Falco, two metrics snapshots per host counting no drop, or a canary seen
+there; for Tetragon, a canary seen (`posture tripwires --canary`). Hubble and CloudTrail have no check a file can
+pass, so they are always `unproven`: with Hubble flows given, a report whose `RC-4` reads `contained` is exit 5.
+
+`--accept-unproven` is for an exploratory run. The verdict stays undetermined and the exit code stays 5; beside
+them the report says what it would read if the unproven evidence were trusted
+(`evidenceCompleteness.ifUnprovenTrusted.wouldRead`), labelled as not a verdict. It never yields exit 0, and it
+trusts nothing else away: an unreadable file is still unreadable. The same is in every renderer: the text report
+(`UNDETERMINED all the same (--accept-unproven): ...`), JSON and YAML, the HTML page, SARIF (the unproven source
+is a `kind: fail`, `level: error` result under `kube-noob/containment-undetermined`; what the report would read is
+a `note` notification, never a result), OSCAL (a gap observation, `evidence-completeness-effect` and
+`evidence-relied-on-for` on the source's observation, and an `if-unproven-trusted` property on the result) and
+the `containment_assess` tool (`accept_unproven`).
 
 What a sensor says it dropped on a node leaves `RC-1` undetermined for every reviewed workload that runs on that
 node, or that the input places on no node, with the count; the report as a whole is undetermined too, since a pod

@@ -857,6 +857,27 @@ def _completeness(complete: object) -> tuple[str, bool]:
             body += f"<h4>Not proven either way</h4><ul>{_list(src['notProven'], 600)}</ul>"
         more = _more(src.get("withheld"), " entries")
         body += f"<ul>{more}</ul>" if more else ""
+        if src.get("state") == "unproven" and src.get("effect") == "caveat":
+            body += "<p>A caveat: no objective this report passed reads this source, so it changes no verdict.</p>"
+    # G531: an unproven source an objective was passed on, and what --accept-unproven adds beside the verdict.
+    unproven = complete.get("undetermined")
+    if unproven is not None and not isinstance(unproven, list):
+        ok = False
+        body += '<p class="unreadable">Part of this section is unreadable; read the JSON report.</p>'
+    elif unproven:
+        body += (
+            '<div class="blind"><h3>Unproven, and an objective was passed on it: the report is undetermined</h3>'
+            f"<ul>{_list(unproven, 900)}</ul></div>"
+        )
+    trusted = complete.get("ifUnprovenTrusted")
+    if trusted is not None and not isinstance(trusted, dict):
+        ok = False
+        body += '<p class="unreadable">Part of this section is unreadable; read the JSON report.</p>'
+    elif trusted:
+        body += (
+            "<p><b>Undetermined all the same.</b> Trusting the unproven evidence, the report would read "
+            f"<b>{_t(trusted.get('wouldRead'), 30)}</b>: {_t(trusted.get('note'), 300)}.</p>"
+        )
     return f'{head}{body}<p class="caveat">{_t(complete.get("note"), 400)}.</p></section>', ok
 
 
