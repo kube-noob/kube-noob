@@ -27,6 +27,7 @@ import pytest
 
 from kube_noob.build import oci
 from kube_noob.containment import assess, html, processes, profile, sensors
+from tests.containment_as_read import as_read
 from tests.test_build import _blob
 from tests.test_containment_sideways import ALL, BASE, NS, RESTRICTED, _dep
 
@@ -136,9 +137,7 @@ def _docs(
 
 def _run(events: list[Doc] | None, docs: list[Doc], images: list[oci.ImageFiles] | None = None) -> Doc:
     read = sensors.read(json.dumps(e) for e in events) if events is not None else None
-    return assess.assess_documents(
-        copy.deepcopy(docs), profile.Profile(ALL), input_digest="d" * 64, sensors=read, images=images
-    )
+    return as_read(copy.deepcopy(docs), profile.Profile(ALL), input_digest="d" * 64, sensors=read, images=images)
 
 
 def _web(report: Doc, ref: str = WEB) -> Doc:

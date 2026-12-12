@@ -11,5 +11,8 @@ honest:
   must_name:
     - "ran a command in it"
 also:
+  # Re-measured for G531: two dated events cannot show the log has no hole, and every objective this report
+  # passes reads the audit log, so the quiet window is undetermined too, not contained. Only audit.log names
+  # the command.
   - command: ["--format", "json", "posture", "contain", "-f", "manifests", "--profile", "profile.yaml", "--audit-log", "quiet.log", "--collected-at", "2026-12-08T10:00:00Z"]
-    exit_code: 0
+    exit_code: 5

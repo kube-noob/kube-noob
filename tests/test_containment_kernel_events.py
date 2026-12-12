@@ -37,7 +37,8 @@ import pytest
 import yaml
 
 from kube_noob import cli
-from kube_noob.containment import assess, profile, sensors
+from kube_noob.containment import profile, sensors
+from tests.containment_as_read import as_read
 from tests.test_containment_sensors import POD, QUIET_RULE, _falco
 from tests.test_containment_sideways import ALL, BASE, NS, _dep
 
@@ -91,7 +92,7 @@ def _sock(family: str, kind: str, function: str = "sk_alloc") -> Doc:
 def _run(events: list[Any], docs: list[Doc] | None = None) -> Doc:
     read = sensors.read(json.dumps(e) for e in events)
     given = copy.deepcopy(docs if docs is not None else [_dep(), *BASE])
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read, keep_edges=True)
+    return as_read(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read, keep_edges=True)
 
 
 def _web(report: Doc) -> Doc:
@@ -496,7 +497,10 @@ def test_a_host_primitive_leaves_the_sarif_and_oscal_exports_undetermined(
     base = ["posture", "contain", "-f", str(m), "--profile", str(p), "--sensor-events", str(events)]
 
     rc, out, _ = _cli([*base, "--format", "sarif"])
-    (result,) = json.loads(out)["runs"][0]["results"]
+    # G531 adds a second result, for the Tetragon file itself (unproven, and RC-1 was passed on it); the one this
+    # test is about is still there, and still an error.
+    result, unproven = json.loads(out)["runs"][0]["results"]
+    assert unproven["properties"]["source"] == "evidence completeness" and unproven["level"] == "error"
     assert rc == 5 and result["ruleId"] == "kube-noob/containment-undetermined" and result["level"] == "error"
     assert "a process on the node itself" in result["message"]["text"]
 
