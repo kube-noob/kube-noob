@@ -38,11 +38,13 @@ from kube_noob.containment.model import KNOWN_OBJECTIVES
 from tests.test_containment_cloudtrail import ISSUER, _irsa
 from tests.test_containment_evidence_completeness import (
     POLICY,
+    SENSED_AT,
     WEB,
     _audit,
     _cli,
     _dense,
     _later,
+    _pod,
     _sensed,
     _snapshot,
     _source,
@@ -169,7 +171,7 @@ def test_a_hubble_flow_that_left_the_pod_still_takes_the_verdict_away() -> None:
 
 def test_only_a_source_with_a_check_a_file_can_fail_is_ever_unproven() -> None:
     assert set(completeness.FAILABLE_CHECKS) == set(completeness.READS)
-    assert {k for k, v in completeness.FAILABLE_CHECKS.items() if not v} == {"hubble", "cloud-events"}
+    assert {k for k, v in completeness.FAILABLE_CHECKS.items() if not v} == {"hubble", "gke", "ovn", "cloud-events"}
     # Tetragon has one (a canary seen), and passed none here: unproven, exit 5 -- not a caveat.
     report = _sensed([EXEC])
     src = _source(report, "tetragon")
@@ -215,10 +217,12 @@ def test_a_source_nothing_was_proven_about_found_no_gap_because_it_looked_for_no
     """Tetragon's file can show a loss and never that there was none: with no canary seen, no check passed at all."""
     report = _sensed([EXEC])
     src = _source(report, "tetragon")
-    assert src["proven"] == [] and src["state"] == "unproven" and src["notProven"] == src["neverShown"]
+    assert src["proven"] == [] and src["state"] == "unproven" and src["failedChecks"] == 1
     assert report["verdict"] == "undetermined"
     (why,) = _section(report)["undetermined"]
-    assert "tetragon is unproven" in why and "tetragon_observer_ringbuf_events_lost_total" in why
+    # The reason names the check it failed, never the line no file could have bettered (rt37 L1).
+    assert "tetragon is unproven" in why and "that tetragon on n1 saw what ran there: no canary was seen there" in why
+    assert "tetragon_observer_ringbuf_events_lost_total" not in why
 
 
 def test_one_sources_proof_does_not_stand_in_for_anothers() -> None:
@@ -279,6 +283,7 @@ def test_the_table_has_a_row_for_every_source_the_section_can_name() -> None:
 def test_the_document_carries_the_same_table() -> None:
     doc = (ROOT / "docs" / "runtime-security.md").read_text(encoding="utf-8")
     names = {"audit-log": "audit log", "falco": "Falco", "tetragon": "Tetragon", "hubble": "Hubble"}
+    names |= {"gke": "GKE Dataplane V2", "ovn": "OVN-Kubernetes"}
     for source, reads in completeness.READS.items():
         shown = names.get(source, "CloudTrail")
         (row,) = re.findall(rf"^\| {shown} \| `{source}` \| ([^|]+) \|", doc, flags=re.M)
@@ -377,7 +382,8 @@ def test_the_text_report_says_undetermined_before_what_it_would_read(run: list[s
     assert code == 5 and out.startswith("containment: undetermined (exit 5)")
     (line,) = [x for x in out.splitlines() if "--accept-unproven" in x]
     assert line.startswith("  UNDETERMINED all the same (--accept-unproven): trusting the unproven evidence, ")
-    assert "the report would read 'contained'; not a verdict" in line and "the exit code is 5" in line
+    assert "the report would read 'contained'; not a verdict" in line
+    assert line.endswith("the verdict is undetermined and the assessment's exit code is 5")
 
 
 def test_the_json_and_yaml_reports_carry_the_reason_and_what_it_would_read(run: list[str]) -> None:
@@ -531,3 +537,328 @@ def test_the_receipt_records_accept_unproven_with_the_other_flags(run: list[str]
     plain = tmp_path / "plain.json"
     _cli([*run, "--receipt", str(plain)])
     assert json.loads(plain.read_text(encoding="utf-8"))["payload"]["settings"]["acceptUnproven"] is False
+
+
+# --- rt37: a proof that proved nothing ------------------------------------------------------------------------------
+#
+# The negative controls are the ones above and in tests/test_containment_evidence_completeness.py: two different
+# snapshots that span the collection, over which the event count rose, still read contained; so does the dense log.
+
+EARLY = "2026-12-08T10:30:00.000000000Z"
+
+
+def _falco_state(events: list[Doc], docs: list[Doc] | None = None, since: str | None = SENSED_AT) -> tuple[Doc, Doc]:
+    report = _sensed(events, docs, since)
+    return report, _source(report, "falco")
+
+
+def test_the_negative_control_two_snapshots_that_span_the_collection_and_count_more_events_are_proof() -> None:
+    report, src = _falco_state([_snapshot(), _later()])
+    assert report["exitCode"] == 0 and src["state"] == "no gap found" and src["notProven"] == src["neverShown"]
+    (said,) = src["proven"]
+    assert "(2 metrics snapshots, no restart between them), from before the input was collected" in said
+    # Out of order in the file is the same evidence: they are read by their times.
+    assert _falco_state([_later(), _snapshot()])[1]["state"] == "no gap found"
+
+
+@pytest.mark.parametrize(
+    ("events", "why"),
+    [
+        ([_snapshot(), _snapshot()], "1 dated metrics snapshot(s) (1 line(s) repeat a snapshot already read"),
+        ([_snapshot(), _snapshot(**{"scap.n_evts": 191234})], "two at different times are needed"),
+        ([_snapshot(), _later(**{"scap.n_evts": 91234})], "scap.n_evts does not rise from its first snapshot"),
+        (
+            [_snapshot(), _snapshot() | {"time": "2026-12-08T11:00:00.000000001Z"}],
+            "two at different times are needed",
+        ),
+        ([_snapshot() | {"time": "yesterday"}, _later() | {"time": "later"}], "carry no time that can be read"),
+        ([_snapshot(), _later() | {"time": "t"}], "carry no time that can be read"),
+    ],
+    ids=["the-same-line-twice", "one-moment", "no-more-events", "a-nanosecond-apart", "no-times", "one-time"],
+)
+def test_snapshots_that_are_one_moment_or_in_no_order_prove_no_drop(events: list[Doc], why: str) -> None:
+    """rt37 H1: each of these read "no gap found" and exited 0."""
+    report, src = _falco_state(events)
+    assert src["proven"] == [] and src["state"] == "unproven", src
+    assert any(why in n for n in src["notProven"]), src["notProven"]
+    assert report["verdict"] == "undetermined" and report["exitCode"] == 5
+
+
+def test_one_falco_file_given_twice_is_one_file(run: list[str], tmp_path: Path) -> None:
+    """rt37 H1 at the command: the file under two flags, and two copies of it in --evidence."""
+    one = tmp_path / "falco.json"
+    one.write_text(json.dumps(_snapshot()) + "\n", encoding="utf-8")
+    base = [*run[:8], "--collected-at", SENSED_AT]
+    code, out, _ = _cli([*base, "--sensor-events", str(one), "--sensor-events", str(one)])
+    assert code == 5 and "UNDETERMINED: falco is unproven" in out and "repeat a snapshot already read" in out
+    copies = tmp_path / "evidence"
+    copies.mkdir()
+    for name in ("a.json", "b.json"):
+        (copies / name).write_text(one.read_text(encoding="utf-8"), encoding="utf-8")
+    code, out, _ = _cli([*base, "--evidence", str(copies)])
+    assert code == 5 and "UNDETERMINED: falco is unproven" in out
+    # The negative control, through the same flags: two different snapshots in two files.
+    two = tmp_path / "later.json"
+    two.write_text(json.dumps(_later()) + "\n", encoding="utf-8")
+    code, out, _ = _cli([*base, "--sensor-events", str(one), "--sensor-events", str(two)])
+    assert code == 0 and "falco: no gap found" in out
+
+
+def test_falco_proves_nothing_since_a_collection_its_snapshots_do_not_span() -> None:
+    """rt37 M3: two snapshots from 2020 proved no drop for a review collected in 2026."""
+    old = [_snapshot() | {"time": "2020-01-01T00:00:00Z"}, _later() | {"time": "2020-01-01T01:00:00Z"}]
+    report, src = _falco_state(old)
+    assert report["exitCode"] == 5 and src["state"] == "unproven"
+    assert any("the input was collected at 2026-12-08T11:00:00+00:00, outside them" in n for n in src["notProven"])
+    # Collected before the first snapshot: what was dropped between is in no snapshot.
+    assert _falco_state([_snapshot(), _later()], since="2026-12-08T10:00:00Z")[1]["state"] == "unproven"
+    # And with no time given at all, nothing says the snapshots are of the review.
+    report, src = _falco_state([_snapshot(), _later()], since=None)
+    assert report["exitCode"] == 5 and any("no --collected-at says when" in n for n in src["notProven"])
+
+
+def test_a_node_a_reviewed_pod_runs_on_with_no_heartbeat_is_not_proven() -> None:
+    """rt37 M3: Falco proven on n1 read "no gap found" for a review whose pod runs on n2."""
+    docs = [_dep(), *BASE, _pod("n2")]
+    report, src = _falco_state([_snapshot(), _later()], docs)
+    assert report["exitCode"] == 5 and src["state"] == "unproven"
+    assert any(n.startswith("that falco on n2 dropped nothing: the file holds no drop event") for n in src["notProven"])
+    assert "that falco on n2 dropped nothing" in _section(report)["undetermined"][0]
+    # The negative control: the pod on the node the snapshots are from.
+    report, src = _falco_state([_snapshot(), _later()], [_dep(), *BASE, _pod("n1")])
+    assert report["exitCode"] == 0 and src["state"] == "no gap found"
+
+
+def test_a_heartbeat_that_names_no_host_is_never_a_hosts_proof() -> None:
+    """rt37 L4: two Falcos that name no host were one host with two snapshots."""
+    first, second = _snapshot(""), _later("")
+    for snap in (first, second):
+        del snap["output_fields"]["evt.hostname"]
+    report, src = _falco_state([first, second])
+    assert src["proven"] == [] and report["exitCode"] == 5
+    assert any("name no host" in n and "cannot be told apart" in n for n in src["notProven"])
+
+
+CANARY_DOCS_AT = "2026-12-10T10:00:00Z"
+
+
+def _canaried(events: list[Doc]) -> Doc:
+    from tests.test_containment_canary import DOCS, NONCE
+
+    read = sensors.read(json.dumps(e) for e in events)
+    return assess.assess_documents(
+        copy.deepcopy(DOCS),
+        profile.Profile(ALL),
+        input_digest="d" * 64,
+        sensors=read,
+        canary=NONCE,
+        collected_at=CANARY_DOCS_AT,
+    )
+
+
+def test_the_negative_control_a_tetragon_canary_on_every_node_is_no_gap_found() -> None:
+    from tests.test_containment_canary import DB_POD, WEB_POD, _tetragon_canary
+
+    report = _canaried([_tetragon_canary(WEB_POD), _tetragon_canary(DB_POD)])
+    assert _source(report, "tetragon")["state"] == "no gap found" and report["exitCode"] == 0
+
+
+def test_one_tetragon_canary_does_not_cover_the_node_it_was_not_seen_on() -> None:
+    """rt37 H2: one canary seen anywhere read "no gap found" for every node the file named."""
+    from tests.test_containment_canary import DB_POD, WEB_POD, _tetragon_canary
+
+    elsewhere = {"process_exec": {"process": {"binary": "/bin/ls"}}, "node_name": "n3", "time": "t"}
+    report = _canaried([_tetragon_canary(WEB_POD), _tetragon_canary(DB_POD), elsewhere])
+    src = _source(report, "tetragon")
+    assert src["state"] == "unproven" and report["exitCode"] == 5
+    assert any(
+        n.startswith("that tetragon on n3 saw what ran there: no canary was seen there") for n in src["notProven"]
+    )
+
+
+def test_a_falco_canary_never_covers_a_tetragon_node() -> None:
+    """rt37 H2: Falco's canaries on n1 and n2, Tetragon's on n1 only, and Tetragon records from n2."""
+    from tests.test_containment_canary import DB_POD, WEB_POD, _falco_canary, _tetragon_canary
+
+    on_n2 = {"process_exec": {"process": {"binary": "/bin/ls"}}, "node_name": "n2", "time": "t"}
+    report = _canaried([_falco_canary(WEB_POD), _falco_canary(DB_POD), _tetragon_canary(WEB_POD), on_n2])
+    assert _source(report, "falco")["state"] == "no gap found"
+    src = _source(report, "tetragon")
+    assert src["canaryNodes"] == ["n1"] and src["state"] == "unproven"
+    assert any("that tetragon on n2 saw what ran there" in n for n in src["notProven"])
+    assert report["exitCode"] == 5 and _section(report)["undetermined"][0].startswith("tetragon is unproven")
+    # Without Tetragon's records from n2 it is still asked about n2: a reviewed pod runs there (rt37 M3).
+    report = _canaried([_falco_canary(WEB_POD), _falco_canary(DB_POD), _tetragon_canary(WEB_POD)])
+    assert _source(report, "tetragon")["state"] == "unproven" and report["exitCode"] == 5
+
+
+def _at(second: float, i: int) -> Doc:
+    from datetime import UTC, datetime, timedelta
+
+    when = datetime(2026, 12, 8, 9, 59, 50, tzinfo=UTC) + timedelta(seconds=second)
+    return _event("get", "configmaps", "x", at=when.isoformat().replace("+00:00", "Z")) | {"auditID": f"i{i}"}
+
+
+def test_a_log_of_three_instants_repeated_has_no_rhythm() -> None:
+    """rt37 H3: 120 lines at three times had a median interval of zero, fell to the 30 s floor, and proved no hole."""
+    events = [_at(20 * (i % 3), i) for i in range(120)]
+    report = _audit(events, policy=POLICY)
+    src = _source(report, "audit-log")
+    assert src["files"][0]["medianIntervalSeconds"] is None and src["silenceThresholdSeconds"] is None
+    assert not any("no silence longer" in p for p in src["proven"])
+    assert any("120 dated event(s) at 3 different time(s) are too few" in n for n in src["notProven"])
+    assert report["verdict"] == "undetermined" and report["exitCode"] == 5
+
+
+def test_the_negative_control_a_dense_log_written_at_every_stage_still_has_its_rhythm() -> None:
+    """A real log writes RequestReceived and ResponseComplete for one request at one time: twice the lines, the
+    same instants, and the same rhythm."""
+    events = []
+    for e in _dense():
+        events += [e | {"stage": "RequestReceived"}, e]
+    report = _audit(events, policy=POLICY)
+    src = _source(report, "audit-log")
+    assert report["verdict"] == "contained" and src["state"] == "no gap found"
+    assert src["files"][0]["medianIntervalSeconds"] == 2.0 and src["silenceThresholdSeconds"] == 40.0
+    assert runtime.Span(times=runtime.array("d", [1.0] * 500)).median is None  # never zero: one instant is none
+
+
+def test_an_empty_file_beside_a_full_log_is_a_reason(run: list[str], tmp_path: Path) -> None:
+    """rt37 L3."""
+    dense = str(Path(run[-1]).with_name("dense.log"))
+    empty = tmp_path / "rotated.log"
+    empty.write_text("", encoding="utf-8")
+    code, out, _ = _cli([*run[:-1], dense, "--audit-log", str(empty)])
+    assert code == 5 and f"the log file {empty} is empty: an empty file is not a log in which nothing happened" in out
+    code, out, _ = _cli([*run[:-1], dense])  # the negative control
+    assert code == 0 and "is empty" not in out
+
+
+# --- rt37 M2: flow logs with no source, and a file with nothing in it ----------------------------------------------
+
+
+@pytest.mark.parametrize("form", ["text", "json", "yaml", "sarif", "html", "oscal"])
+@pytest.mark.parametrize("source", ["gke", "ovn"])
+def test_gke_and_ovn_flow_logs_are_named_sources_and_caveats_in_every_renderer(
+    run: list[str], tmp_path: Path, source: str, form: str
+) -> None:
+    from tests.test_containment_sensors import _acl, _gke_record
+
+    line = (
+        json.dumps(_gke_record({"instance": "34.120.0.10"}, disposition="deny"))
+        if source == "gke"
+        else _acl("34.120.0.10", verdict="drop")
+    )
+    flows = tmp_path / "flows.log"
+    flows.write_text(line + "\n", encoding="utf-8")
+    dense = str(Path(run[-1]).with_name("dense.log"))
+    flags = ["--oscal", "--format", "json"] if form == "oscal" else ["--format", form]
+    code, out, _ = _cli([*run[:-1], dense, "--sensor-events", str(flows), *flags])
+    assert code == 0 and "negative evidence only" in out and "unprovable" in out
+    if form == "json":
+        section = json.loads(out)["evidenceCompleteness"]
+        (src,) = [s for s in section["sources"] if s["source"] == source]
+        assert src["state"] == "unprovable" and src["reads"] == ["RC-4"] and src["effect"] == "caveat"
+        assert section["state"] == "unprovable"
+    if form == "text":
+        assert f"  {source}: unprovable (0 lost, 0 proven, 1 not proven)" in out
+
+
+def test_an_empty_sensor_file_is_a_reason_and_never_unproven_at_exit_0(run: list[str], tmp_path: Path) -> None:
+    empty = tmp_path / "falco.json"
+    empty.write_text("\n", encoding="utf-8")
+    dense = str(Path(run[-1]).with_name("dense.log"))
+    code, out, _ = _cli([*run[:-1], dense, "--sensor-events", str(empty)])
+    assert code == 5
+    assert f"the sensor file {empty} holds no record: an empty file is not a sensor that saw nothing" in out
+    # Beside a file that holds something, the empty one is still named.
+    full = tmp_path / "later.json"
+    full.write_text(json.dumps(DROPPED) + "\n", encoding="utf-8")
+    code, out, _ = _cli([*run[:-1], dense, "--sensor-events", str(full), "--sensor-events", str(empty)])
+    assert code == 5 and f"the sensor file {empty} holds no record" in out
+
+
+def test_evidence_with_no_source_to_name_is_never_unproven_at_exit_0() -> None:
+    """Whatever a reader makes of a file, a section that names no source says so as a reason."""
+    section: Doc = {"state": "unproven", "sources": [], "note": ""}
+    assert completeness.rely(section, [{"objectives": {"RC-1": "contained"}}]) == section["undetermined"] != []
+    report = _sensed([])
+    assert report["evidenceCompleteness"]["sources"] == [] and report["exitCode"] == 5
+
+
+# --- rt37 M1: the note beside a verdict that is not undetermined ---------------------------------------------------
+
+
+@pytest.mark.parametrize("form", ["text", "json", "yaml", "sarif", "html", "oscal"])
+def test_beside_a_proven_path_out_the_note_names_the_verdict_the_report_has(run: list[str], form: str) -> None:
+    """It said "the verdict is undetermined and the exit code is 5" on a report that was not-contained, exit 1."""
+    docs = copy.deepcopy([_dep(), *BASE])
+    docs[0]["spec"]["template"]["spec"]["hostPID"] = True
+    Path(run[3]).write_text(yaml.safe_dump_all(docs), encoding="utf-8")
+    flags = ["--oscal", "--format", "json"] if form == "oscal" else ["--format", form]
+    code, out, _ = _cli([*run, "--accept-unproven", *flags])
+    assert code == 1
+    out = " ".join(out.split())  # YAML folds a long line
+    assert "the verdict is not-contained and the assessment" in out and "exit code is 1" in out
+    assert "the verdict is undetermined" not in out and "exit code is 5" not in out
+    assert "Undetermined all the same" not in out and "UNDETERMINED all the same" not in out
+    if form == "text":
+        assert " NOT-CONTAINED all the same (--accept-unproven): " in out
+    if form == "sarif":
+        (note,) = [
+            n
+            for n in json.loads(out)["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+            if (n.get("properties") or {}).get("kind") == "if-unproven-trusted"
+        ]
+        assert note["properties"]["verdict"] == "not-contained" and note["properties"]["wouldRead"] == "not-contained"
+
+
+def test_the_fix_line_says_its_verdicts_are_from_the_manifests_alone(run: list[str], tmp_path: Path) -> None:
+    """rt37 L2: "the fixed manifests read contained (exit 0)" beside a report that exits 5 on its evidence."""
+    code, out, _ = _cli([*run, "--fix", str(tmp_path / "fixed.yaml")])
+    assert code == 5
+    (line,) = [x for x in out.splitlines() if x.startswith("fix: ")]
+    assert line.startswith("fix: from the manifests alone, without the runtime evidence, the fixed manifests read ")
+
+
+def test_a_report_the_test_helper_rewrote_cannot_be_taken_for_a_real_one() -> None:
+    """rt37 L5."""
+    from tests.containment_as_read import TRUSTED_BY_A_TEST, trusting
+
+    log = runtime.read([json.dumps(e) for e in SPARSE], since=T0)
+    real = assess.assess_documents(
+        copy.deepcopy([_dep(), *BASE]), profile.Profile(ALL), input_digest="d" * 64, log=log, accept_unproven=True
+    )
+    rewritten = trusting(real)
+    section = rewritten["evidenceCompleteness"]
+    assert rewritten["verdict"] == "contained" and section[TRUSTED_BY_A_TEST] is True
+    assert (
+        section["undetermined"] == []
+        and section["undeterminedBeforeTrusting"] == real["evidenceCompleteness"]["undetermined"]
+    )
+    assert "ifUnprovenTrusted" not in section and TRUSTED_BY_A_TEST not in real["evidenceCompleteness"]
+
+
+def test_the_backstops_a_source_with_a_check_and_none_passed_and_a_reason_that_names_no_limit() -> None:
+    """Every reader now says which check failed, so these two are reached by no file a test can write. They are held
+    here, where they are decided: a source that has a check and passed none is unproven with or without a line saying
+    so, and a reason never falls back on a line no file could have bettered (rt37 L1)."""
+    assert completeness._state("tetragon", [], [], []) == "unproven"
+    assert completeness._state("hubble", [], [], []) == "unprovable"
+    assert completeness._state("tetragon", [], ["a canary"], []) == "no gap found"
+    limit = "what the kernel ring buffer lost"
+    src: Doc = {
+        "source": "tetragon",
+        "state": "unproven",
+        "notProven": [limit],
+        "neverShown": [limit],
+        "failedChecks": 0,
+    }
+    section: Doc = {"state": "unproven", "sources": [src | {"nodes": ["n1"]}], "note": ""}
+    (why,) = completeness.rely(section, [{"objectives": {"RC-1": "contained"}}])
+    assert why.endswith("not proven: no canary was seen on n1: run `posture tripwires --canary`") and limit not in why
+    audit: Doc = src | {"source": "audit-log"}
+    (why,) = completeness.rely(
+        {"state": "unproven", "sources": [audit], "note": ""}, [{"objectives": {"RC-1": "contained"}}]
+    )
+    assert why.endswith("not proven: no check on it passed") and limit not in why

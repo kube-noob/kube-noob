@@ -116,10 +116,13 @@ def _canary_reasons(report: Doc) -> list[str]:
 
 
 EVERYWHERE = [_falco_canary(WEB_POD), _falco_canary(DB_POD)]
+#: A sensor file with nothing to say: one record that is no alert. Not `[]` -- an empty file is no longer a quiet
+#: sensor but a reason the report is undetermined (rt37 M2, tests/test_containment_unproven_evidence.py).
+NOTHING = [{"process_exit": {}, "node_name": "n1", "time": AFTER}]
 
 
 def test_the_negative_control_without_canary_nothing_changes_but_a_note() -> None:
-    quiet = _run([], nonce=None)
+    quiet = _run(NOTHING, nonce=None)
     with_one = _run(EVERYWHERE, nonce=None)
     assert quiet["verdict"] == with_one["verdict"] == "contained"
     assert quiet["sensors"]["coverage"] == "not witnessed: run posture tripwires --canary"
@@ -383,7 +386,7 @@ def test_a_workload_that_runs_no_pod_is_listed_and_holds_nothing_up() -> None:
 def test_nothing_running_at_all_asks_for_no_canary() -> None:
     idle = _dep("idle")
     idle["spec"]["replicas"] = 0
-    report = _run([], docs=[idle, *BASE])
+    report = _run(NOTHING, docs=[idle, *BASE])
     assert report["sensors"]["reasons"] == [] and "nothing for canary" in report["sensors"]["coverage"]
 
 

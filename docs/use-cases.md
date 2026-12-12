@@ -1323,7 +1323,8 @@ A log that cannot show it lost nothing does not hold `contained` up either: one 
 hole found in it, events with no time, no `--audit-policy` to say what was written at all, a Falco host with fewer
 than two metrics snapshots. The report is then undetermined (exit 5) and names the source and what it could not
 prove. For a first look, `--accept-unproven` also says what the report would read if that evidence were trusted;
-the verdict stays undetermined and the exit code stays 5, so it is never what a pipeline passes on.
+the verdict and the exit code are unchanged -- never better than undetermined, never exit 0 -- so it is never
+what a pipeline passes on.
 
 ```bash
 kube-noob posture contain -f k8s/ --profile containment.yaml --audit-log audit.log --audit-policy audit-policy.yaml --collected-at 2026-12-08T10:00:00Z

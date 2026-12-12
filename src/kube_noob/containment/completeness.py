@@ -28,6 +28,7 @@ the evidence is withheld. What it shows was lost, and every event in it, still t
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from kube_noob.containment import runtime
@@ -54,6 +55,9 @@ FAILABLE_CHECKS: dict[str, bool] = {
     "falco": True,
     "tetragon": True,
     "hubble": False,
+    # A flow log of policy decisions: no record in either says what it did not log (rt37 M2).
+    "gke": False,
+    "ovn": False,
     "cloud-events": False,
 }
 #: What the report says beside an unprovable source.
@@ -74,7 +78,7 @@ NEGATIVE_ONLY = (
 #:   RC-4, a credential read RC-3, a node-escape primitive or a tripwire RC-7 and RC-1) and `canary.witness` (RC-1).
 #: - ``tetragon``: the same alerts and primitives from kprobes, `processes.judge` (what ran against the image, RC-1;
 #:   a process in a pod the input does not hold, RC-4) and `sensors.namespace_drift` (RC-7).
-#: - ``hubble``: flows only, RC-4.
+#: - ``hubble``, ``gke`` (Dataplane V2 policy logging) and ``ovn`` (OVN-Kubernetes ACL logging): flows only, RC-4.
 #: - ``cloud-events``: `assess._clouded`, RC-8 only. RC-8 is not a required objective: a workload nothing reported it
 #:   for carries no RC-8 assertion, so there the trail is read by nothing the report passed.
 #:
@@ -84,13 +88,20 @@ READS: dict[str, tuple[str, ...]] = {
     "falco": ("RC-1", "RC-3", "RC-4", "RC-7"),
     "tetragon": ("RC-1", "RC-3", "RC-4", "RC-7"),
     "hubble": ("RC-4",),
+    "gke": ("RC-4",),
+    "ovn": ("RC-4",),
     "cloud-events": ("RC-8",),
 }
 #: What the report says beside the state it would have had with ``--accept-unproven``: never a verdict.
-NOT_A_VERDICT = (
-    "not a verdict: what the report would read if every unproven source were trusted to have lost nothing; the "
-    "verdict is undetermined and the exit code is 5"
-)
+NOT_A_VERDICT = "not a verdict: what the report would read if every unproven source were trusted to have lost nothing"
+
+
+def not_a_verdict(state: str, exit_code: int) -> str:
+    """The note beside ``ifUnprovenTrusted``, naming the verdict the report has (rt37 M1: beside a proven path out it
+    said "the verdict is undetermined and the exit code is 5" on a report that was not-contained, exit 1)."""
+    return f"{NOT_A_VERDICT}; the verdict is {state} and the assessment's exit code is {exit_code}"
+
+
 #: The sensors whose own records of loss are read, and what each can never show in its exported file.
 _SENSOR_BLIND = {
     "falco": "what Falco dropped before its first metrics snapshot, after its last, or before a restart reset its "
@@ -102,7 +113,12 @@ _SENSOR_BLIND = {
     "hubble": "that no flow was lost: Hubble writes a lost_events record when its own queue overflows, and none "
     "for a flow the datapath never handed it, one its export allow or deny filters left out, or flows a monitor "
     "aggregation setting folded into one",
+    "gke": "that every connection was logged: Dataplane V2 policy logging writes a record only for a connection a "
+    "NetworkPolicy decided, only where logging is turned on for that decision, and none for an entry it did not write",
+    "ovn": "that every connection was logged: OVN-Kubernetes writes an ACL line only for namespaces whose ACL logging "
+    "is turned on, under a rate limit, and writes nothing about a line the limit dropped",
 }
+_SENSORS = ("falco", "tetragon", "hubble", "gke", "ovn")
 
 
 def _state(name: str, incomplete: list[str], proven: list[str], not_proven: list[str]) -> str:
@@ -129,6 +145,8 @@ def _source(
         "proven": proven[:MAX_LISTED],
         "notProven": said[:MAX_LISTED],
         "neverShown": never[:MAX_LISTED],
+        # How many of notProven, from its start, are checks a better file would have passed (rt37 L1).
+        "failedChecks": min(len(not_proven), MAX_LISTED),
         "incomplete": incomplete[:MAX_LISTED],
         "withheld": sum(max(0, len(x) - MAX_LISTED) for x in (incomplete, proven, said)),
         **more,
@@ -186,9 +204,13 @@ def audit(log: runtime.Log) -> dict[str, Any]:
                 + (", counted from when the input was collected" if since is not None else "")
             )
         elif median is None:
+            distinct = len(sp.instants)
+            # Lines that share a time are one instant: 120 lines at three times are three (rt37 H3).
+            at = f" at {distinct:,} different time(s)" if distinct != len(sp.times) else ""
             not_proven.append(
-                f"that {_file(sp.name)} has no hole: {len(sp.times):,} dated event(s) are too few to tell a silence "
-                f"from a quiet cluster (a rhythm is read from {runtime.GAP_MIN_EVENTS} or more)"
+                f"that {_file(sp.name)} has no hole: {len(sp.times):,} dated event(s){at} are too few to tell a "
+                f"silence from a quiet cluster (a rhythm is read from {runtime.GAP_MIN_EVENTS} or more different "
+                "times)"
             )
         elif least is None:
             not_proven.append(
@@ -270,14 +292,85 @@ def _node(name: str) -> str:
     return name or "a node the record does not name"
 
 
-def sensors(log: SensorLog, witness: dict[str, Any] | None) -> list[dict[str, Any]]:
+#: What a reason falls back to when a sensor that has a check passed none and no line says which (rt37 L1).
+NO_CANARY = "no canary was seen"
+
+
+def _heartbeat_short(host: str, beat: Any, since: datetime | None) -> list[str]:
+    """Why one host's metrics snapshots do not prove Falco dropped nothing since the input was collected; empty when
+    they do. Proof is two or more different snapshots, at different times that can be read, over which `scap.n_evts`
+    rose, with every drop counter present, no restart between them, and the collection inside their span."""
+    short: list[str] = []
+    if not host:
+        # rt37 L4: two Falcos that name no host are one key here, and their snapshots one series.
+        short.append(
+            f"{beat.snapshots} metrics snapshot(s) name no host (hostname, evt.hostname): they cannot be placed on "
+            "a node, and two hosts that name none cannot be told apart"
+        )
+    if beat.uncounted:
+        short.append(
+            f"{beat.uncounted} of its {beat.snapshots} metrics snapshot(s) carry no kernel drop counter "
+            "(metrics.kernel_event_counters_enabled)"
+        )
+    if beat.unqueued:
+        short.append(
+            f"{beat.unqueued} of its {beat.snapshots} metrics snapshot(s) carry no output-queue drop "
+            "counter (falco.outputs_queue_num_drops)"
+        )
+    if beat.restarts:
+        short.append(
+            f"its counters fell or its start time changed {beat.restarts} time(s) between snapshots: "
+            "Falco restarted, and what it dropped before it did is in no snapshot"
+        )
+    if beat.undated:
+        short.append(
+            f"{beat.undated} of its metrics snapshot(s) carry no time that can be read (RFC 3339 with a zone), so "
+            "they are in no order and at neither end of a span"
+        )
+    if beat.unkept:
+        short.append(f"{beat.unkept} of its metrics snapshot(s) were past the {beat.snapshots:,} kept and not read")
+    if beat.instants < 2:
+        again = f" ({beat.duplicates} line(s) repeat a snapshot already read, and are one)" if beat.duplicates else ""
+        short.append(
+            f"{beat.instants} dated metrics snapshot(s){again} say what was counted at one moment, and two at "
+            "different times are needed to say anything about the time between them"
+        )
+    elif beat.counted_from is None or beat.counted_to is None or beat.counted_to <= beat.counted_from:
+        short.append(
+            f"scap.n_evts does not rise from its first snapshot to its last ({beat.counted_from} to "
+            f"{beat.counted_to}): nothing shows a Falco that was reading events between them"
+        )
+    if beat.instants >= 2 and beat.span is not None:
+        if since is None:
+            short.append(
+                "no --collected-at says when the input was collected, so its snapshots are not shown to cover the "
+                "time since"
+            )
+        elif not beat.span[0] <= since.timestamp() < beat.span[1]:
+            short.append(
+                f"its snapshots run from {beat.first} to {beat.last} and the input was collected at "
+                f"{runtime._shown(since.timestamp())}, outside them: what Falco dropped since then, or before its "
+                "first snapshot, is in no snapshot given"
+            )
+    return short
+
+
+def sensors(
+    log: SensorLog,
+    witness: dict[str, Any] | None,
+    *,
+    since: datetime | None = None,
+    reviewed: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
     """One entry per sensor whose records the file holds: what it says it dropped, by node and with the count; a
-    Falco heartbeat that counted no drop; a canary that was seen; and the nodes with neither."""
+    Falco heartbeat that counted no drop; a canary that was seen; and the nodes with neither. ``since``: when the
+    input was collected. ``reviewed``: the nodes the input places a reviewed pod on -- each must be shown covered by
+    every sensor given that has a check for it, whether or not the sensor's file names the node (rt37 M3)."""
     out: list[dict[str, Any]] = []
     seen_by: dict[str, list[dict[str, Any]]] = {}
     for s in (witness or {}).get("seen") or []:
         seen_by.setdefault(str(s.get("sensor")), []).append(s)
-    for sensor in ("falco", "tetragon", "hubble"):
+    for sensor in _SENSORS:
         nodes = set(log.seen.get(sensor, set()))
         losses = [x for x in log.losses if x.sensor == sensor]
         if not nodes and not losses:
@@ -315,57 +408,46 @@ def sensors(log: SensorLog, witness: dict[str, Any] | None) -> list[dict[str, An
             )
         proven: list[str] = []
         not_proven: list[str] = []
+        # A canary is this sensor's own: Falco seeing one says nothing about Tetragon on that node (rt37 H2).
         witnessed = {str(s.get("node")) for s in seen_by.get(sensor, [])}
         for s in sorted(seen_by.get(sensor, []), key=lambda s: (str(s.get("node")), str(s.get("at"))))[:MAX_LISTED]:
             proven.append(
                 f"{sensor} saw the canary on node {s.get('node')} at {s.get('at')}: one process, on that node, at "
                 "that time"
             )
-        beating: set[str] = set()
         if sensor == "falco":
             for host in sorted(log.heartbeats):
-                beat = log.heartbeats[host]
                 if host in by_node:
                     continue  # it dropped: said above
-                short: list[str] = []
-                if beat.uncounted:
-                    short.append(
-                        f"{beat.uncounted} of its {beat.snapshots} metrics snapshot(s) carry no kernel drop counter "
-                        "(metrics.kernel_event_counters_enabled)"
-                    )
-                if beat.unqueued:
-                    short.append(
-                        f"{beat.unqueued} of its {beat.snapshots} metrics snapshot(s) carry no output-queue drop "
-                        "counter (falco.outputs_queue_num_drops)"
-                    )
-                if beat.restarts:
-                    short.append(
-                        f"its counters fell or its start time changed {beat.restarts} time(s) between snapshots: "
-                        "Falco restarted, and what it dropped before it did is in no snapshot"
-                    )
-                if beat.snapshots < 2 or not (beat.first and beat.last):
-                    short.append(
-                        f"{beat.snapshots} dated metrics snapshot(s) say what was counted at one moment, and two "
-                        "are needed to say anything about the time between them"
-                    )
-                if short:
-                    not_proven.append(f"that falco on {_node(host)} dropped nothing: " + "; ".join(short))
-                else:
-                    beating.add(host)
+                short = _heartbeat_short(host, log.heartbeats[host], since)
+                beat = log.heartbeats[host]
+                if not short:
                     proven.append(
                         f"falco on {_node(host)} counted no dropped syscall event and no alert dropped from its "
                         f"output queue between {beat.first} and {beat.last} ({beat.snapshots} metrics snapshots, "
-                        "no restart between them)"
+                        "no restart between them), from before the input was collected"
                     )
+                elif host not in witnessed:
+                    # With a canary seen there the node is witnessed, and a short heartbeat takes nothing from that.
+                    not_proven.append(f"that falco on {_node(host)} dropped nothing: " + "; ".join(short))
+        # Every node this sensor must be shown to cover: the ones its records name, and the ones a reviewed pod runs
+        # on -- a Falco proven on n1 says nothing about the pod on n2 (rt37 M3).
+        wanted = {*nodes, *reviewed} if FAILABLE_CHECKS[sensor] else set()
         told = {*by_node, *witnessed, *(log.heartbeats if sensor == "falco" else ())}
-        quiet = sorted(n for n in nodes if n not in told)
+        quiet = sorted(n for n in wanted if n not in told)
+        named = ", ".join(_node(n) for n in quiet[:5]) + (f" and {len(quiet) - 5} more" if len(quiet) > 5 else "")
         if sensor == "falco" and (quiet or not nodes):
-            named = ", ".join(_node(n) for n in quiet[:5]) + (f" and {len(quiet) - 5} more" if len(quiet) > 5 else "")
             not_proven.append(
                 f"that falco on {named or 'any node'} dropped nothing: the file holds no drop event, no metrics "
                 "snapshot and no canary from there, and a file with no drop event is the same file whether none "
                 "was dropped or Falco was not told to write one (syscall_event_drops.actions: alert, or "
                 "metrics.enabled with metrics.output_rule; or run `posture tripwires --canary`)"
+            )
+        if sensor == "tetragon" and quiet:
+            # rt37 H2: one canary seen anywhere read as "no gap found" for every node the file named.
+            not_proven.append(
+                f"that tetragon on {named} saw what ran there: {NO_CANARY} there, and a Tetragon file shows what "
+                "it lost and never that it lost nothing"
             )
         out.append(
             _source(
@@ -437,13 +519,15 @@ def section(
     witness: dict[str, Any] | None,
     cloud_log: CloudLog | None,
     cloud_reasons: list[str] | None,
+    since: datetime | None = None,
+    reviewed: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """The report's ``evidenceCompleteness``; None when no runtime evidence was given (nothing to be complete)."""
     sources: list[dict[str, Any]] = []
     if log is not None:
         sources.append(audit(log))
     if sensed is not None:
-        sources += sensors(sensed, witness)
+        sources += sensors(sensed, witness, since=since, reviewed=reviewed)
     if cloud_log is not None:
         sources.append(cloud(cloud_log, cloud_reasons or []))
     if log is None and sensed is None and cloud_log is None:
@@ -483,7 +567,11 @@ def rely(section: dict[str, Any] | None, workloads: list[dict[str, Any]]) -> lis
             src["effect"] = "undetermined"
         elif src["state"] == UNPROVEN and relied:
             src["effect"] = "undetermined"
-            first = next(iter(src["notProven"]), "nothing about it was proven")
+            # The first check it failed, never a line no file could have bettered (rt37 L1).
+            failed = src["notProven"][: int(src.get("failedChecks") or 0)]
+            where = ", ".join(_node(str(n)) for n in (src.get("nodes") or [])[:5])
+            fallback = f"{NO_CANARY}{' on ' + where if where else ''}: run `posture tripwires --canary`"
+            first = failed[0] if failed else (fallback if src["source"] in _SENSORS else "no check on it passed")
             most = max(passed[o] for o in relied)
             reasons.append(
                 f"{src['source']} is unproven and {', '.join(relied)} read contained for {most:,} workload(s) on what "
@@ -497,5 +585,12 @@ def rely(section: dict[str, Any] | None, workloads: list[dict[str, Any]]) -> lis
             src["caveat"] = "no objective this report passed reads this source, so it changes no verdict"
         else:
             src["effect"] = "none"
+    if not section["sources"]:
+        # Evidence was given and no source in it could be named: never "unproven" beside exit 0 with nothing said
+        # about what (rt37 M2). The readers give their own reason for such a file too.
+        reasons.append(
+            "runtime evidence was given and no source could be named in it, so nothing about it was proven and "
+            "nothing in it can hold a verdict up"
+        )
     section["undetermined"] = reasons
     return reasons

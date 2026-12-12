@@ -319,10 +319,15 @@ def _pod(node: str, name: str = "web-5d8f-x7k2q") -> Doc:
     }
 
 
-def _sensed(events: list[Doc], docs: list[Doc] | None = None) -> Doc:
+#: When these reviews' input was collected: the moment of `_snapshot`'s time, so a pair of snapshots spans it. Falco
+#: proves nothing about the time since a collection its snapshots do not span (rt37 M3).
+SENSED_AT = "2026-12-08T11:00:00Z"
+
+
+def _sensed(events: list[Doc], docs: list[Doc] | None = None, since: str | None = SENSED_AT) -> Doc:
     read = sensors.read(json.dumps(e) for e in events)
     given = copy.deepcopy(docs if docs is not None else [_dep(), *BASE])
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read)
+    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read, collected_at=since)
 
 
 def _snapshot(host: str = "n1", **fields: Any) -> Doc:
@@ -385,7 +390,7 @@ def test_the_negative_control_a_real_metrics_snapshot_that_counts_no_drop_is_a_h
 def test_one_snapshot_proves_nothing_about_a_span_of_time() -> None:
     """rt36 M3: one snapshot, at any time, read as proof that nothing was dropped."""
     src = _source(_sensed([_snapshot()]), "falco")
-    assert src["proven"] == [] and any("two are needed" in n for n in src["notProven"])
+    assert src["proven"] == [] and any("two at different times are needed" in n for n in src["notProven"])
     assert not any("no metrics snapshot and no canary" in n for n in src["notProven"])
 
 
@@ -615,11 +620,13 @@ def files(tmp_path: Path) -> list[str]:
     manifests.write_text(yaml.safe_dump_all([_dep(), *BASE, _pod("n1")]), encoding="utf-8")
     events = tmp_path / "s.jsonl"
     exec_ = {"process_exec": {"process": {"binary": "/bin/ls"}}, "node_name": "n2", "time": "t"}
-    sensed = [_drop(), _snapshot("n2"), _later("n2"), exec_]
+    # n2's first snapshot is from before the input was collected (T0), so the two span it (rt37 M3).
+    sensed = [_drop(), _snapshot("n2") | {"time": "2026-12-08T09:59:00.000000000Z"}, _later("n2"), exec_]
     events.write_text("\n".join(json.dumps(e) for e in sensed) + "\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.write_text("\n".join(json.dumps(e) for e in _dense(n=2200, skip=(200, 2000))) + "\n", encoding="utf-8")
-    return ["posture", "contain", "-f", str(manifests), "--sensor-events", str(events), "--audit-log", str(audit)]
+    given = ["posture", "contain", "-f", str(manifests), "--sensor-events", str(events), "--audit-log", str(audit)]
+    return [*given, "--collected-at", T0]
 
 
 LOST = "falco on n1 dropped 4,821 event(s)"
@@ -667,10 +674,10 @@ def test_the_sarif_document_carries_the_lost_as_results_and_the_not_proven_as_no
     assert invocation["properties"]["evidenceCompleteness"]["state"] == "incomplete"
     notes = [n for n in invocation["toolExecutionNotifications"] if n["level"] == "note"]
     assert any(RING in n["message"]["text"] and n["properties"]["source"] == "tetragon" for n in notes)
-    # A note is never a result. Since G531 the first thing an unproven source could not show is in a result too --
-    # the one that says Tetragon is unproven and RC-1 was passed on it -- and only there.
-    assert [g for g in gaps if RING in g] == [g for g in gaps if "(evidence completeness) tetragon is unproven" in g]
-    assert len([g for g in gaps if RING in g]) == 1
+    # A note takes no verdict away and is never a result: the result G531 adds for the unproven Tetragon names the
+    # check it failed (no canary on n2), never the line no file could have bettered (rt37 L1).
+    assert not any(RING in g for g in gaps)
+    assert len([g for g in gaps if "(evidence completeness) tetragon is unproven" in g and "no canary" in g]) == 1
 
 
 def test_the_mcp_tool_reads_the_policy_as_the_command_line_does() -> None:

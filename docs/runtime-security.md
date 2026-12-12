@@ -287,7 +287,8 @@ stopped is filled in by the ones that went on. Give each `--audit-log` file as i
 another and read as one log; a file that stops with nothing taking over does not. A hole is a silence longer than
 20 times the file's own median interval and longer than 30 seconds -- an API server restarting is quiet for
 seconds, and a rule that fired on that would fire on every cluster. A file needs a rhythm for a silence to mean
-anything: under 100 dated events, or at a median interval over 15 seconds (every kubelet renews its Lease every
+anything: under 100 different instants among its dated events (lines that share a time are one instant, so one
+request written at two stages, or a burst, is not a rhythm), or at a median interval over 15 seconds (every kubelet renews its Lease every
 10, so a log whose policy writes what the verdict relies on is far denser), it is sparse or filtered, and its
 holes are reported as not proven -- never found, and never ruled out. So the longest silence that is not a hole is
 300 seconds. `omitManagedFields` in the policy is noted and costs nothing: it removes `metadata.managedFields`
@@ -303,7 +304,7 @@ reason names the source and the first thing it could not prove:
 ```text
   UNDETERMINED: audit-log is unproven and RC-1, RC-2, RC-3, RC-4, RC-5 read contained for 1 workload(s) on what
   it did not show; not proven: that the log has no hole: 2 dated event(s) are too few to tell a silence from a
-  quiet cluster (a rhythm is read from 100 or more)
+  quiet cluster (a rhythm is read from 100 or more different times)
 ```
 
 "Reads" is decided per objective, not per file given. Each source's reader can take these objectives away from a
@@ -315,6 +316,8 @@ workload, and no others; an assertion is one objective of one workload that the 
 | Falco | `falco` | RC-1, RC-3, RC-4, RC-7 | yes: two metrics snapshots counting no drop, or a canary |
 | Tetragon | `tetragon` | RC-1, RC-3, RC-4, RC-7 | yes: a canary seen on the node |
 | Hubble | `hubble` | RC-4 | no |
+| GKE Dataplane V2 | `gke` | RC-4 | no |
+| OVN-Kubernetes | `ovn` | RC-4 | no |
 | CloudTrail | `cloud-events` | RC-8 | no |
 
 Not every line under "never shown" above is a limit of the source. Events with no time, a file with no rhythm, a
@@ -325,7 +328,7 @@ listed under `neverShown` and, beside a check that passed, leave the source at `
 
 A source with no check a file can fail is never `unproven`. It is `unprovable`, and always a **caveat**: the
 section says it was supplied, that no file of it can be shown to have no gap, and that it is negative evidence
-only. Giving Hubble flows or a CloudTrail file must not read worse than withholding them, so a report whose `RC-4`
+only. Giving Hubble flows, a GKE or OVN policy log or a CloudTrail file must not read worse than withholding them, so a report whose `RC-4`
 reads `contained` beside Hubble flows that show no loss is still exit 0. What such a source says it lost (a
 Hubble `lost_events` record) is `incomplete` and leaves the report undetermined, and every flow or exchange in it
 still takes a verdict away. A source that has a check and passed none -- Tetragon with no canary -- is `unproven`.
@@ -337,15 +340,31 @@ some workload passed), `failableChecks`, `effect` (`undetermined`, `caveat` or `
 not stand in for another's: Falco proven and Tetragon not, both reading `RC-1`, is undetermined, because no reader
 offers one as a second source for the other's assertion. A path out that is proven is still exit 1.
 
-What makes each source `no gap found`: for the audit log, a file with a rhythm and no hole, `--collected-at`
-inside it, and `--audit-policy`; for Falco, two metrics snapshots per host counting no drop, or a canary seen
-there; for Tetragon, a canary seen (`posture tripwires --canary`).
+What makes each source `no gap found`:
 
-`--accept-unproven` is for an exploratory run. The verdict stays undetermined and the exit code stays 5; beside
+- **The audit log:** a file with a rhythm and no hole, `--collected-at` inside it, and `--audit-policy`.
+- **Falco, per host:** two or more different metrics snapshots, at different times that can be read, over which
+  `scap.n_evts` rose, each carrying both drop counters at zero, with no restart between them -- and
+  `--collected-at` inside their span, since snapshots from another day say nothing about this review. The same
+  line given twice (one file under two flags, two copies in `--evidence`) is one snapshot. A snapshot that names
+  no host is placed on no node. Or a canary seen on that node.
+- **Tetragon, per node:** a canary seen there (`posture tripwires --canary`). Falco's canary on a node says
+  nothing about Tetragon on it.
+- **Every node a reviewed pod runs on** (`spec.nodeName` of the Pods in the input) has to be covered by each of
+  Falco and Tetragon that was given, whether or not the sensor's file names that node: Falco proven on `n1`
+  proves nothing about the pod on `n2`. A workload the input places on no node asks for no node; export its Pods.
+
+A file with no record in it is not a quiet sensor or a quiet log: an empty `--sensor-events` or `--audit-log`
+file is a reason the report is undetermined. With no `--collected-at`, Falco is unproven: give it with
+`--sensor-events` as with `--audit-log`.
+
+`--accept-unproven` is for an exploratory run. The verdict and the exit code are unchanged -- never better than
+undetermined, never exit 0, and a proven path out is still not-contained, exit 1; beside
 them the report says what it would read if the unproven evidence were trusted
 (`evidenceCompleteness.ifUnprovenTrusted.wouldRead`), labelled as not a verdict. It never yields exit 0, and it
 trusts nothing else away: an unreadable file is still unreadable. The same is in every renderer: the text report
-(`UNDETERMINED all the same (--accept-unproven): ...`), JSON and YAML, the HTML page, SARIF (the unproven source
+(`UNDETERMINED all the same (--accept-unproven): ...`, or `NOT-CONTAINED all the same` beside a path out; the
+note names the verdict and exit code the report has), JSON and YAML, the HTML page, SARIF (the unproven source
 is a `kind: fail`, `level: error` result under `kube-noob/containment-undetermined`; what the report would read is
 a `note` notification, never a result), OSCAL (a gap observation, `evidence-completeness-effect` and
 `evidence-relied-on-for` on the source's observation, and an `if-unproven-trusted` property on the result) and

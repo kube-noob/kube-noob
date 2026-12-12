@@ -19,18 +19,32 @@ from kube_noob.containment import assess
 from kube_noob.containment.model import EXIT_CODES, worst
 from kube_noob.containment.profile import Profile
 
+TRUSTED_BY_A_TEST = "trustedByTestHelper"
+
 
 def trusting(report: dict[str, Any]) -> dict[str, Any]:
-    """``report`` with the verdict it would read if its unproven evidence were trusted; itself when none is."""
+    """``report`` with the verdict it would read if its unproven evidence were trusted; itself when none is.
+
+    WARNING: what this returns is NOT a report `posture contain` ever writes. Its verdict and exit code are the
+    would-read ones, which the command never gives. So it is marked: its ``evidenceCompleteness`` carries
+    ``trustedByTestHelper: true``, and the reasons the real report was undetermined are moved from ``undetermined``
+    to ``undeterminedBeforeTrusting`` -- a rewritten report cannot be mistaken for a real one, by a reader or by a
+    renderer handed it. Never hand it to a test about the verdict, the exit code or a renderer of them.
+    """
     section = report.get("evidenceCompleteness") or {}
     trusted = section.get("ifUnprovenTrusted")
     if trusted is None:
         assert not section.get("undetermined"), "run the assessor with accept_unproven=True"
         return report
     would = trusted["wouldRead"]
-    # Never a pass, whatever it would read: the verdict is the worse of that and undetermined.
-    assert report["exitCode"] != 0 and report["verdict"] == worst([would, "undetermined"]), report["verdict"]
-    return {**report, "verdict": would, "exitCode": EXIT_CODES[would]}
+    real, code = report["verdict"], report["exitCode"]
+    # Never a pass, and never better than undetermined, whatever it would read: the verdict is the worse of the two,
+    # its exit code is that verdict's, and the note names both (rt37 M1).
+    assert code != 0 and real == worst([would, "undetermined"]) and code == EXIT_CODES[real], (real, code, would)
+    assert trusted["note"].endswith(f"the verdict is {real} and the assessment's exit code is {code}"), trusted["note"]
+    marked = {k: v for k, v in section.items() if k not in {"undetermined", "ifUnprovenTrusted"}}
+    marked |= {TRUSTED_BY_A_TEST: True, "undetermined": [], "undeterminedBeforeTrusting": section["undetermined"]}
+    return {**report, "verdict": would, "exitCode": EXIT_CODES[would], "evidenceCompleteness": marked}
 
 
 def as_read(docs: list[Any], prof: Profile, **given: Any) -> dict[str, Any]:

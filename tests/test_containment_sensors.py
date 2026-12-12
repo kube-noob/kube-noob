@@ -88,10 +88,15 @@ def test_the_negative_control_what_a_running_pod_does_is_not_an_alert() -> None:
     assert report["sensors"]["alerts"] == [] and report["sensors"]["noted"] == 5
 
 
-def test_no_sensor_file_and_an_empty_one_change_nothing() -> None:
+def test_no_sensor_file_changes_nothing_and_an_empty_one_is_not_a_quiet_sensor() -> None:
+    """rt37 M2 inverted the second half, which read `contained`: a file with no record in it was read as a sensor
+    that saw nothing, and exited 0 with no source named. It is a reason now, as it always was through --evidence."""
     assert _run(None)["verdict"] == "contained"
     empty = _run([])
-    assert empty["verdict"] == "contained"
+    assert empty["verdict"] == "undetermined"
+    assert empty["sensors"]["reasons"] == [
+        "the sensor file holds no record: an empty file is not a sensor that saw nothing"
+    ]
     assert "not evidence" in empty["sensors"]["note"]
 
 
@@ -563,7 +568,8 @@ def _pod_web(report: Doc) -> Doc:
 
 
 def test_the_ovn_negative_control_drops_ingress_and_traffic_inside_change_nothing() -> None:
-    baseline = _pod_report([])
+    # The baseline is the review with no sensor file: an empty one is a reason of its own since rt37 M2.
+    baseline = as_read(copy.deepcopy([_exported_pod(), *BASE]), profile.Profile(ALL), input_digest="d" * 64)
     assert baseline["verdict"] == "contained", _pod_web(baseline)["reasons"]
     quiet = [
         _acl("34.120.0.10", verdict="drop"),

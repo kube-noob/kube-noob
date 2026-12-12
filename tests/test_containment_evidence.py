@@ -65,21 +65,25 @@ POLICY = yaml.safe_dump({"apiVersion": "audit.k8s.io/v1", "kind": "Policy", "rul
 # G531: evidence that can show it lost nothing, so that "a clean directory" is one. Two events, or one alert, read
 # contained before it on what they could not have shown; `tests/test_containment_unproven_evidence.py` holds that
 # they no longer do. The log has a rhythm (an event every 10 s from before the collection to two hours after it,
-# no silence in it), and the Falco host wrote two metrics snapshots that count no drop.
+# no silence in it), and the Falco host wrote two metrics snapshots, one before the collection and one after it,
+# that count no drop and between which its event count rose.
 _FROM = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)
 RHYTHM = [
     _event("get", "configmaps", "x", at=(_FROM + timedelta(seconds=10 * i)).isoformat().replace("+00:00", "Z"))
     | {"auditID": f"rhythm-{i}"}
     for i in range(1, 727)
 ]
-HEARTBEAT = [_snapshot("falco-x7k2q"), _later("falco-x7k2q")]
+# The first snapshot is from before the collection (T0): two that do not span it prove nothing since (rt37 M3).
+HEARTBEAT = [_snapshot("falco-x7k2q") | {"time": "2026-12-08T09:59:00.000000000Z"}, _later("falco-x7k2q")]
 QUIET_LOG = _lines(OPENING, *RHYTHM, QUIET)
 EXEC_LOG = _lines(OPENING, *RHYTHM, EXEC)
 ALERT = _lines(_falco("Critical"))
+#: When the input was collected: Falco's snapshots prove nothing since a time nobody gave (rt37 M3).
+AT = ["--collected-at", T0]
 ONE_NOTICE = _lines(_falco("Notice", rule=QUIET_RULE))
 NOTICE = ONE_NOTICE + _lines(*HEARTBEAT)
-#: The same file with one more alert in it: other bytes, and as proven (the snapshots are not written twice, which
-#: would read as a Falco whose counters fell).
+#: The same file with one more alert in it: other bytes, and as proven. The snapshots are not written twice: a
+#: repeated snapshot line is counted once (rt37 H1), so doubling them would change the bytes and prove nothing more.
 NOTICE_CHANGED = ONE_NOTICE + NOTICE
 TRAIL = json.dumps({"Records": [_irsa()]}, indent=2)
 
@@ -257,7 +261,8 @@ def test_a_manifest_directory_beside_the_evidence_is_skipped(tmp_path: Path) -> 
     (tmp_path / "m.yaml").rename(k8s / "m.yaml")
     (tmp_path / "bundle" / "falco.json").write_text(NOTICE)
     argv = ["--format", "json", "posture", "contain", "-f", str(k8s), "--profile", str(tmp_path / "p.yaml")]
-    rc, report = _contain([*argv, "--evidence", str(tmp_path / "bundle")])
+    # With when the input was collected: Falco's snapshots prove nothing since a time nobody gave (rt37 M3).
+    rc, report = _contain([*argv, "--evidence", str(tmp_path / "bundle"), "--collected-at", T0])
     assert rc == 0, report["evidence"]
     assert report["evidence"]["skipped"] == [
         {"path": str(k8s / "m.yaml"), "reason": "a manifest given with -f, not evidence"}
@@ -328,7 +333,7 @@ def test_a_page_whose_evidence_section_is_unreadable_says_so_and_claims_nothing(
 
     argv = _base(tmp_path)
     d = _dir(tmp_path, {"falco.json": NOTICE})
-    _, report = _contain([*argv, "--evidence", str(d)])
+    _, report = _contain([*argv, "--evidence", str(d), *AT])
     assert report["verdict"] == "contained"
     report["evidence"]["files"] = "not a list"
     page = html.render_html(report)
@@ -462,7 +467,7 @@ def test_the_caller_can_name_files_that_are_not_evidence(tmp_path: Path) -> None
     argv = _base(tmp_path)
     d = _dir(tmp_path, {"falco.json": NOTICE, "README.md": "hello\n", "sums/SHA256SUMS": "abc  falco.json\n"})
     rc, report = _contain(
-        [*argv, "--evidence", str(d), "--evidence-ignore", "README.md", "--evidence-ignore", "sums/*"]
+        [*argv, "--evidence", str(d), "--evidence-ignore", "README.md", "--evidence-ignore", "sums/*", *AT]
     )
     assert rc == 0, report["evidence"]
     assert {s["path"]: s["reason"] for s in report["evidence"]["skipped"]} == {

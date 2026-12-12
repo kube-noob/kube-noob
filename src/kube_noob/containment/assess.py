@@ -333,6 +333,10 @@ def assess_documents(
         witness=sensed.get("canary") if sensed else None,
         cloud_log=cloud,
         cloud_reasons=clouded["reasons"] if clouded else None,
+        # When the input was collected, and the nodes it places a reviewed pod on: a sensor's proof is of a time and
+        # of a node, and has to be of these (rt37 M3).
+        since=runtime.parse_time(collected_at) if collected_at else (log.since if log is not None else None),
+        reviewed=frozenset(str(s.spec["nodeName"]) for _, s in named if s.spec.get("nodeName")),
     )
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
     states = [w["verdict"] for w in workloads]
@@ -346,11 +350,17 @@ def assess_documents(
     # G531: an objective that reads contained beside a source that could not show it lost nothing was passed on that
     # source's silence. Decided last, so `ifUnprovenTrusted` is everything else the report already is.
     unproven = completeness.rely(complete, workloads)
-    if complete is not None and unproven and accept_unproven:
-        complete["ifUnprovenTrusted"] = {"wouldRead": worst(states), "note": completeness.NOT_A_VERDICT}
+    trusted = worst(states) if unproven else ""
     if unproven:
         states.append("undetermined")
     state = worst(states)
+    if complete is not None and unproven and accept_unproven:
+        # Beside the verdict the report has, by name: never better than undetermined, and a path out that is proven
+        # is still not-contained, exit 1 (rt37 M1).
+        complete["ifUnprovenTrusted"] = {
+            "wouldRead": trusted,
+            "note": completeness.not_a_verdict(state, EXIT_CODES[state]),
+        }
     from kube_noob import __version__
 
     return {
@@ -954,7 +964,7 @@ def _chain_lines(ran: dict[str, Any]) -> list[str]:
     return out
 
 
-def _completeness_lines(complete: dict[str, Any] | None) -> list[str]:
+def _completeness_lines(complete: dict[str, Any] | None, verdict: object = "undetermined") -> list[str]:
     """Per source of runtime evidence: what it shows was lost, what was checked and passed, what could not be shown
     (G528). The lost are the source's own reasons, printed above with it; here they are counted, not repeated."""
     from kube_noob.blast_radius import flat
@@ -980,13 +990,13 @@ def _completeness_lines(complete: dict[str, Any] | None) -> list[str]:
     trusted = complete.get("ifUnprovenTrusted")
     if isinstance(trusted, dict):
         out.append(
-            f"  UNDETERMINED all the same (--accept-unproven): trusting the unproven evidence, the report would "
-            f"read '{flat(trusted.get('wouldRead'))}'; {flat(trusted.get('note'))}"
+            f"  {flat(str(verdict)).upper()} all the same (--accept-unproven): trusting the unproven evidence, the "
+            f"report would read '{flat(trusted.get('wouldRead'))}'; {flat(trusted.get('note'))}"
         )
     elif complete.get("undetermined"):
         out.append(
             "  give what is not proven and run again; --accept-unproven also says what the report would read if it "
-            "were trusted, and stays undetermined"
+            "were trusted, and is never better than undetermined"
         )
     return out
 
@@ -1243,7 +1253,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
     lines += _runtime_lines(report["runtime"])
     lines += _sensor_lines(report.get("sensors"))
     lines += _cloud_lines(report.get("cloud"))
-    lines += _completeness_lines(report.get("evidenceCompleteness"))
+    lines += _completeness_lines(report.get("evidenceCompleteness"), report.get("verdict"))
     # Worst first, and every contained workload on one line: at a thousand workloads the ones to act on came last,
     # between hundreds that need nothing (G502). Nothing that is not contained is ever folded away.
     rank = {"not-contained": 0, "contradicted": 1, "undetermined": 2, "contained": 3}

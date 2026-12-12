@@ -719,13 +719,14 @@ class ContainmentIn(_In):
         None,
         max_length=40,
         description="When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in "
-        "them. Only with audit_log or canary: a canary from before it does not count.",
+        "them. Only with audit_log, sensor_events or canary: a canary from before it does not count, and Falco's "
+        "metrics snapshots must span it to show that nothing was dropped since.",
     )
     accept_unproven: bool = Field(
         False,
         description="For an exploratory run: when evidence an objective was passed on is unproven, also return what "
-        "the report would read if it were trusted (evidenceCompleteness.ifUnprovenTrusted). The verdict stays "
-        "undetermined and exitCode stays 5; this is never a pass.",
+        "the report would read if it were trusted (evidenceCompleteness.ifUnprovenTrusted). The verdict and "
+        "exitCode are unchanged: never better than undetermined, never a pass.",
     )
     canary: str | None = Field(
         None,
@@ -2180,9 +2181,10 @@ class Toolkit:
         from kube_noob import limits
         from kube_noob.containment import assess, profile, runtime
 
-        if p.collected_at and p.audit_log is None and p.canary is None:
+        if p.collected_at and p.audit_log is None and p.sensor_events is None and p.canary is None:
             raise ConfigError(
-                "collected_at says when the manifests were collected, for audit_log or canary to count from"
+                "collected_at says when the manifests were collected, for audit_log, sensor_events or canary to "
+                "count from"
             )
         if p.audit_policy and p.audit_log is None:
             raise ConfigError("audit_policy says what wrote audit_log; give the log too")
@@ -2215,7 +2217,7 @@ class Toolkit:
             cloud=clouded,
             clusters=tuple(p.cloud_cluster),
             canary=p.canary,
-            collected_at=p.collected_at if p.canary else None,
+            collected_at=p.collected_at,
             accept_unproven=p.accept_unproven,
         )
         if p.fix_platform != "kubernetes" and not p.fix:

@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import itertools
 import posixpath
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from kube_noob import limits
@@ -652,6 +654,51 @@ class Heartbeat:
     restarts: int = 0
     events: int | None = None
     started: str = ""
+    #: Each distinct snapshot as (when, in seconds, or None for a time that cannot be read; `scap.n_evts`;
+    #: `falco.start_ts`; the time as written). The same line given twice is one snapshot (rt37 H1).
+    beats: list[tuple[float | None, int | None, str, str]] = field(default_factory=list)
+    #: Lines that repeat a snapshot already read: counted, and never a second snapshot.
+    duplicates: int = 0
+    #: Distinct snapshots past ``MAX_BEATS``: counted and not kept, so nothing is proven across them.
+    unkept: int = 0
+    #: Snapshots whose time is not RFC 3339 with a zone: in no order, and at neither end of a span.
+    undated: int = 0
+    #: How many different instants the dated snapshots carry, and the first and last of them in seconds.
+    instants: int = 0
+    span: tuple[float, float] | None = None
+    #: `scap.n_evts` at the first and the last dated snapshot: a Falco that ran between them counted more events.
+    counted_from: int | None = None
+    counted_to: int | None = None
+
+    def settle(self) -> None:
+        """Read the snapshots in the order of their times, not of their lines: two files, or one file written out of
+        order, are the same evidence. ``restarts`` is the count in that order (rt37 H1)."""
+        dated = sorted(
+            (b for b in self.beats if b[0] is not None), key=lambda b: (b[0], b[1] if b[1] is not None else -1)
+        )
+        self.undated = len(self.beats) - len(dated)
+        self.instants = len({b[0] for b in dated})
+        self.first, self.last = (dated[0][3], dated[-1][3]) if dated else ("", "")
+        self.span = (float(dated[0][0] or 0.0), float(dated[-1][0] or 0.0)) if dated else None
+        self.counted_from, self.counted_to = (dated[0][1], dated[-1][1]) if dated else (None, None)
+        self.restarts = 0
+        for (_, was, began, _), (_, now, begins, _) in itertools.pairwise(dated):
+            fell = was is not None and now is not None and now < was
+            if fell or (began and begins and began != begins):
+                self.restarts += 1
+
+
+#: Distinct metrics snapshots kept per host: at Falco's shortest interval that is days of them.
+MAX_BEATS = 20_000
+
+
+def _when(text: str) -> float | None:
+    """A sensor's time in seconds, or None when it is not RFC 3339 with a zone."""
+    try:
+        when = datetime.fromisoformat(text) if text else None
+        return when.astimezone(UTC).timestamp() if when is not None and when.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -702,6 +749,8 @@ class SensorLog:
     unread: int = 0
     lines: int = 0
     digest: str = ""
+    #: The files given that held no record at all, by name (rt37 M2): an empty file is not a quiet sensor.
+    empty: list[str] = field(default_factory=list)
     #: Every `process_exec` in a pod, by pod, container and binary (G515).
     processes: Ledger = field(default_factory=Ledger)
     #: Kprobe hooks not read for a primitive, by `function_name`: each is still an alert, and is named (G519).
@@ -725,6 +774,11 @@ class SensorLog:
     def reasons(self) -> list[str]:
         """Why these alerts cannot all be placed, so the report cannot be contained."""
         out = []
+        # rt37 M2: a file with nothing in it read as a sensor that saw nothing, and the report exited 0.
+        if not self.lines and not self.empty:
+            out.append("the sensor file holds no record: an empty file is not a sensor that saw nothing")
+        for name in self.empty[:MAX_LISTED]:
+            out.append(f"the sensor file {name} holds no record: an empty file is not a sensor that saw nothing")
         if self.unread:
             out.append(
                 f"{self.unread} line(s) of the sensor file could not be read as Falco, Tetragon, Hubble, GKE or OVN "
@@ -1545,6 +1599,7 @@ def read(lines: Iterable[str]) -> SensorLog:
     log = SensorLog()
     digest = hashlib.sha256()
     throttled: set[tuple[str, str]] = set()
+    beat_lines: set[bytes] = set()
     for n, line in enumerate(lines, start=1):
         if not n % 4096:
             # Under a run's budget the evidence counts against its time too (G524, rt30 M3); nothing without one.
@@ -1564,6 +1619,8 @@ def read(lines: Iterable[str]) -> SensorLog:
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
             message: str = body["message"]
             body, found = None, _ovn(message)  # a log forwarder's envelope around an OVN line (rt14 F7)
+        if body is None and found is not False:
+            log.seen.setdefault("ovn", set()).add("")  # an ACL line names no node
         if isinstance(body, dict):
             found = _falco(body)
             if found is not False:
@@ -1589,6 +1646,8 @@ def read(lines: Iterable[str]) -> SensorLog:
                     log.seen.setdefault("hubble", set()).add(_text(body.get("node_name")))
             if found is False:
                 found = _gke(body)
+                if found is not False:
+                    log.seen.setdefault("gke", set()).add(_text(body.get("node_name")))
         if found is False:
             log.unread += 1
         elif isinstance(found, Canary):
@@ -1625,15 +1684,22 @@ def read(lines: Iterable[str]) -> SensorLog:
         elif isinstance(found, _Beat):
             log.noted += 1
             beat = log.heartbeats.setdefault(found.host, Heartbeat())
+            # The same line twice -- one file given under two flags, a line a forwarder repeated -- is one snapshot:
+            # two of them proved "no drop between the first and the last" of a single moment (rt37 H1).
+            mark = hashlib.sha256(text.encode("utf-8", "replace")).digest()
+            if mark in beat_lines:
+                beat.duplicates += 1
+                continue
+            beat_lines.add(mark)
+            if len(beat.beats) >= MAX_BEATS:
+                beat.unkept += 1
+                continue
             beat.snapshots += 1
             beat.uncounted += 0 if found.counted else 1
             beat.unqueued += 0 if found.queued else 1
-            fell = beat.events is not None and found.events is not None and found.events < beat.events
-            if fell or (beat.started and found.started and found.started != beat.started):
-                beat.restarts += 1
             beat.events = found.events if found.events is not None else beat.events
             beat.started = found.started or beat.started
-            beat.first, beat.last = beat.first or found.at, found.at or beat.last
+            beat.beats.append((_when(found.at), found.events, found.started, found.at))
         elif isinstance(found, _Other):
             log.other_sources += 1
         elif isinstance(found, Exec):
@@ -1644,6 +1710,8 @@ def read(lines: Iterable[str]) -> SensorLog:
             log.noted_rules[found.rule] = log.noted_rules.get(found.rule, 0) + 1
         else:
             log.noted += 1
+    for beat in log.heartbeats.values():
+        beat.settle()
     log.digest = digest.hexdigest()
     return log
 

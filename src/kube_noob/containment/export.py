@@ -607,10 +607,14 @@ def sarif(
                 {
                     "level": "note",
                     "message": {
-                        "text": f"Undetermined all the same: trusting the unproven evidence, the report would read "
-                        f"'{trusted[0]}'; {trusted[1]}"[:2000]
+                        "text": f"{str(report.get('verdict')).capitalize()} all the same: trusting the unproven "
+                        f"evidence, the report would read '{trusted[0]}'; {trusted[1]}"[:2000]
                     },
-                    "properties": {"kind": "if-unproven-trusted", "wouldRead": trusted[0], "verdict": "undetermined"},
+                    "properties": {
+                        "kind": "if-unproven-trusted",
+                        "wouldRead": trusted[0],
+                        "verdict": report.get("verdict"),
+                    },
                 }
                 for trusted in [if_unproven_trusted(report)]
                 if trusted is not None
