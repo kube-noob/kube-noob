@@ -5622,6 +5622,16 @@ def _posture_netpol(a: argparse.Namespace, fmt: str) -> int:
     target = Path(a.write_policy) if a.write_policy else None
     if target is not None and (a.write_policy == "-" or target.is_dir() or _is_an_input(target, [*a.file, *a.flows])):
         raise ConfigError("--write-policy names a file to write, not standard input, a directory or one of the inputs")
+    if target is not None:
+        # A file that does not exist yet is no input today and is one tomorrow: written inside a directory given
+        # with -f, the next run reads the proposal as a policy in force (rt35 L1).
+        real = target.resolve()
+        for given in a.file:
+            if given != "-" and Path(given).is_dir() and Path(given).resolve() in real.parents:
+                raise ConfigError(
+                    f"--write-policy {target} is inside {given}, which -f reads: the next run would read the proposal "
+                    "as a policy in force; write it somewhere else"
+                )
     for f in a.flows:
         if not Path(f).is_file():
             raise ConfigError(f"--flows names one file of flow records: {f}")

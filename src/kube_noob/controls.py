@@ -1164,18 +1164,23 @@ def _runtime_controls() -> list[Control]:
                 "and unexplained (forwarded with no NetworkPolicy in the input that allows it, a policy drop of what "
                 "they allow, a peer no selector can name)",
                 "'never seen' only over a window that was stated and that the flow source's own records witness: "
-                "every line read, each pod exported with its node and created before the window, a record in each "
-                "direction from each node at or before the start and at or after the end, no loss record inside it, "
-                "and each pod itself the subject of a record; otherwise 'not observed in an unwitnessed window' and "
+                "every line read, every pod exported with its node and created before the window and none named by a "
+                "flow that the input does not hold, a forwarded record in each direction from each node at or before "
+                "the start and at or after the end, no loss record whose first-to-last span reaches into it, each "
+                "pod itself the subject of a forwarded record, and the node's records not all sharing what one "
+                "namespace, pod or port filter would give them; otherwise 'not observed in an unwitnessed window' and "
                 "nothing is tightened (exit 5)",
                 "a proposed NetworkPolicy that keeps exactly the observed connections, peers by the observed "
-                "workloads' own selector labels, an outside address as its exact /32 or /128, the DNS the current "
-                "policies allow kept seen or not; written only to --write-policy FILE with every string quoted and "
+                "workloads' own selector labels, an outside address as its exact /32 or /128 (a managed API server "
+                "is never pinned), the DNS the current policies allow kept seen or not, on UDP and TCP, named ports "
+                "included; written only to --write-policy FILE with every string quoted and "
                 "read back before it is kept, its header stating the window, each flow file's SHA-256, what it "
                 "replaces and cuts and what breaks if the window missed rare traffic; never applied",
                 "a workload whose policies cannot be evaluated refuses the run (exit 2): an admin-tier policy with no "
                 "--cni, an undocumented one or one in force, a Cilium, Calico or OpenShift egress policy, a "
-                "NetworkPolicy that cannot be read, a Namespace not in the input",
+                "NetworkPolicy that cannot be read or whose names and labels are not plain, a Namespace not in the "
+                "input; "
+                "a connection to a node or another Cilium entity is undecided, never matched by an ipBlock",
             ),
             "kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --window-start "
             "2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --write-policy proposed-netpol.yaml",

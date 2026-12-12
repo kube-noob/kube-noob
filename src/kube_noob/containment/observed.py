@@ -8,31 +8,35 @@ Per reviewed workload, the paths its NetworkPolicies ALLOW are compared with the
   was stated and witnessed; otherwise the same paths read "not observed in an unwitnessed window";
 - observed and denied: a connection the dataplane dropped for policy;
 - observed and unexplained: a forwarded connection no NetworkPolicy in the input allows, a policy drop of one they do
-  allow, a peer no NetworkPolicy selector can name (a pod the input does not hold, a node, ICMP), a verdict or a
-  direction this reader does not know.
+  allow, a peer no NetworkPolicy selector can name (a pod the input does not hold, ICMP, a node or another Cilium
+  entity whatever ipBlock a rule has: Cilium matches one against those only under policy-cidr-match-mode), a verdict
+  or a direction this reader does not know.
 
 For a workload whose window was witnessed and whose every connection is explained, a NetworkPolicy that keeps exactly
 the observed connections is proposed, as text for a file: peers by the observed workloads' own selector labels (and
-their namespace's name), an address outside the cluster as its exact /32 or /128, ports from the connections, the DNS
-the current policies allow kept whether it was seen or not. Nothing is applied and no cluster is contacted.
+their namespace's name), an address outside the cluster as its exact /32 or /128 (a managed API server is never
+pinned), ports from the connections, the DNS the current policies allow kept whether it was seen or not, on UDP and
+TCP, by named port too. Nothing is applied and no cluster is contacted.
 
 What holds it up:
 
 - A window is witnessed per workload by the flow source's own records, never by its silence: every line of every file
-  was read as a Hubble record; each of the workload's running pods is exported with its node and was created before
-  the window started; each such node shows a record in each direction at or before the start and at or after the end;
-  no loss record from that node (or from a node the record does not name) falls inside the window; and each pod is
-  itself the subject of at least one record from its own node. Anything else, and nothing is tightened for that
+  was read as a Hubble record; every running pod of the workload is exported with its node and was created before
+  the window started, and no flow names a pod of it the input does not hold; each such node shows a FORWARDED record
+  in each direction at or before the start and at or after the end; no loss record from that node (or from a node
+  the record does not name) reaches into the window, by its first-to-last span and its own time; each pod is itself
+  the subject of at least one forwarded record from its own node; and the node's records do not all share what one
+  `hubble observe` filter would give them (`_anchors`). Anything else, and nothing is tightened for that
   workload. The G513 canary witnesses a process sensor (Falco, Tetragon), not a flow source, and is not read here.
 - A workload whose policies cannot be evaluated refuses the whole run (`ConfigError`, exit 2): an admin-tier policy
   with no CNI named, with one whose enforcement nobody documents, or in force; a Cilium, Calico or OpenShift egress
-  policy that decides beside NetworkPolicy; a NetworkPolicy that cannot be read; a selector over labels a controller
-  adds; a Namespace the input does not hold.
+  policy that decides beside NetworkPolicy; a NetworkPolicy that cannot be read, or whose name, labels or port names
+  are not plain Kubernetes ones; a selector over labels a controller adds; a Namespace the input does not hold.
 - GKE and OVN-Kubernetes logs are not read: neither carries a loss record (GKE drops past 500 connections a second per
   node, OVN past 20 lines), so no window of theirs can be witnessed. A line of theirs is a line nobody read.
-- What no file can show: a flow export that was filtered by port or peer, an agent that restarted inside the window
-  without a loss record, a pod that ran on another node earlier in the window than its exported creation time says,
-  a policy that is not in the input. The file's header says so.
+- What no file can show: a flow export filtered by several namespaces, pods or ports at once, by label or by identity,
+  an agent that restarted inside the window without a loss record, a pod that ran on another node earlier in the
+  window than its exported creation time says, a policy that is not in the input. The file's header says so.
 """
 
 from __future__ import annotations
@@ -109,6 +113,30 @@ class Record:
     node: str
 
 
+@dataclass(frozen=True)
+class Lost:
+    """A Hubble LostEvent. ``time`` is when the record was written; ``first`` and ``last`` are the times of the first
+    and the last event that was lost (Cilium's flow API, docs.cilium.io/en/stable/_api/v1/flow/README/, LostEvent:
+    "first is the timestamp of the first event that was lost", "last is the timestamp of the last event that was
+    lost"), which an aggregated record written after a window can place inside it (rt35 H4)."""
+
+    node: str
+    at: str
+    time: datetime | None
+    first: datetime | None
+    last: datetime | None
+
+    def reaches(self, start: datetime, end: datetime) -> bool:
+        """Whether the loss may fall inside the window. A record that does not say when the loss began reaches back
+        from its own time to wherever it began, so only one wholly before the window is clear of it."""
+        known = [t for t in (self.first, self.last, self.time) if t is not None]
+        if not known:
+            return True
+        if max(known) < start:
+            return False
+        return self.first is None or min(known) <= end
+
+
 @dataclass
 class FlowLog:
     """One flow file: its records, its loss records, and what could not be read."""
@@ -119,8 +147,8 @@ class FlowLog:
     unread: int = 0
     noted: int = 0
     records: list[Record] = field(default_factory=list)
-    #: (node, time as written, time) of each record that says the source dropped events.
-    lost: list[tuple[str, str, datetime | None]] = field(default_factory=list)
+    #: Each record that says the source dropped events.
+    lost: list[Lost] = field(default_factory=list)
 
 
 def _text(value: Any) -> str:
@@ -154,7 +182,7 @@ def _l4(value: Any) -> tuple[str, int | None]:
     return "", None
 
 
-def _record(body: dict[str, Any]) -> Record | tuple[str, str, datetime | None] | bool | None:
+def _record(body: dict[str, Any]) -> Record | Lost | bool | None:
     """A flow, a loss record, None for a record that is no connection (zero events lost), False for a line that is
     not a Hubble record this reader knows."""
     node = _text(body.get("node_name"))
@@ -164,7 +192,7 @@ def _record(body: dict[str, Any]) -> Record | tuple[str, str, datetime | None] |
         if raw == 0 or (isinstance(raw, str) and raw.strip() == "0"):
             return None
         at = _text(body.get("time"))
-        return (node, at, when(at))
+        return Lost(node, at, when(at), when(lost.get("first")), when(lost.get("last")))
     flow = body.get("flow")
     if not isinstance(flow, dict) or not isinstance(flow.get("verdict"), str):
         return False
@@ -211,7 +239,7 @@ def read(path: str, lines: Iterable[bytes]) -> FlowLog:
             log.noted += 1
         elif isinstance(found, Record):
             log.records.append(found)
-        elif isinstance(found, tuple):
+        elif isinstance(found, Lost):
             log.lost.append(found)
     log.sha256 = digest.hexdigest()
     return log
@@ -255,8 +283,12 @@ def _port_problem(entry: Any) -> str:
     if proto not in PROTOCOLS:
         return "names a protocol that is not TCP, UDP or SCTP"
     port, end = entry.get("port"), entry.get("endPort")
-    if port is not None and _port_number(port) is None and not (isinstance(port, str) and port and not port.isdigit()):
-        return "has a port that is neither a number from 1 to 65535 nor a name"
+    if (
+        port is not None
+        and _port_number(port) is None
+        and not (isinstance(port, str) and netpol._PORT_NAME.match(port) and not port.isdigit() and len(port) <= 15)
+    ):
+        return "has a port that is neither a number from 1 to 65535 nor a port name"
     if end is not None and (_port_number(end) is None or _port_number(port) is None or end < port):
         return "has an endPort that is not a number at or above a numeric port"
     return ""
@@ -282,6 +314,9 @@ def _peer_problem(peer: Any) -> str:
         return ""
     if not keys or keys - {"podSelector", "namespaceSelector"}:
         return "is not an ipBlock alone or a podSelector and namespaceSelector"
+    for key in sorted(keys):
+        if peer[key] is not None and _copy_selector(peer[key]) is None:
+            return f"has a {key} whose labels are not plain Kubernetes labels"
     return ""
 
 
@@ -291,6 +326,11 @@ def policy_problem(pol: dict[str, Any]) -> str:
     if why:
         return why
     spec = pol["spec"]
+    # Nothing from a policy is shown, compared or written until it is plain: its name and every label (rt35 L4).
+    if not isinstance(pol["metadata"].get("name"), str) or not tripwires._NAME.match(pol["metadata"]["name"]):
+        return "its name is not a plain Kubernetes name"
+    if spec.get("podSelector") is not None and _copy_selector(spec["podSelector"]) is None:
+        return "spec.podSelector has labels that are not plain Kubernetes labels"
     for direction in DIRECTIONS:
         for i, rule in enumerate(spec.get(direction) or []):
             if set(rule) - {_SIDE[direction], "ports"}:
@@ -323,12 +363,32 @@ def cells(pol: dict[str, Any], direction: str, start: int) -> list[Cell]:
     return out
 
 
-def _dns_ports(cell: Cell) -> list[int]:
-    """The DNS ports a cell's port entry names (53, 5353), for an egress cell over UDP or TCP; [] for any other."""
+def _dns_ports(cell: Cell, review: _Review | None = None, ns: str = "") -> list[int | str]:
+    """The DNS ports a cell's port entry names (53, 5353), for an egress cell over UDP or TCP; [] for any other. A
+    named port is DNS when a workload of the input that the cell's peer selects declares it on 53 or 5353 with the
+    cell's protocol (then it is the number), or when nothing in the input declares it and its name says so (`dns`,
+    `dns-tcp`: then it is kept by name, as the policy wrote it; rt35 M2)."""
     port = cell.port
     if cell.direction != "egress" or not isinstance(port, dict) or port.get("protocol", "TCP") not in {"TCP", "UDP"}:
         return []
-    low = _port_number(port.get("port"))
+    named = port.get("port")
+    if isinstance(named, str):
+        if review is None:
+            return []
+        found: set[int] = set()
+        declared = False
+        for ep in review.inv.workloads.values():
+            if cell.peer is not None and not netpol._peer_matches(cell.peer, ns, ep, review.inv)[0]:
+                continue
+            if named in ep.ports:
+                declared = True
+                number, proto = ep.ports[named]
+                if proto == port.get("protocol", "TCP") and number in network.DNS_PORTS:
+                    found.add(number)
+        if declared:
+            return sorted(found)
+        return [named] if named.startswith("dns") else []
+    low = _port_number(named)
     if low is None:
         return []
     high = _port_number(port.get("endPort")) or low
@@ -393,6 +453,8 @@ class Peer:
             return self.ref
         if self.kind == "external":
             return f"{self.ip} (outside the cluster)"
+        if self.kind == "apiserver":
+            return f"{self.ip} (the API server, outside the cluster)"
         return self.why
 
 
@@ -472,13 +534,29 @@ class _Review:
                 return Peer("workload", refs[0], end.ns, end.ip)
             what = "a pod the input does not hold" if not refs else "a pod two workloads of the input could own"
             return Peer("other", ns=end.ns, ip=end.ip, why=f"{what}, {end.ns}/{end.pod}")
-        if "reserved:world" in reserved and _net(end.ip) is not None:
+        if "reserved:kube-apiserver" in reserved and "reserved:world" in reserved and _net(end.ip) is not None:
+            # A managed control plane: outside the cluster, so an ipBlock names it, and not an address to pin.
+            return Peer("apiserver", ip=runtime._address(end.ip), why=f"the API server at {end.ip}")
+        if "reserved:world" in reserved and len(reserved) == 1 and _net(end.ip) is not None:
             return Peer("external", ip=runtime._address(end.ip))
         if "reserved:host" in reserved and direction == "ingress":
             return Peer("own-node", ip=end.ip, why="the pod's own node")
         if reserved and _net(end.ip) is not None:
             return Peer("entity", ip=runtime._address(end.ip), why=f"{end.ip} ({', '.join(reserved)})")
         return Peer("other", ip=end.ip, why=f"an end the flow source does not identify ({end.ip or 'no address'})")
+
+
+def _far(review: _Review, peer: Peer) -> netpol.Endpoint | None:
+    """The other end as the evaluator matches one: a workload of the input, or an address outside the cluster. A
+    node, the in-cluster API server and Cilium's other entities are not matched at all: Cilium matches an ipBlock
+    against them only under policy-cidr-match-mode, which no file here states, so whether a rule's ipBlock allowed
+    the connection cannot be decided (rt35 M1)."""
+    if peer.kind == "workload":
+        return review.endpoint(peer.ref)
+    if peer.kind in {"external", "apiserver"}:
+        net = _net(peer.ip)
+        return netpol.Endpoint(namespace=None, ref=peer.ip, net=net) if net is not None else None
+    return None
 
 
 def _matches(review: _Review, cell: Cell, ns: str, me: netpol.Endpoint, other: netpol.Endpoint, seen: Seen) -> bool:
@@ -504,12 +582,49 @@ def _reads_namespace_labels(sel: Any) -> bool:
 # ------------------------------------------------------------------------------------------------- the witness
 
 
+def _anchors(records: list[Record], own_ns: set[str], own_pods: set[tuple[str, str]]) -> list[str]:
+    """What every record of one node has in common that a `hubble observe` filter would also give it (rt35 H2).
+
+    A filter keeps the records that match it, so a filtered export is one whose records all share the thing it
+    filtered on: one source namespace or pod (`--from-namespace`, `--from-pod`), one destination namespace or pod
+    (`--to-namespace`, `--to-pod`), one namespace or pod at either end (`--namespace`, `--pod`), one destination
+    port (`--to-port`, `--port`). A complete export of a node that runs more than one thing shares none of these,
+    so sharing one is read as a filter: it cannot be told from a node so quiet that it has one, and either way
+    silence about every other peer is not evidence. A namespace or pod at either end of every record is the
+    workload's own to share: an export filtered to the workload itself holds all of its connections.
+
+    What this cannot see is said in the file's header: a filter naming several namespaces or pods, a label or
+    identity filter, and a port list leave records that share nothing."""
+    if not records:
+        return []
+    out: list[str] = []
+
+    def one(values: set[str], what: str) -> None:
+        if len(values) == 1:
+            out.append(f"{what} ({next(iter(values)) or 'none'})")
+
+    one({r.src.ns for r in records}, "one source namespace")
+    one({r.dst.ns for r in records}, "one destination namespace")
+    one({f"{r.src.ns}/{r.src.pod}" if r.src.pod else "" for r in records}, "one source pod")
+    one({f"{r.dst.ns}/{r.dst.pod}" if r.dst.pod else "" for r in records}, "one destination pod")
+    one({str(r.port) if r.port is not None else "" for r in records}, "one destination port")
+    either_ns = set.intersection(*({r.src.ns, r.dst.ns} for r in records)) - own_ns - {""}
+    either_pod = set.intersection(*({(r.src.ns, r.src.pod), (r.dst.ns, r.dst.pod)} for r in records)) - own_pods
+    either_pod = {p for p in either_pod if p[1]}
+    if either_ns:
+        out.append(f"namespace {sorted(either_ns)[0]} at one end")
+    if either_pod:
+        out.append(f"pod {'/'.join(sorted(either_pod)[0])} at one end")
+    return out
+
+
 def _witness(
     review: _Review,
     ref: str,
     logs: list[FlowLog],
     window: tuple[datetime, datetime] | None,
     subjects: dict[tuple[str, str], set[str]],
+    ghosts: list[str],
 ) -> tuple[list[str], list[str]]:
     """(why the window is not witnessed for this workload -- [] when it is, the nodes it ran on)."""
     why: list[str] = []
@@ -533,6 +648,12 @@ def _witness(
         wanted, have = short[0]
         shown = wanted if wanted is not None else "a number the input does not give"
         why.append(f"the input exports {have} of the {shown} pod(s) it runs: a pod nobody exported may be elsewhere")
+    if ghosts:
+        why.append(
+            f"the flows name {len(ghosts)} pod(s) of it that the input does not hold ({', '.join(ghosts[:3])}"
+            f"{', ...' if len(ghosts) > 3 else ''}): a pod that ran in the window and is gone, on a node nothing here "
+            "names"
+        )
     nodes = sorted({node for node, _ in placed.keys.get(ref, set())})
     pods: list[tuple[str, str, str, datetime | None]] = []
     for other, site in review.named:
@@ -555,31 +676,44 @@ def _witness(
             why.append(
                 f"pod {ns}/{pod} was created after the window started: where the pod before it ran is not in the input"
             )
-        if node and not any(_on(node, seen_on) for seen_on in subjects.get((ns, pod), set())):
+        if not node:
+            # Beside a placed sibling it used to pass: a pod with no node is a pod nobody can bracket (rt35 L2).
+            why.append(f"pod {ns}/{pod} names no node, so no record can be placed beside it")
+        elif not any(_on(node, seen_on) for seen_on in subjects.get((ns, pod), set())):
             why.append(
-                f"the flow source shows no record of pod {ns}/{pod} from its node {node}: whether it watches that pod "
-                "cannot be told"
+                f"the flow source shows no forwarded record of pod {ns}/{pod} from its node {node}: whether it exports "
+                "that pod's forwarded connections cannot be told"
             )
     for node in nodes:
         for direction in DIRECTIONS:
+            # Forwarded records only: an export of drops alone (`hubble observe --verdict DROPPED`) brackets the
+            # window and shows no connection that was allowed, which is every path "never seen" (rt35 H1).
             times = [
                 r.when
                 for log in logs
                 for r in log.records
-                if r.direction == direction and r.when is not None and _on(node, r.node)
+                if r.direction == direction and r.when is not None and r.verdict == "FORWARDED" and _on(node, r.node)
             ]
             if not any(t <= start for t in times):
-                why.append(f"node {node}: no {direction} record at or before the window's start")
+                why.append(f"node {node}: no forwarded {direction} record at or before the window's start")
             if not any(t >= end for t in times):
-                why.append(f"node {node}: no {direction} record at or after the window's end")
+                why.append(f"node {node}: no forwarded {direction} record at or after the window's end")
+        own_pods = {(ns, pod) for ns, pod, _node, _created in pods}
+        own_ns = {ns for ns, _pod in own_pods}
+        for what in _anchors([r for log in logs for r in log.records if _on(node, r.node)], own_ns, own_pods):
+            why.append(
+                f"node {node}: every record from it has {what}: an export filtered to that (hubble observe "
+                "--namespace, --pod, --from-namespace, --to-pod, --port) and a complete one read the same; export "
+                "the node's flows unfiltered"
+            )
         for log in logs:
-            for lost_on, at, at_when in log.lost:
-                if lost_on and not _on(node, lost_on):
+            for lost in log.lost:
+                if lost.node and not _on(node, lost.node):
                     continue
-                if at_when is None or start <= at_when <= end:
-                    where = lost_on or "a node the record does not name"
+                if lost.reaches(start, end):
+                    where = lost.node or "a node the record does not name"
                     why.append(
-                        f"node {node}: the flow source dropped events in the window ({where}, {at or 'no time'})"
+                        f"node {node}: the flow source dropped events in the window ({where}, {lost.at or 'no time'})"
                     )
                     break
     return list(dict.fromkeys(why)), nodes
@@ -760,6 +894,14 @@ def _peer_selector(review: _Review, me_ns: str, peer: Peer) -> tuple[dict[str, A
         if net is None:
             return None, f"{tripwires._safe(peer.ip)} is not an address"
         return {"ipBlock": {"cidr": str(net)}}, ""
+    if peer.kind == "apiserver":
+        # One observed address of a managed control plane is not the control plane: it rotates (rt35 L3).
+        return None, (
+            f"{peer.why} is one address of a control plane outside the cluster, which a provider may change: a /32 "
+            "would break the workload's API access; write that rule by hand with the control plane's stable range"
+        )
+    if peer.kind != "workload" or peer.ref not in review.sites:
+        return None, f"{tripwires._safe(peer.shown)} is nothing a NetworkPolicy peer can name"
     site = review.sites[peer.ref]
     ident, why = tripwires._identity(peer.ref, site)
     if ident is None:
@@ -782,7 +924,7 @@ def _rules(
     review: _Review, ns: str, direction: str, kept: list[Seen], dns_cells: list[Cell]
 ) -> tuple[list[dict[str, Any]] | None, str, list[str]]:
     """(the direction's rules, "", the DNS kept unseen) or (None, why a connection cannot be kept, [])."""
-    by_peer: dict[str, tuple[dict[str, Any], set[tuple[str, int]]]] = {}
+    by_peer: dict[str, tuple[dict[str, Any], set[tuple[str, int | str]]]] = {}
     for seen in sorted(kept, key=lambda s: (s.peer.kind, s.peer.ref, s.peer.ip, s.proto, s.port or 0)):
         peer, why = _peer_selector(review, ns, seen.peer)
         if peer is None or seen.port is None:
@@ -795,7 +937,7 @@ def _rules(
         if peer is None:
             return None, f"the DNS rule at {cell.policy} {cell.at} holds a selector that is not plain labels", []
         proto = cell.port.get("protocol", "TCP")
-        ports = {(proto, p) for p in _dns_ports(cell)}
+        ports = {(proto, p) for p in _dns_ports(cell, review, ns)}
         key = sanitize_key(peer)
         have = by_peer.setdefault(key, (peer, set()))[1]
         if not ports <= have:
@@ -806,7 +948,9 @@ def _rules(
         rule: dict[str, Any] = {}
         if peer:
             rule[_SIDE[direction]] = [peer]
-        rule["ports"] = [{"protocol": proto, "port": port} for proto, port in sorted(ports)]
+        rule["ports"] = [
+            {"protocol": proto, "port": port} for proto, port in sorted(ports, key=lambda t: (t[0], str(t[1]).zfill(5)))
+        ]
         rules.append(rule)
     return rules, "", kept_unseen
 
@@ -861,6 +1005,7 @@ def compile_documents(
     subjects: dict[tuple[str, str], set[str]] = {}
     unplaced = 0
     own_node: dict[tuple[str, str], int] = {}
+    ghosts: dict[str, set[str]] = {}
     reviewed_refs = {ref for ref, _ in reviewed}
     for n, r in enumerate(rec for log in logs for rec in log.records):
         if not n % 4096:
@@ -869,8 +1014,14 @@ def compile_documents(
         if r.direction in DIRECTIONS:
             subject, other = (r.src, r.dst) if r.direction == "egress" else (r.dst, r.src)
             if subject.pod and subject.ns:
-                subjects.setdefault((subject.ns, subject.pod), set()).add(r.node)
                 owners = review.of_pod(subject.ns, subject.pod) & reviewed_refs
+                if r.verdict == "FORWARDED":
+                    # Only a forwarded record shows the source exports what this comparison reads (rt35 H1).
+                    subjects.setdefault((subject.ns, subject.pod), set()).add(r.node)
+                if (subject.ns, subject.pod) not in review.w._pods:
+                    # A pod of the workload that the input does not hold: where it ran is not known (rt35 H3).
+                    for ref in owners:
+                        ghosts.setdefault(ref, set()).add(f"{subject.ns}/{subject.pod}")
         else:
             # A record with no direction this reader knows: held against every reviewed workload at either end.
             for end in (r.src, r.dst):
@@ -912,7 +1063,7 @@ def compile_documents(
             refused += [{"workload": ref, "reason": why} for why in problems]
             continue
         ns = str(me.namespace)
-        why_not, nodes = _witness(review, ref, logs, stated, subjects)
+        why_not, nodes = _witness(review, ref, logs, stated, subjects, sorted(ghosts.get(ref, ())))
         witnessed = not why_not
         entry: dict[str, Any] = {"workload": ref, "witnessed": witnessed, "nodes": nodes}
         _capped(entry, "unwitnessed", why_not)
@@ -921,6 +1072,7 @@ def compile_documents(
         tighten = False
         kept: dict[str, list[Seen]] = {}
         dns_kept: dict[str, list[Cell]] = {}
+        dns_twins: list[str] = []
         cut: list[str] = []
         directions: dict[str, Any] = {}
         for direction in DIRECTIONS:
@@ -938,10 +1090,7 @@ def compile_documents(
             for (peer, _proto, _port, state), s in sorted(
                 seen.get((ref, direction), {}).items(), key=lambda kv: (kv[1].shown, kv[0][3])
             ):
-                far = review.endpoint(peer.ref) if peer.kind == "workload" else None
-                if peer.kind in {"external", "entity"}:
-                    net = _net(peer.ip)
-                    far = netpol.Endpoint(namespace=None, ref=peer.ip, net=net) if net is not None else None
+                far = _far(review, peer)
                 nameable = s.proto in PROTOCOLS and s.port is not None
                 hits: list[Cell] = []
                 if far is not None and nameable:
@@ -962,9 +1111,6 @@ def compile_documents(
                             continue
                         if _matches(review, cell, ns, me, far, s):
                             hits.append(cell)
-                # An entity (a node, the API server) is named by no selector: only a rule's own ipBlock explains it.
-                if peer.kind == "entity":
-                    hits = [c for c in hits if not c.default]
                 shown = s.shown
                 if state == "forwarded":
                     if hits:
@@ -974,7 +1120,12 @@ def compile_documents(
                     else:
                         if not nameable:
                             why = "forwarded, and a NetworkPolicy port cannot name it"
-                        elif far is None or peer.kind == "entity":
+                        elif peer.kind == "entity":
+                            why = (
+                                "forwarded to a node, the API server or another Cilium entity: no selector names "
+                                "it, and whether an ipBlock matches it depends on Cilium's policy-cidr-match-mode"
+                            )
+                        elif far is None:
                             why = "forwarded, and no NetworkPolicy selector names that peer"
                         else:
                             why = "forwarded, and no NetworkPolicy in the input allows it"
@@ -1016,7 +1167,7 @@ def compile_documents(
                         tighten = True
                         cut.append(f"{direction}: {row['path']} is narrowed to what was seen ({'; '.join(more)})")
                     used_rows.append(row)
-                elif _dns_ports(cell):
+                elif _dns_ports(cell, review, ns):
                     row["kept"] = "DNS: kept in a proposal whether it was seen or not"
                     never_rows.append(row)
                     dns_unseen.append(cell)
@@ -1024,8 +1175,22 @@ def compile_documents(
                     never_rows.append(row)
                     tighten = True
                     cut.append(f"{direction}: {row['path']}")
+            # A resolver kept on one of UDP and TCP is kept on the other too, where the policies allow it today: a
+            # reply too long for UDP is asked again over TCP, rarely enough to miss a window (rt35 M2).
+            twins: list[Seen] = []
+            for s in keep if direction == "egress" else []:
+                other_proto = {"UDP": "TCP", "TCP": "UDP"}.get(s.proto)
+                if s.port not in network.DNS_PORTS or other_proto is None:
+                    continue
+                if any((k.peer, k.proto, k.port) == (s.peer, other_proto, s.port) for k in [*keep, *twins]):
+                    continue
+                twin = Seen(s.peer, other_proto, s.port)
+                far = _far(review, s.peer)
+                if far is not None and any(_matches(review, cell, ns, me, far, twin) for cell in grid):
+                    twins.append(twin)
+                    dns_twins.append(f"{twin.shown}: allowed today and kept beside {s.proto} {s.port}")
             # A used DNS cell is kept as the connections seen through it; an unseen one as the policy wrote it.
-            kept[direction] = keep
+            kept[direction] = [*keep, *twins]
             dns_kept[direction] = dns_unseen
             block: dict[str, Any] = {
                 "isolated": bool(policies),
@@ -1064,7 +1229,7 @@ def compile_documents(
         else:
             spec: dict[str, Any] = {"podSelector": scope["podSelector"], "policyTypes": ["Ingress", "Egress"]}
             failed = ""
-            kept_dns: list[str] = []
+            kept_dns: list[str] = list(dns_twins)
             for direction in ("ingress", "egress"):
                 rules, failed, unseen = _rules(review, ns, direction, kept[direction], dns_kept[direction])
                 if rules is None:
@@ -1181,6 +1346,11 @@ def proposals(doc: dict[str, Any]) -> list[dict[str, Any]]:
 _DNS_SUBDOMAIN = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*\Z")
 
 
+def _dns_name(port: dict[str, Any]) -> bool:
+    """A port kept by name: only the DNS port of the input's own rule, written as that rule wrote it."""
+    return isinstance(port.get("port"), str) and port["port"].startswith("dns")
+
+
 def validate_policy(policy: dict[str, Any]) -> list[str]:
     """Why a proposed policy is not one this module may write; [] when it is. It is a networking.k8s.io/v1
     NetworkPolicy that isolates both directions, selects by matchLabels, and whose every peer is one exact address or
@@ -1205,9 +1375,9 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
             continue
         for i, rule in enumerate(rules):
             ports = rule.get("ports")
-            if not ports or any(_port_problem(p) or _port_number(p.get("port")) is None for p in ports):
+            if not ports or any(_port_problem(p) or not (_port_number(p.get("port")) or _dns_name(p)) for p in ports):
                 out.append(f"spec.{direction}[{i}] does not name its ports by number")
-            dns_only = all(p.get("port") in network.DNS_PORTS for p in ports or [])
+            dns_only = all(p.get("port") in network.DNS_PORTS or _dns_name(p) for p in ports or [])
             peers = rule.get(_SIDE[direction])
             if peers is None:
                 if not dns_only:
@@ -1234,9 +1404,13 @@ HEADER = (
     "What breaks if the window missed rare traffic: anything that runs less often than the window is long -- a\n"
     "monthly job, a failover or disaster-recovery path, a certificate renewal, an incident-only debug route, a\n"
     "client that was idle -- was not seen, is not kept, and is dropped. Each policy lists what it cuts.\n"
-    "What no flow file shows: an export filtered by port or peer, an agent that restarted inside the window without\n"
-    "a loss record, a pod that ran on another node before the creation time it was exported with, a policy that is\n"
-    "not in the input. Traffic from a pod's own node is always allowed and is not written.\n"
+    "What no flow file shows: an export filtered by several namespaces, pods or ports at once, by label or by\n"
+    "identity (one filtered to a single namespace, pod or port, or to dropped records only, is refused as\n"
+    "unwitnessed); an agent that restarted inside the window without a loss record; a pod that ran on another node\n"
+    "before the creation time it was exported with; a policy that is not in the input. An export of forwarded\n"
+    "records only shows no policy drop. Traffic from a pod's own node is always allowed and is not written.\n"
+    "An address outside the cluster is pinned to the exact address observed: an endpoint whose addresses rotate\n"
+    "(a SaaS API, a CDN, a load balancer) breaks when they do. A managed API server is never pinned.\n"
     "Dry-run first: kubectl apply --dry-run=server -f FILE, then kubectl diff -f FILE. A server dry run shows that\n"
     "the API server accepts the policy, not what the policy would drop: where the CNI has a policy audit mode\n"
     "(Cilium's policy-audit-mode), run under it first and read the would-be drops.\n"

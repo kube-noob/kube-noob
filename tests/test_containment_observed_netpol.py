@@ -162,9 +162,18 @@ WEB, API, DNS = (
 )
 
 
+METRICS = {"namespace": "kube-system", "pod_name": "metrics-5c9f8d7b6-q8w7e", "labels": ["k8s:app=metrics"]}
+
+
+def background() -> list[str]:
+    """The rest of node n1's traffic, which an unfiltered export holds: another namespace's pods talking to each
+    other on another port. Without it every record shares a source pod, as a filtered export's would (rt35 H2)."""
+    return [flow(DNS, METRICS, 9153, d, src_ip="10.0.1.2", dst_ip="10.0.1.3") for d in ("egress", "ingress")]
+
+
 def bracket() -> list[str]:
     """The records that witness node n1 in both directions at both ends of the window, and both pods."""
-    out = []
+    out = background()
     for at in (BEFORE, AFTER):
         out.append(flow(WEB, API, 8080, "egress", at))
         out.append(flow(WEB, API, 8080, "ingress", at))
@@ -313,7 +322,7 @@ def test_a_policy_drop_of_what_the_input_allows_is_unexplained_not_denied() -> N
     ("line", "why"),
     [
         (flow(WEB, end("ghost"), 8080, "egress"), "no NetworkPolicy selector names that peer"),
-        (flow(WEB, end(reserved="remote-node"), 8080, "egress", dst_ip="192.168.1.9"), "no NetworkPolicy"),
+        (flow(WEB, end(reserved="remote-node"), 8080, "egress", dst_ip="192.168.1.9"), "policy-cidr-match-mode"),
         (flow(WEB, API, 8080, "egress", proto="ICMPv4"), "a NetworkPolicy port cannot name it"),
         (flow(WEB, API, 8080, "egress", verdict="AUDIT"), "a verdict this does not read (AUDIT)"),
         (flow(WEB, API, 8080, "sideways"), "cannot be placed in a direction"),
@@ -355,12 +364,16 @@ def test_the_proposal_keeps_exactly_what_was_observed_and_the_dns_the_policy_all
         "ingress": [],
         "egress": [
             {"to": [{"ipBlock": {"cidr": "203.0.113.7/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
-            {"to": [DNS_PEER], "ports": [{"protocol": "UDP", "port": 53}]},
+            # The resolver seen on UDP 53 is kept on TCP 53 too, which the policy allows today (rt35 M2).
+            {"to": [DNS_PEER], "ports": [{"protocol": "TCP", "port": 53}, {"protocol": "UDP", "port": 53}]},
             {"to": [{"podSelector": {"matchLabels": {"app": "api"}}}], "ports": [{"protocol": "TCP", "port": 8080}]},
             {"ports": [{"protocol": "TCP", "port": 53}]},
         ],
     }
-    assert proposal["dnsKeptUnseen"] == ["NetworkPolicy/shop/web spec.egress[3] ports[1]: any peer, TCP 53"]
+    assert proposal["dnsKeptUnseen"] == [
+        "Deployment/kube-system/coredns, TCP 53: allowed today and kept beside UDP 53",
+        "NetworkPolicy/shop/web spec.egress[3] ports[1]: any peer, TCP 53",
+    ]
     assert any("app=db" in c for c in proposal["wouldCut"])
     notes = policy_["metadata"]["annotations"]
     assert notes["kube-noob.io/window"] == f"{START} to {END}" and "dry-run=server" in notes["kube-noob.io/dry-run"]
@@ -457,29 +470,50 @@ def test_a_line_nobody_read_leaves_every_window_unwitnessed() -> None:
         assert "could not be read as Hubble records" in _unwitnessed(wide([*WIDE_TRAFFIC, line]))
 
 
-def test_a_loss_record_in_the_window_leaves_the_node_unwitnessed() -> None:
-    def lost(at: str, node: str = "n1", count: Any = 5) -> str:
-        return json.dumps(
-            {"lost_events": {"source": "HUBBLE_RING_BUFFER", "num_events_lost": count}, "node_name": node, "time": at}
-        )
+def _lost(at: str, node: str = "n1", count: Any = 5, **span: str) -> str:
+    return json.dumps(
+        {
+            "lost_events": {"source": "HUBBLE_RING_BUFFER", "num_events_lost": count, **span},
+            "node_name": node,
+            "time": at,
+        }
+    )
 
+
+def test_a_loss_record_in_the_window_leaves_the_node_unwitnessed() -> None:
+    lost = _lost
     assert "dropped events in the window" in _unwitnessed(wide([*WIDE_TRAFFIC, lost(MID)]))
     assert "dropped events in the window" in _unwitnessed(wide([*WIDE_TRAFFIC, lost(MID, node="")]))
     assert "dropped events in the window" in _unwitnessed(wide([*WIDE_TRAFFIC, lost("when?")]))
-    # Outside the window, on another node, or a record of zero events lost: nothing was lost that the window needs.
-    for line in (lost(AFTER), lost(BEFORE), lost(MID, node="n2"), lost(MID, count=0)):
+    # Wholly before the window, on another node, or a record of zero events lost: nothing the window needs.
+    for line in (lost(BEFORE), lost(MID, node="n2"), lost(MID, count=0)):
         assert of(wide([*WIDE_TRAFFIC, line]), "web")["witnessed"], line
+
+
+def test_an_aggregated_loss_is_placed_by_its_first_and_last_event_not_by_when_it_was_written() -> None:
+    """rt35 H4. Hubble writes one LostEvent for many, after the fact: `first` and `last` are when the events were
+    lost. One written after the window whose span is inside it lost the window's events."""
+    inside = _lost(AFTER, count="50000", first="2026-12-02T00:00:00Z", last="2026-12-06T00:00:00Z")
+    assert "dropped events in the window" in _unwitnessed(wide([*WIDE_TRAFFIC, inside]))
+    # This asserted the opposite before rt35: a record written after the window that does not say when the loss
+    # began was read as a loss after the window. It reaches back to wherever it began, so it is not clear of it.
+    assert "dropped events in the window" in _unwitnessed(wide([*WIDE_TRAFFIC, _lost(AFTER)]))
+    assert "dropped events in the window" in _unwitnessed(wide([*WIDE_TRAFFIC, _lost(AFTER, first="when?")]))
+    after = _lost("2026-12-09T00:00:00Z", first="2026-12-08T00:00:01Z", last="2026-12-08T12:00:00Z")
+    assert of(wide([*WIDE_TRAFFIC, after]), "web")["witnessed"], "a loss that began after the window ended"
+    before = _lost(MID, first="2026-11-01T00:00:00Z", last="2026-11-02T00:00:00Z")
+    assert "dropped events" in _unwitnessed(wide([*WIDE_TRAFFIC, before])), "its own time is inside the window"
 
 
 def test_a_node_whose_records_do_not_bracket_the_window_is_unwitnessed() -> None:
     late = [line for line in WIDE_TRAFFIC if json.loads(line)["time"] != BEFORE]
-    assert "no egress record at or before the window's start" in _unwitnessed(wide(late))
+    assert "no forwarded egress record at or before the window's start" in _unwitnessed(wide(late))
     early = [line for line in WIDE_TRAFFIC if json.loads(line)["time"] != AFTER]
-    assert "no ingress record at or after the window's end" in _unwitnessed(wide(early))
+    assert "no forwarded ingress record at or after the window's end" in _unwitnessed(wide(early))
     one_way = [line for line in WIDE_TRAFFIC if json.loads(line)["flow"]["traffic_direction"] == "EGRESS"]
-    assert "no ingress record at or before the window's start" in _unwitnessed(wide(one_way))
+    assert "no forwarded ingress record at or before the window's start" in _unwitnessed(wide(one_way))
     elsewhere = [line.replace('"node_name": "n1"', '"node_name": "n9"') for line in WIDE_TRAFFIC]
-    assert "node n1: no egress record" in _unwitnessed(wide(elsewhere))
+    assert "node n1: no forwarded egress record" in _unwitnessed(wide(elsewhere))
     named_by_cluster = [line.replace('"node_name": "n1"', '"node_name": "prod/n1"') for line in WIDE_TRAFFIC]
     assert of(wide(named_by_cluster), "web")["witnessed"], "Hubble names a node as cluster/node"
 
@@ -488,7 +522,7 @@ def test_a_pod_the_source_never_shows_is_unwitnessed() -> None:
     """Every record about another pod: the node is covered at both ends, and nothing says the source watches web."""
     other = [flow(API, WEB, 1, d, at) for at in (BEFORE, AFTER) for d in ("egress", "ingress")]
     other = [line.replace("web-7d4b9c6f5-x2x1z", "someone-else") for line in other]
-    assert "shows no record of pod shop/web-7d4b9c6f5-x2x1z" in _unwitnessed(wide(other))
+    assert "shows no forwarded record of pod shop/web-7d4b9c6f5-x2x1z" in _unwitnessed(wide(other))
 
 
 def test_where_the_pods_ran_must_be_known_for_the_whole_window() -> None:
@@ -783,3 +817,223 @@ def test_where_no_policy_isolates_a_direction_an_address_is_kept_and_a_node_is_n
     web = of(wide([*WIDE_TRAFFIC, client, node]), "web")
     assert web["proposal"]["state"] == "not-proposed"
     assert "reserved:remote-node" in web["directions"]["ingress"]["observedUnexplained"][0]["connection"]
+
+
+# ---------------------------------------------------------------------------------------------------- rt35
+
+
+def _with(lines: list[str], **change: Any) -> list[str]:
+    out = []
+    for line in lines:
+        body = json.loads(line)
+        body["flow"].update(change)
+        out.append(json.dumps(body))
+    return out
+
+
+def test_an_export_of_dropped_records_only_witnesses_nothing() -> None:
+    """rt35 H1. `hubble observe --verdict DROPPED` brackets the window, names every pod, and shows no connection
+    that was allowed: every rule read never seen, and deny-all was proposed."""
+    drops = _with(WIDE_TRAFFIC, verdict="DROPPED", drop_reason_desc="POLICY_DENIED")
+    said = _unwitnessed(wide(drops))
+    assert "no forwarded egress record at or before the window's start" in said
+    assert "shows no forwarded record of pod shop/web-7d4b9c6f5-x2x1z" in said
+    # The node is bracketed by other pods' forwarded records, and web itself shows only drops.
+    mine = [json.loads(x)["flow"]["source"].get("pod_name", "").startswith("web-") for x in WIDE_TRAFFIC]
+    mixed = [_with([x], verdict="DROPPED")[0] if web else x for x, web in zip(WIDE_TRAFFIC, mine, strict=True)]
+    mixed += [flow(API, DNS, 53, d, at, proto="UDP") for at in (BEFORE, AFTER) for d in ("egress", "ingress")]
+    assert "shows no forwarded record of pod shop/web-7d4b9c6f5-x2x1z" in _unwitnessed(wide(mixed))
+
+
+def test_an_export_filtered_to_one_namespace_pod_or_port_witnesses_nothing() -> None:
+    """rt35 H2. `hubble observe --namespace kube-system` holds web's DNS and nothing else of web's: web to api read
+    never seen and was cut. Every record of a filtered export shares what it was filtered on."""
+    dns: list[str] = []
+    for at in (BEFORE, AFTER):  # the filtered export still brackets the window, in both directions
+        dns.append(flow(WEB, DNS, 53, "egress", at, proto="UDP", dst_ip="10.0.1.2"))
+        dns.append(flow(DNS, WEB, 4000, "ingress", at, src_ip="10.0.1.2", dst_ip="10.0.0.5"))
+    by_namespace = [x for x in [*WIDE_TRAFFIC, *dns] if "kube-system" in x]
+    assert "every record from it has namespace kube-system at one end" in _unwitnessed(wide(by_namespace))
+    by_pod = [x for x in WIDE_TRAFFIC if json.loads(x)["flow"]["source"].get("pod_name", "").startswith("web-")]
+    assert "every record from it has one source pod (shop/web-7d4b9c6f5-x2x1z)" in _unwitnessed(wide(by_pod))
+    by_port = [*_with(background(), l4={"TCP": {"destination_port": 8080}}), *WIDE_TRAFFIC[2:6]]
+    assert "every record from it has one destination port (8080)" in _unwitnessed(wide(by_port))
+    assert of(wide(), "web")["witnessed"], "the control: the same node, unfiltered"
+
+
+def test_what_every_record_shares_is_read_as_a_filter_except_the_workloads_own() -> None:
+    def rec(src: tuple[str, str], dst: tuple[str, str], port: int) -> observed.Record:
+        return observed.Record(
+            "FORWARDED", "", "egress", False, observed.End(*src), observed.End(*dst), "TCP", port, "", None, "n1"
+        )
+
+    shop = [rec(("shop", "web"), ("shop", "api"), 80), rec(("shop", "api"), ("kube-system", "dns"), 53)]
+    shop.append(rec(("kube-system", "dns"), ("shop", "web"), 99))
+    assert observed._anchors(shop, {"shop"}, {("shop", "web")}) == []
+    assert observed._anchors(shop, {"other"}, set()) == ["namespace shop at one end"]
+    web_only = [rec(("shop", "web"), ("kube-system", "dns"), 53), rec(("edge", "proxy"), ("shop", "web"), 99)]
+    assert observed._anchors(web_only, {"shop"}, {("shop", "web")}) == []
+    assert observed._anchors(web_only, {"shop"}, {("shop", "api")}) == ["pod shop/web at one end"]
+    assert observed._anchors([], {"shop"}, set()) == []
+
+
+def test_a_pod_of_the_workload_that_the_input_does_not_hold_leaves_it_unwitnessed() -> None:
+    """rt35 H3. A replica the autoscaler removed before the export: its flows are the workload's, its node is
+    nobody's to bracket."""
+    ghost = {"namespace": "shop", "pod_name": "web-7d4b9c6f5-gone9", "labels": ["k8s:app=web"]}
+    said = _unwitnessed(wide([*WIDE_TRAFFIC, flow(ghost, API, 8080, "egress", node="n7", src_ip="10.0.9.9")]))
+    assert "the flows name 1 pod(s) of it that the input does not hold (shop/web-7d4b9c6f5-gone9)" in said
+
+
+def test_a_running_pod_with_no_node_leaves_the_workload_unwitnessed() -> None:
+    """rt35 L2. Beside a sibling that names its node, a pod that names none was not held against anything."""
+    docs = cluster(WIDE, EXACT[1])
+    sibling = pod("web")
+    sibling["metadata"]["name"] = "web-7d4b9c6f5-nonod"
+    del sibling["spec"]["nodeName"]
+    docs.append(sibling)
+    next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "web")["spec"]["replicas"] = 2
+    assert "pod shop/web-7d4b9c6f5-nonod names no node" in _unwitnessed(wide(docs=docs))
+
+
+NODE_LOCAL = policy(
+    "web",
+    "web",
+    egress=[
+        WIDE["spec"]["egress"][0],
+        {"to": [{"ipBlock": {"cidr": "169.254.20.10/32"}}], "ports": [{"protocol": "UDP", "port": 53}]},
+    ],
+)
+
+
+def test_a_connection_to_the_node_is_undecided_and_never_a_crash(tmp_path: Path) -> None:
+    """rt35 M1. NodeLocal DNSCache is `reserved:host` at 169.254.20.10, allowed by an ipBlock. Cilium matches an
+    ipBlock against a node only under policy-cidr-match-mode, so whether that rule is what allowed it is not known:
+    unexplained, no proposal -- where it used to be kept and then crash on a peer with no name (exit 4)."""
+    cache = flow(WEB, end(reserved="host"), 53, "egress", proto="UDP", dst_ip="169.254.20.10")
+    web = of(wide([*WIDE_TRAFFIC, cache], cluster(NODE_LOCAL, EXACT[1])), "web")
+    assert web["proposal"]["state"] == "not-proposed"
+    assert "policy-cidr-match-mode" in web["directions"]["egress"]["observedUnexplained"][0]["why"]
+    rc, out, err = run(tmp_path, cluster(NODE_LOCAL, EXACT[1]), [*WIDE_TRAFFIC, cache])
+    assert rc == 5 and "169.254.20.10 (reserved:host), UDP 53" in out, err
+    assert observed._peer_selector(None, "shop", observed.Peer("entity", ip="1.2.3.4", why="x"))[0] is None  # type: ignore[arg-type]
+
+
+def test_a_managed_api_server_is_never_pinned_to_one_address() -> None:
+    """rt35 L3. `reserved:kube-apiserver` beside `reserved:world` is a control plane outside the cluster: an ipBlock
+    explains the connection, and one observed /32 of it is not a rule to write."""
+    api_server = {"identity": 7, "labels": ["reserved:kube-apiserver", "reserved:world"]}
+    web = of(wide([*WIDE_TRAFFIC, flow(WEB, api_server, 443, "egress", dst_ip="198.51.100.20")]), "web")
+    assert not web["directions"]["egress"]["observedUnexplained"], "the 0.0.0.0/0 rule allows it"
+    assert web["proposal"]["state"] == "not-proposed"
+    assert "control plane outside the cluster" in web["proposal"]["reasons"][0]
+    assert "pinned to the exact address observed" in observed.HEADER and "never pinned" in observed.HEADER
+
+
+def _dns_cluster(rule_ports: list[dict[str, Any]], *more: dict[str, Any], peer: Any = None) -> list[dict[str, Any]]:
+    web = policy("web", "web", egress=[API_8080, {"to": [peer or DNS_PEER], "ports": rule_ports}, *more], ingress=[])
+    docs = cluster(web, EXACT[1])
+    coredns = next(d for d in docs if d["metadata"]["name"] == "coredns")
+    coredns["spec"]["template"]["spec"]["containers"][0]["ports"] = [
+        {"name": "dns", "containerPort": 53, "protocol": "UDP"},
+        {"name": "dns-tcp", "containerPort": 53, "protocol": "TCP"},
+        {"name": "metrics", "containerPort": 9153, "protocol": "TCP"},
+    ]
+    return docs
+
+
+DB_RULE = {"to": [{"podSelector": {"matchLabels": {"app": "db"}}}], "ports": [{"protocol": "TCP", "port": 5432}]}
+
+
+def test_dns_by_a_named_port_is_kept_as_dns() -> None:
+    """rt35 M2. `port: dns-tcp` is CoreDNS's own name for TCP 53; it was read as any other unseen port and cut."""
+    named = [
+        {"protocol": "UDP", "port": "dns"},
+        {"protocol": "TCP", "port": "dns-tcp"},
+        {"protocol": "TCP", "port": "metrics"},
+    ]
+    web = of(compiled(_dns_cluster(named, DB_RULE), traffic()), "web")
+    never = {r["path"].rpartition(", ")[2]: r.get("kept") for r in web["directions"]["egress"]["allowedNeverSeen"]}
+    assert never["TCP dns-tcp"] and never["TCP metrics"] is None and never["TCP 5432"] is None
+    (resolver,) = [r for r in web["proposal"]["policy"]["spec"]["egress"] if r["to"] == [DNS_PEER]]
+    assert resolver["ports"] == [{"protocol": "TCP", "port": 53}, {"protocol": "UDP", "port": 53}]
+    # A resolver the input does not hold: nothing declares the name, so it is kept by name, as the policy wrote it.
+    elsewhere = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "dns"}}}
+    web = of(
+        compiled(_dns_cluster([{"protocol": "TCP", "port": "dns-tcp"}], DNS_RULE, DB_RULE, peer=elsewhere), traffic()),
+        "web",
+    )
+    assert {"to": [elsewhere], "ports": [{"protocol": "TCP", "port": "dns-tcp"}]} in web["proposal"]["policy"]["spec"][
+        "egress"
+    ]
+    assert observed.validate_policy(web["proposal"]["policy"]) == []
+
+
+def test_a_resolver_seen_on_udp_is_kept_on_tcp_only_where_the_policies_allow_it() -> None:
+    """rt35 M2. With no egress policy, or a rule for every port, DNS was kept on UDP 53 alone."""
+    open_egress = policy("web", "web", ingress=[])
+    (resolver,) = [
+        r
+        for r in of(compiled(cluster(open_egress, EXACT[1]), traffic()), "web")["proposal"]["policy"]["spec"]["egress"]
+        if r["to"] == [DNS_PEER]
+    ]
+    assert resolver["ports"] == [{"protocol": "TCP", "port": 53}, {"protocol": "UDP", "port": 53}]
+    # The policy allows UDP 53 to the resolver and nothing else of DNS: a proposal must not widen it.
+    udp_only = policy("web", "web", egress=[API_8080, DNS_RULE, DB_RULE], ingress=[])
+    (resolver,) = [
+        r
+        for r in of(compiled(cluster(udp_only, EXACT[1]), traffic()), "web")["proposal"]["policy"]["spec"]["egress"]
+        if r["to"] == [DNS_PEER]
+    ]
+    assert resolver["ports"] == [{"protocol": "UDP", "port": 53}]
+
+
+def test_a_target_inside_a_directory_the_run_reads_is_refused(tmp_path: Path) -> None:
+    """rt35 L1. The file does not exist yet, so it is no input today; the next run would read it as a policy."""
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "cluster.yaml").write_text(yaml.safe_dump_all(cluster(WIDE, EXACT[1])), encoding="utf-8")
+    flows = tmp_path / "flows.json"
+    flows.write_text("".join(line + "\n" for line in WIDE_TRAFFIC), encoding="utf-8")
+    base = ["posture", "netpol", "-f", str(tmp_path / "in"), "--flows", str(flows), "-n", "shop"]
+    base += ["--window-start", START, "--window-end", END, "--write-policy"]
+    for target in (tmp_path / "in" / "proposed.yaml", tmp_path / "in" / "sub" / "proposed.yaml"):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main([*base, str(target)])
+        assert rc == 2 and "which -f reads" in err.getvalue() and not target.exists(), err.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = cli.main([*base, str(tmp_path / "proposed.yaml")])
+    assert rc == 0 and (tmp_path / "proposed.yaml").exists(), err.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (lambda p: p["metadata"].update(name="web\n---\nkind: Pod"), "its name is not a plain Kubernetes name"),
+        (lambda p: p["metadata"].update(name="web\x1b[31m"), "its name is not a plain Kubernetes name"),
+        (
+            lambda p: p["spec"]["egress"][2]["to"][0]["podSelector"]["matchLabels"].update(app="db\x1b[2J"),
+            "labels are not plain",
+        ),
+        (lambda p: p["spec"]["podSelector"]["matchLabels"].update(tier="a\u2028b"), "spec.podSelector has labels"),
+        (lambda p: p["spec"]["egress"][3]["ports"][0].update(port="dns\x07"), "nor a port name"),
+    ],
+    ids=[
+        "a name that starts a document",
+        "an escape in a name",
+        "an escape in a peer label",
+        "a line break in a label",
+        "a port name",
+    ],
+)
+def test_a_policy_whose_text_is_not_plain_is_refused_before_anything_is_rendered(
+    tmp_path: Path, change: Any, why: str
+) -> None:
+    """rt35 L4. A control character in a NetworkPolicy's name cut the header's `replaces:` line short of the name
+    the annotation carried, and an escape in one reached the parse-back guard as an internal error (exit 4)."""
+    import copy
+
+    hostile = copy.deepcopy(WIDE)
+    change(hostile)
+    assert why in _refused(tmp_path, cluster(hostile, EXACT[1]))
