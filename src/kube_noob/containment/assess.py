@@ -411,9 +411,19 @@ def _sensed(
         targets = [(ref, a.objective, f"running:{what}") for ref in owners] or [
             (ref, "RC-4", sensor_module.unheld(a.ns, a.pod, what)) for ref, _site in w.by_ns.get(a.ns, [])
         ]
+        prim = a.primitive
+        if prim is not None and owners:
+            # A module loaded, a BPF program, a raw socket: the primitive's own edge, not the alert's (G519).
+            how = f"{a.sensor} {a.hook or a.rule}, {a.at or 'an unknown time'}"
+            where = "node" if prim.objective == "RC-7" else "network"
+            targets = [(ref, prim.objective, f"{where}:{prim.what} in pod {a.pod} ({how})") for ref in owners]
         for ref, oid, dst in targets:
-            source = Source("export", sensors.digest, f"{a.sensor} alert {a.at or '(no time)'}")
-            edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
+            locator = f"{a.sensor} alert {a.at or '(no time)'}" + (f" {a.hook}" if a.hook else "")
+            source = Source("export", sensors.digest, locator)
+            if prim is not None and owners:
+                edge = Edge(f"workload:{ref}", dst, prim.relation, prim.state, source, sensor_module.KERNEL_BASIS)
+            else:
+                edge = Edge(f"workload:{ref}", dst, "can", "undetermined", source, sensor_module.BASIS)
             merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].append(edge)
     by_address = _pod_by_address(named)
     placeless: list[str] = []
@@ -774,9 +784,12 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
     for a in sensed["alerts"][:10]:
         where = f"pod '{flat(a['pod'])}'" if a["pod"] else "no pod named"
         stock = f", a stock rule read by its name, on {flat(a.get('objective', 'RC-1'))}" if a.get("stock") else ""
+        hook = f", kprobe {flat(a['hook'])}" if a.get("hook") else ""
+        # G519: what the event shows, on the objective it takes away.
+        prim = f": {flat(a['primitive'])}, on {flat(a.get('objective', 'RC-1'))}" if a.get("primitive") else ""
         out.append(
-            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}{stock}) in {where} "
-            f"at {flat(a['at'])}"
+            f"  alert: {flat(a['sensor'])} '{flat(a['rule'])}' ({flat(a['severity'])}{stock}{hook}) in {where} "
+            f"at {flat(a['at'])}{prim}"
         )
     more = max(0, len(sensed["alerts"]) - 10) + int(sensed["alertsWithheld"])
     if more:
@@ -789,6 +802,25 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
             + ", ".join(f"'{flat(q['rule'])}' x{q['count']}" for q in quiet[:10])
             + (f" and {len(quiet) - 10 + more_quiet} more rules" if len(quiet) > 10 or more_quiet else "")
         )
+    kernel = sensed.get("kernel") or {}
+    for key, label, field in (
+        ("unrecognisedHooks", "kprobe hooks not read for a primitive (each still an alert on RC-1)", "hook"),
+        (
+            "hostPrimitives",
+            "kernel or socket primitives in a process on the node itself, not placed (undetermined)",
+            "what",
+        ),
+        ("unreadArguments", "known hooks whose arguments could not be read", "what"),
+        ("unreadEventKinds", "TracingPolicy event kinds read for no primitive (each still an alert on RC-1)", "kind"),
+    ):
+        listed = kernel.get(key) or []
+        if listed:
+            withheld = int(kernel.get(f"{key}Withheld", 0))
+            out.append(
+                f"  {label}: "
+                + ", ".join(f"'{flat(x[field])}' x{x['count']}" for x in listed[:10])
+                + (f" and {len(listed) - 10 + withheld} more" if len(listed) > 10 or withheld else "")
+            )
     for f in sensed.get("flows", [])[:10]:
         out.append(f"  connection out: pod '{flat(f['pod'])}' reached {flat(f['to'])} at {flat(f['at'])} (Hubble)")
     for r in sensed.get("refuted", [])[:10]:

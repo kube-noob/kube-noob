@@ -524,6 +524,36 @@ def _canary(sensed: dict[str, Any]) -> str:
     return out
 
 
+def _kernel(kernel: object) -> str:
+    """Kprobe hooks not read for a primitive, and primitives in the node's own processes (G519)."""
+    if kernel is None:
+        return ""
+    if not isinstance(kernel, dict):
+        return '<p class="unreadable">The kernel primitives section is unreadable; read the JSON report.</p>'
+    out = ""
+    for key, title, field in (
+        ("unrecognisedHooks", "Kprobe hooks not read for a primitive, each still an alert on RC-1", "hook"),
+        ("hostPrimitives", "Kernel or socket primitives in a process on the node itself, not placed", "what"),
+        ("unreadArguments", "Known hooks whose arguments could not be read", "what"),
+        ("unreadEventKinds", "TracingPolicy event kinds read for no primitive, each still an alert on RC-1", "kind"),
+    ):
+        listed = _items(kernel.get(key))
+        if listed is None:
+            out += f'<p class="unreadable">{title}: unreadable; read the JSON report.</p>'
+        elif listed:
+            out += (
+                f"<h3>{title}</h3><ul>"
+                + "".join(
+                    f"<li>{_t(x.get(field), 200)}: {_t(x.get('count'), 12)}</li>"
+                    if isinstance(x, dict)
+                    else '<li class="unreadable">an unreadable entry</li>'
+                    for x in listed
+                )
+                + f"{_more(kernel.get(key + 'Withheld'))}</ul>"
+            )
+    return out
+
+
 def _sensors(sensed: object) -> tuple[str, bool]:
     """What a runtime sensor saw, and whether that section was readable."""
     if sensed is None:
@@ -541,8 +571,12 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         rows = "".join(
             f"<li><b>{_t(a.get('sensor'), 20)}</b> rule {_t(a.get('rule'), 200)} ({_t(a.get('severity'), 30)}"
             f"{', a stock rule read by its name, on ' + _t(a.get('objective'), 8) if a.get('stock') is True else ''}"
+            f"{', kprobe ' + _t(a.get('hook'), 120) if a.get('hook') else ''}"
             ") in "
-            f"{_t(a.get('pod'), 200) or 'no pod it names'} <time>{_t(a.get('at'), 60)}</time></li>"
+            f"{_t(a.get('pod'), 200) or 'no pod it names'} <time>{_t(a.get('at'), 60)}</time>"
+            # G519: what the event shows, on the objective it takes away.
+            f"{': ' + _t(a.get('primitive'), 200) + ', on ' + _t(a.get('objective'), 8) if a.get('primitive') else ''}"
+            "</li>"
             if isinstance(a, dict)
             else '<li class="unreadable">an unreadable entry</li>'
             for a in alerts
@@ -608,6 +642,7 @@ def _sensors(sensed: object) -> tuple[str, bool]:
         )
     elif quiet is None:
         body += '<p class="unreadable">The list of noted rules is unreadable; read the JSON report.</p>'
+    body += _kernel(sensed.get("kernel"))
     noted = _count(sensed.get("noted"))
     lead = (
         f"{_t(sensed.get('lines'), 12)} events read; {noted if noted is not None else 'an unreadable count of'} "
