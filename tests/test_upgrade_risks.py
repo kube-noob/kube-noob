@@ -209,9 +209,43 @@ def test_non_matching_edges_and_targets_outside_the_snapshot() -> None:
     old = ur.risks("4.16.1", "4.17.2")
     assert old["risks"] == [] and old["covered"] is False and "4.18 and later" in old["note"]
     new = ur.risks("5.0.1", "5.1.1")
-    assert new["risks"] == [] and new["covered"] is False and "newer than" in new["note"]
+    assert new["risks"] == [] and new["covered"] is False and "newer than every target" in new["note"]
     for out in (quiet, old, new):
         assert "channel" in out["channelNote"]
+
+
+def test_coverage_is_decided_per_minor_never_by_the_newest_target_of_the_snapshot(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """G527: with 5.0 targets in the data, 4.23.1 and a 4.22.z past the data's newest 4.22 release sat below the
+    snapshot's newest target and read `covered` with "No risk is declared" -- an unknown read as no risk."""
+    # Negative control first: a target the 4.22 data holds is covered and lists its risks.
+    known = ur.risks("4.21.3", "4.22.17")
+    assert known["covered"] is True and "note" not in known
+    assert "VSphereConfigCloudControllerCrash" in _names(known)
+    inside = ur.risks("4.22.10", "4.22.15")  # below the newest 4.22 target, no edge declared for it
+    assert inside["covered"] is True and "No risk is declared" in inside["note"]
+    # A minor the data holds no edge for is not looked up.
+    gap = ur.risks("4.22.17", "4.23.1")
+    assert gap["risks"] == [] and gap["covered"] is False
+    assert "no upgrade-risk data for OpenShift 4.23" in gap["note"] and "No risk is declared" not in gap["note"]
+    # A z-stream above the newest release its minor's data names is not looked up either.
+    newest = ur.get_index()._newest_by_minor[(4, 22)]
+    past = f"4.22.{newest[2] + 8}"
+    above = ur.risks("4.22.10", past)
+    assert above["risks"] == [] and above["covered"] is False and "No risk is declared" not in above["note"]
+    assert f"newer than the newest 4.22 release in this snapshot's data, 4.22.{newest[2]}" in above["note"]
+    for out in (gap, above):
+        assert "channel" in out["channelNote"]
+    # The tool and the command line carry it; the text header never reads "0 declared risks".
+    assert tk.Toolkit(load_settings()).upgrade_risks(tk.UpgradeRisksIn(current="4.22.17", target="4.23.1")) == gap
+    assert cli_main(["upgrade-risks", "--from", "4.22.17", "--to", "4.23.1"]) == 0
+    text = capsys.readouterr().out
+    assert (
+        "NOT LOOKED UP" in text and "declared risks" not in text and "no upgrade-risk data for OpenShift 4.23" in text
+    )
+    assert cli_main(["upgrade-risks", "--from", "4.21.3", "--to", "4.22.17"]) == 0
+    assert "2 declared risks" in capsys.readouterr().out
 
 
 def test_a_version_that_matches_from_only_partially_does_not_match() -> None:

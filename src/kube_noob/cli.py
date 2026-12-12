@@ -641,7 +641,11 @@ def _print_upgrade_risks(out: dict[str, Any]) -> None:
     edge, counts = out["edge"], out["counts"]
     arch = f" ({edge['architecture']})" if edge["architecture"] else ""
     summary = ", ".join(f"{n} {v}" for v, n in counts.items() if n) or "none"
-    _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
+    if out.get("covered") is False:
+        # Not looked up is not zero risks (G527): the header must not read "0 declared risks (none)".
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: NOT LOOKED UP -- outside the bundled snapshot")
+    else:
+        _tprint(f"Update {edge['from']} -> {edge['to']}{arch}: {len(out['risks'])} declared risks ({summary})")
     for r in out["risks"]:
         _tprint()
         _tprint(f"{r['verdict'].upper()}  {r['name']}")
