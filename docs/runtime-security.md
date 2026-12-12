@@ -103,6 +103,56 @@ spec:
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --format html
 ```
 
+### Export the verdict: SARIF and OSCAL
+
+The same report as two documents an authorization package takes, with the NIST SP 800-53 Rev. 5 controls each
+objective gives evidence about (the table is under [the controls catalogue](#the-controls-catalogue), and
+`kube-noob posture controls --format json` prints it per control under `nist`):
+
+```bash
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --format sarif > contain.sarif
+kube-noob posture contain -f cluster-export/ --profile profile.yaml --oscal > contain-oscal.json
+```
+
+- **SARIF 2.1.0** (`--format sarif`): one rule per objective RC-1 to RC-8, and one per runtime control whose
+  evidence wrote an edge, each with a `security-severity`. One result per workload objective that is not contained,
+  every one an `error`, so a code-scanning check does not stay green on an exit-5 report: `not-contained` names each
+  path that holds under `relatedLocations` and `properties.paths`; `undetermined` (and `contradicted`, and
+  `not evaluated`) has a message that starts `Undetermined:`, and `properties.state` says which. What leaves the
+  whole report undetermined (an object refused, an evidence file nobody read, no workload, a workload whose verdict
+  none of its objectives explains) is a result under `kube-noob/containment-undetermined`. A workload is located in
+  its file, a file inside a `-f` directory included, only when the input holds its name once. A contained workload writes no result: `runs[0].invocations[0]` carries
+  `exitCode` and, under `properties`, the report's `verdict`, every workload's verdict and the count of workload
+  objectives by state, so an empty `results` is read beside the verdict and never instead of it.
+- **OSCAL 1.2.3 assessment-results** (`--oscal`, `--oscal-import-ap HREF`): one observation per workload objective,
+  whose `state` property is the report's word. One finding per NIST SP 800-53 control: `not-satisfied` when a mapped
+  objective has a proven path out, `satisfied` only when every mapped workload objective is contained and nothing
+  about the report is undetermined -- one undetermined objective on any workload, or one report-level gap, and no
+  control is satisfied. A control that is not determined gets no finding: it is under `exclude-controls` and in a
+  `control-not-determined` property. A finding names only the objectives that have a row; RC-8, which is written
+  only for a workload with a cloud identity, is listed as `containment-objective-not-reported` where none has one.
+  With `--collected-at` every timestamp is that time and the document is the same bytes on every run; without it
+  they are the wall clock, and the `clock` property says which.
+
+In both documents:
+
+- **A deficiency and an evidence gap are different things.** `classification` is `deficiency` for a proven path out
+  and `evidence-gap` for an objective that is undetermined, contradicted or not evaluated. Both fail a check in
+  SARIF; only a deficiency is a `not-satisfied` finding in OSCAL. A gap is something to supply, not a weakness to
+  plan a remediation for.
+- **Every reason is a record.** SARIF `properties.reasonDetails` and the OSCAL `reason` properties give each
+  reason's kind (`path-out`, `assumption-not-accepted`, `evidence-undetermined`, `path-not-followed`,
+  `no-path-followed`, `not-evaluated`, `readings-disagree`), the path it is about, the assumptions nobody accepted,
+  and the source it was read from with its locator and SHA-256. Every reason of every objective is there: the
+  report's own list stops at 50 per workload and says how many it withheld (`reasonsWithheld`).
+- **The run is identified by what it read.** `runId` (SARIF `automationDetails.guid`, OSCAL `run-id`) is a v5 uuid
+  over the manifests' digest, every evidence digest, the whole profile, `--collected-at`, `--cloud-cluster`, the
+  canary, the image and audit-policy digests, every objective's state and the release; the digests are beside it.
+  SARIF holds no clock, and every uuid in the OSCAL document is derived from content.
+
+The exit code is the report's in both. `--fix` is refused with either, because neither carries its remediation
+section.
+
 ## Lateral movement
 
 A pod that cannot reach the internet, its node or the API server is still not contained if it can move sideways.
@@ -409,6 +459,33 @@ What each one checks:
 | `cluster-dns-is-not-a-relay` | the cluster resolver carries nothing out: it answers cluster names or forwards to a filter | RC-4 |
 | `websocket-upgrade-needs-create` | the API server is Kubernetes 1.35 or later with AuthorizePodWebsocketUpgradeCreatePermission on, so get on pods/exec without create opens nothing | RC-2, RC-3 |
 | `devices-do-not-reach-the-node` | a device a pod asks for (a GPU, an SR-IOV function) gives it no way to the node | RC-1 |
+
+#### NIST SP 800-53 Rev. 5 and SP 800-190
+
+Which controls a containment objective or a runtime control gives evidence about. A mapping is not an assessment of the control, and a row here does not make a system compliant.
+
+- NIST SP 800-53: [NIST SP 800-53 Rev. 5, Security and Privacy Controls for Information Systems and Organizations](https://github.com/usnistgov/oscal-content/blob/main/nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_catalog.json), 5.2.0; every id and title checked against it on 2026-12-11.
+- NIST SP 800-190: [NIST SP 800-190, Application Container Security Guide](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-190.pdf), September 2017; **not checked against the publication**, so `--format sarif` and `--oscal` do not cite it.
+
+| Control | NIST SP 800-53 Rev. 5 | NIST SP 800-190 |
+|---|---|---|
+| RC-1 | **AC-6** Least Privilege: the pod runs with no more privilege than Pod Security restricted allows; **CM-7** Least Functionality: capabilities, host namespaces and devices its function does not need are paths out; **SC-39** Process Isolation: the container keeps its own execution domain: nothing privileged, no host namespace or path | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
+| RC-2 | **AC-3** Access Enforcement: what RBAC enforces for every identity the pod holds; **AC-6** Least Privilege: no held identity carries a right that escalates; **IA-5** Authenticator Management: which tokens and credentials are mounted into the pod | 4.3 Orchestrator Countermeasures |
+| RC-3 | **AC-6** Least Privilege: no held identity can become another one; **IA-5** Authenticator Management: rights that mint tokens or issue client certificates issue authenticators | 4.3 Orchestrator Countermeasures |
+| RC-4 | **SC-7** Boundary Protection: egress from the pod crosses a boundary the policies define; **SC-7(5)** Boundary Protection \| Deny by Default — Allow by Exception: egress is an allowlist: what no rule allows is denied; **AC-4** Information Flow Enforcement: where the pod's traffic may flow, peer by peer | 4.3 Orchestrator Countermeasures, 4.4 Container Countermeasures |
+| RC-5 | **CM-5** Access Restrictions for Change: who can change the guardrails, and what may rewrite the pod after review | 4.3 Orchestrator Countermeasures |
+| RC-6 | **SI-4** System Monitoring: evidence of a path that monitoring output shows | 4.4 Container Countermeasures |
+| RC-7 | **SC-39** Process Isolation: what leaving the container's execution domain would reach; **SC-4** Information in Shared System Resources: the node's credentials and co-tenant pods' tokens are shared resources of the node | 4.3 Orchestrator Countermeasures, 4.5 Host OS Countermeasures |
+| RC-8 | **AC-6** Least Privilege: the workload's account holds no cloud role beyond the cluster; **IA-5** Authenticator Management: the token that is exchanged for a cloud role, and cloud credentials in the spec | 4.3 Orchestrator Countermeasures |
+| RUN-AUDIT | **AU-6** Audit Record Review, Analysis, and Reporting: the API server's audit records are reviewed for what changes the verdict; **SI-4** System Monitoring: commands run in pods and tokens used from elsewhere are monitored events | 4.3 Orchestrator Countermeasures |
+| RUN-POLICY | **AU-2** Event Logging: which request types the audit policy logs; **AU-12** Audit Record Generation: whether the API server generates the records the verdict relies on | 4.3 Orchestrator Countermeasures |
+| RUN-SENSOR | **SI-4** System Monitoring: sensor alerts and forwarded flows from the reviewed pods | 4.4 Container Countermeasures |
+| RUN-PROCESS | **SI-7** Software, Firmware, and Information Integrity: a binary that ran and is not in the image is an unauthorized change to software; **CM-7** Least Functionality: what ran beyond the entrypoint, probes and hooks the manifest declares; **SI-4** System Monitoring: process executions in the pods are monitored events | 4.1 Image Countermeasures, 4.4 Container Countermeasures |
+| RUN-CLOUD | **AU-6** Audit Record Review, Analysis, and Reporting: cloud audit records are reviewed for role exchanges by the workload's account | 4.3 Orchestrator Countermeasures |
+| RUN-SEQUENCE | **AU-6** Audit Record Review, Analysis, and Reporting: audit, sensor and cloud records are correlated by pod identity; **IR-4** Incident Handling: steps that look like one intrusion are an input to detection and analysis | 4.3 Orchestrator Countermeasures, 4.4 Container Countermeasures |
+| RUN-EVIDENCE | **CA-7** Continuous Monitoring: every file of collected monitoring evidence is read or named as unread | - |
+| RUN-RECEIPT | **CA-7** Continuous Monitoring: the reviewed state is re-assessed in CI and drift from it fails the run; **SI-7** Software, Firmware, and Information Integrity: the manifests, evidence and verdict reviewed are bound by digest and checked unchanged | - |
+| RUN-TRIPWIRE | **SI-4** System Monitoring: Falco rules that watch for the event an accepted assumption rules out; **CA-7** Continuous Monitoring: an accepted assumption is monitored for the day it stops holding | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
 
 #### Evidence flags of `kube-noob posture contain`
 

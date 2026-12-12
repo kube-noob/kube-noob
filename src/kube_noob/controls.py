@@ -23,8 +23,10 @@ What the code already holds is read from the code, never written again here:
 
 What is written here, and held by ``tests/test_controls_catalogue.py``: the grouping of rules into controls (every
 rule and every image check is in exactly one), which assumptions each objective's edges rest on (checked against
-the edges the readers write), the attack classes, and the MITRE ATT&CK techniques -- each one checked on
-attack.mitre.org, its URL beside it.
+the edges the readers write), the attack classes, the MITRE ATT&CK techniques -- each one checked on
+attack.mitre.org, its URL beside it -- and the NIST table (:data:`NIST`, G518): which SP 800-53 Rev. 5 controls and
+SP 800-190 sections a containment objective or a runtime control gives evidence about, which the catalogue, the
+guide and the SARIF and OSCAL exports of `posture contain` all read.
 
 Not shipped in the Claude plugin: it reads the containment modules and the image audit, which the plugin leaves out.
 """
@@ -91,6 +93,205 @@ TECHNIQUES: dict[str, tuple[str, str]] = {
 
 def _technique_url(tid: str) -> str:
     return "https://attack.mitre.org/techniques/" + tid.replace(".", "/") + "/"
+
+
+# ------------------------------------------------------------------------------------------------ NIST (G518)
+
+#: Where each NIST reference below comes from, and when it was checked against its publisher. ``checked`` is the
+#: day every id and title of that framework in this module was compared with the source, or None when it was not:
+#: a framework with no ``checked`` day is shown in the catalogue and the guide, marked unchecked, and is NOT written
+#: into an evidence document (`posture contain --format sarif`, `--oscal`) -- see :func:`nist_evidence`.
+NIST_SOURCES: dict[str, dict[str, str | None]] = {
+    "800-53": {
+        "title": "NIST SP 800-53 Rev. 5, Security and Privacy Controls for Information Systems and Organizations",
+        # NIST_SP-800-53_rev5_catalog.json, catalogue version 5.2.0 (last-modified 2026-10-22, OSCAL 1.2.3), read
+        # whole on 2026-12-11: every id below resolves in it with this title, and each has an `<id>_obj` assessment
+        # objective, which is what an OSCAL finding targets.
+        "source": "https://github.com/usnistgov/oscal-content/blob/main/nist.gov/SP800-53/rev5/json/"
+        "NIST_SP-800-53_rev5_catalog.json",
+        "version": "5.2.0",
+        "checked": "2026-12-11",
+    },
+    "800-190": {
+        "title": "NIST SP 800-190, Application Container Security Guide",
+        # NOT checked: nvlpubs.nist.gov and csrc.nist.gov could not be reached on 2026-12-11, so the section numbers
+        # and titles in SP800_190 are as the guide is commonly cited (section 4, "Countermeasures for Major Risks")
+        # and nobody has compared them with the PDF. Only the five top-level countermeasure sections are named, no
+        # subsection. Compare them with the publication, then set the day here.
+        "source": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-190.pdf",
+        "version": "September 2017",
+        "checked": None,
+    },
+}
+
+#: NIST SP 800-53 Rev. 5 controls a containment objective or a runtime control gives evidence about: id -> title,
+#: as the catalogue publishes it (an enhancement as "Control | Enhancement", the way `audit.controls.TITLES` writes
+#: one). Not used, on purpose: IA-2 (organizational users; a workload's token is not one) and RA-5 (vulnerability
+#: scanning; containment reads no vulnerability data).
+NIST_800_53: dict[str, str] = {
+    "AC-3": "Access Enforcement",
+    "AC-4": "Information Flow Enforcement",
+    "AC-6": "Least Privilege",
+    "AU-2": "Event Logging",
+    "AU-6": "Audit Record Review, Analysis, and Reporting",
+    "AU-12": "Audit Record Generation",
+    "CA-7": "Continuous Monitoring",
+    "CM-5": "Access Restrictions for Change",
+    "CM-7": "Least Functionality",
+    "IA-5": "Authenticator Management",
+    "IR-4": "Incident Handling",
+    "SC-4": "Information in Shared System Resources",
+    "SC-7": "Boundary Protection",
+    "SC-7(5)": "Boundary Protection | Deny by Default \u2014 Allow by Exception",
+    "SC-39": "Process Isolation",
+    "SI-4": "System Monitoring",
+    "SI-7": "Software, Firmware, and Information Integrity",
+}
+
+#: NIST SP 800-190 section 4, the countermeasures: section -> title. All five are listed so the table says which
+#: one no containment control maps to (4.2: the registry is the image audit's and the audit rules' subject).
+SP800_190: dict[str, str] = {
+    "4.1": "Image Countermeasures",
+    "4.2": "Registry Countermeasures",
+    "4.3": "Orchestrator Countermeasures",
+    "4.4": "Container Countermeasures",
+    "4.5": "Host OS Countermeasures",
+}
+
+#: THE table (G518): containment objective or runtime control -> (800-53 controls, each with one short reason it
+#: is evidence about that control; 800-190 sections). The catalogue (`posture controls`), the guide
+#: (`scripts/controls_doc.py`), the SARIF rules and the OSCAL findings of `posture contain` all read this and
+#: nothing else. A mapping says which control a verdict is evidence about; it is not an assessment of the control.
+NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
+    "RC-1": (
+        (
+            ("AC-6", "the pod runs with no more privilege than Pod Security restricted allows"),
+            ("CM-7", "capabilities, host namespaces and devices its function does not need are paths out"),
+            ("SC-39", "the container keeps its own execution domain: nothing privileged, no host namespace or path"),
+        ),
+        ("4.4", "4.5"),
+    ),
+    "RC-2": (
+        (
+            ("AC-3", "what RBAC enforces for every identity the pod holds"),
+            ("AC-6", "no held identity carries a right that escalates"),
+            ("IA-5", "which tokens and credentials are mounted into the pod"),
+        ),
+        ("4.3",),
+    ),
+    "RC-3": (
+        (
+            ("AC-6", "no held identity can become another one"),
+            ("IA-5", "rights that mint tokens or issue client certificates issue authenticators"),
+        ),
+        ("4.3",),
+    ),
+    "RC-4": (
+        (
+            ("SC-7", "egress from the pod crosses a boundary the policies define"),
+            ("SC-7(5)", "egress is an allowlist: what no rule allows is denied"),
+            ("AC-4", "where the pod's traffic may flow, peer by peer"),
+        ),
+        ("4.3", "4.4"),
+    ),
+    "RC-5": ((("CM-5", "who can change the guardrails, and what may rewrite the pod after review"),), ("4.3",)),
+    "RC-6": ((("SI-4", "evidence of a path that monitoring output shows"),), ("4.4",)),
+    "RC-7": (
+        (
+            ("SC-39", "what leaving the container's execution domain would reach"),
+            ("SC-4", "the node's credentials and co-tenant pods' tokens are shared resources of the node"),
+        ),
+        ("4.3", "4.5"),
+    ),
+    "RC-8": (
+        (
+            ("AC-6", "the workload's account holds no cloud role beyond the cluster"),
+            ("IA-5", "the token that is exchanged for a cloud role, and cloud credentials in the spec"),
+        ),
+        ("4.3",),
+    ),
+    "RUN-AUDIT": (
+        (
+            ("AU-6", "the API server's audit records are reviewed for what changes the verdict"),
+            ("SI-4", "commands run in pods and tokens used from elsewhere are monitored events"),
+        ),
+        ("4.3",),
+    ),
+    "RUN-POLICY": (
+        (
+            ("AU-2", "which request types the audit policy logs"),
+            ("AU-12", "whether the API server generates the records the verdict relies on"),
+        ),
+        ("4.3",),
+    ),
+    "RUN-SENSOR": ((("SI-4", "sensor alerts and forwarded flows from the reviewed pods"),), ("4.4",)),
+    "RUN-PROCESS": (
+        (
+            ("SI-7", "a binary that ran and is not in the image is an unauthorized change to software"),
+            ("CM-7", "what ran beyond the entrypoint, probes and hooks the manifest declares"),
+            ("SI-4", "process executions in the pods are monitored events"),
+        ),
+        ("4.1", "4.4"),
+    ),
+    "RUN-CLOUD": (
+        (("AU-6", "cloud audit records are reviewed for role exchanges by the workload's account"),),
+        ("4.3",),
+    ),
+    "RUN-SEQUENCE": (
+        (
+            ("AU-6", "audit, sensor and cloud records are correlated by pod identity"),
+            ("IR-4", "steps that look like one intrusion are an input to detection and analysis"),
+        ),
+        ("4.3", "4.4"),
+    ),
+    "RUN-EVIDENCE": ((("CA-7", "every file of collected monitoring evidence is read or named as unread"),), ()),
+    "RUN-RECEIPT": (
+        (
+            ("CA-7", "the reviewed state is re-assessed in CI and drift from it fails the run"),
+            ("SI-7", "the manifests, evidence and verdict reviewed are bound by digest and checked unchanged"),
+        ),
+        (),
+    ),
+    "RUN-TRIPWIRE": (
+        (
+            ("SI-4", "Falco rules that watch for the event an accepted assumption rules out"),
+            ("CA-7", "an accepted assumption is monitored for the day it stops holding"),
+        ),
+        ("4.4", "4.5"),
+    ),
+}
+
+
+def nist_of(control: str) -> dict[str, Any] | None:
+    """The NIST references of one catalogue control from :data:`NIST`, or None when the table maps it to none:
+    ``{"800-53": [{id, title, why}], "800-190": [{section, title}], "checked": {framework: day or None}}``.
+    None, never empty lists: an empty list would read as "checked, and it maps to nothing"."""
+    row = NIST.get(control)
+    if row is None:
+        return None
+    found, sections = row
+    return {
+        "800-53": [{"id": cid, "title": NIST_800_53[cid], "why": why} for cid, why in found],
+        "800-190": [{"section": s, "title": SP800_190[s]} for s in sections],
+        # Per control, so a reader of one entry sees it without the catalogue's `nist` list: the day each
+        # framework's ids were checked against its publisher, or null for one nobody checked (rt24 L1).
+        "checked": {framework: src["checked"] for framework, src in NIST_SOURCES.items()},
+    }
+
+
+def nist_evidence(control: str) -> dict[str, list[str]]:
+    """What an evidence document may cite for ``control``: framework -> ids, for the frameworks whose ids were
+    checked against their publisher (:data:`NIST_SOURCES`) and that the table maps the control to. A framework
+    nobody checked is absent, so a SARIF or OSCAL file never carries a citation that was written from memory."""
+    row = NIST.get(control)
+    out: dict[str, list[str]] = {}
+    if row is None:
+        return out
+    by_framework = {"800-53": [cid for cid, _why in row[0]], "800-190": list(row[1])}
+    for framework, ids in by_framework.items():
+        if ids and NIST_SOURCES[framework]["checked"]:
+            out[framework] = ids
+    return out
 
 
 @dataclass(frozen=True)
@@ -206,12 +407,26 @@ class Control:
         }
         if self.rules:
             out["rules"] = list(self.rules)
+        nist = nist_of(self.id) or _nist_of_rules(self.rules)
+        if nist:
+            out["nist"] = nist
         if self.family == "containment":
             out["required"] = bool(self.required)
             out["decides"] = bool(self.decides)
             out["closesUnder"] = list(self.closes_under)
         out["evidence"] = list(self.evidence)
         return out
+
+
+def _nist_of_rules(rules: tuple[str, ...]) -> dict[str, Any] | None:
+    """The 800-53 controls the audit's own table (`audit.controls.RULE_CONTROLS`) maps a control's rules to: read,
+    never written again here. None for a control none of whose checks is an audit rule (the image checks)."""
+    from kube_noob.audit.controls import RULE_CONTROLS, TITLES
+
+    found = sorted({c for r in rules for c in RULE_CONTROLS.get(r, ())})
+    if not found:
+        return None
+    return {"800-53": [{"id": c, "title": TITLES[c]} for c in found]}
 
 
 # ---------------------------------------------------------------------------------------------- image (build audit)
@@ -885,6 +1100,7 @@ def catalogue() -> dict[str, Any]:
         "surfaces": [s.as_dict() for s in SURFACES],
         "families": [{"id": k, "title": v} for k, v in FAMILIES.items()],
         "assumptions": [{"id": k, "claims": v} for k, v in KNOWN_ASSUMPTIONS.items()],
+        "nist": [{"framework": k, **v} for k, v in NIST_SOURCES.items()],
         "controls": [c.as_dict() for c in found],
         "evidence": _evidence(found),
     }
@@ -919,6 +1135,13 @@ def render_text(cat: dict[str, Any]) -> str:
                 lines.append(f"  {'':<17} evidence: {', '.join(c['evidence'])}")
             if c["attack"]:
                 lines.append(f"  {'':<17} ATT&CK: {', '.join(t['id'] for t in c['attack'])}")
+            for framework, key in (("800-53", "id"), ("800-190", "section")):
+                refs = (c.get("nist") or {}).get(framework) or []
+                # A framework whose ids nobody compared with the publication says so on its own line (rt24 L1).
+                checked = ((c.get("nist") or {}).get("checked") or {framework: True}).get(framework)
+                mark = "" if checked else " (unverified)"
+                if refs:
+                    lines.append(f"  {'':<17} NIST SP {framework}{mark}: {', '.join(r[key] for r in refs)}")
             lines.append(f"  {'':<17} run: {c['command']}")
     lines += ["", "An absence is never a pass, and evidence can only take a verdict away."]
     return "\n".join(lines) + "\n"

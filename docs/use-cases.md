@@ -1294,6 +1294,17 @@ kube-noob posture contain -f k8s/ --profile containment.yaml
 kube-noob --format json posture contain -f k8s/ -f rbac-export.yaml --profile containment.yaml
 ```
 
+**For an authorization package.** `--format sarif` writes the verdict as SARIF 2.1.0 (a result per workload
+objective that is not contained; an undetermined one is an `error` result marked `evidence-gap`, never an absence) and `--oscal` as an
+OSCAL assessment-results document with the NIST SP 800-53 Rev. 5 controls each objective gives evidence about
+(nothing is `satisfied` while anything in the report is undetermined). The mapping is in
+[runtime-security.md](runtime-security.md#the-controls-catalogue).
+
+```bash
+kube-noob posture contain -f k8s/ --profile containment.yaml --format sarif > contain.sarif
+kube-noob posture contain -f k8s/ --profile containment.yaml --oscal > contain-oscal.json
+```
+
 **Is it still true?** The verdict is about the objects it read. Give it the API server's audit log since then and it
 says what changed under it while the workload ran: a NetworkPolicy deleted, a role bound, a debugging container added,
 a command run in the pod. Any of those leaves the verdict undetermined (exit 5) and names who, what and when. The log

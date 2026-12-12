@@ -642,7 +642,15 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["-f", "M", "--fail-above", "30", "--require-complete"],
         ["--format", "json", "-f", "M", "--fail-above", "30"],
     ],
-    "posture contain": [["-f", "M"], ["--format", "yaml", "-f", "M"], ["--format", "json", "-f", "M"]],
+    "posture contain": [
+        ["-f", "M"],
+        ["--format", "yaml", "-f", "M"],
+        ["--format", "json", "-f", "M"],
+        # The two documents that replace the report (G518): a workload's name is in every result and title.
+        ["--format", "sarif", "-f", "M"],
+        ["--oscal", "-f", "M"],
+        ["--oscal", "--format", "yaml", "-f", "M"],
+    ],
     "posture tripwires": [["-f", "M"], ["--format", "json", "-f", "M"]],
     "posture controls": [[], ["--format", "json"], ["--format", "yaml"]],
     "posture snapshot": [["-f", "M", "-o", "OUT"]],
