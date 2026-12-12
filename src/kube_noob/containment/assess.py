@@ -28,6 +28,7 @@ from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
 from kube_noob.containment.profile import Profile
 from kube_noob.containment.sensors import SensorLog
+from kube_noob.errors import ConfigError
 
 SCHEMA = "kube-noob/containment v1"
 #: How many entries each ledger list carries before it says how many more there are.
@@ -140,9 +141,35 @@ def assess_documents(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    canary: str | None = None,
+    collected_at: str | None = None,
 ) -> dict[str, Any]:
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
-    the API audit log since the input was collected, which can only take a verdict away."""
+    the API audit log since the input was collected, which can only take a verdict away. ``canary``: the nonce of the
+    positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count."""
+    since: Any = None
+    exempted = 0
+    if canary is not None:
+        from kube_noob.containment import canary as canary_module
+
+        canary_module.check(canary)
+        if sensors is None:
+            raise ConfigError(
+                "a canary is looked for in the sensor's output (--sensor-events); give the sensor output too"
+            )
+        # Without it an old sensor file, and `--canary auto`'s unchanging nonce, would witness today (rt20 H2).
+        if not collected_at:
+            raise ConfigError(
+                "a canary counts from when the manifests were collected: give --collected-at (collected_at) with "
+                "--canary, so one from an older run of the sensor is not counted"
+            )
+        since = runtime.parse_time(collected_at)
+        if log is not None:
+            # The canary's own `kubectl exec` is not somebody entering a pod: the exact no-op, read from the request
+            # the API server recorded, is set aside and counted (rt20 M3).
+            kept = [e for e in log.events if not canary_module.is_exec(e, canary)]
+            exempted = len(log.events) - len(kept)
+            log = dataclasses.replace(log, events=kept)
     data = [d for d in docs if isinstance(d, dict)]
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
@@ -200,6 +227,12 @@ def assess_documents(
     sensed: dict[str, Any] | None = None
     if sensors is not None:
         sensed = _sensed(sensors, named, merged)
+        if canary is not None:
+            seen, why, coverage = canary_module.witness(sensors, named, merged, canary, since)
+            seen["auditExecsSetAside"] = exempted
+            sensed["canary"] = seen
+            sensed["reasons"] = [*sensed["reasons"], *why]
+            sensed["coverage"] = coverage
     clouded: dict[str, Any] | None = None
     if cloud is not None:
         clouded = _clouded(cloud, list(clusters), named, merged)
@@ -476,6 +509,8 @@ def assess_text(
     clusters: tuple[str, ...] = (),
     keep_edges: bool = False,
     evidence: dict[str, Any] | None = None,
+    canary: str | None = None,
+    collected_at: str | None = None,
 ) -> dict[str, Any]:
     """The containment report for manifest text (one or more YAML or JSON documents)."""
     from kube_noob.yamlio import load_documents
@@ -493,6 +528,8 @@ def assess_text(
         clusters=clusters,
         keep_edges=keep_edges,
         evidence=evidence,
+        canary=canary,
+        collected_at=collected_at,
     )
 
 
@@ -647,7 +684,44 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         f"sensor: {sensed['lines']} line(s), {len(sensed['alerts']) + sensed['alertsWithheld']} alert(s); "
         f"{sensed['note']}"
     ]
-    out += [f"sensor: {reason}" for reason in sensed["reasons"]]
+    out += [f"sensor: {flat(reason)}" for reason in sensed["reasons"]]
+    if sensed.get("coverage"):
+        out.append(f"sensor coverage: {flat(sensed['coverage'])}")
+    witness = sensed.get("canary")
+    if witness:
+        for s in witness["seen"][:10]:
+            out.append(
+                f"  canary seen: node '{flat(s['node'])}', pod '{flat(s['pod'])}' at {flat(s['at'])} "
+                f"({flat(s['sensor'])})"
+            )
+        more_seen = max(0, len(witness["seen"]) - 10) + int(witness["seenWithheld"])
+        if more_seen:
+            out.append(f"  and {more_seen} more canaries; --format json lists the first 50")
+        for key, title in (
+            ("nodesWithout", "no canary on"),
+            ("workloadsOnNodesWithout", "workloads on a node with no canary"),
+            ("nodeUnknown", "workloads whose node, or whose every pod's node, the input does not name"),
+            ("notRunning", "workloads that run no pod, which no sensor could see (read again when they run)"),
+        ):
+            listed = witness[key]
+            if listed:
+                more = max(0, len(listed) - 10) + int(witness[f"{key}Withheld"])
+                out.append(
+                    f"  {title}: "
+                    + ", ".join(f"'{flat(n)}'" for n in listed[:10])
+                    + (f" and {more} more" if more else "")
+                )
+        for s in witness["podsNotExported"][:10]:
+            wanted = s["desired"] if s["desired"] is not None else "a number the input does not give"
+            out.append(f"  pods not exported: '{flat(s['workload'])}' has {s['exported']} of {flat(wanted)}")
+        if witness["auditExecsSetAside"]:
+            out.append(
+                f"  {witness['auditExecsSetAside']} exec(s) in the audit log ran the canary's no-op and nothing "
+                "else: not read as a command run in a pod"
+            )
+        dropped = {k: n for k, n in witness["notCounted"].items() if n}
+        if dropped:
+            out.append("  canaries not counted: " + ", ".join(f"{flat(k)} {n}" for k, n in sorted(dropped.items())))
     for a in sensed["alerts"][:10]:
         where = f"pod '{flat(a['pod'])}'" if a["pod"] else "no pod named"
         stock = f", a stock rule read by its name, on {flat(a.get('objective', 'RC-1'))}" if a.get("stock") else ""

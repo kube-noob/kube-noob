@@ -661,6 +661,9 @@ def _runtime_controls() -> list[Control]:
                 "a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL "
                 "logs) to the metadata endpoint, the internet or a kubelet",
                 "a kube-noob tripwire alert, read back to the workload and the assumption it refutes",
+                "a canary (posture tripwires --canary, posture contain --canary --collected-at): the sensor's own "
+                "pipeline shown to see a known no-op on each node and runtime class a reviewed pod runs on; none seen, "
+                "none on a node, or a pod nobody exported, is undetermined",
                 "an alert that names no pod, or a line that is not an event: undetermined",
             ),
             "kube-noob posture contain -f k8s/ --sensor-events falco.json",
