@@ -2967,6 +2967,34 @@ def build_parser() -> argparse.ArgumentParser:
         "is 8 to 32 lowercase letters and digits, or `auto` for one made from the manifests. Tetragon needs no "
         "policy: its exec events carry the canary",
     )
+    ptw.add_argument(
+        "--enforce",
+        action="store_true",
+        help="runtime enforcement policy generation: instead of the Falco rules, write Tetragon "
+        "TracingPolicyNamespaced files that kill the process (Sigkill) and make the call fail (Override) for the "
+        "reviewed templates, one per reviewed workload and template, scoped to that workload's pods by its own "
+        "selector. Written, never applied: kube-noob contacts no cluster. Refused (exit 2) when a workload's scope "
+        "cannot be established, when a template may not be enforced, or when nothing would be generated. Promote "
+        "only after the tripwires have run and their matches were reviewed (docs/runtime-security.md)",
+    )
+    ptw.add_argument(
+        "--enforce-template",
+        default=None,
+        metavar="NAMES",
+        help="with --enforce: the reviewed templates to generate, separated by commas: module-load (a kernel module "
+        "loaded from the pod), escape-writes (a write to core_pattern, release_agent, sysrq-trigger and the other "
+        "node escape files), module-autoload (a module the kernel loads on a call's behalf; not generated unless "
+        "named: ordinary software needs those). Default: module-load,escape-writes. reverse-shell is monitor only and "
+        "is refused with the reason",
+    )
+    ptw.add_argument(
+        "--enforce-mode",
+        choices=("monitor", "enforce"),
+        default=None,
+        help="with --enforce: the policy-mode the policies are written with. Default monitor: Tetragon reports what a "
+        "policy matches and neither kills nor overrides. Give enforce, after the matches were reviewed, to write "
+        "policies that act",
+    )
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -5434,6 +5462,9 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob.containment import profile, tripwires
     from kube_noob.yamlio import load_documents
 
+    for flag, value in (("--enforce-template", a.enforce_template), ("--enforce-mode", a.enforce_mode)):
+        if value is not None and not a.enforce:
+            raise ConfigError(f"{flag} needs --enforce: without it the output is the monitor-only Falco rules")
     if not a.file:
         raise ConfigError("pass the manifests with -f (repeat for several)")
     prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
@@ -5442,11 +5473,64 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
         ap.refuse_if_no_objects(docs)
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
+    if a.enforce:
+        return _posture_enforce(a, [d.data for d in docs], prof)
     plan = tripwires.compile_documents([d.data for d in docs], prof, canary=a.canary)
     if a.format == "json":
         _emit(plan, fmt)
     else:
         _write_document(tripwires.render(plan))
+    return 0
+
+
+def _posture_enforce(a: argparse.Namespace, data: list[Any], prof: Any) -> int:
+    """`posture tripwires --enforce` (G525): runtime enforcement policy generation. Writes text and nothing else; a
+    run that cannot establish every reviewed workload's identity and scope, or would generate nothing, writes nothing
+    and exits 2. A workload left out for its verdict or its injected containers is listed, here and in the file."""
+    from kube_noob.containment import tripwires
+
+    templates = tripwires.choose_templates(a.enforce_template)
+    mode = a.enforce_mode or tripwires.DEFAULT_MODE
+    plan = tripwires.compile_enforcement(data, prof, templates, mode=mode, canary=a.canary)
+
+    def listed(rows: list[dict[str, str]]) -> str:
+        shown = [f"{tripwires._safe(r['workload'])}: {r['reason']}" for r in rows[:20]]
+        return "; ".join(shown) + (f"; and {len(rows) - len(shown)} more" if len(rows) > len(shown) else "")
+
+    if plan["refused"]:
+        raise ConfigError(
+            "runtime enforcement policy generation refused: the identity or scope of "
+            f"{len(plan['refused'])} reviewed workload(s) cannot be established, and nothing was written -- "
+            + listed(plan["refused"])
+            + ". Review fewer workloads with -f, or give each its own namespace, labels and selector"
+        )
+    if not plan["policies"]:
+        raise ConfigError(
+            "runtime enforcement policy generation refused: no reviewed workload got a policy, and an empty file "
+            "must not read as enforcement in place"
+            + (f" -- {listed(plan['notGenerated'])}" if plan["notGenerated"] else "")
+        )
+    if plan["notGenerated"]:
+        print(
+            f"{len(plan['notGenerated'])} workload(s) got no enforcement policy: {listed(plan['notGenerated'])}",
+            file=sys.stderr,
+        )
+    if mode == "enforce":
+        print(
+            "policy-mode enforce: these policies kill and override. Their scope was "
+            + tripwires._SCOPE_CHECKED
+            + f". {tripwires._CONFIRM_MODE[0].upper()}{tripwires._CONFIRM_MODE[1:]}.",
+            file=sys.stderr,
+        )
+    print(
+        f"policy-mode {mode}; policies per kernel function (kube-noob's limit is {tripwires.MAX_PER_HOOK}): "
+        + ", ".join(f"{call} {n}" for call, n in plan["policiesPerHook"].items()),
+        file=sys.stderr,
+    )
+    if a.format == "json":
+        _emit(plan, "json")
+    else:
+        _write_document(tripwires.render_enforcement(plan))
     return 0
 
 
