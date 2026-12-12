@@ -857,8 +857,8 @@ def _completeness(complete: object) -> tuple[str, bool]:
             body += f"<h4>Not proven either way</h4><ul>{_list(src['notProven'], 600)}</ul>"
         more = _more(src.get("withheld"), " entries")
         body += f"<ul>{more}</ul>" if more else ""
-        if src.get("state") == "unproven" and src.get("effect") == "caveat":
-            body += "<p>A caveat: no objective this report passed reads this source, so it changes no verdict.</p>"
+        if src.get("effect") == "caveat" and src.get("caveat"):
+            body += f"<p>A caveat: {_t(src.get('caveat'), 400)}.</p>"
     # G531: an unproven source an objective was passed on, and what --accept-unproven adds beside the verdict.
     unproven = complete.get("undetermined")
     if unproven is not None and not isinstance(unproven, list):

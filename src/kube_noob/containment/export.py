@@ -591,6 +591,16 @@ def sarif(
                 }
                 for source, text in not_proven(report)
             ),
+            # G531: a source that is a caveat (unprovable, or unproven and read by nothing passed), said as one.
+            *(
+                {
+                    "level": "note",
+                    "message": {"text": f"Evidence caveat: ({src.get('source')}) {src.get('caveat')}"[:2000]},
+                    "properties": {"source": str(src.get("source")), "kind": "evidence-caveat"},
+                }
+                for src in completeness_sources(report)
+                if src.get("effect") == "caveat" and src.get("caveat")
+            ),
             # G531, --accept-unproven: what the report would read, as a note that says it is not the verdict. The
             # results above and this invocation's exitCode are the verdict.
             *(
@@ -1067,6 +1077,7 @@ def assessment_results(
             # G531: whether an objective the report passed read this source: undetermined, a caveat, or none.
             *([_prop("evidence-completeness-effect", str(src["effect"]))] if src.get("effect") else []),
             *(_prop("evidence-relied-on-for", str(o)) for o in src.get("reliedOnFor") or []),
+            *([_noted("evidence-caveat", "caveat", src["caveat"])] if src.get("caveat") else []),
             _prop("input-digest", report.get("inputDigest") or ""),
             *(_noted("evidence-lost", "lost", x) for x in src.get("incomplete") or []),
             *(_noted("evidence-proven", "proven", x) for x in src.get("proven") or []),

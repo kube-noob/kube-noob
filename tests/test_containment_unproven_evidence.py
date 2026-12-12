@@ -12,6 +12,9 @@ The rules this file holds:
 - **"Reads" is per objective, from the readers** (`completeness.READS`): the audit log can take RC-1 to RC-5 and RC-8
   away, Falco and Tetragon RC-1, RC-3, RC-4 and RC-7, Hubble RC-4, CloudTrail RC-8. A source none of whose objectives
   the report passed for any workload is a caveat, said and changing nothing.
+- **A source no file of which could pass a check is never `unproven`.** Hubble and CloudTrail are `unprovable`: a
+  caveat in every renderer, negative evidence only. Giving one must not read worse than withholding it. What it
+  says it lost, and what it shows happened, still take the verdict away.
 - **`--accept-unproven` says what the report would read, and is not a verdict:** still undetermined, still exit 5.
 
 The negative controls come first: evidence whose checks passed still exits 0, and so does evidence no passed
@@ -45,6 +48,7 @@ from tests.test_containment_evidence_completeness import (
     _source,
 )
 from tests.test_containment_runtime import BASE, T0, _dep, _event
+from tests.test_containment_sensors import _flow
 from tests.test_containment_sideways import ALL
 
 Doc = dict[str, Any]
@@ -57,7 +61,7 @@ PROFILE = {
     "kind": "ContainmentProfile",
     "spec": {"acceptedAssumptions": sorted(ALL)},
 }
-FLOWS_LOST = {"lost_events": {"source": "HUBBLE_RING_BUFFER", "num_events_lost": 0}, "node_name": "n1", "time": "t"}
+DROPPED = _flow(verdict="DROPPED")
 
 
 def _section(report: Doc) -> Doc:
@@ -96,26 +100,81 @@ def _clouded(docs: list[Doc] | None = None, **more: Any) -> Doc:
     )
 
 
-def test_the_negative_control_an_unproven_source_no_passed_objective_reads_is_a_caveat() -> None:
-    """CloudTrail can only take RC-8 away, and no workload here carries an RC-8 assertion for it to hold up."""
+def test_the_negative_control_a_cloud_trail_beside_no_rc8_assertion_is_a_caveat() -> None:
+    """CloudTrail can only take RC-8 away, no workload here carries an RC-8 assertion, and no file of it could have
+    passed a check: unprovable, a caveat, exit 0."""
     report = _clouded()
     src = _source(report, "cloud-events")
     assert report["verdict"] == "contained" and report["exitCode"] == 0
     assert "RC-8" not in report["workloads"][0]["objectives"]
-    assert src["state"] == "unproven" and src["reads"] == ["RC-8"] and src["reliedOnFor"] == []
+    assert src["state"] == "unprovable" and src["failableChecks"] is False
+    assert src["reads"] == ["RC-8"] and src["reliedOnFor"] == []
     assert src["effect"] == "caveat" and _section(report)["undetermined"] == []
-    assert any("a caveat: no objective this report passed reads this source" in x for x in assess.render_text(report))
+    assert any("a caveat: supplied, and no file of this source" in x for x in assess.render_text(report))
 
 
-def test_a_source_whose_only_objective_is_already_open_adds_no_reason() -> None:
-    """Hubble can only take RC-4 away. Where no workload's RC-4 reads contained, its silence holds nothing up."""
-    read = sensors.read([json.dumps(FLOWS_LOST)])
-    docs = [d for d in copy.deepcopy([_dep(), *BASE]) if d.get("kind") != "NetworkPolicy"]
-    report = assess.assess_documents(docs, profile.Profile(ALL), input_digest="d" * 64, sensors=read)
-    assert report["workloads"][0]["objectives"]["RC-4"] != "contained"
-    src = _source(report, "hubble")
+def test_the_negative_control_an_unproven_source_no_passed_objective_reads_adds_no_reason() -> None:
+    """Falco with one snapshot is unproven. Beside a workload none of whose RC-1, RC-3, RC-4 and RC-7 the report
+    passed, its silence holds nothing up: a caveat, no reason, and the verdict is what the manifests made it."""
+    docs = copy.deepcopy([_dep(), *BASE])
+    docs[0]["spec"]["template"]["spec"]["hostPID"] = True
+    read = sensors.read([json.dumps(_snapshot())])
+    without = assess.assess_documents(copy.deepcopy(docs), profile.Profile(), input_digest="d" * 64)
+    report = assess.assess_documents(docs, profile.Profile(), input_digest="d" * 64, sensors=read)
+    src = _source(report, "falco")
+    assert not {"RC-1", "RC-3", "RC-4", "RC-7"} & {
+        o for o, state in report["workloads"][0]["objectives"].items() if state == "contained"
+    }
     assert src["state"] == "unproven" and src["reliedOnFor"] == [] and src["effect"] == "caveat"
+    assert src["caveat"].startswith("no objective this report passed reads this source")
     assert _section(report)["undetermined"] == []
+    assert (report["verdict"], report["exitCode"]) == (without["verdict"], without["exitCode"]) == ("not-contained", 1)
+
+
+def _hubble(events: list[Doc]) -> Doc:
+    return _sensed(events)
+
+
+def test_the_negative_control_hubble_flows_beside_a_contained_rc4_still_read_contained() -> None:
+    """No Hubble file can show it lost no flow, so one that shows no loss is not held against the review: with it
+    the report reads what it reads without it."""
+    report = _hubble([DROPPED])
+    src = _source(report, "hubble")
+    assert report["workloads"][0]["objectives"]["RC-4"] == "contained"
+    assert report["verdict"] == "contained" and report["exitCode"] == 0
+    assert src["state"] == "unprovable" and src["failableChecks"] is False and src["proven"] == []
+    assert src["effect"] == "caveat" and src["caveat"] == completeness.NEGATIVE_ONLY
+    assert src["reliedOnFor"] == ["RC-4"] and _section(report)["undetermined"] == []
+    assert report["evidenceCompleteness"]["state"] == "unprovable"
+
+
+def test_a_hubble_that_says_it_lost_flows_is_still_undetermined() -> None:
+    """Unprovable is about silence. A `lost_events` record is the source saying it lost something."""
+    lost = {
+        "lost_events": {"source": "OBSERVER_EVENTS_QUEUE", "num_events_lost": "12"},
+        "node_name": "n1",
+        "time": "2026-12-08T11:00:00Z",
+    }
+    report = _hubble([DROPPED, lost])
+    src = _source(report, "hubble")
+    assert report["verdict"] == "undetermined" and report["exitCode"] == 5
+    assert src["state"] == "incomplete" and src["effect"] == "undetermined" and "caveat" not in src
+
+
+def test_a_hubble_flow_that_left_the_pod_still_takes_the_verdict_away() -> None:
+    report = _hubble([_flow()])
+    assert report["workloads"][0]["objectives"]["RC-4"] != "contained" and report["exitCode"] != 0
+    assert _source(report, "hubble")["state"] == "unprovable"
+
+
+def test_only_a_source_with_a_check_a_file_can_fail_is_ever_unproven() -> None:
+    assert set(completeness.FAILABLE_CHECKS) == set(completeness.READS)
+    assert {k for k, v in completeness.FAILABLE_CHECKS.items() if not v} == {"hubble", "cloud-events"}
+    # Tetragon has one (a canary seen), and passed none here: unproven, exit 5 -- not a caveat.
+    report = _sensed([EXEC])
+    src = _source(report, "tetragon")
+    assert src["failableChecks"] is True and src["state"] == "unproven" and src["effect"] == "undetermined"
+    assert report["verdict"] == "undetermined" and report["exitCode"] == 5
 
 
 # --- an unproven source an objective was passed on -----------------------------------------------------------------
@@ -429,3 +488,46 @@ def test_the_mcp_tool_returns_the_same_verdict_and_never_a_pass() -> None:
 
 def test_the_workload_this_file_reviews_is_the_one_the_completeness_tests_review() -> None:
     assert _audit(_dense(), policy=POLICY)["workloads"][0]["workload"] == WEB
+
+
+@pytest.mark.parametrize("form", ["text", "json", "yaml", "sarif", "html", "oscal"])
+def test_hubble_flows_exit_0_with_the_caveat_in_every_renderer(run: list[str], form: str) -> None:
+    flows = Path(run[-1]).with_name("hubble.json")
+    flows.write_text(json.dumps(DROPPED) + "\n", encoding="utf-8")
+    dense = str(Path(run[-1]).with_name("dense.log"))
+    flags = ["--oscal", "--format", "json"] if form == "oscal" else ["--format", form]
+    code, out, _ = _cli([*run[:-1], dense, "--sensor-events", str(flows), *flags])
+    assert code == 0
+    assert "negative evidence only" in out and "unprovable" in out
+    if form == "text":
+        assert (
+            "containment: contained (exit 0)" in out and "  hubble: unprovable (0 lost, 0 proven, 1 not proven)" in out
+        )
+        assert "    a caveat: supplied, and no file of this source can be shown to have no gap" in out
+        assert "UNDETERMINED" not in out
+    if form == "sarif":
+        sarif_run = json.loads(out)["runs"][0]
+        assert sarif_run["results"] == []
+        (note,) = [
+            n
+            for n in sarif_run["invocations"][0]["toolExecutionNotifications"]
+            if (n.get("properties") or {}).get("kind") == "evidence-caveat"
+        ]
+        assert note["level"] == "note" and note["properties"]["source"] == "hubble"
+    if form == "oscal":
+        result = json.loads(out)["assessment-results"]["results"][0]
+        (source,) = [o for o in result["observations"] if o["title"] == "Evidence completeness: hubble"]
+        said = {p["name"]: p for p in source["props"]}
+        assert said["evidence-completeness"]["value"] == "unprovable"
+        assert said["evidence-completeness-effect"]["value"] == "caveat"
+        assert "negative evidence only" in said["evidence-caveat"]["remarks"]
+
+
+def test_the_receipt_records_accept_unproven_with_the_other_flags(run: list[str], tmp_path: Path) -> None:
+    receipt = tmp_path / "receipt.json"
+    code, _, err = _cli([*run, "--accept-unproven", "--receipt", str(receipt)])
+    assert code == 5, err
+    assert json.loads(receipt.read_text(encoding="utf-8"))["payload"]["settings"]["acceptUnproven"] is True
+    plain = tmp_path / "plain.json"
+    _cli([*run, "--receipt", str(plain)])
+    assert json.loads(plain.read_text(encoding="utf-8"))["payload"]["settings"]["acceptUnproven"] is False

@@ -6516,6 +6516,8 @@ def _contain_receipt_settings(a: argparse.Namespace) -> dict[str, Any]:
         "canary": a.canary,
         "fix": a.fix,
         "fixPlatform": a.fix_platform,
+        # Recorded with the other flags, and compared by nothing: it changes no verdict and no exit code (G531).
+        "acceptUnproven": bool(getattr(a, "accept_unproven", False)),
     }
 
 

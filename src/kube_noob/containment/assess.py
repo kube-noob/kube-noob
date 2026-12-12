@@ -973,8 +973,8 @@ def _completeness_lines(complete: dict[str, Any] | None) -> list[str]:
         more = sum(max(0, len(s[k]) - 10) for k in ("incomplete", "proven", "notProven")) + int(s["withheld"])
         if more:
             out.append(f"    and {more} more; --format json lists the first 50 of each")
-        if s.get("state") == "unproven" and s.get("effect") == "caveat":
-            out.append("    a caveat: no objective this report passed reads this source, so it changes no verdict")
+        if s.get("effect") == "caveat" and s.get("caveat"):
+            out.append(f"    a caveat: {flat(s['caveat'])}")
     # G531: said in capitals, because the line above each of these reads like a caveat and is not one.
     out += [f"  UNDETERMINED: {flat(r)}" for r in complete.get("undetermined") or []]
     trusted = complete.get("ifUnprovenTrusted")

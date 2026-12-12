@@ -12,15 +12,18 @@ a reviewer needs side by side:
 - ``notProven``: what no record in the file could show either way, and why -- what to give, or what to turn on.
   Its last lines, repeated under ``neverShown``, are what no file of that source can show, whatever is given.
 
-``state`` is ``incomplete`` when anything was lost; else ``unproven`` when a check that a better file would have
-passed could not be made, or when no check passed at all; else ``no gap found``. It is never "complete": every source
-here has a way to lose events that it does not write down, and each says which (``neverShown``).
+``state`` is ``incomplete`` when anything was lost; else, for a source no file of which could pass any check
+(:data:`FAILABLE_CHECKS`), ``unprovable``; else ``unproven`` when a check that a better file would have passed could
+not be made, or when no check passed at all; else ``no gap found``. It is never "complete": every source here has a
+way to lose events that it does not write down, and each says which (``neverShown``).
 
 G531: ``unproven`` used to change no verdict, on the ground that no verdict rested on the file. One did. An objective
 that reads `contained` in a report given an audit log is contained *as far as that log shows*, and a log too sparse to
 have a hole found in it shows nothing. So an unproven source that an objective the report passed reads
 (:data:`READS`, :func:`rely`) leaves the report undetermined, naming the source and the first line it could not
-prove. An unproven source no passed objective reads stays a caveat, said and changing nothing.
+prove. An unproven source no passed objective reads stays a caveat, said and changing nothing. So does an
+``unprovable`` one, always: giving a file that no file could have bettered must not read worse than giving none, or
+the evidence is withheld. What it shows was lost, and every event in it, still take a verdict away.
 """
 
 from __future__ import annotations
@@ -35,9 +38,29 @@ MAX_LISTED = 50
 NOTE = (
     "no source is ever reported complete: 'no gap found' means each check under proven passed, and nothing wider; "
     "what is under notProven is not a pass, and an unproven source that an objective the report passed reads leaves "
-    "the report undetermined"
+    "the report undetermined; an unprovable source has no check a file can pass, and is a caveat"
 )
 INCOMPLETE, UNPROVEN, NO_GAP = "incomplete", "unproven", "no gap found"
+#: The state of a source with no check a file can fail, when it shows no loss (G531): never ``unproven``.
+UNPROVABLE = "unprovable"
+#: Whether any file of the source could pass, or fail, a check that it lost nothing. The audit log can (a rhythm with
+#: no hole, the window, the policy), Falco can (two metrics snapshots counting no drop, or a canary), Tetragon can (a
+#: canary seen on the node). Hubble and CloudTrail cannot: Hubble writes a record when its own queue overflows and none
+#: for a flow it was never handed, and CloudTrail's digest files are not read. A source with none is never
+#: ``unproven``: it is ``unprovable``, a caveat that changes no verdict, and negative evidence only -- its losses and
+#: its events take a verdict away, and its silence adds nothing. A source given a check here must fail it somewhere.
+FAILABLE_CHECKS: dict[str, bool] = {
+    "audit-log": True,
+    "falco": True,
+    "tetragon": True,
+    "hubble": False,
+    "cloud-events": False,
+}
+#: What the report says beside an unprovable source.
+NEGATIVE_ONLY = (
+    "supplied, and no file of this source can be shown to have no gap: it is negative evidence only -- what it shows "
+    "was lost or happened takes a verdict away, and its silence neither holds a verdict up nor takes one away"
+)
 #: Which objectives each source's reader can take away from a workload: the only assertions that source's silence can
 #: be holding up (G531). Read from the readers, and `tests/test_containment_unproven_evidence.py` holds each row to
 #: the objective ids its reader's module names:
@@ -82,10 +105,15 @@ _SENSOR_BLIND = {
 }
 
 
-def _state(incomplete: list[str], proven: list[str], not_proven: list[str]) -> str:
-    """``not_proven``: the checks a better file would have passed, without what no file can show. A source nothing
-    was proven about found no gap because it looked for none: unproven, never "no gap found" (G531)."""
-    return INCOMPLETE if incomplete else UNPROVEN if not_proven or not proven else NO_GAP
+def _state(name: str, incomplete: list[str], proven: list[str], not_proven: list[str]) -> str:
+    """``not_proven``: the checks a better file would have passed, without what no file can show. A source that has
+    such checks and passed none found no gap because it looked for none: unproven, never "no gap found". One that has
+    none at all is unprovable, never unproven (G531)."""
+    if incomplete:
+        return INCOMPLETE
+    if not FAILABLE_CHECKS[name]:
+        return UNPROVABLE
+    return UNPROVEN if not_proven or not proven else NO_GAP
 
 
 def _source(
@@ -96,7 +124,8 @@ def _source(
     said = [*not_proven, *never]
     return {
         "source": name,
-        "state": _state(incomplete, proven, not_proven),
+        "state": _state(name, incomplete, proven, not_proven),
+        "failableChecks": FAILABLE_CHECKS[name],
         "proven": proven[:MAX_LISTED],
         "notProven": said[:MAX_LISTED],
         "neverShown": never[:MAX_LISTED],
@@ -421,7 +450,7 @@ def section(
         return None
     states = [s["state"] for s in sources]
     return {
-        "state": INCOMPLETE if INCOMPLETE in states else UNPROVEN if UNPROVEN in states or not sources else NO_GAP,
+        "state": next((x for x in (INCOMPLETE, UNPROVEN, UNPROVABLE) if x in states), NO_GAP if sources else UNPROVEN),
         "sources": sources,
         "note": NOTE,
     }
@@ -460,7 +489,13 @@ def rely(section: dict[str, Any] | None, workloads: list[dict[str, Any]]) -> lis
                 f"{src['source']} is unproven and {', '.join(relied)} read contained for {most:,} workload(s) on what "
                 f"it did not show; not proven: {first}"
             )
+        elif src["state"] == UNPROVABLE:
+            src["effect"] = "caveat"
+            src["caveat"] = NEGATIVE_ONLY
+        elif src["state"] == UNPROVEN:
+            src["effect"] = "caveat"
+            src["caveat"] = "no objective this report passed reads this source, so it changes no verdict"
         else:
-            src["effect"] = "caveat" if src["state"] == UNPROVEN else "none"
+            src["effect"] = "none"
     section["undetermined"] = reasons
     return reasons

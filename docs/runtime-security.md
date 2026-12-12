@@ -267,10 +267,11 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-eve
 A quiet file is not a quiet cluster when what wrote the file was dropping. Each report that was given runtime
 evidence carries `evidenceCompleteness`: per source, what the source itself shows was **lost** (each a reason the
 report is undetermined), which checks were made and **proven**, and what no record in the file could have shown
-either way, **not proven**. A source's state is `incomplete`, `unproven` or `no gap found`, and never "complete":
-every source has a way to lose events that it does not write down, and the section says which (`neverShown`, the
-last column below). `unproven` means a check a better file would have passed could not be made, or that no check
-passed at all; `no gap found` means every check that could be made was, and passed.
+either way, **not proven**. A source's state is `incomplete`, `unproven`, `unprovable` or `no gap found`, and
+never "complete": every source has a way to lose events that it does not write down, and the section says which
+(`neverShown`, the last column below). `unproven` means a check a better file would have passed could not be
+made, or that the source has such checks and passed none; `unprovable` means no file of that source could pass
+one (Hubble, CloudTrail); `no gap found` means every check that could be made was, and passed.
 
 | Source | Lost: the report is undetermined | Proven when | Never shown by the file |
 |---|---|---|---|
@@ -308,13 +309,13 @@ reason names the source and the first thing it could not prove:
 "Reads" is decided per objective, not per file given. Each source's reader can take these objectives away from a
 workload, and no others; an assertion is one objective of one workload that the report states as `contained`:
 
-| Source | In the report | Objectives its reader can take away |
-|---|---|---|
-| audit log | `audit-log` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8 |
-| Falco | `falco` | RC-1, RC-3, RC-4, RC-7 |
-| Tetragon | `tetragon` | RC-1, RC-3, RC-4, RC-7 |
-| Hubble | `hubble` | RC-4 |
-| CloudTrail | `cloud-events` | RC-8 |
+| Source | In the report | Objectives its reader can take away | A check a file can fail |
+|---|---|---|---|
+| audit log | `audit-log` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8 | yes: a rhythm with no hole, the window, the policy |
+| Falco | `falco` | RC-1, RC-3, RC-4, RC-7 | yes: two metrics snapshots counting no drop, or a canary |
+| Tetragon | `tetragon` | RC-1, RC-3, RC-4, RC-7 | yes: a canary seen on the node |
+| Hubble | `hubble` | RC-4 | no |
+| CloudTrail | `cloud-events` | RC-8 | no |
 
 Not every line under "never shown" above is a limit of the source. Events with no time, a file with no rhythm, a
 log that ends at `--collected-at`, no `--audit-policy`, and a Falco host with one metrics snapshot or none are
@@ -322,18 +323,23 @@ checks a better file passes: each makes the source `unproven`. What the audit ba
 what in a merged file, and what a sensor lost before its first record are in no file of that kind; they are
 listed under `neverShown` and, beside a check that passed, leave the source at `no gap found`.
 
-A source none of whose objectives the report passed for any workload is a **caveat**: it is still listed as
-`unproven`, and it changes nothing. CloudTrail is the usual one -- `RC-8` is not a required objective, and a
-workload nothing reported it for carries no `RC-8` assertion for the trail to hold up -- and so is Hubble beside
-workloads whose `RC-4` is already open. Each source in the section carries `reads`, `reliedOnFor` (the objectives
-of that row that some workload passed) and `effect` (`undetermined`, `caveat` or `none`). One source's proof does
+A source with no check a file can fail is never `unproven`. It is `unprovable`, and always a **caveat**: the
+section says it was supplied, that no file of it can be shown to have no gap, and that it is negative evidence
+only. Giving Hubble flows or a CloudTrail file must not read worse than withholding them, so a report whose `RC-4`
+reads `contained` beside Hubble flows that show no loss is still exit 0. What such a source says it lost (a
+Hubble `lost_events` record) is `incomplete` and leaves the report undetermined, and every flow or exchange in it
+still takes a verdict away. A source that has a check and passed none -- Tetragon with no canary -- is `unproven`.
+
+An `unproven` source none of whose objectives the report passed for any workload is a caveat too: it is listed,
+and it changes nothing. Each source in the section carries `reads`, `reliedOnFor` (the objectives of that row that
+some workload passed), `failableChecks`, `effect` (`undetermined`, `caveat` or `none`) and, for a caveat, `caveat`
+(the line saying which kind). One source's proof does
 not stand in for another's: Falco proven and Tetragon not, both reading `RC-1`, is undetermined, because no reader
 offers one as a second source for the other's assertion. A path out that is proven is still exit 1.
 
 What makes each source `no gap found`: for the audit log, a file with a rhythm and no hole, `--collected-at`
 inside it, and `--audit-policy`; for Falco, two metrics snapshots per host counting no drop, or a canary seen
-there; for Tetragon, a canary seen (`posture tripwires --canary`). Hubble and CloudTrail have no check a file can
-pass, so they are always `unproven`: with Hubble flows given, a report whose `RC-4` reads `contained` is exit 5.
+there; for Tetragon, a canary seen (`posture tripwires --canary`).
 
 `--accept-unproven` is for an exploratory run. The verdict stays undetermined and the exit code stays 5; beside
 them the report says what it would read if the unproven evidence were trusted
