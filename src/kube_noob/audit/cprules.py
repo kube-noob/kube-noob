@@ -172,6 +172,10 @@ def _where(d: Document, c: ContainerRef) -> tuple[str, str]:
     return f"{ref} container {_quoted(c.name, 80)}", ref
 
 
+#: Why KN-S038 and KN-S039 reached no verdict on an input that holds no API server or etcd to read (G520).
+NO_APISERVER = "no kube-apiserver (a static pod or a configuration object) in the input"
+NO_ETCD = "no etcd (a static pod or a configuration object) in the input"
+
 #: Flags that mark a container with no `command` as an API server: its own, and k3s/rke2's pass-through.
 _APISERVER_HINTS = _APISERVER_FLAGS | {
     "etcd-servers",
@@ -391,7 +395,10 @@ def _s038(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
                 severity=Severity.MEDIUM,
             )
     if not recognised:
-        ctx.cannot_decide(r.rule_id)
+        # A reason, not a quiet decline: without one the coverage record said "this record carries no reason",
+        # which every renderer must read as an unknown about the input, on every run with no API server in it
+        # (G520). There is none here to judge, which is the absent-subject wording.
+        ctx.nothing_to_judge(r.rule_id, NO_APISERVER)
 
 
 #: etcd's URL flags, which are listeners or the addresses etcd tells others to use, with their defaults.
@@ -591,7 +598,7 @@ def _s039(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
             ctx.cannot_decide(r.rule_id, f"{where}: {why}", ref)
         yield from findings
     if not recognised:
-        ctx.cannot_decide(r.rule_id)
+        ctx.nothing_to_judge(r.rule_id, NO_ETCD)  # as KN-S038 (G520)
 
 
 def _etcd_findings(

@@ -21,7 +21,8 @@ from typing import Any
 import jsonschema
 import pytest
 
-from kube_noob.gate import NOT_EVALUATED_RULE, NOT_READ_RULE, sarif_of_audit
+from kube_noob.audit.controls import is_out_of_scope
+from kube_noob.gate import EVIDENCE_GAP, NOT_DECIDED_RULE, NOT_EVALUATED_RULE, NOT_READ_RULE, sarif_of_audit
 from kube_noob.toolkit import Toolkit
 
 SCHEMA = Path(__file__).parent / "fixtures" / "sarif" / "sarif-schema-2.1.0.json"
@@ -41,6 +42,14 @@ spec:
         image: nginx:1.27
         securityContext: {privileged: true}
 """
+#: The same, beside an AdminNetworkPolicy KN-N014 cannot judge without --cni: rules of both sorts not evaluated,
+#: those with no subject here (scope) and one with a subject here and a fact nobody gave (G520).
+WITH_AN_UNKNOWN = (
+    PRIVILEGED
+    + "---\napiVersion: policy.networking.k8s.io/v1alpha1\nkind: AdminNetworkPolicy\nmetadata: {name: deny-all}\n"
+    "spec:\n  priority: 10\n  subject: {namespaces: {}}\n  ingress:\n  - name: deny\n    action: Deny\n"
+    "    from: [{namespaces: {}}]\n"
+)
 
 
 def _audit(kit: Toolkit, text: str) -> dict[str, Any]:
@@ -61,9 +70,17 @@ def test_the_rules_that_reached_no_verdict_are_a_result_and_not_only_a_notificat
 
     rows = _review(doc, NOT_EVALUATED_RULE)
     assert len(rows) == 1, "the claim is about the run, so it is one alert carrying every reason"
-    assert rows[0]["kind"] == "review", "SARIF's word for 'a reviewer should look, this is not a defect'"
-    # Findings are still findings: the coverage result does not displace or dilute them.
-    assert [r for r in doc["runs"][0]["results"] if r.get("kind", "fail") == "fail"], "the findings went missing"
+    # Inverted by G520: this asserted `kind: "review"`, which SARIF 2.1.0 allows only with `level: "none"` (3.27.9,
+    # 3.27.10), and the result was a `note`. A coverage result is `kind: "fail"`, told apart from a finding by its
+    # classification; `note`, because a rule with no subject in the input is on nearly every run and exits 0.
+    assert (rows[0]["kind"], rows[0]["level"]) == ("fail", "note")
+    assert rows[0]["properties"]["classification"] == EVIDENCE_GAP
+    # Findings are still findings: the coverage result does not displace or dilute them. Selected by what a finding
+    # is NOT -- an evidence gap -- since `kind` no longer tells the two apart.
+    results = doc["runs"][0]["results"]
+    assert [r for r in results if (r.get("properties") or {}).get("classification") != EVIDENCE_GAP], (
+        "the findings went missing"
+    )
 
 
 def test_the_count_in_the_result_is_the_count_in_the_json(settings: Any) -> None:
@@ -71,20 +88,34 @@ def test_the_count_in_the_result_is_the_count_in_the_json(settings: Any) -> None
 
     The SARIF result is a renderer like any other, so it reads the one list and states its length.
     """
-    rep = _audit(Toolkit(settings), PRIVILEGED)
-    expected = len([r for r in rep["controlSummary"]["rulesNotEvaluated"] if r.get("ruleId")])
+    rep = _audit(Toolkit(settings), WITH_AN_UNKNOWN)
+    rows = [r for r in rep["controlSummary"]["rulesNotEvaluated"] if r.get("ruleId")]
+    expected = len(rows)
     assert expected > 1
-    text = _review(sarif_of_audit(rep), NOT_EVALUATED_RULE)[0]["message"]["text"]
-    assert text.startswith(f"{expected} rules reached no verdict")
+    # Two results since G520 (rt26): the rules with no subject here (scope, a note) and the rules that could not
+    # decide about what IS here (a warning). Each states its own count from the same list, and the two add up to
+    # the JSON's, so neither can disagree with the report.
+    doc = sarif_of_audit(rep)
+    scope = sum(1 for r in rows if is_out_of_scope(str(r.get("why") or "")))
+    assert 0 < scope < expected, "the input has rules of both sorts, or this proves less than it claims"
+    assert _review(doc, NOT_EVALUATED_RULE)[0]["message"]["text"].startswith(f"{scope} rules reached no verdict")
+    assert _review(doc, NOT_DECIDED_RULE)[0]["message"]["text"].startswith(
+        f"{expected - scope} rules reached no verdict"
+    )
 
 
 def test_every_unevaluated_rule_id_is_named_in_the_result(settings: Any) -> None:
     """Not a count alone: the ids, so a reviewer can tell which control is unevidenced without the JSON."""
-    rep = _audit(Toolkit(settings), PRIVILEGED)
-    text = _review(sarif_of_audit(rep), NOT_EVALUATED_RULE)[0]["message"]["text"]
+    rep = _audit(Toolkit(settings), WITH_AN_UNKNOWN)
+    doc = sarif_of_audit(rep)
+    # Each id in the result for its sort (G520, rt26), and in no other: scope in the note, the rest in the warning.
+    scope = _review(doc, NOT_EVALUATED_RULE)[0]["message"]["text"]
+    undecided = _review(doc, NOT_DECIDED_RULE)[0]["message"]["text"]
     for row in rep["controlSummary"]["rulesNotEvaluated"]:
         if row.get("ruleId"):
-            assert str(row["ruleId"]) in text, f"{row['ruleId']} was not evaluated and the result does not name it"
+            mine, other = (scope, undecided) if is_out_of_scope(str(row.get("why") or "")) else (undecided, scope)
+            assert str(row["ruleId"]) in mine, f"{row['ruleId']} was not evaluated and the result does not name it"
+            assert f" {row['ruleId']}," not in other and not other.endswith(f" {row['ruleId']}"), row["ruleId"]
 
 
 def test_an_input_that_leaves_nothing_unevaluated_raises_no_coverage_alert(settings: Any) -> None:
@@ -116,7 +147,11 @@ def test_a_file_that_was_not_read_is_one_result_per_file_with_its_own_location(s
         "charts/other.yaml",
     }
     assert len({r["partialFingerprints"]["kubeNoob/v1"] for r in rows}) == 2, "two files, two tracked alerts"
-    assert all(r["kind"] == "review" for r in rows)
+    # Inverted by G520 (was `kind: "review"` at `warning`): a file nobody accepted as unread is a run the gate exits
+    # 5 for, so it is an `error` a code-scanning check fails on, with `kind: "fail"` as SARIF requires beside it.
+    assert all(
+        (r["kind"], r["level"], r["properties"]["classification"]) == ("fail", "error", EVIDENCE_GAP) for r in rows
+    )
 
 
 def test_the_notifications_are_still_there_so_neither_kind_of_consumer_loses_it(settings: Any) -> None:

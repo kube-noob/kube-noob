@@ -517,6 +517,13 @@ def _uri(path: Path) -> str:
         return path.resolve().as_posix()
 
 
+def uri_of(path: str) -> str:
+    """A path named on the command line as the gate names its files in SARIF: relative to the working directory
+    when it is under it, absolute otherwise; ``-`` is ``stdin``. `audit --format sarif` uses it too, so the two
+    commands write the same uri for the same file (G520)."""
+    return "stdin" if path == "-" else _uri(Path(path))
+
+
 def collect(paths: list[str], read: Any) -> list[Source]:
     """Manifest files from paths (directories: their *.yaml and *.yml, sorted), ``-`` for stdin."""
     out: list[Source] = []
@@ -696,6 +703,7 @@ def run(
     platform: str = "kubernetes",
     version: str | None = None,
     exceptions: str | None = None,
+    exceptions_file: str | None = None,
     fail_on: str = "high",
     chart_path: str | None = None,
     data_dir: Path | None = None,
@@ -719,7 +727,10 @@ def run(
     ``code_builds``: Containerfiles read with their context (``kube_noob.code.builds``); without them each
     Containerfile's directory is its context. ``unknown_builds``: Containerfiles given but not readable as builds
     (shipping is then unknown, which fails like shipped code). ``repo``: the checkout, to tell a SARIF path that is
-    no file of the repository (scanned elsewhere) from one no image ships."""
+    no file of the repository (scanned elsewhere) from one no image ships.
+
+    ``exceptions_file``: where ``exceptions`` was read from, as a SARIF uri, so a result about an expired or refused
+    entry is anchored to the file that holds it (G520). Only a location: the text is what is reviewed."""
     from kube_noob.audit import exceptions as exc
     from kube_noob.audit.engine import analyze, refuse_if_not_manifests
     from kube_noob.errors import ConfigError
@@ -803,6 +814,7 @@ def run(
     review = exc.review(exceptions) if exceptions else None
     enforced, not_generated = _admission(platform, version)
     excepted = 0
+    excepted_findings: list[dict[str, Any]] = []
     kinds: set[str] = set()
     # The gate already runs `analyze`, so it HAS the coverage record; it just never published it, and a
     # compliance document built from the gate could therefore only ever say not-satisfied (G201).
@@ -819,27 +831,32 @@ def run(
         excepted_rules: list[str] = []
         kinds = set(_KIND.findall(combined))
         for f in report.findings:
-            if review is not None and exc.match(review, f.rule_id, f.resource) is not None:
+            uri, line = _where(sources, f.line, chart_path)
+            row = {
+                "ruleId": f.rule_id,
+                "title": f.title,
+                "severity": f.severity.name.lower(),
+                "message": f.message,
+                "resource": f.resource,
+                "path": f.path,
+                "uri": uri,
+                "line": line,
+                "remediation": f.remediation,
+                "admission": _admission_text(f.rule_id, f.severity.name.lower(), enforced, not_generated),
+                "helpUri": next((c.url for c in f.citation_objects()), INFO_URI),
+            }
+            hit = exc.match(review, f.rule_id, f.resource) if review is not None else None
+            if hit is not None:
                 excepted += 1
                 excepted_rules.append(f.rule_id)
+                # Kept, with the entry that accepted it, so the SARIF can carry it as a suppressed result: a waiver
+                # that leaves no trace in the uploaded file is a finding that silently stopped existing (G520).
+                excepted_findings.append(
+                    {**row, "exception": {"id": hit.id, "owner": hit.owner, "expires": hit.expires}}
+                )
                 continue
             kept_rules.append(f.rule_id)
-            uri, line = _where(sources, f.line, chart_path)
-            findings.append(
-                {
-                    "ruleId": f.rule_id,
-                    "title": f.title,
-                    "severity": f.severity.name.lower(),
-                    "message": f.message,
-                    "resource": f.resource,
-                    "path": f.path,
-                    "uri": uri,
-                    "line": line,
-                    "remediation": f.remediation,
-                    "admission": _admission_text(f.rule_id, f.severity.name.lower(), enforced, not_generated),
-                    "helpUri": next((c.url for c in f.citation_objects()), INFO_URI),
-                }
-            )
+            findings.append(row)
         from kube_noob.audit.controls import summary as control_summary
 
         if review is not None:
@@ -1007,6 +1024,15 @@ def run(
         "counts": counts,
         "excepted": excepted,
         "findings": findings,
+        # The findings an ExceptionList accepted, each with the entry that did, and the list's own review: what the
+        # SARIF needs to show a waiver as a suppressed result and an expired or refused entry as the reason the
+        # gate failed (G520). `excepted` above stays the count it always was.
+        **({"exceptedFindings": excepted_findings} if excepted_findings else {}),
+        **(
+            {"exceptions": {**review.summary(), **({"file": exceptions_file} if exceptions_file else {})}}
+            if review is not None
+            else {}
+        ),
         # Empty when the gate audited no manifests (Containerfiles or scanner reports only), in which case
         # there is no coverage to claim and the OSCAL emitter degrades on its own.
         **coverage,
@@ -1267,10 +1293,48 @@ def _fingerprint(r: dict[str, Any]) -> str:
 
 #: How many refused objects the gate's failure line names before it gives a count.
 MAX_NOT_AUDITED_NAMED = 5
-#: The SARIF rule id under which a refused object is reported: a `note`, not a finding, with no severity score.
+#: The SARIF rule id under which a refused object is reported: an evidence gap, not a finding, with no severity score.
 NOT_AUDITED_RULE = "KN-NOT-AUDITED"
 NOT_EVALUATED_RULE = "KN-NOT-EVALUATED"
 NOT_READ_RULE = "KN-NOT-READ"
+#: Rules that reached no verdict about something that IS in the input (no CNI given for an AdminNetworkPolicy, no
+#: registry allowlist for an image, a reason not recorded): a `warning`, apart from the scope note (G520).
+NOT_DECIDED_RULE = "KN-NOT-DECIDED"
+UNDETERMINED_RULE = "kube-noob/undetermined"
+#: An ExceptionList entry that is expired or refused: `audit` and `gate` exit 1 for it (G520).
+EXCEPTION_INVALID_RULE = "kube-noob/exception-invalid"
+#: Its classification: not a finding in the manifests and not a gap in the evidence, a waiver that does not hold.
+WAIVER_INVALID = "waiver-invalid"
+#: Findings `--min-severity` kept out of the view that still fail `--fail-on` (G455): one result says so (G520).
+FINDINGS_WITHHELD_RULE = "kube-noob/findings-withheld"
+WITHHELD_BY_FILTER = "withheld-by-filter"
+#: What tells a coverage result from a finding in SARIF: `properties.classification`, the word the containment
+#: export (G518) uses for the same thing. Not `kind`: SARIF 2.1.0 allows a `level` other than `none` only with
+#: `kind: fail` (3.27.9, 3.27.10), and these were `kind: review` at `note` and `warning`, which a strict validator
+#: rejects and which a code-scanning check, reading `level`, left green on a gate that exited 5 (G520).
+EVIDENCE_GAP = "evidence-gap"
+
+
+def _gap(level: str, accepted_by: Any = None) -> dict[str, Any]:
+    """`level`, `kind` and `properties` of a result that says part of the input reached no verdict (G520).
+
+    `level` follows the exit code: `error` for a gap that makes the run exit non-zero (an object nothing read, a
+    file nobody accepted as unread, an undetermined verdict), lower for one that does not (a gap a waiver accepted,
+    which stays named; the rules that had no subject in the input, which are on nearly every run). `kind` is always
+    `fail`: the gap is a problem at that level, and accepting it does not make it a different kind of result.
+    """
+    props: dict[str, Any] = {"classification": EVIDENCE_GAP}
+    out: dict[str, Any] = {"level": level, "kind": "fail", "properties": props}
+    if accepted_by:
+        props["acceptedBy"] = str(accepted_by)
+        out["suppressions"] = _accepted(accepted_by)
+    return out
+
+
+def _accepted(accepted_by: Any) -> list[dict[str, Any]]:
+    """SARIF's own word for a waiver (3.27.23, 3.35): the result stays, marked accepted, so a consumer shows it as
+    dismissed rather than open and a reader can still see what was waived and by whom (G520)."""
+    return [{"kind": "external", "status": "accepted", "justification": f"accepted by {accepted_by}"}]
 
 
 def _located_row(row: dict[str, Any], sources: list[Source], chart_path: str | None) -> dict[str, Any]:
@@ -1341,8 +1405,11 @@ def _artifact(uri: str) -> dict[str, Any]:
 
 
 def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """One `note`-level result per object the rules refused to read, so a SARIF consumer sees the object that was
-    not audited beside the findings, and the run's invocation carries the list too (review 4, R1)."""
+    """One result per object the rules refused to read, so a SARIF consumer sees the object that was not audited
+    beside the findings, and the run's invocation carries the list too (review 4, R1).
+
+    `error` while nobody accepted it, because `audit` and `gate` exit 1 for it; `note` once an ExceptionList
+    `notAudited:` entry did, because the exit code is then the verdict's and the row stays named (G281, G520)."""
     rows = [r for r in report.get("notAudited") or [] if isinstance(r, dict)]
     if not rows:
         return []
@@ -1361,7 +1428,7 @@ def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]
             )
         },
         "helpUri": INFO_URI,
-        "defaultConfiguration": {"level": "note"},
+        "defaultConfiguration": {"level": "error"},
         "properties": {"tags": ["kubernetes", "coverage"]},
     }
     out = []
@@ -1377,10 +1444,9 @@ def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]
             {
                 "ruleId": NOT_AUDITED_RULE,
                 "ruleIndex": list(rules).index(NOT_AUDITED_RULE),
-                "level": "note",
-                # SARIF's word for "a reviewer should look, it is not a defect"; with the object's location and a
-                # fingerprint, so code scanning lists it in the file view and tracks it (review 5, item 10).
-                "kind": "review",
+                # With the object's location and a fingerprint, so code scanning lists it in the file view and
+                # tracks it (review 5, item 10).
+                **_gap("note" if r.get("acceptedBy") else "error", r.get("acceptedBy")),
                 "message": {"text": f"{r.get('object')}: not audited, {r.get('why')}{accepted}"},
                 "locations": [{"physicalLocation": loc}],
                 "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
@@ -1389,41 +1455,127 @@ def _not_audited_results(report: dict[str, Any], rules: dict[str, dict[str, Any]
     return out
 
 
-def sarif(report: dict[str, Any], invocation: dict[str, Any] | None = None) -> dict[str, Any]:
-    rules: dict[str, dict[str, Any]] = {}
-    results = []
-    for r in report["findings"]:
-        if r["ruleId"] not in rules:
-            rules[r["ruleId"]] = {
-                "id": r["ruleId"],
-                "name": re.sub(r"[^A-Za-z0-9]+", "", r["title"].title())[:100] or r["ruleId"],
-                "shortDescription": {"text": r["title"]},
-                "fullDescription": {"text": r["remediation"][:1000]},
-                "help": {"text": r["remediation"][:2000]},
-                "helpUri": r["helpUri"],
-                "defaultConfiguration": {"level": _LEVEL[r["severity"]]},
-                "properties": _rule_properties(r),
-            }
-        uri = str(r["uri"])
-        artifact = _artifact(uri)
-        loc: dict[str, Any] = {"artifactLocation": artifact}
-        if r.get("line"):
-            loc["region"] = {"startLine": int(r["line"])}
+def _finding_result(r: dict[str, Any], rules: dict[str, dict[str, Any]], decided: bool) -> dict[str, Any]:
+    """One finding as a SARIF result, declaring its rule on first use.
+
+    `level` is the finding's severity (`_LEVEL`), the SARIF convention a consumer ranks by, and it does not follow
+    `--fail-on`. Whether THIS run failed on it is `properties.failsGate`, read from where the gate decided it
+    (`failsGate` on the finding), whenever the report says what threshold was applied (`decided`) (G520).
+    """
+    if r["ruleId"] not in rules:
+        rules[r["ruleId"]] = {
+            "id": r["ruleId"],
+            "name": re.sub(r"[^A-Za-z0-9]+", "", r["title"].title())[:100] or r["ruleId"],
+            "shortDescription": {"text": r["title"]},
+            "fullDescription": {"text": r["remediation"][:1000]},
+            "help": {"text": r["remediation"][:2000]},
+            "helpUri": r["helpUri"],
+            "defaultConfiguration": {"level": _LEVEL[r["severity"]]},
+            "properties": _rule_properties(r),
+        }
+    loc: dict[str, Any] = {"artifactLocation": _artifact(str(r["uri"]))}
+    if r.get("line"):
+        loc["region"] = {"startLine": int(r["line"])}
+    out: dict[str, Any] = {
+        "ruleId": r["ruleId"],
+        "ruleIndex": list(rules).index(r["ruleId"]),
+        "level": _LEVEL[r["severity"]],
+        "message": {"text": f"{r['resource']}: {r['message']}" if r["resource"] else r["message"]},
+        "locations": [{"physicalLocation": loc}],
+        "partialFingerprints": {"kubeNoob/v1": _fingerprint(r)},
+    }
+    if decided:
+        out["properties"] = {"failsGate": bool(r.get("failsGate"))}
+    return out
+
+
+def _excepted_results(report: dict[str, Any], rules: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The findings an ExceptionList accepted, as results SARIF marks accepted (`suppressions`), never dropped.
+
+    They used to leave the document entirely, so a waiver left no trace in the file code scanning keeps: the alert
+    simply stopped existing. Each keeps its severity as its level and names the entry in `acceptedBy`; it never
+    fails the gate (G520).
+    """
+    out = []
+    for r in report.get("exceptedFindings") or []:
+        if not isinstance(r, dict):
+            continue
+        entry = str((r.get("exception") or {}).get("id") or "an exception")
+        result = _finding_result(r, rules, decided=True)
+        result["properties"] = {"failsGate": False, "acceptedBy": entry}
+        result["suppressions"] = _accepted(entry)
+        out.append(result)
+    return out
+
+
+def _invalid_exception_results(
+    report: dict[str, Any], rules: dict[str, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """An ExceptionList entry that is expired or refused, as an `error` result and a notification (G520).
+
+    `audit` and `gate` exit 1 for one (`receipt.audit_exit_code`, the gate's failure line), and the SARIF said
+    nothing: a run whose only fault was a lapsed waiver uploaded a file with no error in it, so the check passed
+    on a run the command failed. Anchored to the exceptions file when the report says which file it was.
+    """
+    ex = report.get("exceptions")
+    entries = [e for e in (ex.get("entries") or []) if isinstance(e, dict)] if isinstance(ex, dict) else []
+    bad = [e for e in entries if e.get("status") != "active"]
+    if not bad:
+        return [], []
+    rules[EXCEPTION_INVALID_RULE] = {
+        "id": EXCEPTION_INVALID_RULE,
+        "name": "ExceptionInvalid",
+        "shortDescription": {"text": "Exception expired or refused"},
+        "fullDescription": {"text": "An ExceptionList entry has expired or was refused, so the run fails."},
+        "help": {
+            "text": "Renew the entry with a new expiry, correct what the reason names, or remove it: "
+            "`kube-noob exceptions check` lists each entry and why it was refused."
+        },
+        "helpUri": INFO_URI,
+        "defaultConfiguration": {"level": "error"},
+        "properties": {"tags": ["kubernetes", "exceptions"]},
+    }
+    where = str(ex.get("file") or "") if isinstance(ex, dict) else ""
+    results, notes = [], []
+    for e in bad:
+        text = f"exception {e.get('id')} is {e.get('status')}: {e.get('reason')}"
+        key = "\x1f".join([EXCEPTION_INVALID_RULE, where, str(e.get("id")), str(e.get("status"))])
         results.append(
             {
-                "ruleId": r["ruleId"],
-                "ruleIndex": list(rules).index(r["ruleId"]),
-                "level": _LEVEL[r["severity"]],
-                "message": {"text": f"{r['resource']}: {r['message']}" if r["resource"] else r["message"]},
-                "locations": [{"physicalLocation": loc}],
-                "partialFingerprints": {"kubeNoob/v1": _fingerprint(r)},
+                "ruleId": EXCEPTION_INVALID_RULE,
+                "ruleIndex": list(rules).index(EXCEPTION_INVALID_RULE),
+                "level": "error",
+                "kind": "fail",
+                "properties": {"classification": WAIVER_INVALID, "exception": e.get("id"), "status": e.get("status")},
+                "message": {"text": text},
+                **({"locations": [{"physicalLocation": {"artifactLocation": _artifact(where)}}]} if where else {}),
+                "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
             }
         )
+        notes.append({"level": "error", "message": {"text": text}})
+    return results, notes
+
+
+def sarif(report: dict[str, Any], invocation: dict[str, Any] | None = None) -> dict[str, Any]:
+    rules: dict[str, dict[str, Any]] = {}
+    decided = "failOn" in report
+    results = [_finding_result(r, rules, decided) for r in report["findings"]]
+    results += _excepted_results(report, rules)
     results += _not_audited_results(report, rules)
     # `coverage`: what this run did not evaluate and did not read, as results rather than only as notifications.
     # Absent (the gate's own report) means this builder adds none, so that path is unchanged.
     cov = report.get("coverage") or {}
-    results += _coverage_results(cov, rules, str(cov.get("uri") or "manifests"))
+    results += _coverage_results(cov, rules, [str(u) for u in cov.get("uris") or [] if u])
+    invalid, invalid_notes = _invalid_exception_results(report, rules)
+    results += invalid
+    if invalid_notes:
+        invocation = {
+            **(invocation or {"executionSuccessful": True}),
+            "toolExecutionNotifications": [
+                *((invocation or {}).get("toolExecutionNotifications") or []),
+                *invalid_notes,
+            ],
+        }
     if report.get("notAudited"):
         invocation = {
             **(invocation or {"executionSuccessful": True}),
@@ -1479,7 +1631,22 @@ def _caveat_notes(rep: dict[str, Any]) -> list[dict[str, Any]]:
     return notes
 
 
-def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri: str) -> list[dict[str, Any]]:
+def _whole_run_locations(uris: list[str]) -> list[dict[str, Any]]:
+    """Where a result about the run as a whole points: every input file, capped, with no region (G520).
+
+    Code scanning shows no result without a location (G472), and a pseudo-path such as ``manifests`` is a location
+    of no file, so the alert landed nowhere and could not be deduplicated against the gate's. Naming one file of
+    several would say the gap belongs to that one, so it names each; with no input file it names none.
+    """
+    out = []
+    for named in list(dict.fromkeys(uris))[:MAX_UNDETERMINED_LOCATIONS]:
+        # helm's output is in no file, so its chart is named
+        uri = named.removesuffix(RENDERED_SUFFIX) + "/Chart.yaml" if named.endswith(RENDERED_SUFFIX) else named
+        out.append({"physicalLocation": {"artifactLocation": _artifact(uri)}})
+    return out
+
+
+def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uris: list[str]) -> list[dict[str, Any]]:
     """The rules that reached no verdict, and the files that were not read, as SARIF **results**.
 
     They were already on the run's invocation as ``toolExecutionNotifications``, which is where the SARIF spec puts
@@ -1490,8 +1657,10 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
     answer destroyed at the first hop, which is the defect this product exists to refuse, one layer out from the
     verdict.
 
-    So each one is also a result, exactly as ``notAudited`` already is (``_not_audited_results``): ``kind:
-    "review"``, SARIF's word for "a reviewer should look, this is not a defect in the input". The notifications
+    So each one is also a result, exactly as ``notAudited`` already is (``_not_audited_results``), told apart from a
+    finding by ``properties.classification: evidence-gap`` (``_gap``). They were ``kind: "review"``, which SARIF
+    allows only with ``level: "none"``; ``kind: "fail"`` at a level that follows the exit code is what a consumer
+    that reads levels decides correctly from (G520). The notifications
     stay, because a reader of the invocation should still see them and because removing them would be a second
     change; a consumer that reads both sees the same statement twice, which is the right failure of the two.
 
@@ -1499,13 +1668,56 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
     about forty rules unevaluated for six reasons, and forty near-identical alerts would be noise a reviewer mutes,
     which is how an honest signal gets switched off.
     """
-    from kube_noob.audit.controls import grouped_reasons
+    from kube_noob.audit.controls import grouped_reasons, is_out_of_scope
 
-    groups = grouped_reasons(rep.get("controlSummary") or {})
+    every = grouped_reasons(rep.get("controlSummary") or {})
+    # Two results, not one (G520). A rule whose subject is not in the input, or that does not apply on this
+    # platform, is scope: a `note`. A rule that reached no verdict about something that IS here -- no CNI given for
+    # the AdminNetworkPolicy in the input, no registry allowlist for its images, a reason nobody recorded -- is an
+    # unknown about the input, and folding it into the scope note made it the quietest line in the file.
+    groups = [(why, ids) for why, ids in every if is_out_of_scope(why)]
+    undecided = [(why, ids) for why, ids in every if not is_out_of_scope(why)]
     unreadable = [u for u in rep.get("unreadable") or [] if isinstance(u, dict)]
-    if not groups and not unreadable:
+    if not every and not unreadable:
         return []
     out: list[dict[str, Any]] = []
+    where = _whole_run_locations(uris)
+    if undecided:
+        rules[NOT_DECIDED_RULE] = {
+            "id": NOT_DECIDED_RULE,
+            "name": "RulesNotDecided",
+            "shortDescription": {"text": "Rules that reached no verdict about the input"},
+            "fullDescription": {
+                "text": "These rules had something in the input to judge and could not judge it: what they need "
+                "was not given or not stated. Their controls are not evidenced by this run."
+            },
+            "help": {
+                "text": "Give the audit what the reason names (--cni, an audit.allowedRegistries list, the object "
+                "it reads beside this one) and run it again. The exit code is unchanged by these: they are listed "
+                "so that an unknown about the input is not read as a pass."
+            },
+            "helpUri": INFO_URI,
+            "defaultConfiguration": {"level": "warning"},
+            "properties": {"tags": ["kubernetes", "coverage"]},
+        }
+        total = sum(len(ids) for _, ids in undecided)
+        detail = "; ".join(f"{why}: {', '.join(ids)}" for why, ids in undecided)
+        key = "\x1f".join([NOT_DECIDED_RULE, detail])
+        out.append(
+            {
+                "ruleId": NOT_DECIDED_RULE,
+                "ruleIndex": list(rules).index(NOT_DECIDED_RULE),
+                # `warning`, not `error`: the audit's exit code does not count these (AGENTS.md), and a level that
+                # failed a check the process passed would be the opposite disagreement.
+                **_gap("warning"),
+                "message": {
+                    "text": f"{total} rules reached no verdict about what is in this input, so they have not "
+                    f"passed -- {detail}"
+                },
+                **({"locations": where} if where else {}),
+                "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
+            }
+        )
     if groups:
         rules[NOT_EVALUATED_RULE] = {
             "id": NOT_EVALUATED_RULE,
@@ -1538,13 +1750,16 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
             {
                 "ruleId": NOT_EVALUATED_RULE,
                 "ruleIndex": list(rules).index(NOT_EVALUATED_RULE),
-                "level": "note",
-                "kind": "review",
+                # `note`: a rule with no subject in the input is scope, on nearly every run, and exits 0. A rule
+                # that DECLINED makes the verdict undetermined, and that is the `kube-noob/undetermined` result,
+                # at `error`, beside this one -- not a louder copy of this one on every repository. A rule with a
+                # subject here and no verdict is `NOT_DECIDED_RULE` above.
+                **_gap("note"),
                 "message": {
                     "text": f"{total} rules reached no verdict on this input, so their controls are not "
                     f"evidenced by this run -- {detail}"
                 },
-                "locations": [{"physicalLocation": {"artifactLocation": _artifact(uri)}}],
+                **({"locations": where} if where else {}),
                 "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
             }
         )
@@ -1560,27 +1775,35 @@ def _coverage_results(rep: dict[str, Any], rules: dict[str, dict[str, Any]], uri
                 "read the absence of findings for it as a pass."
             },
             "helpUri": INFO_URI,
-            "defaultConfiguration": {"level": "warning"},
+            "defaultConfiguration": {"level": "error"},
             "properties": {"tags": ["kubernetes", "coverage"]},
         }
         for u in unreadable:
-            path = str(u.get("path") or uri)
+            path = str(u.get("path") or "")
             key = "\x1f".join([NOT_READ_RULE, path, str(u.get("why") or "")])
             out.append(
                 {
                     "ruleId": NOT_READ_RULE,
                     "ruleIndex": list(rules).index(NOT_READ_RULE),
-                    "level": "warning",
-                    "kind": "review",
+                    # `error` for a file nobody accepted: the gate exits 5 for it. `warning`, as before, for one
+                    # `--skip-unreadable` accepted: the exit code is then the verdict's, and the file stays named.
+                    **_gap("warning" if u.get("acceptedBy") else "error", u.get("acceptedBy")),
                     "message": {"text": f"not read: {path} ({u.get('why')})"},
-                    "locations": [{"physicalLocation": {"artifactLocation": _artifact(path)}}],
+                    **({"locations": [{"physicalLocation": {"artifactLocation": _artifact(path)}}]} if path else {}),
                     "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
                 }
             )
     return out
 
 
-def sarif_of_audit(rep: dict[str, Any]) -> dict[str, Any]:
+def sarif_of_audit(
+    rep: dict[str, Any],
+    *,
+    fail_on: str | None = None,
+    source: str | None = None,
+    files: list[str] | None = None,
+    exceptions_file: str | None = None,
+) -> dict[str, Any]:
     """SARIF for `kube-noob audit`: the same document the gate writes, plus what this run could not see.
 
     A SARIF run is a list of results, and the only way a list says "nothing found" is by being empty. An audit that
@@ -1589,22 +1812,46 @@ def sarif_of_audit(rep: dict[str, Any]) -> dict[str, Any]:
     `assumptions` and `unreadable` entries become `toolExecutionNotifications` on the run's invocation: warnings for
     what was not evaluated, errors for what was not read. `executionSuccessful` stays true, because the tool ran;
     what it could not decide is a notification, not a crash.
+
+    From the command line (G520): ``fail_on`` is the threshold the exit code applied, so each finding says whether
+    it failed the run (`failsGate`); ``source`` is the `-f` argument and ``files`` the files read from it, as the
+    report names them (relative to a directory), so every uri is the one `gate` writes for the same file --
+    relative to the working directory -- and a result about the whole run points at those files;
+    ``exceptions_file`` anchors a result about an expired or refused exception. Without them the report's own names
+    are used, as before.
     """
-    findings = [
-        {
+
+    def uri(name: Any) -> str:
+        if source == "-" or (not name and source is None):
+            return "stdin"
+        if source is None:
+            return str(name)
+        if not name:  # a finding with no line in a directory of several files: no one file is claimed
+            return uri_of(source)
+        return uri_of(str(Path(source) / str(name))) if Path(source).is_dir() else uri_of(str(name))
+
+    floor = Severity.parse(fail_on) if fail_on not in (None, "never") else None
+
+    def finding(f: dict[str, Any]) -> dict[str, Any]:
+        row = {
             "ruleId": f["ruleId"],
             "title": f["title"],
             "severity": f["severity"],
             "message": f["message"],
             "resource": f.get("resource") or "",
             "path": f.get("path") or "",
-            "uri": f.get("file") or "stdin",
+            "uri": uri(f.get("file")),
             "line": f.get("line"),
             "remediation": f.get("remediation") or "",
             "helpUri": next((c["url"] for c in f.get("citations") or [] if c.get("url")), INFO_URI),
         }
-        for f in rep["findings"]
-    ]
+        # The same comparison `receipt.audit_exit_code` makes, so `failsGate` and the exit code cannot disagree.
+        if floor is not None and Severity.parse(f["severity"]) >= floor:
+            row["failsGate"] = True
+        return row
+
+    findings = [finding(f) for f in rep["findings"]]
+    excepted = [{**finding(f), "exception": f.get("exception") or {}} for f in rep.get("excepted") or []]
     notes = _caveat_notes(rep)
     # The coverage record, one notification per reason: a consumer of the SARIF alone can see that the Service
     # rules never ran rather than passed (G281). Grouped, so a Deployment-only file is a few lines, not seventy.
@@ -1612,41 +1859,114 @@ def sarif_of_audit(rep: dict[str, Any]) -> dict[str, Any]:
         {"level": "warning", "message": {"text": f"not evaluated, {why}: {', '.join(ids)}"}}
         for why, ids in grouped_reasons(rep.get("controlSummary") or {})
     ]
-    notes += [
-        {"level": "error", "message": {"text": f"not read: {u['path']} ({u['why']})"}}
-        for u in rep.get("unreadable") or []
-    ]
-    return sarif(
+    unreadable = [{**u, "path": uri(u.get("path"))} for u in rep.get("unreadable") or [] if isinstance(u, dict)]
+    notes += [{"level": "error", "message": {"text": f"not read: {u['path']} ({u.get('why')})"}} for u in unreadable]
+    not_audited = [{**r, "uri": uri(r.get("file"))} for r in rep.get("notAudited") or [] if isinstance(r, dict)]
+    inputs = [uri(f) for f in files] if files is not None else _input_uris(rep, uri)
+    ex = rep.get("exceptions")
+    out = sarif(
         {
             "findings": findings,
             "tool": {"version": __version__},
+            **({"failOn": fail_on} if fail_on is not None else {}),
+            **({"exceptedFindings": excepted} if excepted else {}),
+            **(
+                {"exceptions": {**ex, **({"file": uri_of(exceptions_file)} if exceptions_file else {})}}
+                if isinstance(ex, dict)
+                else {}
+            ),
             # `_locate` put the file and line on each row as on each finding; `uri` is what the result reads.
-            "notAudited": [{**r, "uri": r.get("file") or "stdin"} for r in rep.get("notAudited") or []],
+            "notAudited": not_audited,
             # The same two absences the notifications above carry, so they also reach `results`, which is the
-            # array every SARIF consumer reads. Anchored to the audited file when there is exactly one, because a
-            # code-scanning alert with no location is shown against the repository root or not at all.
+            # array every SARIF consumer reads, pointing at the files this audit read.
             "coverage": {
                 "controlSummary": rep.get("controlSummary") or {},
-                "unreadable": rep.get("unreadable") or [],
-                "uri": _one_input_uri(rep),
+                "unreadable": unreadable,
+                "uris": inputs,
             },
         },
         invocation={"executionSuccessful": True, "toolExecutionNotifications": notes},
     )
+    # The audit exits 1 for an undetermined verdict (`receipt.audit_exit_code`), so its SARIF says so where the
+    # gate's does, from the same predicate the exit code reads (G520). It points at the objects nobody read when
+    # there are any, as the gate's does, and otherwise at every file the audit read.
+    from kube_noob.receipt import audit_undetermined
+
+    if undetermined := audit_undetermined(rep):
+        rows = [r for r in not_audited if not r.get("acceptedBy")]
+        where = [
+            {
+                "physicalLocation": {
+                    "artifactLocation": _artifact(r["uri"]),
+                    **({"region": {"startLine": r["line"]}} if isinstance(r.get("line"), int) else {}),
+                }
+            }
+            for r in rows[:MAX_UNDETERMINED_LOCATIONS]
+        ] or _whole_run_locations(inputs)
+        _add_undetermined(out["runs"][0], f"audit undetermined: {undetermined}", where)
+    if floor is not None:
+        _add_withheld(out["runs"][0], rep, str(fail_on), floor, _whole_run_locations(inputs))
+    return out
 
 
-def _one_input_uri(rep: dict[str, Any]) -> str:
-    """The file to anchor a coverage result to: the single file this audit read, or ``manifests``.
+def _add_withheld(
+    run: dict[str, Any], rep: dict[str, Any], fail_on: str, floor: Severity, locations: list[dict[str, Any]]
+) -> None:
+    """The findings `--min-severity` withheld from this view that still fail `--fail-on`, as one `error` result.
 
-    A rule that was not evaluated is about the input as a whole and not about a place in it, so there is no honest
-    line number. With one file there is still an honest FILE, which is what a reviewer needs to find it; with
-    several, naming one of them would say the gap belongs to that one.
+    The exit code counts them (`receipt.audit_exit_code`, G455) and the document had no result for them, so a
+    `--min-severity critical --fail-on high` run exited 1 beside a file a code-scanning check passed (G520). The
+    findings themselves are not here -- the caller asked not to see them -- so the result carries the count per
+    severity and the threshold, and says how to see them.
     """
-    uris = {str(f.get("file") or "") for f in rep.get("findings") or []} | {
+    below = (rep.get("summary") or {}).get("belowMinSeverity") or {}
+    failing = {sev: int(n) for sev, n in below.items() if n and Severity.parse(sev) >= floor}
+    if not failing:
+        return
+    total = sum(failing.values())
+    named = ", ".join(f"{n} {sev}" for sev, n in failing.items())
+    text = (
+        f"{total} finding(s) at {fail_on} or above ({named}) were withheld from this view by --min-severity, and "
+        "this run fails on them: run again without --min-severity to see them"
+    )
+    run["tool"]["driver"].setdefault("rules", []).append(
+        {
+            "id": FINDINGS_WITHHELD_RULE,
+            "name": "FindingsWithheld",
+            "shortDescription": {"text": "Findings withheld from the view fail the run"},
+            "fullDescription": {
+                "text": "--min-severity kept findings out of this view that are at --fail-on or above."
+            },
+            "helpUri": INFO_URI,
+            "defaultConfiguration": {"level": "error"},
+            "properties": {"tags": ["kubernetes", "coverage"]},
+        }
+    )
+    key = "\x1f".join([FINDINGS_WITHHELD_RULE, fail_on, named])
+    run["results"].append(
+        {
+            "ruleId": FINDINGS_WITHHELD_RULE,
+            "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
+            "level": "error",
+            "kind": "fail",
+            "properties": {"classification": WITHHELD_BY_FILTER, "withheld": failing, "failOn": fail_on},
+            "message": {"text": text},
+            **({"locations": locations} if locations else {}),
+            "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
+        }
+    )
+    for inv in run.get("invocations") or []:
+        inv.setdefault("toolExecutionNotifications", []).append({"level": "error", "message": {"text": text}})
+
+
+def _input_uris(rep: dict[str, Any], uri: Any) -> list[str]:
+    """The files a report names, for a caller that did not say which it read: every file a finding or a refused
+    object is in, sorted. Never a pseudo-path: with none, a result about the whole run has no location (G520)."""
+    names = {str(f.get("file") or "") for f in rep.get("findings") or []} | {
         str(r.get("file") or "") for r in rep.get("notAudited") or []
     }
-    uris.discard("")
-    return next(iter(uris)) if len(uris) == 1 else "manifests"
+    names.discard("")
+    return [uri(n) for n in sorted(names)]
 
 
 def _cq_issue(rule: str, text: str, uri: str) -> dict[str, Any]:
@@ -2031,7 +2351,7 @@ def sarif_of_gate(report: dict[str, Any]) -> dict[str, Any]:
     # left its neighbour, which is review class 21 in the same function that records the lesson.
     #
     # Two keys differ from the audit's report and are normalised rather than read twice: `unreadable` rows carry
-    # `file` here and `path` there, and the input uri comes from `files` because a gate finding has no `file`.
+    # `file` here and `path` there, and the input uris come from `files` because a gate finding has no `file`.
     # A file the walk declined to read as a manifest (`forbidsVerdict`, G325) is a file nothing in which was
     # audited, so it is the same absence and gets the same result.
     cov_unreadable = unread_rows(report) + [
@@ -2041,43 +2361,57 @@ def sarif_of_gate(report: dict[str, Any]) -> dict[str, Any]:
     coverage = {
         "controlSummary": report.get("controlSummary") or {},
         "unreadable": cov_unreadable,
-        "uri": files[0] if len(files) == 1 else "manifests",
+        "uris": files,
     }
     report = {**report, "coverage": coverage}
     if not notes and not undetermined:
         return sarif(report)
     invocation: dict[str, Any] = {"executionSuccessful": True, "toolExecutionNotifications": notes}
     if undetermined:
-        # The incomplete state as a property of the invocation AND one note-level result, so a consumer that
-        # reads only results sees it (G272, seventh review).
+        # The incomplete state as a property of the invocation AND one `error` result, so a consumer that reads
+        # only results sees it and a check that reads levels fails on it (G272, seventh review; G520).
         invocation["properties"] = {"incomplete": True, "undetermined": undetermined}
     out = sarif(report, invocation=invocation)
     if undetermined:
-        run = out["runs"][0]
-        run["tool"]["driver"].setdefault("rules", []).append(
-            {
-                "id": "kube-noob/undetermined",
-                "name": "AuditUndetermined",
-                "shortDescription": {"text": "The audit reached no verdict on part of the input"},
-                "fullDescription": {
-                    "text": "Something was not read: a rule declined on an object, or an object no rule audited. "
-                    "The gate is incomplete, not passed."
-                },
-                "helpUri": INFO_URI,
-                "defaultConfiguration": {"level": "note"},
-            }
-        )
-        locations = _undetermined_locations(report)
-        run["results"].append(
-            {
-                "ruleId": "kube-noob/undetermined",
-                "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
-                "level": "note",
-                "message": {"text": f"gate incomplete: {undetermined}"},
-                **({"locations": locations} if locations else {}),
-            }
-        )
+        _add_undetermined(out["runs"][0], f"gate incomplete: {undetermined}", _undetermined_locations(report))
     return out
+
+
+def _add_undetermined(run: dict[str, Any], text: str, locations: list[dict[str, Any]]) -> None:
+    """The one `kube-noob/undetermined` result, for the gate's SARIF and the audit's alike.
+
+    An `error`: `gate` exits 1 or 5 and `audit` exits 1 for an undetermined verdict whatever `--fail-on` says, and a
+    code-scanning check decides from `level`. At `note` the uploaded file left the check green on a run the command
+    itself would not call a pass (G520); and `audit --format sarif` carried no such result at all, so a rule that
+    declined -- which is in no other result -- reached its SARIF only as a notification.
+    """
+    run["tool"]["driver"].setdefault("rules", []).append(
+        {
+            "id": UNDETERMINED_RULE,
+            "name": "AuditUndetermined",
+            "shortDescription": {"text": "The audit reached no verdict on part of the input"},
+            "fullDescription": {
+                "text": "Something was not read: a rule declined on an object, or an object no rule audited. "
+                "The gate is incomplete, not passed."
+            },
+            "helpUri": INFO_URI,
+            "defaultConfiguration": {"level": "error"},
+            "properties": {"tags": ["kubernetes", "coverage"]},
+        }
+    )
+    # A fingerprint like every other result's, over what the alert says, so a re-run with the same gap is the same
+    # alert and a changed gap is a new one (G520).
+    key = "\x1f".join([UNDETERMINED_RULE, text])
+    run["results"].append(
+        {
+            "ruleId": UNDETERMINED_RULE,
+            "ruleIndex": len(run["tool"]["driver"]["rules"]) - 1,
+            **_gap("error"),
+            "message": {"text": text},
+            **({"locations": locations} if locations else {}),
+            "partialFingerprints": {"kubeNoob/v1": hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]},
+        }
+    )
 
 
 def write(report: dict[str, Any], *, sarif_path: str | None, summary: str | None, quality: str | None) -> None:

@@ -19,7 +19,14 @@ import pytest
 
 from kube_noob.audit.controls import RULE_CONTROLS
 from kube_noob.cli import main
-from kube_noob.gate import NOT_AUDITED_RULE, NOT_EVALUATED_RULE, NOT_READ_RULE
+from kube_noob.gate import (
+    EVIDENCE_GAP,
+    NOT_AUDITED_RULE,
+    NOT_DECIDED_RULE,
+    NOT_EVALUATED_RULE,
+    NOT_READ_RULE,
+    UNDETERMINED_RULE,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "examples" / "insecure-deployment.yaml"
@@ -60,14 +67,23 @@ def test_every_finding_in_the_report_is_a_result(capsys: pytest.CaptureFixture[s
     report = json.loads(out)
     _, doc = _sarif(capsys)
     results = doc["runs"][0]["results"]
-    findings = [r for r in results if r.get("kind", "fail") == "fail"]
+    # Told apart by `properties.classification`, not by `kind` (G520). They were told apart by `kind: "review"`,
+    # which SARIF 2.1.0 allows only beside `level: "none"` (3.27.9, 3.27.10) and these were notes and warnings; a
+    # coverage result is now `kind: "fail"` like a finding, so the split is the classification, and it is held as
+    # tightly: a finding never carries it, a coverage result always does.
+    coverage = [r for r in results if (r.get("properties") or {}).get("classification") == EVIDENCE_GAP]
+    findings = [r for r in results if r not in coverage]
     assert len(findings) == len(report["findings"]) > 0
     assert [r["ruleId"] for r in findings] == [f["ruleId"] for f in report["findings"]]
     assert all(r["locations"][0]["physicalLocation"]["region"]["startLine"] >= 1 for r in findings)
-    # A finding is never `kind: review`, and a coverage result is never `kind: fail`: the two cannot be confused
-    # by a consumer that filters on kind, which is the whole reason the coverage results carry one.
-    coverage = [r for r in results if r.get("kind") == "review"]
-    assert {r["ruleId"] for r in coverage} <= {NOT_AUDITED_RULE, NOT_EVALUATED_RULE, NOT_READ_RULE}
+    assert all(r.get("kind", "fail") == "fail" for r in results)
+    assert {r["ruleId"] for r in coverage} <= {
+        NOT_AUDITED_RULE,
+        NOT_DECIDED_RULE,
+        NOT_EVALUATED_RULE,
+        NOT_READ_RULE,
+        UNDETERMINED_RULE,
+    }
     assert len(findings) + len(coverage) == len(results), "a result that is neither a finding nor coverage"
 
 
