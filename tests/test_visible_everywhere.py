@@ -678,7 +678,7 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture tripwires": [["-f", "M"], ["--format", "json", "-f", "M"]],
     "posture netpol": [
         [*fmt, "-f", "NP", "--flows", "NF", "-n", "shop", "--window-start", "2026-12-01T00:00:00Z"]
-        + ["--window-end", "2026-12-08T00:00:00Z"]
+        + ["--window-end", "2026-12-08T00:00:00Z", "--flows-unfiltered"]
         for fmt in ([], ["--format", "json"], ["--format", "yaml"], ["--format", "sarif"])
     ],
     "posture controls": [[], ["--format", "json"], ["--format", "yaml"]],

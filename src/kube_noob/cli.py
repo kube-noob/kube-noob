@@ -3291,6 +3291,14 @@ def build_parser() -> argparse.ArgumentParser:
         "carry no loss record and are not read: a line that is not a Hubble record leaves every window unwitnessed",
     )
     pnp.add_argument(
+        "--flows-unfiltered",
+        action="store_true",
+        help="assert that --flows was exported with no hubble observe filter (no --namespace, --pod, --label, --port, "
+        "--verdict or other selection). No file shows that, so without this flag nothing is 'never seen', nothing "
+        "is proposed or written, and the run exits 5. It is recorded as an operator assertion, not as evidence, and "
+        "it overrides nothing: records that all share one namespace, pod or port still leave a window unwitnessed",
+    )
+    pnp.add_argument(
         "--window-start",
         default=None,
         metavar="TIME",
@@ -5646,7 +5654,12 @@ def _posture_netpol(a: argparse.Namespace, fmt: str) -> int:
             logs.append(observed.read(f, handle))
     window = (a.window_start, a.window_end) if a.window_start is not None else None
     doc = observed.compile_documents(
-        [d.data for d in docs], logs, window=window, cni=a.cni, namespaces=tuple(a.review_namespaces)
+        [d.data for d in docs],
+        logs,
+        window=window,
+        cni=a.cni,
+        namespaces=tuple(a.review_namespaces),
+        unfiltered=a.flows_unfiltered,
     )
     if doc["refused"]:
         rows = doc["refused"]

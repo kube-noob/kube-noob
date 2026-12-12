@@ -20,14 +20,16 @@ TCP, by named port too. Nothing is applied and no cluster is contacted.
 
 What holds it up:
 
-- A window is witnessed per workload by the flow source's own records, never by its silence: every line of every file
-  was read as a Hubble record; every running pod of the workload is exported with its node and was created before
-  the window started, and no flow names a pod of it the input does not hold; each such node shows a FORWARDED record
-  in each direction at or before the start and at or after the end; no loss record from that node (or from a node
-  the record does not name) reaches into the window, by its first-to-last span and its own time; each pod is itself
-  the subject of at least one forwarded record from its own node; and the node's records do not all share what one
-  `hubble observe` filter would give them (`_anchors`). Anything else, and nothing is tightened for that
-  workload. The G513 canary witnesses a process sensor (Falco, Tetragon), not a flow source, and is not read here.
+- A window is witnessed per workload by the flow source's own records, never by its silence, and only once the
+  operator asserted the export unfiltered (--flows-unfiltered: recorded as an assertion, never as evidence, and
+  overriding no check here): every line of every file was read as a Hubble record; every running pod of the workload
+  is exported with its node and was created before the window started, and no flow names a pod of it the input does
+  not hold; each such node shows a FORWARDED record in each direction at or before the start and at or after the end;
+  no loss record from that node (or from a node the record does not name) reaches into the window, by its first-to-
+  last span and its own time; each pod is itself the subject of at least one forwarded record from its own node; and
+  the node's records do not all share what one `hubble observe` filter would give them (`_anchors`). Anything else,
+  and nothing is tightened for that workload. The G513 canary witnesses a process sensor (Falco, Tetragon), not a flow
+  source, and is not read here.
 - A workload whose policies cannot be evaluated refuses the whole run (`ConfigError`, exit 2): an admin-tier policy
   with no CNI named, with one whose enforcement nobody documents, or in force; a Cilium, Calico or OpenShift egress
   policy that decides beside NetworkPolicy; a NetworkPolicy that cannot be read, or whose name, labels or port names
@@ -83,6 +85,14 @@ _FRACTION = re.compile(r"(\.\d{6})\d+")
 DRY_RUN = "kubectl apply --dry-run=server -f FILE, then kubectl diff -f FILE"
 NOTE = "written and never applied: kube-noob applies nothing and contacts no cluster"
 UNWITNESSED = "not observed in an unwitnessed window"
+#: What a run without --flows-unfiltered says, and how to run it again. Whether `hubble observe` was given a filter is
+#: not in its output: the records can only show a filter (`_anchors`), never its absence, so the operator states it.
+NOT_ASSERTED = (
+    "flow export not asserted unfiltered: nothing is 'never seen' and nothing is proposed. Re-run with "
+    "--flows-unfiltered once the export was made with no hubble observe filter (no --namespace, --pod, --label, "
+    "--port, --verdict or other selection)"
+)
+ASSERTION = "an operator assertion, not evidence: no file shows it, and the records are still checked for a filter"
 
 
 # ------------------------------------------------------------------------------------------------- the flow source
@@ -625,9 +635,14 @@ def _witness(
     window: tuple[datetime, datetime] | None,
     subjects: dict[tuple[str, str], set[str]],
     ghosts: list[str],
+    unfiltered: bool,
 ) -> tuple[list[str], list[str]]:
-    """(why the window is not witnessed for this workload -- [] when it is, the nodes it ran on)."""
+    """(why the window is not witnessed for this workload -- [] when it is, the nodes it ran on). ``unfiltered``: the
+    operator's assertion that the export was made with no filter. Without it nothing is witnessed; with it every
+    check below still runs, and what the records share can still refuse the window: it overrides nothing."""
     why: list[str] = []
+    if not unfiltered:
+        why.append(NOT_ASSERTED)
     if window is None:
         why.append("no window was stated (--window-start and --window-end)")
     unread = sum(log.unread for log in logs)
@@ -967,11 +982,13 @@ def compile_documents(
     window: tuple[str, str] | None = None,
     cni: str | None = None,
     namespaces: tuple[str, ...] = (),
+    unfiltered: bool = False,
 ) -> dict[str, Any]:
     """The comparison and the proposals for the reviewed workloads. ``window``: (start, end) as RFC 3339 times with a
-    zone. ``namespaces``: review only the workloads of these (the rest of the input still names the peers). Under
-    ``refused``: each reviewed workload whose current policies cannot be evaluated -- the command refuses the whole
-    run then (exit 2) and writes nothing."""
+    zone. ``namespaces``: review only the workloads of these (the rest of the input still names the peers).
+    ``unfiltered``: the operator asserts the flow export was made with no filter (--flows-unfiltered); without it
+    no window is witnessed. Under ``refused``: each reviewed workload whose current policies cannot be evaluated --
+    the command refuses the whole run then (exit 2) and writes nothing."""
     from kube_noob import __version__
 
     data = [d for d in docs if isinstance(d, dict)]
@@ -1063,7 +1080,7 @@ def compile_documents(
             refused += [{"workload": ref, "reason": why} for why in problems]
             continue
         ns = str(me.namespace)
-        why_not, nodes = _witness(review, ref, logs, stated, subjects, sorted(ghosts.get(ref, ())))
+        why_not, nodes = _witness(review, ref, logs, stated, subjects, sorted(ghosts.get(ref, ())), unfiltered)
         witnessed = not why_not
         entry: dict[str, Any] = {"workload": ref, "witnessed": witnessed, "nodes": nodes}
         _capped(entry, "unwitnessed", why_not)
@@ -1298,6 +1315,7 @@ def compile_documents(
             "end": window[1] if window else None,
         },
         "cni": cni,
+        "assertions": {"flowsUnfiltered": unfiltered, "note": ASSERTION},
         "evidence": [
             {
                 "path": log.path,
@@ -1431,6 +1449,10 @@ def render_policies(doc: dict[str, Any]) -> str:
         comment(HEADER),
         comment(f"Window: {window['start']} to {window['end']} (stated; witnessed per workload, below)."),
         comment(f"Generated by kube-noob {__version__} from input sha256:{doc['inputDigest']}."),
+        comment(
+            "Operator assertion (--flows-unfiltered), not evidence: the flow export was made with no hubble observe "
+            "filter. No file shows that. If it is wrong, the paths cut below were not unused, only unexported."
+        ),
     ]
     out += [
         comment(
@@ -1495,6 +1517,9 @@ def render_text(doc: dict[str, Any], written: str | None = None) -> list[str]:
     out = [
         "Observed traffic against NetworkPolicy (posture netpol)",
         f"window: {window['start']} to {window['end']}" if window["stated"] else "window: not stated",
+        "flow export asserted unfiltered by the operator (--flows-unfiltered): an assertion, not evidence"
+        if doc["assertions"]["flowsUnfiltered"]
+        else NOT_ASSERTED,
     ]
     for e in doc["evidence"]:
         out.append(

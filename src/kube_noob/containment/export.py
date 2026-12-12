@@ -747,6 +747,7 @@ def sarif_observed(report: dict[str, Any], *, files: list[str] | None = None) ->
                             "window": report.get("window"),
                             "evidence": report.get("evidence"),
                             "summary": report.get("summary"),
+                            "assertions": report.get("assertions"),
                             "written": report.get("written"),
                             "applied": False,
                         },

@@ -1164,7 +1164,9 @@ def _runtime_controls() -> list[Control]:
                 "and unexplained (forwarded with no NetworkPolicy in the input that allows it, a policy drop of what "
                 "they allow, a peer no selector can name)",
                 "'never seen' only over a window that was stated and that the flow source's own records witness: "
-                "every line read, every pod exported with its node and created before the window and none named by a "
+                "the operator asserting the export unfiltered (--flows-unfiltered, an assertion that overrides no "
+                "check), every line read, every pod exported with its node and created before the window and none "
+                "named by a "
                 "flow that the input does not hold, a forwarded record in each direction from each node at or before "
                 "the start and at or after the end, no loss record whose first-to-last span reaches into it, each "
                 "pod itself the subject of a forwarded record, and the node's records not all sharing what one "
@@ -1182,7 +1184,8 @@ def _runtime_controls() -> list[Control]:
                 "input; "
                 "a connection to a node or another Cilium entity is undecided, never matched by an ipBlock",
             ),
-            "kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --window-start "
+            "kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered "
+            "--window-start "
             "2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --write-policy proposed-netpol.yaml",
             ("T1552.005",),
         ),

@@ -207,6 +207,7 @@ def logs(lines: list[str], path: str = "flows.json") -> list[observed.FlowLog]:
 
 
 def compiled(docs: list[dict[str, Any]], lines: list[str], *, window: Any = (START, END), **kw: Any) -> dict[str, Any]:
+    kw.setdefault("unfiltered", True)
     return observed.compile_documents(docs, logs(lines), window=window, namespaces=kw.pop("namespaces", SHOP), **kw)
 
 
@@ -228,12 +229,14 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def run(
-    tmp_path: Path, docs: list[dict[str, Any]], lines: list[str], *argv: str, window: bool = True
+    tmp_path: Path, docs: list[dict[str, Any]], lines: list[str], *argv: str, window: bool = True, asserted: bool = True
 ) -> tuple[int, str, str]:
     manifests, flows = tmp_path / "cluster.yaml", tmp_path / "flows.json"
     manifests.write_text(yaml.safe_dump_all(docs), encoding="utf-8")
     flows.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     args = ["posture", "netpol", "-f", str(manifests), "--flows", str(flows), "-n", "shop", *argv]
+    if asserted:
+        args.append("--flows-unfiltered")
     if window:
         args += ["--window-start", START, "--window-end", END]
     out, err = io.StringIO(), io.StringIO()
@@ -423,6 +426,7 @@ def test_a_line_break_in_an_evidence_path_cannot_start_a_document_in_the_file() 
         logs(WIDE_TRAFFIC, "flows\u2028---\u2028kind: Evil\u2028x.json"),
         window=(START, END),
         namespaces=SHOP,
+        unfiltered=True,
     )
     text = observed.render_policies(doc)
     assert [d["kind"] for d in yaml.safe_load_all(text) if d is not None] == ["NetworkPolicy"]
@@ -798,6 +802,7 @@ def test_the_guard_is_what_stops_a_document_the_header_would_start(monkeypatch: 
         logs(WIDE_TRAFFIC, "x\u2028---\u2028kind: Evil\u2028y: z"),
         window=(START, END),
         namespaces=SHOP,
+        unfiltered=True,
     )
     monkeypatch.setattr(tripwires, "_safe", lambda text: text)
     monkeypatch.setattr(tripwires, "_comment", lambda text: "".join(f"# {line}\n" for line in text.split("\n")))
@@ -995,7 +1000,7 @@ def test_a_target_inside_a_directory_the_run_reads_is_refused(tmp_path: Path) ->
     flows = tmp_path / "flows.json"
     flows.write_text("".join(line + "\n" for line in WIDE_TRAFFIC), encoding="utf-8")
     base = ["posture", "netpol", "-f", str(tmp_path / "in"), "--flows", str(flows), "-n", "shop"]
-    base += ["--window-start", START, "--window-end", END, "--write-policy"]
+    base += ["--window-start", START, "--window-end", END, "--flows-unfiltered", "--write-policy"]
     for target in (tmp_path / "in" / "proposed.yaml", tmp_path / "in" / "sub" / "proposed.yaml"):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -1037,3 +1042,46 @@ def test_a_policy_whose_text_is_not_plain_is_refused_before_anything_is_rendered
     hostile = copy.deepcopy(WIDE)
     change(hostile)
     assert why in _refused(tmp_path, cluster(hostile, EXACT[1]))
+
+
+def test_an_export_nobody_asserted_unfiltered_proposes_nothing_and_the_assertion_overrides_nothing(
+    tmp_path: Path,
+) -> None:
+    """Whether `hubble observe` was given a filter is not in its output: the records can show a filter, never its
+    absence. So the operator says so (--flows-unfiltered), it is recorded as an assertion and not as evidence, and
+    the records are still read for a filter."""
+    target = tmp_path / "proposed.yaml"
+    docs = cluster(WIDE, EXACT[1])
+    # The unfiltered fixture, not asserted: nothing never seen, nothing proposed, nothing written, exit 5.
+    rc, out, _ = run(tmp_path, docs, WIDE_TRAFFIC, "--write-policy", str(target), asserted=False)
+    assert rc == 5 and not target.exists()
+    assert "flow export not asserted unfiltered" in out and "Re-run with --flows-unfiltered" in out
+    assert "allowed, never seen" not in out and "proposal: NetworkPolicy" not in out
+    rc, out, _ = run(tmp_path, docs, WIDE_TRAFFIC, "--format", "json", asserted=False)
+    doc = json.loads(out)
+    assert rc == 5 and doc["assertions"]["flowsUnfiltered"] is False and doc["summary"]["proposed"] == 0
+    assert all(observed.NOT_ASSERTED in w["unwitnessed"] for w in doc["workloads"])
+    assert all("allowedNeverSeen" not in d for w in doc["workloads"] for d in w["directions"].values())
+    # The same fixture, asserted: a proposal, with the assertion in the report and in the file's header.
+    rc, out, _ = run(tmp_path, docs, WIDE_TRAFFIC, "--format", "json", "--write-policy", str(target))
+    doc = json.loads(out)
+    assert rc == 0 and doc["summary"]["proposed"] == 1 and target.exists()
+    assert doc["assertions"] == {"flowsUnfiltered": True, "note": observed.ASSERTION}
+    header = target.read_text(encoding="utf-8").partition("---\n")[0]
+    assert "Operator assertion (--flows-unfiltered), not evidence" in header
+    # A filtered export, asserted unfiltered: the records still say otherwise, and the flag does not outvote them.
+    target.unlink()
+    by_pod = [x for x in WIDE_TRAFFIC if json.loads(x)["flow"]["source"].get("pod_name", "").startswith("web-")]
+    rc, out, _ = run(tmp_path, docs, by_pod, "--write-policy", str(target))
+    assert rc == 5 and not target.exists() and "every record from it has one source pod" in out
+    assert "flow export asserted unfiltered by the operator" in out and "proposal: NetworkPolicy" not in out
+
+
+def test_sarif_an_export_not_asserted_unfiltered_is_an_error(tmp_path: Path) -> None:
+    rc, out, _ = run(tmp_path, cluster(WIDE, EXACT[1]), WIDE_TRAFFIC, "--format", "sarif", asserted=False)
+    doc = json.loads(out)
+    jsonschema.validate(doc, SARIF_SCHEMA)
+    results = doc["runs"][0]["results"]
+    assert rc == 5 and {r["ruleId"] for r in results} == {export.UNWITNESSED_RULE}
+    assert all("flow export not asserted unfiltered" in r["message"]["text"] for r in results)
+    assert doc["runs"][0]["invocations"][0]["properties"]["assertions"]["flowsUnfiltered"] is False

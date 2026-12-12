@@ -154,7 +154,7 @@ def _contain(tmp_path: Path, docs: list[Doc], accepted: frozenset[str]) -> tuple
     return rc, json.loads(out)
 
 
-def _netpol(tmp_path: Path, lines: list[str], *, window: bool = True) -> tuple[int, Doc]:
+def _netpol(tmp_path: Path, lines: list[str], *, window: bool = True, asserted: bool = True) -> tuple[int, Doc]:
     """`posture netpol --format sarif` (G529), on the observed-traffic fixture: a wide policy and the flows that
     witness its window."""
     from tests import test_containment_observed_netpol as fx
@@ -163,6 +163,8 @@ def _netpol(tmp_path: Path, lines: list[str], *, window: bool = True) -> tuple[i
     m.write_text(yaml.safe_dump_all(fx.cluster(fx.WIDE, fx.EXACT[1])), encoding="utf-8")
     flows.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     argv = ["posture", "netpol", "-f", str(m), "--flows", str(flows), "-n", "shop", "--format", "sarif"]
+    if asserted:
+        argv.append("--flows-unfiltered")
     if window:
         argv += ["--window-start", fx.START, "--window-end", fx.END]
     rc, out = _main(argv)
@@ -274,6 +276,7 @@ CASES = [
     # `posture netpol` (G529): a path allowed and never seen is a note on a run that exits 0, never a gap.
     Case("netpol/allowed and never seen", lambda t: _netpol(t, _flows()), 0, gap=False),
     Case("netpol/a window nobody witnessed", lambda t: _netpol(t, _flows(), window=False), 5, gap=True),
+    Case("netpol/an export nobody asserted unfiltered", lambda t: _netpol(t, _flows(), asserted=False), 5, gap=True),
     Case("netpol/a connection nothing explains", lambda t: _netpol(t, _flows(_stray())), 5, gap=True),
 ]
 
