@@ -408,10 +408,15 @@ def write(path: Path, doc: dict[str, Any]) -> None:
     The temporary name is random and created by ``mkstemp`` (0600, O_EXCL), not ``<path>.partial``: a guessable
     name beside a path the caller chose is a name something else can plant a link at first (class 18).
     """
+    write_text(path, json_document(doc, indent=2, sort_keys=True, default=str) + "\n")
+
+
+def write_text(path: Path, text: str) -> None:
+    """``write``'s boundary for a document already serialised: an attestation's bytes are the bytes it is signed
+    over, so they are built once and written as they are (G521)."""
     import os
     import tempfile
 
-    text = json_document(doc, indent=2, sort_keys=True, default=str) + "\n"
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".receipt-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -438,13 +443,22 @@ def load(path: Path) -> dict[str, Any]:
         # been given yet is that, not a refused document.
         raise ConfigError(f"{path}: {exc.strerror or exc}") from exc
     try:
-        doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE)
+        # A key given twice is refused: json.loads keeps the last copy, and the digest is taken over what was kept,
+        # so a reader of the file's first copy would read what nothing checked (G521 rt27 M2).
+        doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE, object_pairs_hook=sanitize.unique_keys)
     except sanitize.JsonTooDeep as exc:
         raise ReceiptError(f"{path}: {exc}") from exc
     except ValueError as exc:
         raise ReceiptError(f"{path}: not JSON ({exc})") from exc
+    return parse(doc, str(path))
+
+
+def parse(doc: Any, where: str) -> dict[str, Any]:
+    """``load``'s checks on a document already read: an object of this schema whose payload matches its digest. A
+    containment attestation carries a receipt inside its predicate and is held to the same checks (G521)."""
     if not isinstance(doc, dict):
-        raise ReceiptError(f"{path}: not a kube-noob receipt (the document is not an object)")
+        raise ReceiptError(f"{where}: not a kube-noob receipt (the document is not an object)")
+    path = where
     schema = doc.get("schema")
     if schema != SCHEMA:
         raise ReceiptError(

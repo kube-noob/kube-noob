@@ -906,6 +906,16 @@ _RECEIPT_HEADLINES = {
     "failed": ("Receipt check failed", "open"),
     "cannot-be-checked": ("Receipt not checked", "unknown"),
 }
+#: The same check read from the receipt an attestation carries: the page names the document it held (G521).
+_ATTESTATION_STATUS = {
+    "matches": "The attestation matches: nothing reviewed has moved",
+    "failed": "The attestation check FAILED",
+    "cannot-be-checked": "The attestation CANNOT BE CHECKED: this is not a pass",
+}
+_ATTESTATION_HEADLINES = {
+    "failed": ("Attestation check failed", "open"),
+    "cannot-be-checked": ("Attestation not checked", "unknown"),
+}
 
 
 def _receipt_words(check: object) -> tuple[str, str]:
@@ -914,7 +924,32 @@ def _receipt_words(check: object) -> tuple[str, str]:
         return "The receipt check is unreadable; read the JSON report, and do not read this as a match", "?"
     failures = _items(check.get("failures")) or []
     because = f": {', '.join(_text(f, 40) for f in failures)}" if failures else ""
-    return f"{_RECEIPT_STATUS[str(check['status'])]}{because}", _text(check.get("exitCode"), 4)
+    words = (_ATTESTATION_STATUS if "attestation" in check else _RECEIPT_STATUS)[str(check["status"])]
+    return f"{words}{because}", _text(check.get("exitCode"), 4)
+
+
+def _attestation(found: object) -> str:
+    """`--verify-attestation` (G521): the subjects held to the files read, and that no signature was checked."""
+    if not isinstance(found, dict):
+        return '<p class="unreadable">The attestation section is unreadable; read the JSON report.</p>'
+    subjects = [s for s in _items(found.get("subjects")) or [] if isinstance(s, dict)]
+    rows = "".join(
+        f"<li><code>{_t(s.get('name'), 300)}</code> sha256 <code>{_t(s.get('sha256'), 80)}</code>: "
+        f"{'read this run' if s.get('readThisRun') else '<b>not read this run</b>'}</li>"
+        for s in subjects
+    ) + _more(found.get("subjectsWithheld"), " subjects")
+    rows += "".join(
+        f"<li><code>{_t(s.get('name'), 300)}</code> sha256 <code>{_t(s.get('sha256'), 80)}</code>: "
+        "<b>read and not a subject of the attestation</b></li>"
+        for s in _items(found.get("extra")) or []
+        if isinstance(s, dict)
+    ) + _more(found.get("extraWithheld"), " files")
+    return (
+        f"<p>Attestation: {_t(found.get('format'), 20)}, predicateType <code>{_t(found.get('predicateType'), 120)}"
+        f"</code>. Its reviewed subjects, held to the manifest files this run read:</p><ul>{rows}</ul>"
+        f'<p class="caveat">Signatures: {_t(found.get("signatures"), 6)}, not checked: {_t(found.get("note"), 300)}.'
+        "</p>"
+    )
 
 
 def _receipt(check: object) -> str:
@@ -922,9 +957,12 @@ def _receipt(check: object) -> str:
     if check is None:
         return ""
     words, code = _receipt_words(check)
-    head = f'<section class="runtime"><h2>Receipt</h2><p class="lead"><b>{_esc(words)}</b>. Exit code {_esc(code)}.</p>'
+    noun = "Attestation" if isinstance(check, dict) and "attestation" in check else "Receipt"
+    head = f'<section class="runtime"><h2>{noun}</h2><p class="lead"><b>{_esc(words)}</b>. Exit code {_esc(code)}.</p>'
     if not isinstance(check, dict) or check.get("status") not in _RECEIPT_STATUS:
         return head + "</section>"
+    if "attestation" in check:
+        head += _attestation(check.get("attestation"))
     m, v = _dict(check.get("manifests")), _dict(check.get("verdicts"))
     e, a = _dict(check.get("evidence")), _dict(check.get("assumptions"))
     rows = "".join(
@@ -1104,7 +1142,9 @@ def render_html(report: dict[str, Any]) -> str:
         # (rt23 H3), and a verdict that held is no headline beside a receipt that failed.
         status = check.get("status") if isinstance(check, dict) else None
         if status != "matches":
-            headline, cls = _RECEIPT_HEADLINES.get(str(status), ("Receipt unreadable", "unknown"))
+            attested = isinstance(check, dict) and "attestation" in check
+            headlines = _ATTESTATION_HEADLINES if attested else _RECEIPT_HEADLINES
+            headline, cls = headlines.get(str(status), ("Receipt unreadable", "unknown"))
     body = (
         f'<header class="placard {cls}">'
         f'<h1>{_esc(headline)}</h1><p class="exit">Exit code {_t(report.get("exitCode"), 4)}. {_esc(tally)}.</p>'

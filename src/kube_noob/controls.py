@@ -1034,6 +1034,16 @@ def _runtime_controls() -> list[Control]:
                 "a better verdict is listed and proves nothing: the exit code is the worse of the two readings",
                 "a receipt that cannot be read, of another schema, version or command, edited outside its digest, "
                 "inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4)",
+                "posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with "
+                "--attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states "
+                "as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart "
+                "with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; "
+                "cosign signs it as a blob and checks who signed",
+                "posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding "
+                "one) runs the same check on the receipt it carries, and a subject not read or a file read that is no "
+                "subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for "
+                "byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a "
+                "signature is counted and not checked",
             ),
             "kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json",
             (),

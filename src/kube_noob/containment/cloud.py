@@ -43,7 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
-from kube_noob.sanitize import loads_bounded
+from kube_noob.sanitize import loads_bounded, unique_keys
 
 BASIS = "cloud audit records of a token exchanged for a cloud role (CloudTrail), as read by kube_noob.containment.cloud"
 NOTE = "a trail with no exchange is not evidence that an account holds no cloud role"
@@ -93,18 +93,8 @@ def cluster_keys(value: str, *, named: bool = False) -> frozenset[str]:
     return frozenset(keys)
 
 
-def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """A JSON object whose key is given twice is not a record anybody can read: neither copy is taken (rt10 F9)."""
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"key {key!r} given twice")
-        out[key] = value
-    return out
-
-
 def _loads(text: str) -> Any:
-    return loads_bounded(text, object_pairs_hook=_no_repeats)
+    return loads_bounded(text, object_pairs_hook=unique_keys)
 
 
 @dataclass(frozen=True)

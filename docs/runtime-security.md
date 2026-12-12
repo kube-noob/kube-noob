@@ -331,6 +331,69 @@ the second is the CI step, in another job, and its exit code is the gate. Keep t
 `evidence/`: a run refuses to write it inside a directory it reads, and refuses to replace a file that is not a
 containment receipt.
 
+### Attestation
+
+A receipt's integrity is a checksum: anybody who can edit it can recompute it. To have the review signed with cosign
+and that signature checked in CI as a blob signature, `--attestation FILE` writes the same review as an
+[in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md). It is a detached
+statement about manifest files, not an attestation attached to an image: admission controllers that verify image
+attestations (the Sigstore policy-controller, Kyverno) do not read it.
+
+- `subject`: one entry per file whose verdict the predicate states, by its name as given and the SHA-256 of its bytes
+  (what `sha256sum` prints): the manifest files the run read or, after `--fix`, the fixed file only. in-toto applies
+  a predicate to every subject, so the unfixed input, whose verdict is another, is never a subject: it is named with
+  its own verdict in `predicate.reviewedFrom`;
+- `predicateType`: `https://kube-noob.com/attestations/containment/v1`;
+- `predicate`: the receipt `--receipt` writes, whole, with its `payloadDigest`, which manifests were reviewed, the
+  reviewed verdict and the exit code it means (`exitCode`), the exit code of the run that wrote it
+  (`inputExitCode`, the input's), `reviewedFrom` (null without `--fix`), and `signed: false`.
+
+`--attestation-format dsse` writes a DSSE envelope instead: `payloadType` `application/vnd.in-toto+json`, the
+statement's bytes in base64, and `signatures: []`. Both are written without the clock, so the same review writes the
+same bytes in any checkout -- **with relative paths**: a path is bound as given, an absolute one names this checkout,
+and a check run anywhere else does not find it (the write warns on stderr). `--receipt` and `--attestation` may be
+given together (two files, one payload). They are refused with `--format sarif` and `--oscal`, for the reason a
+receipt is.
+
+`--verify-attestation FILE` reads a statement, a DSSE envelope, or a Sigstore bundle whose `dsseEnvelope` carries the
+statement (what `cosign attest-blob --statement` writes; its verification material is not read). It runs exactly the
+`--verify-receipt` check on the receipt in the predicate, with the same exit codes and `--expect-digest`, and holds
+the subjects to the files, counted: a subject whose digest no file read this run has (two subjects of the same bytes
+need two files), or a file read this run that is no subject, fails `manifests-changed` (exit 1), even when the
+objects' content held -- a statement names files, and a comment added to one is another file. A statement of
+another `_type` or `predicateType`, whose `payloadDigest` is not its receipt's, whose receipt `--verify-receipt`
+would refuse, that differs from the bytes kube-noob writes for that receipt in any field, or a JSON object anywhere
+in the file whose key is given twice, is refused (exit 4). Every renderer leads with `attestation:` and the outcome.
+
+**kube-noob checks content; cosign checks who signed.** kube-noob holds no key and never checks a signature: an
+envelope or bundle that carries one is accepted, and the report says, in every format, that it was not checked. A
+signature entry without a `sig` is refused, not counted. So the CI flow is two steps, and the order matters:
+
+1. The review job writes the attestation with relative paths, signs it with cosign (keyless, or with a KMS key),
+   and uploads the statement or the bundle as an artifact.
+2. The CI job verifies the signature with cosign -- who signed, under which identity -- and only then runs
+   `--verify-attestation`, whose exit code is the gate.
+
+```bash
+kube-noob posture contain -f deployed/ --profile profile.yaml --evidence evidence/ --collected-at 2026-12-10T10:00:00Z --attestation containment.intoto.json
+kube-noob posture contain -f deployed/ --profile profile.yaml --evidence evidence/ --collected-at 2026-12-10T10:00:00Z --verify-attestation containment.intoto.json --expect-digest 3d6bd4c30bb2184c9517d2d44b0ec2ab84a8f690db4a503239c340b35c7d12e7
+```
+
+Between those two lines, sign THIS statement with cosign, one of two ways:
+
+- `cosign attest-blob --statement containment.intoto.json` signs it as a DSSE envelope and, with `--bundle FILE`,
+  writes a Sigstore bundle; give `--key` (a key file or a KMS URI) or sign keyless. `cosign verify-blob-attestation
+  --bundle FILE` checks it, with `--key` or `--certificate-identity` and `--certificate-oidc-issuer`, against a
+  reviewed manifest file, whose digest it looks for among the subjects (`--check-claims`). Then give the bundle to
+  `--verify-attestation`.
+- `cosign sign-blob` on the statement file, and `cosign verify-blob` on the same file in the CI job; then give the
+  statement file to `--verify-attestation`. A `sign-blob` bundle holds a message signature, not the statement, and is
+  refused.
+
+Those are the flags cosign's own reference pages for `attest-blob` and `verify-blob-attestation` list; take the rest
+(and the `sign-blob` and `verify-blob` flags) from `--help` for the cosign version you pin. Signing the statement
+signs every subject digest and the receipt inside it.
+
 ## The controls catalogue
 
 `kube-noob posture controls` prints every control as a table; `--format json` prints the catalogue (schema
@@ -447,7 +510,7 @@ What each one checks:
 - **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)
-- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4).
+- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4); posture contain --attestation FILE writes the same review as an in-toto Statement v1 (or, with --attestation-format dsse, an unsigned DSSE envelope of its bytes): the files whose verdict it states as subjects by SHA-256 (the manifests, or after --fix the fixed file only, the input named apart with its own verdict), and the receipt as its predicate, signed: false -- kube-noob holds no key; cosign signs it as a blob and checks who signed; posture contain --verify-attestation FILE (a statement, a DSSE envelope or a Sigstore bundle holding one) runs the same check on the receipt it carries, and a subject not read or a file read that is no subject, counted, fails it (exit 1); a statement of another _type or predicateType, not byte for byte the one kube-noob writes for its receipt, or with a JSON key given twice, is refused (exit 4); a signature is counted and not checked.
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing. (evidence that can take it away: `--sensor-events`)
 
 #### Assumptions a containment profile can accept

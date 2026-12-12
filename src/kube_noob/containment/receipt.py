@@ -343,11 +343,13 @@ def accept(doc: dict[str, Any], expect_digest: str | None = None) -> None:
         "statement": rc.INTEGRITY_STATEMENT,
         "verifyWith": VERIFY_WITH,
     }
-    if integrity != expected_integrity:
+    # Compared as the bytes kube-noob writes, not by ==: `"signed": 0` is equal to False in Python and is not the
+    # block kube-noob writes (G521 rt27 L1).
+    if rc.canonical(integrity) != rc.canonical(expected_integrity):
         moved = sorted(
             k
             for k in set(expected_integrity) | set(integrity or {})
-            if (integrity or {}).get(k) != expected_integrity.get(k)
+            if rc.canonical((integrity or {}).get(k)) != rc.canonical(expected_integrity.get(k))
         )
         raise _refuse(
             f"its integrity block is not the one kube-noob writes ({', '.join(moved)}); it is not covered by the digest"
@@ -360,11 +362,11 @@ def accept(doc: dict[str, Any], expect_digest: str | None = None) -> None:
         "notIncluded": rc.ENVELOPE_NOT_INCLUDED,
         "takenAtNotRecorded": rc.NO_CLOCK,
     }
-    if envelope != expected_envelope:
+    if rc.canonical(envelope) != rc.canonical(expected_envelope):
         moved = sorted(
             k
             for k in set(expected_envelope) | set(envelope or {})
-            if (envelope or {}).get(k) != expected_envelope.get(k)
+            if rc.canonical((envelope or {}).get(k)) != rc.canonical(expected_envelope.get(k))
         )
         raise _refuse(f"its envelope is not the one a containment receipt carries ({', '.join(moved)})")
     scope, recorded, settings = payload.get("scope"), payload.get("verdict"), payload.get("settings")
@@ -646,7 +648,9 @@ def headline(found: dict[str, Any]) -> str:
     """The gate's outcome in one line: the first line of the text view when a receipt was checked (rt23 H3)."""
     word = {"matches": "matches", "failed": "FAILED", "cannot-be-checked": "CANNOT BE CHECKED"}[found["status"]]
     why = ", ".join(found["failures"]) or "nothing moved since the receipt"
-    return f"receipt: {word} (exit {found['exitCode']}): {why}; reviewed {found['receipt']['reviewed']}"
+    # The same check, read from an attestation's receipt, says which document it held the run to (G521).
+    noun = "attestation" if "attestation" in found else "receipt"
+    return f"{noun}: {word} (exit {found['exitCode']}): {why}; reviewed {found['receipt']['reviewed']}"
 
 
 def lines(found: dict[str, Any] | None) -> list[str]:
@@ -655,7 +659,9 @@ def lines(found: dict[str, Any] | None) -> list[str]:
 
     if not found:
         return []
-    out = [headline(found)]
+    from kube_noob.containment import attestation
+
+    out = [headline(found), *attestation.lines(found)]
     m = found["manifests"]
     out.append(
         f"  manifests: {'CHANGED' if m['changed'] else 'unchanged'} (content digest {str(m['specDigestNow'])[:16]}, "
