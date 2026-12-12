@@ -275,6 +275,43 @@ def test_the_vendor_check_fails_on_a_new_field_and_prints_coverage(
     assert "a record has a field the loader does not know" in (mod.__doc__ or "")
 
 
+def _refresh(mod: Any, out: Path, monkeypatch: pytest.MonkeyPatch, records: list[dict[str, Any]], *flags: str) -> int:
+    """Run the vendor script's main() with fetch replaced by ``records`` and the corpus check stubbed (tested above)."""
+    from kube_noob.sources import release_notes
+
+    commits = {"4.20": "a" * 40}
+    monkeypatch.setattr(release_notes, "fetch", lambda minors, workdir: (records, commits))
+    monkeypatch.setattr(mod, "OUT", out)
+    monkeypatch.setattr(mod, "check", lambda: 0)
+    monkeypatch.setattr(sys, "argv", ["vendor_known_issues.py", "--minors", "4.20", *flags])
+    return int(mod.main())
+
+
+def test_a_refresh_reports_a_record_the_new_pull_no_longer_holds_and_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """G527: the files are rewritten whole, so a known issue missing from a new pull vanished without a word and read
+    as one that no longer applies. It is listed by id with the commit it was last seen at, and the run fails."""
+    mod = _vendor_script()
+    rec = {"kind": "known", "minor": "4.20", "version": "4.20.0", "text": "t", "source": "modules/x.adoc"}
+    a, b = {**rec, "id": "OCPBUGS-1"}, {**rec, "id": "OCPBUGS-2"}
+    out = tmp_path / "ki"
+    # Negative control first: the same pull twice says nothing is absent and passes.
+    assert _refresh(mod, out, monkeypatch, [a, b]) == 0
+    assert _refresh(mod, out, monkeypatch, [a, b]) == 0
+    text = capsys.readouterr().out
+    assert "4.20 known: 0 new, 0 changed, 2 unchanged, 0 absent" in text and "ABSENT" not in text
+    assert _refresh(mod, out, monkeypatch, [a]) == 1
+    text = capsys.readouterr().out
+    assert "4.20 known: 0 new, 0 changed, 1 unchanged, 1 absent" in text
+    assert f"ABSENT OCPBUGS-2 (4.20 known): listed at {'a' * 40}, not in the new pull" in text
+    assert "--accept-absent" in text
+    _refresh(mod, out, monkeypatch, [a, b])
+    capsys.readouterr()
+    assert _refresh(mod, out, monkeypatch, [a], "--accept-absent") == 0
+    assert "ABSENT OCPBUGS-2" in capsys.readouterr().out  # accepted is still listed, never silent
+
+
 # -- the join ----------------------------------------------------------------------------------------------------
 
 
@@ -287,7 +324,7 @@ def test_an_operator_named_in_a_fixed_issue_is_listed_with_its_source_and_the_co
     assert r["tier"] == "named" and r["via"] in oi.ALIASES["ptp-operator"].names
     assert r["source"].startswith("https://github.com/openshift/openshift-docs/blob/")
     assert r["url"] == "https://redhat.atlassian.net/browse/OCPBUGS-74358"
-    assert r["knownIssuesAsOf"] == out["knowledge"]["knownIssuesAsOf"] == "2026-10-27"
+    assert r["knownIssuesAsOf"] == out["knowledge"]["knownIssuesAsOf"] == "2026-12-12"
 
 
 @pytest.mark.parametrize(
@@ -766,14 +803,14 @@ def test_a_local_corpus_record_that_is_not_what_it_claims_is_left_out_and_counte
 def test_a_local_corpus_whose_date_is_not_a_date_does_not_replace_the_bundled_one(tmp_path: Path) -> None:
     data = _write_corpus(tmp_path, {"retrievedAt": "2099-01-01\u202e<b>", "records": [GOOD]})
     index = known_issues.get_index(data)
-    assert index.knowledge()["knownIssuesAsOf"] == "2026-10-27" and len(index.issues) == 957
+    assert index.knowledge()["knownIssuesAsOf"] == "2026-12-12" and len(index.issues) == 1026
     assert "not a date" in index.knowledge()["localCopyNote"]
     assert not known_issues.valid_date("2026-02-30") and known_issues.valid_date("2026-02-28")
 
 
 def test_the_bundled_corpus_loads_every_record_unchanged() -> None:
     issues, meta = known_issues.bundled()
-    assert len(issues) == 957 and "_rejected" not in meta
+    assert len(issues) == 1026 and "_rejected" not in meta
     assert "recordsRejected" not in known_issues.get_index().knowledge()
 
 
@@ -873,7 +910,7 @@ def test_the_cli_reads_the_same_three_inputs_and_exits_5_only_when_asked(
     argv = ["operators", "issues", "-f", str(full), "--openshift-version", "4.22.3"]
     assert main([*argv, "--require-complete"]) == 0
     text = capsys.readouterr().out
-    assert "OCPBUGS-74358" in text and "no alias" in text and "2026-10-27" in text
+    assert "OCPBUGS-74358" in text and "no alias" in text and "2026-12-12" in text
     assert main([*argv, "--format", "json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["complete"] is True and out["cluster"]["versionFrom"] == "given"
@@ -1239,7 +1276,7 @@ def test_the_tool_refuses_a_version_with_whitespace_like_the_cli(
 def test_a_valid_local_copy_older_than_the_bundled_one_is_said(tmp_path: Path) -> None:
     data = _write_corpus(tmp_path, {"retrievedAt": "2020-01-01", "records": [GOOD]})
     k = known_issues.get_index(data).knowledge()
-    assert k["knownIssuesAsOf"] == "2026-10-27"
+    assert k["knownIssuesAsOf"] == "2026-12-12"
     assert "older than the bundled" in k["localCopyNote"] and "2020-01-01" in k["localCopyNote"]
     newer = _write_corpus(tmp_path / "n", {"retrievedAt": "2027-01-01", "records": [GOOD]})
     assert "localCopyNote" not in known_issues.get_index(newer).knowledge()

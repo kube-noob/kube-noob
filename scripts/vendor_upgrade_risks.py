@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Refresh the bundled OpenShift update risks (src/kube_noob/data/upgrade_risks/) from the public update graph data.
 
-Usage: python scripts/vendor_upgrade_risks.py --repo DIR [--min-minor 4.18]
+Usage: python scripts/vendor_upgrade_risks.py --repo DIR [--min-minor 4.18] [--accept-absent]
+                                                  prints new / changed / unchanged / absent risks per target minor,
+                                                  one ABSENT line per risk the new commit lost; exits 1 on any
+                                                  absent risk unless --accept-absent
        python scripts/vendor_upgrade_risks.py --check     exit 1 if a shard is too large, unreadable or malformed
 
 DIR is a local clone of https://github.com/openshift/cincinnati-graph-data (Apache-2.0), made outside this repository,
@@ -138,6 +141,45 @@ def collect(repo: Path, min_minor: tuple[int, int]) -> tuple[list[dict[str, Any]
     return kept, scope
 
 
+def _key(r: dict[str, Any]) -> tuple[str, str]:
+    return (str(r.get("to")), str(r.get("source")))
+
+
+def previous() -> tuple[dict[tuple[str, str], dict[str, Any]], str]:
+    """The risks the bundled shards hold now, by (to, source), and their commit, read BEFORE they are replaced."""
+    old: dict[tuple[str, str], dict[str, Any]] = {}
+    commit = ""
+    for f in sorted(OUT.glob("*.json")):
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        commit = str(doc.get("commit", commit))
+        for r in doc.get("records", []):
+            old[_key(r)] = r
+    return old, commit
+
+
+def report(
+    old: dict[tuple[str, str], dict[str, Any]], new: list[dict[str, Any]], old_commit: str
+) -> list[tuple[str, str]]:
+    """Print what the refresh added, changed and no longer lists, per target minor; return the risks now absent.
+
+    The shards are rewritten whole, so a blocked edge upstream deleted would otherwise vanish without a word and an
+    update that was risky would read as one with no known risk. Each absent risk is printed with the commit it was
+    last seen at, and the run fails unless --accept-absent says a maintainer has read the list.
+    """
+    by_key = {_key(r): r for r in new}
+    counts: dict[str, dict[str, int]] = {}
+    for k in old.keys() | by_key.keys():
+        state = "new" if k not in old else "absent" if k not in by_key else "changed" if old[k] != by_key[k] else "same"
+        c = counts.setdefault(".".join(k[0].split(".")[:2]), {"new": 0, "changed": 0, "same": 0, "absent": 0})
+        c[state] += 1
+    for minor, c in sorted(counts.items(), key=lambda kv: tuple(int(p) for p in kv[0].split(".") if p.isdigit())):
+        print(f"{minor}: {c['new']} new, {c['changed']} changed, {c['same']} unchanged, {c['absent']} absent")
+    absent = sorted(k for k in old if k not in by_key)
+    for to, source in absent:
+        print(f"ABSENT {source} (target {to}): listed at {old_commit or 'an unrecorded commit'}, not in the new commit")
+    return absent
+
+
 def write_parts(records: list[dict[str, Any]], meta: dict[str, Any]) -> list[Path]:
     OUT.mkdir(parents=True, exist_ok=True)
     for old in OUT.glob("*.json"):
@@ -204,6 +246,11 @@ def main() -> int:
     ap.add_argument("--repo", type=Path, help="a local clone of openshift/cincinnati-graph-data")
     ap.add_argument("--min-minor", default="4.18", help="keep targets of this OpenShift minor and later")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument(
+        "--accept-absent",
+        action="store_true",
+        help="exit 0 even when risks the bundled shards held are not in the new commit (they are still listed)",
+    )
     a = ap.parse_args()
     if a.check:
         return check()
@@ -237,6 +284,8 @@ def main() -> int:
         "attribution": ATTRIBUTION,
         "scope": scope,
     }
+    old, old_commit = previous()
+    absent = report(old, records, old_commit)
     files = write_parts(records, meta)
     print(
         f"{len(records)} risks for OpenShift {scope['minTarget']}+ targets from {SOURCE}@{commit[:12]} -> "
@@ -245,7 +294,11 @@ def main() -> int:
     )
     for name in scope["skippedMalformed"]:
         print(f"  malformed: {name}")
-    return check()
+    status = check()
+    if absent and not a.accept_absent:
+        print(f"{len(absent)} risk(s) are absent from the new commit: read the ABSENT lines, then use --accept-absent")
+        return 1
+    return status
 
 
 if __name__ == "__main__":

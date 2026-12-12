@@ -291,7 +291,9 @@ for your update in the public update graph (targets 4.18 and later), with the me
 fixes each. A risk either applies to every cluster, or one fact decides it (the platform type, whether the cluster is a
 hosted control plane, a ClusterOperator, an enabled capability, a node label, assigned egress IPs) and you get the
 read-only `oc` command or the must-gather file that shows it, or its PromQL query is shown as written because it
-cannot be evaluated offline. Whether the update is in your channel is not checked.
+cannot be evaluated offline. Whether the update is in your channel is not checked. A target the snapshot does not
+cover -- older than 4.18, newer than every target, of a minor it holds no data for, or newer than the newest release of
+its minor in the data -- is `covered: false` with the reason, and the command exits 5: not looked up is not "no risk".
 
 ```bash
 kube-noob upgrade-risks --from 4.20.3 --to 4.21.4

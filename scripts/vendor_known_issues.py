@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Refresh the bundled index of reported OpenShift issues (src/kube_noob/data/known_issues/) from the release notes.
 
-Usage: python scripts/vendor_known_issues.py [--minors 4.20,4.21,4.22] [--workdir DIR]
+Usage: python scripts/vendor_known_issues.py [--minors 4.20,4.21,4.22] [--workdir DIR] [--accept-absent]
+                                                         prints new / changed / unchanged / absent per minor and
+                                                         kind, one ABSENT line per record the new pull lost; exits 1
+                                                         on any absent record unless --accept-absent
        python scripts/vendor_known_issues.py --check     exit 1 if a part is over the size limit or unreadable,
                                                          a record has a field the loader does not know (a component
                                                          or operator version would change what operators issues can
@@ -36,6 +39,45 @@ def compact(record: dict, commit: str) -> dict:
     if r.get("ids") == [r["id"]]:
         del r["ids"]
     return r
+
+
+def _key(r: dict) -> tuple[str, str, str]:
+    return (str(r.get("minor")), str(r.get("kind")), str(r.get("id")))
+
+
+def previous() -> tuple[dict[tuple[str, str, str], dict], dict]:
+    """The records the bundled files hold now, by (minor, kind, id), and their commits, read before replacing them."""
+    old: dict[tuple[str, str, str], dict] = {}
+    commits: dict = {}
+    for f in sorted(OUT.glob("*.json")):
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        commits.update(doc.get("commits") or {})
+        for r in doc.get("records", []):
+            old[_key(r)] = r
+    return old, commits
+
+
+def report(old: dict[tuple[str, str, str], dict], new: list[dict], old_commits: dict) -> list[tuple[str, str, str]]:
+    """Print what the refresh added, changed and no longer lists, per minor and kind; return the records now absent.
+
+    The files are rewritten whole, so a record the new pull does not hold would otherwise vanish without a word, and a
+    known issue that disappeared would read as one that no longer applies. The release notes never say an issue was
+    closed: an absent record is reported as absent, by id and the commit it was last seen at, and the run fails
+    unless --accept-absent says a maintainer has read the list.
+    """
+    by_key = {_key(r): r for r in new}
+    counts: dict[tuple[str, str], dict[str, int]] = {}
+    for k in sorted(old.keys() | by_key.keys()):
+        state = "new" if k not in old else "absent" if k not in by_key else "changed" if old[k] != by_key[k] else "same"
+        c = counts.setdefault((k[0], k[1]), {"new": 0, "changed": 0, "same": 0, "absent": 0})
+        c[state] += 1
+    for (minor, kind), c in sorted(counts.items()):
+        print(f"{minor} {kind}: {c['new']} new, {c['changed']} changed, {c['same']} unchanged, {c['absent']} absent")
+    absent = sorted(k for k in old if k not in by_key)
+    for minor, kind, rid in absent:
+        seen = old_commits.get(minor, "an unrecorded commit")
+        print(f"ABSENT {rid} ({minor} {kind}): listed at {seen}, not in the new pull")
+    return absent
 
 
 def write_parts(records: list[dict], meta: dict) -> list[Path]:
@@ -112,6 +154,11 @@ def main() -> int:
     ap.add_argument("--minors", default="4.20,4.21,4.22")
     ap.add_argument("--workdir", type=Path)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument(
+        "--accept-absent",
+        action="store_true",
+        help="exit 0 even when records the bundled files held are not in the new pull (they are still listed)",
+    )
     a = ap.parse_args()
     if a.check:
         return check()
@@ -123,9 +170,15 @@ def main() -> int:
     snap = snapshot(records, commits)
     meta = {k: v for k, v in snap.items() if k != "records"}
     compacted = [compact(r, commits[r["minor"]]) for r in records]
+    old, old_commits = previous()
+    absent = report(old, compacted, old_commits)
     files = write_parts(compacted, meta)
     print(f"{len(records)} issues from OpenShift {', '.join(minors)} -> {len(files)} files in {OUT}")
-    return check()
+    status = check()
+    if absent and not a.accept_absent:
+        print(f"{len(absent)} record(s) are absent from the new pull: read the ABSENT lines, then use --accept-absent")
+        return 1
+    return status
 
 
 if __name__ == "__main__":

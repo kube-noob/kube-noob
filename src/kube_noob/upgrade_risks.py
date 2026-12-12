@@ -671,6 +671,13 @@ class Index:
             self._by_target.setdefault(str(r.get("to")), []).append(r)
         targets = [_vkey(t) for t in self._by_target if _VERSION.match(t)]
         self._newest = max(targets) if targets else None
+        # Coverage is decided per minor (G527): blocked edges list only the releases that have a risk, so the newest
+        # target of the whole snapshot says nothing about a minor it holds no edge for (4.23 beside 5.0 data) or a
+        # z-stream past the newest one its minor's data names. Either is "not looked up", never "no risk declared".
+        self._newest_by_minor: dict[tuple[int, int], tuple[int, ...]] = {}
+        for t in targets:
+            minor = (t[0], t[1])
+            self._newest_by_minor[minor] = max(t, self._newest_by_minor.get(minor, t))
 
     def knowledge(self) -> dict[str, Any]:
         scope = self.meta.get("scope") or {}
@@ -749,6 +756,20 @@ class Index:
             out["note"] = (
                 f"{target} is newer than every target in this snapshot (newest {k['newestTarget']}); risks declared "
                 f"after {k['upgradeRisksAsOf']} are not included."
+            )
+        elif tgt[:2] not in self._newest_by_minor:
+            held = ", ".join(f"{a}.{b}" for a, b in sorted(self._newest_by_minor))
+            out["covered"] = False
+            out["note"] = (
+                f"There is no upgrade-risk data for OpenShift {tgt[0]}.{tgt[1]} in this snapshot (it holds {held}), so "
+                f"{target} was not looked up; that is not a statement that no risk is declared for it."
+            )
+        elif tgt > self._newest_by_minor[tgt[:2]]:
+            newest = ".".join(str(p) for p in self._newest_by_minor[tgt[:2]])
+            out["covered"] = False
+            out["note"] = (
+                f"{target} is newer than the newest {tgt[0]}.{tgt[1]} release in this snapshot's data, {newest}; "
+                f"risks declared for it after {k['upgradeRisksAsOf']} are not included."
             )
         elif not found:
             out["note"] = (

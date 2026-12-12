@@ -95,7 +95,8 @@ def test_known_issues_on_the_command_line_takes_a_long_paste_and_says_it_was_cut
 ACCEPTED = {
     "4.21.3": "determined",
     "4.22.18": "determined",
-    "4.22.19": "not-determined",
+    "4.22.24": "determined",
+    "4.22.25": "not-determined",
     "4.21.0-rc.1": "not-determined",
     "4.20.0-okd-scos.6": "not-determined",
     "4.21": "determined",

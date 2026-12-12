@@ -243,6 +243,34 @@ def test_upgrade_questions_route_to_upgrade_risks(kit: tk.Toolkit) -> None:
     assert hit["id"] == "4.20.3->4.21.4"
 
 
+def test_an_upgrade_the_snapshot_does_not_cover_is_ranked_as_unknown_never_as_no_risk(
+    kit: tk.Toolkit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G527: an uncovered edge ranked 16, with the edges that have no declared risk, and `ran` said it was checked."""
+    from kube_noob import insight
+
+    ranks: dict[str, float] = {}
+    real = insight._engine_playbook_first
+
+    def capture(findings: list[dict[str, Any]], text: str) -> None:  # called with the ranks, just before the sort
+        ranks.update({f["id"]: f["rank"] for f in findings if f["source"] == "upgrade-risk"})
+        real(findings, text)
+
+    monkeypatch.setattr(insight, "_engine_playbook_first", capture)
+    # Negative control first: covered with no risk stays a quiet finding, last, with no gap reported.
+    quiet = kit.insight(tk.InsightIn(text="is it safe to upgrade from 4.20.6 to 4.20.7?"))
+    finding = next(f for f in quiet["findings"] if f["source"] == "upgrade-risk")
+    assert "verdict" not in finding and not [s for s in quiet["skipped"] if s["kind"] == "upgrade-risk"]
+    assert ranks["4.20.6->4.20.7"] == 16
+    for current, target in (("4.22.17", "4.23.1"), ("4.22.10", "4.22.30"), ("4.16.1", "4.17.2")):
+        out = kit.insight(tk.InsightIn(text=f"is it safe to upgrade from {current} to {target}?"))
+        finding = next(f for f in out["findings"] if f["source"] == "upgrade-risk")
+        assert finding["verdict"] == "not looked up" and out["context"]["upgradeRisk"]["covered"] is False
+        assert ranks[f"{current}->{target}"] == 4  # with the risks that need a fact checked, never with "no risk"
+        gap = next(s for s in out["skipped"] if s["kind"] == "upgrade-risk")
+        assert gap["why"].startswith("not looked up, so no risk listed here is not a clean result")
+
+
 def test_upgrade_question_without_a_patch_version_is_not_guessed(kit: tk.Toolkit) -> None:
     out = kit.insight(tk.InsightIn(text="is it safe to upgrade from 4.14 to 4.15?"))
     assert "upgrade-risk" not in out["ran"]
