@@ -153,6 +153,24 @@ TETRAGON_DETECTIONS = ("process_kprobe", "process_tracepoint", "process_uprobe",
 TETRAGON_QUIET = frozenset({"process_exec", "process_exit", "process_loader"})
 #: Records in which a sensor says it lost events (fable1): what it dropped is not in the file.
 TETRAGON_LOSS = frozenset({"rate_limit_info", "process_throttle"})
+# G528. Checked against cilium/tetragon at b99e24e (2026-12-12), api/v1/tetragon/events.proto: `RateLimitInfo` has
+# one field, `number_of_dropped_process_events` (the export rate limit, `--export-rate-limit`); `ProcessThrottle` has
+# `type` (THROTTLE_UNKNOWN, THROTTLE_START, THROTTLE_STOP) and `cgroup`. Those two are the only records of loss
+# `GetEventsResponse` can carry. What the kernel ring buffer lost is NOT in the exported JSON: it is counted in
+# Prometheus metrics only (docs/content/en/docs/reference/metrics.md: tetragon_observer_ringbuf_events_lost_total,
+# tetragon_observer_ringbuf_queue_events_lost_total, tetragon_bpf_missed_events_total,
+# tetragon_export_ratelimit_events_dropped_total). No JSON key is matched for them, because none was found: a
+# Tetragon file can show a loss and can never show there was none (`containment.completeness` says so).
+#
+# Falco, at falcosecurity/falco 7b0da58 (2026-12-12): userspace/falco/event_drops.cpp writes the rule
+# "Falco internal: syscall event drop" with `n_drops`, the syscalls dropped in the last second, when
+# `syscall_event_drops.actions` holds `alert`; userspace/falco/stats_writer.cpp writes "Falco internal: metrics
+# snapshot" every `metrics.interval` when `metrics.enabled` and `metrics.output_rule` are set, with `scap.n_drops`
+# and `scap.n_drops_prev` (cumulative, when `metrics.kernel_event_counters_enabled`), `evt.hostname` and
+# `falco.outputs_queue_num_drops` (alerts the output queue dropped). `metrics.enabled` is false by default.
+FALCO_DROP = "Falco internal: syscall event drop"
+FALCO_HEARTBEAT = "Falco internal: metrics snapshot"
+FALCO_QUEUE_DROPS = "falco.outputs_queue_num_drops"
 
 #: G519: the kprobe hooks a TracingPolicy puts a kernel or socket primitive on, by the `function_name` Tetragon writes.
 #: Every name is one cilium/tetragon's own policies attach to, at 27514c4 (2026-12-10): examples/tracingpolicy/
@@ -570,11 +588,57 @@ class _Quiet:
         self.rule = rule
 
 
+@dataclass(frozen=True)
+class Loss:
+    """One record in which a sensor says it dropped events (G528)."""
+
+    sensor: str
+    #: The node the record names, "" when it names none.
+    node: str
+    #: How many it says it dropped; None when it gives no number that can be read as one.
+    count: int | None
+    at: str
+    what: str
+    #: The cgroup a Tetragon throttle names, and whether the record starts (True) or stops (False) it.
+    cgroup: str = ""
+
+
 class _Lost:
     """A sensor's own record that it dropped events."""
 
-    def __init__(self, where: str) -> None:
+    def __init__(self, where: str, loss: Loss | None = None) -> None:
         self.where = where
+        self.loss = loss
+
+
+@dataclass(frozen=True)
+class _Stop:
+    """Tetragon's THROTTLE_STOP for a cgroup: no loss when this file saw the throttle start, one when it did not."""
+
+    node: str
+    cgroup: str
+    at: str
+
+
+@dataclass(frozen=True)
+class _Beat:
+    """A Falco metrics snapshot that counts no drop: the one record that says Falco was running and dropping nothing.
+    ``counted``: it carries the kernel's drop counters at all (`metrics.kernel_event_counters_enabled`)."""
+
+    host: str
+    at: str
+    counted: bool
+
+
+@dataclass
+class Heartbeat:
+    """Falco's metrics snapshots from one host, none of which counted a drop."""
+
+    snapshots: int = 0
+    first: str = ""
+    last: str = ""
+    #: Snapshots that carried no kernel drop counter: they show Falco ran, and nothing about what it dropped.
+    uncounted: int = 0
 
 
 @dataclass(frozen=True)
@@ -610,6 +674,12 @@ class SensorLog:
     alerts: list[Alert] = field(default_factory=list)
     flows: list[Flow] = field(default_factory=list)
     lost: list[str] = field(default_factory=list)
+    #: The same losses as records: which sensor, on which node, how many (G528).
+    losses: list[Loss] = field(default_factory=list)
+    #: Falco's metrics snapshots that counted no drop, by host (G528).
+    heartbeats: dict[str, Heartbeat] = field(default_factory=dict)
+    #: The nodes each sensor's records came from ("" for a record that names none), by sensor (G528).
+    seen: dict[str, set[str]] = field(default_factory=dict)
     noted: int = 0
     #: The Falco rules counted as noted, by name: a quiet rule is named, never only counted (G508).
     noted_rules: dict[str, int] = field(default_factory=dict)
@@ -685,9 +755,47 @@ def _drops(fields: dict[str, Any]) -> int:
         plain = value if isinstance(value, int) and not isinstance(value, bool) else None
         if isinstance(value, str) and value.strip().isdigit():
             plain = int(value.strip())
+        if isinstance(value, float) and value == 0:
+            # Falco writes `scap.n_drops_perc` as a double in every metrics snapshot: 0.0 is zero, and reading it
+            # as a loss made every snapshot of a Falco that dropped nothing a drop (G528). 0.9 is still one.
+            plain = 0
         if plain != 0:
             lost += 1
     return lost
+
+
+def _whole(value: Any) -> int | None:
+    """A count written as a whole number, or as a string of digits (Falco writes its drop counters as strings)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return int(value.strip()) if isinstance(value, str) and value.strip().isdigit() else None
+
+
+def _falco_internal(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> _Lost | _Beat | None:
+    """Falco's own records: a loss when any drop count is not plainly zero, a heartbeat for a metrics snapshot that
+    counts none, None for the rest."""
+    dropped = _drops(fields)
+    host = _text(body.get("hostname")) or _text(fields.get("evt.hostname")) or _text(fields.get("falco.host"))
+    at = _text(body.get("time"))
+    where = f"falco on {host or 'an unnamed host'}"
+    queued = fields.get(FALCO_QUEUE_DROPS)
+    if dropped:
+        # The number Falco gives: `n_drops` in a drop event (the last second), `scap.n_drops` in a snapshot (since
+        # it started). Before G528 this line gave the number of counters that were not zero as the number of events.
+        given = _whole(fields["n_drops"]) if "n_drops" in fields else _whole(fields.get("scap.n_drops"))
+        count = given if given is not None and given > 0 else None
+        shown = f"{count:,} syscall event(s)" if count is not None else "syscall events, a number it does not give"
+        return _Lost(f"{where}: {shown}, {at or 'no time'}", Loss("falco", host, count, at, "syscall events"))
+    if queued is not None and _whole(queued) != 0:
+        count = _whole(queued)
+        shown = f"{count:,}" if count is not None and count > 0 else "a number it does not give of"
+        return _Lost(
+            f"{where}: {shown} alert(s) its output queue dropped, {at or 'no time'}",
+            Loss("falco", host, count if count is not None and count > 0 else None, at, "alerts (output queue)"),
+        )
+    if rule.strip() == FALCO_HEARTBEAT:
+        return _Beat(host, at, _whole(fields.get("scap.n_drops")) == 0)
+    return None
 
 
 def _falco_canary(rule: str, body: dict[str, Any], fields: dict[str, Any]) -> Canary | None:
@@ -953,18 +1061,14 @@ def _kprobe_primitive(hook: str, event: dict[str, Any]) -> _Read:
     return _Read(None, unread)
 
 
-def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Other | _Quiet | bool | None:
+def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Quiet | bool | None:
     """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
     fields = body.get("output_fields")
     if not isinstance(rule, str) or not isinstance(priority, str) or not isinstance(fields, dict):
         return False
     if rule.startswith("Falco internal:") and _text(body.get("source")) in {"internal", ""}:
-        dropped = _drops(fields)
-        host = _text(body.get("hostname")) or _text(fields.get("falco.host")) or "an unnamed host"
-        return (
-            _Lost(f"falco on {host}: {dropped} event(s), {_text(body.get('time')) or 'no time'}") if dropped else None
-        )
+        return _falco_internal(rule, body, fields)
     level = priority.strip().lower()
     if level not in FALCO_ALERTS and level not in FALCO_QUIET:
         return False  # a priority Falco does not have is not read as a quiet one
@@ -1033,7 +1137,7 @@ def _tetragon_canary(body: dict[str, Any]) -> Canary | None:
     )
 
 
-def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | None:
+def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | _Stop | Exec | bool | None:
     kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET or k in TETRAGON_LOSS]
     if len(kinds) != 1 or not isinstance(body[kinds[0]], dict):
         return False
@@ -1046,19 +1150,27 @@ def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | Exec | bool | No
     if kind in TETRAGON_QUIET:
         return None
     if kind in TETRAGON_LOSS:
-        where = (
-            f"tetragon on {_text(body.get('node_name')) or 'an unnamed node'}, {_text(body.get('time')) or 'no time'}"
-        )
+        node, at = _text(body.get("node_name")), _text(body.get("time"))
+        where = f"tetragon on {node or 'an unnamed node'}, {at or 'no time'}"
         if kind == "process_throttle":
-            # Only an explicit stop is no loss; a start, a number or no type at all is (rt8 F5).
-            stopped = body[kind].get("type") == "THROTTLE_STOP"
-            return None if stopped else _Lost(f"{where}: throttling, {body[kind].get('type')!s}")
+            cgroup = _text(body[kind].get("cgroup"))
+            # Only an explicit stop is no loss (rt8 F5), and only when this file saw the throttle start (G528).
+            if body[kind].get("type") == "THROTTLE_STOP":
+                return _Stop(node, cgroup, at)
+            what = f"events of cgroup {cgroup or '(not named)'}, throttled"
+            return _Lost(
+                f"{where}: throttling, {body[kind].get('type')!s}", Loss("tetragon", node, None, at, what, cgroup)
+            )
         raw = body[kind].get("number_of_dropped_process_events")
         try:
             dropped = int(raw)
+            count: int | None = dropped if dropped > 0 else None
         except (TypeError, ValueError):
-            dropped = 1
-        return _Lost(f"{where}: {dropped} process event(s)") if dropped else None
+            dropped, count = 1, None
+        what = "process events (the export rate limit)"
+        if not dropped:
+            return None
+        return _Lost(f"{where}: {dropped} process event(s)", Loss("tetragon", node, count, at, what))
     event = body[kind]
     process = event.get("process")
     pod = process.get("pod") if isinstance(process, dict) else None
@@ -1230,7 +1342,12 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
         count = int(raw) if isinstance(raw, (int, str)) and str(raw).strip().isdigit() else None
         if count == 0:
             return None
-        return _Lost(f"hubble on {_text(body.get('node_name')) or 'an unnamed node'}: {raw!s} flow(s) lost")
+        node = _text(body.get("node_name"))
+        count = _whole(raw)
+        return _Lost(
+            f"hubble on {node or 'an unnamed node'}: {raw!s} flow(s) lost",
+            Loss("hubble", node, count if count else None, _text(body.get("time")), "flows"),
+        )
     flow = body.get("flow")
     if not isinstance(flow, dict) or not isinstance(flow.get("verdict"), str):
         return False
@@ -1382,6 +1499,7 @@ def read(lines: Iterable[str]) -> SensorLog:
     """Falco and Tetragon JSON, one event per line. Blank lines are skipped; anything else is read or counted."""
     log = SensorLog()
     digest = hashlib.sha256()
+    throttled: set[tuple[str, str]] = set()
     for n, line in enumerate(lines, start=1):
         if not n % 4096:
             # Under a run's budget the evidence counts against its time too (G524, rt30 M3); nothing without one.
@@ -1395,7 +1513,7 @@ def read(lines: Iterable[str]) -> SensorLog:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Canary | Flow | _Lost | _Other | _Quiet | Exec | bool | None = False
+        found: Alert | Canary | Flow | _Lost | _Stop | _Beat | _Other | _Quiet | Exec | bool | None = False
         if body is None:
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
@@ -1403,8 +1521,12 @@ def read(lines: Iterable[str]) -> SensorLog:
             body, found = None, _ovn(message)  # a log forwarder's envelope around an OVN line (rt14 F7)
         if isinstance(body, dict):
             found = _falco(body)
+            if found is not False:
+                log.seen.setdefault("falco", set()).add(_text(body.get("hostname")))
             if found is False:
                 found = _tetragon(body)
+                if found is not False:
+                    log.seen.setdefault("tetragon", set()).add(_text(body.get("node_name")))
                 spaces = host_namespaces(body) if found is not False else None
                 if spaces is not None:
                     # One per pod, container and set of namespaces: the same finding, however many events show it.
@@ -1412,6 +1534,8 @@ def read(lines: Iterable[str]) -> SensorLog:
                     log.host_namespaces.setdefault(key, spaces)
             if found is False:
                 found = _hubble(body)
+                if found is not False:
+                    log.seen.setdefault("hubble", set()).add(_text(body.get("node_name")))
             if found is False:
                 found = _gke(body)
         if found is False:
@@ -1428,6 +1552,28 @@ def read(lines: Iterable[str]) -> SensorLog:
                 log.noted += 1  # a flow from the host or an unresolved source: not a pod's path out
         elif isinstance(found, _Lost):
             log.lost.append(found.where)
+            if found.loss is not None:
+                log.losses.append(found.loss)
+                if found.loss.cgroup or found.loss.what.startswith("events of cgroup"):
+                    throttled.add((found.loss.node, found.loss.cgroup))
+        elif isinstance(found, _Stop):
+            if (found.node, found.cgroup) in throttled:
+                throttled.discard((found.node, found.cgroup))
+                log.noted += 1
+            else:
+                # The throttle began before this file did: what it held back until now is in no file given (G528).
+                what = f"events of cgroup {found.cgroup or '(not named)'}, throttled since before this file begins"
+                log.lost.append(
+                    f"tetragon on {found.node or 'an unnamed node'}, {found.at or 'no time'}: a throttle stops that "
+                    "this file never saw start"
+                )
+                log.losses.append(Loss("tetragon", found.node, None, found.at, what, found.cgroup))
+        elif isinstance(found, _Beat):
+            log.noted += 1
+            beat = log.heartbeats.setdefault(found.host, Heartbeat())
+            beat.snapshots += 1
+            beat.uncounted += 0 if found.counted else 1
+            beat.first, beat.last = beat.first or found.at, found.at or beat.last
         elif isinstance(found, _Other):
             log.other_sources += 1
         elif isinstance(found, Exec):

@@ -112,7 +112,7 @@ def _dir_yaml(d: Path) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
             # Counted before the file is opened: the files are joined into one text for the audit, and a directory
             # that is too large in all is refused here rather than after every file in it has been parsed.
             total += f.stat().st_size
-            if total > limits.MAX_LOCAL_BYTES:
+            if total > limits.local_bytes():
                 raise limits.too_large_local(total, f"the manifests under {d}")
             text = f.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError) as exc:
@@ -3236,6 +3236,16 @@ def build_parser() -> argparse.ArgumentParser:
         "is refused (exit 4) and nothing is reported; a value outside the range is exit 2",
     )
     pct.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the most bytes of manifest text one run reads, every -f file together (default "
+        f"{contain_budget.DEFAULT_MAX_BYTES:,}, at most {contain_budget.MAX_BYTES_CEILING:,}); this command's own "
+        "budget, where every other command reads at most 16,000,000. Over it the input is refused (exit 4) and "
+        "nothing is reported; a value outside the range is exit 2",
+    )
+    pct.add_argument(
         "--time-budget",
         type=float,
         default=None,
@@ -5590,7 +5600,8 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     # --fix reads the manifests again after each pass, so it gets more time by default (rt30 M1).
     fixing = bool(a.fix)
     budget.check(a.max_objects, a.time_budget, fixing=fixing)
-    with budget.applied(a.max_objects, a.time_budget, fixing=fixing):
+    budget.check_bytes(a.max_bytes)
+    with budget.applied(a.max_objects, a.time_budget, fixing=fixing, max_bytes=a.max_bytes):
         return _posture_contain_run(a, fmt)
 
 
@@ -5764,7 +5775,9 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
 
             policy_text = _read(a.audit_policy) if a.audit_policy else evidence.text(ev_policy[0])
             policy_digest = hashlib.sha256(policy_text.encode("utf-8", "replace")).hexdigest()
-            log.blind = auditpolicy.blind(auditpolicy.load(policy_text))
+            policy = auditpolicy.load(policy_text)
+            log.blind = auditpolicy.blind(policy)
+            log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
     sensed = None
     if a.sensor_events or ev_sensor:
         from kube_noob.containment import sensors

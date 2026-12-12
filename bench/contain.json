@@ -56,28 +56,9 @@
   "bytes": 23056545,
   "flags": [],
   "byteCapLifted": false,
-  "runs": 3,
-  "secondsMedian": 0.6,
-  "secondsMax": 0.6,
-  "rssMedianMB": 97,
-  "rssMaxMB": 97,
-  "exitCodes": [
-   4
-  ],
-  "refusedBy": [
-   "byte"
-  ],
-  "machine": "CPython 3.13.18, 2 CPUs"
- },
- {
-  "shape": "realistic",
-  "objects": 20000,
-  "bytes": 23056545,
-  "flags": [],
-  "byteCapLifted": true,
-  "runs": 3,
-  "secondsMedian": 294.3,
-  "secondsMax": 313.0,
+  "runs": 1,
+  "secondsMedian": 212.6,
+  "secondsMax": 212.6,
   "rssMedianMB": 1061,
   "rssMaxMB": 1061,
   "exitCodes": [
@@ -413,17 +394,15 @@
   "bytes": 17919137,
   "flags": [],
   "byteCapLifted": false,
-  "runs": 3,
-  "secondsMedian": 0.5,
-  "secondsMax": 0.5,
-  "rssMedianMB": 87,
-  "rssMaxMB": 87,
+  "runs": 1,
+  "secondsMedian": 293.2,
+  "secondsMax": 293.2,
+  "rssMedianMB": 1096,
+  "rssMaxMB": 1096,
   "exitCodes": [
-   4
+   5
   ],
-  "refusedBy": [
-   "byte"
-  ],
+  "refusedBy": [],
   "machine": "CPython 3.13.18, 2 CPUs"
  }
 ]

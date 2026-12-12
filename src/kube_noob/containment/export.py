@@ -292,6 +292,17 @@ def gaps(report: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def not_proven(report: dict[str, Any]) -> list[tuple[str, str]]:
+    """(source, what could not be shown either way) from the report's ``evidenceCompleteness`` (G528)."""
+    section = report.get("evidenceCompleteness")
+    sources = section.get("sources") if isinstance(section, dict) else None
+    out: list[tuple[str, str]] = []
+    for s in sources if isinstance(sources, list) else []:
+        if isinstance(s, dict):
+            out += [(str(s.get("source")), str(x)) for x in s.get("notProven") or []]
+    return out
+
+
 #: A report-level reason's kind, by where the report states it.
 _GAP_KINDS = {
     "input": "input-not-read",
@@ -532,8 +543,20 @@ def sarif(
         "executionSuccessful": True,
         "exitCode": int(report.get("exitCode", 5)),
         "toolExecutionNotifications": [
-            {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
-            for g in open_report
+            *(
+                {"level": "warning", "message": {"text": f"Undetermined: ({g['source']}) {g['why']}"[:2000]}}
+                for g in open_report
+            ),
+            # G528: what no record in the evidence could show either way. A note, never a result: it takes no
+            # verdict away, and a reader of this file must still be able to tell it from "checked and complete".
+            *(
+                {
+                    "level": "note",
+                    "message": {"text": f"Evidence not proven complete: ({source}) {text}"[:2000]},
+                    "properties": {"source": source, "kind": "evidence-not-proven-complete"},
+                }
+                for source, text in not_proven(report)
+            ),
         ],
         "properties": {
             "schema": report.get("schema"),
@@ -557,6 +580,12 @@ def sarif(
             ],
             "acceptedAssumptions": list(prof.get("accepted") or []),
             "notEvaluated": list(report.get("notEvaluated") or []),
+            # Per source of runtime evidence: lost, proven, not proven (G528). What was lost is a result above too.
+            **(
+                {"evidenceCompleteness": report["evidenceCompleteness"]}
+                if isinstance(report.get("evidenceCompleteness"), dict)
+                else {}
+            ),
             # The comparison with the previous review: its summary first (`regressed` and the counts), then whole --
             # what a result's baselineState is about (G523).
             **(

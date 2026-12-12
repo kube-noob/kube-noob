@@ -29,8 +29,11 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import itertools
 import posixpath
 import re
+import statistics
+from array import array
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -50,6 +53,17 @@ NOTE = "a log that shows nothing is not evidence that nothing happened"
 #: How many entries each list of the report carries.
 MAX_LISTED = 50
 MAX_SOURCES = 100_000
+#: G528: a silence inside the log longer than this many seconds is a hole -- a rotated file that was not given, or a
+#: pipeline that dropped -- when it is also ``GAP_FACTOR`` times the log's own median interval between events. An API
+#: server whose policy writes what the verdict needs is never quiet for five minutes: kubelets and controllers ask
+#: it something every few seconds. Audit IDs are random, so the order is read from the timestamps.
+GAP_SECONDS = 300
+GAP_FACTOR = 20
+#: Fewer timestamps than this say nothing about the log's rhythm: a silence in them is not told from a quiet cluster
+#: or a filtered export, so it is reported as not proven, never as a hole and never as none.
+GAP_MIN_EVENTS = 100
+#: Holes named one by one in the reasons; the section lists up to MAX_LISTED.
+GAP_REASONS = 3
 _WRITES = frozenset({"create", "update", "patch", "delete", "deletecollection"})
 _NETWORK_GROUPS = frozenset(
     {
@@ -234,6 +248,47 @@ class Log:
     blind: list[str] | None = None
     #: What a managed service's envelopes said about the log as a whole (G501): an admin-only category, a page.
     export_notes: set[str] = field(default_factory=set)
+    #: G528. When every audit event read was written (any stage, kept or not), in seconds; the order of the lines is
+    #: not the order of the events, and several rotated files may be given in any order.
+    times: array[float] = field(default_factory=lambda: array("d"))
+    #: Lines that begin a JSON object and stop before it closes: a file cut off while it was written or copied.
+    cut: int = 0
+    #: What of the audit policy this reader could not read (an unknown key): None when no policy was given.
+    policy_unread: list[str] | None = None
+    #: What the policy sets that changes nothing here, said so nobody has to wonder (`omitManagedFields`).
+    policy_notes: list[str] = field(default_factory=list)
+    _holes: list[tuple[float, float]] | None = field(default=None, repr=False)
+
+    @property
+    def window(self) -> tuple[float, float] | None:
+        """The first and last time any event in the log was written."""
+        return (min(self.times), max(self.times)) if len(self.times) else None
+
+    @property
+    def rhythm(self) -> float | None:
+        """The median interval between events, or None when there are too few to say (``GAP_MIN_EVENTS``)."""
+        if len(self.times) < GAP_MIN_EVENTS:
+            return None
+        ordered = sorted(self.times)
+        return statistics.median(b - a for a, b in itertools.pairwise(ordered))
+
+    @property
+    def holes(self) -> list[tuple[float, float]]:
+        """Each silence in the claimed window (after the input was collected, when that is known) longer than
+        ``GAP_SECONDS`` and ``GAP_FACTOR`` times the log's own rhythm, as (from, to), longest first. None is found
+        in a log too short to have a rhythm: that is said as not proven (`completeness`), never as no hole."""
+        if self._holes is not None:
+            return self._holes
+        rhythm = self.rhythm
+        found: list[tuple[float, float]] = []
+        if rhythm is not None:
+            least = max(float(GAP_SECONDS), GAP_FACTOR * rhythm)
+            since = self.since.timestamp() if self.since is not None else None
+            ordered = sorted(self.times)
+            found = [(a, b) for a, b in itertools.pairwise(ordered) if b - a > least and (since is None or b > since)]
+            found.sort(key=lambda g: (g[0] - g[1], g[0]))
+        self._holes = found
+        return found
 
     @property
     def reasons(self) -> list[str]:
@@ -254,11 +309,37 @@ class Log:
             )
         if "page" in self.export_notes:
             out.append("the export is one page of a longer answer (it carries a next token): the rest is not in it")
+        if self.cut:
+            out.append(
+                f"{self.cut} line(s) of the log stop in the middle of an event: the file was cut off while it was "
+                "written or copied, and what followed is not in it"
+            )
+        holes = self.holes
+        for start, end in holes[:GAP_REASONS]:
+            out.append(
+                f"the log holds no event between {_shown(start)} and {_shown(end)} ({_span(end - start)}), in a log "
+                f"that otherwise writes one every {self.rhythm:.3g} s: a rotated file that was not given, or events "
+                "the pipeline dropped, so what happened then is not in it"
+            )
+        if len(holes) > GAP_REASONS:
+            out.append(f"and {len(holes) - GAP_REASONS} more silence(s) in the log longer than {GAP_SECONDS} s")
+        for unread in (self.policy_unread or [])[:MAX_LISTED]:
+            out.append(f"the audit policy {unread}, so what the log shows cannot be told from it")
         for gap in (self.blind or [])[:MAX_LISTED]:
             out.append(f"the audit policy does not write {gap}, so the log cannot show it")
         if self.blind and len(self.blind) > MAX_LISTED:
             out.append(f"and {len(self.blind) - MAX_LISTED} more requests the audit policy does not write")
         return out
+
+
+def _shown(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, UTC).isoformat()
+
+
+def _span(seconds: float) -> str:
+    whole = int(seconds)
+    hours, minutes = whole // 3600, (whole % 3600) // 60
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min {whole % 60} s"
 
 
 def _time(value: Any) -> datetime | None:
@@ -470,11 +551,16 @@ def read(lines: Iterable[str], *, since: str | None = None) -> Log:
             body = loads_bounded(text[start:]) if start >= 0 else None
         except (ValueError, RecursionError):
             body = None
+            if start >= 0 and not text.endswith(("}", "]")):
+                # Begun and never closed: cut off, not merely unreadable (G528). Counted under `unread` too.
+                log.cut += 1
         for item in _unwrapped(body, notes=log.export_notes):
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
             event = _event(item)
+            if event.when is not None:
+                log.times.append(event.when.timestamp())
             if event.source and len(log.sources) < MAX_SOURCES:
                 log.sources.add(event.source)
             if item.get("stage") == "RequestReceived":

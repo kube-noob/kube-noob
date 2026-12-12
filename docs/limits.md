@@ -134,7 +134,7 @@ on refuses more, so a higher number would only move the refusal. Its budgets are
 |---|---|---|---|
 | objects (every item of every list) | 5,000 | `--max-objects N` | 50,000 |
 | YAML nodes (anchors and aliases expanded) | 500 per object | `--max-objects` | 25,000,000 |
-| bytes, every file together | 16,000,000 | nothing: the command line's own cap | 16,000,000 |
+| bytes of manifest text, every file together | 32,000,000 | `--max-bytes N` | 256,000,000 |
 | seconds | 180 | `--time-budget SECONDS` | 3,600 |
 | seconds, with `--fix` | 900 | `--time-budget SECONDS` | 3,600 |
 
@@ -160,7 +160,8 @@ happened, never stop it. The object, node and byte budgets bound it instead.
 The defaults are measured, not guessed. `python scripts/bench_contain.py run --shape SHAPE --sizes ... --runs 3`
 writes deterministic synthetic bundles the way `kube-noob collect` writes an export (one `kind: List` per kind)
 and times the real command line in a child process, with its peak resident memory from `os.wait4`. On the build
-machine (2 CPUs, about 7 GB, CPython 3.13, another test run sharing it), three runs per row, median and maximum:
+machine (2 CPUs, about 7 GB, CPython 3.13, another test run sharing it), median and maximum of the runs each row
+counts (three, or one for the two largest, which were measured again for G528):
 
 <!-- bench:contain -->
 | Shape | Flags | Objects | Bytes | Runs | Seconds (median, max) | Peak RSS MB (median, max) | Exit |
@@ -168,8 +169,7 @@ machine (2 CPUs, about 7 GB, CPython 3.13, another test run sharing it), three r
 | realistic | - | 1,000 | 1,121,796 | 3 | 5.9, 5.9 | 102, 103 | 1 |
 | realistic | - | 5,000 | 5,738,752 | 3 | 34.5, 36.1 | 302, 302 | 1 |
 | realistic | - | 10,000 | 11,526,175 | 3 | 90.6, 96.8 | 555, 555 | 1 |
-| realistic | - | 20,000 | 23,056,545 | 3 | refused (byte budget) in 0.6 | 97 | 4 |
-| realistic, byte cap lifted for the measurement | - | 20,000 | 23,056,545 | 3 | 294.3, 313.0 | 1,061, 1,061 | 1 |
+| realistic | - | 20,000 | 23,056,545 | 1 | 212.6, 212.6 | 1,061, 1,061 | 1 |
 | realistic | `--fix` | 1,000 | 1,121,796 | 3 | 27.7, 27.9 | 189, 189 | 1 |
 | realistic | `--fix` | 3,000 | 3,453,090 | 3 | 95.8, 96.7 | 521, 521 | 1 |
 | realistic | `--fix` | 5,000 | 5,738,752 | 3 | 174.1, 177.1 | 875, 878 | 1 |
@@ -188,28 +188,42 @@ machine (2 CPUs, about 7 GB, CPython 3.13, another test run sharing it), three r
 | namespaces | - | 999 | 895,234 | 3 | 6.1, 7.0 | 104, 104 | 5 |
 | namespaces | - | 4,998 | 4,478,537 | 3 | 35.1, 38.5 | 310, 311 | 5 |
 | namespaces | - | 9,999 | 8,959,594 | 3 | 117.6, 128.7 | 570, 571 | 5 |
-| namespaces | - | 19,998 | 17,919,137 | 3 | refused (byte budget) in 0.5 | 87 | 4 |
+| namespaces | - | 19,998 | 17,919,137 | 1 | 293.2, 293.2 | 1,096, 1,096 | 5 |
 <!-- /bench:contain -->
 
 The default object budget is the largest measured size of the realistic mix -- an OpenShift-like export of
 namespaces of Deployments with their ReplicaSets and running Pods, ServiceAccounts, Services, NetworkPolicies,
 Roles and bindings, and ClusterRoles, ClusterRoleBindings and Nodes -- that took under 60 seconds and 2 GB:
-5,000 objects, in 35 seconds and 302 MB. 10,000 took 91 seconds, and 20,000 of these objects is 23 MB, over the byte
-cap, so no flag of this release reads it; with the cap lifted in the measured process alone it took 294 seconds and
+5,000 objects, in 35 seconds and 302 MB. 10,000 took 91 seconds. 20,000 of these objects is 23 MB, which the
+16,000,000 bytes this command shared with every other until G528 refused before one object was counted, whatever
+`--max-objects` said; under its own byte budget it took 213 seconds and
 1,061 MB. With `--fix` and a receipt of the fix, 5,000 objects took 234 seconds: remediation reads the manifests
 again after each pass and the receipt reads the fixed ones, so `--fix` gets the larger time budget. Each default
 time budget is at least three times the slowest recorded run it covers (`tests/test_containment_limits.py` holds
 them to `bench/contain.json`), and a larger `--max-objects` needs a larger `--time-budget`.
 
+The byte budget is sized from the same record. The realistic mix measures 1,148 bytes an object at 5,000 and
+1,153 at 20,000, and a real export carries more than the synthetic one -- status, annotations, a last-applied
+configuration -- so the budget allows 6,400 bytes an object: 32,000,000 for the default 5,000 objects, which also
+reads the 23 MB above without a flag. A byte budget below what the object budget admits would only refuse first,
+which is what the shared cap did. Bytes alone are cheap and objects are not: the 5,000-object bundle with a
+5,200-byte annotation added to every object (32 MB) took 42 seconds and 389 MB where the same objects without it
+took 28 seconds and 306 MB, measured once each on the same machine. `--max-bytes` goes up to 256,000,000, which is
+50,000 objects at 5,120 bytes each; the same 5,000 objects padded to 255,842,942 bytes took
+140 seconds and 1,060 MB, and one byte over the ceiling was refused in a second. Memory at
+both ceilings together -- 50,000 objects in 256 MB -- was not measured: at the 53 MB per 1,000 objects of the
+realistic mix it would be near 3 GB, so raise the two with the machine in mind. Other commands are unchanged: they
+read 16,000,000 bytes and 1,000 objects.
+
 The adversarial shapes: `tiny` is that many minimal ServiceAccounts; `fanout` binds one workload's ServiceAccount
 from half the objects, each binding to a Role of its own; `namespaces` is a third Namespaces, a third
 NetworkPolicies and a third Pods, one of each per namespace; `huge` is eight objects near the byte cap. The
-many-namespaces shape is the slowest per object; none was refused for its shape, and the two over 16,000,000 bytes
-were refused for their size before anything was parsed. That is the honest limit of a whole-cluster review today:
-a real export carries more per object than these synthetic ones (status and annotations; managed fields are not
-exported by default), so the byte cap, not the object count, is what a large cluster meets first. Review it by
-namespace (`kube-noob collect --namespace`), knowing that a namespace-scoped collection never lets a profile accept
-`rbac-input-complete`.
+many-namespaces shape is the slowest per object (293 seconds and 1,096 MB at 19,998 objects, over the default time
+budget, so it needs `--time-budget`); none was refused for its shape. Until G528 the two over 16,000,000 bytes were
+refused for their size before anything was parsed, and the byte cap, not the object count, was what a large
+cluster met first. Time is what it meets first now: past 10,000 objects of the realistic mix a review needs a
+larger `--time-budget`, or is done by namespace (`kube-noob collect --namespace`), knowing that a namespace-scoped
+collection never lets a profile accept `rbac-input-complete`.
 
 The numbers here are the record in `bench/contain.json`, which `python scripts/bench_contain.py run --record
 bench/contain.json` writes; `scripts/doc_numbers.py` renders the table from it and holds every number quoted above
