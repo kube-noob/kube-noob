@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from kube_noob import limits
 from kube_noob.attack_paths import Inventory, _get, _ns, _sites
 from kube_noob.containment.model import Edge, ObjectiveResult, Source
 
@@ -57,6 +58,7 @@ def objectives(docs: list[Any], *, input_digest: str) -> dict[str, dict[str, Obj
     mutators = _mutators(data)
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site in _sites(Inventory.from_documents(data), owned=True):
+        limits.check_time("reading the admission objects (RC-5)")
         ref = site.ref
         n = 2
         while ref in out:

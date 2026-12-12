@@ -23,6 +23,7 @@ import hashlib
 from typing import Any
 
 from kube_noob import attack_paths as ap
+from kube_noob import limits
 from kube_noob.containment import admission, chains, identity, inpod, network, peers, runtime
 from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import EXIT_CODES, REQUIRED_OBJECTIVES, ObjectiveResult, decide, worst
@@ -179,6 +180,7 @@ def assess_documents(
             exempted = len(log.events) - len(kept)
             log = dataclasses.replace(log, events=kept)
     data = [d for d in docs if isinstance(d, dict)]
+    limits.check_time("building the inventory")
     inv = ap.Inventory.from_documents(data)
     relays: dict[str, list[tuple[str, str]]] = {}
     readers = (
@@ -208,6 +210,7 @@ def assess_documents(
                 edges, unfollowed = merged.setdefault(ref, {}).setdefault(oid, ([], []))
                 edges.extend(r.edges)
                 unfollowed.extend(r.unfollowed)
+    limits.check_time("merging what the readers found")
     unsettled = _unsettled(data)
     sideways = peers.read(data, input_digest=input_digest, cni=prof.cni, relays=relays)
     for ref, objs in merged.items():
@@ -268,6 +271,7 @@ def assess_documents(
     )
     workloads: list[dict[str, Any]] = []
     for ref in sorted(by_ref):
+        limits.check_time("deciding each workload's verdict")
         v = decide(by_ref[ref], accepted=prof.closes)
         body = v.as_dict()
         objectives = dict(body["objectives"])

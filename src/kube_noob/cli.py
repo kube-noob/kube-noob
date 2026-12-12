@@ -50,7 +50,9 @@ def _dns_label(value: str | None) -> str | None:
 
 def _read(path: str) -> str:
     if path == "-":
-        return sys.stdin.read()
+        # Waiting for whoever writes standard input is not the run's time (rt30 M3).
+        with limits.not_counted():
+            return sys.stdin.read()
     p = Path(path)
     if p.is_dir():
         ok, bad = _dir_yaml(p)
@@ -2033,6 +2035,9 @@ def _one_file_each(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # The help names contain's budgets from the constants, so it cannot drift from them (G524); the module is small.
+    from kube_noob.containment import budget as contain_budget
+
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--config", default=argparse.SUPPRESS, help="Path to kube-noob.yaml (default: lookup chain, see docs)"
@@ -2982,12 +2987,13 @@ def build_parser() -> argparse.ArgumentParser:
         "closes only when the input shows it closed or rests on an assumption the --profile accepts. RC-5: no "
         "identity it holds or reaches can write a guardrail, and no mutating admission object may rewrite the pod "
         "unless the profile accepts that it preserves containment. Exit 0 contained, 1 a path out is "
-        "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (more than 1000 documents, a "
-        "manifest that cannot be read). The report names, per workload, the "
-        "field to change for each path out and what to supply or accept for each undetermined one. --format sarif "
-        "writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST SP 800-53 controls each "
-        "objective gives evidence about; an undetermined objective is a result in the first and never satisfied in "
-        "the second.",
+        "proven, 5 undetermined or contradicted, 4 the profile or the input was refused (a manifest that cannot be "
+        "read, or a budget run out: more objects than --max-objects, more time than --time-budget, more than "
+        "16,000,000 bytes -- and then nothing is reported, not even for the part that fitted). The report names, "
+        "per workload, the field to change for each path out and what to supply or accept for each undetermined "
+        "one. --format sarif writes SARIF 2.1.0 and --oscal an OSCAL assessment-results document, with the NIST "
+        "SP 800-53 controls each objective gives evidence about; an undetermined objective is a result in the first "
+        "and never satisfied in the second.",
     )
     pct.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
     pct.add_argument(
@@ -3193,6 +3199,25 @@ def build_parser() -> argparse.ArgumentParser:
         "is refused (exit 4)",
     )
     pct.add_argument(
+        "--max-objects",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the most objects one run reads, every item of every list counted (default "
+        f"{contain_budget.DEFAULT_MAX_OBJECTS:,}, at most {contain_budget.MAX_OBJECTS_CEILING:,}). Over it the input "
+        "is refused (exit 4) and nothing is reported; a value outside the range is exit 2",
+    )
+    pct.add_argument(
+        "--time-budget",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=f"the most seconds one run may take (default {contain_budget.DEFAULT_TIME_BUDGET:,}, "
+        f"{contain_budget.default_seconds(fixing=True):,g} with --fix, at most {contain_budget.TIME_BUDGET_CEILING:,}; "
+        "time spent waiting on standard input does not count). Over it the run is refused (exit 4) and nothing is "
+        "reported, not even for the workloads already assessed; a value outside the range is exit 2",
+    )
+    pct.add_argument(
         "--since",
         default=None,
         metavar="PREVIOUS",
@@ -3273,7 +3298,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NS",
         help="collect the namespaced kinds from this namespace only; repeat for several (cluster-scoped kinds are "
-        "collected whole). posture contain reads at most 1000 objects",
+        f"collected whole). posture contain reads at most {contain_budget.DEFAULT_MAX_OBJECTS:,} objects by default, "
+        "and the script stops above that",
     )
     col.add_argument(
         "--since", default="24h", metavar="DURATION", help="how far back logs and trails go (24h, 90m, 7d)"
@@ -3288,6 +3314,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     col.add_argument("--workspace", default=None, metavar="GUID", help="the Log Analytics workspace ID (aks)")
     col.add_argument("--project", default=None, metavar="ID", help="the Google Cloud project ID (gke)")
+    col.add_argument(
+        "--max-objects",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"the object budget of the posture contain command printed (default "
+        f"{contain_budget.DEFAULT_MAX_OBJECTS:,}, at most {contain_budget.MAX_OBJECTS_CEILING:,}): the script stops "
+        "above it, and the command carries it",
+    )
 
     opr = sub.add_parser(
         "operators",
@@ -4445,6 +4480,7 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             cluster_id=a.cluster_id,
             workspace=a.workspace,
             project=a.project,
+            max_objects=a.max_objects,
         )
         if a.format == "text":
             _write_document(collect.render_text(pl))
@@ -5462,6 +5498,19 @@ def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
 
 
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
+    """`posture contain`, under its own budgets: objects, YAML nodes, bytes and seconds (G524). A budget outside its
+    range is refused before anything is read (exit 2); one that runs out refuses the input (exit 4) and nothing is
+    reported -- no report, no export, no --fix file, no receipt."""
+    from kube_noob.containment import budget
+
+    # --fix reads the manifests again after each pass, so it gets more time by default (rt30 M1).
+    fixing = bool(a.fix)
+    budget.check(a.max_objects, a.time_budget, fixing=fixing)
+    with budget.applied(a.max_objects, a.time_budget, fixing=fixing):
+        return _posture_contain_run(a, fmt)
+
+
+def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
     import hashlib
 
     from kube_noob import attack_paths as ap
@@ -5619,7 +5668,10 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
                 raise ConfigError(f"--audit-log names one file of audit events: {f}")
         with contextlib.ExitStack() as files:
             opened: list[Iterable[str]] = [
-                files.enter_context(Path(f).open(encoding="utf-8", errors="replace")) for f in a.audit_log
+                limits.timed_lines(
+                    files.enter_context(Path(f).open(encoding="utf-8", errors="replace")), f"reading the audit log {f}"
+                )
+                for f in a.audit_log
             ]
             opened += [evidence.lines(f, "utf-8") for f in ev_audit]
             log = runtime.read(itertools.chain.from_iterable(opened), since=a.collected_at)
@@ -5638,7 +5690,11 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
                 raise ConfigError(f"--sensor-events names one file of sensor events: {f}")
         with contextlib.ExitStack() as files:
             streams: list[Iterable[str]] = [
-                files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")) for f in a.sensor_events
+                limits.timed_lines(
+                    files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")),
+                    f"reading the sensor events {f}",
+                )
+                for f in a.sensor_events
             ]
             streams += [evidence.lines(f, "utf-8-sig") for f in ev_sensor]
             sensed = sensors.read(itertools.chain.from_iterable(streams))
@@ -5673,6 +5729,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             *((f, Path(f).read_bytes()) for f in a.cloud_events),
             *((f.shown, evidence.raw(f)) for f in ev_cloud),
         ]:
+            limits.check_time(f"reading the CloudTrail records {name}", evidence=True)
             try:
                 logs.append(cloud.read_bytes(data))
             except ValueError as exc:
@@ -5714,6 +5771,7 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
         "keep_edges": exported or previous is not None,
     }
     fixed_read: tuple[str, dict[str, Any]] | None = None
+    fixed = ""
     try:
         # A byte-order mark is allowed at the start of each file, not in the middle of the joined stream.
         texts = [_read(f).removeprefix("\ufeff") for f in a.file]
@@ -5723,7 +5781,6 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             from kube_noob.containment import remedy
 
             fixed, report["remediation"] = remedy.remediate(given, prof, platform=a.fix_platform)
-            Path(a.fix).write_text(fixed, encoding="utf-8")
             if receipt_target is not None or attestation_target is not None:
                 fixed_read = (fixed, assess.assess_text(fixed, prof, **kwargs))
     except ap.ScanError as exc:
@@ -5731,55 +5788,15 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
     code = int(report["exitCode"])
     since_baseline: dict[str, Any] | None = None
     if previous is not None:
+        limits.check_time("comparing with the previous review")
         report["since"], since_baseline = since_module.compare(previous, report, owned_by=since_module.owners(given))
         if not exported:
             # The edges were kept to compare with; the report is the one `--format json` always prints.
             for w in report["workloads"]:
                 w.pop("edges", None)
                 w.pop("everyReason", None)
-    if receipt_target is not None or attestation_target is not None:
-        written = contain_receipt.build(
-            report=report,
-            given=given,
-            inputs=_contain_receipt_inputs(a, texts, profile_text, ev),
-            settings=_contain_receipt_settings(a),
-            profile_sha256=receipt_module.sha256_bytes(profile_text.encode("utf-8")) if profile_text else None,
-            collection=run,
-            fixed=fixed_read,
-        )
-        digest = written["integrity"]["payloadDigest"]
-        absolute = sorted(
-            {str(i["path"]) for i in written["payload"]["inputs"] if i["path"] != "-" and Path(i["path"]).is_absolute()}
-        )
-        if absolute:
-            # A path is bound as given: an absolute one names this checkout, and a verification anywhere else does
-            # not read it (rt27 M3).
-            print(
-                f"warning: absolute paths bind this checkout ({len(absolute)}, e.g. {absolute[0]}); a check run "
-                "from another checkout will not find them. Use relative paths, from the repository's root.",
-                file=sys.stderr,
-            )
-        if receipt_target is not None:
-            receipt_module.write(receipt_target, written)
-            print(
-                f"wrote {receipt_target}: a containment receipt, payloadDigest {digest}. SHA-256, unsigned -- it binds "
-                "what was reviewed and proves nothing about who reviewed it; keep the digest outside the file and "
-                f"check it with `kube-noob posture contain --verify-receipt {receipt_target} --expect-digest {digest}` "
-                "and the same flags, in another job.",
-                file=sys.stderr,
-            )
-        if attestation_target is not None:
-            form = a.attestation_format or "statement"
-            receipt_module.write_text(attestation_target, attestation.text(written, form))
-            print(
-                f"wrote {attestation_target}: an in-toto Statement ({form}) of this review, "
-                f"payloadDigest {digest}. Unsigned -- kube-noob holds no key: sign it with cosign, verify the "
-                "signature with cosign, then check the content with `kube-noob posture contain --verify-attestation "
-                f"{attestation_target} --expect-digest {digest}` and the same flags and relative paths, in another "
-                "job.",
-                file=sys.stderr,
-            )
     if held_to is not None:
+        limits.check_time("checking the receipt")
         read_evidence = [
             i
             for i in _contain_receipt_inputs(a, texts, profile_text, ev)
@@ -5820,42 +5837,107 @@ def _posture_contain(a: argparse.Namespace, fmt: str) -> int:
             "auditPolicySha256": policy_digest,
             "evidenceIgnore": sorted(a.evidence_ignore),
         }
+    # Every document is rendered before anything is written, so the last check of the time budget comes after
+    # all the work and before the first byte: a run over it writes no --fix file, no receipt, no attestation and no
+    # report (G524, rt30 L5).
+    limits.check_time("rendering the report")
+    page: str | None = None
     if a.oscal:
         from kube_noob.containment import export
 
-        doc = export.assessment_results(report, import_ap=a.oscal_import_ap, collected_at=collected_when)
-        _emit(doc, "json" if a.format == "text" else fmt)
+        oscal_doc = export.assessment_results(report, import_ap=a.oscal_import_ap, collected_at=collected_when)
     elif a.format == "sarif":
         from kube_noob.containment import export
 
         named = ["stdin" if f == "-" else f for f in a.file]
-        sarif_doc = export.sarif(report, where=_workload_places(a.file), files=named, baseline=since_baseline)
-        _write_document(json_document(sarif_doc, indent=2) + "\n")  # ASCII, escaped
+        page = (
+            json_document(
+                export.sarif(report, where=_workload_places(a.file), files=named, baseline=since_baseline), indent=2
+            )
+            + "\n"
+        )
     elif a.format == "text":
+        from kube_noob.containment import remedy
+
         # The gate's outcome first, when there is one: it is what the exit code says (rt23 H3). Then what changed
         # since the previous review (G523).
-        for line in contain_receipt.lines(report.get("receiptCheck")):
-            _tprint(line)
+        lines = [*contain_receipt.lines(report.get("receiptCheck"))]
         if report.get("since"):
-            from kube_noob.containment import since as since_module
-
-            for line in since_module.lines(report["since"], code):
-                _tprint(line)
-        for line in assess.render_text(report):
-            _tprint(line)
+            lines += since_module.lines(report["since"], code)
+        lines += assess.render_text(report)
         if a.fix:
-            from kube_noob.containment import remedy
-
-            for line in remedy.lines(report.get("remediation")):
-                _tprint(line)
+            lines += remedy.lines(report.get("remediation"))
     elif a.format == "html":
         from kube_noob.containment import html as contain_html
 
         # A third view of the SAME dict; the page is ASCII and every value in it is one cleaned line.
-        _write_document(contain_html.render_html(report))
+        page = contain_html.render_html(report)
+    limits.check_time("finishing the review")
+    if a.fix:
+        Path(a.fix).write_text(fixed, encoding="utf-8")
+    if receipt_target is not None or attestation_target is not None:
+        # After the --fix file is written: the receipt binds its bytes as they are on disk (G517). Digests of what
+        # this run read and wrote, no reading of manifests, so past the last check of the time budget.
+        written = contain_receipt.build(
+            report=report,
+            given=given,
+            inputs=_contain_receipt_inputs(a, texts, profile_text, ev),
+            settings=_contain_receipt_settings(a),
+            profile_sha256=receipt_module.sha256_bytes(profile_text.encode("utf-8")) if profile_text else None,
+            collection=run,
+            fixed=fixed_read,
+        )
+        _write_review_records(written, receipt_target, attestation_target, a.attestation_format)
+    if a.oscal:
+        _emit(oscal_doc, "json" if a.format == "text" else fmt)
+    elif page is not None:
+        _write_document(page)  # SARIF: ASCII, escaped; HTML: ASCII
+    elif a.format == "text":
+        for line in lines:
+            _tprint(line)
     else:
         _emit(report, fmt)
     return code
+
+
+def _write_review_records(
+    written: dict[str, Any], receipt_target: Path | None, attestation_target: Path | None, form: str | None
+) -> None:
+    """Write the receipt and the attestation `posture contain` built, and say where, with the digest to keep."""
+    from kube_noob.containment import attestation
+
+    digest = written["integrity"]["payloadDigest"]
+    absolute = sorted(
+        {str(i["path"]) for i in written["payload"]["inputs"] if i["path"] != "-" and Path(i["path"]).is_absolute()}
+    )
+    if absolute:
+        # A path is bound as given: an absolute one names this checkout, and a verification anywhere else does
+        # not read it (rt27 M3).
+        print(
+            f"warning: absolute paths bind this checkout ({len(absolute)}, e.g. {absolute[0]}); a check run "
+            "from another checkout will not find them. Use relative paths, from the repository's root.",
+            file=sys.stderr,
+        )
+    if receipt_target is not None:
+        receipt_module.write(receipt_target, written)
+        print(
+            f"wrote {receipt_target}: a containment receipt, payloadDigest {digest}. SHA-256, unsigned -- it binds "
+            "what was reviewed and proves nothing about who reviewed it; keep the digest outside the file and "
+            f"check it with `kube-noob posture contain --verify-receipt {receipt_target} --expect-digest {digest}` "
+            "and the same flags, in another job.",
+            file=sys.stderr,
+        )
+    if attestation_target is not None:
+        form = form or "statement"
+        receipt_module.write_text(attestation_target, attestation.text(written, form))
+        print(
+            f"wrote {attestation_target}: an in-toto Statement ({form}) of this review, "
+            f"payloadDigest {digest}. Unsigned -- kube-noob holds no key: sign it with cosign, verify the "
+            "signature with cosign, then check the content with `kube-noob posture contain --verify-attestation "
+            f"{attestation_target} --expect-digest {digest}` and the same flags and relative paths, in another "
+            "job.",
+            file=sys.stderr,
+        )
 
 
 def _contain_receipt_inputs(

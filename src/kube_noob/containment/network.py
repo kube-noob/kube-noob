@@ -35,6 +35,7 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
+from kube_noob import limits
 from kube_noob.attack_paths import Inventory as PathInventory
 from kube_noob.attack_paths import _get, _list, _sites
 from kube_noob.containment.model import Edge, ObjectiveResult, Source
@@ -332,6 +333,7 @@ def objectives(docs: list[Any], *, input_digest: str, cni: str | None = None) ->
         seen[site.ref] = seen.get(site.ref, 0) + 1
     out: dict[str, dict[str, ObjectiveResult]] = {}
     for site, ref in zip(sites, refs, strict=True):
+        limits.check_time("reading the network paths (RC-4)")
         if seen[site.ref] > 1:
             out[ref] = fallback(ref, "two objects share this name, and the evaluator keeps one")
             continue

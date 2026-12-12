@@ -36,6 +36,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from kube_noob import limits
 from kube_noob.containment.processes import Exec, Ledger, exec_of
 from kube_noob.sanitize import loads_bounded
 
@@ -1381,7 +1382,10 @@ def read(lines: Iterable[str]) -> SensorLog:
     """Falco and Tetragon JSON, one event per line. Blank lines are skipped; anything else is read or counted."""
     log = SensorLog()
     digest = hashlib.sha256()
-    for line in lines:
+    for n, line in enumerate(lines, start=1):
+        if not n % 4096:
+            # Under a run's budget the evidence counts against its time too (G524, rt30 M3); nothing without one.
+            limits.check_time("reading the sensor events", evidence=True)
         text = line.strip().removeprefix("\ufeff").strip()
         if not text:
             continue  # blank lines are not hashed, so a trailing newline does not change the digest
