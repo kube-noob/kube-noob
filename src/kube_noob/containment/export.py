@@ -590,6 +590,173 @@ def sarif(
     }
 
 
+#: `posture netpol` (G529). A path that is allowed and was never seen over a witnessed window is a finding to act on,
+#: not a gap: a note, on a run that exits 0. A window that was not witnessed, and a connection the input's policies
+#: do not explain, are evidence gaps: errors, on a run that exits 5.
+NEVER_SEEN_RULE = "kube-noob/netpol-allowed-never-seen"
+UNWITNESSED_RULE = "kube-noob/netpol-window-unwitnessed"
+UNEXPLAINED_RULE = "kube-noob/netpol-observed-unexplained"
+LEAST_PRIVILEGE = "least-privilege"
+_NETPOL_RULES = {
+    NEVER_SEEN_RULE: (
+        "NetworkPolicyAllowedNeverSeen",
+        "A NetworkPolicy allows a path no observed connection used",
+        "Over a window that was stated and that the flow source's own records witness for this workload, no "
+        "forwarded connection went through this rule's peer and port. It can be removed; the proposal `kube-noob "
+        "posture netpol --write-policy FILE` writes keeps only what was seen. Traffic rarer than the window was "
+        "not seen either.",
+        "note",
+        "low",
+    ),
+    UNWITNESSED_RULE: (
+        "NetworkPolicyWindowUnwitnessed",
+        "The observation window was not witnessed for this workload",
+        "The flow source's records do not show that it watched this workload's pods and nodes for the whole "
+        "window, so nothing is said to be never seen and nothing is tightened. Each reason names what is missing.",
+        "error",
+        "high",
+    ),
+    UNEXPLAINED_RULE: (
+        "NetworkPolicyObservedUnexplained",
+        "An observed connection is not explained by the NetworkPolicies in the input",
+        "A connection was forwarded that no NetworkPolicy in the input allows, or dropped for policy where they "
+        "allow it, or its peer is one no NetworkPolicy selector can name: the input is not what decides on the "
+        "cluster, and no policy is proposed.",
+        "error",
+        "high",
+    ),
+}
+
+
+def sarif_observed(report: dict[str, Any], *, files: list[str] | None = None) -> dict[str, Any]:
+    """SARIF 2.1.0 for a `posture netpol` report (`containment.observed`): one note per workload and direction with
+    paths that are allowed and were never seen, one error per workload whose window was not witnessed, and one per
+    workload and direction with a connection the input does not explain. Every result is `kind: fail`."""
+    from kube_noob.gate import _SCORE, INFO_URI, SARIF_SCHEMA
+
+    files = [f for f in files or [] if f]
+    digest = str(report.get("inputDigest"))
+    evidence = [str(e.get("sha256")) for e in report.get("evidence") or []]
+    from kube_noob.oscal import _uuid
+
+    run = _uuid("posture-netpol-run", __version__, digest, *evidence, str(report.get("window")))
+    rules = {
+        rid: {
+            "id": rid,
+            "name": name,
+            "shortDescription": {"text": short},
+            "fullDescription": {"text": full},
+            "help": {"text": full},
+            "helpUri": INFO_URI + "/blob/main/docs/runtime-security.md",
+            "defaultConfiguration": {"level": level},
+            "properties": {"security-severity": _SCORE[score], "tags": ["security", "kubernetes", "networkpolicy"]},
+        }
+        for rid, (name, short, full, level, score) in _NETPOL_RULES.items()
+    }
+    results: list[dict[str, Any]] = []
+
+    def add(rid: str, ref: str, text: str, classed: str, props: dict[str, Any], *where: str) -> None:
+        results.append(
+            {
+                "ruleId": rid,
+                "ruleIndex": list(rules).index(rid),
+                "level": _NETPOL_RULES[rid][3],
+                "kind": _KIND,
+                "message": {"text": text[:2000]},
+                "locations": _locations(ref, {}, files),
+                "partialFingerprints": {"kubeNoob/v1": _fingerprint("posture-netpol", rid, ref, *where)},
+                "properties": {
+                    "workload": ref,
+                    "classification": classed,
+                    "inputDigest": digest,
+                    "runId": run,
+                    "window": report.get("window"),
+                    **props,
+                },
+            }
+        )
+
+    for w in report.get("workloads") or []:
+        ref = str(w.get("workload"))
+        if not w.get("witnessed"):
+            reasons = list(w.get("unwitnessed") or [])
+            add(
+                UNWITNESSED_RULE,
+                ref,
+                f"Undetermined: {ref}: the window was not witnessed, so nothing is 'never seen' and nothing is "
+                f"tightened: {'; '.join(reasons[:3]) or 'no reason given'}",
+                EVIDENCE_GAP,
+                {"state": "undetermined", "reasons": reasons[:MAX_LISTED]},
+            )
+        for direction, d in (w.get("directions") or {}).items():
+            never = list(d.get("allowedNeverSeen") or [])
+            if never:
+                paths = [str(row.get("path")) for row in never]
+                add(
+                    NEVER_SEEN_RULE,
+                    ref,
+                    f"{ref}: {len(paths) + int(d.get('allowedNeverSeenWithheld') or 0)} {direction} path(s) allowed "
+                    f"and never seen in the witnessed window: {'; '.join(paths[:3])}",
+                    LEAST_PRIVILEGE,
+                    {
+                        "direction": direction,
+                        "paths": never[:MAX_LISTED],
+                        "pathsWithheld": int(d.get("allowedNeverSeenWithheld") or 0),
+                        "proposal": (w.get("proposal") or {}).get("state"),
+                    },
+                    direction,
+                )
+            strange = list(d.get("observedUnexplained") or [])
+            if strange:
+                add(
+                    UNEXPLAINED_RULE,
+                    ref,
+                    f"Undetermined: {ref}: {len(strange) + int(d.get('observedUnexplainedWithheld') or 0)} "
+                    f"{direction} connection(s) observed and not explained: "
+                    + "; ".join(f"{row.get('connection')} ({row.get('why')})" for row in strange[:3]),
+                    EVIDENCE_GAP,
+                    {"state": "undetermined", "direction": direction, "connections": strange[:MAX_LISTED]},
+                    direction,
+                )
+    code = int(report.get("exitCode", 5))
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "kube-noob",
+                        "version": __version__,
+                        "informationUri": INFO_URI,
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": results,
+                "columnKind": "unicodeCodePoints",
+                "automationDetails": {"id": f"kube-noob/posture-netpol/{run}", "guid": run},
+                "invocations": [
+                    {
+                        "executionSuccessful": True,
+                        "exitCode": code,
+                        "properties": {
+                            "schema": report.get("schema"),
+                            "exitCode": code,
+                            "inputDigest": digest,
+                            "runId": run,
+                            "window": report.get("window"),
+                            "evidence": report.get("evidence"),
+                            "summary": report.get("summary"),
+                            "written": report.get("written"),
+                            "applied": False,
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
 # ---------------------------------------------------------------------------------------------------------- OSCAL
 
 

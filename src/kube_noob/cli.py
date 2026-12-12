@@ -2058,7 +2058,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=["text", "json", "yaml", "sarif", "mermaid", "html"],
         default=argparse.SUPPRESS,
-        help="output format. `sarif` (SARIF 2.1.0) is for `audit` and `posture contain` only: it is a format for "
+        help="output format. `sarif` (SARIF 2.1.0) is for `audit`, `posture contain` and `posture netpol` only: it "
+        "is a format for "
         "findings, and a command with none to put in it refuses rather than print something else under that name "
         "(`posture contain` writes one error result per workload objective that is not contained, an undetermined "
         "one included). `mermaid` is for "
@@ -3261,6 +3262,72 @@ def build_parser() -> argparse.ArgumentParser:
         "refused (exit 4)",
     )
 
+    pnp = posub.add_parser(
+        "netpol",
+        help="Compare what NetworkPolicies allow with the traffic a flow source observed, and propose a "
+        "least-privilege NetworkPolicy as a file (read-only)",
+        description="Per reviewed workload and direction: the rule paths that were allowed and used, allowed and "
+        "never seen, observed and denied (policy drops), and observed and unexplained (a forwarded connection no "
+        "NetworkPolicy in the input allows, a peer no selector can name). 'Never seen' is said only over a window "
+        "that was stated and that the flow source's own records witness for the workload's pods and nodes; "
+        "otherwise the same paths read 'not observed in an unwitnessed window' and nothing is tightened for that "
+        "workload. For a workload with a witnessed window and no unexplained connection, a NetworkPolicy keeping "
+        "exactly the observed connections (and the DNS its policies allow) is proposed, and written only to "
+        "--write-policy FILE: never applied, and kube-noob contacts no cluster. Exit 0 every reviewed workload was "
+        "compared over a witnessed window; 5 a window was not witnessed or a connection is unexplained (the report "
+        "is still printed); 2 a reviewed workload's current policies cannot be evaluated (an admin-tier policy "
+        "without --cni or in force, a Cilium, Calico or OpenShift egress policy, a NetworkPolicy that cannot be "
+        "read, a Namespace not in the input) -- then nothing is printed or written. --format json or yaml prints "
+        "the report (schema kube-noob/observed-policy v1), --format sarif SARIF 2.1.0.",
+    )
+    pnp.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
+    pnp.add_argument(
+        "--flows",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the flow source's output for the window: `hubble observe -o json` (one record per line), every "
+        "verdict and both directions, with its lost-events records; repeat for several. GKE and OVN-Kubernetes logs "
+        "carry no loss record and are not read: a line that is not a Hubble record leaves every window unwitnessed",
+    )
+    pnp.add_argument(
+        "--window-start",
+        default=None,
+        metavar="TIME",
+        help="when the observation window starts (2026-12-01T00:00:00Z); needs --window-end",
+    )
+    pnp.add_argument(
+        "--window-end",
+        default=None,
+        metavar="TIME",
+        help="when the observation window ends. Without a window nothing is 'never seen' and nothing is proposed",
+    )
+    pnp.add_argument(
+        "-n",
+        "--namespace",
+        dest="review_namespaces",
+        action="append",
+        default=[],
+        help="review only the workloads of this namespace; repeat for several. The rest of the input still names "
+        "the peers. Default: every workload in the input",
+    )
+    pnp.add_argument(
+        "--cni",
+        default=None,
+        help="the cluster's CNI as NAME or NAME:VERSION (calico:3.32, ovn-kubernetes, cilium:1.18): with an "
+        "AdminNetworkPolicy, BaselineAdminNetworkPolicy or ClusterNetworkPolicy in the input, the run is refused "
+        "(exit 2) unless the CNI named is documented as ignoring that tier",
+    )
+    pnp.add_argument(
+        "--write-policy",
+        default=None,
+        metavar="FILE",
+        help="write the proposed NetworkPolicies to FILE (YAML, every string quoted, read back before it is kept): "
+        "its header states the window, each flow file and its SHA-256, what each policy replaces and cuts, and what "
+        "breaks if the window missed rare traffic. Nothing is written when nothing is proposed. Dry-run it first "
+        "(kubectl apply --dry-run=server -f FILE); kube-noob never applies it",
+    )
+
     prc = posub.add_parser(
         "reach",
         help="Blast radius: what one workload reaches if compromised, as text, a JSON graph or Mermaid",
@@ -4002,14 +4069,19 @@ def _main(a: argparse.Namespace) -> int:
     for key, value in GLOBAL_DEFAULTS.items():
         if not hasattr(a, key):
             setattr(a, key, value)
-    if a.format == "sarif" and a.cmd != "audit" and (a.cmd, getattr(a, "posture_cmd", None)) != ("posture", "contain"):
+    if (
+        a.format == "sarif"
+        and a.cmd != "audit"
+        and (a.cmd, getattr(a, "posture_cmd", None)) not in {("posture", "contain"), ("posture", "netpol")}
+    ):
         # `--format` is shared by every command, so argparse accepts this. Printing YAML under the name would hand
         # a caller a file called .sarif that is not SARIF; the gate writes its own with `gate --sarif PATH`. The
         # containment verdict has its own SARIF (G518); no other posture command does.
         sub = getattr(a, f"{a.cmd}_cmd", None)
         command = f"{a.cmd} {sub}" if isinstance(sub, str) and sub else a.cmd
         print(
-            f"error: --format sarif is for `kube-noob audit` and `kube-noob posture contain`; `{command}` has no "
+            f"error: --format sarif is for `kube-noob audit`, `kube-noob posture contain` and `kube-noob posture "
+            f"netpol`; `{command}` has no "
             "findings to put in a SARIF document (the gate writes one with `kube-noob gate --sarif PATH`)",
             file=sys.stderr,
         )
@@ -5534,6 +5606,67 @@ def _posture_enforce(a: argparse.Namespace, data: list[Any], prof: Any) -> int:
     return 0
 
 
+def _posture_netpol(a: argparse.Namespace, fmt: str) -> int:
+    """`posture netpol` (G529): what the NetworkPolicies allow against what a flow source observed, and a
+    least-privilege proposal written to a file and nowhere else. A reviewed workload whose policies cannot be
+    evaluated refuses the run (exit 2) before anything is printed or written."""
+    from kube_noob import attack_paths as ap
+    from kube_noob.containment import observed, tripwires
+    from kube_noob.yamlio import load_documents
+
+    if not a.file:
+        raise ConfigError("pass the manifests with -f (repeat for several)")
+    if (a.window_start is None) != (a.window_end is None):
+        raise ConfigError("a window has a start and an end: give --window-start and --window-end together")
+    _check_cni(a.cni)
+    target = Path(a.write_policy) if a.write_policy else None
+    if target is not None and (a.write_policy == "-" or target.is_dir() or _is_an_input(target, [*a.file, *a.flows])):
+        raise ConfigError("--write-policy names a file to write, not standard input, a directory or one of the inputs")
+    for f in a.flows:
+        if not Path(f).is_file():
+            raise ConfigError(f"--flows names one file of flow records: {f}")
+    docs = load_documents("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file))
+    try:
+        ap.refuse_if_no_objects(docs)
+    except ap.ScanError as exc:
+        raise ConfigError(str(exc)) from exc
+    logs = []
+    for f in a.flows:
+        with Path(f).open("rb") as handle:
+            logs.append(observed.read(f, handle))
+    window = (a.window_start, a.window_end) if a.window_start is not None else None
+    doc = observed.compile_documents(
+        [d.data for d in docs], logs, window=window, cni=a.cni, namespaces=tuple(a.review_namespaces)
+    )
+    if doc["refused"]:
+        rows = doc["refused"]
+        shown = [f"{tripwires._safe(r['workload'])}: {r['reason']}" for r in rows[:20]]
+        raise ConfigError(
+            f"posture netpol refused: the current policies of {len({r['workload'] for r in rows})} reviewed "
+            "workload(s) cannot be evaluated, and nothing was written -- "
+            + "; ".join(shown)
+            + (f"; and {len(rows) - len(shown)} more" if len(rows) > len(shown) else "")
+            + ". Review fewer workloads with -n, name the CNI with --cni, or add what is missing to -f"
+        )
+    # Rendered, read back and checked before a byte of anything is written.
+    text = observed.render_policies(doc) if target is not None and doc["summary"]["proposed"] else None
+    doc["written"] = str(target) if text is not None else None
+    if a.format == "sarif":
+        from kube_noob.containment import export
+
+        page = json_document(export.sarif_observed(doc, files=list(a.file)), indent=2) + "\n"
+    if text is not None and target is not None:
+        target.write_text(text, encoding="utf-8")
+    if a.format == "sarif":
+        _write_document(page)
+    elif a.format in {"json", "yaml"}:
+        _emit(doc, fmt)
+    else:
+        for line in observed.render_text(doc, doc["written"]):
+            _tprint(line)
+    return int(doc["exitCode"])
+
+
 def _is_an_input(target: Path, inputs: list[str]) -> bool:
     """Whether writing ``target`` would overwrite one of the inputs, however either is spelt: a relative or absolute
     path, a symlink, or a file inside a directory given with -f (G505 rt16 F3)."""
@@ -6162,6 +6295,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_contain(a, fmt)
     if a.posture_cmd == "tripwires":
         return _posture_tripwires(a, fmt)
+    if a.posture_cmd == "netpol":
+        return _posture_netpol(a, fmt)
     if a.posture_cmd == "controls":
         from kube_noob import controls
 
