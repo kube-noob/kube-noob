@@ -757,6 +757,32 @@ def _runtime_controls() -> list[Control]:
             evidence=("--evidence",),
         ),
         Control(
+            "RUN-RECEIPT",
+            "runtime-evidence",
+            "A containment receipt, held to what is deployed",
+            "Is what is deployed still what the containment review read, with no verdict worse than it recorded?",
+            ("supply-chain", "runtime"),
+            ("spec", "cluster-export", "runtime-evidence"),
+            (
+                "posture contain --receipt FILE binds the manifests (as read, and each object's content without what "
+                "the API server writes), the profile and the assumptions it accepts, each evidence file's path and "
+                "SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and "
+                "objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give "
+                "the same bytes",
+                "posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, "
+                "appeared or went (named, with whether its verdict got worse), a status field a reader reads (a "
+                "Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that "
+                "accepts more or names another CNI fails it (exit 1)",
+                "evidence the review read and this run did not: a bound file missing, changed or not read, a dropped "
+                "evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5)",
+                "a better verdict is listed and proves nothing: the exit code is the worse of the two readings",
+                "a receipt that cannot be read, of another schema, version or command, edited outside its digest, "
+                "inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4)",
+            ),
+            "kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json",
+            (),
+        ),
+        Control(
             "RUN-TRIPWIRE",
             "runtime-evidence",
             "Tripwires for the operator's own Falco",

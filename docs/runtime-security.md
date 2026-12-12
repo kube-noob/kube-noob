@@ -218,6 +218,67 @@ with its kind and SHA-256, and the kinds not supplied.
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --evidence evidence/ --evidence-ignore SHA256SUMS
 ```
 
+## A containment receipt, and the CI step that checks it
+
+Change control asks whether a workload's containment was reviewed, fixed and re-read, and whether what is deployed
+is still what was reviewed. `--receipt FILE` writes a `kube-noob.receipt/1` document (the format `audit --receipt`
+writes, with `command: posture contain`) that binds the manifests -- their digest as read, each object's content
+without what the API server writes, and apart from it every status field a reader reads (a Pod's image digests,
+addresses, phase and UID, a Node's addresses, a controller's replica counts); a Secret's key names are bound and its
+values never are -- the profile and the assumptions and CNI it names, every evidence file's path and SHA-256 and the
+flags that named it, `--collected-at`, the canary's nonce and what it witnessed, the `kube-noob collect` marker, the
+report's digest, and every workload's verdict with each objective's state. With `--fix`, the reviewed manifests are
+the fixed ones: the receipt holds their digests, their verdict read with the same profile and evidence, and the
+remediation section's counts. There is no clock and no absolute path in it, so the same review writes the same bytes
+in any checkout. It prints its `payloadDigest`.
+
+`--verify-receipt FILE` re-runs the assessment on the manifests given and holds it to the receipt. It exits 1 when an
+object's content is not the reviewed one (each workload whose object changed, appeared or went is named, with whether
+its verdict got worse; other objects are listed apart), when a status field a reader reads moved, when any workload or
+the bundle reads worse than the receipt records, or when the profile accepts an assumption or a boundary entry the
+receipt's did not or names another CNI. It exits 5 when the evidence is not the evidence reviewed: a bound file
+missing, changed, or not read by this run; an evidence flag the review gave and this run does not; an
+`--evidence-ignore` pattern the review did not have; another `--collected-at`, `--canary` or collection. Otherwise it
+exits with the worse of this run's verdict and the receipt's: a verdict that got better is listed and proves nothing,
+because evidence can only take a verdict away. A receipt that cannot be read, is of another schema, version or command,
+whose payload does not match its digest, whose integrity or envelope block is not the one kube-noob writes, or that is
+not consistent with itself is refused with exit 4 before anything is assessed. Bytes that differ while nothing bound
+does (a status field no reader reads, a comment, a Secret's value) are a note, not a failure. With a receipt checked,
+`exitCode` in `--format json` and `yaml` is the command's and the assessment's own is `assessmentExitCode`; the text
+view's first line and the page's headline are the receipt's outcome.
+
+What this does and does not give you:
+
+- **A green gate needs a review that was green.** The exit code is never better than the receipt's verdict, so a
+  receipt of an undetermined review fails every run; review until the verdict is the one you will sign, then write
+  the receipt.
+- **The gate passes only on the review's evidence.** Evidence is bound by its SHA-256, so a refreshed audit log or
+  sensor export always fails `evidence-changed`. The gate answers "is what is deployed what was reviewed, on the
+  evidence reviewed"; new evidence is a new review and a new receipt.
+- **Nothing binds the receipt to a commit,** or to a file not given with `-f`. Keep it in the repository beside what it
+  reviewed, so a change to either is a reviewed change.
+- **Write and verify in separate jobs.** Verifying in the job that wrote the receipt always matches.
+- **Pin the digest.** The receipt is SHA-256 and unsigned: integrity is a checksum, not a signature, and anybody who
+  edits a receipt can recompute its digest. `--expect-digest SHA256` refuses (exit 4) a receipt whose digest is not
+  the one you kept outside it, in a CI variable or a reviewed commit message; that is what stops a recomputed forgery.
+
+`kube-noob receipt verify` asks a different question (are these the same inputs and the same verdict) and answers
+"cannot be checked" for a containment receipt, naming `--verify-receipt`. The MCP tool `containment_assess` does not
+write or check a receipt: the receipt binds files by path, and the tool is handed text.
+
+The gate the GitHub Action, the Tekton Task and the GitLab template run is `kube-noob gate`, whose report and outputs
+are not a containment report, so the receipt check is its own CI step rather than an input to the Action:
+
+```bash
+kube-noob posture contain -f deployed/ --profile profile.yaml --evidence evidence/ --collected-at 2026-12-10T10:00:00Z --receipt containment-receipt.json
+kube-noob posture contain -f deployed/ --profile profile.yaml --evidence evidence/ --collected-at 2026-12-10T10:00:00Z --verify-receipt containment-receipt.json --expect-digest 3d6bd4c30bb2184c9517d2d44b0ec2ab84a8f690db4a503239c340b35c7d12e7
+```
+
+The first line is run once, at review, and its receipt committed with the digest it printed kept outside the file;
+the second is the CI step, in another job, and its exit code is the gate. Keep the receipt outside `deployed/` and
+`evidence/`: a run refuses to write it inside a directory it reads, and refuses to replace a file that is not a
+containment receipt.
+
 ## The controls catalogue
 
 `kube-noob posture controls` prints every control as a table; `--format json` prints the catalogue (schema
@@ -231,7 +292,7 @@ kube-noob posture controls --format json
 
 <!-- controls:begin (generated by scripts/controls_doc.py from the controls catalogue; do not edit) -->
 
-30 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
+31 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
 
 #### Image (build audit)
 
@@ -320,6 +381,7 @@ What each one checks:
 | RUN-CLOUD | Did a reviewed workload's account exchange its token for a cloud role? | cloud-role-abuse | runtime-evidence | [T1078.004](https://attack.mitre.org/techniques/T1078/004/) | `kube-noob posture contain -f k8s/ --cloud-events cloudtrail.json --cloud-cluster prod` |
 | RUN-SEQUENCE | Did one pod's identity enter, look around, take its token elsewhere, escalate and reach a cloud role? | runtime, lateral-movement, privilege-escalation, credential-theft, cloud-role-abuse | runtime-evidence | [T1609](https://attack.mitre.org/techniques/T1609/), [T1550.001](https://attack.mitre.org/techniques/T1550/001/), [T1098.006](https://attack.mitre.org/techniques/T1098/006/) | `kube-noob posture contain -f k8s/ --audit-log audit.log --sensor-events falco.json` |
 | RUN-EVIDENCE | Was every file in the evidence read by the reader that reads it? | runtime | runtime-evidence | - | `kube-noob posture contain -f k8s/ --evidence collected/` |
+| RUN-RECEIPT | Is what is deployed still what the containment review read, with no verdict worse than it recorded? | supply-chain, runtime | spec, cluster-export, runtime-evidence | - | `kube-noob posture contain -f deployed/ --profile profile.yaml --verify-receipt containment-receipt.json` |
 | RUN-TRIPWIRE | Would an accepted assumption be seen when it breaks? | runtime, escape-to-node, credential-theft, lateral-movement | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture tripwires -f k8s/ --profile profile.yaml` |
 
 What each one checks:
@@ -331,6 +393,7 @@ What each one checks:
 - **RUN-CLOUD** Cloud role exchanges in CloudTrail: AssumeRoleWithWebIdentity by a ServiceAccount (system:serviceaccount:NAMESPACE:NAME; IRSA, ROSA with STS); AssumeRole by pods.eks.amazonaws.com with the account in its session tags (EKS Pod Identity); attributed only to a cluster --cloud-cluster names; an exchange that names no account: undetermined. (evidence that can take it away: `--cloud-events`)
 - **RUN-SEQUENCE** Steps that look like one intrusion: per pod identity, in time: entered (a command run in it, a sensor alert), recon (asking what it may do, a burst of refusals), its token used elsewhere, an escalation (RBAC, a token minted, a pod created in any namespace, another pod entered), a cloud role taken; steps are joined only by the pod's UID, or its name and account, never by time alone; a step two pods could have made is listed as unlinked; two or more kinds of step on one pod are one sequence, and its workload is undetermined. (evidence that can take it away: `--audit-log`, `--sensor-events`, `--cloud-events`)
 - **RUN-EVIDENCE** A directory of evidence: each file goes to the one reader that reads its first lines, whatever its name; gzip'd files are read whole, every member; a file no reader reads, an empty one, a link not followed or a file that changed while it was read: undetermined, named; each file's kind, size and SHA-256 in the report, and the kinds not supplied. (evidence that can take it away: `--evidence`)
+- **RUN-RECEIPT** A containment receipt, held to what is deployed: posture contain --receipt FILE binds the manifests (as read, and each object's content without what the API server writes), the profile and the assumptions it accepts, each evidence file's path and SHA-256, the canary, the collect marker, the report's digest and every workload's verdict and objectives; after --fix, the fixed manifests and their verdict; no clock, so the same inputs give the same bytes; posture contain --verify-receipt FILE re-runs the assessment: a workload whose object changed, appeared or went (named, with whether its verdict got worse), a status field a reader reads (a Pod's image digests, addresses, phase, UID), a verdict worse than the receipt's, a profile that accepts more or names another CNI fails it (exit 1); evidence the review read and this run did not: a bound file missing, changed or not read, a dropped evidence flag, a new ignore pattern, another --collected-at, --canary or collection (exit 5); a better verdict is listed and proves nothing: the exit code is the worse of the two readings; a receipt that cannot be read, of another schema, version or command, edited outside its digest, inconsistent with itself, or whose digest is not the one --expect-digest pins is refused (exit 4).
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing. (evidence that can take it away: `--sensor-events`)
 
 #### Assumptions a containment profile can accept
