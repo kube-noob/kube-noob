@@ -195,7 +195,9 @@ def _objects_in(node: yaml.Node) -> int:
 def load_documents(text: str) -> list[Document]:
     """Parse one or more YAML documents. Empty documents are skipped. ``List`` kinds are flattened."""
     # Read from `limits` at the call, not from the constant above, so the two cannot drift apart.
-    if len(text) * 4 > limits.MAX_LOCAL_BYTES and (size := limits.utf8_len(text)) > limits.MAX_LOCAL_BYTES:
+    # The run's own byte budget when it set one (`posture contain`, G528), else the cap every command shares.
+    cap = limits.local_bytes()
+    if len(text) * 4 > cap and (size := limits.utf8_len(text)) > cap:
         raise limits.too_large_local(size)
     try:
         # Inside the try, because the Reader validates the whole string here: a control character (ESC, NUL)

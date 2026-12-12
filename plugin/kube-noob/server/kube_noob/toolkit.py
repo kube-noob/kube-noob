@@ -2185,7 +2185,9 @@ class Toolkit:
         if log is not None and p.audit_policy:
             from kube_noob.containment import auditpolicy
 
-            log.blind = auditpolicy.blind(auditpolicy.load(p.audit_policy))
+            policy = auditpolicy.load(p.audit_policy)
+            log.blind = auditpolicy.blind(policy)
+            log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
         sensed = None
         if p.sensor_events is not None:
             from kube_noob.containment import sensors
