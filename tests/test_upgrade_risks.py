@@ -1,7 +1,7 @@
 """OpenShift update risks from the public update graph, evaluated offline (backlog UPG1).
 
 Real risks used below, all from https://github.com/openshift/cincinnati-graph-data at commit
-7572174a551561c30e07e9b5ca6f156ef5cd513c (2026-10-29), files under ``blocked-edges/``:
+df2b740296c98c7ad47b4fb350795d5efa3af444 (2026-12-11), files under ``blocked-edges/``:
 
 - 4.21.4-EtcdStorageVersion3Migration.yaml (``type: Always``, ``from: 4[.]20[.]([0-9]|1[0-4])[+].*``)
 - 4.20.12-HyperShiftRedundantRouter.yaml (PromQL on cluster_installer invoker="hypershift",
@@ -18,9 +18,12 @@ Real risks used below, all from https://github.com/openshift/cincinnati-graph-da
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import random
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +43,7 @@ from tests import bounds
 HONEST_BOMB = 0.001
 
 DATA = Path(ur.__file__).parent / "data" / "upgrade_risks"
-COMMIT = "7572174a551561c30e07e9b5ca6f156ef5cd513c"
+COMMIT = "df2b740296c98c7ad47b4fb350795d5efa3af444"
 BLOB = f"https://github.com/openshift/cincinnati-graph-data/blob/{COMMIT}/blocked-edges/"
 
 
@@ -75,7 +78,7 @@ def test_vendored_index_is_dated_pinned_cited_and_fits_the_plugin_limits() -> No
     assert len(idx.records) == kept > 300
     k = idx.knowledge()
     assert k["upgradeRisksAsOf"] == json.loads(files[0].read_text())["retrievedAt"]
-    assert k["commit"] == COMMIT and k["minTarget"] == "4.18" and k["newestTarget"] == "4.22.17"
+    assert k["commit"] == COMMIT and k["minTarget"] == "4.18" and k["newestTarget"] == "5.0.1"
 
 
 def test_every_vendored_from_pattern_compiles_and_agrees_with_search_semantics() -> None:
@@ -165,7 +168,12 @@ def test_fixed_in_and_the_not_hosted_control_planes_shape() -> None:
     assert sorted(risks) == ["EtcdStorageVersion3Migration", "ShortNameImageReferences", "SigstoreSignatureMirroring"]
     assert risks["SigstoreSignatureMirroring"]["fixedIn"] == "4.21.1"
     assert risks["SigstoreSignatureMirroring"]["verdict"] == "cannot evaluate offline"
-    ovs = ur.risks("4.21.3", "4.22.17")["risks"]
+    edge = ur.risks("4.21.3", "4.22.17")["risks"]
+    # df2b740296c9 added VSphereConfigCloudControllerCrash (no fixedIn) to the same target: both are listed.
+    names = sorted(r["name"] for r in edge)
+    assert names == ["MultiArchPayloadMissingOpenVSwitch", "VSphereConfigCloudControllerCrash"]
+    assert "fixedIn" not in _by_name({"risks": edge})["VSphereConfigCloudControllerCrash"]
+    ovs = [r for r in edge if r["name"] == "MultiArchPayloadMissingOpenVSwitch"]
     assert [(r["name"], r["verdict"], r["fixedIn"]) for r in ovs] == [
         ("MultiArchPayloadMissingOpenVSwitch", "check", "4.22.18")
     ]
@@ -200,7 +208,7 @@ def test_non_matching_edges_and_targets_outside_the_snapshot() -> None:
     assert "No risk is declared" in quiet["note"] and COMMIT[:12] in quiet["note"]
     old = ur.risks("4.16.1", "4.17.2")
     assert old["risks"] == [] and old["covered"] is False and "4.18 and later" in old["note"]
-    new = ur.risks("4.22.17", "4.23.1")
+    new = ur.risks("5.0.1", "5.1.1")
     assert new["risks"] == [] and new["covered"] is False and "newer than" in new["note"]
     for out in (quiet, old, new):
         assert "channel" in out["channelNote"]
@@ -445,3 +453,66 @@ def test_mcp_result_carries_the_knowledge_date(tmp_path: Path) -> None:
     payload = data.get("result", data)
     assert payload["knowledgeAsOf"].startswith("knowledge as of ") and "update risks as of" in payload["knowledgeAsOf"]
     assert [r["name"] for r in payload["risks"]] == ["EtcdStorageVersion3Migration"]
+
+
+# ---------------------------------------------------------------- the refresh says what it lost (G527)
+
+
+def _vendor_script() -> Any:
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("kn_vendor_upgrade_risks", root / "scripts/vendor_upgrade_risks.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["kn_vendor_upgrade_risks"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _graph(repo: Path, targets: list[str]) -> None:
+    edges = repo / "blocked-edges"
+    edges.mkdir(parents=True, exist_ok=True)
+    for f in edges.glob("*.yaml"):
+        f.unlink()
+    (repo / "version").write_text("1.1.0\n")
+    for t in targets:
+        (edges / f"{t}-Risk.yaml").write_text(
+            f"to: {t}\nfrom: 4[.]20[.].*\nname: Risk\nmatchingRules:\n- type: Always\n"
+        )
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t"]
+    if not (repo / ".git").exists():
+        subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+
+
+def test_a_refresh_reports_a_risk_the_new_commit_no_longer_holds_and_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The shards are rewritten whole: a blocked edge deleted upstream vanished without a word, and the update read as
+    one with no declared risk. It is listed with the commit it was last seen at, and the run fails."""
+    mod = _vendor_script()
+    repo, out = tmp_path / "graph", tmp_path / "ur"
+    monkeypatch.setattr(mod, "OUT", out)
+    monkeypatch.setattr(mod, "check", lambda: 0)
+
+    def run(*flags: str) -> int:
+        monkeypatch.setattr(sys, "argv", ["vendor_upgrade_risks.py", "--repo", str(repo), *flags])
+        return int(mod.main())
+
+    _graph(repo, ["4.21.1", "4.21.2"])
+    assert run() == 0
+    first = mod._git(repo, "rev-parse", "HEAD")
+    assert run() == 0  # negative control: the same commit twice loses nothing
+    text = capsys.readouterr().out
+    assert "4.21: 0 new, 0 changed, 2 unchanged, 0 absent" in text and "ABSENT" not in text
+    _graph(repo, ["4.21.1"])
+    assert run() == 1
+    text = capsys.readouterr().out
+    assert "4.21: 0 new, 0 changed, 1 unchanged, 1 absent" in text
+    assert f"ABSENT blocked-edges/4.21.2-Risk.yaml (target 4.21.2): listed at {first}" in text
+    _graph(repo, ["4.21.1", "4.21.2"])
+    run()
+    _graph(repo, ["4.21.1"])
+    capsys.readouterr()
+    assert run("--accept-absent") == 0
+    assert "ABSENT blocked-edges/4.21.2-Risk.yaml" in capsys.readouterr().out
