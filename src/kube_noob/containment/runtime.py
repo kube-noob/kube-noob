@@ -72,6 +72,11 @@ RHYTHM_CEILING = 15.0
 GAP_SECONDS = int(GAP_FACTOR * RHYTHM_CEILING)
 #: Fewer timestamps than this say nothing about a file's rhythm: a silence in them is not told from a quiet cluster
 #: or a filtered export, so it is reported as not proven, never as a hole and never as none.
+#: How many DIFFERENT instants a file needs before a rhythm is read from it (rt37 H3: 120 lines at three instants
+#: had a median interval of zero and "no hole"). Every node's kubelet renews its Lease every 10 s, so the smallest
+#: cluster's log holds 100 different instants in under 17 minutes; a file with fewer is a clip, a fixture or a
+#: filtered export, and its silences mean nothing. Counted as instants, never lines: one request is two or three
+#: lines at one time (RequestReceived, ResponseStarted, ResponseComplete), and a burst is many.
 GAP_MIN_EVENTS = 100
 #: Holes named one by one in the reasons; the section lists up to MAX_LISTED.
 GAP_REASONS = 3
@@ -86,7 +91,11 @@ class Span:
     times: array[float] = field(default_factory=lambda: array("d"))
     #: Events with no time, or one that is not RFC 3339 with a zone: they are in no window and fill no silence.
     undated: int = 0
+    #: Lines of the file that are not blank: none at all is an empty file, which is not a quiet one (rt37 L3).
+    lines: int = 0
     _ordered: list[float] | None = field(default=None, repr=False)
+    _instants: list[float] | None = field(default=None, repr=False)
+    _counted: int = field(default=-1, repr=False)
 
     @property
     def ordered(self) -> list[float]:
@@ -99,11 +108,20 @@ class Span:
         return (self.ordered[0], self.ordered[-1]) if len(self.times) else None
 
     @property
+    def instants(self) -> list[float]:
+        """The different times its events carry, in order: what a rhythm is read from (rt37 H3)."""
+        if self._instants is None or self._counted != len(self.times):
+            self._instants, self._counted = sorted(set(self.times)), len(self.times)
+        return self._instants
+
+    @property
     def median(self) -> float | None:
-        """The median interval between its events; None with fewer than ``GAP_MIN_EVENTS``."""
-        if len(self.times) < GAP_MIN_EVENTS:
+        """The median interval between the different instants of its events; None with fewer than
+        ``GAP_MIN_EVENTS`` of them. Never zero: lines that share a time are one instant."""
+        found = self.instants
+        if len(found) < GAP_MIN_EVENTS:
             return None
-        return statistics.median(b - a for a, b in itertools.pairwise(self.ordered))
+        return statistics.median(b - a for a, b in itertools.pairwise(found))
 
     @property
     def rhythm(self) -> float | None:
@@ -401,6 +419,14 @@ class Log:
             out.append("the log begins after the input was collected, so what happened between is not in it")
         if not self.total:
             out.append("no audit event was read, so the log says nothing about what happened")
+        else:
+            # rt37 L3: an empty file beside a full one was read as if it had not been given.
+            for sp in self.spans:
+                if not sp.lines:
+                    out.append(
+                        f"{'the log file ' + sp.name if sp.name else 'a file of the log'} is empty: an empty file is "
+                        "not a log in which nothing happened"
+                    )
         if self.unread:
             out.append(f"{self.unread} line(s) of the log could not be read as audit events")
         if self.since is not None and self.last is not None and self.last < self.since:
@@ -681,6 +707,7 @@ def read(
         digest.update(text.encode("utf-8", "replace") + b"\n")
         if not text:
             continue
+        log.spans[-1].lines += 1
         # `oc adm node-logs` writes the node's name before each event.
         start = text.find("{")
         try:

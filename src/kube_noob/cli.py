@@ -3174,6 +3174,14 @@ def build_parser() -> argparse.ArgumentParser:
         "the log to show, and the policy leaves unwritten for anybody, makes the report undetermined",
     )
     pct.add_argument(
+        "--accept-unproven",
+        action="store_true",
+        help="for an exploratory run: when evidence an objective was passed on is unproven (a log too sparse to "
+        "have a hole found in it, a Falco host with fewer than two metrics snapshots), also say what the report "
+        "would read if that evidence were trusted. The verdict and the exit code are unchanged: never better than "
+        "undetermined, never exit 0",
+    )
+    pct.add_argument(
         "--evidence",
         action="append",
         default=[],
@@ -3232,7 +3240,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TIME",
         help="when the manifests were collected (2026-12-08T10:00:00Z): a change to an object before it is already in "
         "them; a command run in a pod, a call to a kubelet and a minted token count whenever they happened, as no "
-        "manifest shows them. Without it every event counts. With --canary, a canary from before it does not count",
+        "manifest shows them. Without it every event counts. With --canary, a canary from before it does not count. "
+        "With --sensor-events, Falco's metrics snapshots must span it to show that nothing was dropped since",
     )
     pct.add_argument(
         "--canary",
@@ -6141,10 +6150,10 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
             [*(["--audit-policy " + a.audit_policy] if a.audit_policy else []), *(f.shown for f in ev_policy)]
         )
         raise ConfigError(f"more than one audit policy ({names}): name the one that wrote the log, and remove the rest")
-    if a.collected_at and not (a.audit_log or ev_audit or a.canary or a.oscal):
+    if a.collected_at and not (a.audit_log or ev_audit or a.sensor_events or ev_sensor or a.canary or a.oscal):
         raise ConfigError(
-            "--collected-at says when the manifests were collected, for --audit-log or --canary to count from, or "
-            "for --oscal to date its document by"
+            "--collected-at says when the manifests were collected, for --audit-log, --sensor-events or --canary to "
+            "count from, or for --oscal to date its document by"
         )
     # Parsed here, before anything is read: a time --oscal dates its document by is refused as a usage error.
     collected_when = runtime.parse_time(a.collected_at) if a.collected_at else None
@@ -6192,15 +6201,30 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
             if not Path(f).is_file():
                 raise ConfigError(f"--sensor-events names one file of sensor events: {f}")
         with contextlib.ExitStack() as files:
+            empty: list[str] = []
+
+            def lines_of(name: str, lines: Iterable[str]) -> Iterable[str]:
+                """The file's lines; its name is kept when none of them holds anything (rt37 M2)."""
+                any_line = False
+                for line in lines:
+                    any_line = any_line or bool(line.strip())
+                    yield line
+                if not any_line:
+                    empty.append(name)
+
             streams: list[Iterable[str]] = [
-                limits.timed_lines(
-                    files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")),
-                    f"reading the sensor events {f}",
+                lines_of(
+                    f,
+                    limits.timed_lines(
+                        files.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")),
+                        f"reading the sensor events {f}",
+                    ),
                 )
                 for f in a.sensor_events
             ]
-            streams += [evidence.lines(f, "utf-8-sig") for f in ev_sensor]
+            streams += [lines_of(f.shown, evidence.lines(f, "utf-8-sig")) for f in ev_sensor]
             sensed = sensors.read(itertools.chain.from_iterable(streams))
+            sensed.empty = empty
     images = []
     if a.image_layout:
         if sensed is None:
@@ -6268,12 +6292,15 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
         if ev
         else None,
         "canary": a.canary,
-        "collected_at": a.collected_at if a.canary else None,
+        # Without a canary too: Falco's metrics snapshots have to span it to prove anything since (rt37 M3).
+        "collected_at": a.collected_at,
         # The exports name each path that holds and the runtime control whose evidence wrote an edge (G518), and
         # --since compares every proven path, not the report's capped lists (G523).
         "keep_edges": exported or previous is not None,
         # The paths --since compares, which the in-pod and RBAC readers may read closed by name (G526).
         "close": since_module.compared(previous) if previous is not None else None,
+        # Said beside the verdict, never as it: the exit code is the verdict's (G531).
+        "accept_unproven": a.accept_unproven,
     }
     fixed_read: tuple[str, dict[str, Any]] | None = None
     fixed = ""
@@ -6506,6 +6533,8 @@ def _contain_receipt_settings(a: argparse.Namespace) -> dict[str, Any]:
         "canary": a.canary,
         "fix": a.fix,
         "fixPlatform": a.fix_platform,
+        # Recorded with the other flags, and compared by nothing: it changes no verdict and no exit code (G531).
+        "acceptUnproven": bool(getattr(a, "accept_unproven", False)),
     }
 
 

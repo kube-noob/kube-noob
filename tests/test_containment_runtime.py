@@ -19,6 +19,7 @@ import yaml
 
 from kube_noob.containment import assess, profile, runtime
 from kube_noob.errors import KubeNoobError
+from tests.containment_as_read import as_read
 from tests.test_containment_sideways import ALL, BASE, NS, _dep, _grant
 
 Doc = dict[str, Any]
@@ -59,7 +60,7 @@ def _run(events: list[Doc] | str, docs: list[Doc] | None = None, since: str | No
     text = events if isinstance(events, str) else "\n".join(json.dumps(e) for e in [OPENING, *events])
     log = runtime.read(text.splitlines(), since=since)
     given = copy.deepcopy(docs if docs is not None else [_dep(), *BASE])
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, log=log)
+    return as_read(given, profile.Profile(ALL), input_digest="d" * 64, log=log)
 
 
 def _web(report: Doc) -> Doc:
@@ -508,8 +509,13 @@ def test_the_command_reads_the_log_and_exits_with_the_verdict(
     from kube_noob.cli import main
 
     argv = _files(tmp_path, json.dumps(OPENING) + "\n" + json.dumps(QUIET) + "\n")
-    assert main([*argv, "--collected-at", T0]) == 0
-    assert "audit log: 2 event(s)" in capsys.readouterr().out
+    # G531 inverted this from exit 0: two events are too few to tell a silence from a quiet cluster, and no audit
+    # policy says what was written at all, so the log is unproven and every objective read contained on what it did
+    # not show. The log that does exit 0 is in tests/test_containment_unproven_evidence.py.
+    assert main([*argv, "--collected-at", T0]) == 5
+    out = capsys.readouterr().out
+    assert "audit log: 2 event(s)" in out and "workloads: 1 contained" in out
+    assert "UNDETERMINED: audit-log is unproven and RC-1, RC-2, RC-3, RC-4, RC-5 read contained" in out
     deleted = _event("delete", "networkpolicies", "deny", "networking.k8s.io")
     argv = _files(tmp_path, json.dumps(OPENING) + "\n" + json.dumps(deleted) + "\n")
     assert main([*argv, "--collected-at", T0]) == 5

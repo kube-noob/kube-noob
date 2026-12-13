@@ -558,7 +558,10 @@ def test_a_path_only_evidence_showed_is_unknown_when_the_evidence_is_not_there_n
     s = report["since"]
     assert s["pathsClosed"] == [] and [p["objective"] for p in s["pathsUnknown"]] == ["RC-4"]
     why = s["pathsUnknown"][0]["why"]
-    assert ("sensor-events" in why) if now_given == "dropped" else ("nothing read now says" in why)
+    # An empty file is a reason of its own since rt37 M2, and that is why the path is unknown; it read "nothing read
+    # now says the path is absent" while an empty file passed for a quiet sensor. Unknown either way, never closed.
+    said = "sensor-events" if now_given == "dropped" else "this run could not read everything it was given"
+    assert said in why and ("holds no record" in why) is (now_given == "empty")
     assert (s["summary"]["closed"], s["summary"]["checked"]) == (0, False)
 
 

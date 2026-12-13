@@ -74,8 +74,11 @@ def test_the_negative_control_a_dense_log_with_no_hole_is_contained_and_says_wha
     assert any("its longest is 2 s, 1.0 times its median interval of 2 s" in p for p in src["proven"])
     assert src["silenceThresholdSeconds"] == 40.0 and src["files"][0]["longestSilenceSeconds"] == 2.0
     assert any("audit policy writes every request" in p for p in src["proven"])
-    # Never complete: the backend's own drops are in no log.
-    assert src["state"] == "unproven" and any("audit backend dropped nothing" in n for n in src["notProven"])
+    # Never complete: the backend's own drops are in no log. G531 changed the word and not the meaning: every check
+    # a file could pass did pass, which is "no gap found"; `unproven` now means one did not, and takes the verdict
+    # away. What no audit log can show is still listed, under notProven and by itself under neverShown.
+    assert src["state"] == "no gap found" and any("audit backend dropped nothing" in n for n in src["notProven"])
+    assert any("audit backend dropped nothing" in n for n in src["neverShown"])
 
 
 def test_an_hour_missing_from_a_dense_log_is_a_hole_not_a_quiet_hour() -> None:
@@ -112,7 +115,12 @@ def test_a_log_too_short_to_have_a_rhythm_is_not_proven_and_not_a_hole() -> None
     hours = (9, 11, 13)
     events = [_event("get", "configmaps", "x", at=f"2026-12-08T{h:02d}:00:00Z") | {"auditID": str(h)} for h in hours]
     report = _audit(events)
-    assert report["verdict"] == "contained"
+    # G531 inverted this from `contained`: not a hole -- the log's own reasons stay empty and no workload loses its
+    # verdict -- and not a pass either. Three events cannot show that a fourth is not missing, and every objective
+    # read contained beside them, so the report is undetermined and says it is this log that could not be proven.
+    assert report["verdict"] == "undetermined" and report["runtime"]["reasons"] == []
+    assert [w["verdict"] for w in report["workloads"]] == ["contained"]
+    assert report["evidenceCompleteness"]["undetermined"][0].startswith("audit-log is unproven")
     src = _source(report, "audit-log")
     assert src["silences"] == [] and not any("no silence" in p for p in src["proven"])
     assert any("3 dated event(s) are too few" in n for n in src["notProven"])
@@ -180,9 +188,13 @@ def test_events_with_no_time_are_counted_and_never_a_pass() -> None:
     assert src["undated"] == 1 and any("when 1 event(s) of the log were written" in n for n in src["notProven"])
 
 
-def _files(named: dict[str, list[Doc]], since: str | None = T0) -> Doc:
+def _files(named: dict[str, list[Doc]], since: str | None = T0, policy: Doc | None = None) -> Doc:
     files = [(name, [json.dumps(e) for e in events]) for name, events in named.items()]
     log = runtime.read(files=files, since=since)
+    if policy is not None:
+        parsed = auditpolicy.parse(policy)
+        log.blind = auditpolicy.blind(parsed)
+        log.policy_unread, log.policy_notes = auditpolicy.unread(parsed), auditpolicy.notes(parsed)
     return assess.assess_documents(copy.deepcopy([_dep(), *BASE]), profile.Profile(ALL), input_digest="d" * 64, log=log)
 
 
@@ -207,7 +219,9 @@ def test_one_api_servers_log_that_stops_is_not_hidden_by_anothers_that_goes_on()
 
 def test_the_negative_control_rotated_files_that_follow_one_another_are_one_whole_log() -> None:
     events = _dense(n=2000)
-    report = _files({"audit-1.log": events[:700], "audit-2.log": events[700:1400], "audit.log": events[1400:]})
+    # With the policy that wrote them since G531: without one the log is unproven, and that is not this control.
+    rotated = {"audit-1.log": events[:700], "audit-2.log": events[700:1400], "audit.log": events[1400:]}
+    report = _files(rotated, policy=POLICY)
     assert report["verdict"] == "contained" and report["runtime"]["reasons"] == []
     src = _source(report, "audit-log")
     assert src["apart"] == [] and src["uncovered"] == [] and len(src["files"]) == 3
@@ -305,10 +319,15 @@ def _pod(node: str, name: str = "web-5d8f-x7k2q") -> Doc:
     }
 
 
-def _sensed(events: list[Doc], docs: list[Doc] | None = None) -> Doc:
+#: When these reviews' input was collected: the moment of `_snapshot`'s time, so a pair of snapshots spans it. Falco
+#: proves nothing about the time since a collection its snapshots do not span (rt37 M3).
+SENSED_AT = "2026-12-08T11:00:00Z"
+
+
+def _sensed(events: list[Doc], docs: list[Doc] | None = None, since: str | None = SENSED_AT) -> Doc:
     read = sensors.read(json.dumps(e) for e in events)
     given = copy.deepcopy(docs if docs is not None else [_dep(), *BASE])
-    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read)
+    return assess.assess_documents(given, profile.Profile(ALL), input_digest="d" * 64, sensors=read, collected_at=since)
 
 
 def _snapshot(host: str = "n1", **fields: Any) -> Doc:
@@ -361,15 +380,17 @@ def test_the_negative_control_a_real_metrics_snapshot_that_counts_no_drop_is_a_h
     assert "falco on n1 counted no dropped syscall event and no alert dropped from its output queue between" in said
     assert "2026-12-08T11:00:00.000000000Z and 2026-12-08T12:00:00.000000000Z (2 metrics snapshots" in said
     # Never complete: what came before the first snapshot and after the last is in neither (rt36 M3).
-    assert src["state"] == "unproven" and any(
-        "before its first metrics snapshot, after its last" in n for n in src["notProven"]
+    # "no gap found" since G531, where it read "unproven": the one check Falco's file can pass, passed. What it can
+    # never show is still said, and is not a check that failed.
+    assert src["state"] == "no gap found" and any(
+        "before its first metrics snapshot, after its last" in n for n in src["neverShown"]
     )
 
 
 def test_one_snapshot_proves_nothing_about_a_span_of_time() -> None:
     """rt36 M3: one snapshot, at any time, read as proof that nothing was dropped."""
     src = _source(_sensed([_snapshot()]), "falco")
-    assert src["proven"] == [] and any("two are needed" in n for n in src["notProven"])
+    assert src["proven"] == [] and any("two at different times are needed" in n for n in src["notProven"])
     assert not any("no metrics snapshot and no canary" in n for n in src["notProven"])
 
 
@@ -399,8 +420,11 @@ def test_a_drop_rate_beside_counters_that_read_zero_is_a_loss() -> None:
 @pytest.mark.parametrize("zero", [0, 0.0, "0"])
 def test_the_negative_control_a_zero_output_queue_counter_is_zero_however_it_is_written(zero: Any) -> None:
     """rt36 L5: the float 0.0 read as a loss here, the false alarm the scap counters had."""
-    report = _sensed([_snapshot(**{"falco.outputs_queue_num_drops": zero})])
+    # Two snapshots since G531: one alone proves nothing about the time between two, and is exit 5 for that.
+    zeros = {"falco.outputs_queue_num_drops": zero}
+    report = _sensed([_snapshot(**zeros), _later(**zeros)])
     assert report["verdict"] == "contained" and report["sensors"]["lost"] == []
+    assert _source(report, "falco")["state"] == "no gap found"
 
 
 def test_the_drop_event_is_read_under_another_source_and_a_rule_that_borrows_its_name_is_an_alert() -> None:
@@ -463,7 +487,8 @@ def test_a_snapshot_that_counts_a_drop_or_a_dropped_alert_is_a_loss() -> None:
 
 
 def test_a_falco_file_with_no_drop_event_and_no_heartbeat_does_not_prove_there_were_no_drops() -> None:
-    """Changes no verdict -- none rested on the file -- and is never said as complete."""
+    """Never said as complete -- and since G531 not a pass either. This asserted `contained`, on the ground that no
+    verdict rested on the file; RC-1 did, for a workload whose only sensor could not show it had dropped nothing."""
     quiet = {
         "rule": "ops: shell audit",
         "priority": "Notice",
@@ -473,7 +498,8 @@ def test_a_falco_file_with_no_drop_event_and_no_heartbeat_does_not_prove_there_w
         "output_fields": {"k8s.ns.name": "shop", "k8s.pod.name": "web-5d8f-x7k2q"},
     }
     report = _sensed([quiet])
-    assert report["verdict"] == "contained"
+    assert report["verdict"] == "undetermined" and report["sensors"]["reasons"] == []
+    assert "falco is unproven and RC-1, RC-3, RC-4, RC-7" in report["evidenceCompleteness"]["undetermined"][0]
     src = _source(report, "falco")
     assert src["state"] == "unproven" and src["proven"] == []
     assert any(
@@ -552,7 +578,9 @@ def test_a_tetragon_file_can_never_show_that_the_ring_buffer_lost_nothing() -> N
     event = {"process_exec": {"process": {"binary": "/bin/ls"}}, "node_name": "n1", "time": "t"}
     report = _sensed([event])
     src = _source(report, "tetragon")
-    assert report["verdict"] == "contained" and src["state"] == "unproven"
+    # G531 inverted the verdict from `contained`: with no canary seen nothing about this file was proven, and RC-1
+    # read contained on what it did not show.
+    assert report["verdict"] == "undetermined" and src["state"] == "unproven"
     assert any("tetragon_observer_ringbuf_events_lost_total" in n for n in src["notProven"])
 
 
@@ -572,7 +600,11 @@ def test_the_state_is_never_complete() -> None:
         "no gap found",
     }
     report = _audit(_dense(), policy=POLICY)
-    assert report["evidenceCompleteness"]["state"] == "unproven"
+    # The best a source can be (G531: this read "unproven" while that word changed nothing; it now takes a verdict
+    # away, so the log every check passed for is "no gap found"). Still never complete: it says what it cannot show.
+    assert report["evidenceCompleteness"]["state"] == "no gap found"
+    assert all(s["neverShown"] for s in report["evidenceCompleteness"]["sources"])
+    assert "complete" not in {s["state"] for s in report["evidenceCompleteness"]["sources"]}
 
 
 def _cli(argv: list[str]) -> tuple[int, str, str]:
@@ -588,11 +620,13 @@ def files(tmp_path: Path) -> list[str]:
     manifests.write_text(yaml.safe_dump_all([_dep(), *BASE, _pod("n1")]), encoding="utf-8")
     events = tmp_path / "s.jsonl"
     exec_ = {"process_exec": {"process": {"binary": "/bin/ls"}}, "node_name": "n2", "time": "t"}
-    sensed = [_drop(), _snapshot("n2"), _later("n2"), exec_]
+    # n2's first snapshot is from before the input was collected (T0), so the two span it (rt37 M3).
+    sensed = [_drop(), _snapshot("n2") | {"time": "2026-12-08T09:59:00.000000000Z"}, _later("n2"), exec_]
     events.write_text("\n".join(json.dumps(e) for e in sensed) + "\n", encoding="utf-8")
     audit = tmp_path / "audit.log"
     audit.write_text("\n".join(json.dumps(e) for e in _dense(n=2200, skip=(200, 2000))) + "\n", encoding="utf-8")
-    return ["posture", "contain", "-f", str(manifests), "--sensor-events", str(events), "--audit-log", str(audit)]
+    given = ["posture", "contain", "-f", str(manifests), "--sensor-events", str(events), "--audit-log", str(audit)]
+    return [*given, "--collected-at", T0]
 
 
 LOST = "falco on n1 dropped 4,821 event(s)"
@@ -623,7 +657,7 @@ def test_the_html_page_carries_the_section_and_an_unreadable_one_is_not_a_pass(f
     assert code == 5 and "Is the evidence all of it?" in out
     assert LOST.replace(",", "&#44;") in out or LOST in out
     assert "Not proven either way" in out and RING in out and HOLE in out
-    report = _sensed([_snapshot()])
+    report = _sensed([_snapshot(), _later()])  # two snapshots: one is unproven, and not contained (G531)
     assert report["verdict"] == "contained"
     report["evidenceCompleteness"] = {"sources": "gone"}
     page = html.render_html(report)
@@ -640,8 +674,10 @@ def test_the_sarif_document_carries_the_lost_as_results_and_the_not_proven_as_no
     assert invocation["properties"]["evidenceCompleteness"]["state"] == "incomplete"
     notes = [n for n in invocation["toolExecutionNotifications"] if n["level"] == "note"]
     assert any(RING in n["message"]["text"] and n["properties"]["source"] == "tetragon" for n in notes)
-    # A note takes no verdict away and is never a result.
+    # A note takes no verdict away and is never a result: the result G531 adds for the unproven Tetragon names the
+    # check it failed (no canary on n2), never the line no file could have bettered (rt37 L1).
     assert not any(RING in g for g in gaps)
+    assert len([g for g in gaps if "(evidence completeness) tetragon is unproven" in g and "no canary" in g]) == 1
 
 
 def test_the_mcp_tool_reads_the_policy_as_the_command_line_does() -> None:
@@ -679,7 +715,7 @@ def test_the_command_line_reads_the_policy_the_same_way(tmp_path: Path) -> None:
     # (No profile is given, so the workload is undetermined either way: the reasons are what is compared.)
     _, out = given(POLICY | {"omitManagedFields": True})
     assert "carries a key" not in out and "omitManagedFields is set (the policy)" in out
-    assert "    proven: the audit policy writes every request" in out and "audit-log: unproven (0 lost" in out
+    assert "    proven: the audit policy writes every request" in out and "audit-log: no gap found (0 lost" in out
     code, out = given(POLICY | {"rules": [{"level": "Metadata", "userAgents": ["kubectl*"]}]})
     assert code == 5
     assert "audit log: the audit policy rule 0 carries a key this reader does not know (userAgents)" in out

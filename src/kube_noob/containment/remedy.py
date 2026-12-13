@@ -291,8 +291,11 @@ def lines(section: dict[str, Any] | None) -> list[str]:
     b, a = section["before"], section["after"]
     out = [
         "",
-        f"fix: the fixed manifests read {a['verdict']} (exit {a['exitCode']}), the given ones {b['verdict']} "
-        f"(exit {b['exitCode']}); {len(section['changes']) + section['changesWithheld']} change(s); {section['note']}",
+        # From the manifests alone on both sides: no audit log, sensor file or CloudTrail is read here, so "exit 0"
+        # on this line is not the report's exit code beside evidence that took the verdict away (rt37 L2).
+        f"fix: from the manifests alone, without the runtime evidence, the fixed manifests read {a['verdict']} "
+        f"(exit {a['exitCode']}), the given ones {b['verdict']} (exit {b['exitCode']}); "
+        f"{len(section['changes']) + section['changesWithheld']} change(s); {section['note']}",
     ]
     for w in section["workloads"][:20]:
         out.append(

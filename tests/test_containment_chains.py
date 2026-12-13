@@ -24,6 +24,7 @@ import pytest
 import yaml
 
 from kube_noob.containment import assess, chains, cloud, html, profile, runtime, sensors
+from tests.containment_as_read import as_read
 from tests.test_containment_cloudtrail import ISSUER, _irsa
 from tests.test_containment_sensors import _falco
 from tests.test_containment_sideways import ALL, NS
@@ -131,7 +132,7 @@ def _run(
     log = runtime.read(lines if lines is not None else _lines(events), since=T0)
     sensed = sensors.read(json.dumps(a) for a in alerts) if alerts is not None else None
     clouded = cloud.read(json.dumps({"Records": trail})) if trail is not None else None
-    return assess.assess_documents(
+    return as_read(
         copy.deepcopy(docs if docs is not None else _docs()),
         profile.Profile(ALL),
         input_digest="d" * 64,

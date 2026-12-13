@@ -29,7 +29,7 @@ from kube_noob import cli
 from kube_noob import receipt as rc
 from kube_noob.containment import profile
 from kube_noob.containment import receipt as contain_receipt
-from tests.test_containment_evidence import EXEC_LOG, NOTICE, POLICY, QUIET_LOG
+from tests.test_containment_evidence import EXEC_LOG, NOTICE, NOTICE_CHANGED, POLICY, QUIET_LOG
 from tests.test_containment_runtime import T0
 from tests.test_containment_sideways import BASE, _dep
 
@@ -231,7 +231,7 @@ def test_an_evidence_file_the_receipt_binds_missing_or_changed_cannot_be_checked
     if damage == "missing":
         sensor.rename(tmp_path / "moved.json")
     else:
-        sensor.write_text(NOTICE + NOTICE)
+        sensor.write_text(NOTICE_CHANGED)
     code, report = case.verify()
     check = report["receiptCheck"]
     expected = ["evidence-changed", "evidence-not-read"] if damage == "missing" else ["evidence-changed"]
@@ -396,7 +396,7 @@ def test_a_gate_that_fails_on_a_contained_verdict_says_so_first_in_every_rendere
     """rt23 H3: the verdict held, the evidence did not -- JSON, text and the page all lead with exit 5."""
     case = Case(tmp_path)
     case.write()
-    (case.evidence / "falco.json").write_text(NOTICE + NOTICE)
+    (case.evidence / "falco.json").write_text(NOTICE_CHANGED)
     verify = ["--verify-receipt", str(case.receipt)]
     code, report = case.verify()
     assert report["verdict"] == "contained"
@@ -505,9 +505,11 @@ def test_bound_evidence_this_run_did_not_read_is_not_evidence(tmp_path: Path) ->
     case = Case(tmp_path)
     case.write()
     (tmp_path / "other.log").write_text(QUIET_LOG)
-    code, out, err = _run(
-        _argv(case, "--audit-log", str(tmp_path / "other.log"), "--verify-receipt", str(case.receipt))
-    )
+    # G531: with the policy, so that the other log is as proven as the bound one and the only failure is the one
+    # this test is about (without it the log is unproven, and the verdict is worse as well).
+    (tmp_path / "policy.yaml").write_text(POLICY)
+    other = ["--audit-log", str(tmp_path / "other.log"), "--audit-policy", str(tmp_path / "policy.yaml")]
+    code, out, err = _run(_argv(case, *other, "--verify-receipt", str(case.receipt)))
     check = json.loads(out)["receiptCheck"]
     assert (code, check["failures"]) == (5, ["evidence-not-read"]), err
     not_read = {n["which"] for n in check["evidence"]["notRead"]}

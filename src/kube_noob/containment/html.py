@@ -824,7 +824,7 @@ def _cloud(clouded: object) -> tuple[str, bool]:
     )
 
 
-def _completeness(complete: object) -> tuple[str, bool]:
+def _completeness(complete: object, verdict: object = "undetermined") -> tuple[str, bool]:
     """Per source of runtime evidence: what it shows was lost, what was checked and passed, and what no record
     could show (G528). An unreadable section is said to be, and the page is then not a pass."""
     if complete is None:
@@ -857,6 +857,28 @@ def _completeness(complete: object) -> tuple[str, bool]:
             body += f"<h4>Not proven either way</h4><ul>{_list(src['notProven'], 600)}</ul>"
         more = _more(src.get("withheld"), " entries")
         body += f"<ul>{more}</ul>" if more else ""
+        if src.get("effect") == "caveat" and src.get("caveat"):
+            body += f"<p>A caveat: {_t(src.get('caveat'), 400)}.</p>"
+    # G531: an unproven source an objective was passed on, and what --accept-unproven adds beside the verdict.
+    unproven = complete.get("undetermined")
+    if unproven is not None and not isinstance(unproven, list):
+        ok = False
+        body += '<p class="unreadable">Part of this section is unreadable; read the JSON report.</p>'
+    elif unproven:
+        body += (
+            '<div class="blind"><h3>Unproven, and an objective was passed on it: the report is undetermined</h3>'
+            f"<ul>{_list(unproven, 900)}</ul></div>"
+        )
+    trusted = complete.get("ifUnprovenTrusted")
+    if trusted is not None and not isinstance(trusted, dict):
+        ok = False
+        body += '<p class="unreadable">Part of this section is unreadable; read the JSON report.</p>'
+    elif trusted:
+        body += (
+            f"<p><b>{_t(str(verdict).capitalize(), 30)} all the same.</b> Trusting the unproven evidence, the report "
+            "would read "
+            f"<b>{_t(trusted.get('wouldRead'), 30)}</b>: {_t(trusted.get('note'), 300)}.</p>"
+        )
     return f'{head}{body}<p class="caveat">{_t(complete.get("note"), 400)}.</p></section>', ok
 
 
@@ -1233,7 +1255,7 @@ def render_html(report: dict[str, Any]) -> str:
     sensed_ok = sensed_ok and ran_in_pods_ok
     cloud_html, cloud_ok = _cloud(report.get("cloud"))
     ev_html, ev_ok = _evidence(report.get("evidence"))
-    complete_html, complete_ok = _completeness(report.get("evidenceCompleteness"))
+    complete_html, complete_ok = _completeness(report.get("evidenceCompleteness"), report.get("verdict"))
     ran_ok = ran_ok and sensed_ok and cloud_ok and ev_ok and complete_ok
     verdict = report.get("verdict")
     stated = _state(verdict)
