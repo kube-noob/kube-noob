@@ -654,9 +654,14 @@ def judge(
     *,
     digest: str,
     arches: dict[str, str] | None = None,
+    detail: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
     """The edges each reviewed workload's process drift puts on it (objective -> edges), and the report's
-    `processes` section. ``arches``: node name -> architecture, from Nodes in the input."""
+    `processes` section. ``arches``: node name -> architecture, from Nodes in the input. ``detail``, when given, is
+    filled with what the section caps (G530): `resolved`, (workload, namespace/pod, container, binary) -> the file
+    that path is in the image the container ran, symbolic links followed, or "" when no complete image holds it;
+    `deciding`, workload -> every drift finding that decides; and `started`, (workload, namespace/pod, container) ->
+    when the container's own entrypoint was first exec'd there (the manifest's command, else the image's)."""
     from kube_noob import attack_paths as ap
     from kube_noob.containment import runtime
     from kube_noob.containment import sensors as sensor_module
@@ -775,9 +780,19 @@ def judge(
             row["parents"] |= r.parents
             row["moreParents"] = row["moreParents"] or r.parents_more
             row["from"].append(origin)
+            if detail is not None:
+                real = view.resolve(binary) if view is not None and view.complete and view.has_file(binary) else None
+                detail.setdefault("resolved", {})[(ref, f"{ns}/{pod}", cname, binary)] = f"/{real}" if real else ""
+                if r.first and _declared_by(binary, r, k) == "the entrypoint":
+                    detail.setdefault("started", {}).setdefault((ref, f"{ns}/{pod}", cname), []).append(r.first)
             row["drift"] |= {f.kind for f in rows}
     for (ref, pod, cname), ran in sorted(running.items()):
         findings.setdefault(ref, []).extend(_image_drift(site_of[ref], pod, cname, ran, by_digest))
+    if detail is not None:
+        detail["deciding"] = {
+            ref: sorted(f"{f.kind} in container {f.container}: {f.binary}: {f.what}" for f in rows if f.decides)
+            for ref, rows in findings.items()
+        }
     for ref, rows in sorted(findings.items()):
         firsts: dict[tuple[str, str, str], _Finding] = {}
         for f in sorted(rows, key=lambda f: (f.kind, f.container, f.binary, f.pod, f.what)):

@@ -961,12 +961,14 @@ _REQUIRED_ANNOTATIONS = (
 )
 
 
-def validate_policy(policy: dict[str, Any]) -> list[str]:
+def validate_policy(policy: dict[str, Any], *, verdict: bool = True) -> list[str]:
     """Every reason this policy is not one kube-noob may write: the vendored TracingPolicyNamespaced schema (pruned
     from Tetragon's CRD to the fields written here, unknown fields refused, since the API server would drop one
     without a word), and what the schema cannot say: the kind, a namespace, a non-empty podSelector, an explicit
     `syscall` on every hook, an Override Tetragon would accept, the options it needs, and a mode the annotations and
-    the option agree on."""
+    the option agree on. ``verdict=False`` is for a policy that is not generated from a verdict (the monitor-only
+    executable allowlist of `posture harden`, G530): it need not carry the verdict annotation, and one it does carry
+    is held to the same rule."""
     from jsonschema import Draft7Validator
 
     problems = [
@@ -986,7 +988,9 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     if not isinstance(annotations, dict) or any(not isinstance(v, str) for v in annotations.values()):
         problems.append("metadata.annotations is not a map of strings")  # an empty map is caught as lacking below
         annotations = {}
-    elif missing := sorted({ANNOTATION + k for k in _REQUIRED_ANNOTATIONS} - set(annotations)):
+    elif missing := sorted(
+        {ANNOTATION + k for k in _REQUIRED_ANNOTATIONS if verdict or k != "verdict"} - set(annotations)
+    ):
         problems.append(f"metadata.annotations lacks {', '.join(missing)}")
     if annotations.get(ANNOTATION + "verdict", "contained") != "contained":
         problems.append("a policy is generated only for a workload whose verdict is contained")

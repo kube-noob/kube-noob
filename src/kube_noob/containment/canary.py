@@ -268,12 +268,12 @@ def _capped(out: dict[str, Any], key: str, items: list[Any]) -> None:
     out[f"{key}Withheld"] = max(0, len(items) - MAX_LISTED)
 
 
-def witness(
-    log: SensorLog, named: list[tuple[str, Any]], merged: dict[str, Any], nonce: str, since: datetime
-) -> tuple[dict[str, Any], list[str], str]:
-    """The report's `sensors.canary`, the reasons it leaves the report undetermined, and the coverage line. A workload
-    on a node that showed no canary, while another node did, gets a path not followed on RC-1."""
-    placed = placement(named)
+def seen_on(
+    log: SensorLog, placed: Placement, nonce: str, since: datetime
+) -> tuple[set[tuple[str, str]], list[dict[str, str]], dict[str, int]]:
+    """The (node, runtime class) pairs canary ``nonce`` was seen on after ``since``, each sighting, and how many
+    canary events did not count and why. The one reading of a canary: the verdict (`witness`) and profile synthesis
+    (`containment.harden`, G530) both take a node as witnessed from here."""
     seen: list[dict[str, str]] = []
     skipped = {
         "otherNonce": 0,
@@ -303,6 +303,16 @@ def witness(
             key = (held[0], held[1])
             witnessed.add(key)
             seen.append({"node": shown(key), "pod": f"{c.ns}/{c.pod}", "at": c.at, "sensor": c.sensor})
+    return witnessed, seen, skipped
+
+
+def witness(
+    log: SensorLog, named: list[tuple[str, Any]], merged: dict[str, Any], nonce: str, since: datetime
+) -> tuple[dict[str, Any], list[str], str]:
+    """The report's `sensors.canary`, the reasons it leaves the report undetermined, and the coverage line. A workload
+    on a node that showed no canary, while another node did, gets a path not followed on RC-1."""
+    placed = placement(named)
+    witnessed, seen, skipped = seen_on(log, placed, nonce, since)
     required = {key for on in placed.keys.values() for key in on}
     without = sorted(required - witnessed)
     exposed = sorted(ref for ref, on in placed.keys.items() if on - witnessed)

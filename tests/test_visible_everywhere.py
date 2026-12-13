@@ -711,6 +711,9 @@ NOT_DRIVEN: dict[str, str] = {
         "tests/test_verify_hook.py"
     ),
     "hook install": "prints or writes a settings JSON built from closed-set options; it echoes no manifest text",
+    "posture harden": "exits 5 on the shared fixture (it holds no witnessed recording), which this loop reads as a "
+    "failure; driven with the same hostile manifests and a sensor file in "
+    "tests/test_harden_profiles.py::test_hostile_names_reach_no_output_and_no_file",
     "collect": "reads no input: it prints a plan built from closed-set options, and every value it would carry into "
     "the script is refused with exit 2 unless it is plain, held in "
     "tests/test_collect.py::test_a_value_the_script_would_carry_is_refused_unless_plain",

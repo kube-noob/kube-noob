@@ -3003,6 +3003,78 @@ def build_parser() -> argparse.ArgumentParser:
         "policy matches and neither kills nor overrides. Give enforce, after the matches were reviewed, to write "
         "policies that act",
     )
+    phd = posub.add_parser(
+        "harden",
+        help="Propose seccomp profiles and executable allowlists from what a sensor recorded (written, never applied)",
+        description="Runtime profile synthesis. For each container of each reviewed workload: a seccomp Localhost "
+        "profile listing the syscalls a Tetragon raw_syscalls recorder saw it make, and a Tetragon "
+        "TracingPolicyNamespaced in monitor form that reports an exec of any file the container did not run. A "
+        "profile is proposed only over a witnessed window: the canary (posture tripwires --canary) seen on every "
+        "node the workload runs on, no events dropped there, every exported pod recorded, no line of the sensor "
+        "file unread and no alert about the workload in it. Anything less gets nothing, and the reason is listed. "
+        "The workload's containment verdict is not asked for. Prints the plan (--format json or yaml; text is the "
+        "header and a list); with --out DIR also writes seccomp/kube-noob/NAMESPACE/KIND-NAME/CONTAINER.json, "
+        "exec-allowlist.yaml and kube-noob-profiles.json there. Nothing is applied and no cluster is contacted. "
+        "Exit 0 when at least one file is proposed, 5 when the evidence supports none, 2 for a usage error or a "
+        "path no filesystem holds.",
+    )
+    phd.add_argument("-f", "--file", action="append", default=[], help="YAML file or directory; repeat for several")
+    phd.add_argument(
+        "--sensor-events",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the sensor's JSON output, one event per line (Tetragon's export; Falco's json_output): the recording "
+        "the profiles are written from, and where the canary is looked for. Repeat for several",
+    )
+    phd.add_argument(
+        "--syscall-policy",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="the name of your Tetragon TracingPolicy that hooks the raw_syscalls sys_enter tracepoint with a "
+        "syscall64 argument and no selector, so that it records every call of the pods it selects. Seccomp profiles "
+        "are written only from the events of a policy named here: kube-noob cannot see whether a policy has a "
+        "selector, so you state it. Repeat for several",
+    )
+    phd.add_argument(
+        "--canary",
+        default=None,
+        metavar="NONCE",
+        help="the nonce `kube-noob posture tripwires --canary` wrote: a workload gets a profile only when that "
+        "canary was seen on every node its pods run on. Needs --collected-at",
+    )
+    phd.add_argument(
+        "--collected-at",
+        default=None,
+        metavar="TIME",
+        help="when the manifests were collected (RFC 3339, with a zone): a canary from before it does not count",
+    )
+    phd.add_argument(
+        "--image-layout",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="an OCI image layout of an image the pods run (skopeo copy docker://IMAGE oci:DIR): which file each "
+        "path a container ran is, symbolic links followed. Without it no executable allowlist is written. Repeat "
+        "for several",
+    )
+    phd.add_argument(
+        "--profile-mode",
+        choices=("log", "enforce"),
+        default="log",
+        help="the seccomp profiles' default action. log (the default): SCMP_ACT_LOG, a call outside the list is "
+        "logged and runs. enforce: SCMP_ACT_ERRNO, it fails with EPERM -- a call the window did not record will "
+        "fail. An enforcing profile always allows what runc's init calls after loading the filter (runc only), and is "
+        "written only when the container's own start is inside the recording",
+    )
+    phd.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="write the files into DIR, which must not exist yet or be empty; nothing is written when no file is "
+        "proposed",
+    )
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -5637,6 +5709,155 @@ def _posture_enforce(a: argparse.Namespace, data: list[Any], prof: Any) -> int:
     return 0
 
 
+def _posture_harden(a: argparse.Namespace, fmt: str) -> int:
+    """`posture harden` (G530): runtime profile synthesis. Proposes files and applies nothing; a container whose
+    evidence is not complete gets none and is listed with the reason. Exit 5 when no file at all is proposed."""
+    from kube_noob import attack_paths as ap
+    from kube_noob import limits
+    from kube_noob.containment import harden, sensors
+    from kube_noob.yamlio import load_documents
+
+    if not a.file:
+        raise ConfigError("pass the manifests with -f (repeat for several)")
+    if not a.sensor_events:
+        raise ConfigError("profiles are written from what a sensor recorded: give its output with --sensor-events FILE")
+    for f in a.sensor_events:
+        if not Path(f).is_file():
+            raise ConfigError(f"--sensor-events names one file of sensor events: {f}")
+    if a.collected_at and not a.canary:
+        raise ConfigError("--collected-at says when the manifests were collected, for --canary to count from")
+    out_dir = Path(a.out) if a.out else None
+    if out_dir is not None:
+        # A symbolic link is refused whatever it points at, a dangling one included: the files would be written
+        # through it, somewhere the command line does not name (rt34 L2).
+        if out_dir.is_symlink():
+            raise ConfigError(
+                "--out names a symbolic link: give the directory itself, so nothing is written through one"
+            )
+        if (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))) or _is_an_input(out_dir, a.file):
+            raise ConfigError(
+                "--out names a directory that does not exist yet, or an empty one: nothing is overwritten"
+            )
+    docs = load_documents("\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file))
+    try:
+        ap.refuse_if_no_objects(docs)
+    except ap.ScanError as exc:
+        raise ConfigError(str(exc)) from exc
+    with contextlib.ExitStack() as opened:
+        streams: list[Iterable[str]] = [
+            limits.timed_lines(
+                opened.enter_context(Path(f).open(encoding="utf-8-sig", errors="replace")),
+                f"reading the sensor events {f}",
+            )
+            for f in a.sensor_events
+        ]
+        sensed = sensors.read(itertools.chain.from_iterable(streams))
+    images = []
+    if a.image_layout:
+        from kube_noob.build import oci
+
+        for d in a.image_layout:
+            if not Path(d).is_dir():
+                raise ConfigError(f"--image-layout names a directory holding an OCI image layout: {d}")
+            try:
+                images.extend(oci.filesystems(Path(d)))
+            except oci.LayoutError as exc:
+                raise ConfigError(f"--image-layout {d}: {exc}") from exc
+    plan = harden.compile_profiles(
+        [d.data for d in docs],
+        sensed,
+        images,
+        canary=a.canary,
+        collected_at=a.collected_at,
+        mode=a.profile_mode,
+        syscall_policies=tuple(dict.fromkeys(a.syscall_policy)),
+    )
+    proposed = len(plan["seccomp"]) + len(plan["execAllowlist"])
+    too_long = [n for n in plan["notGenerated"] if n["reason"].startswith(harden._PATH_TOO_LONG)]
+    if not proposed and too_long:
+        raise ConfigError(
+            f"no profile can be written: {too_long[0]['reason']} ({harden._safe(too_long[0]['workload'])})"
+        )
+    written: list[str] = []
+    if out_dir is not None and proposed:
+        written = _write_all_or_nothing(out_dir, harden.files(plan))
+    if a.format == "yaml":
+        # Every string quoted, as the policies are: a container named 1e3 or yes must read back as a string under
+        # YAML 1.1 too (rt34 L1).
+        import yaml
+
+        from kube_noob.containment import tripwires
+
+        _write_document(
+            yaml.dump(plan, Dumper=tripwires._PolicyDumper, sort_keys=False, default_flow_style=False, width=4096)
+        )
+    elif a.format == "json":
+        _emit(plan, fmt)
+    else:
+        lines = list(plan["header"])
+        lines += [
+            f"seccomp profile: {s['workload']} container {s['container']}: {s['syscalls']} syscall(s) ({s['abi']}), "
+            f"localhostProfile {s['localhostProfile']}, sha256:{s['sha256']}"
+            for s in plan["seccomp"]
+        ]
+        lines += [
+            f"executable allowlist: {p['workload']} container {p['container']}: "
+            f"{p['policy']['metadata']['name']} (monitor)"
+            for p in plan["execAllowlist"]
+        ]
+        lines += [f"written: {out_dir / rel}" for rel in written] if out_dir is not None else []
+        if out_dir is None and proposed:
+            lines.append("no file was written: give --out DIR to write them, or --format json for the plan")
+        print("\n".join(lines))
+    if a.profile_mode == "enforce" and plan["seccomp"]:
+        print(
+            "--profile-mode enforce: under these profiles a call the window did not record fails with EPERM. Run "
+            "the log-mode profiles first and read what they log.",
+            file=sys.stderr,
+        )
+    done = plan["summary"]
+    # Always, on stderr: a run that proposed some files and left containers out must not read as a whole one.
+    print(
+        f"{done['proposed']} file(s) proposed ({done['seccompProfiles']} seccomp, {done['execAllowlists']} "
+        f"allowlist); {done['containersNotGenerated']} container(s) or workload(s) not generated (see notGenerated)",
+        file=sys.stderr,
+    )
+    if not proposed:
+        print(
+            "no profile is proposed: the evidence supports none (see refused and notGenerated); nothing was written",
+            file=sys.stderr,
+        )
+        return 5
+    return 0
+
+
+def _write_all_or_nothing(out_dir: Path, files: dict[str, str]) -> list[str]:
+    """Every file under ``out_dir``, or none of them: written into a new directory beside it and renamed into place,
+    so a write that fails part-way leaves ``out_dir`` as it was, absent or empty (rt34 M3). The rename is the check
+    as well: it fails on a directory that gained a file since it was looked at."""
+    import shutil
+    import tempfile
+
+    parent = out_dir.parent
+    if not parent.is_dir():
+        raise ConfigError(f"--out: the directory to create it in is not there: {parent}")
+    staged = Path(tempfile.mkdtemp(prefix=".kube-noob-harden-", dir=parent))
+    try:
+        for rel, text in sorted(files.items()):
+            target = staged / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        staged.chmod(0o755)
+        try:
+            os.rename(staged, out_dir)  # onto nothing, or onto an empty directory; never onto one that holds a file
+        except OSError as exc:
+            raise ConfigError(f"--out could not be put in place, and nothing was written: {exc}") from exc
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return sorted(files)
+
+
 def _posture_netpol(a: argparse.Namespace, fmt: str) -> int:
     """`posture netpol` (G529): what the NetworkPolicies allow against what a flow source observed, and a
     least-privilege proposal written to a file and nowhere else. A reviewed workload whose policies cannot be
@@ -6360,6 +6581,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_contain(a, fmt)
     if a.posture_cmd == "tripwires":
         return _posture_tripwires(a, fmt)
+    if a.posture_cmd == "harden":
+        return _posture_harden(a, fmt)
     if a.posture_cmd == "netpol":
         return _posture_netpol(a, fmt)
     if a.posture_cmd == "controls":

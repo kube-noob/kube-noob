@@ -1,5 +1,5 @@
 {
- "$comment": "Vendored from cilium/tetragon at commit 7b8d2bd81c00a3dcdfb2a887569d60a3df06864e: pkg/k8s/apis/cilium.io/client/crds/v1alpha1/cilium.io_tracingpoliciesnamespaced.yaml (sha256 c59cbb8225f12261e38895ede4f80f3407255bc76f90cc520895e59f29eb51b7), spec.versions[v1alpha1].schema.openAPIV3Schema. Apache-2.0, Copyright Authors of Tetragon. Pruned to the fields kube-noob writes (G525): descriptions, defaults and x-kubernetes-* keys removed, and additionalProperties false on every kept object, so a field the API server would prune without an error is refused here. The CRD CEL rule (no spec.hostSelector) is held by that strictness, not run.",
+ "$comment": "Vendored from cilium/tetragon at commit 7b8d2bd81c00a3dcdfb2a887569d60a3df06864e: pkg/k8s/apis/cilium.io/client/crds/v1alpha1/cilium.io_tracingpoliciesnamespaced.yaml (sha256 c59cbb8225f12261e38895ede4f80f3407255bc76f90cc520895e59f29eb51b7), spec.versions[v1alpha1].schema.openAPIV3Schema. Apache-2.0, Copyright Authors of Tetragon. Pruned to the fields kube-noob writes (G525): descriptions, defaults and x-kubernetes-* keys removed, and additionalProperties false on every kept object, so a field the API server would prune without an error is refused here. The CRD CEL rule (no spec.hostSelector) is held by that strictness, not run. spec.containerSelector.matchExpressions was added for `posture harden` (G530) from the same file at commit b99e24ee6f7e313d2e9c1166dc12599b978ffccd (2026-12-11), pruned the same way.",
  "additionalProperties": false,
  "properties": {
   "apiVersion": {
@@ -14,6 +14,43 @@
   "spec": {
    "additionalProperties": false,
    "properties": {
+    "containerSelector": {
+     "additionalProperties": false,
+     "properties": {
+      "matchExpressions": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "key": {
+          "type": "string"
+         },
+         "operator": {
+          "enum": [
+           "In",
+           "NotIn",
+           "Exists",
+           "DoesNotExist"
+          ],
+          "type": "string"
+         },
+         "values": {
+          "items": {
+           "type": "string"
+          },
+          "type": "array"
+         }
+        },
+        "required": [
+         "key",
+         "operator"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      }
+     },
+     "type": "object"
+    },
     "kprobes": {
      "items": {
       "additionalProperties": false,
