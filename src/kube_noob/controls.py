@@ -974,8 +974,9 @@ def _runtime_controls() -> list[Control]:
             "runtime-evidence",
             "Container escape writes, credential reads and runtime pivots a sensor saw",
             "Did a reviewed pod write to a file that runs code on its node, mount the node's disk, read a "
-            "credential with a process that is not its own, or reach another pod's token, the node's credentials "
-            "or a container runtime socket -- including through another process's /proc root?",
+            "credential with a process that is not its own, or reach another pod's token, the node's credentials, "
+            "another process's environment, memory or open file, or a container runtime socket -- including "
+            "through another process's /proc root or a hostPath of the node's /proc?",
             ("escape-to-node", "credential-theft", "lateral-movement"),
             ("runtime-evidence",),
             (
@@ -1012,6 +1013,16 @@ def _runtime_controls() -> list[Control]:
                 "With hostPID, any other open of that root or cwd stays RC-7 undetermined. With only "
                 "shareProcessNamespace, an open that names none of those is not an escape to the node. A field "
                 "that is present and not a boolean is not read as the container's own namespace",
+                "a read of /proc/<pid>/{environ,mem,cmdline,fd/N,map_files} or the same under task/<tid> (not "
+                "/proc/self, not fdinfo, maps or status, and not a suffix under an fd): nothing in the container's "
+                "own PID namespace; where the namespace is shared, the node's, or not a boolean, RC-3 undetermined "
+                "and never a hold, and which process it is is not named. A write the kernel let through to "
+                "/proc/<pid>/mem holds RC-7 only with hostPID; a refused or unrecorded write does not, an unreadable "
+                "field does not, and shareProcessNamespace alone is RC-1 undetermined, not the node. A write through "
+                "an fd does not hold. A hostPath that resolves onto the node's /proc is that proc whatever the pod's "
+                "PID namespace: a credential under /proc/<pid>/root holds RC-3 when the call went through and the "
+                "container is known; any other file there, a cwd suffix, or a ninth stacked /proc root, is "
+                "undetermined and not a hold",
                 "an open, read or write of a container runtime socket (the names audit.rules.RUNTIME_SOCKETS "
                 "matches as a hostPath's last component: docker.sock, containerd.sock, crio.sock, "
                 "cri-dockerd.sock, podman.sock, dockershim.sock), including through /proc/<pid>/root or a "
