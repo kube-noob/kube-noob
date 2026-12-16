@@ -8,7 +8,7 @@ SDK nor the HTTP stack, so the skill runs with pydantic, PyYAML and jsonschema o
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from kube_noob import limits, sanitize
 from kube_noob.toolkit import ToolSpec
@@ -27,5 +27,5 @@ def call(spec: ToolSpec, kwargs: dict[str, Any], knowledge: str) -> dict[str, An
         result.setdefault("knowledgeAsOf", knowledge)
         # Text from outside (events, logs, tickets, memory, pages) is data: shapes that try to steer the calling
         # model are neutralised and flagged before the result leaves kube-noob.
-        result = sanitize.result(result)
+        result = cast("dict[str, Any]", sanitize.result(result))
     return result
