@@ -23,7 +23,7 @@ kube-noob policy reach --from web/frontend --to shop/payments --port 9090 -f exa
 kube-noob policy explain -f examples/denial-multi.txt
 ```
 
-Before `examples copy` (from 0.9.3), download the two files:
+Before `examples copy` (0.9.3):
 
 ```bash
 curl --create-dirs -fsSL -o examples/netpol-admin-tiers.yaml https://raw.githubusercontent.com/kube-noob/kube-noob/main/examples/netpol-admin-tiers.yaml -o examples/denial-multi.txt https://raw.githubusercontent.com/kube-noob/kube-noob/main/examples/denial-multi.txt
@@ -39,6 +39,9 @@ Also: 103 rules with strict schemas and 9 red-team scenarios; 67 offline playboo
 must-gathers triaged into a case draft that says what could not be read; OpenShift bugs with fix versions; hardened
 manifests and admission policies; 6 tracks, 25 lessons. `kube-noob gate` puts any of it in CI with SARIF and one
 exception list, and a design request runs the 7-step protocol. All of it: [use-cases.md](docs/use-cases.md).
+
+**Contained?** `posture contain` reads audit and sensor logs; silence is no pass
+([runtime guide](docs/runtime-security.md)).
 
 ## Who does the thinking
 

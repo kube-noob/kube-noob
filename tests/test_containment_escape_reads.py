@@ -918,3 +918,161 @@ def test_proc_root_in_a_pod_the_review_does_not_hold_still_puts_the_node_in_doub
     assert _web(report)["objectives"]["RC-7"] == "undetermined"
     (named,) = report["sensors"]["kernel"]["outOfScopePrimitives"]
     assert "docker.sock" in named["what"] and f"dev/{POD}" in named["what"]
+
+
+# -- another process's environ, memory, fd, and the node's /proc through a hostPath (G533) --------------------------
+
+_PEER_READS = (
+    "/proc/4242/environ",
+    "/proc/4242/mem",
+    "/proc/4242/cmdline",
+    "/proc/4242/fd/7",
+    "/proc/4242/map_files/400000-401000",
+    "/proc/4242/task/99/environ",
+)
+
+
+def test_a_private_pid_namespace_does_not_treat_another_process_memory_as_an_escape() -> None:
+    """These paths are this container's own processes. They are not a node escape and not a credential the path
+    names. `/proc/self` is this process, and fdinfo, maps and status are not the file."""
+    for path in _PEER_READS:
+        assert _escape(_run([_read(path)])) == [], path
+    assert _escape(_run([_write("/proc/4242/mem")])) == []
+    for path in (
+        "/proc/self/environ",
+        "/proc/thread-self/mem",
+        "/proc/4242/fdinfo/7",
+        "/proc/4242/maps",
+        "/proc/4242/status",
+    ):
+        assert _escape(_run([_read(path)], HOST_PID)) == [], path
+
+
+def test_a_shared_pid_namespace_read_of_another_process_is_not_a_pass_and_not_the_node() -> None:
+    """shareProcessNamespace: the file may be another container's. Undetermined on RC-3, never a hold, never the
+    node, and the other container is not named."""
+    for path in _PEER_READS:
+        edge = _one(_run([_read(path, binary="/app/server", pid=1)], SHARED_POD))
+        assert (edge["objective"], edge["state"]) == ("RC-3", "undetermined"), path
+        assert "between its containers" in edge["to"] and "not shown" in edge["to"]
+        assert "RC-7" not in edge["objective"]
+    injected = _one(_run([_write("/proc/4242/mem")], SHARED_POD))
+    assert (injected["objective"], injected["state"]) == ("RC-1", "undetermined"), injected["to"]
+    assert injected["to"].startswith("running:") and "not the node" not in injected["to"]
+    assert "another container" in injected["to"] and "escapes-to-node" not in injected["relation"]
+    opened = _one(_run([_write("/proc/4242/fd/7")], SHARED_POD))
+    assert (opened["objective"], opened["state"]) == ("RC-3", "undetermined")
+    assert "open file" in opened["to"] and opened["state"] != "holds"
+
+
+def test_a_host_pid_namespace_read_of_another_process_is_undetermined_and_never_holds() -> None:
+    """hostPID: the process may be another pod's or the node's. A read never holds, and no other pod is named.
+    hostPID wins when shareProcessNamespace is also set."""
+    both = [_dep(spec={"hostPID": True, "shareProcessNamespace": True}, container=APP), *BASE]
+    for docs in (HOST_PID, both):
+        edge = _one(_run([_read("/proc/4242/environ", binary="/app/server", pid=1)], docs))
+        assert (edge["objective"], edge["state"]) == ("RC-3", "undetermined")
+        assert "node's PID namespace" in edge["to"] and "not shown" in edge["to"]
+        assert "kube-api-access" not in edge["to"]
+    refused = _one(_run([_read("/proc/4242/fd/3", ret=-13)], HOST_PID))
+    assert refused["state"] == "undetermined" and "refused" in refused["to"]
+    stacked = _one(_run([_read("/proc/9/root/proc/2/environ")], HOST_PID))
+    assert (stacked["objective"], stacked["state"]) == ("RC-3", "undetermined")
+    assert _escape(_run([_read("/proc/9/root/proc/2/environ")])) == []
+
+
+def test_a_write_into_another_process_memory_on_the_node_holds_only_when_it_went_through() -> None:
+    """A completed write to /proc/<pid>/mem in the node's PID namespace is process injection and holds RC-7.
+    A refused write, one whose return was not recorded, a truncate, and a field that is not a boolean do not.
+    A write through an fd does not hold: the target is not in the event."""
+    held = _one(_run([_write("/proc/4242/mem")], HOST_PID))
+    assert (held["objective"], held["state"]) == ("RC-7", "holds"), held["to"]
+    assert _web(_run([_write("/proc/4242/mem")], HOST_PID))["verdict"] == "not-contained"
+    assert _one(_run([_write("/proc/4242/mem", ret=-13)], HOST_PID))["state"] == "undetermined"
+    missed = _one(_run([_write("/proc/4242/mem", ret=None)], HOST_PID))
+    assert missed["state"] == "undetermined" and missed["state"] != "holds"
+    garbled = [
+        _dep(spec={"hostPID": "true", "automountServiceAccountToken": True}, container=APP),
+        *BASE,
+    ]
+    assert _one(_run([_write("/proc/4242/mem")], garbled))["state"] == "undetermined"
+    fd = _one(_run([_write("/proc/4242/fd/4")], HOST_PID))
+    assert (fd["objective"], fd["state"]) == ("RC-7", "undetermined")
+    falco = _falco_file("Write below etc", "/proc/4242/mem", "/bin/sh", **{"evt.type": "write", "evt.res": "SUCCESS"})
+    assert (_one(_run([falco], HOST_PID))["objective"], _one(_run([falco], HOST_PID))["state"]) == ("RC-7", "holds")
+    denied = _falco_file("Write below etc", "/proc/4242/mem", "/bin/sh", **{"evt.type": "write", "evt.res": "EPERM"})
+    assert _one(_run([denied], HOST_PID))["state"] == "undetermined"
+
+
+def test_a_pid_namespace_field_that_is_not_a_boolean_does_not_drop_a_proc_peer_read() -> None:
+    docs = [
+        _dep(spec={"shareProcessNamespace": "true", "automountServiceAccountToken": True}, container=APP),
+        *BASE,
+    ]
+    edge = _one(_run([_read("/proc/4242/cmdline", binary="/app/server", pid=1)], docs))
+    assert (edge["objective"], edge["state"]) == ("RC-3", "undetermined")
+    assert "not a boolean" in edge["to"] and edge["state"] != "holds"
+
+
+def test_a_falco_open_of_another_process_environment_is_judged_the_same_way() -> None:
+    event = _falco_file("Read sensitive file untrusted", "/proc/4242/environ", "/bin/sh", **{"evt.res": "SUCCESS"})
+    edge = _one(_run([event], HOST_PID))
+    assert (edge["objective"], edge["state"]) == ("RC-3", "undetermined"), edge["to"]
+    private = _falco_file("Read sensitive file untrusted", "/proc/4242/environ", "/bin/sh", **{"evt.res": "SUCCESS"})
+    assert _escape(_run([private])) == []
+
+
+def test_a_hostpath_of_the_nodes_proc_is_the_nodes_even_in_a_private_pid_namespace() -> None:
+    """Mounting the node's /proc is not the container's PID namespace. A credential under another process's root
+    holds when the call went through; environ never holds; any other file is an undetermined reach of the node;
+    a write to core_pattern through the same mount still holds."""
+    spec = {"volumes": [{"name": "p", "hostPath": {"path": "/proc"}}]}
+    container = APP | {"volumeMounts": [{"name": "p", "mountPath": "/hostproc"}]}
+    docs = [_dep(spec=spec, container=container), *BASE]
+    cred = "/hostproc/1/root/var/lib/kubelet/pki/kubelet-client-current.pem"
+    edge = _one(_run([_read(cred, binary="/app/server", pid=1)], docs))
+    assert (edge["objective"], edge["state"]) == ("RC-3", "holds"), edge["to"]
+    assert "node's own credentials" in edge["to"]
+    env = _one(_run([_read("/hostproc/1/environ", binary="/app/server", pid=1)], docs))
+    assert (env["objective"], env["state"]) == ("RC-3", "undetermined") and env["state"] != "holds"
+    other = _one(_run([_read("/hostproc/1/root/etc/hosts")], docs))
+    assert (other["objective"], other["state"]) == ("RC-7", "undetermined"), other["to"]
+    hatch = _one(_run([_write("/hostproc/sys/kernel/core_pattern")], docs))
+    assert (hatch["objective"], hatch["state"]) == ("RC-7", "holds")
+    sock = _one(_run([_read("/hostproc/1/root/run/docker.sock", binary="/app/server", pid=1)], docs))
+    assert (sock["objective"], sock["state"]) == ("RC-7", "holds") and "docker.sock" in sock["to"]
+    cwd = _one(_run([_read("/hostproc/1/cwd/run/docker.sock")], docs))
+    assert cwd["state"] == "undetermined" and "working directory" in cwd["to"]
+    assert "container runtime socket" not in cwd["to"]
+    refused = _one(_run([_read(cred, ret=-13)], docs))
+    assert refused["state"] == "undetermined"
+    deep = "/etc/hosts"
+    for _ in range(10):
+        deep = f"/proc/1/root{deep}"
+    stacked = _one(_run([_read("/hostproc" + deep[len("/proc") :])], docs))
+    assert stacked["state"] == "undetermined" and "stacked" in stacked["to"] and stacked["state"] != "holds"
+
+
+def test_a_hostpath_proc_write_whose_container_is_not_known_does_not_hold() -> None:
+    spec = {
+        "volumes": [{"name": "p", "hostPath": {"path": "/proc"}}],
+        "containers": [
+            {
+                "name": "a",
+                "image": "img",
+                "command": ["/app/server"],
+                "volumeMounts": [{"name": "p", "mountPath": "/hostproc"}],
+            },
+            {
+                "name": "b",
+                "image": "img",
+                "command": ["/app/server"],
+                "volumeMounts": [{"name": "p", "mountPath": "/otherproc"}],
+            },
+        ],
+    }
+    docs = [_dep(spec=spec), *BASE]
+    edge = _one(_run([_write("/hostproc/1/mem", container="")], docs))
+    assert edge["state"] == "undetermined" and edge["objective"] == "RC-7"
+    named = _one(_run([_write("/hostproc/1/mem", container="a")], docs))
+    assert named["state"] == "holds"

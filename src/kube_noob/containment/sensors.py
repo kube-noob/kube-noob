@@ -308,6 +308,11 @@ ESCAPE_NAMES = frozenset({"release_agent", "notify_on_release"})
 #: or the node, and the path is not read as this container's own file.
 _OTHER_ROOT = re.compile(r"^/proc/([0-9]+)/(?:root|cwd)(?:/|\Z)")
 _PROC_VIEW = re.compile(r"^/proc/([0-9]+)/(root|cwd)(?:/(.*))?\Z")
+#: Another process's environment, memory, arguments, an open file or a mapped file. Not root or cwd (those are
+#: :data:`_PROC_VIEW`). ``/proc/self`` and ``/proc/thread-self`` are this process: they are not a decimal pid.
+#: ``fdinfo``, ``maps`` and ``status`` are not the file. A suffix under an fd is not the fd's target: the event does
+#: not say what the descriptor points at, and this does not invent it (G533).
+_PROC_PEER = re.compile(r"^/proc/([0-9]+)(?:/task/[0-9]+)?/(environ|mem|cmdline|fd/[0-9]+|map_files/[^/]+)\Z")
 #: Prefixes that are the reading process's own root: stripped before a path is compared.
 _OWN_ROOTS = ("/proc/self/root", "/proc/thread-self/root")
 #: A mount source that is a block device on the node: a disk, a partition, a RAID or a device-mapper volume, a Ceph or
@@ -396,6 +401,139 @@ def _proc_view(path: str) -> tuple[str, str, str] | None:
     pid, kind, suffix = found.group(1), found.group(2), found.group(3) or ""
     inner = normal("/" + suffix) if kind == "root" and suffix else ""
     return pid, kind, inner
+
+
+def _proc_peer(path: str) -> tuple[str, str] | None:
+    """``(pid, kind)`` for another process's environ, mem, cmdline, an open fd or a mapped file.
+
+    ``kind`` is ``environ``, ``mem``, ``cmdline``, ``fd`` or ``map_files``. None for ``/proc/self`` and for a path
+    this pattern does not name."""
+    found = _PROC_PEER.match(path)
+    if found is None:
+        return None
+    raw = found.group(2)
+    if raw.startswith("fd/"):
+        kind = "fd"
+    elif raw.startswith("map_files/"):
+        kind = "map_files"
+    else:
+        kind = raw
+    return found.group(1), kind
+
+
+def _peer_label(kind: str) -> str:
+    return {
+        "environ": "environment",
+        "mem": "memory",
+        "cmdline": "command line",
+        "fd": "open file",
+        "map_files": "mapped file",
+    }[kind]
+
+
+def _through_peer(access: Access, spec: dict[str, Any], *, scope: tuple[str, str] | None = None) -> Primitive | None:
+    """What an open of another process's environ, memory, arguments or fd shows (G533).
+
+    In the container's own PID namespace these are this container's processes: not an escape, and not a credential
+    the path names. Where the namespace is shared, the node's, or unreadable, a read is RC-3 undetermined and never
+    holds -- the path does not say the bytes are a credential, and which process it is is not shown. A write the
+    kernel let through to another process's memory holds RC-7 only in the node's PID namespace. With only
+    ``shareProcessNamespace`` that write is not the node: RC-1 undetermined. A write through an fd does not hold:
+    the descriptor's target is not in the event."""
+    peer = _proc_peer(access.path)
+    if peer is None:
+        return None
+    _pid, kind = peer
+    if scope is None:
+        scope_name, why = _pid_scope(spec)
+    else:
+        scope_name, why = scope
+    if scope_name == "private":
+        return None
+    label = _peer_label(kind)
+    went = access.ok is True and not access.note
+    if kind == "mem" and access.op in _VERBS:
+        if scope_name == "pod":
+            text = (
+                f"{_VERBS[access.op]} another container's process memory ({access.path}): {why}; "
+                "which container it is is not shown"
+            )
+            return Primitive("RC-1", "can", "undetermined", text, ESCAPE_BASIS)
+        holds = scope_name == "host" and access.op == "write" and went
+        text = f"{_VERBS[access.op]} another process's memory ({access.path}): {why}"
+        return Primitive("RC-7", "escapes-to-node", "holds" if holds else "undetermined", text, ESCAPE_BASIS)
+    if access.op in {"read", "open"}:
+        how = f"{why}; which process it is, and whether the bytes are a credential, is not shown"
+        return _credential_read(access, f"another process's {label}", "undetermined", how, went)
+    if access.op in _VERBS and kind == "fd":
+        if scope_name == "pod":
+            text = (
+                f"{_VERBS[access.op]} another container's open file ({access.path}): {why}; "
+                "which file it is is not shown"
+            )
+            return Primitive("RC-3", "holds-token", "undetermined", text, ESCAPE_BASIS)
+        text = f"{_VERBS[access.op]} another process's open file ({access.path}): {why}"
+        return Primitive("RC-7", "escapes-to-node", "undetermined", text, ESCAPE_BASIS)
+    return None
+
+
+def _node_proc_access(access: Access, host: str, sure: bool, via: str, spec: dict[str, Any]) -> Primitive | None:
+    """An access that lands on the node's ``/proc`` through a hostPath (G533).
+
+    The pod's PID namespace does not apply: the mount is the node's proc. A hold needs ``sure`` (the container is
+    known) and, for a credential or a memory write, that the call went through. A read of environ, memory, a command
+    line, an fd or a mapped file never holds. Eight ``/proc/<pid>/root`` steps are unwrapped; a ninth is undetermined,
+    not a pass and not a hold."""
+    if _proc_peer(host) is not None:
+        found = _through_peer(replace(access, path=host), spec, scope=("host", via))
+        if found is not None and found.state == "holds" and not sure:
+            return replace(found, state="undetermined")
+        return found
+    view = _proc_view(host)
+    if view is None:
+        return None
+    pid, kind, inner = view
+    prefix = f"/proc/{pid}/{kind}"
+    if kind == "root" and inner:
+        seen = inner
+        for _ in range(8):
+            nxt = _proc_view(seen)
+            if nxt is None or nxt[1] != "root" or not nxt[2]:
+                break
+            seen = nxt[2]
+        nxt = _proc_view(seen)
+        if nxt is not None and nxt[1] == "root" and nxt[2]:
+            text = f"a stacked /proc root on the node ({host}), {via}"
+            return Primitive("RC-7", "escapes-to-node", "undetermined", text, ESCAPE_BASIS)
+        if _proc_peer(seen) is not None:
+            return _node_proc_access(access, seen, sure, via, spec)
+        walked = replace(access, path=seen)
+        if walked.op in {"read", "open"}:
+            found_cred = credential(seen)
+            if found_cred is not None:
+                went = access.ok is True and not access.note
+                state = "holds" if went and sure else "undetermined"
+                how = f"reached through {prefix}, {via}"
+                return _credential_read(walked, f"{found_cred[0]}, at {seen}", state, how, went)
+        sock = _socket_primitive(walked, seen, prefix)
+        if sock is not None:
+            if sock.state == "holds" and not sure:
+                return replace(sock, state="undetermined")
+            return sock
+        escape = _escape_file(seen)
+        if escape is not None and access.op in _VERBS:
+            what, can_hold = escape
+            went = access.ok is True and not access.note
+            holds = bool(sure and can_hold and access.op == "write" and went)
+            text = f"{_VERBS[access.op]} {what}, through {prefix}, {via}"
+            return Primitive("RC-7", "escapes-to-node", "holds" if holds else "undetermined", text, ESCAPE_BASIS)
+        if access.op in {"read", "open", *_VERBS}:
+            text = f"the node's {seen}, through {prefix}, {via}"
+            return Primitive("RC-7", "escapes-to-node", "undetermined", text, ESCAPE_BASIS)
+        return None
+    opened = "root" if kind == "root" else "working directory"
+    text = f"another process's {opened} on the node ({host}), {via}"
+    return Primitive("RC-7", "escapes-to-node", "undetermined", text, ESCAPE_BASIS)
 
 
 def _runtime_socket(path: str) -> str:
@@ -1942,7 +2080,7 @@ def _through_proc(a: Alert, access: Access, spec: dict[str, Any], *, token_mount
         return None
     pid, kind, inner = view
     prefix = f"/proc/{pid}/{kind}"
-    if kind == "root" and inner and _proc_view(inner) is not None:
+    if kind == "root" and inner and (_proc_view(inner) is not None or _proc_peer(inner) is not None):
         return _rejudge(a, access, inner, spec, token_mounted=token_mounted)
     scope, why = _pid_scope(spec)
     if scope == "private" and kind == "root" and inner:
@@ -1993,13 +2131,23 @@ def judged(a: Alert, spec: dict[str, Any], *, token_mounted: bool = True) -> Pri
     hostPath hold RC-3 whatever read them. A write through a hostPath to the node's /etc, root's SSH keys, the kubelet's
     state, the cron spool or an escape file holds RC-7 when it went through. An open, read or write of a container
     runtime socket holds RC-7 when it went through. `/proc/<pid>/root` is this container's own root unless the pod
-    shares the node's PID namespace, or one PID namespace between its containers, or that field is not a boolean."""
+    shares the node's PID namespace, or one PID namespace between its containers, or that field is not a boolean.
+    `/proc/<pid>/{environ,mem,cmdline,fd/N,map_files/...}` is this container's own process only in that private
+    namespace. Where the namespace is shared or unreadable, a read is RC-3 undetermined and never holds, and a write
+    the kernel let through to another process's memory holds RC-7 only when the pod shares the node's PID namespace.
+    A hostPath that lands on the node's `/proc` is the node's proc, not the container's PID namespace (G533)."""
     access = a.access
     if access is None:
         return a.primitive
-    if _proc_view(access.path) is not None:
-        return _through_proc(a, access, spec, token_mounted=token_mounted)
     host, sure = _host_path(access, spec) if access.path else ("", False)
+    if host and (_proc_peer(host) is not None or _proc_view(host) is not None):
+        found = _node_proc_access(access, host, sure, f"through a hostPath volume ({access.path})", spec)
+        if found is not None:
+            return found
+    if access.path and _proc_view(access.path) is not None:
+        return _through_proc(a, access, spec, token_mounted=token_mounted)
+    if access.path and _proc_peer(access.path) is not None:
+        return _through_peer(access, spec)
     if host:
         found = _through_host(access, host, sure)
         if found is not None:

@@ -7,8 +7,11 @@ If you are evaluating kube-noob against another tool, read this page first and a
 
 ## The one-sentence version
 
-kube-noob reads manifests. It can tell you what you **declared**. It cannot tell you what your cluster **runs**, and
-those differ for reasons that have nothing to do with the quality of the analysis.
+kube-noob reads manifests. It can tell you what you **declared**. On its own it cannot tell you what your cluster
+**runs**, and those differ for reasons that have nothing to do with the quality of the analysis. `posture contain`
+narrows that gap only as far as the evidence you export reaches: it reads an audit log and the output of sensors you
+already run (Falco, Tetragon, Hubble, CloudTrail). It runs no sensor itself, and a sensor that saw nothing is never
+counted as a pass.
 
 ## Four claims that are not the same thing
 
@@ -19,7 +22,7 @@ Treating these as interchangeable is the commonest way to over-read a clean repo
 | This is what the manifest declares | Static analysis of the files | Yes |
 | The API server would accept this | Submitting it to a real API server | Partly — `admission review` evaluates offline, which is not the same as the server's answer |
 | Admission actually enforces this | The full admission chain, in your cluster, in order | No |
-| The workload behaves this way at runtime | Observation of the running cluster | No |
+| The workload behaves this way at runtime | Observation of the running cluster | No. `posture contain` reads the evidence your sensors and audit log exported; evidence can take a verdict away, and a quiet log or silent sensor never proves a behaviour |
 
 A clean audit is evidence about the first row. It is not evidence about the fourth.
 
@@ -257,7 +260,7 @@ Not gaps to be filled later. Different tools:
 | Not covered | Use instead |
 | --- | --- |
 | Vulnerabilities inside image layers, SBOM extraction | Trivy, Grype |
-| Runtime syscalls, process execution, file integrity | Falco, and the commercial runtime products |
+| Watching syscalls, process execution and file integrity as they happen | Falco, Tetragon, and the commercial runtime products. kube-noob reads what they exported afterwards ([runtime-security.md](runtime-security.md)) |
 | Cloud IAM, VPC and managed control-plane posture | A CSPM |
 | Helm's own error messages and template line numbers | Nothing, currently — the broken line numbers originate in Helm's renderer, and a tool reading post-render output inherits them. kube-noob audits the rendered manifests and says so. |
 | Whether a cluster is compliant with a framework | A mapping is not an attestation. See below. |
