@@ -302,9 +302,12 @@ ESCAPE_FILES = (
 #: cgroup v1 files of the release_agent escape. Any file may carry the name, and cgroup v1 checks CAP_SYS_ADMIN in the
 #: node's own user namespace in the write handler, after security_file_permission (CVE-2022-0492): never holds.
 ESCAPE_NAMES = frozenset({"release_agent", "notify_on_release"})
-#: Another process's root or working directory, through /proc. `/proc/1/root` is the container's own root unless the
-#: pod shares the node's PID namespace (:func:`judged`).
+#: Another process's root or working directory, through /proc. What it reaches is decided in :func:`judged`: in the
+#: container's own PID namespace `/proc/<pid>/root` is that process's root (proc(5)), the same way `/proc/1/root` is;
+#: `hostPID`, `shareProcessNamespace`, or a value that is not a boolean means the process may be another container
+#: or the node, and the path is not read as this container's own file.
 _OTHER_ROOT = re.compile(r"^/proc/([0-9]+)/(?:root|cwd)(?:/|\Z)")
+_PROC_VIEW = re.compile(r"^/proc/([0-9]+)/(root|cwd)(?:/(.*))?\Z")
 #: Prefixes that are the reading process's own root: stripped before a path is compared.
 _OWN_ROOTS = ("/proc/self/root", "/proc/thread-self/root")
 #: A mount source that is a block device on the node: a disk, a partition, a RAID or a device-mapper volume, a Ceph or
@@ -380,6 +383,50 @@ def normal(path: str) -> str:
             if out == prefix or out.startswith(prefix + "/"):
                 out, changed = out[len(prefix) :] or "/", True
     return out
+
+
+def _proc_view(path: str) -> tuple[str, str, str] | None:
+    """`(pid, "root"|"cwd", inner)` for `/proc/<pid>/{root,cwd}[/suffix]`.
+
+    ``inner`` is the absolute path under ``root``. A path under ``cwd`` is not one: the working directory is not in
+    the event, so the suffix is not a path from the root. Empty when there is no suffix."""
+    found = _PROC_VIEW.match(path)
+    if found is None:
+        return None
+    pid, kind, suffix = found.group(1), found.group(2), found.group(3) or ""
+    inner = normal("/" + suffix) if kind == "root" and suffix else ""
+    return pid, kind, inner
+
+
+def _runtime_socket(path: str) -> str:
+    """The runtime socket's own name at ``path``, or "". The names are :data:`kube_noob.audit.rules.RUNTIME_SOCKETS`,
+    matched as the last component, the same way a hostPath is. A path under `/proc/<pid>/cwd` is not one: the suffix
+    is not from the root. A path under `/proc/<pid>/root` is the path under that root."""
+    from kube_noob.audit.rules import RUNTIME_SOCKETS
+
+    seen = path
+    for _ in range(8):
+        view = _proc_view(seen)
+        if view is None or view[1] != "root" or not view[2]:
+            break
+        seen = view[2]
+    if _proc_view(seen) is not None:
+        return ""
+    base = seen.rsplit("/", 1)[-1]
+    return base if base in RUNTIME_SOCKETS else ""
+
+
+def _socket_primitive(access: Access, path: str, via: str) -> Primitive | None:
+    """RC-7 for an open, read or write of a container runtime socket. Holds only when the call went through: whoever
+    reaches one can start containers on the node. A path under another process's cwd does not (see
+    :func:`_runtime_socket`)."""
+    name = _runtime_socket(path)
+    if not name or access.op not in {"read", "open", "write", "write-open"}:
+        return None
+    went = access.ok is True and not access.note
+    where = f" ({path})" + (f", through {via}" if via else "")
+    what = f"a container runtime socket ({name}){where}"
+    return Primitive("RC-7", "escapes-to-node", "holds" if went else "undetermined", what, ESCAPE_BASIS)
 
 
 #: Whose a credential is: the pod's own ServiceAccount token, a token a cloud's webhook projects, a credential file
@@ -497,6 +544,9 @@ def _access_primitive(access: Access) -> _Read:
         state = "holds" if holds else "undetermined"
         primitive = Primitive("RC-7", "escapes-to-node", state, f"{_VERBS[access.op]} {what}", ESCAPE_BASIS)
         return _Read(primitive, why if can_hold and access.op == "write" else "")
+    sock = _socket_primitive(access, access.path, "")
+    if sock is not None:
+        return _Read(sock, why)
     if _OTHER_ROOT.match(access.path):
         what = f"another process's root or working directory opened ({access.path})"
         return _Read(Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS))
@@ -1841,33 +1891,124 @@ def _host_pid(spec: dict[str, Any]) -> bool:
     return spec.get("hostPID") is True
 
 
+def _pid_scope(spec: dict[str, Any]) -> tuple[str, str]:
+    """`("private"|"pod"|"host"|"unreadable", why)`.
+
+    ``private``: this container's own PID namespace, so `/proc/<pid>` is a process of this container. ``pod``:
+    `shareProcessNamespace` (other containers of this pod). ``host``: `hostPID` (the node). ``unreadable``: either
+    field is present and not a boolean -- treating that as private would be the benign default. ``why`` is empty
+    only for ``private``."""
+    if _host_pid(spec):
+        return "host", "the pod shares the node's PID namespace"
+    host = spec.get("hostPID", False)
+    shared = spec.get("shareProcessNamespace", False)
+    if not isinstance(host, bool) or not isinstance(shared, bool):
+        return (
+            "unreadable",
+            "hostPID or shareProcessNamespace is not a boolean, so whose process this is cannot be told",
+        )
+    if shared is True:
+        return "pod", "the pod shares one PID namespace between its containers"
+    return "private", ""
+
+
+def _rejudge(a: Alert, access: Access, path: str, spec: dict[str, Any], *, token_mounted: bool) -> Primitive | None:
+    inner = replace(access, path=path)
+    again = replace(a, access=inner, primitive=_access_primitive(inner).primitive)
+    return judged(again, spec, token_mounted=token_mounted)
+
+
+def _shared_file(access: Access, what: str, inner: str, prefix: str, why: str, spec: dict[str, Any]) -> Primitive:
+    """A credential file reached through another process while the PID namespace is not this container's own.
+
+    A shell or network tool whose read went through holds RC-3: either way a token was read, and which container's
+    file it is is named as not shown. The container's own process, or one that cannot be told, is undetermined --
+    never nothing, because the file may be another container's, and never a hold."""
+    went = access.ok is True and not access.note
+    own, how = _own_process(access, spec)
+    where = f"reached through {prefix} ({why}); which container's file it is is not shown"
+    named = f"{what}, at {inner}"
+    if own is False and went:
+        return _credential_read(access, named, "holds", where, True)
+    if how:
+        where = f"{how}; {where}"
+    return _credential_read(access, named, "undetermined", where, went)
+
+
+def _through_proc(a: Alert, access: Access, spec: dict[str, Any], *, token_mounted: bool) -> Primitive | None:
+    """What an open of `/proc/<pid>/{root,cwd}` shows once the pod spec is known (G532)."""
+    view = _proc_view(access.path)
+    if view is None:
+        return None
+    pid, kind, inner = view
+    prefix = f"/proc/{pid}/{kind}"
+    if kind == "root" and inner and _proc_view(inner) is not None:
+        return _rejudge(a, access, inner, spec, token_mounted=token_mounted)
+    scope, why = _pid_scope(spec)
+    if scope == "private" and kind == "root" and inner:
+        # This container's own filesystem, including a pid other than 1: a private PID namespace has no other pod's
+        # processes. Judged again as the path under the root, so a node credential there still holds.
+        return _rejudge(a, access, inner, spec, token_mounted=token_mounted)
+    if scope == "private":
+        # `/proc/<pid>/root` with nothing under it, or any path under cwd: this container's own, and cwd cannot be
+        # resolved. Not an escape to the node.
+        return None
+    if kind == "root" and inner:
+        if access.op in {"read", "open"}:
+            found = credential(inner)
+            if found is None and inner in projected_tokens(spec, access.container):
+                found = ("a projected ServiceAccount token", OWN)
+            if found is not None and found[1] in {NODE, OTHER_POD}:
+                went = access.ok is True and not access.note
+                how = f"reached through {prefix} ({why})"
+                state = "holds" if went else "undetermined"
+                return _credential_read(access, f"{found[0]}, at {inner}", state, how, went)
+            if found is not None:
+                return _shared_file(access, found[0], inner, prefix, why, spec)
+        sock = _socket_primitive(access, inner, prefix)
+        if sock is not None:
+            return sock
+        escape = _escape_file(inner)
+        if escape is not None and access.op in _VERBS:
+            what, can_hold = escape
+            holds = can_hold and access.op == "write" and access.ok is True and not access.note
+            text = f"{_VERBS[access.op]} {what}, through {prefix} ({why})"
+            return Primitive("RC-7", "escapes-to-node", "holds" if holds else "undetermined", text, ESCAPE_BASIS)
+    if scope == "pod":
+        # Another container of this pod, and the path names no credential, socket or escape file. Not the node.
+        return None
+    opened = "root" if kind == "root" else "working directory"
+    what = f"another process's {opened} opened ({access.path}): {why}"
+    return Primitive("RC-7", "escapes-to-node", "undetermined", what, ESCAPE_BASIS)
+
+
 def judged(a: Alert, spec: dict[str, Any], *, token_mounted: bool = True) -> Primitive | None:
-    """The primitive an alert shows about the workload whose pod spec is ``spec`` (G522). ``token_mounted``: whether
-    the spec gives the pod a ServiceAccount token (automount in effect, or a projected or Secret token volume).
+    """The primitive an alert shows about the workload whose pod spec is ``spec`` (G522, G532). ``token_mounted``:
+    whether the spec gives the pod a ServiceAccount token (automount in effect, or a projected or Secret token volume).
 
     A read of the pod's own token, cloud credentials or kubeconfig by the container's own process is no primitive --
     unless it is the ServiceAccount token and the spec mounts none, which is drift (rt28 M1); by a shell or network
     tool it holds RC-3 when the read went through; by any other process, or one that cannot be told, it is
     undetermined and says why. The node's own credentials, another pod's token, and any credential reached through a
     hostPath hold RC-3 whatever read them. A write through a hostPath to the node's /etc, root's SSH keys, the kubelet's
-    state, the cron spool or an escape file holds RC-7 when it went through. `/proc/1/root` is the container's own root
-    unless the pod shares the node's PID namespace."""
+    state, the cron spool or an escape file holds RC-7 when it went through. An open, read or write of a container
+    runtime socket holds RC-7 when it went through. `/proc/<pid>/root` is this container's own root unless the pod
+    shares the node's PID namespace, or one PID namespace between its containers, or that field is not a boolean."""
     access = a.access
     if access is None:
         return a.primitive
-    other = _OTHER_ROOT.match(access.path)
-    if other is not None and other.group(1) == "1" and not _host_pid(spec):
-        # The container's own first process: its root is the container's, read as the path under it.
-        if not access.path.startswith("/proc/1/root/"):
-            return None
-        inner = replace(access, path=normal(access.path[len("/proc/1/root") :]))
-        again = replace(a, access=inner, primitive=_access_primitive(inner).primitive)
-        return judged(again, spec, token_mounted=token_mounted)
+    if _proc_view(access.path) is not None:
+        return _through_proc(a, access, spec, token_mounted=token_mounted)
     host, sure = _host_path(access, spec) if access.path else ("", False)
     if host:
         found = _through_host(access, host, sure)
         if found is not None:
             return found
+        sock = _socket_primitive(access, host, f"a hostPath volume ({access.path})")
+        if sock is not None:
+            if sock.state == "holds" and not sure:
+                return replace(sock, state="undetermined")
+            return sock
     prim = a.primitive
     found_cred = credential(access.path) if access.op in {"read", "open"} else None
     if found_cred is None and access.op in {"read", "open"} and access.path in projected_tokens(spec, access.container):
