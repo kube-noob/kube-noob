@@ -564,7 +564,7 @@ def _sensed(
             ref: sensor_module.judged(a, sites_by_ref[ref].spec, token_mounted=mounted.get(ref, True)) for ref in owners
         }
         how = f"{a.sensor} {a.hook or a.rule}, {a.at or 'an unknown time'}"
-        where = {"RC-7": "node", "RC-3": "credential"}
+        where = {"RC-7": "node", "RC-3": "credential", "RC-1": "running"}
         put: list[tuple[str, str, str, Any]] = []
         for ref, alert_oid, alert_dst in targets:
             prim = prims.get(ref)
