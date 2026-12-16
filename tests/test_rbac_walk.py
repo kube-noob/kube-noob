@@ -423,21 +423,33 @@ def test_an_object_under_a_group_no_rule_reads_stops_the_walk_beside_a_readable_
 def test_a_role_that_is_bound_but_not_here_is_disclosed_and_never_implied_read(tmp_path: Path) -> None:
     """What this lesson cannot do with the rules there are, pinned so it stays said.
 
-    A binding to the built-in `admin` ClusterRole, which no manifest carries, beside an unrelated harmless Role:
-    KN-S015 and KN-S017 read the Role that is here and are silent, so the Role hops hold. That is true of what
-    their titles claim -- "No Role or ClusterRole here ..." -- and it says nothing about what the ServiceAccount
-    can do. No rule joins a binding to its role, so the hop's own sentence has to carry the limit.
+    A binding to a ClusterRole no manifest carries and nothing builds in, beside an unrelated harmless Role:
+    KN-S015 and KN-S017 read the Role that is here and are silent, so the wildcard hop holds. That is true of what
+    its title claims -- "No Role or ClusterRole here ..." -- and it says nothing about what the ServiceAccount can
+    do, so the hop's own sentence carries the limit. KN-S017 does not call that binding clean: it says it could
+    not read the role (G534).
     """
-    to_admin = _binding(ref="{apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: admin}")
-    walked = _tool(tmp_path, _without("RoleBinding") + "---\n" + to_admin, False)
+    to_unknown = _binding(ref="{apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ops-tooling}")
+    walked = _tool(tmp_path, _without("RoleBinding") + "---\n" + to_unknown, False)
     steps = {s["step"]: s for s in walked["steps"]}
-    for hop in ("no-role-uses-a-wildcard", "no-role-carries-an-escalation-grant"):
-        assert steps[hop]["verdict"] == M.HOLDS, steps[hop]
-        assert "here" in steps[hop]["title"], f"{hop}'s title no longer scopes its claim to the input"
-        assert "not in this input was not read" in steps[hop]["why"], steps[hop]["why"]
+    hop = steps["no-role-uses-a-wildcard"]
+    assert hop["verdict"] == M.HOLDS, hop
+    assert "here" in hop["title"], "the wildcard hop's title no longer scopes its claim to the input"
+    assert "not in this input was not read" in hop["why"], hop["why"]
+    assert steps["no-role-carries-an-escalation-grant"]["verdict"] != M.HOLDS
     for step in walked["steps"]:
         for overclaim in ("bound to", "can do", "least privilege", "is allowed"):
             assert overclaim not in step["title"], f"{step['step']} claims {overclaim!r}, which no rule here decides"
+
+
+def test_a_binding_to_the_built_in_admin_role_fails_the_escalation_hop(tmp_path: Path) -> None:
+    """The lesson used to pin this as a limit: no rule joined a binding to its role, so a binding to the built-in
+    `admin` ClusterRole held the escalation hop. KN-S017 reads admin's documented rules now (G534)."""
+    to_admin = _binding(ref="{apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: admin}")
+    walked = _tool(tmp_path, _without("RoleBinding") + "---\n" + to_admin, False)
+    steps = {s["step"]: s for s in walked["steps"]}
+    assert steps["no-role-uses-a-wildcard"]["verdict"] == M.HOLDS
+    assert steps["no-role-carries-an-escalation-grant"]["verdict"] == M.FAILS
 
 
 @pytest.mark.parametrize(

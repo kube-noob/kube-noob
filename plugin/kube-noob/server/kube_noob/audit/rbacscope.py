@@ -30,6 +30,9 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 from kube_noob.audit.model import Severity
+from kube_noob.audit.podspec import selector_matches
+from kube_noob.audit.rbac_legacy import OPENSHIFT_RBAC_GROUP, legacy_rbac
+from kube_noob.grants import BUILTIN_CLUSTER_ROLES, BUILTIN_ROLES
 from kube_noob.yamlio import Document, PathT
 
 #: One finding, for the rule to make: where, what it says, and the severity when it is not the rule's own.
@@ -72,9 +75,22 @@ RESOURCE_GROUPS: dict[str, frozenset[str]] = {
     "jobs": frozenset({"batch"}),
     "cronjobs": frozenset({"batch"}),
     "deploymentconfigs": frozenset({"apps.openshift.io", ""}),
+    "serviceaccounts/token": frozenset({""}),
 }
 
 _RBAC_GROUP = "rbac.authorization.k8s.io"
+
+#: The labels the bootstrap policy gives every default ClusterRole, cluster-admin among them. A selector that
+#: matches them aggregates cluster-admin's rules (`*` on `*`); an empty one (`{}`) matches every ClusterRole.
+BOOTSTRAP_LABELS = {"kubernetes.io/bootstrapping": "rbac-defaults"}
+#: "At each start-up, the API server updates default cluster roles with any missing permissions ... To opt out of
+#: this reconciliation, set the rbac.authorization.kubernetes.io/autoupdate annotation on a default cluster role
+#: or rolebinding to false" (https://kubernetes.io/docs/reference/access-authn-authz/rbac/#auto-reconciliation).
+AUTOUPDATE = "rbac.authorization.kubernetes.io/autoupdate"
+#: KN-S017's reason when a binding's role is not one it can read: a fixed phrase, never the input's name (class 7).
+UNKNOWN_ROLE = (
+    "a binding here names a role that is neither in this input nor a built-in one, so what it grants is not known"
+)
 
 
 def rules_of(d: Document) -> list[tuple[int, dict[str, Any]]]:
@@ -159,7 +175,28 @@ def bound_where(d: Document, bindings: Iterable[Document], partial_bundle: bool)
 def escalation_paths(d: Document, scope: str, where: str) -> Iterator[Found]:
     """KN-S017's findings on one Role or ClusterRole. ``scope`` is ``"role"`` for a Role and otherwise what
     `bound_where` answered."""
-    role_rules = rules_of(d)
+    yield from _aggregates_cluster_admin(d, scope)
+    yield from _paths(d.kind, rules_of(d), scope, where)
+
+
+def _aggregates_cluster_admin(d: Document, scope: str) -> Iterator[Found]:
+    """An aggregationRule whose selector matches cluster-admin: the control plane fills the role with every rule of
+    every ClusterRole the selector matches, so it holds `*` on `*` wherever it is bound (G534). Its own `rules`
+    are what KN-S017 otherwise reads, and they are overwritten, so this is read from the selector."""
+    agg = d.data.get("aggregationRule") if d.kind == "ClusterRole" and isinstance(d.data, dict) else None
+    selectors = agg.get("clusterRoleSelectors") if isinstance(agg, dict) else None
+    for i, selector in enumerate(selectors if isinstance(selectors, list) else []):
+        if isinstance(selector, dict) and selector_matches(selector, BOOTSTRAP_LABELS):
+            yield (
+                ("aggregationRule", "clusterRoleSelectors", i),
+                "aggregationRule selects every ClusterRole labelled kubernetes.io/bootstrapping: rbac-defaults, "
+                "cluster-admin among them, so this role holds every verb on every resource wherever it is bound.",
+                Severity.CRITICAL if scope == "cluster" else None,
+            )
+            return
+
+
+def _paths(kind: str, role_rules: list[tuple[int, dict[str, Any]]], scope: str, where: str) -> Iterator[Found]:
     # A ClusterRole is rated as one unless the input shows the whole of where it is bound.
     wide = scope in ("cluster", "unread")
     confined = f" Only a RoleBinding binds this ClusterRole in this input, in {where}." if scope == "namespaces" else ""
@@ -210,10 +247,10 @@ def escalation_paths(d: Document, scope: str, where: str) -> Iterator[Found]:
                         "under a ClusterRoleBinding this hands over the values of every Secret in the cluster, "
                         f"not only the names. Where it is bound was not read: {where}."
                     )
-                message = f"{d.kind} grants {values} on Secrets, which returns their contents: {reach}"
+                message = f"{kind} grants {values} on Secrets, which returns their contents: {reach}"
             else:
                 sev = Severity.HIGH if wide else Severity.LOW
-                message = f"{d.kind} can read Secrets.{confined}"
+                message = f"{kind} can read Secrets.{confined}"
             yield at, message, sev
         if names(rr, "pods/exec", "pods/attach") and verbs & {"create", "*"}:
             yield at, "Grants exec/attach into pods.", Severity.MEDIUM
@@ -246,6 +283,100 @@ def escalation_paths(d: Document, scope: str, where: str) -> Iterator[Found]:
             )
         if names(rr, "persistentvolumes") and verbs & {"create", "*"}:
             yield at, "Can create PersistentVolumes, including hostPath.", None
+        # TokenRequest: a token for a ServiceAccount is every right that ServiceAccount holds. `resourceNames`
+        # confines it to the ServiceAccounts named, which is still theirs (posture ranks both, G534).
+        if names(rr, "serviceaccounts/token") and verbs & {"create", "*"}:
+            if named_only(rr):
+                yield (
+                    at,
+                    "Can mint tokens for the ServiceAccounts it names (create on serviceaccounts/token) and act as "
+                    f"each of them.{confined}",
+                    Severity.MEDIUM,
+                )
+            else:
+                yield (
+                    at,
+                    "Can mint a token for any ServiceAccount in its scope (create on serviceaccounts/token) and act "
+                    f"as it, with every right that ServiceAccount holds.{confined}",
+                    Severity.HIGH if wide else Severity.MEDIUM,
+                )
+
+
+def risky_builtin_cluster_roles(scope: str) -> list[str]:
+    """The built-in ClusterRoles whose documented rules KN-S017 reports under ``scope`` (``"cluster"`` for a
+    ClusterRoleBinding, ``"role"`` for a RoleBinding): the names the admission policy refuses a binding to, computed
+    from the same tables and the same reading so the two cannot drift (class 9)."""
+    return sorted(
+        name
+        for name, rules in BUILTIN_CLUSTER_ROLES.items()
+        if any(True for _ in _paths("ClusterRole", list(enumerate(rules)), scope, ""))
+    )
+
+
+def _role_ref(b: Document) -> tuple[str, str] | None:
+    """(kind, name) of the role a binding names, read as posture reads it (`attack_paths._grants`): a Role only for
+    a RoleBinding whose roleRef says Role, otherwise a ClusterRole. An OpenShift 3 binding is converted first."""
+    data: dict[str, Any] | None = b.data if isinstance(b.data, dict) else None
+    if data is not None and b.api_version.rpartition("/")[0] in ("", OPENSHIFT_RBAC_GROUP):
+        data, _note = legacy_rbac(data, b.kind)
+    ref = data.get("roleRef") if data is not None else None
+    if not isinstance(ref, dict) or not isinstance(ref.get("name"), str) or not ref["name"]:
+        return None
+    return ("Role" if ref.get("kind") == "Role" and b.kind == "RoleBinding" else "ClusterRole"), ref["name"]
+
+
+def _ref_of(kind: str, namespace: str, name: str) -> str:
+    return f"ClusterRole/{name}" if kind == "ClusterRole" else f"Role/{namespace}/{name}"
+
+
+def _opts_out(d: Document) -> bool:
+    meta = d.data.get("metadata") if isinstance(d.data, dict) else None
+    notes = meta.get("annotations") if isinstance(meta, dict) else None
+    return isinstance(notes, dict) and notes.get(AUTOUPDATE) == "false"
+
+
+def builtin_bindings(
+    bindings: Iterable[Document], roles: Iterable[Document]
+) -> tuple[list[tuple[Document, Found]], bool]:
+    """KN-S017 on the bindings whose role is a built-in one (G534): its documented rules (`kube_noob.grants`, the
+    tables posture reads) judged as the same rules in the input are, under a ClusterRoleBinding across the cluster
+    and under a RoleBinding in its namespace. A role of that name in the input replaces them only when it opts out
+    of reconciliation (`AUTOUPDATE`); otherwise the API server adds the documented rules back, and both are read.
+
+    The second value is whether a binding names a role this cannot read at all: not in the input, not built in, or
+    no readable roleRef. The rule says so (`UNKNOWN_ROLE`) rather than reading that binding as clean.
+    """
+    held: dict[str, list[Document]] = {}
+    for d in roles:
+        held.setdefault(_ref_of(d.kind, d.namespace or "<default>", d.name), []).append(d)
+    found: list[tuple[Document, Found]] = []
+    unknown = False
+    for b in bindings:
+        named = _role_ref(b)
+        if named is None:
+            unknown = True
+            continue
+        kind, name = named
+        namespace = b.namespace or "<default>"
+        rules = BUILTIN_CLUSTER_ROLES.get(name) if kind == "ClusterRole" else BUILTIN_ROLES.get((namespace, name))
+        in_input = held.get(_ref_of(kind, namespace, name), [])
+        if rules is None:
+            unknown = unknown or not in_input  # a role in the input is judged as itself
+            continue
+        if in_input and all(_opts_out(d) for d in in_input):
+            continue
+        lead = (
+            f"{b.kind} binds the built-in {kind} '{name}'. The {kind} of that name in this input does not set "
+            f'{AUTOUPDATE}: "false", so the API server adds its documented rules back at every start, and they are '
+            "read: "
+            if in_input
+            else f"{b.kind} binds the built-in {kind} '{name}', which is not in this input, so its documented rules "
+            "are read: "
+        )
+        scope = "cluster" if b.kind == "ClusterRoleBinding" else "role"
+        for _at, message, severity in _paths(kind, list(enumerate(rules)), scope, ""):
+            found.append((b, (("roleRef", "name"), lead + message, severity)))
+    return found, unknown
 
 
 def operator_groups_only(groups: object) -> list[str]:
