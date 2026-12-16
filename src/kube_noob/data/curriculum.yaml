@@ -523,13 +523,18 @@ tracks:
               role here is read, bound or not; a role a binding names that is not in this input was not read
             rules: [KN-S015]
           - id: no-role-carries-an-escalation-grant
-            title: No Role or ClusterRole here carries a grant KN-S017 lists as a privilege-escalation path
+            title: >-
+              No Role or ClusterRole here, and no built-in role a binding here names, carries a grant KN-S017
+              lists as a privilege-escalation path
             needs: [Role, ClusterRole]
             holds: >-
               no Role or ClusterRole in this input grants escalate, bind or impersonate; reads Secrets other than
               by get on named ones; creates pods/exec or pods/attach; names nodes/proxy; creates or changes
-              workloads; patches ephemeral containers; creates PersistentVolumes; or writes ControllerRevisions.
-              That list is the whole of what KN-S017 reads, and a role not in this input was not read
+              workloads; patches ephemeral containers; creates PersistentVolumes; writes ControllerRevisions;
+              creates ServiceAccount tokens; or aggregates cluster-admin through its aggregationRule. A binding to
+              a built-in role (edit, admin, view and the others kube-noob knows) is judged by that role's
+              documented rules (G534). That list is the whole of what KN-S017 reads, and a role that is neither
+              in this input nor built in was not read
             rules: [KN-S017]
           - id: no-long-lived-token-secret
             title: A Secret is here, and none of them is a long-lived ServiceAccount token
@@ -643,7 +648,8 @@ tracks:
           - A step-up is three questions about one pod. Can the process gain privileges inside its container, is the
             container the node in all but name, and can the identity the pod carries grant itself more.
           - A role that may escalate or bind can write itself any right in its namespace, and one that may create
-            serviceaccounts/token mints a new identity. KN-S017 reads the first; kube-noob posture contain reads both.
+            serviceaccounts/token mints a new identity. KN-S017 reads both in the manifests; kube-noob posture contain
+            reads both and calls the token a new identity.
           - A review is about the files it read. A command run in the pod, a sensor alert in it and a cloud role its
             account took are in exports nobody's manifest holds, and evidence can take a verdict away, never give one.
         steps:
@@ -691,10 +697,11 @@ tracks:
             # Measured (G401, again for G511): abstains with no Role or ClusterRole, so a bundle with none stops here.
             needs: [Role, ClusterRole]
             holds: >-
-              no role in this input grants escalate, bind or impersonate, or any other grant KN-S017 lists. KN-S017
-              does not read create on serviceaccounts/token, which mints a token for another account; kube-noob
-              posture contain does, and calls it a new identity. A role a binding names that is not in this input
-              was not read
+              no role in this input grants escalate, bind or impersonate, create on serviceaccounts/token (which mints
+              a token for another account), or any other grant KN-S017 lists; kube-noob posture contain reads the
+              token grant too, and calls it a new identity. A binding to a built-in role is judged by that role's
+              documented rules (G534); a role a binding names that is neither in this input nor built in was not
+              read
             rules: [KN-S017]
           - id: nothing-was-done-with-it-since
             title: Nothing has stepped up in the running pod since it was reviewed

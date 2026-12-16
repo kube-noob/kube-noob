@@ -244,8 +244,8 @@ anything stepped up in the running pod since the review -- a command run in it, 
 another address, a cloud role its account took. `kube-noob posture contain` reads those from the exports, given with
 their own flags or as one `--evidence` directory, and each can only take its verdict away.
 
-The role hop says what it does not read: `create` on `serviceaccounts/token` mints a token for another account, and
-KN-S017 does not list it. `posture contain` does, and calls it a new identity (its RC-3) -- the
+The role hop reads `create` on `serviceaccounts/token`, which mints a token for another account: KN-S017 lists it
+since G534. `posture contain` reads it too, and calls it a new identity (its RC-3) -- the
 [containment video](../demos/video/stage/videos.json) (`containment`) shows that run on
 `tests/fixtures/containment/stepup`.
 
