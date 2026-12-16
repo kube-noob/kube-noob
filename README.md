@@ -23,6 +23,12 @@ kube-noob policy reach --from web/frontend --to shop/payments --port 9090 -f exa
 kube-noob policy explain -f examples/denial-multi.txt
 ```
 
+Before `examples copy` (0.9.3):
+
+```bash
+curl --create-dirs -fsSL -o examples/netpol-admin-tiers.yaml https://raw.githubusercontent.com/kube-noob/kube-noob/main/examples/netpol-admin-tiers.yaml -o examples/denial-multi.txt https://raw.githubusercontent.com/kube-noob/kube-noob/main/examples/denial-multi.txt
+```
+
 **Which policy governs this traffic?** `AdminNetworkPolicy` → `NetworkPolicy` → `BaselineAdminNetworkPolicy`, in
 cluster order, naming the tier, policy and rule that decided. A checker reading NetworkPolicy alone gives a
 **wrong** answer wherever a platform team set cluster-wide guardrails, not a narrower one.
@@ -34,9 +40,8 @@ must-gathers triaged into a case draft that says what could not be read; OpenShi
 manifests and admission policies; 6 tracks, 25 lessons. `kube-noob gate` puts any of it in CI with SARIF and one
 exception list, and a design request runs the 7-step protocol. All of it: [use-cases.md](docs/use-cases.md).
 
-**Is this workload contained?** `posture contain` reads exported audit logs and Falco, Tetragon or Hubble output.
-Silence is no pass: `kube-noob posture contain -f your-export/ --evidence your-evidence/`
-([guide](docs/runtime-security.md)).
+**Contained?** `posture contain` reads audit and sensor logs; silence is no pass
+([runtime guide](docs/runtime-security.md)).
 
 ## Who does the thinking
 
