@@ -44,6 +44,10 @@ def load(video: str, facts: vfacts.Facts) -> dict[str, Any]:
                 s["payoff"] = facts.payoff()
             if s.get("kind") == "hops":
                 s["hops"] = facts.walk(s["walk"])
+            if "contain" in s:  # lanes, peers, evidence: the schema ties each board to the kind that draws it
+                s["board"] = facts.contain(s["contain"])
+                if s["board"]["kind"] != s["kind"]:
+                    raise SystemExit(f"{video}: a {s['kind']} scene cannot draw the {s['contain']} board")
             if "answer" in s:
                 s["answer"] = [facts.fill(a) for a in s["answer"]]
             if "gauge" in s:

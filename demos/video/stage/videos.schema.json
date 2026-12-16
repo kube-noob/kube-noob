@@ -96,6 +96,9 @@
             "explain",
             "local",
             "hops",
+            "lanes",
+            "peers",
+            "evidence",
             "shell",
             "cta",
             "end"
@@ -160,6 +163,16 @@
             "complete",
             "broken",
             "fragment"
+          ]
+        },
+        "contain": {
+          "description": "For a lanes, peers or evidence scene: which containment board it draws (CONTAIN_BOARDS in ../facts.py). video_script.py fills the scene's board from that run of `kube-noob posture contain --format json`, so no lane, count, state, time or exit code is typed here.",
+          "enum": [
+            "stepup",
+            "fix",
+            "lateral",
+            "files",
+            "sequence"
           ]
         },
         "gauge": {
@@ -298,6 +311,96 @@
                   ]
                 }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "lanes",
+                  "peers",
+                  "evidence"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "contain"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "contain"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "lanes"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "contain": {
+                "enum": [
+                  "stepup",
+                  "fix"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "peers"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "contain": {
+                "enum": [
+                  "lateral"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "evidence"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "contain": {
+                "enum": [
+                  "files",
+                  "sequence"
+                ]
+              }
             }
           }
         }

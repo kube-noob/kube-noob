@@ -401,17 +401,14 @@ def _contain_cli(where: Path, *extra: str, fmt: str = "text") -> tuple[int, str]
 
 
 def test_the_containment_video_shows_what_posture_contain_printed(facts: vfacts.Facts) -> None:
-    """Every verdict, exit code and count the video says is the command's own on the bundle it names, and every line
-    on screen that is not a comment, the command or a marker of what was left out is a line the command printed --
-    but for the step-up ledger, which is the report's own `ledger.cut`, one line per field."""
+    """Every verdict, exit code and count the video says is the command's own on the bundle it names; what each
+    board draws is held by tests/test_video_containment_boards.py (G535), and the opening terminal shows the
+    bundle's own lines."""
     root = ROOT / vfacts.CONTAIN
-    printed: dict[str, list[str]] = {}
     for name, extra in (("stepup", ()), ("lateral", ()), ("runtime", vfacts.CONTAIN_EVIDENCE)):
-        code, out = _contain_cli(root / name, *extra)
-        printed[name] = out.splitlines()
+        code, _ = _contain_cli(root / name, *extra)
         assert facts.get(f"contain.{'runtime' if name == 'runtime' else name}_exit") == code, name
-    clean, out = _contain_cli(root / "runtime")
-    printed["runtime"] += out.splitlines()  # the evidence scene shows the run without the evidence first
+    clean, _ = _contain_cli(root / "runtime")
     assert facts.get("contain.runtime_clean_exit") == clean == 0
     assert (facts.get("contain.stepup_exit"), facts.get("contain.lateral_exit"), facts.get("contain.runtime_exit")) == (
         1,
@@ -427,27 +424,6 @@ def test_the_containment_video_shows_what_posture_contain_printed(facts: vfacts.
     assert facts.get("contain.evidence_files") == len(report["evidence"]["files"]) == 4
     assert facts.get("contain.taken") == len(report["workloads"][0]["reasons"]) == len(vfacts.CONTAIN_TAKEN)
 
-    def shown(recording: str) -> list[str]:
-        return [
-            ln
-            for ln in facts.recording(recording)
-            if not ln.startswith(("# ", "$ ", "… ")) and not re.fullmatch(r"  \d+ path\(s\) out: change .+", ln)
-        ]
-
-    for recording, run in (
-        ("contain:stepup", "stepup"),
-        ("contain:lateral", "lateral"),
-        ("contain:evidence", "runtime"),
-        ("contain:taken", "runtime"),
-    ):
-        lines = shown(recording)
-        assert lines and all(ln in printed[run] for ln in lines), (recording, set(lines) - set(printed[run]))
-    ledger = [ln for ln in facts.recording("contain:stepup") if " path(s) out: change " in ln]
-    assert [ln.split(": change ", 1)[1] for ln in ledger] == list(dict.fromkeys(c["field"] for c in w["ledger"]["cut"]))
-    assert sum(int(ln.split()[0]) for ln in ledger) == facts.get("contain.stepup_paths")
-    for recording in ("contain:stepup", "contain:lateral", "contain:taken", "contain:fix"):
-        code = {"contain:taken": 5}.get(recording, 1)
-        assert facts.recording(recording)[-1] == f"$ echo $?  -> {code}", recording
     pod = facts.recording("contain:pod")
     text = (root / "stepup" / "manifests.yaml").read_text(encoding="utf-8")
     assert all(ln.strip() in text for ln in pod[1:] if ln.startswith("  "))  # the bundle's own lines
@@ -464,9 +440,9 @@ def test_the_fix_scene_tells_closed_from_still_open_from_only_undetermined(facts
     counts = (facts.get("contain.fix_closed"), facts.get("contain.fix_open"), facts.get("contain.fix_undetermined"))
     assert counts == (len(w["closed"]), len(w["stillOpen"]), len(w["nowUndetermined"]))
     assert all(counts) and sum(counts) == facts.get("contain.stepup_paths")  # every path out lands in exactly one
-    shown = "\n".join(facts.recording("contain:fix"))
-    assert f"{counts[0]} closed, {counts[1]} still open, {counts[2]} now undetermined" in shown
-    assert facts.recording("contain:fix")[1].endswith("--fix fixed.yaml")
+    board = facts.contain("fix")
+    assert f"{counts[0]} closed, {counts[1]} still open, {counts[2]} now undetermined" in board["line"]
+    assert board["command"].endswith("--fix fixed.yaml")
 
 
 def test_the_containment_video_refuses_to_render_a_story_the_command_no_longer_tells(
@@ -507,15 +483,10 @@ def test_the_containment_video_refuses_to_render_a_story_the_command_no_longer_t
 
 def test_a_shell_scene_needs_its_terminal_lines() -> None:
     schema = json.loads((VIDEO / "stage" / "videos.schema.json").read_text(encoding="utf-8"))
-    spec = _spec()
-    shells = [s for s in spec["videos"]["containment"]["scenes"] if s["kind"] == "shell"]
-    assert [s["term"] for s in shells] == [
-        ["@contain:stepup"],
-        ["@contain:lateral"],
-        ["@contain:evidence"],
-        ["@contain:taken"],
-        ["@contain:fix"],
-    ]
-    bad = json.loads(json.dumps(spec))
-    del next(s for s in bad["videos"]["containment"]["scenes"] if s["kind"] == "shell")["term"]
+    bad = json.loads(json.dumps(_spec()))
+    scene = next(s for s in bad["videos"]["containment"]["scenes"] if s["kind"] == "lanes")
+    scene["kind"] = "shell"
+    del scene["contain"]  # a shell scene draws no board, and with no terminal lines it would draw nothing
     assert list(jsonschema.Draft202012Validator(schema).iter_errors(bad))
+    scene["term"] = ["$ kube-noob --version"]
+    assert not list(jsonschema.Draft202012Validator(schema).iter_errors(bad))

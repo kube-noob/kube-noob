@@ -369,54 +369,44 @@
           "say": "So ask kube noob the one question that matters. Is it contained?"
         },
         {
-          "kind": "shell",
+          "kind": "lanes",
+          "contain": "stepup",
           "min": 10.0,
           "caption": "{contain.stepup_paths} paths out. {contain.stepup_fields} fields to change.",
           "vo": "Not contained. It can step up in the container, onto its node and through its role, and nothing limits its egress. {contain.stepup_paths} paths out, each with the field that closes it. Exit {contain.stepup_exit}.",
-          "say": "Not contained. It can step up in the container, onto its node, and through its role, and nothing limits its egress. {contain.stepup_paths:words} paths out, each with the field that closes it. Exit {contain.stepup_exit:words}.",
-          "term": [
-            "@contain:stepup"
-          ]
+          "say": "Not contained. It can step up in the container, onto its node, and through its role, and nothing limits its egress. {contain.stepup_paths:words} paths out, each with the field that closes it. Exit {contain.stepup_exit:words}."
         },
         {
-          "kind": "shell",
+          "kind": "peers",
+          "contain": "lateral",
           "min": 10.0,
           "caption": "Only as contained as the pods it can reach.",
           "vo": "Lateral movement. This pod holds no token and may call one other pod. That pod shares its node's processes, so this one is not called contained either, and kube-noob names the pod to vouch for.",
-          "say": "Lateral movement. This pod holds no token, and may call one other pod. That pod shares its node's processes, so this one is not called contained either, and kube noob names the pod to vouch for.",
-          "term": [
-            "@contain:lateral"
-          ]
+          "say": "Lateral movement. This pod holds no token, and may call one other pod. That pod shares its node's processes, so this one is not called contained either, and kube noob names the pod to vouch for."
         },
         {
-          "kind": "shell",
+          "kind": "evidence",
+          "contain": "files",
           "min": 9.0,
           "caption": "--evidence DIR: each file to its own reader.",
           "vo": "Now a pod that is contained, and what happened while it ran. Point --evidence at a folder of exports, and each file goes to the reader that reads it, whatever its name.",
-          "say": "Now a pod that is contained, and what happened while it ran. Point the evidence flag at a folder of exports, and each file goes to the reader that reads it, whatever its name.",
-          "term": [
-            "@contain:evidence"
-          ]
+          "say": "Now a pod that is contained, and what happened while it ran. Point the evidence flag at a folder of exports, and each file goes to the reader that reads it, whatever its name."
         },
         {
-          "kind": "shell",
+          "kind": "evidence",
+          "contain": "sequence",
           "min": 13.0,
           "caption": "Evidence can take a verdict away. Never give one.",
-          "vo": "A command run in it. Its token used from another address. A Falco alert. An AWS role taken. The first two are one pod's attack sequence, and kube-noob says so. Each takes the verdict away, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
-          "say": "A command run in it. Its token, used from another address. A Falco alert. An A W S role, taken. The first two are one pod's attack sequence, and kube noob says so. Each takes the verdict away, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back.",
-          "term": [
-            "@contain:taken"
-          ]
+          "vo": "A command run in it, a Falco alert, its token used from another address, then an AWS role taken. kube-noob reads them as one pod's attack sequence, in order. Each takes the verdict away, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
+          "say": "A command run in it, a Falco alert, its token, used from another address, then an A W S role, taken. kube noob reads them as one pod's attack sequence, in order. Each takes the verdict away, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back."
         },
         {
-          "kind": "shell",
+          "kind": "lanes",
+          "contain": "fix",
           "min": 11.0,
           "caption": "{contain.fix_closed} closed. {contain.fix_open} still open. {contain.fix_undetermined} only undetermined.",
           "vo": "Back to the first pod, with --fix. kube-noob writes the fixed manifests and reads them again. {contain.fix_closed} paths are closed, {contain.fix_open} are still open, and {contain.fix_undetermined} are only undetermined: the policy it wrote counts only if your network plugin enforces it.",
-          "say": "Back to the first pod, with the fix flag. kube noob writes the fixed manifests, and reads them again. {contain.fix_closed:words} paths are closed, {contain.fix_open:words} are still open, and {contain.fix_undetermined:words} are only undetermined: the policy it wrote counts only if your network plugin enforces it.",
-          "term": [
-            "@contain:fix"
-          ]
+          "say": "Back to the first pod, with the fix flag. kube noob writes the fixed manifests, and reads them again. {contain.fix_closed:words} paths are closed, {contain.fix_open:words} are still open, and {contain.fix_undetermined:words} are only undetermined: the policy it wrote counts only if your network plugin enforces it."
         },
         {
           "kind": "split",
