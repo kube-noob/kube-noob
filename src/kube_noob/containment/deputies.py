@@ -17,7 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from kube_noob.attack_paths import Grant, _strs, resource_matches
+from kube_noob.attack_paths import Grant, _strs
+from kube_noob.grants import resource_matches
 
 _ACTS = frozenset({"create", "update", "patch", "*"})
 
