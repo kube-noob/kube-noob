@@ -972,19 +972,18 @@ def _runtime_controls() -> list[Control]:
         Control(
             "RUN-ESCAPE",
             "runtime-evidence",
-            "Container escape writes and credential reads a sensor saw",
-            "Did a reviewed pod write to a file that runs code on its node, mount the node's disk, or read a "
-            "credential with a process that is not its own?",
-            ("escape-to-node", "credential-theft"),
+            "Container escape writes, credential reads and runtime pivots a sensor saw",
+            "Did a reviewed pod write to a file that runs code on its node, mount the node's disk, read a "
+            "credential with a process that is not its own, or reach another pod's token, the node's credentials "
+            "or a container runtime socket -- including through another process's /proc root?",
+            ("escape-to-node", "credential-theft", "lateral-movement"),
             ("runtime-evidence",),
             (
                 "a Tetragon kprobe on security_file_permission (a write, mask 2) the kernel let through to "
                 "core_pattern, modprobe, hotplug, poweroff_cmd, binfmt_misc/register, sysrq-trigger or uevent_helper "
                 "holds RC-7; a return not recorded, or a refused one, leaves it undetermined, and so does every write, "
                 "truncate (security_path_truncate) or open (fd_install) of a cgroup v1 release_agent or "
-                "notify_on_release, and any open of another process's root through /proc/PID/root (/proc/1/root is "
-                "the container's own unless the pod has hostPID); paths are compared with ., .., // and "
-                "/proc/self/root resolved",
+                "notify_on_release; paths are compared with ., .., // and /proc/self/root resolved",
                 "a sys_mount (arguments by label, else by position) of a block device on the node that returned "
                 "success holds RC-7; a loop or nbd device, a cgroup, proc, sysfs, binfmt_misc, debugfs, securityfs or "
                 "tracefs mount, a bind mount of /, or one whose return is not recorded, leaves it undetermined",
@@ -999,6 +998,25 @@ def _runtime_controls() -> list[Control]:
                 "token (drift: undetermined); by a shell or network tool that went through, RC-3 holds; by any other "
                 "process, or one that cannot be told, undetermined; the node's own credentials and another pod's "
                 "token in the kubelet's directory hold RC-3 whatever read them",
+                "a path under /proc/<pid>/root is that process's root: in the container's own PID namespace (not "
+                "hostPID, not shareProcessNamespace, both booleans) it is judged as the path under it, including a "
+                "pid other than 1, so a shell reading the token through it holds RC-3 and the entrypoint reading "
+                "its mounted token is nothing, while a node credential or another pod's token there holds RC-3 "
+                "whatever read it; /proc/<pid>/cwd is not resolved and is not an escape. When the pod shares the "
+                "node's PID namespace, or one PID namespace between its containers, the path is not this "
+                "container's file: a node credential or another pod's kubelet token holds RC-3 when the call went "
+                "through, and which pod is never named; a ServiceAccount token, webhook token, cloud file or "
+                "kubeconfig holds RC-3 when a shell or network tool's read went through and is undetermined for "
+                "the container's own process or one that cannot be told, because the file may be another "
+                "container's; an escape-file write through it holds RC-7 on the same rule as a direct write. "
+                "With hostPID, any other open of that root or cwd stays RC-7 undetermined. With only "
+                "shareProcessNamespace, an open that names none of those is not an escape to the node. A field "
+                "that is present and not a boolean is not read as the container's own namespace",
+                "an open, read or write of a container runtime socket (the names audit.rules.RUNTIME_SOCKETS "
+                "matches as a hostPath's last component: docker.sock, containerd.sock, crio.sock, "
+                "cri-dockerd.sock, podman.sock, dockershim.sock), including through /proc/<pid>/root or a "
+                "hostPath, holds RC-7 when the call went through; a refused one, or one whose result is not "
+                "recorded, is undetermined; a path under /proc/<pid>/cwd is not that socket",
                 "Falco: any alert's own fields, at any priority -- an open (fd.name; an open for writing is never a "
                 "write), a write, pwrite or writev with its result, a mount, an unmount or a setns; stock "
                 "'Detect release_agent File Container Escapes', 'Mount Launched in Privileged Container' and "

@@ -229,7 +229,6 @@ def test_a_write_whose_return_is_not_recorded_or_refused_is_undetermined(ret: in
         _write("/tmp/cgrp/x/notify_on_release"),
         _probe("security_path_truncate", [{"path_arg": {"path": "/proc/sys/kernel/core_pattern"}}], ret={"int_arg": 0}),
         _probe("fd_install", [{"int_arg": 3}, {"file_arg": {"path": "/proc/sys/kernel/core_pattern"}}]),
-        _read("/proc/4242/root/etc/shadow"),
     ],
 )
 def test_an_escape_step_that_is_not_a_write_shown_to_land_is_undetermined(event: Doc) -> None:
@@ -735,3 +734,187 @@ def test_a_pod_process_in_the_nodes_namespaces_the_spec_does_not_declare_is_drif
     declared = [_dep(spec={"hostNetwork": True}, container=APP), *BASE]
     assert _escape(_run([_exec_in({"net": {"is_host": True}})], declared)) == []
     assert _escape(_run([_exec_in({"net": {"is_host": False}})])) == []
+
+
+# -- another process's root, and the container runtime socket (G532) ----------------------------------------------
+
+OTHER_POD = "/var/lib/kubelet/pods/0f1e/volumes/kubernetes.io~projected/kube-api-access-x/token"
+NODE_PKI = "/var/lib/kubelet/pki/kubelet-client-current.pem"
+HOST_PID = [_dep(spec={"hostPID": True}, container=APP), *BASE]
+SHARED_POD = [_dep(spec={"shareProcessNamespace": True}, container=APP), *BASE]
+
+
+def _via(path: str) -> str:
+    return "/proc/4242/root" + path
+
+
+def test_a_private_pid_namespace_reads_another_process_root_as_this_containers_file() -> None:
+    """A private PID namespace has no other pod's processes. `/proc/<pid>/root` is this container's filesystem,
+    pid 1 or not: a shell reading the token through it holds RC-3, the entrypoint reading its mounted token is
+    nothing, `/etc/shadow` is not an escape, and a node credential under that root still holds -- the path names
+    the node. cwd is not resolved, and neither is `/proc/<pid>/root` with nothing under it."""
+    assert _escape(_run([_read(_via("/etc/shadow"))])) == []
+    assert _escape(_run([_read("/proc/4242/root")])) == []
+    assert _escape(_run([_read("/proc/4242/cwd/etc/shadow")])) == []
+    assert _escape(_run([_read("/proc/4242/cwd/run/docker.sock")])) == []
+    edge = _one(_run([_read(_via(TOKEN))]))
+    assert (edge["objective"], edge["state"]) == ("RC-3", "holds"), edge["to"]
+    assert _escape(_run([_read(_via(TOKEN), binary="/app/server", pid=1)], MOUNTED)) == []
+    drift = _one(_run([_read(_via(TOKEN), binary="/app/server", pid=1)]))
+    assert drift["state"] == "undetermined" and "a token is mounted that the manifest says is not" in drift["to"]
+    node = _one(_run([_read(_via(NODE_PKI), binary="/app/server", pid=1)]))
+    assert (node["objective"], node["state"]) == ("RC-3", "holds") and "node" in node["to"]
+    other = _one(_run([_read(_via(OTHER_POD), binary="/app/server", pid=1)]))
+    assert (other["objective"], other["state"]) == ("RC-3", "holds") and "another pod" in other["to"]
+    landed = _one(_run([_write(_via("/proc/sys/kernel/core_pattern"))]))
+    assert (landed["objective"], landed["state"]) == ("RC-7", "holds"), landed["to"]
+    # A path that normalises out of /proc is the path it resolves to, not a pivot.
+    assert _escape(_run([_read("/proc/4242/root/etc/../../app/config.yaml", binary="/app/server", pid=1)])) == []
+    sock = _one(_run([_read("/proc/4242/root/var/../var/run/docker.sock", binary="/app/server", pid=1)]))
+    assert sock["state"] == "holds" and "docker.sock" in sock["to"]
+
+
+def test_a_shared_pid_namespace_does_not_read_the_path_as_this_containers_file() -> None:
+    """hostPID or shareProcessNamespace: the process may be another container or the node. Do not unwrap as this
+    container's file, and do not name the other pod. A path that itself names the node or another pod's token
+    holds when the call went through. A generic token read by the container's own process is undetermined, never
+    nothing; by a shell or network tool it holds, and says which container is not shown."""
+    shadow = _one(_run([_read(_via("/etc/shadow"))], HOST_PID))
+    assert (shadow["objective"], shadow["state"]) == ("RC-7", "undetermined")
+    assert "node's PID namespace" in shadow["to"]
+    # hostPID wins over a shared pod namespace: the open may be the node's.
+    both = [_dep(spec={"hostPID": True, "shareProcessNamespace": True}, container=APP), *BASE]
+    assert "node's PID namespace" in _one(_run([_read(_via("/etc/shadow"))], both))["to"]
+    cwd = _one(_run([_read("/proc/4242/cwd/run/docker.sock")], HOST_PID))
+    assert cwd["state"] == "undetermined" and "working directory" in cwd["to"] and "runtime socket" not in cwd["to"]
+    other = _one(_run([_read(_via(OTHER_POD), binary="/app/server", pid=1)], HOST_PID))
+    assert (other["objective"], other["state"]) == ("RC-3", "holds") and "another pod" in other["to"]
+    assert "reached through /proc/4242/root" in other["to"] and "pod the" not in other["to"]
+    node = _one(_run([_read(_via(NODE_PKI), binary="/usr/bin/curl", pid=40)], HOST_PID))
+    assert node["state"] == "holds" and "node" in node["to"]
+    refused = _one(_run([_read(_via(NODE_PKI), binary="/app/server", pid=1, ret=-13)], HOST_PID))
+    assert refused["state"] == "undetermined" and refused["objective"] == "RC-3"
+    own = _one(_run([_read(_via(TOKEN), binary="/app/server", pid=1)], MOUNTED_HOST))
+    assert own["objective"] == "RC-3" and own["state"] == "undetermined"
+    assert "which container" in own["to"] and "node's PID namespace" in own["to"]
+    shell = _one(_run([_read(_via(TOKEN), binary="/bin/sh", pid=9)], MOUNTED_HOST))
+    assert shell["state"] == "holds" and "which container" in shell["to"]
+    # shareProcessNamespace alone is not an escape to the node, and not this container's own file.
+    assert _escape(_run([_read(_via("/etc/shadow"))], SHARED_POD)) == []
+    side = _one(_run([_read(_via(TOKEN), binary="/app/server", pid=1)], MOUNTED_SHARED))
+    assert side["state"] == "undetermined" and "between its containers" in side["to"]
+    tool = _one(_run([_read(_via(TOKEN), binary="/usr/bin/curl", pid=9)], MOUNTED_SHARED))
+    assert tool["state"] == "holds" and "which container" in tool["to"]
+    hatch = _one(_run([_write(_via("/proc/sys/kernel/core_pattern"))], SHARED_POD))
+    assert (hatch["objective"], hatch["state"]) == ("RC-7", "holds"), hatch["to"]
+    missed = _one(_run([_write(_via("/proc/sys/kernel/core_pattern"), ret=None)], HOST_PID))
+    assert missed["state"] == "undetermined"
+
+
+MOUNTED_HOST = [_dep(spec={"hostPID": True, "automountServiceAccountToken": True}, container=APP), *BASE]
+MOUNTED_SHARED = [
+    _dep(spec={"shareProcessNamespace": True, "automountServiceAccountToken": True}, container=APP),
+    *BASE,
+]
+
+
+def test_a_pid_namespace_field_that_is_not_a_boolean_is_not_the_containers_own() -> None:
+    """A string `true` is not true. Reading it as a private namespace would drop the entrypoint's token read
+    through `/proc/<pid>/root` (its own mounted token is nothing) when the field may mean the namespace is shared."""
+    docs = [
+        _dep(spec={"automountServiceAccountToken": True, "shareProcessNamespace": "true"}, container=APP),
+        *BASE,
+    ]
+    edge = _one(_run([_read(_via(TOKEN), binary="/app/server", pid=1)], docs))
+    assert (edge["objective"], edge["state"]) == ("RC-3", "undetermined")
+    assert "not a boolean" in edge["to"]
+    # The path still names the node, whatever the field says.
+    node = _one(_run([_read(_via(NODE_PKI), binary="/app/server", pid=1)], docs))
+    assert node["state"] == "holds"
+
+
+def test_a_projected_token_through_a_shared_root_follows_the_same_rule() -> None:
+    spec = {"shareProcessNamespace": True, **PROJECTED["spec"]}
+    docs = [_dep(spec=spec, container=PROJECTED["container"]), *BASE]
+    path = _via("/var/run/secrets/vault/vault-token")
+    app = _one(_run([_read(path, binary="/app/server", pid=1)], docs))
+    assert app["state"] == "undetermined" and "projected" in app["to"]
+    shell = _one(_run([_read(path, binary="/bin/sh", pid=4)], docs))
+    assert shell["state"] == "holds" and "which container" in shell["to"]
+
+
+def test_a_container_runtime_socket_holds_only_when_the_call_went_through() -> None:
+    opened = _one(_run([_read("/run/containerd/containerd.sock", binary="/app/server", pid=1)]))
+    assert (opened["objective"], opened["state"]) == ("RC-7", "holds")
+    report = _run([_read("/run/containerd/containerd.sock", binary="/app/server", pid=1)])
+    assert _web(report)["objectives"]["RC-7"] == "not-contained"
+    refused = _one(_run([_read("/var/run/docker.sock", binary="/app/server", pid=1, ret=-13)]))
+    assert refused["state"] == "undetermined"
+    unread = _one(_run([_read("/var/run/crio/crio.sock", binary="/app/server", pid=1, ret=None)]))
+    assert unread["state"] == "undetermined"
+    installed = _probe("fd_install", [{"int_arg": 3}, {"file_arg": {"path": "/run/podman/podman.sock"}}], pid=1)
+    assert _one(_run([installed]))["state"] == "holds"
+    # Through another process's root, including one the pod shares with the node.
+    via = _one(_run([_read(_via("/run/docker.sock"), binary="/app/server", pid=1)], HOST_PID))
+    assert via["state"] == "holds" and "docker.sock" in via["to"] and "through /proc/4242/root" in via["to"]
+
+
+def test_runtime_sockets_are_the_audits_list_not_a_second_one() -> None:
+    """One list: the names a hostPath is critical for. A lookalike name is not a socket."""
+    from kube_noob.audit.rules import RUNTIME_SOCKETS
+
+    for name in RUNTIME_SOCKETS:
+        edge = _one(_run([_read(f"/wherever/{name}", binary="/app/server", pid=1)]))
+        assert (edge["objective"], edge["state"]) == ("RC-7", "holds"), name
+    assert _escape(_run([_read("/var/run/docker.socket", binary="/app/server", pid=1)])) == []
+    assert sensors._runtime_socket("/proc/1/cwd/var/run/docker.sock") == ""
+    assert sensors._runtime_socket("/proc/1/root/run/docker.sock") == "docker.sock"
+
+
+def test_a_runtime_socket_through_an_unidentified_containers_hostpath_does_not_hold() -> None:
+    """The event names no container, and two containers mount the socket at different paths: the node's path is
+    reached, and which container is not shown, so it does not hold."""
+    spec = {
+        "volumes": [{"name": "s", "hostPath": {"path": "/var/run/docker.sock"}}],
+        "containers": [
+            {
+                "name": "a",
+                "image": "img",
+                "command": ["/app/server"],
+                "volumeMounts": [{"name": "s", "mountPath": "/opt/rt.sock"}],
+            },
+            {
+                "name": "b",
+                "image": "img",
+                "command": ["/app/server"],
+                "volumeMounts": [{"name": "s", "mountPath": "/opt/other.sock"}],
+            },
+        ],
+    }
+    docs = [_dep(spec=spec), *BASE]
+    edge = _one(_run([_read("/opt/rt.sock", container="", binary="/app/server", pid=1)], docs))
+    assert edge["state"] == "undetermined" and "docker.sock" in edge["to"]
+    named = _one(_run([_read("/opt/rt.sock", container="a", binary="/app/server", pid=1)], docs))
+    assert named["state"] == "holds"
+
+
+def test_a_falco_open_through_another_process_root_is_judged_the_same_way() -> None:
+    event = _falco_file("ops: token", _via(TOKEN), "/bin/sh", **{"evt.res": "SUCCESS"})
+    edge = _one(_run([event]))
+    assert (edge["objective"], edge["state"]) == ("RC-3", "holds"), edge["to"]
+    other = _falco_file("ops: token", _via(OTHER_POD), "/app/server", **{"evt.res": "SUCCESS", "proc.vpid": 1})
+    edge = _one(_run([other], HOST_PID))
+    assert edge["state"] == "holds" and "another pod" in edge["to"]
+    refused = _falco_file("ops: token", _via(OTHER_POD), "/app/server", **{"evt.res": "EACCES", "proc.vpid": 1})
+    assert _one(_run([refused], HOST_PID))["state"] == "undetermined"
+
+
+def test_proc_root_in_a_pod_the_review_does_not_hold_still_puts_the_node_in_doubt() -> None:
+    """No spec, so the PID namespace is not known. Opening another process's root stays an undetermined escape
+    on that node; a runtime socket opened there is named as one. Neither is a pass."""
+    report = _run([_read("/proc/4242/root/etc/shadow", ns="dev")])
+    assert _web(report)["objectives"]["RC-7"] == "undetermined" and _web(report)["verdict"] == "undetermined"
+    report = _run([_read("/run/docker.sock", ns="dev", binary="/bin/sh")])
+    assert _web(report)["objectives"]["RC-7"] == "undetermined"
+    (named,) = report["sensors"]["kernel"]["outOfScopePrimitives"]
+    assert "docker.sock" in named["what"] and f"dev/{POD}" in named["what"]
