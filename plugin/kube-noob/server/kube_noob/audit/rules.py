@@ -47,7 +47,14 @@ from kube_noob.audit.podspec import (
 )
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.audit.rbac_legacy import OPENSHIFT_RBAC_GROUP, legacy_rbac
-from kube_noob.audit.rbacscope import bound_where, escalation_paths, webhooks_that_fail_open, wildcard_grants
+from kube_noob.audit.rbacscope import (
+    UNKNOWN_ROLE,
+    bound_where,
+    builtin_bindings,
+    escalation_paths,
+    webhooks_that_fail_open,
+    wildcard_grants,
+)
 from kube_noob.catalog import (
     ADDON_GROUPS_ON_VANILLA,
     KIND_API_VERSIONS,
@@ -2883,19 +2890,27 @@ def _s016(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     "rbac",
     Severity.HIGH,
     "Remove escalate/bind/impersonate, cluster-wide secret reads, nodes/proxy, pod exec, ephemeral containers, "
-    "ControllerRevision writes and workload creation unless essential; where they are, enforce Pod Security "
+    "ServiceAccount token creation, ControllerRevision writes and workload creation unless essential, and bind a "
+    "narrower role than the built-in edit or admin; where they remain, enforce Pod Security "
     "restricted in that namespace, and run kube-controller-manager v1.34.12, v1.35.9, v1.36.5, v1.37.1 or later.",
     "These permissions let a subject obtain more privileges than it was granted. Only the StatefulSet and DaemonSet "
     "controllers need to write ControllerRevisions (the built-in edit and admin roles do not grant it): with write "
     "access to StatefulSets too, CVE-2026-2270 (kube-controller-manager up to v1.34.11, v1.35.8, v1.36.4 and "
-    "v1.37.0) let a namespace user create pods in other namespaces.",
+    "v1.37.0) let a namespace user create pods in other namespaces. A binding to a built-in role is judged by that "
+    "role's documented rules.",
     ("k8s-rbac-good-practices", "k8s-cve-2026-2270", "k8s-rbac-bootstrap-policy"),
-    subjects=(("ClusterRole", "Role"),),
+    subjects=(("ClusterRole", "Role", "ClusterRoleBinding", "RoleBinding"),),
     context=("ClusterRoleBinding", "RoleBinding"),
 )
 def _s017(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     bindings = ctx.by_kind("ClusterRoleBinding", "RoleBinding")
-    for d in ctx.by_kind("Role", "ClusterRole"):
+    roles = ctx.by_kind("Role", "ClusterRole")
+    found, unknown = builtin_bindings(bindings, roles)
+    if unknown:
+        ctx.nothing_to_judge(r.rule_id, UNKNOWN_ROLE)
+    for b, (at, message, severity) in found:
+        yield r.finding(b, at, message, severity=severity)
+    for d in roles:
         if _evidence.grants_aggregated(d):
             ctx.nothing_to_judge(r.rule_id, _evidence.AGGREGATED_ROLE)
         scope = ("role", "") if d.kind == "Role" else bound_where(d, bindings, ctx.partial_bundle)

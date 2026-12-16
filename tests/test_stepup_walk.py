@@ -106,13 +106,14 @@ def test_an_object_that_is_not_there_stops_the_walk_instead_of_passing_it(kind: 
 
 
 def test_posture_contain_reads_the_grant_the_walk_says_kube_noob_s017_does_not() -> None:
-    """The lesson's second key point, run: a role that may only mint tokens passes the walk's role hop, and
-    `posture contain` still calls the identity it yields a way out (RC-3). The negative control is the role as
-    shipped in ../complete, which yields nothing."""
+    """The lesson's second key point, run: a role that may only mint tokens, and `posture contain` calls the
+    identity it yields a way out (RC-3). The name is what the lesson said until G534, when KN-S017 began to list
+    `create` on `serviceaccounts/token` too, so the walk's role hop now fails on it; G511 cites the test by this
+    name. The negative control is the role as shipped in ../complete, which yields nothing."""
     minting = _docs()
     minting[2]["rules"] = [{"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"]}]
     minting[1]["spec"]["template"]["spec"]["automountServiceAccountToken"] = True
-    assert _did("KN-S017", minting) == "silent"
+    assert _did("KN-S017", minting) == "fires"
     accepted = profile.Profile(frozenset({"rbac-input-complete"}))
     rc3 = assess.assess_documents(minting, accepted, input_digest="d" * 64)["workloads"][0]["objectives"]["RC-3"]
     assert rc3 == "not-contained"

@@ -38,6 +38,7 @@ import unicodedata
 from typing import Any, cast
 
 from kube_noob import attack_paths as ap
+from kube_noob.grants import reads_secrets
 from kube_noob.sanitize import visible
 
 SCHEMA_ID = "kube-noob/blast-radius"
@@ -894,7 +895,7 @@ def _site_graph(
         if first is not None and cap.scope != "node":
             scope_field = "kind" if first.cluster else "metadata.namespace"
         g.edge(c, "reaches", _scope_node(g, cap.scope), first.binding if first else sa_ref, scope_field, cap.scope)
-    readable = [grant for grant in grants if ap.reads_secrets(grant.rule)]
+    readable = [grant for grant in grants if reads_secrets(grant.rule)]
     for grant in readable:
         b = via(grant)
         for target in _readable_targets(g, grant):

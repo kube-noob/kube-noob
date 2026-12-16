@@ -38,7 +38,13 @@ import yaml
 
 from kube_noob import __version__
 from kube_noob.audit.exceptions import Checked
-from kube_noob.audit.rbacscope import ESCALATION_VERBS, RESOURCE_GROUPS, WORKLOAD_RESOURCES
+from kube_noob.audit.rbacscope import (
+    BOOTSTRAP_LABELS,
+    ESCALATION_VERBS,
+    RESOURCE_GROUPS,
+    WORKLOAD_RESOURCES,
+    risky_builtin_cluster_roles,
+)
 from kube_noob.audit.rules import (
     COMMAND_META,
     CONFIGMAP_CREDENTIAL_KEY,
@@ -268,7 +274,31 @@ _S017 = " || ".join(
         f"{_names(('pods/ephemeralcontainers',))} && {_any_of(_VERBS, ('patch', 'update', '*'))}",
         f"{_names(('persistentvolumes',))} && {_any_of(_VERBS, ('create', '*'))}",
         f"{_names(('controllerrevisions',))} && {_any_of(_VERBS, ('create', 'patch', 'update', '*'))}",
+        f"{_names(('serviceaccounts/token',))} && {_any_of(_VERBS, ('create', '*'))}",
     )
+)
+# KN-S017 on an aggregationRule whose selector matches cluster-admin's labels (`rbacscope._aggregates_cluster_admin`,
+# `podspec.selector_matches` in CEL over one fixed label map), and on a binding to a built-in ClusterRole whose
+# documented rules it reports (`rbacscope.builtin_bindings`). G534.
+_BOOT = "{" + ", ".join(f"'{k}': '{v}'" for k, v in sorted(BOOTSTRAP_LABELS.items())) + "}"
+_SELECTS_BOOT = (
+    f"(!has(s.matchLabels) || s.matchLabels.all(k, k in {_BOOT} && s.matchLabels[k] == {_BOOT}[k])) && "
+    "(!has(s.matchExpressions) || s.matchExpressions.all(e, "
+    f"(e.operator == 'In' && e.key in {_BOOT} && has(e.values) && {_BOOT}[e.key] in e.values) || "
+    f"(e.operator == 'NotIn' && !(e.key in {_BOOT} && has(e.values) && {_BOOT}[e.key] in e.values)) || "
+    f"(e.operator == 'Exists' && e.key in {_BOOT}) || (e.operator == 'DoesNotExist' && !(e.key in {_BOOT})) || "
+    "!(e.operator in ['In', 'NotIn', 'Exists', 'DoesNotExist'])))"
+)
+_S017_AGGREGATION = (
+    "object.kind != 'ClusterRole' || !has(object.aggregationRule) || "
+    "!has(object.aggregationRule.clusterRoleSelectors) || "
+    f"!object.aggregationRule.clusterRoleSelectors.exists(s, {_SELECTS_BOOT})"
+)
+_S017_BUILTIN = (
+    "!(has(object.roleRef) && has(object.roleRef.name) && ("
+    f"(object.kind == 'ClusterRoleBinding' && object.roleRef.name in {_quoted(risky_builtin_cluster_roles('cluster'))})"
+    " || (object.kind == 'RoleBinding' && (!has(object.roleRef.kind) || object.roleRef.kind != 'Role') && "
+    f"object.roleRef.name in {_quoted(risky_builtin_cluster_roles('role'))})))"
 )
 _SCC_FLAGS = (
     "allowPrivilegedContainer",
@@ -718,7 +748,12 @@ def _checks(
             ("!(has(object.roleRef) && has(object.roleRef.name) && object.roleRef.name == 'cluster-admin')",),
             rbac_names=True,
         ),
-        Check("KN-S017", ("Role", "ClusterRole"), (_rbac_rule(_S017),), rbac_names=True),
+        Check(
+            "KN-S017",
+            ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"),
+            (_rbac_rule(_S017), _S017_AGGREGATION, _S017_BUILTIN),
+            rbac_names=True,
+        ),
         Check(
             "KN-S019",
             ("SecurityContextConstraints",),

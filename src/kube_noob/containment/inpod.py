@@ -42,7 +42,6 @@ from typing import Any
 from kube_noob import limits
 from kube_noob.attack_paths import (
     Inventory,
-    RoleBook,
     _dotted,
     _get,
     _grants,
@@ -56,11 +55,11 @@ from kube_noob.attack_paths import (
     _Site,
     _sites,
     _strs,
-    resource_matches,
 )
 from kube_noob.audit.podspec import EMBEDDED_CONTAINER_KEYS, INJECTED_CONTAINERS
 from kube_noob.audit.rules import DANGEROUS_CAPS, PSS_RESTRICTED_ALLOWED_ADD
 from kube_noob.containment.model import Absence, Edge, ObjectiveResult, Source
+from kube_noob.grants import RoleBook, resource_matches
 from kube_noob.yamlio import get_path
 
 ADMISSION_DEFAULTS = "admission-sets-restricted-defaults"

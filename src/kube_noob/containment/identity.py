@@ -56,7 +56,6 @@ from kube_noob.attack_paths import (
     Gap,
     Grant,
     Inventory,
-    RoleBook,
     Unclassified,
     _api_capabilities,
     _dotted,
@@ -74,10 +73,10 @@ from kube_noob.attack_paths import (
     _sites,
     _strs,
     _tokens,
-    resource_matches,
 )
 from kube_noob.containment import deputies
 from kube_noob.containment.model import Absence, Edge, ObjectiveResult, Source
+from kube_noob.grants import RoleBook, resource_matches
 
 RBAC_COMPLETE = "rbac-input-complete"
 """The assumption every 'no such right' rests on: the roles and bindings in the input are all the cluster has."""
