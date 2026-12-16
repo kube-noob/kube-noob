@@ -844,7 +844,7 @@ def _containment_controls() -> list[Control]:
     for oid, question in OBJECTIVES:
         title, attacks, checks, command, attack = _RC[oid]
         produced = oid != "RC-6"
-        surfaces = ("spec", "cluster-export") if produced else ()
+        surfaces: tuple[str, ...] = ("spec", "cluster-export") if produced else ()
         if _RC_EVIDENCE[oid]:
             surfaces = (*surfaces, "runtime-evidence")
         out.append(

@@ -35,7 +35,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any
+from typing import Any, cast
 
 from kube_noob import attack_paths as ap
 from kube_noob.sanitize import visible
@@ -1258,7 +1258,7 @@ def reach(
             "limitations": limitations,
         }
         clipped = [0]
-        doc = _clip(doc, clipped, str_cap)
+        doc = cast("dict[str, Any]", _clip(doc, clipped, str_cap))
         nd_cut = len(nd) - len(nd_shown)
         legs_cut, resolved_cut = len(legs) - len(legs_shown), len(resolved_all) - len(resolved_shown)
         if nodes_cut or edges_cut or nd_cut or clipped[0] or legs_cut or resolved_cut:
