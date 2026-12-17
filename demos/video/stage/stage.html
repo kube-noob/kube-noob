@@ -243,6 +243,93 @@ html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; backgro
 .hops .foot .note { font: 600 25px/1.35 var(--sans); color: var(--kn-warning); }
 .hops .foot .reason { margin-top: 8px; font: 500 23px/1.4 var(--mono); color: var(--kn-ink-soft); }
 .hops .foot .reason::before { content: "→ "; color: var(--kn-green); }
+/* kb: a containment board (G535), drawn from `kube-noob posture contain --format json` (demos/video/facts.py). The
+   panel and its command line are the hops panel's; each verdict has its own colour, and a lane, a pod or an objective
+   takes the colour of the verdict the command gave it, never one the stage chose. */
+.kb { position: absolute; left: 110px; top: 164px; width: 1700px; height: 762px; border-radius: 26px; overflow: hidden;
+  background: linear-gradient(165deg, rgba(var(--kn-panel-rgb), .96), rgba(var(--kn-navy-night-rgb), .97) 70%);
+  border: 1.5px solid rgba(var(--kn-sky-rgb), .28);
+  box-shadow: 0 50px 140px -40px rgba(var(--kn-navy-night-rgb), .95), 0 0 120px -40px rgba(var(--kn-blue-rgb), .7); }
+.kb .head { height: 58px; display: flex; align-items: center; gap: 14px; padding: 0 22px 0 26px; white-space: nowrap;
+  border-bottom: 1px solid rgba(var(--kn-sky-rgb), .16); font: 500 22px var(--mono); color: var(--kn-ink-soft); }
+.kb .head i { width: 15px; height: 15px; border-radius: 50%; display: inline-block; flex: none; }
+.kb .head .ps { color: var(--kn-green); margin-left: 8px; }
+.kb .head .cmd { overflow: hidden; text-overflow: ellipsis; }
+.kb .pend { --hc: var(--kn-sky-rgb); }
+.kb .not-contained { --hc: var(--kn-danger-rgb); }
+.kb .undetermined { --hc: var(--kn-warning-rgb); }
+.kb .contained { --hc: var(--kn-green-rgb); }
+.kb .vc { display: inline-block; font: 600 22px var(--mono); padding: 4px 14px; border-radius: 10px; white-space: nowrap;
+  color: rgb(var(--hc)); background: rgba(var(--hc), .14); border: 1.5px solid rgba(var(--hc), .6); }
+.kb .exit { margin-left: auto; }
+.kb .note { position: absolute; left: 40px; right: 40px; font: 500 23px/1.4 var(--sans); color: var(--kn-ink-soft); }
+.kb .note.mono { font: 500 22px/1.4 var(--mono); color: var(--kn-ink); }
+/* lanes: the ways out of one pod */
+.kb .pd { position: absolute; left: 30px; top: 230px; width: 300px; text-align: center; }
+.kb .pd .disc { width: 170px; height: 170px; margin: 0 auto; border-radius: 50%; display: grid; place-items: center;
+  border: 3px solid rgba(var(--hc), .9); background: radial-gradient(circle, rgba(var(--hc), .28), rgba(var(--hc), .06) 70%), var(--kn-navy-night);
+  box-shadow: 0 0 44px rgba(var(--hc), .4); font: 700 30px var(--sans); color: var(--kn-ink); }
+.kb .pd .wl { margin-top: 16px; font: 600 22px/1.3 var(--mono); color: var(--kn-ink); overflow-wrap: anywhere; }
+.kb .pd .vc { margin-top: 12px; }
+.kb svg.wires { position: absolute; left: 0; top: 0; width: 1700px; height: 762px; overflow: visible; }
+.kb svg.wires path { fill: none; stroke-width: 4; stroke-linecap: round; stroke: rgba(var(--hc), .8); }
+.kb .lane { position: absolute; left: 400px; width: 1260px; height: 132px; border-radius: 16px; padding: 14px 24px 0 34px;
+  display: grid; grid-template-columns: 1fr 270px; column-gap: 20px;
+  background: rgba(var(--kn-navy-night-rgb), .6); border: 1.5px solid rgba(var(--hc), .45); box-shadow: inset 7px 0 0 rgb(var(--hc)); }
+.kb .lane .w { display: flex; align-items: center; gap: 16px; font: 700 30px/1.2 var(--sans); color: var(--kn-ink); white-space: nowrap; }
+.kb .lane .o { margin-top: 8px; font: 500 22px/1.3 var(--sans); color: var(--kn-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kb .lane .f { margin-top: 8px; font: 500 22px/1.3 var(--mono); color: var(--kn-ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kb .lane .f b { color: var(--kn-green-soft); font-weight: 600; }
+.kb .lane .n { text-align: right; align-self: center; margin-top: -14px; }
+.kb .lane .n .big { font: 700 56px/1 var(--sans); color: rgb(var(--hc)); }
+.kb .lane .n .u { margin-top: 4px; font: 500 22px/1.2 var(--sans); color: var(--kn-ink-soft); white-space: nowrap; }
+.kb .lane .n .x { margin-top: 2px; font: 500 22px/1.2 var(--sans); color: var(--kn-warning); white-space: nowrap; }
+/* peers: the pod and the pod it may call */
+.kb .peer { position: absolute; top: 132px; width: 760px; border-radius: 18px; padding: 20px 28px 22px;
+  background: rgba(var(--kn-navy-night-rgb), .6); border: 2px solid rgba(var(--hc), .55); box-shadow: inset 7px 0 0 rgb(var(--hc)); }
+.kb .peer .nm { display: flex; align-items: center; gap: 16px; font: 700 28px var(--mono); color: var(--kn-ink); }
+.kb .peer .nm .vc { margin-left: auto; }
+.kb .peer .row { display: flex; align-items: center; gap: 16px; margin-top: 12px; font: 500 23px/1.3 var(--sans); color: var(--kn-ink-soft); }
+.kb .peer .row span { flex: 1; }
+.kb .peer .row .vc { flex: none; }
+.kb .peer .fx { margin-top: 16px; font: 500 22px var(--mono); color: var(--kn-ink-soft); }
+.kb .peer .fx b { color: var(--kn-green-soft); font-weight: 600; }
+.kb .edge { position: absolute; left: 600px; width: 500px; top: 76px; text-align: center; font: 600 24px var(--sans); color: var(--kn-warning); }
+.kb .arrow { position: absolute; left: 800px; top: 196px; width: 100px; height: 8px; border-radius: 4px; background: rgb(var(--kn-warning-rgb)); transform-origin: 0 50%; }
+.kb .arrow::after { content: ""; position: absolute; right: -6px; top: -10px; border: 14px solid transparent; border-left: 20px solid rgb(var(--kn-warning-rgb)); border-right: 0; }
+.kb .vouch { position: absolute; left: 40px; right: 40px; top: 600px; border-radius: 16px; padding: 18px 28px;
+  border: 2px solid rgba(var(--kn-warning-rgb), .7); background: rgba(var(--kn-warning-rgb), .1); font: 600 24px/1.4 var(--mono); color: var(--kn-ink); }
+/* evidence: each file to its reader, then what they read, in order */
+.kb .ev { position: absolute; left: 40px; width: 1340px; height: 96px; }
+.kb .ev > div { position: absolute; top: 0; height: 96px; border-radius: 14px; display: flex; flex-direction: column; justify-content: center; padding: 0 22px; }
+.kb .ev .file { left: 0; width: 420px; background: rgba(var(--kn-navy-night-rgb), .6); border: 1.5px solid rgba(var(--kn-sky-rgb), .35); font: 600 23px var(--mono); color: var(--kn-ink); }
+.kb .ev .rd { left: 500px; width: 380px; background: rgba(var(--kn-teal-rgb), .12); border: 1.5px solid rgba(var(--kn-teal-rgb), .6); }
+.kb .ev .rd b { font: 700 25px var(--mono); color: var(--kn-green-soft); }
+.kb .ev .rd span { font: 500 22px var(--sans); color: var(--kn-ink-soft); }
+.kb .ev .got { left: 960px; width: 380px; font: 600 26px var(--sans); color: var(--kn-ink); }
+.kb .ev i { position: absolute; top: 46px; height: 4px; background: rgba(var(--kn-teal-rgb), .8); border-radius: 2px; }
+.kb .ev i.a { left: 424px; width: 72px; } .kb .ev i.b { left: 884px; width: 72px; }
+.kb .ev em { position: absolute; top: 40px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; background: var(--kn-ink); box-shadow: 0 0 16px 4px rgba(var(--kn-teal-rgb), .8); }
+.kb .badge { position: absolute; left: 1410px; top: 96px; width: 250px; text-align: center; border-radius: 16px; padding: 18px 10px;
+  background: rgba(var(--kn-navy-night-rgb), .6); border: 1.5px solid rgba(var(--hc), .5); }
+.kb .badge .l { font: 500 22px/1.3 var(--sans); color: var(--kn-ink-soft); }
+.kb .badge .vc { margin-top: 12px; }
+.kb .seq { position: absolute; left: 40px; top: 80px; font: 700 32px var(--sans); color: var(--kn-ink); }
+.kb .seq b { color: var(--kn-warning); font-weight: 700; }
+.kb .rail { position: absolute; left: 230px; top: 214px; width: 1240px; height: 6px; border-radius: 3px; background: rgba(var(--kn-sky-rgb), .16); }
+.kb .rail.done { background: linear-gradient(90deg, var(--kn-warning), var(--kn-danger)); width: 0; }
+.kb .stp { position: absolute; top: 150px; width: 350px; margin-left: -175px; text-align: center; }
+.kb .stp .t { font: 600 24px var(--mono); color: var(--kn-ink); }
+.kb .stp .d { width: 34px; height: 34px; margin: 14px auto 0; border-radius: 50%; border: 3px solid rgba(var(--hc), .9);
+  background: linear-gradient(rgba(var(--hc), .3), rgba(var(--hc), .3)), var(--kn-navy-night); box-shadow: 0 0 22px rgba(var(--hc), .5); }
+.kb .stp .vc { margin-top: 14px; }
+.kb .stp .wh { margin-top: 12px; font: 500 22px/1.35 var(--sans); color: var(--kn-ink-soft); overflow-wrap: anywhere; }
+.kb .flip { position: absolute; left: 40px; top: 440px; display: flex; align-items: center; gap: 18px; white-space: nowrap; }
+.kb .flip .ar { font: 700 36px var(--sans); color: var(--kn-ink-soft); }
+.kb .flip .vc { font-size: 26px; padding: 8px 18px; }
+.kb .taken { position: absolute; left: 40px; right: 40px; top: 512px; }
+.kb .taken .row { display: flex; align-items: center; gap: 16px; margin-top: 10px; font: 500 23px/1.3 var(--sans); color: var(--kn-ink-soft); }
+.kb .taken .row .vc { flex: none; min-width: 190px; text-align: center; }
 </style>
 </head>
 <body>
@@ -732,6 +819,68 @@ function buildHops(d, i) {
     lit: x(d.steps.reduce((m, s, k) => (['holds', 'fails', 'cannot-judge'].includes(s.state) ? k : m), 0)) };
 }
 
+/* ------------------------------------------------------------------ containment boards (G535) */
+// One panel per lanes, peers or evidence scene, built once from sc.board: what `kube-noob posture contain --format
+// json` returned on the bundle the board names (demos/video/facts.py). The stage adds no number, state or verdict to
+// it; its only words are the units under a count ("paths out") and the label of the run without --evidence.
+const S = x => esc(String(x));
+function kbHead(b, exit) {
+  return `<div class="head"><i style="background:var(--kn-danger)"></i><i style="background:var(--kn-warning)"></i><i style="background:var(--kn-green)"></i>
+    <span class="ps">$</span><span class="cmd">${S(b.command)}</span>${exit ? `<span class="vc exit ${b.verdict || b.after.verdict}">exit ${S(b.exit)}</span>` : ''}</div>`;
+}
+const LANE_Y0 = 82, LANE_DY = 146;
+function buildLanes(b, i) {
+  const fix = b.lanes.some(l => 'was' in l);
+  const y = k => LANE_Y0 + k * LANE_DY;
+  const e = reg('kb' + i, el($('front'), `<div class="kb">${kbHead(b, true)}
+    <svg class="wires">${b.lanes.map((l, k) => `<path d="M 260 315 C 340 315, 330 ${y(k) + 66}, 400 ${y(k) + 66}"/>`).join('')}</svg>
+    <div class="pd ${b.verdict}"><div class="disc">pod</div><div class="wl">${S(b.workload)}</div><div class="vc">${S(b.verdict)}</div></div>
+    ${b.lanes.map((l, k) => `<div class="lane" style="top:${y(k)}px">
+      <div><div class="w">${S(l.words)}<span class="vc">${S(fix ? l.wasState : l.mark)}</span></div>
+        <div class="o">${S(l.objectives.join(' · '))}</div>
+        <div class="f">change <b>${S(l.fields.join('  +  '))}</b></div></div>
+      <div class="n"><div class="big">${S(fix ? l.was : l.open)}</div><div class="u">paths out</div>${!fix && l.undetermined ? `<div class="x">+ ${S(l.undetermined)} not determined</div>` : ''}</div></div>`).join('')}
+    ${b.line ? `<div class="note mono" style="top:${y(b.lanes.length) + 6}px">${S(b.line)}</div>` : ''}</div>`));
+  return { e, fix, lanes: [...e.querySelectorAll('.lane')], wires: [...e.querySelectorAll('svg.wires path')],
+    pod: e.querySelector('.pd'), exit: e.querySelector('.exit'), note: e.querySelector('.note') };
+}
+function buildPeers(b, i) {
+  const card = (p, x) => `<div class="peer ${p.verdict}" style="left:${x}px"><div class="nm">${S(p.workload)}<span class="vc">${S(p.verdict)}</span></div>
+    ${p.objectives.map(o => `<div class="row ${o.state}"><span>${S(o.title)}</span><span class="vc">${S(o.state)}</span></div>`).join('')}
+    ${p.fields ? `<div class="fx">its way out: change <b>${S(p.fields.join('  +  '))}</b></div>` : ''}</div>`;
+  const e = reg('kb' + i, el($('front'), `<div class="kb">${kbHead(b, true)}
+    <div class="edge">${S(b.edge)}</div><div class="arrow"></div>
+    ${card(b.from, 40)}${card(b.to, 900)}<div class="vouch">${S(b.vouch)}</div></div>`));
+  return { e, cards: [...e.querySelectorAll('.peer')], edge: e.querySelector('.edge'), arrow: e.querySelector('.arrow'),
+    vouch: e.querySelector('.vouch'), exit: e.querySelector('.exit') };
+}
+function buildEvidence(b, i) {
+  if (b.files) {
+    const e = reg('kb' + i, el($('front'), `<div class="kb">${kbHead(b, false)}
+      ${b.files.map((f, k) => `<div class="ev" style="top:${92 + k * 118}px"><i class="a"></i><i class="b"></i><em></em>
+        <div class="file">${S(f.path)}</div><div class="rd"><b>${S(f.flag)}</b><span>reads ${S(f.kind)}</span></div>
+        <div class="got">${S(f.found)}</div></div>`).join('')}
+      <div class="badge ${b.before.verdict}"><div class="l">without --evidence</div><div class="vc">${S(b.before.verdict)}</div><div class="vc">exit ${S(b.before.exit)}</div></div>
+      <div class="note" style="top:${92 + b.files.length * 118 + 12}px">${S(b.note)}</div></div>`));
+    return { e, rows: [...e.querySelectorAll('.ev')], badge: e.querySelector('.badge'), note: e.querySelector('.note') };
+  }
+  const n = b.steps.length, x = k => 270 + (n > 1 ? 1160 * k / (n - 1) : 580);
+  const e = reg('kb' + i, el($('front'), `<div class="kb">${kbHead(b, true)}
+    <div class="seq">pod ${S(b.pod)}: <b>${S(b.sequence.join(' → '))}</b></div>
+    <div class="rail"></div><div class="rail done"></div>
+    ${b.steps.map((s, k) => `<div class="stp undetermined" style="left:${x(k)}px"><div class="t">${S(s.time)}</div><div class="d"></div>
+      <div class="vc">${S(s.step)}</div><div class="wh">${S(s.what)}</div></div>`).join('')}
+    <div class="flip"><span class="vc ${b.before.verdict}">${S(b.before.verdict)} · exit ${S(b.before.exit)}</span><span class="ar">→</span>
+      <span class="vc ${b.after.verdict}">${S(b.after.verdict)} · exit ${S(b.after.exit)}</span></div>
+    <div class="taken">${b.taken.map(o => `<div class="row ${o.state}"><span class="vc">${S(o.state)}</span><span>${S(o.title)}</span></div>`).join('')}</div>
+    <div class="note" style="top:690px">${S(b.note)}</div></div>`));
+  return { e, x, steps: [...e.querySelectorAll('.stp')], done: e.querySelector('.rail.done'), flip: e.querySelector('.flip'),
+    after: e.querySelectorAll('.flip .vc')[1], taken: [...e.querySelectorAll('.taken .row')], exit: e.querySelector('.exit'),
+    note: e.querySelector('.note') };
+}
+const fadeUp = (n, p, dy = 16) => { n.style.opacity = p; n.style.transform = `translateY(${(1 - p) * dy}px)`; };
+function kbIn(e, L) { e.style.display = ''; const u = easeOut(clamp(L / 0.5)); e.style.opacity = u; e.style.transform = `translateY(${(1 - u) * 28}px)`; }
+
 /* ------------------------------------------------------------------ captions, end card */
 function caption(sc, L) {
   const c = $('caption');
@@ -751,7 +900,8 @@ function caption(sc, L) {
 }
 const DEFAULT_POS = { alarm: 'center', dust: 'center', arrive: 'center', split: 'center', install: 'lower',
   pod: 'top', loopback: 'top', lock: 'top', sidecarTerm: 'lower', gauge: 'lower', pullback: 'lower',
-  desk: 'lower', beam: 'top', mcpTerm: 'lower', explain: 'lower', local: 'top', cta: 'lower', hops: 'top', shell: 'lower' };
+  desk: 'lower', beam: 'top', mcpTerm: 'lower', explain: 'lower', local: 'top', cta: 'lower', hops: 'top', shell: 'lower',
+  lanes: 'top', peers: 'top', evidence: 'top' };
 const CAP_AT = { arrive: 2.5 };
 function endcard(L, dur) {
   const e = $('endcard'); e.style.display = '';
@@ -1074,6 +1224,91 @@ const KINDS = {
     const x = sstep(end + 0.5, end + 0.9, L);
     H.exit.style.opacity = x; H.exit.style.transform = `scale(${0.8 + 0.2 * back(x)})`;
   },
+  // The ways out of one pod, one lane each, coloured by the verdict the command gave the lane. On the --fix board every
+  // lane first shows what the step-up run said, then where its paths went when the fixed manifests were read again.
+  lanes(L, dur, sc, T) {
+    room(T, { color: TEAL.join(','), floor: false });
+    drawCubes(T, { color: TEAL.join(','), op: 0.25 });
+    const K = sc._k, b = sc.board;
+    kbIn(K.e, L);
+    const t0 = 0.7, gap = clamp((dur * 0.5 - t0) / b.lanes.length, 0.35, 1.2);
+    const flipAt = k => dur * 0.42 + k * 0.6;
+    K.lanes.forEach((ln, k) => {
+      const l = b.lanes[k];
+      const p = easeOut(clamp((L - (t0 + k * gap)) / 0.45));
+      const flipped = K.fix && L >= flipAt(k);
+      const state = !K.fix ? l.state : flipped ? l.state : l.wasState;
+      ln.className = 'lane ' + (p > 0 ? state : 'pend');
+      fadeUp(ln, p);
+      K.wires[k].setAttribute('class', p > 0 ? state : 'pend');
+      K.wires[k].style.strokeDasharray = '400'; K.wires[k].style.strokeDashoffset = String(400 * (1 - p));
+      if (K.fix) {
+        const q = back(clamp((L - flipAt(k)) / 0.35));
+        const big = ln.querySelector('.big'), u = ln.querySelector('.u'), chip = ln.querySelector('.vc');
+        const n = l.mark === 'closed' ? l.closed : l.mark === 'still open' ? l.open : l.undetermined;
+        big.textContent = String(flipped ? n : l.was);
+        u.textContent = flipped ? l.mark : 'paths out';
+        chip.textContent = flipped ? l.mark : l.wasState;
+        ln.querySelector('.n').style.transform = `scale(${flipped ? 0.85 + 0.15 * q : 1})`;
+      }
+    });
+    K.pod.style.opacity = sstep(0.2, 0.6, L);
+    const xa = K.fix ? flipAt(b.lanes.length - 1) + 0.5 : t0 + b.lanes.length * gap;
+    const x = sstep(xa, xa + 0.4, L);
+    K.exit.style.opacity = x; K.exit.style.transform = `scale(${0.8 + 0.2 * back(x)})`;
+    if (K.note) fadeUp(K.note, sstep(xa + 0.2, xa + 0.7, L));
+  },
+  // The pod and the pod it may call: each with its objectives as the command graded them, the edge between them,
+  // and the line that names the pod to vouch for.
+  peers(L, dur, sc, T) {
+    room(T, { color: TEAL.join(','), floor: false });
+    drawCubes(T, { color: TEAL.join(','), op: 0.25 });
+    const K = sc._k;
+    kbIn(K.e, L);
+    fadeUp(K.cards[0], sstep(0.5, 1.0, L));
+    const a = sstep(1.4, 2.2, L);
+    K.arrow.style.transform = `scaleX(${a})`; K.arrow.style.opacity = a > 0 ? 1 : 0;
+    K.edge.style.opacity = sstep(1.8, 2.3, L);
+    fadeUp(K.cards[1], sstep(2.2, 2.8, L));
+    const v = sstep(dur * 0.55, dur * 0.55 + 0.5, L);
+    fadeUp(K.vouch, v);
+    K.exit.style.opacity = sstep(3.0, 3.4, L);
+  },
+  // Each evidence file to the reader that reads it, then what they read, in order, and the verdict it took away.
+  evidence(L, dur, sc, T) {
+    room(T, { color: TEAL.join(','), floor: false });
+    drawCubes(T, { color: TEAL.join(','), op: 0.25 });
+    const K = sc._k, b = sc.board;
+    kbIn(K.e, L);
+    if (K.rows) {
+      fadeUp(K.badge, sstep(0.4, 0.8, L));
+      const gap = clamp((dur * 0.6 - 1.2) / K.rows.length, 0.5, 1.4);
+      K.rows.forEach((r, k) => {
+        const t = 1.2 + k * gap, m = clamp((L - t) / 0.9);
+        r.querySelector('.file').style.opacity = sstep(t - 0.4, t, L);
+        const dot = r.querySelector('em');
+        dot.style.left = (m < 0.5 ? lerp(424, 496, m * 2) : lerp(884, 956, (m - 0.5) * 2)) + 'px';
+        dot.style.opacity = m > 0 && m < 1 ? 1 : 0;
+        r.querySelector('.rd').style.opacity = 0.25 + 0.75 * sstep(t + 0.3, t + 0.45, L);
+        r.querySelector('i.a').style.opacity = sstep(t, t + 0.3, L);
+        r.querySelector('i.b').style.opacity = sstep(t + 0.45, t + 0.8, L);
+        fadeUp(r.querySelector('.got'), sstep(t + 0.8, t + 1.1, L), 10);
+      });
+      fadeUp(K.note, sstep(1.2 + K.rows.length * gap + 0.4, 1.2 + K.rows.length * gap + 0.9, L));
+      return;
+    }
+    const n = b.steps.length, gap = clamp((dur * 0.5 - 0.8) / n, 0.5, 1.6), at = k => 0.8 + k * gap;
+    K.steps.forEach((s, k) => fadeUp(s, sstep(at(k), at(k) + 0.4, L)));
+    const px = clamp((L - at(0)) / (at(n - 1) - at(0) || 1));
+    K.done.style.width = (K.x(Math.min(n - 1, Math.max(0, px * (n - 1)))) - 230) * (L >= at(0) ? 1 : 0) + 'px';
+    const fa = at(n - 1) + 0.8;
+    fadeUp(K.flip, sstep(fa - 0.6, fa - 0.2, L));
+    const q = back(clamp((L - fa) / 0.4));
+    K.after.style.opacity = clamp((L - fa) / 0.2); K.after.style.transform = `scale(${0.7 + 0.3 * q})`;
+    K.taken.forEach((r, k) => fadeUp(r, sstep(fa + 0.3 + k * 0.3, fa + 0.6 + k * 0.3, L)));
+    K.exit.style.opacity = sstep(fa, fa + 0.3, L);
+    fadeUp(K.note, sstep(dur * 0.78, dur * 0.78 + 0.5, L));
+  },
   // A command run in your own terminal, and what it printed (the containment video). Not mcpTerm, whose title is the
   // Claude plugin, nor install, whose rocket gives a thumbs up: a verdict that a pod is not contained gets neither.
   // The terminal is as tall as its lines once they wrap, so the command at the top never scrolls out of the frame.
@@ -1139,6 +1374,8 @@ async function init() {
   const pay = TL.scenes.find(s => s.kind === 'payoff');
   if (pay) buildPayoff(pay.payoff);
   TL.scenes.forEach((sc, i) => { if (sc.kind === 'hops') sc._h = buildHops(sc.hops, i); });
+  const BOARDS = { lanes: buildLanes, peers: buildPeers, evidence: buildEvidence };
+  TL.scenes.forEach((sc, i) => { if (BOARDS[sc.kind]) sc._k = BOARDS[sc.kind](sc.board, i); });
   for (const s of TL.scenes) if (s.term) {
     const typedEnd = s.kind === 'install' ? s.dur * 0.62 : s.dur * 0.72;
     s._s = schedule(s.term, s.kind === 'cta' ? 0.5 : 0.55, typedEnd);

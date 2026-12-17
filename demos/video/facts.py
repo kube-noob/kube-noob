@@ -92,6 +92,17 @@ CONTAIN_TAKEN = (
     # G512: the exec and the token used elsewhere are one pod's steps, read as one sequence.
     "running:attack sequence",
 )
+#: The words a lane of the ways-out board says for each way out a containment path takes (the part of its path before
+#: the first colon), in the order the voice-over names them (G535). Words only: every count, state and field on the
+#: board is the report's. A way out the report has and this table does not is refused, never drawn as a bare code.
+WAY_OUT = {
+    "in-pod": "In the container",
+    "node": "Onto its node",
+    "capability": "Through its role and token",
+    "network": "Out over the network",
+}
+#: The boards the containment video draws, and the scene kind that draws each.
+CONTAIN_BOARDS = {"stepup": "lanes", "fix": "lanes", "lateral": "peers", "files": "evidence", "sequence": "evidence"}
 PLATFORM, VERSION = "openshift", "4.22"
 PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)(?::(words))?\}")
 RECORDING = re.compile(r"^@([a-z]+:[a-z]+)$")
@@ -303,12 +314,49 @@ def _contain_run(where: Path, *extra: str) -> tuple[list[str], dict[str, Any]]:
     return as_text.stdout.splitlines(), report
 
 
-def _kept(lines: list[str], keep: Callable[[str], bool]) -> list[str]:
-    """The lines of a run a scene shows, in the order the command printed them, and a last line saying how many it
-    left out (a recording that is cut says so on screen, as @cli:audit does)."""
-    shown = [ln for ln in lines if ln.strip() and keep(ln)]
-    dropped = sum(1 for ln in lines if ln.strip()) - len(shown)
-    return shown + ([f"… {dropped} line(s) left out"] if dropped else [])
+def short_field(field: str) -> str:
+    """A ledger field as a board prints it: a pod-template path without the `spec.template.spec.` and `containers[N].`
+    every one of them starts with; any other field (a NetworkPolicy, a binding) as the report words it."""
+    return re.sub(r"^containers\[\d+\]\.", "", field.removeprefix("spec.template.spec."))
+
+
+def _way(path: str) -> str:
+    return path.split(":", 1)[0]
+
+
+def _objectives(report: dict[str, Any], titles: dict[str, str]) -> list[dict[str, str]]:
+    return [{"id": rc, "title": titles[rc], "state": st} for rc, st in sorted(report["objectives"].items())]
+
+
+def _lanes(w: dict[str, Any], titles: dict[str, str]) -> list[dict[str, Any]]:
+    """One lane per way out of one workload: its proven paths (`ledger.cut`), the ones not determined
+    (`ledger.supply`), the fields that close them and the objectives they break, from the report's reasons."""
+    cut, supply = w["ledger"]["cut"], w["ledger"]["supply"]
+    for p in cut + supply:
+        if _way(p["path"]) not in WAY_OUT:
+            raise FactError(f"no words for the way out {_way(p['path'])!r} (WAY_OUT in demos/video/facts.py)")
+    lanes = []
+    for way, words_ in WAY_OUT.items():
+        mine = [c for c in cut if _way(c["path"]) == way]
+        unsure = [s for s in supply if _way(s["path"]) == way]
+        if not mine and not unsure:
+            continue
+        rcs = sorted({r.split(":", 1)[0] for r in w["reasons"] for p in mine + unsure if r.endswith(" " + p["path"])})
+        if not rcs:
+            raise FactError(f"{w['workload']}: no objective's reason names a path out {way!r}")
+        lanes.append(
+            {
+                "way": way,
+                "words": words_,
+                "objectives": [titles[rc] for rc in rcs],
+                "state": "not-contained" if mine else "undetermined",
+                "mark": "not-contained" if mine else "undetermined",
+                "open": len(mine),
+                "undetermined": len(unsure),
+                "fields": list(dict.fromkeys(short_field(c["field"]) for c in mine)),
+            }
+        )
+    return lanes
 
 
 class Facts:
@@ -334,6 +382,7 @@ class Facts:
             "contain": self._contain,
         }
         self._walks: dict[str, dict[str, Any]] = {}
+        self._boards: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
 
     # ---------------------------------------------------------------- groups
@@ -594,13 +643,13 @@ class Facts:
     def _contain(self) -> None:
         """`posture contain` on the bundles the containment video shows, through the command itself.
 
-        Nothing here is typed: every verdict, exit code and count is what the command returned on that bundle, and
-        every terminal line is a line it printed -- but for the step-up scene's ledger, which is the report's own
-        `ledger.cut` (one line per field to change, as `--format json` lists it). The group refuses to render rather
-        than mislead: each scene's caption tells one story (paths out proven through the pod, its node and its token;
-        a contained pod made undetermined by the pod it may call; a contained pod made undetermined by what happened
-        while it ran; a fix that closes some paths, leaves some open and only makes others undetermined), and if the
-        command stops telling it, the caption would sit over a different one.
+        Nothing here is typed: every verdict, exit code, count, field and time a board draws is what the command
+        returned on that bundle (`--format json`), and every objective's words are its title in `posture controls`;
+        a board's one line of text is a line the command printed. The group refuses to render rather than mislead:
+        each scene's caption tells one story (paths out proven through the pod, its node and its token; a contained
+        pod made undetermined by the pod it may call; a contained pod made undetermined by what happened while it
+        ran; a fix that closes some paths, leaves some open and only makes others undetermined), and if the command
+        stops telling it, the caption would sit over a different one.
         """
         import shutil
         import tempfile
@@ -610,8 +659,23 @@ class Facts:
             if not (root / name / "manifests.yaml").is_file():
                 where = os.environ.get("KN_PRODUCT_ROOT", "")
                 raise FactError(f"{root / name}/manifests.yaml not found (KN_PRODUCT_ROOT={where!r})")
-        command = f"$ kube-noob {' '.join(CONTAIN_ARGS)}"
-        not_assumptions = "accepted assumptions: "
+        command = f"kube-noob {' '.join(CONTAIN_ARGS)}"
+        controls = subprocess.run(
+            [sys.executable, "-m", "kube_noob", "posture", "controls", "--format", "json"],
+            cwd=PRODUCT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+        if controls.returncode != 0:
+            raise FactError(
+                f"`kube-noob posture controls` failed ({controls.returncode}): {controls.stderr.strip()[:300]}"
+            )
+        catalogue = json.loads(controls.stdout)
+        titles = {c["id"]: c["title"] for c in catalogue["controls"] if c["family"] == "containment"}
+        flags = {e["kind"]: e["flag"] for e in catalogue["evidence"]}
+        boards: dict[str, dict[str, Any]] = {}
 
         # -- the step-up: privileged, the host's process namespace, escalation allowed, and a role that escalates
         text, rep = _contain_run(root / "stepup")
@@ -631,14 +695,15 @@ class Facts:
             if cut["closes"] != sum(c["field"] == cut["field"] for c in w["ledger"]["cut"]):
                 raise FactError(f"{CONTAIN}/stepup: the ledger's count for {cut['field']!r} is not its own lines")
         self._recordings["contain:pod"] = self._contain_pod(root / "stepup" / "manifests.yaml")
-        self._recordings["contain:stepup"] = [
-            f"# {CONTAIN}/stepup/",
-            command,
-            *[ln for ln in text if ln.startswith(("containment:", "workloads:", "'"))],
-            "# the ledger: one line per field to change (--format json)",
-            *[f"  {n} path(s) out: change {field}" for field, n in fields.items()],
-            f"$ echo $?  -> {rep['exitCode']}",
-        ]
+        lanes = _lanes(w, titles)
+        boards["stepup"] = {
+            "command": command,
+            "workload": w["workload"],
+            "verdict": w["verdict"],
+            "exit": rep["exitCode"],
+            "lanes": lanes,
+            "line": "",
+        }
         self._values.update(
             {
                 "contain.stepup_exit": rep["exitCode"],
@@ -663,22 +728,44 @@ class Facts:
             raise FactError(
                 f"{CONTAIN}/lateral: web is no longer undetermined only because it may call db, which is not contained"
             )
-        self._recordings["contain:lateral"] = [
-            f"# {CONTAIN}/lateral/",
-            command,
-            *_kept(text, lambda ln: not ln.startswith(not_assumptions)),
-            f"$ echo $?  -> {rep['exitCode']}",
-        ]
+        edge = next(
+            (
+                m.group(1)
+                for r in web["reasons"]
+                if (m := re.search(r"peer:Deployment/shop/db, which is not contained \(([^)]+)\)", r))
+            ),
+            None,
+        )
+        vouch = next((ln for ln in text if ln.strip().startswith("accept in the profile") and "shop/db" in ln), None)
+        if not edge or not vouch:
+            raise FactError(
+                f"{CONTAIN}/lateral: the command no longer says how web reaches db, or which pod to vouch for"
+            )
+        boards["lateral"] = {
+            "command": command,
+            "verdict": rep["verdict"],
+            "exit": rep["exitCode"],
+            "edge": edge,
+            "vouch": vouch.strip(),
+            "from": {"workload": web["workload"], "verdict": web["verdict"], "objectives": _objectives(web, titles)},
+            "to": {
+                "workload": db["workload"],
+                "verdict": db["verdict"],
+                "objectives": _objectives(db, titles),
+                "fields": list(dict.fromkeys(short_field(c["field"]) for c in db["ledger"]["cut"])),
+            },
+        }
         self._values.update({"contain.lateral_exit": rep["exitCode"]})
 
         # -- runtime evidence: the same contained pod, and what happened while it ran
-        clean, before = _contain_run(root / "runtime")
+        _, before = _contain_run(root / "runtime")
         text, rep = _contain_run(root / "runtime", *CONTAIN_EVIDENCE)
         (w,) = rep["workloads"]
         taken = [r for r in w["reasons"] if any(t in r for t in CONTAIN_TAKEN)]
         files = rep["evidence"]["files"]
         if before["exitCode"] != 0 or before["verdict"] != "contained":
             raise FactError(f"{CONTAIN}/runtime is not contained on its own, so no evidence would take anything away")
+        chains = rep["runtime"]["chains"]
         if (
             rep["exitCode"] != 5
             or w["verdict"] != "undetermined"
@@ -686,24 +773,54 @@ class Facts:
             or not all(any(t in r for r in taken) for t in CONTAIN_TAKEN)
             or rep["evidence"]["unrecognised"]
             or sorted(f["kind"] for f in files) != ["audit-log", "audit-policy", "cloud-events", "sensor-events"]
+            or len(chains) != 1
+            or not chains[0]["ordered"]
+            or chains[0]["sequence"] != ["entered", "token away", "cloud"]
+            or [s["step"] for s in chains[0]["steps"]] != ["entered", "entered", "token away", "cloud"]
         ):
             raise FactError(
                 f"{CONTAIN}/runtime/evidence no longer takes the verdict away by an exec, a token used elsewhere, a "
-                "Falco alert and a CloudTrail exchange, each file read by its own reader"
+                "Falco alert and a CloudTrail exchange, each file read by its own reader, in one attack sequence"
             )
-        evidence_cmd = f"{command} {' '.join(CONTAIN_EVIDENCE)}"
-        self._recordings["contain:evidence"] = [
-            f"# {CONTAIN}/runtime/",
-            command,
-            *[ln for ln in clean if ln.startswith("containment:")],
-            evidence_cmd,
-            *_kept(text, lambda ln: ln.startswith(("containment:", "evidence:", "  read:"))),
-        ]
-        self._recordings["contain:taken"] = [
-            "# the same run, further down",
-            *_kept(text, lambda ln: ln.startswith(("audit log:", "'", "  not determined:"))),
-            f"$ echo $?  -> {rep['exitCode']}",
-        ]
+        found = {
+            "audit-log": rep["runtime"]["events"],
+            "sensor-events": len(rep["sensors"]["alerts"]),
+            "cloud-events": len(rep["cloud"]["exchanges"]),
+        }
+        unit = {"audit-log": "event(s)", "sensor-events": "alert(s)", "cloud-events": "token exchange(s)"}
+        verdicts = {
+            "before": {"verdict": before["verdict"], "exit": before["exitCode"]},
+            "after": {"verdict": rep["verdict"], "exit": rep["exitCode"]},
+        }
+        boards["files"] = {
+            "command": f"{command} {' '.join(CONTAIN_EVIDENCE[:2])} …",
+            "exit": rep["exitCode"],
+            **verdicts,
+            "files": [
+                {
+                    "path": f["path"],
+                    "kind": f["kind"],
+                    "flag": flags[f["kind"]],
+                    "found": f"{found[f['kind']]} {unit[f['kind']]}" if f["kind"] in found else "read",
+                }
+                for f in files
+            ],
+            "note": rep["evidence"]["note"],
+        }
+        (chain,) = chains
+        boards["sequence"] = {
+            "command": f"{command} {' '.join(CONTAIN_EVIDENCE[:2])} …",
+            "exit": rep["exitCode"],
+            **verdicts,
+            "pod": chain["pod"],
+            "sequence": chain["sequence"],
+            "steps": [
+                {"step": s["step"], "time": re.search(r"T(\d\d:\d\d:\d\d)", s["at"]).group(1), "what": s["what"]}  # type: ignore[union-attr]
+                for s in chain["steps"]
+            ],
+            "taken": [o for o in _objectives(w, titles) if o["state"] != "contained"],
+            "note": rep["runtime"]["note"],
+        }
         self._values.update(
             {
                 "contain.runtime_clean_exit": before["exitCode"],
@@ -728,13 +845,43 @@ class Facts:
                 f"`--fix` on {CONTAIN}/stepup no longer closes some paths, leaves some open and only makes others "
                 "undetermined"
             )
-        start = next(i for i, ln in enumerate(text) if ln.startswith("fix: "))
-        self._recordings["contain:fix"] = [
-            f"# a copy of {CONTAIN}/stepup/",
-            f"{command} --fix fixed.yaml",
-            *_kept(text[start:], lambda ln: not ln.startswith("  needs a person:")),
-            f"$ echo $?  -> {rep['exitCode']}",
-        ]
+        moved = {k: [_way(p) for p in w[k]] for k in ("closed", "stillOpen", "nowUndetermined", "newlyOpen")}
+        if {p for ps in moved.values() for p in ps} - {ln["way"] for ln in lanes}:
+            raise FactError(f"`--fix` on {CONTAIN}/stepup moves a path out of no lane the step-up board draws")
+        after = []
+        for ln in lanes:
+            n = {k: v.count(ln["way"]) for k, v in moved.items()}
+            still = n["stillOpen"] + n["newlyOpen"]
+            # the words the command prints for where a path went: "5 closed, 2 still open, 16 now undetermined"
+            mark = "still open" if still else "now undetermined" if n["nowUndetermined"] else "closed"
+            after.append(
+                {
+                    **ln,
+                    "was": ln["open"],
+                    "wasState": ln["state"],
+                    "mark": mark,
+                    "state": "not-contained" if still else "undetermined" if n["nowUndetermined"] else "contained",
+                    "closed": n["closed"],
+                    "open": still,
+                    "undetermined": n["nowUndetermined"],
+                }
+            )
+        line = next((ln for ln in text if ln.startswith(f"  '{w['workload']}': ") and " closed, " in ln), None)
+        if line is None or not all(f" {lane['mark']}" in line for lane in after):
+            raise FactError(f"`--fix` on {CONTAIN}/stepup no longer prints what it closed for {w['workload']}")
+        boards["fix"] = {
+            "command": f"{command} --fix fixed.yaml",
+            "workload": w["workload"],
+            "verdict": fix["after"]["verdict"],
+            "exit": fix["after"]["exitCode"],
+            "lanes": after,
+            "line": line.strip(),
+        }
+        if rep["exitCode"] != fix["after"]["exitCode"]:
+            raise FactError(f"`--fix` on {CONTAIN}/stepup exits {rep['exitCode']} and reads the fix as {fix['after']}")
+        for name, board in boards.items():
+            board["kind"] = CONTAIN_BOARDS[name]
+        self._boards = boards
         self._values.update(
             {
                 "contain.fix_exit": rep["exitCode"],
@@ -838,6 +985,15 @@ class Facts:
         if name not in self._walks:
             raise FactError(f"unknown walk {name!r}; see WALKS in demos/video/facts.py")
         return json.loads(json.dumps(self._walks[name]))
+
+    def contain(self, name: str) -> dict[str, Any]:
+        """One containment board (G535): what `posture contain --format json` returned on the bundle it names, as the
+        scene of kind CONTAIN_BOARDS[name] draws it."""
+        if name not in CONTAIN_BOARDS:
+            raise FactError(f"unknown containment board {name!r}; see CONTAIN_BOARDS in demos/video/facts.py")
+        self._ensure("contain")
+        board: dict[str, Any] = json.loads(json.dumps(self._boards[name]))
+        return board
 
     def recording(self, name: str) -> list[str]:
         self._ensure(name)
