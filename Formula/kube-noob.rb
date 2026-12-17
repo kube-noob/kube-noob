@@ -2,15 +2,15 @@
 class KubeNoob < Formula
   desc "Kubernetes, OpenShift, ROSA HCP, Helm and RHACS audit, debugging and learning tools"
   homepage "https://github.com/kube-noob/kube-noob"
-  url "https://files.pythonhosted.org/packages/b6/40/2ec50c596acf1e5c62d36b4b71e2e9111f91d6158068db5e8aebed6c03aa/kube_noob-0.13.0.tar.gz"
-  sha256 "ebc706a57fdc20da9fced432d6eabd0d3f10b9bba46f809018f8dee274741811"
+  url "https://files.pythonhosted.org/packages/c0/1d/6c181d21426d91be82060c81bc42fb3e4c5efdb32c7ae1b9f340537ef3cf/kube_noob-0.14.0.tar.gz"
+  sha256 "8eeb361977f07cf375b0df27846fc82bf393b72c1e9a92a194c5bcf00646512d"
   license "Apache-2.0"
 
   depends_on "python@3.13"
 
   resource "kube-noob" do
-    url "https://files.pythonhosted.org/packages/70/2e/d7d994b3a0bc568aab59f9304824470a788af12778884af8ab7d9009bb1c/kube_noob-0.13.0-py3-none-any.whl"
-    sha256 "b4cedbe3573d0815bcf9d08ea416e0eb5bb5de81a50c6bdeea79cafdbeca2d04"
+    url "https://files.pythonhosted.org/packages/cf/bc/dfd94f66104cae9725a49e1b739a336b1a7503bc68c00a4988be7b5bbc64/kube_noob-0.14.0-py3-none-any.whl"
+    sha256 "fe0768ff30e08d41df37a91fad9fc254dac2882e1c02f5491a3ad6f03323e581"
   end
 
   resource "annotated-types" do
