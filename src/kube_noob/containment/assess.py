@@ -256,7 +256,15 @@ def assess_documents(
             for ref, objs in merged.items()
             if any(e.dst == "serviceaccount-token:any" for e in objs.get("RC-2", ([], []))[0])
         }
-        seen_edges, ran = runtime.judge(log, named, inv, none_held, input_digest=log.digest)
+        seen_edges, ran = runtime.judge(
+            log,
+            named,
+            inv,
+            none_held,
+            input_digest=log.digest,
+            nodes=_node_docs(data),
+            endpoints=sensors.endpoints if sensors is not None else None,
+        )
         for ref, by_objective in seen_edges.items():
             for oid, found in by_objective.items():
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
@@ -274,7 +282,9 @@ def assess_documents(
         clouded = _clouded(cloud, list(clusters), named, merged)
     if log is not None and ran is not None:
         # After every reader: one pod's steps, read together, may be one intrusion (G512).
-        found_chains, chained = chains.read(log, named, sensors=sensors, cloud_log=cloud, clusters=tuple(clusters))
+        found_chains, chained = chains.read(
+            log, named, sensors=sensors, cloud_log=cloud, clusters=tuple(clusters), nodes=_node_docs(data)
+        )
         for ref, chain_edges in found_chains.items():
             merged.setdefault(ref, {}).setdefault("RC-2", ([], []))[0].extend(chain_edges)
         ran.update(chained)
@@ -460,6 +470,11 @@ def _absences(
             seen.add(edge.id)
             for oid in a.objectives:
                 objs.setdefault(oid, ([], []))[0].append(edge)
+
+
+def _node_docs(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The Nodes the input holds: what a pod's exported addresses are held against (G542)."""
+    return [d for d in data if isinstance(d, dict) and d.get("kind") == "Node"]
 
 
 def _arches(data: list[dict[str, Any]]) -> dict[str, str]:

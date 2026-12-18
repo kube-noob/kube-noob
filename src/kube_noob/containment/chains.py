@@ -190,6 +190,7 @@ def read(
     sensors: SensorLog | None = None,
     cloud_log: CloudLog | None = None,
     clusters: tuple[str, ...] = (),
+    nodes: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, list[Edge]], dict[str, Any]]:
     """(workload -> the RC-2 edges its chains add, the report's chain fields for the `runtime` section)."""
     from kube_noob.containment import cloud
@@ -228,7 +229,10 @@ def read(
             by_token(who, _Step("escalate", e.when, e.at, f"{e.verb} {e.what}", link))
     # Only a token PROVEN used away is a step. A use nobody could compare is an unknown, which G509 already puts on
     # the verdict; as a step it would join every pod a restart or a missing export left uncompared to its own writes.
-    away, _, _, _uncompared = runtime._token_away(log, w)
+    # The same comparison `runtime.judge` makes, with what corroborates a pod's address (G542): a pod whose exported
+    # address the input contradicts is no step, since where its token belongs is not known.
+    endpoints = sensors.endpoints if sensors is not None else None
+    away, *_ = runtime._token_away(log, w, nodes or (), endpoints)
     for e, _ns, _pod in away:
         who = _bound(e)
         if who is not None:

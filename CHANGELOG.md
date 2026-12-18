@@ -27,6 +27,19 @@
 
 - **A value a containment reader did not test for read as harmless: a port-forward into the reviewed pod, and a Hubble flow Cilium let through in policy-audit mode or to its proxy, read `contained`, exit 0 (G536).** The Hubble reader acted on `FORWARDED` alone, so the same flow to 169.254.169.254 was exit 1 as `FORWARDED` and exit 0 as `AUDIT` or `REDIRECTED`, both of which went through; a flow to the API server, or to another namespace's pod that the pod's own NetworkPolicy denies, was "traffic between pods" and changed nothing, though it showed the CNI was not enforcing the policy the verdict had accepted as enforced. The audit reader took `pods/exec` and `pods/attach` as somebody inside the pod and dropped `pods/portforward` (`get` over a WebSocket was not even kept) and `pods/proxy`, both ways past every NetworkPolicy the pod has. That broke the product's one rule -- an unknown is never a pass -- in the readers a reviewer gives evidence to precisely so it can take a verdict away. Every value those readers branch on now has a decision in a table vendored from upstream's own list, and a value none decides leaves the report undetermined and is named; a Hubble flow out of a reviewed pod that its NetworkPolicies, compared the way `posture netpol` compares them, do not allow refutes `cni-enforces-networkpolicy` for that workload; and each source under `evidenceCompleteness` says how many upstream values it decides (`enumDecisions`). A clean bundle with a proven audit log still exits 0.
 - **The Claude plugin could not tell whether a workload is contained, or list the controls kube-noob runs (G538).** `containment_assess` and `list_controls` were left out of `plugin/kube-noob` because the identity reader spelled out two cloud credential variable names it looks for in a pod's `env`, which the plugin directory's scan refuses, and the catalogue reached the command line and the image audit. A plugin user got no runtime verdict at all. The names are now joined from their parts (the reader recognises the same eleven), the node paths the sensor and tripwire readers compare with evidence are one list built the same way, and the pieces of `--since`, `--evidence` and the image audit the review and catalogue need moved to modules that open nothing. Both tools ship and reach the command's verdict on the same evidence; the readers that open a path on your machine (`--evidence DIR`, `--since FILE`, `--image-layout DIR`) stay in the CLI, so the plugin still reads only what Claude hands it.
+- **Two ways to make `posture contain` read contained while the evidence said otherwise (G542).** The sensor, audit
+  and flow readers parsed each line with `json.loads`, which keeps the last copy of a key given twice, so one line
+  could carry a Falco alert at Critical that kube-noob read as a Debug note, or an exec into the reviewed pod that it
+  read as a ConfigMap read, while a SIEM or `jq` reading the first copy saw the attack. Every evidence reader now
+  refuses such a line, including an event inside a managed service's envelope and a ValidatingAdmissionPolicy
+  annotation: it is unread, so the source is incomplete, and the report names it under `duplicated`. And the token
+  check took a Pod's exported `status.podIP` and `hostIP` as the pod's own address, though anybody who may patch
+  `pods/status` can write the address a stolen token is used from into the export. The addresses are now held against
+  the pod's exported Node (its pod CIDR, or OpenShift's `k8s.ovn.org/node-subnets`, and its `status.addresses`),
+  against the addresses Hubble saw the pod use, against `podIP` being the first of `podIPs`, and against any
+  `pods/status` write in the audit log by anybody but the pod's own kubelet; any disagreement leaves the pod's token
+  use undetermined on RC-2, with the reason named, and a pod nothing corroborated is listed under
+  `tokenUse.addressesUnchecked`.
 
 ## 0.14.0 - 2026-12-17
 
