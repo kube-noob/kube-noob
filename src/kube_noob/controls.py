@@ -16,9 +16,10 @@ What the code already holds is read from the code, never written again here:
 - what each assumption claims from ``containment.profile.KNOWN_ASSUMPTIONS``, and which of them a tripwire compiles
   from ``containment.tripwires.NOT_COMPILED``;
 - the audit rules from ``audit.engine.list_rules``, the catalogue `audit` runs, grouped by their own category;
-- the image checks from ``build.containerfile.CHECKS``, the catalogue `build audit` runs;
-- what each evidence flag reads from that flag's own help on `posture contain`, and the evidence kinds from
-  ``containment.evidence.KINDS``;
+- the image checks' titles from ``build.checks.TITLES``, which ``build.containerfile.CHECKS`` (the catalogue
+  `build audit` runs) is built from;
+- what each evidence flag reads from ``containment.readers.HELP``, the help `posture contain` prints for it, and the
+  evidence kinds from ``containment.readers.KINDS``;
 - the doctrine from the readers' own ``NOTE`` lines.
 
 What is written here, and held by ``tests/test_controls_catalogue.py``: the grouping of rules into controls (every
@@ -28,7 +29,8 @@ attack.mitre.org, its URL beside it -- and the NIST table (:data:`NIST`, G518): 
 SP 800-190 sections a containment objective or a runtime control gives evidence about, which the catalogue, the
 guide and the SARIF and OSCAL exports of `posture contain` all read.
 
-Not shipped in the Claude plugin: it reads the containment modules and the image audit, which the plugin leaves out.
+Shipped in the Claude plugin (G538): nothing here imports the command line, the image audit or a reader that opens a
+file, so `list_controls` there returns the catalogue `posture controls` prints.
 """
 
 from __future__ import annotations
@@ -538,7 +540,7 @@ _IMAGE: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ...], tuple[str, 
 
 
 def _image_controls() -> list[Control]:
-    from kube_noob.build.containerfile import CHECKS
+    from kube_noob.build.checks import TITLES
 
     out = []
     for cid, title, question, attacks, ids, attack in _IMAGE:
@@ -554,7 +556,7 @@ def _image_controls() -> list[Control]:
                 question,
                 attacks,
                 ("image",),
-                tuple(f"{i} {CHECKS[i].title}" for i in ids),
+                tuple(f"{i} {TITLES[i]}" for i in ids),
                 command,
                 attack,
                 rules=ids,
@@ -1034,8 +1036,8 @@ def _runtime_controls() -> list[Control]:
                 "With hostPID, any other open of that root or cwd stays RC-7 undetermined. With only "
                 "shareProcessNamespace, an open that names none of those is not an escape to the node. A field "
                 "that is present and not a boolean is not read as the container's own namespace",
-                "a read of /proc/<pid>/{environ,mem,cmdline,fd/N,map_files} or the same under task/<tid> (not "
-                "/proc/self, not fdinfo, maps or status, and not a suffix under an fd): nothing in the container's "
+                "a read of /proc/<pid>/{environ,mem,cmdline,fd/N,map_files} or the same under task/<tid> (not /proc/"
+                "self, not fdinfo, maps or status, and not a suffix under an fd): nothing in the container's "
                 "own PID namespace; where the namespace is shared, the node's, or not a boolean, RC-3 undetermined "
                 "and never a hold, and which process it is is not named. A write the kernel let through to "
                 "/proc/<pid>/mem holds RC-7 only with hostPID; a refused or unrecorded write does not, an unreadable "
@@ -1374,26 +1376,9 @@ _READERS: dict[str, tuple[str, str]] = {
 }
 
 
-def contain_flags() -> dict[str, str]:
-    """`posture contain`'s options -> their help, from the parser the CLI runs."""
-    import argparse
-
-    from kube_noob.cli import build_parser
-
-    def sub(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
-        for action in parser._actions:
-            if isinstance(action, argparse._SubParsersAction) and name in action.choices:
-                return action.choices[name]  # type: ignore[no-any-return]
-        raise KeyError(name)
-
-    contain = sub(sub(build_parser(), "posture"), "contain")
-    return {opt: str(a.help or "") for a in contain._actions for opt in a.option_strings}
-
-
 def _evidence(found: list[Control]) -> list[dict[str, Any]]:
-    from kube_noob.containment.evidence import KINDS
+    from kube_noob.containment.readers import HELP, KINDS
 
-    helps = contain_flags()
     kinds = {flag: kind for flag, (kind, _m) in _READERS.items()}
     if sorted(k for k in kinds.values() if k != "directory") != sorted(KINDS):
         raise RuntimeError(f"evidence kinds {sorted(KINDS)} are not the ones the catalogue names")
@@ -1402,7 +1387,7 @@ def _evidence(found: list[Control]) -> list[dict[str, Any]]:
             "flag": flag,
             "kind": kind,
             "reader": module,
-            "reads": helps[flag],
+            "reads": HELP[flag],
             "controls": [c.id for c in found if flag in c.evidence],
         }
         for flag, (kind, module) in _READERS.items()
@@ -1412,7 +1397,7 @@ def _evidence(found: list[Control]) -> list[dict[str, Any]]:
 def catalogue() -> dict[str, Any]:
     """The catalogue as a document (schema ``kube-noob/controls v1``): the same dict in every format."""
     from kube_noob import __version__
-    from kube_noob.containment import cloud, evidence, remedy, runtime, sensors
+    from kube_noob.containment import cloud, readers, remedy, runtime, sensors
     from kube_noob.containment.profile import KNOWN_ASSUMPTIONS
 
     found = controls()
@@ -1425,7 +1410,7 @@ def catalogue() -> dict[str, Any]:
             runtime.NOTE,
             sensors.NOTE,
             cloud.NOTE,
-            evidence.NOTE,
+            readers.NOTE,
             remedy.NOTE,
         ],
         "attacks": [{"id": k, "means": v} for k, v in ATTACKS.items()],

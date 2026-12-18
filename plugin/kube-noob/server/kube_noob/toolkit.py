@@ -3470,43 +3470,42 @@ class Toolkit:
                     open_world=True,
                 ),
             ]
-        if _has_module("kube_noob.controls"):  # not in the Claude plugin: it reads the containment and image modules
-            s.append(
-                ToolSpec(
-                    "list_controls",
-                    "List security controls",
-                    "The catalogue of every security control and check kube-noob runs (schema kube-noob/controls v1): "
-                    "per control, the attack classes it addresses, what it assesses (image, spec, cluster export, "
-                    "runtime evidence), what it checks, a command that runs it, MITRE ATT&CK techniques, and for a "
-                    "containment objective the assumptions it closes under and the evidence that can take its verdict "
-                    "away. Reads nothing.",
-                    EmptyIn,
-                    self.controls,
-                )
+        # Both runtime tools ship in the Claude plugin too (G538): no guard, so a copy that cannot import them fails.
+        s.append(
+            ToolSpec(
+                "list_controls",
+                "List security controls",
+                "The catalogue of every security control and check kube-noob runs (schema kube-noob/controls v1): "
+                "per control, the attack classes it addresses, what it assesses (image, spec, cluster export, "
+                "runtime evidence), what it checks, a command that runs it, MITRE ATT&CK techniques, and for a "
+                "containment objective the assumptions it closes under and the evidence that can take its verdict "
+                "away. Reads nothing.",
+                EmptyIn,
+                self.controls,
             )
-        if _has_module("kube_noob.containment.assess"):  # not in the Claude plugin: it names credential variables
-            from kube_noob.containment import budget as contain_budget
+        )
+        from kube_noob.containment import budget as contain_budget
 
-            s.append(
-                ToolSpec(
-                    "containment_assess",
-                    "Is each workload contained?",
-                    "For each workload: is there ANY path out of it -- to its node, to another identity through "
-                    "its token, to the network, to a pod that is not contained, through a controller that acts for "
-                    "it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and "
-                    "every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) "
-                    "or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the "
-                    "API audit log to learn what changed, who entered a pod, and where a pod's token was used, "
-                    "after the manifests were collected. Secret objects are dropped unread. Over "
-                    f"{MAX_REQUEST_CHARS:,} characters, {contain_budget.DEFAULT_MAX_OBJECTS:,} objects or "
-                    f"{contain_budget.DEFAULT_TIME_BUDGET} seconds "
-                    f"({contain_budget.default_seconds(fixing=True):g} with fix) the call is refused and nothing is "
-                    "assessed, not even the part that fitted; `kube-noob posture contain --max-objects` reads more on "
-                    "the command line.",
-                    ContainmentIn,
-                    self.containment_assess,
-                )
+        s.append(
+            ToolSpec(
+                "containment_assess",
+                "Is each workload contained?",
+                "For each workload: is there ANY path out of it -- to its node, to another identity through "
+                "its token, to the network, to a pod that is not contained, through a controller that acts for "
+                "it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and "
+                "every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) "
+                "or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the "
+                "API audit log to learn what changed, who entered a pod, and where a pod's token was used, "
+                "after the manifests were collected. Secret objects are dropped unread. Over "
+                f"{MAX_REQUEST_CHARS:,} characters, {contain_budget.DEFAULT_MAX_OBJECTS:,} objects or "
+                f"{contain_budget.DEFAULT_TIME_BUDGET} seconds "
+                f"({contain_budget.default_seconds(fixing=True):g} with fix) the call is refused and nothing is "
+                "assessed, not even the part that fitted; `kube-noob posture contain --max-objects` reads more on "
+                "the command line.",
+                ContainmentIn,
+                self.containment_assess,
             )
+        )
         if _has_module("kube_noob.code.ship"):  # not in the Claude plugin: it follows code into Containerfiles
             s.append(
                 ToolSpec(

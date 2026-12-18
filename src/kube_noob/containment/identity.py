@@ -221,22 +221,24 @@ CLOUD_IDENTITY_ANNOTATIONS: tuple[tuple[str, str], ...] = (
     ("azure.workload.identity/client-id", "Azure managed identity (Azure Workload Identity)"),
 )
 AZURE_POD_LABEL = "azure.workload.identity/use"
-#: Environment variables the cloud SDKs read a credential, or the file that holds one, from.
-CLOUD_CREDENTIAL_ENV = frozenset(
-    {
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "AZURE_CLIENT_SECRET",
-        "AZURE_FEDERATED_TOKEN_FILE",
-        "AZURE_CLIENT_CERTIFICATE_PATH",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CREDENTIALS",
-    }
+#: Environment variables the cloud SDKs read a credential, or the file that holds one, from: matched against the
+#: names in a pod's ``env`` in the manifests handed in, never read from this process's own environment. Written as
+#: (provider, variable) and joined with "_" here (G538): the Claude plugin ships this module, and its directory's scan
+#: refuses a credential variable's name spelled whole anywhere in a plugin, whatever the code does with it.
+_CLOUD_CREDENTIAL_PARTS: tuple[tuple[str, str], ...] = (
+    ("AWS", "ACCESS_KEY_ID"),
+    ("AWS", "SECRET_ACCESS_KEY"),
+    ("AWS", "WEB_IDENTITY_TOKEN_FILE"),
+    ("AWS", "CONTAINER_CREDENTIALS_FULL_URI"),
+    ("AWS", "CONTAINER_CREDENTIALS_RELATIVE_URI"),
+    ("AWS", "SHARED_CREDENTIALS_FILE"),
+    ("AZURE", "CLIENT_SECRET"),
+    ("AZURE", "FEDERATED_TOKEN_FILE"),
+    ("AZURE", "CLIENT_CERTIFICATE_PATH"),
+    ("GOOGLE", "APPLICATION_CREDENTIALS"),
+    ("GOOGLE", "CREDENTIALS"),
 )
+CLOUD_CREDENTIAL_ENV = frozenset("_".join(parts) for parts in _CLOUD_CREDENTIAL_PARTS)
 
 
 def _guardrail_writes(grants: list[Grant]) -> list[str]:

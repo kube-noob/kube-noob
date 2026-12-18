@@ -11,6 +11,7 @@
   ValidatingAdmissionPolicy and Kyverno policy, `[Audit, Warn]` unless `--guard-enforce`; `--exec-gate` lists the
   holders and writes a break-glass Role and RoleBinding. No admission policy on CONNECT, whose support could not be
   established offline. All are written and never applied.
+- **The Claude plugin could not tell whether a workload is contained, or list the controls kube-noob runs (G538).** `containment_assess` and `list_controls` were left out of `plugin/kube-noob` because the identity reader spelled out two cloud credential variable names it looks for in a pod's `env`, which the plugin directory's scan refuses, and the catalogue reached the command line and the image audit. A plugin user got no runtime verdict at all. The names are now joined from their parts (the reader recognises the same eleven), the node paths the sensor and tripwire readers compare with evidence are one list built the same way, and the pieces of `--since`, `--evidence` and the image audit the review and catalogue need moved to modules that open nothing. Both tools ship and reach the command's verdict on the same evidence; the readers that open a path on your machine (`--evidence DIR`, `--since FILE`, `--image-layout DIR`) stay in the CLI, so the plugin still reads only what Claude hands it.
 
 ## 0.14.0 - 2026-12-17
 

@@ -162,7 +162,7 @@ def assess_documents(
     """The containment report for parsed documents (a document that is not an object makes it undetermined). ``log``:
     the API audit log since the input was collected, which can only take a verdict away. ``canary``: the nonce of the
     positive control to look for in ``sensors`` (G513); one from before ``collected_at`` does not count. ``close``:
-    workload -> the (objective, `since.path_key`) of each path a previous review proved, which `--since` compares;
+    workload -> the (objective, `compare.path_key`) of each path a previous review proved, which `--since` compares;
     each one this run reads closed gets an absent edge (G526). Give it with ``keep_edges``. ``accept_unproven``: also
     say what the report would read if the unproven evidence were trusted -- beside the verdict, never as it (G531)."""
     # The one place an accepted assumption is set aside: ``withhold`` names those the input itself cannot support
@@ -413,7 +413,7 @@ def _absences(
     - a no-token one, only while nothing shows a credential of the pod in use: a token reading that is not absent, a
       credential read, or any evidence on an objective a token reaches that is not absent (rt32 H1a).
     """
-    from kube_noob.containment import since
+    from kube_noob.containment import compare
 
     for ref, found in ruled.items():
         want = close.get(ref)
@@ -454,7 +454,7 @@ def _absences(
             )
             if edge.id in seen:
                 continue
-            key = since.path_key(edge.label)
+            key = compare.path_key(edge.label)
             if not any((oid, key) in want for oid in a.objectives):
                 continue
             seen.add(edge.id)

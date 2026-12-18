@@ -34,9 +34,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from kube_noob import limits
+from kube_noob.containment.readers import KINDS, NOTE
 from kube_noob.errors import BudgetExceeded, ConfigError
 
-KINDS = ("audit-log", "sensor-events", "cloud-events", "audit-policy")
 #: The lines a file's kind is told from; the reader it goes to then reads all of it.
 SNIFF_LINES = 20
 #: The most of a file (expanded, when gzip'd) read to find those lines, unless its first line is longer.
@@ -46,10 +46,6 @@ MAX_POLICY = 1024 * 1024
 #: The most files one command reads as evidence; past it the command is refused, never answered from some of them.
 MAX_FILES = 1000
 MAX_LISTED = 50
-NOTE = (
-    "each file's kind is told from its first lines by the one reader that reads them all; that reader then reads "
-    "every line, and evidence not supplied can take nothing away"
-)
 REMEDY = "remove it from the directory, or name it with --evidence-ignore if it is not evidence"
 NOT_SUPPLIED = {
     "audit-log": "no API audit log: nothing done through the API since collection (a command in a pod, a token used "
