@@ -24,6 +24,7 @@ tracks:
           - The fourth is the scheduler's, and no manifest records it, so kube-noob does not claim to check it.
         steps:
           - id: more-than-one-replica
+            short: More than one replica
             title: No replicated workload here is left at a single replica
             needs: [Deployment, StatefulSet, ReplicaSet]
             holds: every Deployment, StatefulSet and ReplicaSet here declares two or more replicas, or is scaled by
@@ -33,12 +34,14 @@ tracks:
             # passed: the walk then lists the finding and does not call the hop BROKEN (G408).
             absent: [KN-C007]
           - id: replicas-can-land-apart
+            short: Replicas spread apart
             title: A workload with replicas to spread asks for them spread
             needs: [Deployment, StatefulSet, ReplicaSet]
             holds: every workload here declaring two or more replicas also declares topologySpreadConstraints or
               podAntiAffinity; KN-C010 is silent about a workload below two replicas
             rules: [KN-C010]
           - id: the-budget-lets-one-go
+            short: Budget lets one go
             title: The disruption budget lets one of them go
             # Measured, not assumed: with no PodDisruptionBudget in the input KN-C009 ABSTAINS -- it lands in
             # `notEvaluated` as "no policy PodDisruptionBudget in the input" -- so nothing judges this hop and
@@ -50,6 +53,7 @@ tracks:
             holds: no budget here demands every replica stay up, so a drain can evict one
             rules: [KN-C009]
           - id: the-scheduler-places-the-replacement
+            short: Replacement is placed
             title: The scheduler finds somewhere to put the replacement
             observable: false
             holds: >-
@@ -71,6 +75,7 @@ tracks:
             an operator may create it -- that is not the same as the name being found.
         steps:
           - id: manifest-is-not-refused
+            short: Manifest not refused
             title: Nothing here is refused for its identity, its API version, its selector or a request above its limit
             # Measured (G422): each of these fires on its violation and is silent and evaluated on the healthy
             # Deployment -- KN-V001 (no metadata.name), KN-V002 (apps/v2), KN-V005 (apps/v1beta1), KN-V009
@@ -86,6 +91,7 @@ tracks:
               of them reads can still be refused
             rules: [KN-V001, KN-V002, KN-V005, KN-V009, KN-V010, KN-C006]
           - id: api-server-admits-and-stores-it
+            short: API server stores it
             title: The API server authenticates, authorizes, admits and stores the Deployment
             observable: false
             holds: >-
@@ -94,6 +100,7 @@ tracks:
               the cluster's admission chain refuses are not in it, so kube-noob does not check this and does not
               count it as passed.
           - id: controllers-create-the-pods
+            short: Controllers make pods
             title: The Deployment controller creates a ReplicaSet, and it creates the Pods
             observable: false
             holds: >-
@@ -101,6 +108,7 @@ tracks:
               replica, each with no node yet. That happens in the controller manager of a running cluster and no
               manifest records it, so kube-noob does not check it and does not count it as passed.
           - id: containers-declare-requests
+            short: Requests declared
             title: Every container declares the CPU and memory it asks the scheduler for
             # Measured (G422): fires with no requests and with no resources at all, on a fragment too (it reads
             # the pod spec in front of it); "no pod spec in the input" without a workload.
@@ -110,6 +118,7 @@ tracks:
               node. Whether any node has that much free is the next hop's question, and not this one's
             rules: [KN-C004]
           - id: scheduler-binds-the-pod
+            short: Scheduler binds the pod
             title: The scheduler picks a node for each Pod
             observable: false
             holds: >-
@@ -117,6 +126,7 @@ tracks:
               labels its affinity allows. That decision belongs to a running scheduler and no manifest records
               it, so kube-noob does not check it and does not count it as passed.
           - id: pod-names-objects-that-are-here
+            short: Named objects are here
             title: Every ConfigMap, Secret, claim and ServiceAccount a pod names is in this namespace
             # Measured (G422): silent and evaluated when the pod names a ConfigMap that is here, or names
             # nothing; fires on a name that is missing BESIDE another object of that kind. When the bundle
@@ -130,6 +140,7 @@ tracks:
               reads names against the objects in this input; one the cluster already holds is not read
             rules: [KN-C017]
           - id: image-is-named-by-digest
+            short: Image pinned by digest
             title: Every container names its image by digest
             # Measured (G422): fires on `:latest`, on a version tag and on a container with no image; silent on
             # a digest. It does not read whether the registry can be reached or the pull is authorized.
@@ -140,6 +151,7 @@ tracks:
               kubelet's to find out
             rules: [KN-S012]
           - id: kubelet-starts-the-container
+            short: Kubelet starts it
             title: The kubelet starts the Pod on its node
             observable: false
             holds: >-
@@ -147,6 +159,7 @@ tracks:
               is pulled and the container starts. None of that is in a manifest, so kube-noob does not check it
               and does not count it as passed.
           - id: containers-declare-readiness
+            short: Readiness declared
             title: The containers declare a readiness probe
             needs: [Deployment]
             holds: >-
@@ -169,6 +182,7 @@ tracks:
           - Four of the seven steps are in the manifest; the three that are not are where a running cluster decides.
         steps:
           - id: autoscaler-names-a-target-that-is-here
+            short: Bounds and target sane
             title: No autoscaler here has a floor above its ceiling or a target in another namespace
             # Measured (G435): first, because with the target absent KN-C012 and KN-C014 are silent and
             # EVALUATED -- they found no workload the autoscaler names and said nothing -- and only KN-V025
@@ -188,6 +202,7 @@ tracks:
               an autoscaler of an Argo Rollout or another kind is not resolved
             rules: [KN-V025]
           - id: metrics-are-served
+            short: Metrics are served
             title: The metrics API serves what each pod is using
             observable: false
             holds: >-
@@ -196,6 +211,7 @@ tracks:
               is installed and answering is a fact about the cluster and no manifest here records it, so
               kube-noob does not check it and does not count it as passed.
           - id: target-declares-cpu-requests
+            short: Target has CPU requests
             title: Every workload a CPU-utilization autoscaler scales declares CPU requests
             # Measured (G435): fires when a container of the target has no CPU request and the autoscaler's
             # metric is CPU Utilization; silent on a CPU AverageValue target, which needs no request. Silent on
@@ -209,6 +225,7 @@ tracks:
               containers declare no memory request, and a custom or external metric, are not read
             rules: [KN-C012]
           - id: controller-computes-the-count
+            short: Replica count computed
             title: The autoscaler computes a replica count and writes it to the target
             observable: false
             holds: >-
@@ -217,6 +234,7 @@ tracks:
               writes it through the target's scale subresource. That happens in the controller manager of a
               running cluster, so kube-noob does not check it and does not count it as passed.
           - id: manifest-leaves-the-count-to-the-autoscaler
+            short: No spec.replicas set
             title: No workload an autoscaler scales also sets spec.replicas
             # Measured (G435): fires on any spec.replicas beside an autoscaler that names the workload, 0
             # included (high: a target at 0 switches the autoscaler off); silent when the field is absent.
@@ -227,6 +245,7 @@ tracks:
               applying the manifest again does not reset the count the autoscaler chose
             rules: [KN-C014]
           - id: floor-keeps-more-than-one-replica
+            short: Floor above one replica
             title: No replicated workload here is left at a single replica
             # Measured (G435): fires on a workload declaring fewer than two replicas (an absent spec.replicas
             # is the default of one) unless an autoscaler with minReplicas of two or more names it; a floor of
@@ -242,6 +261,7 @@ tracks:
             rules: [KN-C007]
             absent: [KN-C007]
           - id: scheduler-places-the-new-replicas
+            short: New replicas placed
             title: The scheduler finds a node for each new replica
             observable: false
             holds: >-
@@ -261,11 +281,13 @@ tracks:
           - The walk stops at the first hop it cannot judge; the hops after it are not reported as fine.
         steps:
           - id: edge-admits
+            short: Ingress at the edge
             title: There is an Ingress at the edge with nothing known-dangerous on it
             needs: [Ingress]
             holds: an Ingress is here and the rules that read it found nothing wrong
             rules: [KN-N003, KN-N009, KN-N011, KN-V019]
           - id: edge-names-a-service-here
+            short: Ingress names a Service
             title: The Ingress routes to a Service that is here, on a port it serves
             # The link between the edge and the Service, which nothing read (G405): the two hops either side of
             # this one were adjacent, and an Ingress routing to a Service that does not exist walked complete.
@@ -278,6 +300,7 @@ tracks:
               backend names is one that Service serves
             rules: [KN-V024]
           - id: service-selects-pods
+            short: Service finds pods
             title: The Service finds pods to send it to
             needs: [Service]
             holds: the Service selects at least one pod in this bundle, and no named targetPort it uses is missing
@@ -286,11 +309,13 @@ tracks:
             # "matches no pod template in this input": on a fragment the pod may be in another file (G408).
             absent: [KN-V011]
           - id: workload-selects-its-own-pods
+            short: Workload owns its pods
             title: The workload owns the pods it selects
             needs: [Deployment, StatefulSet, DaemonSet, ReplicaSet]
             holds: the workload's selector matches the labels on its own pod template
             rules: [KN-V010]
           - id: policy-admits-the-packet
+            short: Policy admits packet
             title: The namespace has a network policy, and it is neither open nor inert
             # No `needs`: a namespace with NO NetworkPolicy is judged, because KN-N001 is the rule that fires on
             # exactly that absence. `reads` is what stops the walk here -- a policy that IS here and that nothing
@@ -303,11 +328,13 @@ tracks:
             # not, and the pod it would select may be in another file (G408).
             absent: [KN-N012]
           - id: pod-reports-ready
+            short: Readiness declared
             title: The containers declare a readiness probe
             needs: [Deployment, StatefulSet, DaemonSet, ReplicaSet]
             holds: the containers declare a readiness probe, so the endpoint appears only when they can serve
             rules: [KN-C001]
           - id: packet-reaches-the-container
+            short: Reaches the container
             title: The packet crosses the node to the container
             observable: false
             holds: >-
@@ -328,6 +355,7 @@ tracks:
             pod template here is not judged, rather than called fine.
         steps:
           - id: namespace-has-a-policy
+            short: Namespace has a policy
             title: The namespace has a network policy, and it is neither open nor inert
             # Measured (G420): first, because KN-N013 below has nothing to judge when the namespace has no
             # NetworkPolicy at all. KN-N001 fires on exactly that absence, so a namespace with no policy is
@@ -338,6 +366,7 @@ tracks:
             rules: [KN-N001, KN-N007, KN-N012]
             absent: [KN-N012]
           - id: egress-keeps-dns
+            short: Egress keeps DNS
             title: No network policy here stops the calling pods from reaching cluster DNS
             # Measured (G420): a policy restricting only Ingress -- egress unrestricted -- is evaluated and
             # silent; an Egress policy with no rule for port 53 fires; one allowing UDP and TCP 53 is silent; no
@@ -350,12 +379,14 @@ tracks:
               cluster (an AdminNetworkPolicy, a CNI's own) is not read
             rules: [KN-N013]
           - id: name-resolves
+            short: DNS resolves the name
             title: Cluster DNS resolves the Service name to its ClusterIP
             observable: false
             holds: >-
               CoreDNS answers my-svc.my-namespace.svc with the Service's ClusterIP. Nothing in a manifest records
               the answer, so kube-noob does not check it and does not count it as passed.
           - id: service-selects-pods
+            short: Service finds pods
             title: The Service finds pods to send it to, on a port they declare
             needs: [Service]
             holds: >-
@@ -368,16 +399,19 @@ tracks:
             # that ARE here, so its finding stands on a fragment too.
             absent: [KN-V011]
           - id: workload-selects-its-own-pods
+            short: Workload owns its pods
             title: The workload owns the pods it selects
             needs: [Deployment, StatefulSet, DaemonSet, ReplicaSet]
             holds: the workload's selector matches the labels on its own pod template
             rules: [KN-V010]
           - id: pod-reports-ready
+            short: Readiness declared
             title: The containers declare a readiness probe
             needs: [Deployment, StatefulSet, DaemonSet, ReplicaSet]
             holds: the containers declare a readiness probe, so the endpoint appears only when they can serve
             rules: [KN-C001]
           - id: clusterip-is-translated
+            short: ClusterIP translated
             title: The node sends the ClusterIP to one of the endpoints
             observable: false
             holds: >-
@@ -399,6 +433,7 @@ tracks:
             claim it.
         steps:
           - id: namespace-has-a-policy
+            short: Namespace has a policy
             title: The namespace has a NetworkPolicy
             # Measured (G421): first, because every rule below reads a NetworkPolicy and abstains without one
             # ("no networking.k8s.io NetworkPolicy in the input"). KN-N001 FIRES on that absence, so a namespace
@@ -412,6 +447,7 @@ tracks:
               CiliumNetworkPolicy is reported as having none
             rules: [KN-N001]
           - id: policy-selects-pods-here
+            short: Policy selects a pod
             title: Every NetworkPolicy here selects a pod that is here
             # Measured (G421): fires on a podSelector matching no pod template, and on a fragment too -- where
             # the pod may be in the file nobody passed, hence `absent`. Silent on a second workload that no
@@ -425,6 +461,7 @@ tracks:
             rules: [KN-N012]
             absent: [KN-N012]
           - id: cni-enforces-the-policy
+            short: CNI enforces it
             title: The cluster's network plugin turns the policy into rules on each node
             observable: false
             holds: >-
@@ -433,6 +470,7 @@ tracks:
               Nothing in a manifest records which CNI runs, so kube-noob does not check it and does not count it
               as passed.
           - id: no-rule-admits-every-source
+            short: No rule open to all
             title: No NetworkPolicy here carries an ingress rule that is open to every source
             # Measured (G421): fires on a rule of {}, on `from: []`, on `namespaceSelector: {}` and on an ipBlock
             # of 0.0.0.0/0. It was silent on a rule that names ports and no `from` (every source, on those
@@ -446,6 +484,7 @@ tracks:
               `podSelector: {}` still admits every pod of this namespace, and is not reported
             rules: [KN-N007]
           - id: packet-is-admitted-or-dropped
+            short: Node admits or drops
             title: The node admits the packet a rule allows and drops the rest
             observable: false
             holds: >-
@@ -455,6 +494,7 @@ tracks:
               it and does not count it as passed; and no rule in this build compares a policy's ports with the
               ports the containers declare.
           - id: egress-keeps-dns
+            short: Egress keeps DNS
             title: No network policy here stops the pods it selects from reaching cluster DNS
             # Measured (G420, again for G421): silent on an ingress-only policy and on an Egress policy allowing
             # UDP and TCP 53; fires on a default-deny over Egress with no route to 53.
@@ -482,6 +522,7 @@ tracks:
             no Role or no Secret stops the walk at that hop instead of passing it.
         steps:
           - id: no-pod-automounts-a-token
+            short: No auto-mounted token
             title: A ServiceAccount is here, and no pod spec leaves the automatic token mount on
             # Measured (G401): with no pod spec KN-S014 abstains ("no pod spec in the input"), so the walk
             # stops. With a pod spec and NO ServiceAccount object it FIRES -- from a directory and from a
@@ -497,6 +538,7 @@ tracks:
               pod names exists
             rules: [KN-S014]
           - id: no-binding-grants-to-everyone
+            short: No grant to everyone
             title: No RoleBinding or ClusterRoleBinding here names everyone as a subject
             needs: [RoleBinding, ClusterRoleBinding]
             holds: >-
@@ -506,6 +548,7 @@ tracks:
               KN-S028 does not check that a subject exists
             rules: [KN-S028]
           - id: no-binding-names-cluster-admin
+            short: No cluster-admin
             title: No RoleBinding or ClusterRoleBinding here names the cluster-admin role
             needs: [RoleBinding, ClusterRoleBinding]
             holds: >-
@@ -513,6 +556,7 @@ tracks:
               what KN-S016 reads
             rules: [KN-S016]
           - id: no-role-uses-a-wildcard
+            short: No wildcard in a role
             title: No Role or ClusterRole here uses a wildcard in verbs, resources or apiGroups
             # Measured (G401): a RoleBinding whose Role is not in the input leaves KN-S015 and KN-S017 with "no
             # ClusterRole or Role in the input", and the walk stops here -- the binding hops before it are
@@ -523,6 +567,7 @@ tracks:
               role here is read, bound or not; a role a binding names that is not in this input was not read
             rules: [KN-S015]
           - id: no-role-carries-an-escalation-grant
+            short: No escalation grant
             title: >-
               No Role or ClusterRole here, and no built-in role a binding here names, carries a grant KN-S017
               lists as a privilege-escalation path
@@ -537,6 +582,7 @@ tracks:
               in this input nor built in was not read
             rules: [KN-S017]
           - id: no-long-lived-token-secret
+            short: No long-lived token
             title: A Secret is here, and none of them is a long-lived ServiceAccount token
             # Last of the observable hops on purpose. Measured (G401): with no Secret in the input KN-S027
             # abstains, from a directory too, so this hop stops the walk -- and a bundle whose Secrets live in
@@ -549,6 +595,7 @@ tracks:
               cluster is not in a manifest
             rules: [KN-S027]
           - id: the-api-server-authorizes-the-request
+            short: API server authorizes
             title: The API server authorizes the request
             observable: false
             holds: >-
@@ -573,6 +620,7 @@ tracks:
             server's audit log, and a log that shows nothing is not evidence that nothing happened.
         steps:
           - id: the-pod-cannot-take-its-node
+            short: Cannot take its node
             title: No pod spec here is privileged, shares the host's namespaces or mounts its disk
             # Measured (G481): KN-S001, KN-S009 and KN-S010 abstain with no pod spec, and with a pod spec that has
             # no containers, so either stops the walk here.
@@ -584,6 +632,7 @@ tracks:
               KN-S009 and KN-S010 do not read a kernel or container-runtime vulnerability, which needs no field
             rules: [KN-S001, KN-S009, KN-S010]
           - id: the-pod-carries-no-identity
+            short: Carries no token
             title: A ServiceAccount is here, and no pod spec leaves the automatic token mount on
             # Measured (G401): needs the ServiceAccount, because without one KN-S014 fires on an account nobody
             # passed, which may be the one that opts out.
@@ -595,6 +644,7 @@ tracks:
               the ServiceAccount is bound to
             rules: [KN-S014]
           - id: no-role-opens-another-pod
+            short: No role opens a pod
             title: No Role or ClusterRole here carries a grant KN-S017 lists as a way into other pods
             # Measured (G401, again for G481): abstains with no Role or ClusterRole, so a bundle with none stops
             # here instead of passing.
@@ -605,6 +655,7 @@ tracks:
               not read, and neither is a custom resource a controller would act on for whoever writes it
             rules: [KN-S017]
           - id: the-network-is-not-flat
+            short: Network is not flat
             title: The namespace has a NetworkPolicy
             # Measured (G421): KN-N001 FIRES on a namespace with none and abstains on a fragment.
             needs: []
@@ -615,6 +666,7 @@ tracks:
               hop
             rules: [KN-N001]
           - id: the-pods-it-may-call-are-contained-too
+            short: Its peers are contained
             title: Every pod this one may call is contained as well
             observable: false
             holds: >-
@@ -622,6 +674,7 @@ tracks:
               its own paths out. kube-noob posture contain follows it, pod by pod; this walk does not check it and
               does not count it as passed.
           - id: nobody-has-been-inside-since
+            short: Nobody went in since
             title: Nobody has entered or changed the pod since it was reviewed
             observable: false
             holds: >-
@@ -654,6 +707,7 @@ tracks:
             account took are in exports nobody's manifest holds, and evidence can take a verdict away, never give one.
         steps:
           - id: the-container-cannot-gain-privileges
+            short: No privilege escalation
             title: No container here allows privilege escalation
             # Measured (G511): KN-S002 abstains with no pod spec and with a pod spec that has no containers, so either
             # stops the walk here.
@@ -665,6 +719,7 @@ tracks:
               needs no field
             rules: [KN-S002]
           - id: no-capability-is-added
+            short: No capability added
             title: No container here adds a dangerous capability, and every one drops the rest
             needs: []
             reads: [Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
@@ -674,6 +729,7 @@ tracks:
               set still hands over
             rules: [KN-S005, KN-S006]
           - id: the-container-is-not-the-node
+            short: Container is not node
             title: No pod spec here is privileged, shares the host's namespaces or mounts its disk
             needs: []
             reads: [Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob]
@@ -682,6 +738,7 @@ tracks:
               mounts a hostPath. Any one of them is the node's own credentials and every co-tenant pod's token
             rules: [KN-S001, KN-S009, KN-S010]
           - id: the-pod-carries-no-identity
+            short: Carries no token
             title: A ServiceAccount is here, and no pod spec leaves the automatic token mount on
             # Measured (G401): needs the ServiceAccount, because without one KN-S014 fires on an account nobody
             # passed, which may be the one that opts out.
@@ -693,6 +750,7 @@ tracks:
               ServiceAccount is bound to
             rules: [KN-S014]
           - id: no-role-escalates
+            short: No role escalates
             title: No Role or ClusterRole here may escalate, bind or impersonate
             # Measured (G401, again for G511): abstains with no Role or ClusterRole, so a bundle with none stops here.
             needs: [Role, ClusterRole]
@@ -704,6 +762,7 @@ tracks:
               read
             rules: [KN-S017]
           - id: nothing-was-done-with-it-since
+            short: Nothing done since
             title: Nothing has stepped up in the running pod since it was reviewed
             observable: false
             holds: >-
