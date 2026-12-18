@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Three runtime controls scored 0 or 1 had nothing kube-noob could write for them (G540).** A pod writing a static
+  pod manifest, a systemd unit, a cron entry or an SSH key onto its node was watched by no tripwire; nothing guarded
+  the Falco and Tetragon DaemonSets, their rules or OpenShift's audit configuration against the change that blinds the
+  evidence; and who may exec, attach or port-forward was not listed. `posture tripwires` now writes a
+  `no-node-persistence` Falco rule per workload, read back as RC-7 undetermined, and an opt-in Tetragon template
+  (`--enforce-template node-persistence`, monitor by default); `--tamper-guard --break-glass-group GROUP` writes a
+  ValidatingAdmissionPolicy and Kyverno policy, `[Audit, Warn]` unless `--guard-enforce`; `--exec-gate` lists the
+  holders and writes a break-glass Role and RoleBinding. No admission policy on CONNECT, whose support could not be
+  established offline. All are written and never applied.
+
 ## 0.14.0 - 2026-12-17
 
 - **The containment video showed its verdicts as terminal dumps a learner could not read at a glance (G535).** Its five middle scenes were 10 to 15 lines of monospace each -- objective codes, ISO timestamps, ARNs -- on screen for 11 to 18 seconds, so a viewer could not tell which way out of the pod was open, which was closed, or what the evidence did, while the walk video beside it drew its verdict as a rail. Those scenes are now drawn from `kube-noob posture contain --format json`: the step-up pod with one lane per way out (in the container, onto its node, through its role and token, over the network), each coloured by its verdict with its count of paths, the fields that close it and the objectives it breaks in the words of `posture controls`; the same lanes after `--fix` (closed, still open, now undetermined); the lateral pod beside the pod it may call, every objective graded, and the line naming the pod to vouch for; each evidence file going to its reader; and the attack sequence on a timeline with the verdict going from contained (exit 0) to undetermined (exit 5). The command and its exit code stay at the top of each board. Nothing on a board is typed: `demos/video/facts.py` builds every lane, count, state and time from the report, refuses a way out it has no words for rather than draw a bare code, and a board cannot be written into `videos.json`. The runtime voice-over said only the first two steps were one attack sequence; the report reads all four in order, and it now says so.

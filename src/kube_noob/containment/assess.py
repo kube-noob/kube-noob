@@ -478,6 +478,26 @@ def _arches(data: list[dict[str, Any]]) -> dict[str, str]:
     return out
 
 
+def _persisted(merged: dict[str, Any], ref: str, a: Any, digest: str, how: str) -> None:
+    """RC-7 undetermined for the workload whose pod a node-persistence tripwire names (G540): the path is the one the
+    process saw, which may be the container's own file, so it is an attack step that leaves the node in doubt. A write
+    shown to have reached the node through a hostPath holds RC-7 on its own edge (sensors.judged)."""
+    from kube_noob.containment import sensors as sensor_module
+    from kube_noob.containment.model import Edge, Source
+
+    file = a.access.path if a.access is not None and a.access.path else "a path not recorded"
+    edge = Edge(
+        f"workload:{ref}",
+        f"node:a write to a node persistence path ({file}) from pod {a.pod} at {a.at or 'an unknown time'} "
+        "(kube-noob tripwire)",
+        "escapes-to-node",
+        "undetermined",
+        Source("export", digest, f"{how} {a.at or '(no time)'}"),
+        sensor_module.ESCAPE_BASIS,
+    )
+    merged.setdefault(ref, {}).setdefault("RC-7", ([], []))[0].append(edge)
+
+
 def _sensed(
     sensors: SensorLog,
     named: list[tuple[str, Any]],
@@ -543,6 +563,14 @@ def _sensed(
                     sensor_module.BASIS,
                 )
                 merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
+            if guard == tripwires.PERSIST:
+                _persisted(merged, ref, a, sensors.digest, "falco tripwire")
+        # G540: a hit of the node-persistence TracingPolicyNamespaced kube-noob wrote for the pod's own workload.
+        if a.sensor == "tetragon" and a.rule.startswith(tripwires.PERSIST_POLICY_PREFIX):
+            for ref in w.of_pod(a.ns, a.pod):
+                if a.rule == tripwires.persistence_policy(ref):
+                    refuted.append({"guard": tripwires.PERSIST, "workload": ref, "pod": f"{a.ns}/{a.pod}", "at": a.at})
+                    _persisted(merged, ref, a, sensors.digest, f"tetragon {a.rule}")
         what = f"{a.sensor} rule '{a.rule}' ({a.severity}) fired in pod {a.pod} at {a.at or 'an unknown time'}"
         owners = w.of_pod(a.ns, a.pod)
         if not owners:

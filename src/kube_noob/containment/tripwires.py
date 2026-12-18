@@ -53,8 +53,38 @@ NO_TOKEN = "no-token"  # noqa: S105 - the name of a guard, not a credential
 #: leaves the verdict undetermined (rt11 F2).
 NODE = "no-way-to-the-node"
 KERNEL = "no-namespace-mount-or-bpf"
+#: Node persistence (G540): a write from inside the pod to where the node runs code at boot or on a schedule. Like
+#: KERNEL it is judged from a path, which may be the container's own file (an image that ships /etc/cron.d), so its
+#: alert is RC-7 undetermined unless the reader shows the write reached the node through a hostPath.
+PERSIST = "no-node-persistence"
 #: Guards that are facts of the spec or claims of the verdict, not assumptions a profile accepts.
-SPEC_GUARDS = frozenset({NO_TOKEN, NODE, KERNEL})
+SPEC_GUARDS = frozenset({NO_TOKEN, NODE, KERNEL, PERSIST})
+#: Where a write makes the node run something later (G540): static pod manifests the kubelet starts, systemd units,
+#: cron, the dynamic loader's preload list, the container runtimes' and the CNI's configuration (a CNI plugin runs as
+#: root on the node for every pod), and the kubelet's own configuration and flags. A directory ends with "/";
+#: "/etc/cron" is a prefix on purpose (crontab, cron.d, cron.daily and the rest).
+PERSISTENCE_PATHS = (
+    "/etc/kubernetes/manifests/",
+    "/etc/systemd/system/",
+    "/etc/systemd/user/",
+    "/run/systemd/system/",
+    "/lib/systemd/system/",
+    "/usr/lib/systemd/system/",
+    "/etc/cron",
+    "/var/spool/cron/",
+    "/etc/ld.so.preload",
+    "/etc/containerd/",
+    "/etc/crio/",
+    "/etc/cni/net.d/",
+    "/var/lib/kubelet/config.yaml",
+    "/var/lib/kubelet/kubeadm-flags.env",
+    "/etc/kubernetes/kubelet.conf",
+    "/etc/kubernetes/kubelet/",
+    "/etc/default/kubelet",
+    "/etc/sysconfig/kubelet",
+)
+#: Wherever a home directory is: an SSH key added for any user.
+PERSISTENCE_SUFFIXES = ("/.ssh/authorized_keys", "/.ssh/authorized_keys2")
 #: Files a write to which runs code on the node: the cgroup v1 release agent, the core dump pipe, the module loader,
 #: hotplug and poweroff helper paths, a binfmt_misc handler, and the SysRq trigger.
 ESCAPE_WRITES = (
@@ -117,6 +147,26 @@ def _pod_match(kind: str, ns: str, name: str, longer: tuple[tuple[str, str], ...
 #: The container runtime's own processes join a container's namespaces for every exec and exec probe (runc 1.4 does
 #: so from inside the container's cgroup): a setns by one of them is not the pod's (rt11 F3).
 RUNTIME = 'not (proc.name startswith "runc" or proc.name = "crun")'
+
+
+def _persist_condition(where: str) -> str:
+    starts = " or ".join(f"fd.name startswith {_quote(p)}" for p in PERSISTENCE_PATHS)
+    ends = " or ".join(f"fd.name endswith {_quote(s)}" for s in PERSISTENCE_SUFFIXES)
+    return (
+        "evt.type in (open, openat, openat2, creat, open_by_handle_at) and fd.num >= 0 and "
+        f"(evt.type = creat or evt.is_open_write = true) and ({starts} or {ends}) and container.id != host and {where}"
+    )
+
+
+PERSIST_SEES = (
+    "a file opened for writing where the node runs code at boot or on a schedule (static pods, systemd, cron, an SSH "
+    "authorized_keys, /etc/ld.so.preload, the runtime's or the CNI's configuration, the kubelet's), from inside the pod"
+)
+#: Output fields the reader judges a persistence alert by (sensors._falco_access): what was opened, how, by what.
+PERSIST_OUTPUT = (
+    "evt.type=%evt.type fd.name=%fd.name evt.is_open_write=%evt.is_open_write evt.rawres=%evt.rawres "
+    "fd.num=%fd.num proc.exepath=%proc.exepath proc.pname=%proc.pname container.name=%container.name"
+)
 
 
 def _rules_for(kind: str, ns: str, name: str, longer: tuple[tuple[str, str], ...] = ()) -> dict[str, tuple[str, str]]:
@@ -189,7 +239,7 @@ def compile_documents(docs: list[Any], prof: profile.Profile, *, canary: str | N
         guards = [a for a in sorted(prof.accepted) if a in (CNI, ADMISSION)]
         if site.spec.get("automountServiceAccountToken") is False and not _mounts_a_token(site.spec):
             guards.append(NO_TOKEN)
-        guards += [NODE, KERNEL]
+        guards += [NODE, KERNEL, PERSIST]
 
         def skip(reason: str, guards: list[str] = guards, ref: str = ref) -> None:
             for g in guards:
@@ -226,6 +276,7 @@ def compile_documents(docs: list[Any], prof: profile.Profile, *, canary: str | N
             )
         )
         rules = _rules_for(kind, ns, name, longer)
+        rules[PERSIST] = (_persist_condition(_pod_match(kind, ns, name, longer)), PERSIST_SEES)
         for g in guards:
             condition, sees = rules[g]
             compiled.append(
@@ -296,7 +347,7 @@ def names_pod(workload: str, ns: str, pod: str) -> bool:
     return bool(shape and re.fullmatch(re.escape(name) + shape, pod))
 
 
-GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN, NODE, KERNEL})
+GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN, NODE, KERNEL, PERSIST})
 
 
 def render(doc: dict[str, Any]) -> str:
@@ -353,7 +404,9 @@ def render(doc: dict[str, Any]) -> str:
             "  output: "
             + _quote(
                 f"{PREFIX}{c['guards']}: {c['workload']} "
-                "(k8s.ns.name=%k8s.ns.name k8s.pod.name=%k8s.pod.name proc.cmdline=%proc.cmdline)"
+                "(k8s.ns.name=%k8s.ns.name k8s.pod.name=%k8s.pod.name proc.cmdline=%proc.cmdline"
+                + (f" {PERSIST_OUTPUT}" if c["guards"] == PERSIST else "")
+                + ")"
             )
             + "\n"
             "  priority: WARNING\n"
@@ -566,6 +619,30 @@ def _escape_probes() -> tuple[dict[str, Any], ...]:
     )
 
 
+def _persistence_probes() -> tuple[dict[str, Any], ...]:
+    """security_file_permission with MAY_WRITE, as escape-writes hooks it, on the node-persistence paths (G540): one
+    selector for the prefixes, one for the authorized_keys suffixes, each with its Override and Sigkill."""
+    return (
+        {
+            "call": "security_file_permission",
+            "syscall": False,
+            "return": True,
+            "args": [{"index": 0, "type": "file"}, {"index": 1, "type": "int"}],
+            "returnArg": {"index": 0, "type": "int"},
+            "selectors": [
+                {
+                    "matchArgs": [
+                        {"index": 0, "operator": operator, "values": list(values)},
+                        {"index": 1, "operator": "Mask", "values": [_MAY_WRITE_MASK]},
+                    ],
+                    "matchActions": _override_kill(),
+                }
+                for operator, values in (("Prefix", PERSISTENCE_PATHS), ("Postfix", PERSISTENCE_SUFFIXES))
+            ],
+        },
+    )
+
+
 TEMPLATES: dict[str, Template] = {
     "module-load": Template(
         "module-load",
@@ -620,6 +697,32 @@ TEMPLATES: dict[str, Template] = {
         source="cilium/tetragon examples/quickstart/file_monitoring_enforce.yaml, "
         "examples/tracingpolicy/filename_monitoring.yaml, docs/content/en/docs/use-cases/filename-access.md",
         probes=_escape_probes(),
+        node_cost="security_file_permission runs on every read and write by every process on the node, and the "
+        "policy's program runs on each of them before its podSelector is checked; MAX_PER_HOOK bounds how many",
+    ),
+    "node-persistence": Template(
+        "node-persistence",
+        trigger="a write the kernel is about to let through (security_file_permission, MAY_WRITE in its mask) to a "
+        "file where the node runs code at boot or on a schedule: a path starting with "
+        + ", ".join(PERSISTENCE_PATHS)
+        + ", or ending with "
+        + ", ".join(PERSISTENCE_SUFFIXES),
+        action="Override argError -1 and Sigkill",
+        kills="the writing process is killed (Sigkill)",
+        prevents="Override makes security_file_permission return -EPERM, so the write does not happen; the file may "
+        "already have been created empty by the open, which security_file_permission does not see",
+        false_positives=(
+            "LOUD: Tetragon reports the path as the process sees it, so a write to the container's own file of the "
+            "same name matches too: an image that ships cron, a systemd unit directory or an SSH authorized_keys and "
+            "writes it at start. Not generated unless named",
+            "not seen: a file written elsewhere and moved in with rename (security_file_permission is not called for "
+            "a rename), an mmap write, and a node directory a hostPath mounts elsewhere in the pod (such a pod is "
+            "found not contained, and given no policy)",
+        ),
+        source="cilium/tetragon examples/quickstart/file_monitoring_enforce.yaml, "
+        "examples/tracingpolicy/filename_monitoring.yaml, docs/content/en/docs/use-cases/filename-access.md",
+        probes=_persistence_probes(),
+        default=False,
         node_cost="security_file_permission runs on every read and write by every process on the node, and the "
         "policy's program runs on each of them before its podSelector is checked; MAX_PER_HOOK bounds how many",
     ),
@@ -860,6 +963,16 @@ def _policy_name(template: str, kind: str, name: str) -> str:
     if len(base) <= 253:
         return base
     return base[:236].rstrip("-.") + "-" + hashlib.sha256(base.encode()).hexdigest()[:16]
+
+
+#: What every node-persistence TracingPolicyNamespaced's name starts with; its event carries it as `policy_name`.
+PERSIST_POLICY_PREFIX = "kube-noob-node-persistence-"
+
+
+def persistence_policy(ref: str) -> str:
+    """The name `--enforce-template node-persistence` gives the workload's policy (read back by `posture contain`)."""
+    kind, _, rest = ref.partition("/")
+    return _policy_name("node-persistence", kind, rest.partition("/")[2])
 
 
 def _policy(
