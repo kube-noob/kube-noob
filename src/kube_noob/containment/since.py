@@ -39,12 +39,12 @@ run to a receipt with ``--verify-receipt``, not to a report with ``--since``.
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from kube_noob import __version__
+from kube_noob.containment.compare import headline, path_key
 from kube_noob.containment.model import RELATIONS, STATES
 from kube_noob.errors import ConfigError, KubeNoobError
 
@@ -178,18 +178,6 @@ def _label(e: dict[str, Any]) -> str:
 #: What evidence writes into a path's destination about one sighting, not about the path: when it was seen, and which
 #: of the workload's pods (rt29 M2: the same flow a day later read as reappeared and closed). A Pod's own spec fields
 #: are its owner's template's, so the template prefix is one too.
-_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
-_POD = re.compile(r"\bpod (?!at\b)[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?")
-_TEMPLATE = re.compile(r"\bspec\.(?:jobTemplate\.spec\.)?template\.spec\.")
-
-
-def path_key(label: str) -> str:
-    """A path as it is compared: objective, from, relation and destination, with the sighting's time and pod name
-    and a template's prefix taken out. The path as written is kept beside it, as metadata."""
-    out = _TIME.sub("<time>", label).replace("an unknown time", "<time>")
-    return _TEMPLATE.sub("spec.", _POD.sub("pod <pod>", out))
-
-
 def _paths_of(w: dict[str, Any], where: str) -> tuple[dict[tuple[str, str], str], int]:
     """(the workload's proven paths as (objective, path), how many reasons were withheld so the set may be short).
 
@@ -847,22 +835,6 @@ def baseline_guid(prev_sha256: str) -> str:
 
 
 # --- the text view -------------------------------------------------------------------------------------------------
-
-
-def _word(value: Any) -> str:
-    """true or false for a JSON boolean, and nothing else: 1 equals True in Python and is not a boolean."""
-    if value is True:
-        return "true"
-    return "false" if value is False else "unreadable"
-
-
-def headline(summary_: dict[str, Any]) -> str:
-    """``regressed`` and ``checked``, together, in the words every renderer leads with (rt29 H3)."""
-    regressed, checked = (_word(summary_.get("regressed")), _word(summary_.get("checked")))
-    out = f"regressed: {regressed}, checked: {checked}"
-    if checked != "true":
-        out += " (could not tell in full: not 'no regression')"
-    return out
 
 
 def lines(section: dict[str, Any] | None, exit_now: int | None = None) -> list[str]:

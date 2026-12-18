@@ -31,6 +31,7 @@ from typing import Any
 from kube_noob import sanitize
 from kube_noob.audit.rules import SENSITIVE_ENV
 from kube_noob.build import secrets
+from kube_noob.build.checks import TITLES
 from kube_noob.catalog import SOURCES
 
 MAX_BYTES = 1_000_000
@@ -54,7 +55,7 @@ CHECKS: dict[str, Check] = {
     for c in (
         Check(
             "KN-B001",
-            "Base image not pinned by digest",
+            TITLES["KN-B001"],
             "medium",
             "Pin the base image to a digest: FROM registry/image:tag@sha256:<digest> (find it with skopeo inspect "
             "docker://registry/image:tag); update the digest on purpose, for example with Renovate or Dependabot",
@@ -62,7 +63,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B002",
-            "Image runs as root",
+            TITLES["KN-B002"],
             "medium",
             "End the final stage with a numeric non-root USER (USER 1001). On OpenShift the container runs with an "
             "arbitrary UID in group 0: give group 0 the owner's rights on what it writes (chgrp -R 0 <dir> && "
@@ -71,7 +72,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B003",
-            "Credential in ENV, ARG, LABEL or RUN",
+            TITLES["KN-B003"],
             "high",
             "Never put a credential in ENV, ARG or LABEL: they are stored in the image config and history. Use a "
             "build secret (RUN --mount=type=secret,id=<id> with podman/buildah --secret or docker build --secret) "
@@ -80,7 +81,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B004",
-            "Credential file copied into the image",
+            TITLES["KN-B004"],
             "high",
             "Do not COPY credential files; exclude them in .containerignore/.dockerignore and mount them at build "
             "time as a build secret, or at run time from a Secret",
@@ -88,7 +89,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B005",
-            "Download piped into a shell",
+            TITLES["KN-B005"],
             "high",
             "Download to a file, verify its checksum or signature, then run it (curl -fsSLo install.sh <url> && "
             "echo '<sha256>  install.sh' | sha256sum -c && sh install.sh), or install from a signed package",
@@ -96,7 +97,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B006",
-            "Package manager cache left in the image",
+            TITLES["KN-B006"],
             "low",
             "Clean up in the same RUN that installs: rm -rf /var/lib/apt/lists/* (apt), dnf clean all / yum clean "
             "all / microdnf clean all, apk add --no-cache, pip install --no-cache-dir, zypper clean -a",
@@ -104,7 +105,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B007",
-            "No HEALTHCHECK and no probes",
+            TITLES["KN-B007"],
             "low",
             "Define readinessProbe and livenessProbe in the pod spec (Kubernetes and OpenShift ignore HEALTHCHECK); "
             "for podman or Docker hosts add HEALTHCHECK CMD <check> (buildah keeps it only with --format docker)",
@@ -112,7 +113,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B008",
-            "Single-stage build ships its build tools",
+            TITLES["KN-B008"],
             "low",
             "Use a multi-stage build: compile in a builder stage and COPY --from=<builder> only the artifacts into "
             "a minimal runtime image (ubi-minimal, ubi-micro, distroless)",
@@ -120,7 +121,7 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B009",
-            "Credential in an image layer",
+            TITLES["KN-B009"],
             "critical",
             "Remove the file from the build context and rebuild from a clean context; a file deleted in a later "
             "layer is still in the earlier one. Rotate the credential: anyone who can pull the image has it",
@@ -128,14 +129,14 @@ CHECKS: dict[str, Check] = {
         ),
         Check(
             "KN-B010",
-            "Credential in the image config or history",
+            TITLES["KN-B010"],
             "high",
             "Rebuild without the credential in ENV, ARG or LABEL (build arguments show in the history), and rotate it",
             ("docker-secrets-arg-env",),
         ),
         Check(
             "KN-B011",
-            "WORKDIR under /proc",
+            TITLES["KN-B011"],
             "high",
             "Set WORKDIR to a directory inside the image (/app, /opt/app-root/src): CVE-2024-21626 ('Leaky Vessels', "
             "runc 1.0.0-rc93 to 1.1.11, fixed in 1.1.12) turned a working directory under /proc/self/fd/ into a "

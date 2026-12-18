@@ -35,6 +35,9 @@ Ask Claude in your own words; the skills route the work to kube-noob's tools.
   that fixes it and the workaround.
 - "Why was this denied?" with a Kyverno, Gatekeeper, Pod Security, SCC, quota or RBAC error, or "can frontend
   reach orders-api on 8080?": the policy and rule that decided it, the field that failed and the fix.
+- "Is this workload contained?" with the manifests and, if you have them, the audit log, a Falco or Tetragon export
+  or CloudTrail records pasted in: whether any path leads out of each pod, and what the evidence took away. "Which
+  controls does kube-noob run?" lists them.
 - "Teach me Services" or "give me an exercise": lessons and graded exercises.
 
 Commands in an answer are for you to run: the skills tell Claude to hand them to you rather than run them, and

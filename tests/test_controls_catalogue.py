@@ -137,10 +137,25 @@ def test_every_command_the_catalogue_prints_parses_with_the_real_parser(cat: dic
             pytest.fail(f"{command!r} does not parse (exit {exc.code})")
 
 
+def _contain_flags() -> dict[str, str]:
+    """`posture contain`'s options -> their help, from the parser the CLI runs (it lived in controls.py, which the
+    Claude plugin now ships without the CLI, G538)."""
+    import argparse
+
+    def sub(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction) and name in action.choices:
+                return action.choices[name]  # type: ignore[no-any-return]
+        raise KeyError(name)
+
+    contain = sub(sub(build_parser(), "posture"), "contain")
+    return {opt: str(a.help or "") for a in contain._actions for opt in a.option_strings}
+
+
 def test_every_evidence_flag_is_an_option_of_posture_contain(cat: dict[str, Any]) -> None:
     from kube_noob.containment.evidence import KINDS
 
-    options = controls.contain_flags()
+    options = _contain_flags()
     named = {f for c in cat["controls"] for f in c["evidence"]} | {e["flag"] for e in cat["evidence"]}
     assert named and named <= set(options), sorted(named - set(options))
     assert {e["kind"] for e in cat["evidence"]} - {"directory"} == set(KINDS)
