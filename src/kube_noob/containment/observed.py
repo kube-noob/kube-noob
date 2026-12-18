@@ -804,6 +804,96 @@ def _refusals(review: _Review, ref: str, site: Any) -> list[str]:
     return why
 
 
+def _grid(selecting: list[dict[str, Any]], direction: str) -> tuple[list[dict[str, Any]], list[Cell]]:
+    """(the policies that isolate this direction, their cells); one default cell, allowing all, when none does."""
+    policies = [p for p in selecting if _TYPE[direction] in netpol.policy_types(p["spec"])]
+    grid: list[Cell] = []
+    for p in policies:
+        grid += cells(p, direction, len(grid))
+    if not policies:
+        grid = [Cell("", direction, "", None, None, 0)]
+    return policies, grid
+
+
+def _hits(
+    review: _Review, grid: list[Cell], ns: str, me: netpol.Endpoint, peer: Peer, far: netpol.Endpoint, s: Seen
+) -> tuple[list[Cell], list[str]]:
+    """(the cells a connection to ``far`` goes through, why a cell could not be asked): a cell that selects namespaces
+    by label is not asked about a namespace the input does not hold."""
+    hits: list[Cell] = []
+    unread: list[str] = []
+    for cell in grid:
+        sel = cell.peer.get("namespaceSelector") if isinstance(cell.peer, dict) else None
+        if peer.kind == "workload" and _reads_namespace_labels(sel) and str(far.namespace) not in review.namespaces:
+            unread.append(
+                f"{cell.policy} {cell.at} selects namespaces by label, and Namespace {far.namespace} is not in the "
+                "input"
+            )
+            continue
+        if _matches(review, cell, ns, me, far, s):
+            hits.append(cell)
+    return hits, unread
+
+
+class Allows:
+    """Whether a reviewed workload's NetworkPolicies, as the input holds them, allow one connection out that a flow
+    log shows went through -- asked of the same grid, peer reading and matching `posture netpol` compares a flow
+    with (:func:`compile_documents`), so there is one evaluator of a flow against a policy (G536). ``posture
+    contain`` asks it: a connection the policies do not allow that went through anyway is the CNI not enforcing them.
+
+    The answer is True (allowed), False (not), or None with why it cannot be told -- every reason `posture netpol`
+    refuses a workload for, and a peer no NetworkPolicy selector can name unless no cell could allow anything."""
+
+    def __init__(self, docs: list[dict[str, Any]], cni: str | None) -> None:
+        self.why = ""
+        self.review: _Review | None = None
+        try:
+            self.review = _Review(docs, cni)
+        except (AttributeError, TypeError, ValueError) as exc:
+            self.why = f"the NetworkPolicy evaluator could not read this input ({type(exc).__name__})"
+        self._refusals: dict[str, list[str]] = {}
+
+    def _me(self, ref: str) -> tuple[netpol.Endpoint | None, str]:
+        review = self.review
+        if review is None:
+            return None, self.why
+        site = review.sites.get(ref)
+        if site is None:
+            return None, "the NetworkPolicy evaluator does not hold this workload"
+        if ref not in self._refusals:
+            self._refusals[ref] = _refusals(review, ref, site)
+        problems = self._refusals[ref]
+        me = review.endpoint(ref)
+        if problems or me is None:
+            return None, "; ".join(problems) or "the NetworkPolicy evaluator cannot resolve its pod spec"
+        return me, ""
+
+    def egress(self, ref: str, dst: End, proto: str, port: int | None) -> tuple[bool | None, str]:
+        """Whether the policies of ``ref`` allow a connection out to ``dst`` on ``proto``/``port``."""
+        me, why = self._me(ref)
+        if me is None or self.review is None:
+            return None, why
+        review = self.review
+        ns = str(me.namespace)
+        _, grid = _grid(_selecting(review, ns, me), "egress")
+        peer = review.peer(dst, "egress")
+        far = _far(review, peer)
+        s = Seen(peer, proto, port)
+        if far is None or proto not in PROTOCOLS or port is None:
+            if not grid:
+                return False, ""  # nothing at all is allowed out: what the other end is changes nothing
+            # Only a cell open to every peer on every port can be asked about an end no selector names (rt35 M1).
+            if any(c.default or (c.peer is None and c.port is None) for c in grid):
+                return True, ""
+            return None, f"no NetworkPolicy selector can name {peer.shown}"
+        hits, unread = _hits(review, grid, ns, me, peer, far, s)
+        if hits:
+            return True, ""
+        if unread:
+            return None, "; ".join(unread)
+        return False, ""
+
+
 def _selecting(review: _Review, ns: str, me: netpol.Endpoint) -> list[dict[str, Any]]:
     return [
         p
@@ -1093,12 +1183,7 @@ def compile_documents(
         cut: list[str] = []
         directions: dict[str, Any] = {}
         for direction in DIRECTIONS:
-            policies = [p for p in selecting if _TYPE[direction] in netpol.policy_types(p["spec"])]
-            grid: list[Cell] = []
-            for p in policies:
-                grid += cells(p, direction, len(grid))
-            if not policies:
-                grid = [Cell("", direction, "", None, None, 0)]
+            policies, grid = _grid(selecting, direction)
             used: dict[int, list[Seen]] = {}
             denied: list[str] = []
             unexplained: list[dict[str, str]] = []
@@ -1111,23 +1196,8 @@ def compile_documents(
                 nameable = s.proto in PROTOCOLS and s.port is not None
                 hits: list[Cell] = []
                 if far is not None and nameable:
-                    for cell in grid:
-                        sel = cell.peer.get("namespaceSelector") if isinstance(cell.peer, dict) else None
-                        if (
-                            peer.kind == "workload"
-                            and _reads_namespace_labels(sel)
-                            and str(far.namespace) not in review.namespaces
-                        ):
-                            refused.append(
-                                {
-                                    "workload": ref,
-                                    "reason": f"{cell.policy} {cell.at} selects namespaces by label, and Namespace "
-                                    f"{far.namespace} is not in the input",
-                                }
-                            )
-                            continue
-                        if _matches(review, cell, ns, me, far, s):
-                            hits.append(cell)
+                    hits, unread = _hits(review, grid, ns, me, peer, far, s)
+                    refused += [{"workload": ref, "reason": why} for why in unread]
                 shown = s.shown
                 if state == "forwarded":
                     if hits:

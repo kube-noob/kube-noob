@@ -133,7 +133,8 @@ def test_the_negative_control_without_canary_nothing_changes_but_a_note() -> Non
     # The one thing the section gained is the note.
     before = sensors.section(sensors.read([]), [])
     # `processes` is the process ledger assess adds beside the sensor section (G515), with or without a canary.
-    assert set(quiet["sensors"]) - {"refuted", "processes"} == set(before)
+    # `refutedByFlows` is what assess compares flows with the policies to find (G536).
+    assert set(quiet["sensors"]) - {"refuted", "refutedByFlows", "refutedByFlowsWithheld", "processes"} == set(before)
 
 
 def test_a_canary_on_every_node_adds_no_reason() -> None:

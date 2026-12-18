@@ -360,18 +360,23 @@ def test_a_forwarded_flow_out_of_a_reviewed_pod_is_a_path_out_that_was_used(flow
     assert any(what in r and "Hubble" in r for r in web["reasons"]), web["reasons"]
 
 
-@pytest.mark.parametrize(
-    "flow",
-    [
-        _flow(verdict="DROPPED"),
-        _flow(reply=True),
-        _flow("10.244.2.5", ["k8s:app=db"], port=5432),
-        _flow("192.168.0.11", ["reserved:host"], port=22),
-    ],
-)
-def test_the_negative_control_a_dropped_flow_a_reply_and_traffic_between_pods_change_nothing(flow: Doc) -> None:
+@pytest.mark.parametrize("flow", [_flow(verdict="DROPPED"), _flow(reply=True)])
+def test_the_negative_control_a_dropped_flow_and_a_reply_change_nothing(flow: Doc) -> None:
     report = _run([flow])
     assert report["verdict"] == "contained", _web(report)["reasons"]
+    assert report["sensors"]["noted"] == 1
+
+
+@pytest.mark.parametrize(
+    "flow", [_flow("10.244.2.5", ["k8s:app=db"], port=5432), _flow("192.168.0.11", ["reserved:host"], port=22)]
+)
+def test_traffic_between_pods_that_the_egress_policy_does_not_allow_is_not_passed_on_enforcement(flow: Doc) -> None:
+    """Until G536 this was the negative control: a forwarded connection to a pod or a node port changed nothing. Its
+    pod's egress is denied to everything, so a connection that went through is the CNI not enforcing that policy, or
+    a policy the input does not hold allowing it: either way what `cni-enforces-networkpolicy` closed is not closed
+    (tests/test_reader_enums.py holds the refutation and the flow the policies allow)."""
+    report = _run([flow])
+    assert _web(report)["objectives"]["RC-4"] == "undetermined", _web(report)["reasons"]
     assert report["sensors"]["noted"] == 1
 
 
