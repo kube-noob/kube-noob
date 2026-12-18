@@ -309,6 +309,27 @@ NIST: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {
         ),
         ("4.3",),
     ),
+    "RUN-PERSIST": (
+        (
+            ("SI-4", "writes from the reviewed pods to where the node runs code later are monitored events"),
+            ("CM-5", "a pod changing the node's static pods, units, cron, keys or runtime configuration"),
+        ),
+        ("4.4", "4.5"),
+    ),
+    "RUN-TAMPER": (
+        (
+            ("CM-5", "changes to the sensors' and the audit's own configuration are restricted to one group"),
+            ("SI-4", "the monitoring tools themselves are guarded against change and removal"),
+        ),
+        ("4.3",),
+    ),
+    "RUN-EXEC-GATE": (
+        (
+            ("AC-6", "running a command in a pod is held by one named group, and every other holder is listed"),
+            ("AC-3", "which bindings grant exec, attach and port-forward in the reviewed namespaces"),
+        ),
+        ("4.3",),
+    ),
 }
 
 
@@ -874,7 +895,7 @@ def _containment_controls() -> list[Control]:
 
 def _runtime_controls() -> list[Control]:
     from kube_noob.containment.profile import KNOWN_ASSUMPTIONS
-    from kube_noob.containment.tripwires import NOT_COMPILED
+    from kube_noob.containment.tripwires import NOT_COMPILED, PERSISTENCE_PATHS, PERSISTENCE_SUFFIXES
 
     compiled = sorted(set(KNOWN_ASSUMPTIONS) - set(NOT_COMPILED))
     return [
@@ -1267,6 +1288,75 @@ def _runtime_controls() -> list[Control]:
             "--window-start "
             "2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --write-policy proposed-netpol.yaml",
             ("T1552.005",),
+        ),
+        Control(
+            "RUN-PERSIST",
+            "runtime-evidence",
+            "Node persistence tripwires",
+            "Would a write from a reviewed pod to where the node runs code at boot or on a schedule be seen?",
+            ("runtime", "escape-to-node"),
+            ("runtime-evidence",),
+            (
+                "one Falco rule per workload the verdict did not find open (no-node-persistence): a file opened for "
+                "writing under "
+                + ", ".join(PERSISTENCE_PATHS)
+                + ", or ending "
+                + ", ".join(PERSISTENCE_SUFFIXES)
+                + ", from a container; it warns and never blocks",
+                "with --enforce --enforce-template node-persistence: a Tetragon TracingPolicyNamespaced on "
+                "security_file_permission (MAY_WRITE) for the same paths, monitor mode unless --enforce-mode enforce "
+                "(then Override and Sigkill), named only, never in the default templates",
+                "read back by posture contain --sensor-events: the Falco rule's alert, or a hit of that policy by its "
+                "name, in a pod the workload owns is RC-7 undetermined for it (the path may be the container's own "
+                "file); a write that reached the node through a hostPath holds RC-7 on its own edge",
+                "not seen: a file moved in with rename, an mmap write; an unfired tripwire proves nothing",
+            ),
+            "kube-noob posture tripwires -f k8s/ --profile profile.yaml",
+            ("T1611",),
+            evidence=("--sensor-events",),
+        ),
+        Control(
+            "RUN-TAMPER",
+            "runtime-evidence",
+            "Sensor and audit tamper guard",
+            "Could someone outside a named group change or remove what the runtime evidence comes from?",
+            ("runtime",),
+            ("runtime-evidence",),
+            (
+                "a ValidatingAdmissionPolicy and binding, and the Kyverno ValidatingPolicy with the same CEL, that "
+                "refuse UPDATE and DELETE of the Falco and Tetragon DaemonSets in the input and the ConfigMaps they "
+                "mount, every TracingPolicy and TracingPolicyNamespaced, OpenShift's APIServer spec.audit, the "
+                "sensors' namespaces (DELETE) and Kyverno policies labelled managed by kube-noob, to anyone outside "
+                "--break-glass-group (required)",
+                "validationActions [Audit, Warn] and failurePolicy Ignore; [Deny] and Fail only with --guard-enforce",
+                "named, not covered: a control plane's --audit-policy-file, ValidatingAdmissionPolicy objects (the "
+                "API server sends no admission configuration object to admission), a sensor missing from the input",
+                "its Audit annotations land in the API server's audit log, and are not read back by posture contain",
+                "written and never applied",
+            ),
+            "kube-noob posture tripwires -f cluster-export/ --tamper-guard --break-glass-group sre-break-glass",
+            (),
+        ),
+        Control(
+            "RUN-EXEC-GATE",
+            "runtime-evidence",
+            "Exec, attach and port-forward gate",
+            "Who may run a command in, attach to or port-forward to a pod in the reviewed namespaces?",
+            ("runtime", "lateral-movement"),
+            ("cluster-export",),
+            (
+                "every binding in or over a reviewed namespace whose role grants create on pods/exec, pods/attach "
+                "or pods/portforward, or get on the first two (a WebSocket shell before Kubernetes 1.35), with its "
+                "subjects; a role the input does not hold is listed as not known, never as granting nothing",
+                "a Role and RoleBinding per reviewed namespace that give those verbs to --break-glass-group alone, "
+                "written and never applied; the holders' own bindings are listed, not rewritten",
+                "no admission policy on CONNECT: whether a ValidatingAdmissionPolicy is consulted for it was not "
+                "established offline, and kube-noob's webhook skips CONNECT",
+                "an exec, attach or port-forward that happened is read from the audit log (RUN-AUDIT)",
+            ),
+            "kube-noob posture tripwires -f cluster-export/ --exec-gate --break-glass-group sre-break-glass",
+            ("T1609",),
+            evidence=("--audit-log",),
         ),
     ]
 

@@ -62,13 +62,14 @@ def _policy(plan: Doc, template: str, workload: str = "Deployment/shop/web") -> 
 # -- the negative control ----------------------------------------------------------------------------------------------
 
 #: What `posture tripwires` printed at e08f40a, before --enforce existed, for these inputs: sha256 and length of stdout.
-#: A deliberate change to the Falco rules updates these; --enforce must never be the reason they change.
+#: A deliberate change to the Falco rules updates these; --enforce must never be the reason they change. Updated by
+#: G540, which adds the no-node-persistence rule to every workload the verdict did not find open.
 BEFORE = {
-    "sideways-text": ("d7e0218c389d3342cc742e3ac2b5ae6ac3f40b9fad79aa23a256d86586a5632f", 8819),
-    "sideways-json": ("6fe8a93a51ed83e0fcf8f34b1da5aac47367f0b41a0d451bdc098264228c0d0c", 8595),
-    "sideways-canary": ("c97b5dc3ae6d16d9cc8805ee410781177012a9ba116c48e28b4fe76ad0d2aa02", 10434),
+    "sideways-text": ("e9e503223fc7ba98bc9a592c933e59f996a2c453de1a7d1b051d830532767618", 12705),
+    "sideways-json": ("c42b2d67f83aff448ef6dcbc1bc9fa646f4f7cfc9fd798a5ec433513c611e4fc", 11851),
+    "sideways-canary": ("efe220fe5997aa5d41636eb9c47381e86de7e2f21b0c500f8ac750664bd1d6fb", 14320),
     "insecure-text": ("bc24068358bf8f7b846cf74e42ed243176cbc02f8ed48572e6836aa404d32fcf", 628),
-    "netpol-shop-text": ("5eedd9a588303dba987bda7535a5e62a7dbe525daf622dacce7f0e2c5dcc1e67", 7607),
+    "netpol-shop-text": ("a9cae9ceae650a7c9f3bb7ba7b9dc367ec2d1ea9cd1268bab832d86cb54ac107", 11541),
 }
 
 
