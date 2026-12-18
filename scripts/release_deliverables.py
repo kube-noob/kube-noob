@@ -14,6 +14,10 @@ from a list written here, which would drift -- and reads each deliverable where 
     the image        the tags release.yml pushes to GHCR exist
     the chart        the version is where chart-publish pushes it
     MCP Registry     the entry server.json names lists this version
+    the Action       the floating major tag release.yml moves (v0) points at this release's commit
+    krew             the archive krew/noob.yaml names, downloaded, has the sha256 the manifest states
+    Artifact Hub     once deploy/helm/artifacthub-repo.yml carries a repositoryID, the metadata artifact is in the
+                     chart's OCI repository under the tag `artifacthub.io`
     kube-noob.com    states this version; /videos/ has a card for every video; the main nav links
                      /learn/mechanisms/; that page shows every walkable lesson and each has its walk page
 
@@ -46,6 +50,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import hashlib
 import html
 import io
 import json
@@ -88,6 +93,10 @@ SOURCES = (
     "server.json",
     "src/kube_noob",
 )
+#: Read too when the tag has them. A tag from before a channel existed lacks the file and owes nothing for it, and
+#: `git archive` refuses a path that is not there, so these are asked for only when they are.
+OPTIONAL_SOURCES = ("deploy/helm/artifacthub-repo.yml", "krew/noob.yaml")
+ARTIFACTHUB_TAG = "artifacthub.io"
 
 #: Values that must never reach stdout or stderr: the caller's token and the anonymous registry tokens.
 _SECRETS: set[str] = set()
@@ -231,6 +240,10 @@ class Plan:
     registry_name: str
     lessons: tuple[Lesson, ...] | None
     problems: tuple[tuple[str, str], ...]
+    action_tag: str = ""  # the floating major tag release.yml moves ("" when it moves none)
+    krew_uri: str = ""  # the archive krew/noob.yaml names, and its digest
+    krew_sha256: str = ""
+    artifacthub: str = ""  # the chart's OCI repository, once Artifact Hub's repositoryID is committed
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -449,6 +462,44 @@ def derive(tree: Path, version: str) -> Plan:
         registry_name = ""
         problems.append(("mcp-registry", f"the registry name could not be read from server.json: {err}"))
 
+    action_tag = ""
+    try:
+        text = (tree / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        moved = re.findall(r"^\s*MAJOR_TAG:\s*(\S+)\s*$", text, re.M)
+        if moved:
+            action_tag = _one(r"^\s*MAJOR_TAG:\s*(\S+)\s*$", text, "release.yml's MAJOR_TAG")
+            if not re.fullmatch(r"v\d+", action_tag):
+                raise ValueError(f"MAJOR_TAG is {action_tag!r}, not vN")
+            if action_tag != f"v{major}":
+                problems.append(
+                    ("action", f"release.yml moves {action_tag} and this is v{version}: it refuses to move it")
+                )
+                action_tag = ""
+    except (OSError, ValueError) as err:
+        action_tag = ""
+        problems.append(("action", f"which floating tag release.yml moves could not be read: {err}"))
+
+    krew_uri, krew_sha256 = "", ""
+    if (tree / "krew/noob.yaml").is_file():
+        try:
+            text = (tree / "krew/noob.yaml").read_text(encoding="utf-8")
+            krew_uri = _one(r"^\s*uri:\s*(https://\S+)\s*$", text, "krew/noob.yaml's uri")
+            krew_sha256 = _one(r"^\s*sha256:\s*([0-9a-f]{64})\s*$", text, "krew/noob.yaml's sha256")
+            if f"/v{version}/" not in krew_uri:
+                raise ValueError(f"its uri {krew_uri} is not this release's")
+        except (OSError, ValueError) as err:
+            krew_uri, krew_sha256 = "", ""
+            problems.append(("krew", f"the archive krew/noob.yaml names could not be read: {err}"))
+
+    artifacthub = ""
+    meta = tree / "deploy/helm/artifacthub-repo.yml"
+    if meta.is_file() and chart:
+        try:
+            if re.search(r"^repositoryID:\s*\S", meta.read_text(encoding="utf-8"), re.M):
+                artifacthub = chart
+        except OSError as err:
+            problems.append(("artifacthub", f"deploy/helm/artifacthub-repo.yml could not be read: {err}"))
+
     found: tuple[Lesson, ...] | None
     try:
         found = lessons(tree)
@@ -468,6 +519,10 @@ def derive(tree: Path, version: str) -> Plan:
         registry_name=registry_name,
         lessons=found,
         problems=tuple(problems),
+        action_tag=action_tag,
+        krew_uri=krew_uri,
+        krew_sha256=krew_sha256,
+        artifacthub=artifacthub,
     )
 
 
@@ -686,6 +741,69 @@ def _ghcr_manifest(row_id: str, what: str, repository: str, tag: str, read: _Rea
         return _unknown(row_id, what, url, f"unexpected shape: {err}")
     digest = answer.header("Docker-Content-Digest") or "no digest header"
     return Row(row_id, what, DELIVERED, url=url, seen=f"manifest present ({digest})")
+
+
+def _commit(read: _Reader, ref: str) -> tuple[str | None, str, str]:
+    """The commit a ref names: (sha, url, why). None with why when it is not one; raises FetchError."""
+    url = f"{API}/commits/{ref}"
+    answer = read.get(url, headers={"Accept": "application/vnd.github.sha"})
+    body = answer.body.decode("ascii", "replace").strip()
+    if answer.status in (404, 422):
+        return None, url, f"HTTP {answer.status}: there is no {ref}"
+    if answer.status != 200 or not re.fullmatch(r"[0-9a-f]{40}", body):
+        raise ValueError(f"HTTP {answer.status} for {ref}, in a shape that is not a commit id")
+    return body, url, ""
+
+
+def _check_action_tag(plan: Plan, read: _Reader) -> list[Row]:
+    tag = plan.action_tag
+    what = f"`uses: kube-noob/kube-noob@{tag}` (the Marketplace's floating tag) runs v{plan.version}"
+    url = f"{API}/commits/{tag}"
+    try:
+        moved, url, why = _commit(read, tag)
+        if moved is None:
+            return [Row(f"action:{tag}", what, MISSING, url=url, seen=why)]
+        release, _, why = _commit(read, f"v{plan.version}")
+    except FetchError as err:
+        return [_unknown(f"action:{tag}", what, url, err)]
+    except ValueError as err:
+        return [_unknown(f"action:{tag}", what, url, f"unexpected shape: {err}")]
+    if release is None:
+        return [_unknown(f"action:{tag}", what, url, f"the release's own tag could not be read: {why}")]
+    if moved != release:
+        return [
+            Row(
+                f"action:{tag}",
+                what,
+                MISSING,
+                url=url,
+                seen=f"{tag} is {moved[:12]} and v{plan.version} is {release[:12]} (a later release moves it on)",
+            )
+        ]
+    return [Row(f"action:{tag}", what, DELIVERED, url=url, seen=f"{tag} and v{plan.version} are {moved[:12]}")]
+
+
+def _check_krew(plan: Plan, read: _Reader) -> list[Row]:
+    what = f"the krew archive is the one krew/noob.yaml at v{plan.version} names (sha256 {plan.krew_sha256[:12]})"
+    url = plan.krew_uri
+    try:
+        answer = read.get(url)
+    except FetchError as err:
+        return [_unknown("krew:archive", what, url, err)]
+    if (row := _status("krew:archive", what, url, answer, "the release serves no such archive")) is not None:
+        return [row]
+    got = hashlib.sha256(answer.body).hexdigest()
+    if got != plan.krew_sha256:
+        return [
+            Row(
+                "krew:archive",
+                what,
+                MISSING,
+                url=url,
+                seen=f"sha256 {got[:12]}, {len(answer.body)} bytes: `kubectl krew install` refuses it",
+            )
+        ]
+    return [Row("krew:archive", what, DELIVERED, url=url, seen=f"sha256 {got[:12]}, {len(answer.body)} bytes")]
 
 
 def _check_registry(plan: Plan, read: _Reader) -> list[Row]:
@@ -919,8 +1037,15 @@ def check(plan: Plan, *, fetch: Fetch | None = None, in_flight: Mapping[str, str
     if plan.chart:
         what = f"the chart oci://ghcr.io/{plan.chart}:{plan.chart_version} is published"
         rows.append(_ghcr_manifest("chart", what, plan.chart, plan.chart_version, read))
+    if plan.artifacthub:
+        what = f"Artifact Hub's repository metadata is at oci://ghcr.io/{plan.artifacthub}:{ARTIFACTHUB_TAG}"
+        rows.append(_ghcr_manifest("artifacthub:metadata", what, plan.artifacthub, ARTIFACTHUB_TAG, read))
     if plan.registry_name:
         rows += _check_registry(plan, read)
+    if plan.action_tag:
+        rows += _check_action_tag(plan, read)
+    if plan.krew_uri:
+        rows += _check_krew(plan, read)
     rows += _check_site(plan, read)
     # A source that could not be read is a row, so a derivation that failed is never a shorter ledger.
     rows += [
@@ -967,8 +1092,9 @@ def _git(root: Path, *args: str) -> str | None:
 
 
 def _archive(root: Path, commit: str, into: Path) -> None:
+    present = [p for p in OPTIONAL_SOURCES if _git(root, "cat-file", "-t", f"{commit}:{p}") is not None]
     done = subprocess.run(
-        ["git", "-C", str(root), "archive", "--format=tar", commit, "--", *SOURCES],  # noqa: S607 - git on PATH
+        ["git", "-C", str(root), "archive", "--format=tar", commit, "--", *SOURCES, *present],  # noqa: S607 - git
         capture_output=True,
         timeout=120,
         check=False,

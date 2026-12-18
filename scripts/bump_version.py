@@ -14,6 +14,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifacthub_chart  # noqa: E402 - a sibling script, found through the line above
+import directory_submission  # noqa: E402
+
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
 # file -> regex patterns whose group "v" is the version to replace, or group "m" its MAJOR.MINOR (an image tag that
@@ -101,6 +105,17 @@ def bump(root: Path, new: str, note: str) -> list[str]:
         first = text.index("\n## ") + 1
         log.write_text(text[:first] + header + "\n" + text[first:])
     changed.append("CHANGELOG.md")
+    # The chart's Artifact Hub listing names this version's changes and image, read from the CHANGELOG section and
+    # Chart.yaml just written (G539).
+    if artifacthub_chart.write(root) and "deploy/helm/kube-noob/Chart.yaml" not in changed:
+        changed.append("deploy/helm/kube-noob/Chart.yaml")
+    # The Claude directory checklist states the directory plugin's version (G539); a tree without it has none.
+    doc = root / directory_submission.DOC
+    if doc.is_file():
+        want, refused = directory_submission.render(root)
+        if not refused and want != doc.read_text(encoding="utf-8"):
+            doc.write_text(want, encoding="utf-8")
+            changed.append(str(directory_submission.DOC))
     return changed
 
 

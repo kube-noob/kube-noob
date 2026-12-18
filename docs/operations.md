@@ -116,6 +116,77 @@ merged to `main` and someone presses "Check for new commits" (or sets up push up
 that is bumped on `main` but never tagged never reaches PyPI, the image or the MCP Registry: 0.5.0 (073fe80) was
 bumped on `main` and not tagged, so PyPI stopped at 0.4.0.
 
+## Release channels: what the owner does (G539)
+
+Decided 2026-12-18: list kube-noob on the GitHub Marketplace, Artifact Hub, krew-index and the Claude plugin
+directory. Everything up to the listing step is in the repository and checked by `tests/test_release_channels.py`;
+the listing itself needs the owner's account each time. None of it was submitted by an agent.
+
+### GitHub Marketplace (the Action)
+
+`action.yml` carries the fields the Marketplace lists by (`name`, `description`, `author`, `branding`). The release
+workflow's `action-major-tag` job moves the floating tag `v0` to each `v0.X.Y` release after the release page
+exists, and moves nothing else; `scripts/release_deliverables.py` then checks that `v0` is the release's commit
+(row `action:v0`). It refuses a pre-release and a `v1.0.0`: before 1.0, change `MAJOR_TAG` in that job. If a tag
+ruleset on the repository forbids `GITHUB_TOKEN` from updating tags, the job fails with GitHub's message and the
+move is one command: `gh api -X PATCH repos/kube-noob/kube-noob/git/refs/tags/v0 -f sha=$(gh api
+repos/kube-noob/kube-noob/commits/v<version> --jq .sha) -F force=true`.
+
+Listing, once, by the owner: open the release on GitHub (`gh release view v<version> --web`), choose **Edit**, tick
+**Publish this Action to the GitHub Marketplace**, accept the Marketplace developer agreement if asked (it needs
+two-factor authentication on the account), pick the primary category **Security** (and **Continuous integration**
+as the second), and **Update release**. GitHub refuses the listing if the action's `name` ("kube-noob gate") is
+already taken on the Marketplace; rename it in `action.yml` then. Later releases stay listed: the Marketplace shows
+each release whose page has the box ticked, and the box is offered on every new release.
+
+### Artifact Hub (the Helm chart)
+
+`deploy/helm/kube-noob/Chart.yaml` carries the `artifacthub.io/*` annotations; `scripts/artifacthub_chart.py`
+writes the changes (from this version's CHANGELOG section), the image and the security-updates flag, and
+`bump_version.py` runs it, so each chart pushed to `oci://ghcr.io/kube-noob/charts/kube-noob` lists its own
+changes. The repository metadata file is `deploy/helm/artifacthub-repo.yml`. Artifact Hub reads it from the chart's
+own OCI repository under the tag `artifacthub.io`, not from git, and the release does not push it: nothing in this
+repository installs `oras`, which is what pushes a file that is not a chart (`helm push` takes only charts).
+**Not verified offline:** the media types below are the ones Artifact Hub's repositories documentation gives for
+OCI metadata; check https://artifacthub.io/docs/topics/repositories/ before the first push.
+
+1. Sign in at https://artifacthub.io and open https://artifacthub.io/control-panel/repositories. **Add repository**:
+   kind **Helm charts**, name `kube-noob`, URL `oci://ghcr.io/kube-noob/charts/kube-noob`. The chart package on GHCR
+   must be public (it is anonymous-readable today: the release ledger reads it without a token).
+2. Copy the repository ID the control panel shows, and set it on the `repositoryID:` line of
+   `deploy/helm/artifacthub-repo.yml` (uncommented), in a pull request. To claim ownership, add an `owners` entry
+   with the address you sign in with to your local copy only; PRIVACY.md keeps addresses out of the repository.
+3. Push the metadata, from the repository root, with `oras` 1.x installed and a token with `write:packages`
+   (`gh auth refresh -s write:packages` adds the scope):
+
+   ```bash
+   gh auth token | oras login ghcr.io -u "$(gh api user --jq .login)" --password-stdin
+   grep -Eq '^repositoryID: [0-9a-f-]{36}$' deploy/helm/artifacthub-repo.yml && (cd deploy/helm && oras push ghcr.io/kube-noob/charts/kube-noob:artifacthub.io --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml)
+   ```
+
+   The `grep` stops it while the ID is not set. From the first release whose tree has the ID, the ledger checks the
+   artifact is there (row `artifacthub:metadata`); push it again whenever the file changes.
+4. Artifact Hub polls the repository (about every 30 minutes); the Verified Publisher badge appears after the next
+   poll that finds the metadata with the matching ID.
+
+### krew-index (the kubectl plugin)
+
+The release already publishes `kubectl-noob-v<version>.tar.gz`, and the ledger now downloads it and checks its
+sha256 against `krew/noob.yaml` at the tag (row `krew:archive`). `scripts/krew_index_pr.py <version>` writes
+`krew-index-pr/plugins/noob.yaml`, validates it against krew's manifest fields, and prints the exact commands: check
+the published archive, install it locally with `kubectl krew install --manifest --archive`, then fork
+`kubernetes-sigs/krew-index`, add the file on a branch and open the pull request. Run it on a checkout of the
+release tag (or pass `--asset` with the downloaded archive for another release). The owner signs the Kubernetes
+CLA with the account that opens the PR; `krew/SUBMIT.md` has the checks behind each step. After it merges, later
+versions are a PR that changes only `version`, `uri` and `sha256`, and the same script renders it.
+
+### Claude plugin directory
+
+`docs/claude-directory-submission.md` is the checklist, with the plugin's files, sizes and types generated by
+`scripts/directory_submission.py` (which refuses if the folder holds anything the directory refuses from an
+organization it has not Verified). Submit `plugin/kube-noob-skills` from the plugin portal after the release it
+requires is on PyPI, pressing **Check for new commits** first.
+
 ## When a release fails before anything is published
 
 The opposite case, and it happened on **v0.8.0**: the tag was pushed, the first job failed on

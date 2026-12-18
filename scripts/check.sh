@@ -97,6 +97,10 @@ need() { command -v "$1" >/dev/null 2>&1 || { notrun+=("$2 -- $1 is not installe
 # pull request with an SBOM that did not list it (G298).
 "$py" scripts/sbom.py --check
 "$py" scripts/krew_manifest.py --check
+# The release channels (G539): krew-index, Artifact Hub and the Claude directory read these.
+"$py" scripts/krew_index_pr.py --check
+"$py" scripts/artifacthub_chart.py --check
+"$py" scripts/directory_submission.py --check
 
 # ---- ci/lint
 "$py" -m ruff check src tests scripts skill

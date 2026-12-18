@@ -12,6 +12,10 @@ The Claude plugin directory submission waits for the same release: the directory
 before a release that satisfies that floor is on PyPI is told to install a version that does not exist yet. 0.9.3 was
 never cut, so 0.10.0 is that release. Submit `plugin/kube-noob-skills` after publishing it.
 
+`scripts/krew_index_pr.py <version>` renders `plugins/noob.yaml` for a release, validates it against krew's manifest
+fields and prints the commands below for that version (G539); `docs/operations.md` ("Release channels") is the short
+form. The steps here are the long form and the reasons.
+
 ## Submit after the next release, not v0.9.2
 
 krew's pre-submit checklist says: "Adopt an open source license, and add it to your plugin archive file" and "Make

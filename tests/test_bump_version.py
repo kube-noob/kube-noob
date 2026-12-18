@@ -54,6 +54,8 @@ def repo(tmp_path: Path) -> Path:
     for f in FILES:
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / f, tmp_path / f)
+    # Read, not written: the chart's Artifact Hub images annotation names its image repository (G539).
+    shutil.copy(ROOT / "deploy/helm/kube-noob/values.yaml", tmp_path / "deploy/helm/kube-noob/values.yaml")
     return tmp_path
 
 

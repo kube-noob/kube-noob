@@ -338,6 +338,20 @@ def test_the_arguments_the_action_used_to_build_are_the_ones_the_script_builds(t
     assert "--github-annotations" not in sinks["args"].read_text(encoding="utf-8"), "unset (Tekton, GitLab) is off"
 
 
+def test_an_html_report_is_asked_for_only_when_set_and_a_stale_one_is_never_left_behind(tmp_path: Path) -> None:
+    """G539: the action's `html` input. A page an earlier step left at the same path must not be uploaded as this
+    run's when the gate exits 2 or 4 and writes none."""
+    page = tmp_path / "work" / "report.html"
+    _, sinks = _run(tmp_path, 0, _report(), env={"KN_HTML": str(page)})
+    args = sinks["args"].read_text(encoding="utf-8").splitlines()
+    assert args[args.index("--html") + 1] == str(page)
+    _, sinks = _run(tmp_path, 0, _report())
+    assert "--html" not in sinks["args"].read_text(encoding="utf-8").splitlines(), "unset (Tekton, GitLab) is off"
+    page.write_text("<p>an earlier run's page</p>", encoding="utf-8")
+    proc, _ = _run(tmp_path, 2, _report(), env={"KN_HTML": str(page)})
+    assert proc.returncode == 2 and not page.exists()
+
+
 def test_a_sink_that_is_not_configured_is_simply_not_written(tmp_path: Path) -> None:
     off = ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "KN_DOTENV", "KN_RESULT_PATH", "KN_EXIT_PATH")
     off += ("KN_EVIDENCE_PATH", "KN_AUDIT_PATH", "KN_BECAUSE_PATH", "KN_COUNTS_PATH")
@@ -353,8 +367,8 @@ def test_a_sink_that_is_not_configured_is_simply_not_written(tmp_path: Path) -> 
 def test_the_github_action_calls_the_script_and_declares_every_output() -> None:
     action = yaml.safe_load((ROOT / "action.yml").read_text(encoding="utf-8"))
     gate = next(s for s in action["runs"]["steps"] if s.get("id") == "gate")
-    assert gate["run"].strip() == 'sh "$GITHUB_ACTION_PATH/scripts/ci/gate.sh"'
-    assert {"KN_WORK", "KN_SARIF", "KN_SUMMARY", "KN_REPORT", "KN_ANNOTATIONS"} <= set(gate["env"])
+    assert gate["run"].strip() == 'PATH="$KN_VENV/bin:$PATH" sh "$GITHUB_ACTION_PATH/scripts/ci/gate.sh"'
+    assert {"KN_WORK", "KN_SARIF", "KN_SUMMARY", "KN_REPORT", "KN_ANNOTATIONS", "KN_HTML"} <= set(gate["env"])
     outs = action["outputs"]
     assert set(outs) == {"result", "exit-code", "evidence", "because", "audit", "sarif"}
     for name in ("result", "exit-code", "evidence", "because", "audit"):

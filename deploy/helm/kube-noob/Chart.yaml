@@ -11,6 +11,87 @@ sources:
 keywords: [kubernetes, openshift, rosa, mcp, security, learning]
 annotations:
   artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: security
+  artifacthub.io/links: |
+    - name: source
+      url: https://github.com/kube-noob/kube-noob
+    - name: documentation
+      url: https://github.com/kube-noob/kube-noob/blob/main/deploy/helm/kube-noob/README.md
+    - name: support
+      url: https://github.com/kube-noob/kube-noob/issues
+    - name: website
+      url: https://kube-noob.com
+  artifacthub.io/changes: |
+    - "The containment video showed its verdicts as terminal dumps a learner could not read at a glance (G535)."
+    - "A read of another process's environment, memory or open file was nothing, and the node's `/proc` mounted into a pod was not the node's (G533)."
+    - "A binding to the built-in `edit` or `admin` ClusterRole passed the audit, `verify` and `gate --fail-on low`, while a custom role with fewer rights was denied (G534)."
+    - "A read through another process's `/proc/<pid>/root` was either a false escape or invisible, and a container runtime socket a sensor saw was not a path out (G532)."
+    - "A `contained` verdict could rest on evidence too thin to show it had lost nothing, and exit 0 (G531)."
+    - "A workload's runtime evidence was read for what went wrong and never for what it needs (G530)."
+    - "Nothing compared what a NetworkPolicy allows with what the workload actually used (G529)."
+    - "A quiet evidence file read as a quiet cluster while what wrote it was dropping, and the byte cap refused the cluster `--max-objects` had been told to read (G528)."
+    - "A refresh of the bundled OpenShift data could drop a known issue or an update risk without a word (G527)."
+    - "There was no way to act on a tripwire, only to watch it (G525)."
+    - "A real fix read as \"could not tell\" under `--since`, and two contradictions read as contained (G526)."
+    - "A whole-cluster containment review was refused at 1,000 objects (G524)."
+    - "Nothing said what had got worse between two containment reviews (G523)."
+    - "A write to core_pattern from a pod, or a shell reading its ServiceAccount token, read the same as any TracingPolicy hit (G522)."
+    - "A containment review could not be signed with cosign or checked as a standard attestation (G521)."
+    - "An unread input or a lapsed waiver could leave a code-scanning check green, and the SARIF that said so was not valid SARIF (G520)."
+    - "A kernel module loaded from a pod read the same as any TracingPolicy hit (G519)."
+    - "The containment verdict as SARIF and OSCAL, with NIST mappings (G518)."
+    - "A containment review could not be held to what was deployed afterwards (G517)."
+    - "What ran in each pod, against its image (G515)."
+    - "The commands that collect what `posture contain` reads, per platform (G514)."
+    - "A quiet sensor is witnessed by a canary, or it is not evidence (G513)."
+    - "An exported Pod's runtime evidence reaches the workload that owns it (G516)."
+    - "One catalogue of every control, read from the code (G510)."
+    - "A seventh release video and a lesson: is this pod contained? (G511)."
+    - "Steps that look like one intrusion are read as one (G512)."
+    - "A token used where nobody could tell from where is not a clean reading (G509)."
+    - "Stock Falco rules read by their name, whatever their priority (G508)."
+    - "The sideways reader, indexed (G507)."
+    - "A directory of evidence, each file read by the reader that reads it (G506)."
+    - "The containment ledger, remediated and re-read (G505)."
+    - "The ledger's first cut is the change that closes the most paths (G504)."
+    - "The containment engine places evidence by index, not by scanning every workload per event (G503)."
+    - "Operator review of the runtime evidence: one false pass closed, the text report leads with what to act on (G502)."
+    - "A managed control plane's audit log is read as its cloud exports it (G501)."
+    - "A connection OVN-Kubernetes allowed out of a pod is a path out that was used (G500)."
+    - "A connection GKE's network policy allowed out of a pod is a path out that was used (G499)."
+    - "What admission wrote about a pod it let in is evidence against a containment verdict (G498)."
+    - "The verdict's own claim that nothing in the pod reaches its node compiles to tripwires (G497)."
+    - "A cloud's own record of a pod's account taking a cloud role is evidence against a containment verdict (G496)."
+    - "A connection Cilium forwarded out of a pod is a path out that was used (G495)."
+    - "`posture tripwires`: the containment verdict compiled to Falco rules your own Falco runs (G494)."
+    - "A runtime sensor's alerts are evidence against a containment verdict (G493)."
+    - "`posture contain --format html`: the containment report as one page (G492)."
+    - "A certificate approved, and an APIService written, are changes to who may act (G491)."
+    - "The audit policy that wrote the log decides what the log can show (G490)."
+    - "The kubelet's whole API, node debugging pods and minted tokens (G489)."
+    - "An exported Pod that shows the running pod is not the reviewed one takes the verdict away (G488)."
+    - "A pod's token used from somewhere that is not the pod takes the verdict away (G487)."
+    - "A token that reaches pods through the API server is a way to the pods it reaches (G485)."
+    - "`get` on `pods/exec` opens a shell before Kubernetes 1.35 (G484)."
+    - "`containment_assess`, the containment verdict over MCP (G486)."
+    - "Two more things the audit log shows (G479)."
+    - "Two replicas of one reviewed template can run two different images (G483)."
+    - "Three corpus cases for lateral movement and the running workload (G482)."
+    - "A contained verdict can be checked against what happened while the workload ran (G479)."
+    - "The report names the controllers that would act for a workload (G480)."
+    - "A lesson on lateral movement: one pod is a foothold (G481)."
+    - "A pod that could reach every other pod in the cluster read `contained` (G477)."
+    - "Sixteen more inputs that read `contained` and were not (G478)."
+    - "A cloud role on a ServiceAccount the pod holds is a path out of the cluster (G476)."
+    - "Containment asks who can undo it: RC-5, guardrails (G475)."
+    - "`kube-noob posture contain`: one containment verdict per workload, and the ledger it rests on (G474)."
+    - "Containment judges the pod itself, and SCCs by what they allow (G470)."
+    - "Containment asks where a pod's traffic can go (G471)."
+    - "Containment follows every credential a pod holds (G469)."
+  artifacthub.io/containsSecurityUpdates: "false"
+  artifacthub.io/images: |
+    - name: kube-noob
+      image: ghcr.io/kube-noob/kube-noob:0.14.0
   charts.openshift.io/name: kube-noob
   charts.openshift.io/provider: kube-noob
   charts.openshift.io/supportURL: https://github.com/kube-noob/kube-noob/issues

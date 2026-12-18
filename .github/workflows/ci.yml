@@ -49,6 +49,9 @@ jobs:
         run: |
           python scripts/sbom.py --check
           python scripts/krew_manifest.py --check
+          python scripts/krew_index_pr.py --check
+          python scripts/artifacthub_chart.py --check
+          python scripts/directory_submission.py --check
 
   test:
     runs-on: ubuntu-latest
