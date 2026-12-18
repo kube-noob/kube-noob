@@ -14,6 +14,12 @@ that four of them are one pod being used by one intruder. This reader says so, a
   one pod are one step, already on the verdict by themselves.
 - **A chain takes RC-2 away, undetermined,** from each reviewed workload owning the pod; every step keeps its own edge.
   A sequence read from logs proves that the steps were taken with one pod's identity, not what they reached.
+- **A proven chain holds RC-2: not contained, exit 1 (G537).** Proven is :func:`proof`: the chain is ``ordered``
+  (every step timed, in the order an intrusion takes them) and at least one step is a direct observation of
+  compromise of that pod -- an exec, attach or port-forward into it (through the API server or its kubelet), a Falco
+  alert at Error or above naming it, or its token used from an address that is neither its own nor its node's. An
+  attack that was seen is a verdict reached: a source that cannot show it lost nothing may be MISSING events, which
+  does not make the events it holds false, so an unproven source never turns a proven chain back into undetermined.
 - **Recon alone changes nothing.** Operators and controllers ask the API server what they may do every day; a pod that
   only did that is listed under ``recon``.
 - **Order is reported, never assumed.** ``ordered`` is false when a step has no time or the steps did not happen in
@@ -31,7 +37,7 @@ from itertools import pairwise
 from typing import Any
 
 from kube_noob import attack_paths as ap
-from kube_noob.containment import runtime
+from kube_noob.containment import enums, runtime
 from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.model import Edge, Source
 from kube_noob.containment.sensors import SensorLog
@@ -51,6 +57,15 @@ RECON_WINDOW = timedelta(minutes=10)
 STAGES = ("entered", "recon", "token away", "escalate", "cloud")
 _RANK = {s: i for i, s in enumerate(STAGES)}
 _REVIEWS = frozenset({"selfsubjectrulesreviews", "selfsubjectaccessreviews"})
+#: Ways into a pod that put somebody's commands or connections inside it: a direct observation of compromise (G537).
+#: A request proxied to its ports and an ephemeral container are still an entry, and observe no compromise alone.
+SEEN_INSIDE = frozenset({"exec", "attach", "portforward"})
+#: The kubelet paths that are the same ways in (``nodes/proxy``); its ``checkpoint`` copies memory out, and is not.
+_SEEN_KUBELET = frozenset({"run", "exec", "attach"})
+#: Falco priorities at Error or above, as Falco ranks them (enums.FALCO_PRIORITY): an alert, not a notice (G537).
+SEEN_FALCO = frozenset(
+    p.lower() for p in enums.FALCO_PRIORITY.upstream[: enums.FALCO_PRIORITY.upstream.index("Error") + 1]
+)
 
 
 @dataclass(frozen=True)
@@ -61,10 +76,20 @@ class _Step:
     what: str
     #: How the step names its pod: "pod uid", "pod name and account", "pod name" or "account".
     link: str
+    #: A direct observation of compromise of this pod (G537): what :func:`proof` counts.
+    seen: bool = False
 
     def key(self) -> tuple[Any, ...]:
         """Time first, a step with none last; then the order an intrusion takes them; then the text."""
-        return (self.when is None, self.when or datetime.min, _RANK[self.stage], self.at, self.what, self.link)
+        return (
+            self.when is None,
+            self.when or datetime.min,
+            _RANK[self.stage],
+            self.at,
+            self.what,
+            self.link,
+            not self.seen,
+        )
 
     def entry(self) -> dict[str, Any]:
         return {"step": self.stage, "at": self.at or None, "what": self.what, "link": self.link}
@@ -80,6 +105,31 @@ def _bound(e: runtime.Event) -> _Pod | None:
         return None
     ns, _, sa = account.removeprefix("system:serviceaccount:").partition(":")
     return ns, pod, sa, uid
+
+
+def _seen_inside(e: runtime.Event) -> bool:
+    """An exec, attach or port-forward into a pod, by the API server or by its kubelet (G537)."""
+    if e.resource == "pods" and not e.group:
+        return e.sub in SEEN_INSIDE
+    if e.resource == "nodes" and e.sub == "proxy":
+        return runtime._kubelet_path(e).split("/", 1)[0] in _SEEN_KUBELET
+    return False
+
+
+def proof(steps: list[_Step]) -> list[str]:
+    """What proves this chain (G537): the direct observations of compromise among ``steps``, when the chain has two
+    or more kinds of step, every step timed and in the order an intrusion takes them; else nothing. The one predicate
+    the edge's state and every renderer's word are read from."""
+    if len({s.stage for s in steps}) < 2 or not _ordered(steps):
+        return []
+    return [s.what for s in steps if s.seen]
+
+
+def _ordered(steps: list[_Step]) -> bool:
+    """Counted, not `all()`: an empty chain must never read as in order."""
+    untimed = sum(1 for s in steps if s.when is None)
+    backwards = sum(1 for a, b in pairwise(steps) if _RANK[a.stage] > _RANK[b.stage])
+    return len(steps) >= 2 and untimed == 0 and backwards == 0
 
 
 def _forbidden(e: runtime.Event) -> bool:
@@ -158,7 +208,7 @@ def read(
         if inside is not None and not e.refused:
             ns, pod = inside
             pod_steps.setdefault((ns, pod), []).append(
-                _Step("entered", e.when, e.at, f"{e.user} {runtime._how(e)}", "pod name")
+                _Step("entered", e.when, e.at, f"{e.user} {runtime._how(e)}", "pod name", _seen_inside(e))
             )
             if who is not None:
                 # A pod's token entering ANOTHER pod is that token's pod moving sideways (rt19 M4).
@@ -183,7 +233,8 @@ def read(
         who = _bound(e)
         if who is not None:
             what = f"its token was used from {e.source}, which is neither the pod's address nor its node's"
-            by_token(who, _Step("token away", e.when, e.at, what, "pod uid" if who[3] else "pod name and account"))
+            link = "pod uid" if who[3] else "pod name and account"
+            by_token(who, _Step("token away", e.when, e.at, what, link, seen=True))
     for who, forbidden in refused.items():
         step = _burst(forbidden, "pod uid" if who[3] else "pod name and account")
         if step is not None:
@@ -191,8 +242,9 @@ def read(
     for a in sensors.alerts if sensors is not None else []:
         if a.pod and a.ns:
             what = f"{a.sensor} rule '{a.rule}' ({a.severity}) fired in the pod"
+            seen = a.sensor == "falco" and a.severity.strip().lower() in SEEN_FALCO
             pod_steps.setdefault((a.ns, a.pod), []).append(
-                _Step("entered", runtime._time(a.at), a.at, what, "pod name")
+                _Step("entered", runtime._time(a.at), a.at, what, "pod name", seen)
             )
     cloud_steps: dict[tuple[str, str], list[_Step]] = {}
     if cloud_log is not None:
@@ -265,10 +317,8 @@ def read(
             continue
         if len(stages) < 2:
             continue
-        # Counted, not `all()`: a chain has two steps or more here, and an empty one must never read as in order.
-        untimed = sum(1 for s in steps if s.when is None)
-        backwards = sum(1 for a, b in pairwise(steps) if _RANK[a.stage] > _RANK[b.stage])
-        ordered = len(steps) >= 2 and untimed == 0 and backwards == 0
+        ordered = _ordered(steps)
+        proven = proof(steps)
         sequence = [s.stage for i, s in enumerate(steps) if i == 0 or steps[i - 1].stage != s.stage]
         # The pod's own workload is the one that runs as the token's account (rt19 M2); a pod name that only looks
         # like another workload's keeps every match, so a mismatch blames too many, never none.
@@ -284,6 +334,9 @@ def read(
                 "steps": [s.entry() for s in steps[:MAX_STEPS]],
                 "stepsWithheld": max(0, len(steps) - MAX_STEPS),
                 "ordered": ordered,
+                # G537: seen in the pod, in order -- the workload is not contained, whatever else is unproven.
+                "proven": bool(proven),
+                "provenBy": proven[:MAX_STEPS],
             }
         )
         dst = f"running:attack sequence on pod {pod}: " + " -> ".join(sequence)
@@ -292,7 +345,8 @@ def read(
         first = next((s.at for s in steps if s.at), "(no time)")
         for ref in owners:
             source = Source("export", log.digest, f"attack sequence from {first}")
-            edges.setdefault(ref, []).append(Edge(f"workload:{ref}", dst, "can", "undetermined", source, BASIS))
+            state = "holds" if proven else "undetermined"
+            edges.setdefault(ref, []).append(Edge(f"workload:{ref}", dst, "can", state, source, BASIS))
     # Worst first: the most kinds of step, then by pod, account and UID.
     chains.sort(key=lambda c: (-len(set(c["sequence"])), c["pod"], c["account"], c["uid"] or ""))
     recon.sort(key=lambda r: (r["pod"], r["account"], r["uid"] or "", r["at"] or "", r["what"]))

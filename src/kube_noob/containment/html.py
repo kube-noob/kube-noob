@@ -320,7 +320,9 @@ def _chain(c: dict[str, Any]) -> str:
     return (
         f"<b>{_t(c.get('pod'))}</b> (account {_t(c.get('account'))}{uid}; workload {owners}): "
         + " &rarr; ".join(_t(s) for s in sequence)
-        + f", {order}<ol>{rows}{_more(c.get('stepsWithheld'), ' steps')}</ol>"
+        + f", {order}"
+        + ("; <b>proven: seen in the pod, so its workload is not contained</b>" if c.get("proven") is True else "")
+        + f"<ol>{rows}{_more(c.get('stepsWithheld'), ' steps')}</ol>"
     )
 
 
