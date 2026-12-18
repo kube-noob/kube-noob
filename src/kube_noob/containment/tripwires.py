@@ -35,6 +35,8 @@ import yaml
 from kube_noob import attack_paths as ap
 from kube_noob import sanitize
 from kube_noob.containment import assess, network, profile
+from kube_noob.containment.identity import TOKEN_DIRS as TOKEN_MOUNTS
+from kube_noob.containment.sensors import ESCAPE_FILES
 from kube_noob.errors import ConfigError, KubeNoobError
 from kube_noob.yamlio import TerminalSafeDumper
 
@@ -42,7 +44,7 @@ SCHEMA = "kube-noob/tripwires v1"
 PREFIX = "kube-noob tripwire: "
 CNI = "cni-enforces-networkpolicy"
 ADMISSION = "admission-sets-restricted-defaults"
-NO_TOKEN = "no-token"  # noqa: S105 - the name of a guard, not a credential
+TOKENLESS = "no-token"  # the name of a guard: a pod spec that mounts no token
 #: Guards on the verdict's own claim that nothing in the pod reaches its node (RC-1), compiled for every workload the
 #: verdict did not find open whatever the profile accepts (G497). NODE fires only on a kernel module that the kernel
 #: LOADED: it checks CAP_SYS_MODULE against the node's own user namespace, so nothing a contained pod can arrange makes
@@ -54,18 +56,10 @@ NO_TOKEN = "no-token"  # noqa: S105 - the name of a guard, not a credential
 NODE = "no-way-to-the-node"
 KERNEL = "no-namespace-mount-or-bpf"
 #: Guards that are facts of the spec or claims of the verdict, not assumptions a profile accepts.
-SPEC_GUARDS = frozenset({NO_TOKEN, NODE, KERNEL})
+SPEC_GUARDS = frozenset({TOKENLESS, NODE, KERNEL})
 #: Files a write to which runs code on the node: the cgroup v1 release agent, the core dump pipe, the module loader,
 #: hotplug and poweroff helper paths, a binfmt_misc handler, and the SysRq trigger.
-ESCAPE_WRITES = (
-    "/proc/sys/kernel/core_pattern",
-    "/proc/sys/kernel/modprobe",
-    "/proc/sys/kernel/hotplug",
-    "/proc/sys/kernel/poweroff_cmd",
-    "/proc/sys/fs/binfmt_misc/register",
-    "/proc/sysrq-trigger",
-    "/sys/kernel/uevent_helper",
-)
+ESCAPE_WRITES = ESCAPE_FILES  # the sensor reader's list, one list for both (G538)
 #: The node's own credentials: the kubelet's client certificate and kubeconfig, and a control-plane node's.
 HOST_CREDENTIAL_DIRS = ("/var/lib/kubelet/pki/", "/etc/kubernetes/pki/")
 HOST_CREDENTIAL_FILES = (
@@ -76,7 +70,8 @@ HOST_CREDENTIAL_FILES = (
 )
 _NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
 METADATA = ("169.254.169.254", "fd00:ec2::254", "100.100.100.200")
-TOKEN_DIRS = ("/var/run/secrets/kubernetes.io/serviceaccount/", "/run/secrets/kubernetes.io/serviceaccount/")
+#: The identity reader's two spellings of the ServiceAccount token directory, as a prefix (G538: one list).
+TOKEN_DIRS = tuple(f"{d}/" for d in TOKEN_MOUNTS)
 HEADER = (
     "# kube-noob tripwires: Falco rules compiled from a containment verdict.\n"
     "# An unfired tripwire proves nothing: it is one more place an assumption could fail and be seen.\n"
@@ -143,7 +138,7 @@ def _rules_for(kind: str, ns: str, name: str, longer: tuple[tuple[str, str], ...
         ),
         # fd.num >= 0: fd.name is filled from the event even when the open failed, as for a probe that finds no
         # token (rt9 F2; Falco's own open_read macro checks the same).
-        NO_TOKEN: (
+        TOKENLESS: (
             f"evt.type in (open, openat, openat2) and evt.is_open_read = true and fd.num >= 0 and ({token}) "
             f"and {where}",
             "a read of a ServiceAccount token in a pod whose spec turns the token mount off",
@@ -188,7 +183,7 @@ def compile_documents(docs: list[Any], prof: profile.Profile, *, canary: str | N
         kind, ns, name = str(site.obj.get("kind")), ap._ns(site.obj), ap._name(site.obj)
         guards = [a for a in sorted(prof.accepted) if a in (CNI, ADMISSION)]
         if site.spec.get("automountServiceAccountToken") is False and not _mounts_a_token(site.spec):
-            guards.append(NO_TOKEN)
+            guards.append(TOKENLESS)
         guards += [NODE, KERNEL]
 
         def skip(reason: str, guards: list[str] = guards, ref: str = ref) -> None:
@@ -296,7 +291,7 @@ def names_pod(workload: str, ns: str, pod: str) -> bool:
     return bool(shape and re.fullmatch(re.escape(name) + shape, pod))
 
 
-GUARDS = frozenset({CNI, ADMISSION, NO_TOKEN, NODE, KERNEL})
+GUARDS = frozenset({CNI, ADMISSION, TOKENLESS, NODE, KERNEL})
 
 
 def render(doc: dict[str, Any]) -> str:

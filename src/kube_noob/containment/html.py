@@ -1091,7 +1091,7 @@ def _receipt(check: object) -> str:
 
 def _since_words(section: object) -> str:
     """The comparison's headline sentence; an unreadable section is never read as nothing worse."""
-    from kube_noob.containment.since import headline
+    from kube_noob.containment.compare import headline
 
     t = _dict(section.get("summary")) if isinstance(section, dict) else {}
     if not isinstance(t.get("regressed"), bool) or not isinstance(t.get("checked"), bool):
