@@ -158,11 +158,17 @@
           }
         },
         "walk": {
-          "description": "For a hops scene: which run of `kube-noob learn mechanism` it draws (WALKS in ../facts.py). video_script.py fills the scene's hops from that run, so no hop, mark or exit code is typed here.",
+          "description": "For a hops scene: which run of `kube-noob learn mechanism` it draws (WALKS, and LESSON_WALKS as <key>_holds and <key>_broken, in ../facts.py). video_script.py fills the scene's hops from that run, so no hop, mark, label or exit code is typed here, and a scene that types its own (`hops`, `steps`) is refused.",
           "enum": [
             "complete",
             "broken",
-            "fragment"
+            "fragment",
+            "rbac_holds",
+            "rbac_broken",
+            "netpol_holds",
+            "netpol_broken",
+            "scaling_holds",
+            "scaling_broken"
           ]
         },
         "contain": {

@@ -431,6 +431,101 @@
           "min": 4.5
         }
       ]
+    },
+    "lessons": {
+      "title": "kube-noob: three more lessons, walked hop by hop",
+      "cta": "uv tool install kube-noob",
+      "scenes": [
+        {
+          "kind": "alarm",
+          "min": 6.5,
+          "caption": "One bundle that holds. One that breaks.",
+          "captionPos": "top",
+          "vo": "RBAC. A network policy. An autoscaler. Each of these lessons ships two bundles: one that holds, and one that breaks.",
+          "say": "R-back. A network policy. An autoscaler. Each of these lessons ships two bundles: one that holds, and one that breaks.",
+          "term": [
+            "@lessons:examples"
+          ]
+        },
+        {
+          "kind": "arrive",
+          "min": 4.5,
+          "caption": "Walk each one, hop by hop.",
+          "vo": "So walk each one. kube-noob grades every hop, from the real command.",
+          "say": "So walk each one. kube noob grades every hop, from the real command."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "rbac_holds",
+          "caption": "{lessons.rbac.holds} hops hold. {lessons.rbac.unchecked} not checked.",
+          "vo": "RBAC and ServiceAccounts. {lessons.rbac.holds} hops hold: no token mounted by default, no wildcard, no escalation grant. Only a running API server authorizes the request, so that hop is not checked, and not counted as passed.",
+          "say": "R-back and service accounts. {lessons.rbac.holds:words} hops hold: no token mounted by default, no wildcard, no escalation grant. Only a running API server authorizes the request, so that hop is not checked, and not counted as passed."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "rbac_broken",
+          "caption": "{lessons.rbac.broken} hops BROKEN: {lessons.rbac.rules}",
+          "vo": "Now give the role every verb on secrets. {lessons.rbac.broken} hops break, the wildcard and the escalation path, each with the rule that says so. Exit {lessons.rbac.broken_exit}.",
+          "say": "Now give the role every verb on secrets. {lessons.rbac.broken:words} hops break, the wildcard and the escalation path, each with the rule that says so. Exit {lessons.rbac.broken_exit:words}."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "netpol_holds",
+          "caption": "{lessons.netpol.holds} hops hold. {lessons.netpol.unchecked} not checked.",
+          "vo": "A packet meets a NetworkPolicy. {lessons.netpol.holds} hops hold. Whether the network plugin enforces the policy, and what the node does with the packet, no manifest records. Those {lessons.netpol.unchecked} are not checked.",
+          "say": "A packet meets a network policy. {lessons.netpol.holds:words} hops hold. Whether the network plugin enforces the policy, and what the node does with the packet, no manifest records. Those {lessons.netpol.unchecked:words} are not checked."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "netpol_broken",
+          "caption": "{lessons.netpol.broken} hops BROKEN: {lessons.netpol.rules}",
+          "vo": "Now a policy that selects no pod here, and a rule open to every source. {lessons.netpol.broken} hops break, the walk still reaches the end, and it exits {lessons.netpol.broken_exit}.",
+          "say": "Now a policy that selects no pod here, and a rule open to every source. {lessons.netpol.broken:words} hops break, the walk still reaches the end, and it exits {lessons.netpol.broken_exit:words}."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "scaling_holds",
+          "caption": "{lessons.scaling.holds} hops hold. {lessons.scaling.unchecked} not checked.",
+          "vo": "Autoscaling. {lessons.scaling.holds} hops hold. The metrics, the count the autoscaler computes and where each new replica lands happen only in a running cluster: {lessons.scaling.unchecked} hops not checked.",
+          "say": "Autoscaling. {lessons.scaling.holds:words} hops hold. The metrics, the count the autoscaler computes, and where each new replica lands happen only in a running cluster: {lessons.scaling.unchecked:words} hops not checked."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "scaling_broken",
+          "caption": "{lessons.scaling.broken} hops BROKEN: {lessons.scaling.rules}",
+          "vo": "Drop the CPU request, set replicas beside the autoscaler, and leave a floor of one. {lessons.scaling.broken} hops break, each with its rule. Exit {lessons.scaling.broken_exit}.",
+          "say": "Drop the CPU request, set replicas beside the autoscaler, and leave a floor of one. {lessons.scaling.broken:words} hops break, each with its rule. Exit {lessons.scaling.broken_exit:words}."
+        },
+        {
+          "kind": "split",
+          "min": 7.0,
+          "caption": "Not checked is not passed.",
+          "vo": "{lessons.count} mechanisms, one rule. A hop nothing read is never reported as a hop that works.",
+          "say": "{lessons.count:words} mechanisms, one rule. A hop nothing read is never reported as a hop that works."
+        },
+        {
+          "kind": "cta",
+          "min": 6.0,
+          "caption": "Walk a lesson on your own manifests",
+          "captionPos": "lower",
+          "vo": "Pick a lesson and walk it on your own manifests. Get it at kube-noob dot com.",
+          "say": "Pick a lesson, and walk it on your own manifests. Get it at kube noob dot com.",
+          "term": [
+            "uv tool install kube-noob",
+            "kube-noob learn mechanism mech-sec-rbac-and-serviceaccounts -f ./manifests"
+          ]
+        },
+        {
+          "kind": "end",
+          "min": 4.5
+        }
+      ]
     }
   }
 }

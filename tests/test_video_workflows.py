@@ -307,3 +307,16 @@ def test_a_push_to_main_does_not_cancel_the_run_the_tag_needs() -> None:
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     cancel = str(ci["concurrency"]["cancel-in-progress"])
     assert cancel.replace(" ", "") == "${{github.event_name=='pull_request'}}", cancel
+
+
+def test_every_scripted_video_is_rendered_by_the_release_and_checked_on_every_change() -> None:
+    """G541: a video added to videos.json that the release matrix leaves out is never rendered, and one the fast
+    check in ci.yml leaves out is never checked frame by frame before a release tries to render it."""
+    scripted = set(json.loads((ROOT / "demos/video/stage/videos.json").read_text(encoding="utf-8"))["videos"])
+    assert "lessons" in scripted
+    matrix = _wf("videos.yml")["jobs"]["render"]["strategy"]["matrix"]["video"]
+    assert sorted(matrix) == sorted({*scripted, "walkthrough"}), matrix
+    ci = (WF / "ci.yml").read_text(encoding="utf-8")
+    loop = re.search(r"^\s*for v in ([a-z ]+); do\n\s*python demos/video/stage/voiceover\.py", ci, re.M)
+    assert loop, "ci.yml no longer checks the animated videos in one loop"
+    assert set(loop.group(1).split()) == scripted, loop.group(1)
