@@ -491,6 +491,7 @@ and `0x` prefixes and exponents without a dot).
 | `module-load` | yes | `security_kernel_read_file` (READING_MODULE), `security_kernel_load_data` (LOADING_MODULE) | `Override` -EPERM and `Sigkill` | the process that calls `init_module` or `finit_module` | yes, on Linux 5.10 or later only |
 | `escape-writes` | yes | `security_file_permission` with `MAY_WRITE` in the mask, on a path ending in `/sys/kernel/core_pattern`, `modprobe`, `hotplug`, `poweroff_cmd`, `/sys/fs/binfmt_misc/register`, `/sysrq-trigger`, `/kernel/uevent_helper` or `/release_agent` | `Override` -EPERM and `Sigkill` | the writing process | yes |
 | `module-autoload` | no: only when named | `security_kernel_module_request` | `Override` -EPERM | no: the call that needed the module fails | yes |
+| `node-persistence` | no: only when named | `security_file_permission` with `MAY_WRITE` in the mask, on a path starting with a node-persistence path (static pods, systemd, cron, `/etc/ld.so.preload`, containerd, CRI-O, CNI, the kubelet's configuration) or ending in `/.ssh/authorized_keys` | `Override` -EPERM and `Sigkill` | the writing process | yes, the write (G540) |
 | `reverse-shell` | no | none | monitor only: `--enforce-template reverse-shell` is refused | no | no |
 
 The hooks are the ones cilium/tetragon's own policies use (`examples/tracingpolicy/modules-nohost.yaml`,
@@ -579,6 +580,54 @@ or command line, which a payload could copy.
 **Roll back** by deleting the policy: `kubectl delete tracingpoliciesnamespaced.cilium.io NAME -n NAMESPACE`, which is
 each policy's `kube-noob.io/rollback` annotation. The policy was the only thing applied, so deleting it is the whole
 rollback. To stop an enforcing policy's actions without removing it, set its `policy-mode` option to `monitor`.
+
+## Node persistence, the tamper guard and the exec gate (G540)
+
+Three controls that were missing from the runtime scorecard, each written as a file you review and apply. kube-noob
+applies none of them and contacts no cluster; every one prints to standard output and writes nothing else.
+
+**Node persistence.** `posture tripwires` adds a `no-node-persistence` rule for every workload the verdict did not
+find open: a file opened for writing, from a container, under `/etc/kubernetes/manifests/` (static pods), the systemd
+unit directories, `/etc/cron*` and `/var/spool/cron/`, `/etc/ld.so.preload`, `/etc/containerd/`, `/etc/crio/`,
+`/etc/cni/net.d/` or the kubelet's configuration (`/var/lib/kubelet/config.yaml`, `kubeadm-flags.env`,
+`/etc/kubernetes/kubelet.conf`, `/etc/default/kubelet`, `/etc/sysconfig/kubelet`), or a path ending in
+`/.ssh/authorized_keys`. It warns and never blocks, and its output carries `fd.name`, `evt.type`, `evt.rawres` and the
+process, which the reader needs. `--enforce --enforce-template node-persistence` writes the Tetragon form: a
+`TracingPolicyNamespaced` on `security_file_permission` with `MAY_WRITE`, in monitor mode unless `--enforce-mode
+enforce` (then `Override` and `Sigkill`, which Tetragon honours on a `security_` hook, as for `escape-writes`). It is
+not a default template: the path is the one the process sees, so a container writing its own `/etc/cron.d` matches
+too. Neither sees a file moved in with `rename`, or an mmap write. A workload whose hostPath already reaches one of
+these directories is found not contained and gets neither.
+
+Read back by `posture contain --sensor-events`, the Falco rule's alert, or a hit of the Tetragon policy by its name
+(`kube-noob-node-persistence-<kind>-<name>`) in a pod the workload owns, is listed under `refuted` and is **RC-7
+undetermined** for that workload: an attack step that leaves the node in doubt, judged from a path the way the
+`no-namespace-mount-or-bpf` tripwire is. A write the reader shows went through a hostPath to the node's own `/etc`
+holds RC-7 on its own edge, as before. A hit in another workload's pod is not this workload's.
+
+**Sensor and audit tamper guard.** `posture tripwires -f cluster-export/ --tamper-guard --break-glass-group GROUP`
+writes a ValidatingAdmissionPolicy and its binding, and the Kyverno ValidatingPolicy carrying the same CEL (apply one
+of the two), that refuse UPDATE and DELETE to anyone outside GROUP of: the Falco and Tetragon DaemonSets in the input
+(found by their image) and the ConfigMaps they mount, every `TracingPolicy` and `TracingPolicyNamespaced`, OpenShift's
+`APIServer` `cluster` when `spec.audit` changes or it is deleted, the sensors' namespaces (DELETE), and Kyverno
+policies labelled `app.kubernetes.io/managed-by: kube-noob`. The group is required, and refused unless it is a plain
+name. The binding says `[Audit, Warn]` with `failurePolicy: Ignore`; `--guard-enforce` writes `[Deny]` and `Fail`.
+Named in the file, not covered: a self-managed control plane's `--audit-policy-file` (a file, not an API object),
+ValidatingAdmissionPolicy objects (the API server does not send admission configuration objects to admission; this was
+read from its source and not verified offline), PATCH (it reaches admission as UPDATE and is guarded as one), and a
+sensor whose DaemonSet is not in the input. Its Audit annotations go to the API server's audit log; `posture contain`
+does not read them back yet. The command is `posture tripwires` because the tripwires and Tetragon policies are what
+the guard protects; `policy generate` writes one policy per audit rule and has no place for one that guards objects.
+
+**Exec, attach and port-forward gate.** `posture tripwires -f cluster-export/ --exec-gate --break-glass-group GROUP`
+lists every binding in or over a reviewed namespace whose role grants `create` on `pods/exec`, `pods/attach` or
+`pods/portforward` (or `get` on the first two, a WebSocket shell before Kubernetes 1.35), with its subjects; a role the
+input does not hold is listed as not known, never as granting nothing. It writes a `Role` and `RoleBinding` per
+reviewed namespace that give those verbs to GROUP alone, and leaves the holders' own bindings for you to change. It
+writes **no admission policy on CONNECT**: whether a ValidatingAdmissionPolicy is consulted for CONNECT could not be
+established from anything kube-noob carries (the vendored Kubernetes 1.35 OpenAPI has its descriptions removed), so a
+policy that might never be consulted is not offered as a control. kube-noob's own admission webhook still skips
+CONNECT (`admission.SKIP_OPERATIONS`).
 
 ## Runtime profile synthesis
 
@@ -1057,7 +1106,7 @@ kube-noob posture controls --format json
 
 <!-- controls:begin (generated by scripts/controls_doc.py from the controls catalogue; do not edit) -->
 
-35 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
+38 controls in 5 families. Attack classes: `runtime`, `lateral-movement`, `privilege-escalation`, `credential-theft`, `escape-to-node`, `cloud-role-abuse`, `supply-chain`.
 
 #### Image (build audit)
 
@@ -1152,6 +1201,9 @@ What each one checks:
 | RUN-TRIPWIRE | Would an accepted assumption be seen when it breaks? | runtime, escape-to-node, credential-theft, lateral-movement | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/), [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture tripwires -f k8s/ --profile profile.yaml` |
 | RUN-HARDEN | What may each container ask of the kernel and run, going by what it was recorded doing? | runtime, escape-to-node | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/) | `kube-noob posture harden -f cluster-export/ --sensor-events tetragon.json --syscall-policy syscall-recorder --canary 7f3k9q2m4x1b --collected-at 2026-12-10T10:00:00Z --out profiles/` |
 | RUN-NETPOL | Which paths do a workload's NetworkPolicies allow that no observed connection used? | lateral-movement, cloud-role-abuse | cluster-export, runtime-evidence | [T1552.005](https://attack.mitre.org/techniques/T1552/005/) | `kube-noob posture netpol -f cluster-export/ --flows hubble-flows.json --flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z --write-policy proposed-netpol.yaml` |
+| RUN-PERSIST | Would a write from a reviewed pod to where the node runs code at boot or on a schedule be seen? | runtime, escape-to-node | runtime-evidence | [T1611](https://attack.mitre.org/techniques/T1611/) | `kube-noob posture tripwires -f k8s/ --profile profile.yaml` |
+| RUN-TAMPER | Could someone outside a named group change or remove what the runtime evidence comes from? | runtime | runtime-evidence | - | `kube-noob posture tripwires -f cluster-export/ --tamper-guard --break-glass-group sre-break-glass` |
+| RUN-EXEC-GATE | Who may run a command in, attach to or port-forward to a pod in the reviewed namespaces? | runtime, lateral-movement | cluster-export | [T1609](https://attack.mitre.org/techniques/T1609/) | `kube-noob posture tripwires -f cluster-export/ --exec-gate --break-glass-group sre-break-glass` |
 
 What each one checks:
 
@@ -1168,6 +1220,9 @@ What each one checks:
 - **RUN-TRIPWIRE** Tripwires for the operator's own Falco: one Falco rule per workload for each accepted assumption a syscall can refute: admission-sets-restricted-defaults, cni-enforces-networkpolicy; a read of the ServiceAccount token in a pod whose spec turns the mount off; a kernel module loaded or a write to a host escape hatch that succeeded; a setns, mount or BPF call, or a read of the node's own credentials; every rule warns and never blocks; an unfired tripwire proves nothing; with --enforce (opt-in runtime enforcement policy generation, G525): Tetragon TracingPolicyNamespaced files for contained workloads only, in monitor mode (no Sigkill or Override at all) unless --enforce-mode enforce is given, every string double-quoted, for the reviewed templates module-load (Linux 5.10 or later) and escape-writes (module-autoload only when named): Override and Sigkill on security_ hooks, scoped to the controller's own selector in the namespace the manifest states, written and never applied; an identity or scope that cannot be established, reverse-shell (monitor only), an Override Tetragon would not honour, or more than 32 policies on one kernel function is refused; a pod a service mesh injects into, or with hostUsers: false, is listed and gets none. (evidence that can take it away: `--sensor-events`)
 - **RUN-HARDEN** Runtime profile synthesis: a seccomp Localhost profile per container (runtime-spec JSON), allowing the syscalls a Tetragon raw_syscalls sys_enter recorder named with --syscall-policy saw it make; default action SCMP_ACT_LOG, or SCMP_ACT_ERRNO only with --profile-mode enforce: then with the calls runc's init makes after loading the filter always allowed, and only when the container's own start is inside the recording; an executable allowlist per container: a Tetragon TracingPolicyNamespaced in monitor form (no action of any kind) that reports an exec of a file the container did not run, each path resolved in the image given with --image-layout, written with the enforcement policies' dumper, scope rules and parse-back guard; proposed only over a witnessed window: the canary seen on every node the workload runs on, no event dropped there, every exported pod recorded for ten minutes or more around the canary, no sensor line unread, no alert about the workload and nothing the process ledger holds against it; anything less gets no file and a reason; Falco's evt.type is never a recording, and a tracepoint policy nobody named is read as a detection; not gated on the containment verdict; written and never applied. (evidence that can take it away: `--sensor-events`)
 - **RUN-NETPOL** Least-privilege NetworkPolicy from observed traffic: per workload and direction, each rule's peer and port against the connections `hubble observe -o json` shows: allowed and used, allowed and never seen, observed and denied (policy drops), observed and unexplained (forwarded with no NetworkPolicy in the input that allows it, a policy drop of what they allow, a peer no selector can name); 'never seen' only over a window that was stated and that the flow source's own records witness: the operator asserting the export unfiltered (--flows-unfiltered, an assertion that overrides no check), every line read, every pod exported with its node and created before the window and none named by a flow that the input does not hold, a forwarded record in each direction from each node at or before the start and at or after the end, no loss record whose first-to-last span reaches into it, each pod itself the subject of a forwarded record, and the node's records not all sharing what one namespace, pod or port filter would give them; otherwise 'not observed in an unwitnessed window' and nothing is tightened (exit 5); a proposed NetworkPolicy that keeps exactly the observed connections, peers by the observed workloads' own selector labels, an outside address as its exact /32 or /128 (a managed API server is never pinned), the DNS the current policies allow kept seen or not, on UDP and TCP, named ports included; written only to --write-policy FILE with every string quoted and read back before it is kept, its header stating the window, each flow file's SHA-256, what it replaces and cuts and what breaks if the window missed rare traffic; never applied; a workload whose policies cannot be evaluated refuses the run (exit 2): an admin-tier policy with no --cni, an undocumented one or one in force, a Cilium, Calico or OpenShift egress policy, a NetworkPolicy that cannot be read or whose names and labels are not plain, a Namespace not in the input; a connection to a node or another Cilium entity is undecided, never matched by an ipBlock.
+- **RUN-PERSIST** Node persistence tripwires: one Falco rule per workload the verdict did not find open (no-node-persistence): a file opened for writing under /etc/kubernetes/manifests/, /etc/systemd/system/, /etc/systemd/user/, /run/systemd/system/, /lib/systemd/system/, /usr/lib/systemd/system/, /etc/cron, /var/spool/cron/, /etc/ld.so.preload, /etc/containerd/, /etc/crio/, /etc/cni/net.d/, /var/lib/kubelet/config.yaml, /var/lib/kubelet/kubeadm-flags.env, /etc/kubernetes/kubelet.conf, /etc/kubernetes/kubelet/, /etc/default/kubelet, /etc/sysconfig/kubelet, or ending /.ssh/authorized_keys, /.ssh/authorized_keys2, from a container; it warns and never blocks; with --enforce --enforce-template node-persistence: a Tetragon TracingPolicyNamespaced on security_file_permission (MAY_WRITE) for the same paths, monitor mode unless --enforce-mode enforce (then Override and Sigkill), named only, never in the default templates; read back by posture contain --sensor-events: the Falco rule's alert, or a hit of that policy by its name, in a pod the workload owns is RC-7 undetermined for it (the path may be the container's own file); a write that reached the node through a hostPath holds RC-7 on its own edge; not seen: a file moved in with rename, an mmap write; an unfired tripwire proves nothing. (evidence that can take it away: `--sensor-events`)
+- **RUN-TAMPER** Sensor and audit tamper guard: a ValidatingAdmissionPolicy and binding, and the Kyverno ValidatingPolicy with the same CEL, that refuse UPDATE and DELETE of the Falco and Tetragon DaemonSets in the input and the ConfigMaps they mount, every TracingPolicy and TracingPolicyNamespaced, OpenShift's APIServer spec.audit, the sensors' namespaces (DELETE) and Kyverno policies labelled managed by kube-noob, to anyone outside --break-glass-group (required); validationActions [Audit, Warn] and failurePolicy Ignore; [Deny] and Fail only with --guard-enforce; named, not covered: a control plane's --audit-policy-file, ValidatingAdmissionPolicy objects (the API server sends no admission configuration object to admission), a sensor missing from the input; its Audit annotations land in the API server's audit log, and are not read back by posture contain; written and never applied.
+- **RUN-EXEC-GATE** Exec, attach and port-forward gate: every binding in or over a reviewed namespace whose role grants create on pods/exec, pods/attach or pods/portforward, or get on the first two (a WebSocket shell before Kubernetes 1.35), with its subjects; a role the input does not hold is listed as not known, never as granting nothing; a Role and RoleBinding per reviewed namespace that give those verbs to --break-glass-group alone, written and never applied; the holders' own bindings are listed, not rewritten; no admission policy on CONNECT: whether a ValidatingAdmissionPolicy is consulted for it was not established offline, and kube-noob's webhook skips CONNECT; an exec, attach or port-forward that happened is read from the audit log (RUN-AUDIT). (evidence that can take it away: `--audit-log`)
 
 #### Assumptions a containment profile can accept
 
@@ -1213,13 +1268,16 @@ Which controls a containment objective or a runtime control gives evidence about
 | RUN-TRIPWIRE | **SI-4** System Monitoring: Falco rules that watch for the event an accepted assumption rules out; **CA-7** Continuous Monitoring: an accepted assumption is monitored for the day it stops holding | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
 | RUN-HARDEN | **CM-7** Least Functionality: a seccomp profile and an executable allowlist proposed from what each container was seen to need; **SI-4** System Monitoring: the allowlist reports an exec outside what was recorded, and acts on nothing | 4.4 Container Countermeasures |
 | RUN-NETPOL | **SC-7(5)** Boundary Protection \| Deny by Default — Allow by Exception: each rule a NetworkPolicy allows is held against the connections observed through it; **AC-4** Information Flow Enforcement: the flows a workload's policies permit, compared peer by peer with the flows it made; **AC-6** Least Privilege: a path allowed and never used over a witnessed window is beyond least privilege | 4.3 Orchestrator Countermeasures |
+| RUN-PERSIST | **SI-4** System Monitoring: writes from the reviewed pods to where the node runs code later are monitored events; **CM-5** Access Restrictions for Change: a pod changing the node's static pods, units, cron, keys or runtime configuration | 4.4 Container Countermeasures, 4.5 Host OS Countermeasures |
+| RUN-TAMPER | **CM-5** Access Restrictions for Change: changes to the sensors' and the audit's own configuration are restricted to one group; **SI-4** System Monitoring: the monitoring tools themselves are guarded against change and removal | 4.3 Orchestrator Countermeasures |
+| RUN-EXEC-GATE | **AC-6** Least Privilege: running a command in a pod is held by one named group, and every other holder is listed; **AC-3** Access Enforcement: which bindings grant exec, attach and port-forward in the reviewed namespaces | 4.3 Orchestrator Countermeasures |
 
 #### Evidence flags of `kube-noob posture contain`
 
 | Flag | Kind | Reader | Controls it can take a verdict away from |
 |---|---|---|---|
-| `--audit-log` | audit-log | `kube_noob.containment.runtime` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-AUDIT, RUN-SEQUENCE |
-| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-KERNEL, RUN-ESCAPE, RUN-PROCESS, RUN-SEQUENCE, RUN-TRIPWIRE, RUN-HARDEN |
+| `--audit-log` | audit-log | `kube_noob.containment.runtime` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-AUDIT, RUN-SEQUENCE, RUN-EXEC-GATE |
+| `--sensor-events` | sensor-events | `kube_noob.containment.sensors` | RC-1, RC-4, RUN-SENSOR, RUN-KERNEL, RUN-ESCAPE, RUN-PROCESS, RUN-SEQUENCE, RUN-TRIPWIRE, RUN-HARDEN, RUN-PERSIST |
 | `--cloud-events` | cloud-events | `kube_noob.containment.cloud` | RC-8, RUN-CLOUD, RUN-SEQUENCE |
 | `--audit-policy` | audit-policy | `kube_noob.containment.auditpolicy` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-POLICY |
 | `--evidence` | directory | `kube_noob.containment.evidence` | RC-1, RC-2, RC-3, RC-4, RC-5, RC-8, RUN-EVIDENCE |

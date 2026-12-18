@@ -3004,6 +3004,36 @@ def build_parser() -> argparse.ArgumentParser:
         "policy matches and neither kills nor overrides. Give enforce, after the matches were reviewed, to write "
         "policies that act",
     )
+    ptw.add_argument(
+        "--tamper-guard",
+        action="store_true",
+        help="instead of the Falco rules, write a ValidatingAdmissionPolicy with its binding and the Kyverno "
+        "ValidatingPolicy carrying the same CEL that refuse UPDATE and DELETE of the Falco and Tetragon DaemonSets "
+        "in the input and the ConfigMaps they mount, every TracingPolicy and TracingPolicyNamespaced, OpenShift's "
+        "APIServer spec.audit, the sensors' namespaces (DELETE) and kube-noob's own Kyverno policies, to anyone "
+        "outside --break-glass-group. [Audit, Warn] unless --guard-enforce. Written, never applied (G540)",
+    )
+    ptw.add_argument(
+        "--exec-gate",
+        action="store_true",
+        help="instead of the Falco rules, list who holds the verbs that open pods/exec, pods/attach and "
+        "pods/portforward in the reviewed namespaces, and write a Role and RoleBinding per namespace that give them "
+        "to --break-glass-group alone. No admission policy on CONNECT (its support was not established offline). "
+        "Written, never applied (G540)",
+    )
+    ptw.add_argument(
+        "--break-glass-group",
+        default=None,
+        metavar="GROUP",
+        help="with --tamper-guard or --exec-gate, required: the one group that may still change what is guarded, or "
+        "run a command in a pod",
+    )
+    ptw.add_argument(
+        "--guard-enforce",
+        action="store_true",
+        help="with --tamper-guard: validationActions [Deny] and failurePolicy Fail, so a request outside the group is "
+        "refused. Without it: [Audit, Warn] and Ignore",
+    )
     phd = posub.add_parser(
         "harden",
         help="Propose seccomp profiles and executable allowlists from what a sensor recorded (written, never applied)",
@@ -5631,6 +5661,7 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
     for flag, value in (("--enforce-template", a.enforce_template), ("--enforce-mode", a.enforce_mode)):
         if value is not None and not a.enforce:
             raise ConfigError(f"{flag} needs --enforce: without it the output is the monitor-only Falco rules")
+    guard = _guard_mode(a)
     if not a.file:
         raise ConfigError("pass the manifests with -f (repeat for several)")
     prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
@@ -5639,6 +5670,8 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
         ap.refuse_if_no_objects(docs)
     except ap.ScanError as exc:
         raise ConfigError(str(exc)) from exc
+    if guard:
+        return _posture_guard(a, guard, [d.data for d in docs])
     if a.enforce:
         return _posture_enforce(a, [d.data for d in docs], prof)
     plan = tripwires.compile_documents([d.data for d in docs], prof, canary=a.canary)
@@ -5646,6 +5679,52 @@ def _posture_tripwires(a: argparse.Namespace, fmt: str) -> int:
         _emit(plan, fmt)
     else:
         _write_document(tripwires.render(plan))
+    return 0
+
+
+def _guard_mode(a: argparse.Namespace) -> str:
+    """Which guardrail `posture tripwires` writes (G540): "tamper", "exec" or "" for the Falco rules or --enforce."""
+    chosen = [name for name, on in (("tamper", a.tamper_guard), ("exec", a.exec_gate)) if on]
+    if len(chosen) > 1:
+        raise ConfigError("--tamper-guard and --exec-gate write different files: give one")
+    if chosen and (a.enforce or a.canary):
+        raise ConfigError(
+            f"--{'tamper-guard' if chosen[0] == 'tamper' else 'exec-gate'} writes no Falco rules or "
+            "Tetragon policies: it takes neither --enforce nor --canary"
+        )
+    if a.guard_enforce and chosen != ["tamper"]:
+        raise ConfigError("--guard-enforce needs --tamper-guard")
+    if a.break_glass_group is not None and not chosen:
+        raise ConfigError("--break-glass-group needs --tamper-guard or --exec-gate")
+    if chosen:
+        from kube_noob.containment import guardrails
+
+        guardrails.check_group(a.break_glass_group)
+    return chosen[0] if chosen else ""
+
+
+def _posture_guard(a: argparse.Namespace, which: str, data: list[Any]) -> int:
+    """`posture tripwires --tamper-guard` or `--exec-gate` (G540): a plan and a file, written and never applied."""
+    from kube_noob.containment import guardrails
+
+    if which == "tamper":
+        plan = guardrails.tamper_guard(data, a.break_glass_group, enforce=a.guard_enforce)
+        text = guardrails.render_tamper(plan)
+        uncovered = [n for n in plan["notCovered"] if n["what"]]
+        if uncovered:
+            print("; ".join(n["reason"] for n in uncovered), file=sys.stderr)
+    else:
+        plan = guardrails.exec_gate(data, a.break_glass_group)
+        text = guardrails.render_exec(plan)
+        print(
+            f"{len(plan['holders'])} grant(s) of exec, attach or port-forward listed; CONNECT: no admission policy "
+            "written (its support was not established offline)",
+            file=sys.stderr,
+        )
+    if a.format == "json":
+        _emit(plan, "json")
+    else:
+        _write_document(text)
     return 0
 
 

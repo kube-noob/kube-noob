@@ -81,7 +81,9 @@ def test_a_name_that_is_not_a_plain_kubernetes_name_is_never_written_into_a_rule
 def test_an_assumption_nobody_accepted_compiles_nothing() -> None:
     out = _compile(accepted=frozenset())
     # Spec facts and the verdict's own claims, not assumptions: nothing a profile accepts is compiled (G497).
-    assert sorted(c["guards"] for c in out["compiled"]) == sorted(["no-token", tripwires.NODE, tripwires.KERNEL])
+    assert sorted(c["guards"] for c in out["compiled"]) == sorted(
+        ["no-token", tripwires.NODE, tripwires.KERNEL, tripwires.PERSIST]
+    )
 
 
 def _fired(rule: str, pod: str = "web-5d8f-x7k2q") -> str:
