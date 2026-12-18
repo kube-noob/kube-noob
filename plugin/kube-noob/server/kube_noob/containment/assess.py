@@ -1012,6 +1012,7 @@ def _chain_lines(ran: dict[str, Any]) -> list[str]:
             f"  sequence: pod '{flat(c['pod'])}' (account '{flat(c['account'])}'{uid}; {owners}): "
             + " -> ".join(flat(s) for s in c["sequence"])
             + f", {order}"
+            + ("; PROVEN: seen in the pod, so its workload is not contained" if c.get("proven") is True else "")
         )
         for s in c["steps"][:6]:
             out.append(f"    {flat(s['step'])} at {flat(s['at'] or 'an unknown time')}: {flat(s['what'])}")
