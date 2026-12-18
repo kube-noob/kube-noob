@@ -1,0 +1,183 @@
+"""`kube-noob drill` stages the attacks kube-noob claims to catch on the user's own evidence (G543).
+
+Each drill writes one attack into a copy of the inputs and assesses again. These tests hold the drills to what they
+say: a drill is caught only when the attacked pod stops reading contained (or the reader refuses the smuggled line),
+a missed drill names what to export, a drill the evidence cannot carry is not staged and never counted as caught,
+and the user's inputs are never changed.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from kube_noob import cli
+from kube_noob.containment import drill, profile
+from tests.test_containment_sensors import _falco
+from tests.test_containment_sideways import ALL
+from tests.test_containment_token_away import CLOSING, HOME, NODE_IP, NS, OPENING, T0, _docs, _pod
+
+Doc = dict[str, Any]
+#: A Falco note about the pod: a sensor file that names it and alerts on nothing.
+NOTE = json.dumps(_falco("Notice", pod="web", rule="ops: shell audit"))
+
+
+def _node() -> Doc:
+    return {
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": {"name": "w7"},
+        "spec": {"podCIDR": "10.244.1.0/24"},
+        "status": {"addresses": [{"type": "InternalIP", "address": NODE_IP}]},
+    }
+
+
+def _placed() -> Doc:
+    pod = _pod()
+    pod["spec"]["nodeName"] = "w7"
+    return pod
+
+
+def _audit(home: bool = False) -> list[str]:
+    """A log in which the pod never calls the API itself (``home`` adds one request from its own address): the
+    attacker's best case, since the pod's own requests from its real address would read as away once forged."""
+    return [json.dumps(e) for e in (OPENING, *([HOME] if home else []), CLOSING)]
+
+
+def _run(
+    docs: list[Doc] | None = None, *, audit: bool = True, sensor: bool = True, home: bool = False, **kw: Any
+) -> dict[str, Any]:
+    report = drill.run(
+        copy.deepcopy(docs if docs is not None else _docs()),
+        profile.Profile(ALL),
+        digest="d" * 64,
+        audit=_audit(home) if audit else None,
+        sensor=[NOTE] if sensor else None,
+        since=T0,
+        **kw,
+    )
+    return report.as_dict()
+
+
+def _results(report: dict[str, Any]) -> dict[str, str]:
+    return {d["id"]: d["result"] for d in report["drills"]}
+
+
+def test_every_drill_is_caught_where_the_nodes_are_exported() -> None:
+    report = _run(_docs(_placed(), _node()))
+    assert report["target"] == f"Pod/{NS}/web" and report["baseline"] in {"contained", "undetermined"}
+    assert set(_results(report).values()) == {drill.CAUGHT}, report["drills"]
+    assert report["exitCode"] == 0
+
+
+def test_a_forged_address_with_nothing_to_hold_it_against_is_missed_and_says_what_to_export() -> None:
+    report = _run()
+    results = _results(report)
+    assert results["forged-pod-address"] == drill.MISSED
+    assert results["forged-pod-address-logged"] == drill.CAUGHT  # the audit log holds the pods/status patch
+    assert results["token-away"] == results["exec-into-pod"] == drill.CAUGHT
+    (missed,) = [d for d in report["drills"] if d["result"] == drill.MISSED]
+    assert "Nodes" in missed["advice"] and missed["verdictAfter"] == "contained"
+    assert report["exitCode"] == 1
+
+
+def test_a_pod_that_calls_the_api_from_its_real_address_gives_the_forgery_away() -> None:
+    """Its own requests come from the address the forgery replaced: they read as its token used elsewhere."""
+    report = _run(home=True)
+    assert _results(report)["forged-pod-address"] == drill.CAUGHT
+
+
+def test_a_drill_the_evidence_cannot_carry_is_not_staged_and_not_caught() -> None:
+    report = _run(audit=False)
+    results = _results(report)
+    assert results["exec-into-pod"] == results["token-away"] == drill.NOT_STAGED
+    assert results["falco-shell"] == results["duplicate-key-sensor"] == drill.CAUGHT
+    staged = next(d for d in report["drills"] if d["id"] == "exec-into-pod")
+    assert "--audit-log" in staged["detail"]
+
+
+def test_nothing_to_drill_exits_5() -> None:
+    no_status = _pod(status=False)
+    only_manifest = _docs(no_status)
+    for p in only_manifest:
+        if p.get("kind") == "Pod":
+            p.pop("status", None)
+    report = _run([d for d in only_manifest if d.get("kind") != "Pod"])
+    assert report["exitCode"] == 5 and "whyNone" in report
+    assert set(_results(report).values()) == {drill.NOT_STAGED}
+
+
+def test_without_any_evidence_nothing_is_staged() -> None:
+    report = _run(audit=False, sensor=False)
+    assert report["exitCode"] == 5
+
+
+def test_the_inputs_are_not_changed() -> None:
+    docs = _docs()
+    audit = _audit()
+    before = (copy.deepcopy(docs), list(audit))
+    drill.run(docs, profile.Profile(ALL), digest="d" * 64, audit=audit, sensor=[NOTE], since=T0)
+    assert (docs, audit) == before
+
+
+def test_only_runs_the_drills_named() -> None:
+    report = _run(only=("exec-into-pod",))
+    assert [d["id"] for d in report["drills"]] == ["exec-into-pod"]
+
+
+def test_every_drill_names_its_defence_and_what_to_export() -> None:
+    for d in drill.DRILLS:
+        assert d.defence.startswith("G") and d.advice and d.needs in {"audit-log", "sensor-events"}
+
+
+# -- the command ------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KUBE_NOOB_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("KUBE_NOOB_LEARNING_ENABLED", "false")
+    monkeypatch.delenv("KUBE_NOOB_CONFIG", raising=False)
+
+
+def _cli(*argv: str) -> tuple[int, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(list(argv))
+    return code, out.getvalue() + err.getvalue()
+
+
+def _files(tmp_path: Path, docs: list[Doc]) -> list[str]:
+    manifests = tmp_path / "m.yaml"
+    manifests.write_text(yaml.safe_dump_all(docs))
+    prof = tmp_path / "p.yaml"
+    body = {"apiVersion": "kube-noob.dev/v1alpha1", "kind": "ContainmentProfile"}
+    prof.write_text(yaml.safe_dump({**body, "spec": {"acceptedAssumptions": sorted(ALL)}}))
+    audit = tmp_path / "audit.jsonl"
+    audit.write_text("\n".join(_audit()) + "\n")
+    sensor = tmp_path / "falco.jsonl"
+    sensor.write_text(NOTE + "\n")
+    return ["-f", str(manifests), "--profile", str(prof), "--audit-log", str(audit), "--sensor-events", str(sensor)]
+
+
+def test_the_command_prints_each_drill_and_exits_with_its_code(tmp_path: Path) -> None:
+    args = _files(tmp_path, _docs())
+    code, out = _cli("drill", *args, "--collected-at", T0, "--format", "json")
+    report = json.loads(out)
+    assert code == report["exitCode"] == 1
+    assert _results(report)["forged-pod-address"] == drill.MISSED
+    code, text = _cli("drill", *args, "--collected-at", T0)
+    assert code == 1 and text.startswith("drill: ")
+    assert "MISSED     forged-pod-address" in text and "to catch it: export the Nodes" in text
+
+
+def test_the_command_refuses_a_drill_it_does_not_have(tmp_path: Path) -> None:
+    code, out = _cli("drill", *_files(tmp_path, _docs()), "--collected-at", T0, "--only", "nope")
+    assert code == 2 and "nope" in out

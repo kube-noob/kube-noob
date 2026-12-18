@@ -2330,6 +2330,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit 0 instead of 5 when the verdict is not-determined (the reasons are still printed). Off by "
         "default: a check before an action fails closed",
     )
+    dr = sub.add_parser(
+        "drill",
+        help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
+        description="Each drill writes one attack -- an exec into a pod, its token used from elsewhere, a forged pod "
+        "address, a Falco alert, a line that gives one key twice -- into a copy of the manifests, audit log and "
+        "sensor events you give `posture contain`, against the first exported Pod the review reads contained, and "
+        "assesses the copy again. Nothing is run and no file is changed. A drill the evidence cannot carry is not "
+        "staged and never counted as caught; a missed one names what to export. Exit codes: 0 every staged drill "
+        "was caught, 1 at least one was missed, 2 a usage error, 4 refused input, 5 no drill could be staged.",
+    )
+    dr.add_argument("-f", "--file", action="append", default=[], help="the manifests (a cluster export's Pods)")
+    dr.add_argument("--profile", default=None, help="the ContainmentProfile, as for `posture contain`")
+    dr.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines)")
+    dr.add_argument("--sensor-events", action="append", default=[], help="Falco, Tetragon or Hubble JSON lines")
+    dr.add_argument("--collected-at", default=None, help="when the manifests were collected (RFC 3339 with a zone)")
+    dr.add_argument(
+        "--only", action="append", default=[], help="run only this drill (repeat); `--only list` names them"
+    )
     hk = sub.add_parser(
         "hook",
         help="Make a coding agent pass `kube-noob verify` before a command that changes a cluster",
@@ -5097,6 +5115,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return 0 if not rep["failures"] else 1
     if a.cmd == "verify":
         return _verify_cmd(a, s, fmt)
+    if a.cmd == "drill":
+        return _drill_cmd(a, fmt)
     if a.cmd == "hook":
         return _hook_install(a, fmt)
     if a.cmd == "demo":
@@ -6049,6 +6069,65 @@ def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
                 seen[ref] = seen.get(ref, 0) + 1
                 places[ref] = {"uri": path, "line": d.start_line, "document": d.index}
     return {ref: at for ref, at in places.items() if seen[ref] == 1}
+
+
+def _drill_cmd(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob drill` (G543): every input read once, every drill assessed in memory on a copy."""
+    import hashlib
+
+    from kube_noob import attack_paths as ap
+    from kube_noob.containment import drill, profile, runtime
+    from kube_noob.yamlio import load_documents
+
+    known = [d.id for d in drill.DRILLS]
+    if a.only == ["list"]:
+        for d in drill.DRILLS:
+            _tprint(f"{d.id}: {d.attack} [{d.needs}; {d.defence}]")
+        return 0
+    unknown = [o for o in a.only if o not in known]
+    if unknown:
+        raise ConfigError(f"no drill named {', '.join(unknown)}; the drills are {', '.join(known)}")
+    if not a.file:
+        raise ConfigError("pass the manifests with -f (repeat for several)")
+    if "-" in a.file:
+        raise ConfigError("drill reads its manifests from files, not standard input")
+    if a.collected_at:
+        runtime.parse_time(a.collected_at)
+    for flag, files in (("--audit-log", a.audit_log), ("--sensor-events", a.sensor_events)):
+        for f in files:
+            if not Path(f).is_file():
+                raise ConfigError(f"{flag} names one file: {f}")
+    text = "\n---\n".join(_read(f).removeprefix("\ufeff") for f in a.file)
+    try:
+        docs = load_documents(text)
+        ap.refuse_if_no_objects(docs)
+    except ap.ScanError as exc:
+        raise ConfigError(str(exc)) from exc
+    prof = profile.load(_read(a.profile)) if a.profile else profile.Profile()
+
+    def lines(files: list[str], encoding: str) -> list[str] | None:
+        if not files:
+            return None
+        out: list[str] = []
+        for f in files:
+            out += Path(f).read_text(encoding=encoding, errors="replace").splitlines()
+        return out
+
+    report = drill.run(
+        [d.data for d in docs if isinstance(d.data, dict)],
+        prof,
+        digest=hashlib.sha256(text.encode()).hexdigest(),
+        audit=lines(a.audit_log, "utf-8"),
+        sensor=lines(a.sensor_events, "utf-8-sig"),
+        since=a.collected_at,
+        only=tuple(a.only),
+    ).as_dict()
+    if a.format == "text":
+        for line in drill.render_text(report):
+            _tprint(line)
+    else:
+        _emit(report, fmt)
+    return int(report["exitCode"])
 
 
 def _posture_contain(a: argparse.Namespace, fmt: str) -> int:

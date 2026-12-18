@@ -40,6 +40,13 @@
   `pods/status` write in the audit log by anybody but the pod's own kubelet; any disagreement leaves the pod's token
   use undetermined on RC-2, with the reason named, and a pod nothing corroborated is listed under
   `tokenUse.addressesUnchecked`.
+- **Nothing showed whether kube-noob would catch an attack on the evidence a user actually exports (G543).** Every
+  detection was tested on fixtures; a user could not tell whether their own audit policy, sensor output and export
+  would let `posture contain` see a command run in a pod, a token used elsewhere, a forged pod address or a smuggled
+  duplicate key. `kube-noob drill` stages each of those attacks, one at a time, in a copy of the user's own inputs,
+  assesses the copy against the first exported Pod the review reads contained, and reports caught, missed (with what
+  to export) or not staged (with why). It runs nothing and changes no file; it exits 0 when every staged drill was
+  caught, 1 when one was missed and 5 when none could be staged.
 
 ## 0.14.0 - 2026-12-17
 
