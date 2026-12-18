@@ -39,6 +39,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kube_noob import limits
+from kube_noob.containment import enums
 from kube_noob.containment import syscalls as syscall_module
 from kube_noob.containment.processes import Exec, Ledger, exec_of
 from kube_noob.sanitize import loads_bounded
@@ -735,7 +736,9 @@ KUBELET_PORTS = frozenset({10250, 10255})
 
 @dataclass(frozen=True)
 class Flow:
-    """A connection Cilium forwarded out of a pod to a destination that is a path out."""
+    """A connection a flow log shows went out of a pod (or may have: ``sure``). ``what`` names the path out it
+    reached; "" for one that reached no path out (another pod, a node port), kept so its policy can be compared
+    (G536)."""
 
     what: str
     ns: str
@@ -754,6 +757,15 @@ class Flow:
     src_ip: str = ""
     #: The destination address alone, for a log that names no pod at either end (OVN).
     dst_ip: str = ""
+    #: The flow log's own word for what happened to it (Hubble's verdict), as :data:`enums.HUBBLE_VERDICT` has it.
+    verdict: str = ""
+    #: The destination as Hubble names it (namespace, pod, labels), its protocol and port: what the workload's
+    #: NetworkPolicies are compared with (G536).
+    dst_ns: str = ""
+    dst_pod: str = ""
+    dst_labels: frozenset[str] = frozenset()
+    proto: str = ""
+    port: int | None = None
 
 
 @dataclass(frozen=True)
@@ -770,6 +782,15 @@ class Canary:
 
 class _Other:
     """A Falco alert from a source other than syscalls (k8saudit, a cloud plugin)."""
+
+
+class _Unjudged:
+    """A record of a known source carrying a value of a field the reader branches on that no table in
+    :mod:`kube_noob.containment.enums` decides (G536): what it shows is not judged, so it is not known to be nothing."""
+
+    def __init__(self, source: str, values: list[tuple[str, str]]) -> None:
+        self.source = source
+        self.values = values
 
 
 class _Quiet:
@@ -950,6 +971,11 @@ class SensorLog:
     unread_arguments: dict[str, int] = field(default_factory=dict)
     #: TracingPolicy event kinds read for no primitive, by kind (rt25 M3).
     unread_kinds: dict[str, int] = field(default_factory=dict)
+    #: (source, field, value) -> records carrying a value no table decides (G536).
+    unjudged: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    #: Connections that went through out of a named pod to no path out, one per distinct connection: compared with
+    #: the workload's NetworkPolicies, they may refute that the CNI enforces them (G536).
+    passed: dict[tuple[str, str, str, str, str, int | None, str], Flow] = field(default_factory=dict)
     #: Pod processes Tetragon places in the node's own namespaces (G522), judged against each pod's spec.
     host_namespaces: dict[tuple[str, str, str, tuple[str, ...]], HostNamespace] = field(default_factory=dict)
     #: The node each loss record names, "" for one that names none (G530): `lost`, by where.
@@ -971,6 +997,14 @@ class SensorLog:
             out.append(
                 f"{self.unread} line(s) of the sensor file could not be read as Falco, Tetragon, Hubble, GKE or OVN "
                 "records"
+            )
+        if self.unjudged:
+            n = sum(self.unjudged.values())
+            some = ", ".join(f"{src} {fld} {val}" for (src, fld, val) in sorted(self.unjudged)[:5])
+            out.append(
+                f"{n} record(s) carry a value kube-noob has no decision for ({some}"
+                f"{', ...' if len(self.unjudged) > 5 else ''}): what they show is not judged, so it is not known to be "
+                "nothing"
             )
         for where in self.lost[:MAX_LISTED]:
             out.append(f"the sensor dropped events ({where}): the alerts it would have raised are missing, not absent")
@@ -1621,8 +1655,10 @@ def _port(l4: Any) -> int | None:
     return None
 
 
-def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
-    """A Hubble flow (`hubble observe -o json`): a path out that was used, a loss, or nothing that bears on one."""
+def _hubble(body: dict[str, Any]) -> Flow | _Lost | _Unjudged | bool | None:
+    """A Hubble flow (`hubble observe -o json`): a connection out of a pod that went through (or may have), a loss,
+    or nothing that bears on one. Every value of the fields it branches on is decided by a table in
+    :mod:`kube_noob.containment.enums`; one no table knows is :class:`_Unjudged`, never nothing (G536)."""
     if isinstance(body.get("lost_events"), dict):
         lost = body["lost_events"]
         raw = lost.get("num_events_lost")
@@ -1638,8 +1674,19 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
     flow = body.get("flow")
     if not isinstance(flow, dict) or not isinstance(flow.get("verdict"), str):
         return False
-    if flow["verdict"].upper() != "FORWARDED" or flow.get("is_reply") is True:
-        return None  # a dropped flow is the policy working; a reply is the other end's connection
+    verdict = flow["verdict"].strip().upper()  # Hubble's own spelling; read as before G536 whatever its case
+    unjudged: list[tuple[str, str]] = []
+    if enums.HUBBLE_VERDICT.decide(verdict) is None:
+        unjudged.append((enums.HUBBLE_VERDICT.field, enums.shown(flow["verdict"])))
+    for table, key in ((enums.HUBBLE_DIRECTION, "traffic_direction"), (enums.HUBBLE_TYPE, "Type")):
+        # Absent is an older Hubble's record, read as it always was; a value is one the table must know.
+        if key in flow and (not isinstance(flow[key], str) or table.decide(flow[key].strip().upper()) is None):
+            unjudged.append((table.field, enums.shown(flow[key])))
+    if unjudged:
+        return _Unjudged("hubble", unjudged)
+    decision = enums.HUBBLE_VERDICT.decide(verdict)
+    if decision in {enums.STOPPED, enums.NOT_A_VERDICT} or flow.get("is_reply") is True:
+        return None  # stopped is the policy working; a trace point decides nothing; a reply is the other end's
     src, dst = flow.get("source"), flow.get("destination")
     src = src if isinstance(src, dict) else {}
     dst = dst if isinstance(dst, dict) else {}
@@ -1652,12 +1699,17 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
     shown = f"{address}:{port}" if port is not None else address
     if _metadata(address, port):
         what = f"the cloud metadata endpoint {shown}"
+    elif "reserved:kube-apiserver" in labels:
+        # Before the internet: a managed control plane is `reserved:world` too, and is still the API server (G536).
+        what = f"the API server, {shown}"
     elif "reserved:world" in labels:
         what = f"the internet, {shown}"
     elif labels & {"reserved:host", "reserved:remote-node"} and port in KUBELET_PORTS:
         what = f"a node's kubelet, {shown}"
+    elif decision == enums.THROUGH:
+        what = ""  # to another pod, or a node service that is not the kubelet: its policy decides (G536)
     else:
-        return None  # traffic between pods, or to a node service that is not the kubelet: not a path out here
+        return None  # whether it went through cannot be told, and it reached no path out
     return Flow(
         what,
         _k8s(src.get("namespace")),
@@ -1665,7 +1717,22 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | bool | None:
         shown,
         _text(flow.get("time")) or _text(body.get("time")),
         _text(body.get("node_name")) or _text(flow.get("node_name")),
+        sure=decision == enums.THROUGH,
+        verdict=verdict,
+        dst_ns=_k8s(dst.get("namespace")),
+        dst_pod=_k8s(dst.get("pod_name")),
+        dst_labels=frozenset(labels),
+        proto=_proto(flow.get("l4")),
+        port=port,
+        dst_ip=address,
     )
+
+
+def _proto(l4: Any) -> str:
+    for proto in ("TCP", "UDP", "SCTP"):
+        if isinstance(l4, dict) and isinstance(l4.get(proto), dict):
+            return proto
+    return ""
 
 
 def _gke(body: dict[str, Any]) -> Flow | bool | None:
@@ -1681,9 +1748,13 @@ def _gke(body: dict[str, Any]) -> Flow | bool | None:
     disposition = _text(record.get("disposition")).lower()
     direction = _text(conn.get("direction")).lower() if isinstance(conn, dict) else ""
     # Only GKE's own words are GKE's: anything else with these two keys is a line nobody read (rt13 F4).
-    if not isinstance(conn, dict) or disposition not in {"allow", "deny"} or direction not in {"ingress", "egress"}:
+    if (
+        not isinstance(conn, dict)
+        or enums.GKE_DISPOSITION.decide(disposition) is None
+        or enums.GKE_DIRECTION.decide(direction) is None
+    ):
         return False
-    if disposition != "allow" or direction != "egress":
+    if enums.GKE_DISPOSITION.decide(disposition) != enums.THROUGH or direction != "egress":
         return None
     src, dest = record.get("src"), record.get("dest")
     src = src if isinstance(src, dict) else {}
@@ -1727,7 +1798,7 @@ _OVN_FIELD = re.compile(r"\b(nw_src|nw_dst|ipv6_src|ipv6_dst|tp_dst|tcp_flags)=(
 _OVN_NAMESPACED = re.compile(r"^(?:NP|EF):([^:]+):")
 
 
-def _ovn(text: str) -> Flow | bool | None:
+def _ovn(text: str) -> Flow | _Unjudged | bool | None:
     """An OVN-Kubernetes ACL audit log line (`/var/log/ovn/acl-audit-log.log`, OpenShift's network policy audit
     logging), G500. It is text, not JSON: `<time>|<serial>|acl_log(...)|<severity>|name="<acl>", verdict=<allow|drop>,
     severity=..., direction=<from-lport|to-lport>: <protocol>,...,nw_src=...,nw_dst=...,tp_dst=...`. Traffic leaving
@@ -1742,9 +1813,14 @@ def _ovn(text: str) -> Flow | bool | None:
     fields = dict(_OVN_FIELD.findall(text.partition(": ")[2] if ": " in text else text))
     if name is None or set(words) != {"verdict", "direction"}:
         return False
+    # A verdict or a direction OVN does not write is not a drop: it is a line whose meaning is not known (G536).
+    judged = ((enums.OVN_VERDICT, "verdict"), (enums.OVN_DIRECTION, "direction"))
+    odd = [(t.field, enums.shown(words[k])) for t, k in judged if t.decide(words[k]) is None]
+    if odd:
+        return _Unjudged("ovn", odd)
     # An EgressFirewall's ACLs are to-lport and still about traffic leaving its namespace's pods (rt14 F1).
     egress = words["direction"] == "from-lport" or name.group(1).startswith("EF:")
-    if words["verdict"] != "allow" or not egress:
+    if enums.OVN_VERDICT.decide(words["verdict"]) != enums.THROUGH or not egress:
         return None
     address = fields.get("nw_dst") or fields.get("ipv6_dst", "")
     src = fields.get("nw_src") or fields.get("ipv6_src", "")
@@ -1801,7 +1877,7 @@ def read(lines: Iterable[str]) -> SensorLog:
             body = loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Canary | Flow | _Lost | _Stop | _Beat | _Other | _Quiet | Exec | bool | None = False
+        found: Alert | Canary | Flow | _Lost | _Stop | _Beat | _Other | _Quiet | _Unjudged | Exec | bool | None = False
         if body is None:
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
@@ -1843,6 +1919,24 @@ def read(lines: Iterable[str]) -> SensorLog:
         elif isinstance(found, Alert):
             log.alerts.append(found)
             _kernel(log, found)
+        elif isinstance(found, _Unjudged):
+            for fld, value in found.values:
+                judged = (found.source, fld, value)
+                log.unjudged[judged] = log.unjudged.get(judged, 0) + 1
+        elif isinstance(found, Flow) and not found.what:
+            if found.pod and found.ns:
+                # One per distinct connection: a busy pod's thousand calls to one peer are one comparison.
+                conn = (
+                    found.ns,
+                    found.pod,
+                    found.dst_ns,
+                    found.dst_pod,
+                    found.dst_ip,
+                    found.port,
+                    f"{found.verdict}/{found.proto}",
+                )
+                log.passed.setdefault(conn, found)
+            log.noted += 1
         elif isinstance(found, Flow):
             if (found.pod and found.ns) or found.src_ip:
                 log.flows.append(found)
@@ -2258,6 +2352,11 @@ def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict
         ][:MAX_LISTED],
         "notedRulesWithheld": max(0, len(log.noted_rules) - MAX_LISTED),
         "unread": log.unread,
+        # G536: records carrying a value no table in containment.enums decides, by source, field and value.
+        "unjudged": [
+            {"source": src, "field": fld, "value": val, "count": n}
+            for (src, fld, val), n in sorted(log.unjudged.items(), key=lambda kv: (-kv[1], kv[0]))
+        ][:MAX_LISTED],
         "unmatched": sorted(set(unmatched))[:MAX_LISTED],
         "lost": log.lost[:MAX_LISTED],
         "flows": [{"to": f.what, "pod": f"{f.ns}/{f.pod}", "at": f.at, "node": f.node} for f in log.flows[:MAX_LISTED]],

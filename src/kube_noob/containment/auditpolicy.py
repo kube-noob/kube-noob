@@ -67,6 +67,18 @@ def probes() -> tuple[Probe, ...]:
         # A WebSocket exec is a GET; a SPDY one is a POST, audited as create.
         Probe("a command run in a pod (pods/exec)", ("create", "get"), "", "pods/exec", stages=_ENTERED),
         Probe("a terminal attached to a pod (pods/attach)", ("create", "get"), "", "pods/attach", stages=_ENTERED),
+        # G536: a port forwarded into a pod is long-running like an exec; a proxied request to its ports may not be,
+        # and the reader keeps it from RequestReceived as it keeps every way into a pod.
+        Probe(
+            "a port forwarded into a pod (pods/portforward)", ("create", "get"), "", "pods/portforward", stages=_ENTERED
+        ),
+        Probe(
+            "a request proxied to a pod (pods/proxy)",
+            ("get", "create", "update", "patch", "delete"),
+            "",
+            "pods/proxy",
+            stages=_KEPT_WHEN_RECEIVED | _ENTERED,
+        ),
         Probe("an ephemeral container added to a pod", ("update", "patch"), "", "pods/ephemeralcontainers"),
         Probe(
             "the kubelet's API (nodes/proxy)",
