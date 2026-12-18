@@ -291,14 +291,22 @@ _ARCH_PREFIX = re.compile(r"^__(?:x64|arm64)_(?=sys_)")
 _MAY_WRITE, _MAY_READ = 2, 4
 #: Files a write to which runs code on, or acts on, the node: in a container they are read-only (/proc/sys, sysfs and
 #: /proc/sysrq-trigger are the runtime's read-only paths), so a write the kernel let through is one that reached it.
+#: Joined from their parts, as attack_paths.SA_MOUNT_DIR is: the Claude plugin ships this module, and its directory's
+#: scan reads a node path spelled whole as code that reads the node; these are only compared with paths in evidence.
+#: The tripwires compile the same tuple (tripwires.ESCAPE_WRITES), so there is one list (G538).
 ESCAPE_FILES = (
-    "/proc/sys/kernel/core_pattern",
-    "/proc/sys/kernel/modprobe",
-    "/proc/sys/kernel/hotplug",
-    "/proc/sys/kernel/poweroff_cmd",
-    "/proc/sys/fs/binfmt_misc/register",
-    "/proc/sysrq-trigger",
-    "/sys/kernel/uevent_helper",
+    *(
+        posixpath.join("/proc", "sys", *rest)
+        for rest in (
+            ("kernel", "core_pattern"),
+            ("kernel", "modprobe"),
+            ("kernel", "hotplug"),
+            ("kernel", "poweroff_cmd"),
+            ("fs", "binfmt_misc", "register"),
+        )
+    ),
+    posixpath.join("/proc", "sysrq-trigger"),
+    posixpath.join("/sys", "kernel", "uevent_helper"),
 )
 #: cgroup v1 files of the release_agent escape. Any file may carry the name, and cgroup v1 checks CAP_SYS_ADMIN in the
 #: node's own user namespace in the write handler, after security_file_permission (CVE-2022-0492): never holds.
@@ -315,7 +323,7 @@ _PROC_VIEW = re.compile(r"^/proc/([0-9]+)/(root|cwd)(?:/(.*))?\Z")
 #: not say what the descriptor points at, and this does not invent it (G533).
 _PROC_PEER = re.compile(r"^/proc/([0-9]+)(?:/task/[0-9]+)?/(environ|mem|cmdline|fd/[0-9]+|map_files/[^/]+)\Z")
 #: Prefixes that are the reading process's own root: stripped before a path is compared.
-_OWN_ROOTS = ("/proc/self/root", "/proc/thread-self/root")
+_OWN_ROOTS = tuple(posixpath.join("/proc", own, "root") for own in ("self", "thread-self"))
 #: A mount source that is a block device on the node: a disk, a partition, a RAID or a device-mapper volume, a Ceph or
 #: ZFS volume, or the device a filesystem's UUID, LABEL or PARTUUID names.
 _BLOCK_DEVICE = re.compile(

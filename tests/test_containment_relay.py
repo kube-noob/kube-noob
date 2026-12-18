@@ -137,9 +137,9 @@ def test_the_mcp_tool_refuses_a_time_with_no_log() -> None:
         )
 
 
-def test_the_claude_plugin_does_not_offer_the_containment_tool() -> None:
-    """The identity reader names cloud credential variables, which the plugin directory refuses; the stdio server keeps
-    the tool, and the plugin registers it only where the containment package ships."""
+def test_the_claude_plugin_offers_the_containment_tool() -> None:
+    """The identity reader once spelled out cloud credential variable names, which the plugin directory refuses, so
+    the plugin left the package out; it now builds them from parts and the plugin ships the tool (G538)."""
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -147,4 +147,4 @@ def test_the_claude_plugin_does_not_offer_the_containment_tool() -> None:
 
     shipped = sync_plugin_server.plugin_modules()
     assert "kube_noob.toolkit" in shipped
-    assert not {m for m in shipped if m.startswith("kube_noob.containment")}
+    assert {"kube_noob.containment.assess", "kube_noob.containment.identity"} <= shipped

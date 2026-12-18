@@ -83,6 +83,23 @@ Show configuration. Effective configuration (webEnabled, cluster access, model),
 
 - no arguments
 
+## containment_assess
+
+Is each workload contained?. For each workload: is there ANY path out of it -- to its node, to another identity through its token, to the network, to a pod that is not contained, through a controller that acts for it, or to a cloud role? Every path is an edge that holds, is absent, or is undetermined, and every absent edge names the assumption it rests on. Verdict: contained (0), not-contained (1) or undetermined (5), with a ledger of what to cut, what to accept and what to supply. Give the API audit log to learn what changed, who entered a pod, and where a pod's token was used, after the manifests were collected. Secret objects are dropped unread. Over 1,000,000 characters, 5,000 objects or 180 seconds (900 with fix) the call is refused and nothing is assessed, not even the part that fitted; `kube-noob posture contain --max-objects` reads more on the command line.
+
+- `accept_unproven` (boolean): For an exploratory run: when evidence an objective was passed on is unproven, also return what the report would read if it were trusted (evidenceCompleteness.ifUnprovenTrusted). The verdict and exitCode are unchanged: never better than undetermined, never a pass.
+- `audit_log` (null/string): The API server's audit log (JSON lines) since the manifests were collected. It can only take a verdict away: a log that shows nothing is not evidence that nothing happened.
+- `audit_policy` (null/string): The audit policy (audit.k8s.io/v1 Policy, YAML) that wrote audit_log. Every request the verdict relies on the log to show, and the policy leaves unwritten for anybody, makes the report undetermined. Only with audit_log.
+- `canary` (null/string): The nonce `kube-noob posture tripwires --canary` wrote (8 to 32 lowercase letters and digits): look for that canary in sensor_events. None found leaves the report undetermined; a node that runs a reviewed pod and shows none leaves that node's workloads undetermined. A canary is never an alert. Needs sensor_events and collected_at: a canary from before the collection does not count.
+- `cloud_cluster` (array): This cluster as CloudTrail names it: the EKS cluster name or ARN, or its OIDC issuer or issuer id. Only with cloud_events.
+- `cloud_events` (null/string): CloudTrail records (a trail file's {"Records": [...]}, a JSON array, or one record per line). Each time a reviewed workload's ServiceAccount exchanged its token for an AWS role (IRSA, ROSA with STS, EKS Pod Identity) puts that role on its RC-8. Needs cloud_cluster; a trail with no exchange improves nothing.
+- `collected_at` (null/string): When the manifests were collected (2026-12-08T10:00:00Z); audit events before it are already in them. Only with audit_log, sensor_events or canary: a canary from before it does not count, and Falco's metrics snapshots must span it to show that nothing was dropped since.
+- `fix` (boolean): Also return the manifests with kube-noob fix's deterministic changes and containment's own cuts applied (fixedManifests), re-read with the same profile (remediation: per workload, the proven paths the re-read no longer finds, those still open, those only made undetermined). Nothing is applied to a cluster.
+- `fix_platform` (string): The platform the fixes are for. Only with fix.
+- `manifests`* (string): The workloads, their ServiceAccounts, RBAC, NetworkPolicies and, ideally, a cluster export's Nodes and the kubernetes Endpoints (YAML). Secret objects are dropped unread.
+- `profile` (null/string): A ContainmentProfile (YAML or JSON) naming the assumptions you accept and what is inside the boundary. Without one no assumption is accepted, and almost every workload is undetermined.
+- `sensor_events` (null/string): A runtime sensor's JSON output, one event per line (Falco with json_output, Tetragon's export, `hubble observe -o json`, GKE Dataplane V2's policy_action.log, OVN-Kubernetes' acl-audit-log.log). Each alert about a reviewed workload's pod takes its verdict away; a sensor's silence improves nothing. Tetragon's process_exec events become a ledger of what ran in each pod (sensors.processes); the image layout that ledger is compared with is a directory of blobs, so only the CLI takes it (--image-layout).
+
 ## diagnose
 
 Diagnose symptoms offline. Match pasted events / describe output / logs / CLI errors or an Alertmanager webhook payload against troubleshooting playbooks, ranked by matching patterns and by the signals the text carries (alert names, reasons); returns the signals, ranked root causes, read-only checks with names filled in, fixes, reported issues for the version and policy denials.
@@ -275,6 +292,12 @@ Remember the user's environment. Save platform, versions and team conventions th
 ## learning_summary
 
 Show what kube-noob has learned locally. The user's environment profile (platform, versions, conventions), confirmed troubleshooting notes (cite as [kn:local-N#0]) and the most frequent playbooks/rules. Read this before tailoring advice.
+
+- no arguments
+
+## list_controls
+
+List security controls. The catalogue of every security control and check kube-noob runs (schema kube-noob/controls v1): per control, the attack classes it addresses, what it assesses (image, spec, cluster export, runtime evidence), what it checks, a command that runs it, MITRE ATT&CK techniques, and for a containment objective the assumptions it closes under and the evidence that can take its verdict away. Reads nothing.
 
 - no arguments
 
