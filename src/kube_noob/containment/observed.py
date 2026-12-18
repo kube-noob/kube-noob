@@ -58,7 +58,7 @@ from kube_noob import limits, sanitize
 from kube_noob.containment import canary, network, runtime, tripwires
 from kube_noob.debug import netpol
 from kube_noob.errors import ConfigError, KubeNoobError
-from kube_noob.sanitize import loads_bounded
+from kube_noob.sanitize import loads_bounded, unique_keys
 from kube_noob.yamlio import Document
 
 SCHEMA = "kube-noob/observed-policy v1"
@@ -239,7 +239,8 @@ def read(path: str, lines: Iterable[bytes]) -> FlowLog:
             continue
         log.lines += 1
         try:
-            body = loads_bounded(text)
+            # A key given twice is refused, so the line is unread (G542): json.loads keeps the last copy.
+            body = loads_bounded(text, object_pairs_hook=unique_keys)
         except (ValueError, RecursionError):
             body = None
         found = _record(body) if isinstance(body, dict) else False

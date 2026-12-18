@@ -190,7 +190,11 @@ kube-noob follows four ways:
   `spec.boundary`, and the report lists it.
 - **A token used from elsewhere.** A bound ServiceAccount token names its pod in every audit event it makes. Given
   Pods exported with their status, a request with that token from an address that is neither the pod's nor its
-  node's takes the workload's verdict away (RC-2).
+  node's takes the workload's verdict away (RC-2). A pod's status is written through `pods/status`, so its exported
+  address is held against the rest of the input first: its Node's pod CIDR and addresses (export the Nodes), the
+  addresses Hubble saw it use, and any `pods/status` write by anybody but its own kubelet. Where they disagree, its
+  token use is undetermined; where nothing corroborates the address, the pod is listed under `addressesUnchecked`
+  (G542).
 - **Deputies.** Writing a Tekton `TaskRun` or a Flux `Kustomization` makes a controller act with its own rights.
   Each such right is named with the setting that closes it, and left undetermined.
 - **The node.** An escape (RC-1) reaches the node's credentials and the token of every pod scheduled beside it

@@ -153,13 +153,18 @@ def safe_load_all_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> list[Any]:
     return list(yaml.safe_load_all(text))
 
 
+class DuplicateKey(ValueError):
+    """A JSON object gave one key twice (G542): an evidence reader names it apart from a line that is not JSON."""
+
+
 def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """An ``object_pairs_hook`` that refuses an object whose key is given twice: ``json.loads`` keeps the last copy,
-    so a reader and a digest could each see a different one, and neither copy is taken (rt10 F9, G521 rt27 M2)."""
+    so a reader and a digest could each see a different one, and neither copy is taken (rt10 F9, G521 rt27 M2).
+    Raises :class:`DuplicateKey`, a ``ValueError``, so every caller that caught the old error still does."""
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"key {key!r} given twice")
+            raise DuplicateKey(f"key {key!r} given twice")
         out[key] = value
     return out
 

@@ -45,7 +45,7 @@ from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment import enums
 from kube_noob.containment.model import Edge, Source
 from kube_noob.errors import ConfigError
-from kube_noob.sanitize import loads_bounded
+from kube_noob.sanitize import DuplicateKey, loads_bounded, unique_keys
 
 BASIS = "kubernetes api audit events, as read by kube_noob.containment.runtime"
 DRIFT_BASIS = "running pods' status, as read by kube_noob.containment.runtime"
@@ -337,6 +337,9 @@ class Log:
     spans: list[Span] = field(default_factory=list)
     #: Lines that begin a JSON object and stop before it closes: a file cut off while it was written or copied.
     cut: int = 0
+    #: Lines refused because an object in them, or in the event a managed service's envelope carries as a string,
+    #: gives one key twice (G542): counted in ``unread`` too.
+    duplicated: int = 0
     #: What of the audit policy this reader could not read (an unknown key): None when no policy was given.
     policy_unread: list[str] | None = None
     #: What the policy sets that changes nothing here, said so nobody has to wonder (`omitManagedFields`).
@@ -432,6 +435,11 @@ class Log:
                     )
         if self.unread:
             out.append(f"{self.unread} line(s) of the log could not be read as audit events")
+        if self.duplicated:
+            out.append(
+                f"{self.duplicated} of them give one key twice in an object: json.loads keeps the last copy and "
+                "another reader the first, so neither is taken"
+            )
         if self.unjudged:
             n = sum(self.unjudged.values())
             some = ", ".join(f"{fld} {val}" for (_, fld, val) in sorted(self.unjudged)[:5])
@@ -580,7 +588,7 @@ def _vap_failed(value: Any) -> tuple[str, ...]:
     if value is None:
         return ()
     try:
-        items = loads_bounded(value) if isinstance(value, str) else None
+        items = loads_bounded(value, object_pairs_hook=unique_keys) if isinstance(value, str) else None
     except (ValueError, RecursionError):
         items = None
     if isinstance(items, dict):
@@ -647,6 +655,9 @@ def _matters(e: Event) -> bool:
 _MAX_WRAPPING = 4
 
 
+#: What `_unwrapped` gives for a payload in which an object gives one key twice (G542): unread, and named so.
+_TWICE = object()
+
 _LISTS = ("records", "events", "logEvents")
 _PAYLOADS = ("message", "log")
 #: AKS's audit category that leaves out get and list: a token used to read is not in it (rt15 F2).
@@ -699,7 +710,9 @@ def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list
         if not (isinstance(raw, str) and raw.lstrip().startswith("{")):
             return [None]
         try:
-            inner = loads_bounded(raw)
+            inner = loads_bounded(raw, object_pairs_hook=unique_keys)
+        except DuplicateKey:
+            return [_TWICE]
         except (ValueError, RecursionError):
             return [None]
         return _unwrapped(inner, depth + 1, notes)
@@ -735,13 +748,18 @@ def read(
         # `oc adm node-logs` writes the node's name before each event.
         start = text.find("{")
         try:
-            body = loads_bounded(text[start:]) if start >= 0 else None
+            # A key given twice is refused (G542): json.loads keeps the last copy, another reader the first.
+            body = loads_bounded(text[start:], object_pairs_hook=unique_keys) if start >= 0 else None
+        except DuplicateKey:
+            body = _TWICE
         except (ValueError, RecursionError):
             body = None
             if start >= 0 and not text.endswith(("}", "]")):
                 # Begun and never closed: cut off, not merely unreadable (G528). Counted under `unread` too.
                 log.cut += 1
-        for item in _unwrapped(body, notes=log.export_notes):
+        for item in [body] if body is _TWICE else _unwrapped(body, notes=log.export_notes):
+            if item is _TWICE:
+                log.duplicated += 1
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
@@ -1117,10 +1135,199 @@ def _entry(e: Event, **more: str) -> dict[str, str]:
     return {"what": e.what, "verb": e.verb, "by": e.user, "at": e.at, **more}
 
 
-def _pod_addresses(w: _Workloads) -> dict[tuple[str, str], tuple[str, set[str]]]:
-    """(namespace, pod) -> (its UID, the addresses that are the pod or its node), from Pods the input holds with a
-    status: a cluster export's, never a manifest from git."""
-    out: dict[tuple[str, str], tuple[str, set[str]]] = {}
+#: OVN-Kubernetes keeps each node's pod subnets here, not in `spec.podCIDR` (OpenShift): `{"default": CIDR or [CIDR]}`.
+NODE_SUBNETS = "k8s.ovn.org/node-subnets"
+_Net = ipaddress.IPv4Network | ipaddress.IPv6Network
+#: Node name -> (its pod CIDRs, its addresses); None for a name the input gives twice.
+_NodeFacts = dict[str, tuple[list[_Net], set[str]] | None]
+
+
+@dataclass
+class _Placed:
+    """What the input says about where one pod is (G487, G542)."""
+
+    uid: str
+    addresses: set[str]
+    #: Why these addresses are not taken as the pod's own: "" when nothing in the input contradicts them.
+    doubt: str = ""
+    #: Whether anything but the Pod itself -- its node's pod CIDR or addresses, a Hubble flow -- agreed with its pod
+    #: IPs, the address a request from the pod comes from.
+    checked: bool = False
+
+
+def _str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _ip(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+
+
+def _networks(values: Iterable[Any]) -> list[_Net]:
+    out: list[_Net] = []
+    for value in values:
+        if _str(value):
+            try:
+                out.append(ipaddress.ip_network(value.strip(), strict=False))
+            except ValueError:
+                continue
+    return out
+
+
+def _node_subnets(annotations: Any) -> list[_Net]:
+    """The default network's pod subnets OVN-Kubernetes annotated a node with; none when the annotation does not read
+    whole (a key given twice included: it is refused, never one copy taken)."""
+    raw = annotations.get(NODE_SUBNETS) if isinstance(annotations, dict) else None
+    if not isinstance(raw, str):
+        return []
+    try:
+        parsed = loads_bounded(raw, object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        return []
+    found = parsed.get("default") if isinstance(parsed, dict) else None
+    return _networks(found if isinstance(found, list) else [found])
+
+
+def _nodes(nodes: Iterable[Any]) -> _NodeFacts:
+    """Node name -> (its pod CIDRs, its addresses), from Nodes the input holds; None for a name given twice, which is
+    two answers to one question."""
+    out: _NodeFacts = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        name = _get(node, "metadata", "name")
+        if not isinstance(name, str) or not name:
+            continue
+        if name in out:
+            out[name] = None
+            continue
+        nets = _networks([_get(node, "spec", "podCIDR"), *_list(_get(node, "spec", "podCIDRs"))])
+        if not nets:
+            nets = _node_subnets(_get(node, "metadata", "annotations"))
+        addresses = {
+            _address(a["address"])
+            for a in _list(_get(node, "status", "addresses"))
+            if isinstance(a, dict) and _str(a.get("address")) and _ip(a["address"]) is not None
+        }
+        out[name] = (nets, addresses)
+    return out
+
+
+def _status_writers(log: Log | None) -> dict[tuple[str, str], set[str]]:
+    """(namespace, pod) -> who wrote its `pods/status`, from the whole log: a status forged before the input was
+    collected is the status the input holds. A refused write changed nothing."""
+    out: dict[tuple[str, str], set[str]] = {}
+    for e in log.events if log is not None else ():
+        if e.group or e.resource != "pods" or e.sub != "status" or e.verb not in {"update", "patch"} or e.refused:
+            continue
+        who = e.user if e.authenticated in {"", e.user} else f"{e.authenticated} (as {e.user})"
+        out.setdefault((e.ns, e.name), set()).add(who)
+    return out
+
+
+def _ips(status: dict[str, Any], one: str, many: str) -> tuple[list[str], str]:
+    """(the addresses `status.<many>` lists, else `status.<one>` alone; why the two disagree, "" when they do not).
+    The kubelet writes ``one`` as the first of ``many``."""
+    listed = [_address(x["ip"]) for x in _list(status.get(many)) if isinstance(x, dict) and _str(x.get("ip"))]
+    first = status.get(one)
+    if not isinstance(first, str) or not first.strip():
+        return listed, ""
+    if listed and _address(first) != listed[0]:
+        return listed, f"status.{one} {first} is not the first of status.{many}, as the kubelet writes them"
+    return listed or [_address(first)], ""
+
+
+def _same_family(ip: str, among: Iterable[Any]) -> list[Any]:
+    found = _ip(ip)
+    if found is None:
+        return []
+    return [n for n in among if n.version == found.version]
+
+
+def _doubt(
+    pod: dict[str, Any],
+    status: dict[str, Any],
+    nodes: _NodeFacts,
+    endpoints: dict[tuple[str, str], set[str]],
+    writers: dict[tuple[str, str], set[str]],
+) -> tuple[str, bool]:
+    """(why the pod's exported addresses are not taken as its own -- "" when nothing contradicts them, whether
+    anything corroborated its pod IPs) (G542). Its status is written through `pods/status`, so whoever may patch that
+    may write the address a stolen token is used from into the export."""
+    ns, name = _ns(pod), _name(pod)
+    node = _text(_get(pod, "spec", "nodeName"))
+    kubelet = f"system:node:{node}" if node else ""
+    others = sorted(writers.get((ns, name), set()) - {kubelet})
+    if others:
+        more = " and others" if len(others) > 3 else ""
+        return (
+            f"its status was written through pods/status by {', '.join(others[:3])}{more}, not by its node's "
+            "kubelet, so the addresses in it may be anybody's",
+            False,
+        )
+    pod_ips, why = _ips(status, "podIP", "podIPs")
+    if why:
+        return why, False
+    host_ips, why = _ips(status, "hostIP", "hostIPs")
+    if why:
+        return why, False
+    host_network = _get(pod, "spec", "hostNetwork") is True
+    checked = False
+    facts = nodes.get(node, ()) if node else ()
+    if facts is None:
+        return f"the input holds two Nodes named {node}, so its addresses cannot be checked against one", False
+    if facts:
+        nets, node_ips = facts
+        if node_ips:
+            checked = host_network and bool(pod_ips)
+            for ip in host_ips:
+                if ip not in node_ips:
+                    return f"its host IP {ip} is not one of node {node}'s status.addresses", False
+            for ip in pod_ips if host_network else ():
+                if ip not in node_ips:
+                    return f"it runs with hostNetwork and its pod IP {ip} is not one of node {node}'s addresses", False
+        for ip in () if host_network else pod_ips:
+            same = _same_family(ip, nets)
+            if same:
+                checked = True
+                address = _ip(ip)
+                if not any(address in n for n in same):
+                    cidrs = ", ".join(str(n) for n in same[:3])
+                    return f"its pod IP {ip} is outside node {node}'s pod CIDR ({cidrs})", False
+    if host_network:
+        for ip in pod_ips:
+            if host_ips and ip not in host_ips:
+                return f"it runs with hostNetwork and its pod IP {ip} is not its host IP", False
+        return "", checked
+    seen = {_address(a) for a in endpoints.get((ns, name), set())}
+    for ip in pod_ips:
+        same = sorted(a for a in seen if _same_family(ip, [_ip(a)] if _ip(a) is not None else []))
+        if same:
+            checked = True
+            if ip not in seen:
+                return (
+                    f"Hubble saw pod {name} use {', '.join(same[:3])}, never its exported pod IP {ip} (or saw an "
+                    "earlier pod of the name)",
+                    False,
+                )
+    return "", checked
+
+
+def _pod_addresses(
+    w: _Workloads,
+    nodes: Iterable[Any] = (),
+    endpoints: dict[tuple[str, str], set[str]] | None = None,
+    log: Log | None = None,
+) -> dict[tuple[str, str], _Placed]:
+    """(namespace, pod) -> its UID, the addresses that are the pod or its node, and whether the rest of the input
+    contradicts or corroborates them (G542), from Pods the input holds with a status: a cluster export's, never a
+    manifest from git."""
+    out: dict[tuple[str, str], _Placed] = {}
+    known_nodes = _nodes(nodes)
+    writers = _status_writers(log)
     for _, site in w.sites:
         pod = site.obj
         if pod.get("kind") != "Pod":
@@ -1133,7 +1340,8 @@ def _pod_addresses(w: _Workloads) -> dict[tuple[str, str], tuple[str, set[str]]]
             found |= {x.get("ip") for x in _list(status.get(many)) if isinstance(x, dict)}
         addresses = {_address(a) for a in found if isinstance(a, str) and a.strip()}
         if addresses:
-            out[(_ns(pod), _name(pod))] = (_text(_get(pod, "metadata", "uid")), addresses)
+            doubt, checked = _doubt(pod, status, known_nodes, endpoints or {}, writers)
+            out[(_ns(pod), _name(pod))] = _Placed(_text(_get(pod, "metadata", "uid")), addresses, doubt, checked)
     return out
 
 
@@ -1148,8 +1356,11 @@ class _Uncompared:
 
 
 def _token_away(
-    log: Log, w: _Workloads
-) -> tuple[list[tuple[Event, str, str]], int, int, dict[tuple[str, str], _Uncompared]]:
+    log: Log,
+    w: _Workloads,
+    nodes: Iterable[Any] = (),
+    endpoints: dict[tuple[str, str], set[str]] | None = None,
+) -> tuple[list[tuple[Event, str, str]], int, int, dict[tuple[str, str], _Uncompared], list[tuple[str, str]]]:
     """Requests made with a pod's bound token from an address that is neither the pod's nor its node's (G487):
     (event, namespace, pod) for each, how many requests were compared, how many named an earlier pod of the name.
 
@@ -1160,11 +1371,17 @@ def _token_away(
 
     The fourth answer is each pod whose token was used and that the input holds no status for (G509): one compared
     pod used to vouch for every other, and a log read without exported Pods compared nothing and said so only in a
-    note, while the verdict stayed contained (Fable lead round 4, FP-2)."""
-    known = _pod_addresses(w)
+    note, while the verdict stayed contained (Fable lead round 4, FP-2).
+
+    A pod whose exported addresses the rest of the input contradicts is not compared either (G542): its status is
+    written through `pods/status`, and a forged one would make a stolen token's address the pod's own. The fifth
+    answer is each compared pod nothing but its own status placed (no Node, no Hubble flow)."""
+    known = _pod_addresses(w, nodes, endpoints, log)
     uncompared: dict[tuple[str, str], _Uncompared] = {}
-    #: Every address the input places, any pod's or node's. A load balancer or NAT cannot produce one of them.
-    placed = {a for _, addresses in known.values() for a in addresses}
+    unchecked: set[tuple[str, str]] = set()
+    #: Every address the input places, any pod's or node's. A load balancer or NAT cannot produce one of them; an
+    #: address the input contradicts places nothing.
+    placed = {a for p in known.values() if not p.doubt for a in p.addresses}
     candidates: list[tuple[Event, str, str, bool]] = []
     other_uid = 0
 
@@ -1185,7 +1402,8 @@ def _token_away(
         if (ns, pod) not in known:
             unplaced(ns, pod, e.source, _Uncompared.why)
             continue
-        uid, addresses = known[(ns, pod)]
+        found = known[(ns, pod)]
+        uid, addresses = found.uid, found.addresses
         if uid and token_uid and uid != token_uid:
             other_uid += 1
             # An earlier pod of the name, whose addresses the input does not hold: not compared (rt18 M1).
@@ -1196,6 +1414,11 @@ def _token_away(
                 "the token is an earlier pod's of that name (another UID), whose address the input does not hold",
             )
             continue
+        if found.doubt:
+            unplaced(ns, pod, e.source, f"what the input says about its address does not agree: {found.doubt}")
+            continue
+        if not found.checked:
+            unchecked.add((ns, pod))
         candidates.append((e, ns, pod, e.source in addresses))
     # A request by anybody from an address the input places -- a pod's, the thief's own pod's (rt4 F1), a kubelet's
     # from its node -- shows that the log sees where requests come from.
@@ -1209,15 +1432,27 @@ def _token_away(
             seen = uncompared.setdefault((ns, pod), _Uncompared(why=hidden))
             seen.requests += 1
             seen.sources.add(e.source)
-        return [], 0, other_uid, uncompared
+        return [], 0, other_uid, uncompared, []
     away = [(e, ns, pod) for e, ns, pod, home in candidates if not home]
-    return away, len(candidates), other_uid, uncompared
+    return away, len(candidates), other_uid, uncompared, sorted(unchecked)
 
 
 def _token_use(
-    compared: int, other_uid: int, w: _Workloads, uncompared: dict[tuple[str, str], _Uncompared] | None = None
+    compared: int,
+    other_uid: int,
+    w: _Workloads,
+    uncompared: dict[tuple[str, str], _Uncompared] | None = None,
+    unchecked: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {"compared": compared, "earlierPod": other_uid}
+    shown = [f"{ns}/{pod}" for ns, pod in unchecked or []]
+    out["addressesUnchecked"] = shown[:MAX_LISTED]
+    out["addressesUncheckedWithheld"] = max(0, len(shown) - MAX_LISTED)
+    if shown:
+        out["addressesNote"] = (
+            "these pods' addresses come from their own status alone: no exported Node or Hubble flow agreed with "
+            "them, and a status written through pods/status can carry any address (export the Nodes, G542)"
+        )
     listed = [
         {
             "pod": f"{ns}/{pod}",
@@ -1292,7 +1527,14 @@ def _pod_admitted(e: Event, w: _Workloads) -> tuple[list[str], str]:
 
 
 def judge(
-    log: Log, sites: list[tuple[str, _Site]], inv: Inventory, tokenless: set[str], *, input_digest: str
+    log: Log,
+    sites: list[tuple[str, _Site]],
+    inv: Inventory,
+    tokenless: set[str],
+    *,
+    input_digest: str,
+    nodes: Iterable[Any] = (),
+    endpoints: dict[tuple[str, str], set[str]] | None = None,
 ) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
     """(workload -> objective -> edges the log adds, the report's `runtime` section). ``tokenless``: the workloads the
     static reading says hold no token."""
@@ -1318,7 +1560,8 @@ def judge(
         for oid in oids:
             edges.setdefault(ref, {}).setdefault(oid, []).append(e)
 
-    away, compared, other_uid, uncompared = _token_away(log, w)
+    nodes = list(nodes)
+    away, compared, other_uid, uncompared, unchecked = _token_away(log, w, nodes, endpoints)
     for e, ns, pod in away:
         for ref in w.of_pod(ns, pod):
             dst = f"running:its token was used from {e.source}, which is neither pod {pod}'s address nor its node's"
@@ -1442,6 +1685,7 @@ def judge(
     return edges, {
         "events": log.total,
         "unread": log.unread,
+        "duplicated": log.duplicated,
         "from": shown(log.first),
         "to": shown(log.last),
         "collectedAt": shown(log.since),
@@ -1461,7 +1705,7 @@ def judge(
         "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
-        "tokenUse": _token_use(compared, other_uid, w, uncompared),
+        "tokenUse": _token_use(compared, other_uid, w, uncompared, unchecked),
         "reasons": log.reasons,
         "policy": (
             {"given": True, "unwritten": len(log.blind)}

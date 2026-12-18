@@ -42,7 +42,7 @@ from kube_noob import limits
 from kube_noob.containment import enums
 from kube_noob.containment import syscalls as syscall_module
 from kube_noob.containment.processes import Exec, Ledger, exec_of
-from kube_noob.sanitize import loads_bounded
+from kube_noob.sanitize import DuplicateKey, loads_bounded, unique_keys
 
 #: A namespace or pod name as Kubernetes writes one. Falco writes `<NA>` or an empty string for a field it could not
 #: resolve (falco.org troubleshooting, missing fields): such an alert names no pod, never a pod called `<NA>`.
@@ -964,6 +964,8 @@ class SensorLog:
     canaries: list[Canary] = field(default_factory=list)
     other_sources: int = 0
     unread: int = 0
+    #: Lines refused because an object in them gives one key twice (G542): counted in ``unread`` too.
+    duplicated: int = 0
     lines: int = 0
     digest: str = ""
     #: The files given that held no record at all, by name (rt37 M2): an empty file is not a quiet sensor.
@@ -988,6 +990,9 @@ class SensorLog:
     host_namespaces: dict[tuple[str, str, str, tuple[str, ...]], HostNamespace] = field(default_factory=dict)
     #: The node each loss record names, "" for one that names none (G530): `lost`, by where.
     lost_nodes: set[str] = field(default_factory=set)
+    #: (namespace, pod) -> the addresses Hubble saw it use, at either end of a flow (G542): what a pod's exported
+    #: `status.podIP` is held against, since anybody who may patch `pods/status` may write another there.
+    endpoints: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     #: The syscalls each container was recorded making (G530): read by `containment.harden`, and by nothing that
     #: decides a verdict.
     syscalls: syscall_module.Recorded = field(default_factory=syscall_module.Recorded)
@@ -1005,6 +1010,11 @@ class SensorLog:
             out.append(
                 f"{self.unread} line(s) of the sensor file could not be read as Falco, Tetragon, Hubble, GKE or OVN "
                 "records"
+            )
+        if self.duplicated:
+            out.append(
+                f"{self.duplicated} of them give one key twice in an object: json.loads keeps the last copy and "
+                "another reader the first, so neither is taken"
             )
         if self.unjudged:
             n = sum(self.unjudged.values())
@@ -1736,6 +1746,28 @@ def _hubble(body: dict[str, Any]) -> Flow | _Lost | _Unjudged | bool | None:
     )
 
 
+#: How many addresses Hubble is remembered to have seen one pod use (G542): a pod has one per address family, so
+#: more is earlier pods of the name, and the cap bounds what a flood of records can make this hold.
+MAX_ENDPOINT_ADDRESSES = 16
+
+
+def _endpoints(body: dict[str, Any], into: dict[tuple[str, str], set[str]]) -> None:
+    """The pod and address at each end of a Hubble flow that names both, kept in ``into``."""
+    flow = body.get("flow")
+    ip = flow.get("IP") if isinstance(flow, dict) else None
+    if not isinstance(flow, dict) or not isinstance(ip, dict):
+        return
+    for end in ("source", "destination"):
+        who, address = flow.get(end), ip.get(end)
+        if not isinstance(who, dict) or not isinstance(address, str) or not address.strip():
+            continue
+        ns, pod = _k8s(who.get("namespace")), _k8s(who.get("pod_name"))
+        if ns and pod:
+            seen = into.setdefault((ns, pod), set())
+            if len(seen) < MAX_ENDPOINT_ADDRESSES:
+                seen.add(address.strip())
+
+
 def _proto(l4: Any) -> str:
     for proto in ("TCP", "UDP", "SCTP"):
         if isinstance(l4, dict) and isinstance(l4.get(proto), dict):
@@ -1881,12 +1913,18 @@ def read(lines: Iterable[str]) -> SensorLog:
             continue  # blank lines are not hashed, so a trailing newline does not change the digest
         digest.update(text.encode("utf-8", "replace") + b"\n")
         log.lines += 1
+        twice = False
         try:
-            body = loads_bounded(text)
+            # A key given twice is refused (G542): json.loads keeps the last copy, another reader the first.
+            body = loads_bounded(text, object_pairs_hook=unique_keys)
+        except DuplicateKey:
+            body, twice = None, True
+            log.duplicated += 1
         except (ValueError, RecursionError):
             body = None
         found: Alert | Canary | Flow | _Lost | _Stop | _Beat | _Other | _Quiet | _Unjudged | Exec | bool | None = False
-        if body is None:
+        if body is None and not twice:
+            # Text that is not JSON may be an OVN ACL line; JSON refused for a repeated key is never one.
             found = _ovn(text)
         elif isinstance(body, dict) and isinstance(body.get("message"), str) and "acl_log(" in body["message"]:
             message: str = body["message"]
@@ -1916,6 +1954,7 @@ def read(lines: Iterable[str]) -> SensorLog:
                 found = _hubble(body)
                 if found is not False:
                     log.seen.setdefault("hubble", set()).add(_text(body.get("node_name")))
+                    _endpoints(body, log.endpoints)
             if found is False:
                 found = _gke(body)
                 if found is not False:
@@ -2360,6 +2399,7 @@ def section(log: SensorLog, unmatched: list[str], out_of_scope: int = 0) -> dict
         ][:MAX_LISTED],
         "notedRulesWithheld": max(0, len(log.noted_rules) - MAX_LISTED),
         "unread": log.unread,
+        "duplicated": log.duplicated,
         # G536: records carrying a value no table in containment.enums decides, by source, field and value.
         "unjudged": [
             {"source": src, "field": fld, "value": val, "count": n}
