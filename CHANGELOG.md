@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The four release channels could not be finished by the owner without an agent first, and nothing checked what they read (G539).** The Action put Python 3.12 and kube-noob's venv on the calling job's `PATH`, had no `v0` tag for a Marketplace listing to point at, no HTML report and no SARIF upload; the chart had no Artifact Hub changes or images; the krew-index manifest had to be assembled by hand; and the directory checklist quoted file sizes from November. The Action now leaves the caller's Python alone, takes `html` and `upload-sarif` (off by default), and the release moves `v0` to each 0.x release; `scripts/artifacthub_chart.py`, `scripts/krew_index_pr.py` and `scripts/directory_submission.py` generate what Artifact Hub, krew-index and the Claude directory read, each with `--check`; and the release ledger checks that `v0` is the release, that the published krew archive has the manifest's digest and, once the repository is registered, that the Artifact Hub metadata is pushed. The listings themselves are the owner's steps, in `docs/operations.md`.
 - **Three runtime controls scored 0 or 1 had nothing kube-noob could write for them (G540).** A pod writing a static
   pod manifest, a systemd unit, a cron entry or an SSH key onto its node was watched by no tripwire; nothing guarded
   the Falco and Tetragon DaemonSets, their rules or OpenShift's audit configuration against the change that blinds the

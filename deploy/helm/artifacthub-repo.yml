@@ -1,0 +1,12 @@
+# Artifact Hub repository metadata for the kube-noob chart at oci://ghcr.io/kube-noob/charts/kube-noob.
+#
+# Artifact Hub reads this file, for an OCI repository, from the same OCI repository as the chart under the tag
+# `artifacthub.io`; it is not read from this git repository. docs/operations.md ("Artifact Hub") has the owner's
+# steps: register the repository, put the ID Artifact Hub shows on the line below, push this file with oras.
+#
+# Until repositoryID is set, nothing is owed: scripts/release_deliverables.py checks for the pushed artifact only
+# from the first release whose tree has an ID here. No contact address is committed (PRIVACY.md): an ownership
+# claim needs an `owners` entry with the address you sign in to Artifact Hub with, so add it to the copy you push,
+# not to this file.
+#
+# repositoryID: 00000000-0000-0000-0000-000000000000

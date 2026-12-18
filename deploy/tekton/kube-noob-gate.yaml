@@ -148,7 +148,8 @@ spec:
         # Inputs, through the environment (the wrappers never splice a user value into this text):
         #   KN_PATHS KN_CHART KN_VALUES KN_NAMESPACE KN_CONTAINERFILES KN_SCANNER_REPORTS KN_VEX KN_KEV
         #   KN_TRUST_REPORT_VEX KN_SARIF_REPORTS KN_PLATFORM KN_VERSION KN_EXCEPTIONS KN_FAIL_ON KN_ANNOTATIONS
-        # Files it writes: KN_SARIF KN_SUMMARY KN_REPORT (the JSON report) KN_CODEQUALITY (GitLab), scratch in KN_WORK.
+        # Files it writes: KN_SARIF KN_SUMMARY KN_REPORT (the JSON report) KN_CODEQUALITY (GitLab), KN_HTML (the
+        # GitHub Action's html input), scratch in KN_WORK.
         # Status, to every sink that is set, the same words in each:
         #   GITHUB_OUTPUT        result= exit-code= evidence= because= audit=
         #   GITHUB_STEP_SUMMARY  the headline, then the gate's own summary
@@ -185,6 +186,7 @@ spec:
         if [ -n "$KN_ANNOTATIONS" ] && [ "$KN_ANNOTATIONS" != "false" ]; then set -- "$@" --github-annotations; fi
         set -- "$@" --sarif "$KN_SARIF" --summary "$KN_SUMMARY"
         if [ -n "$KN_CODEQUALITY" ]; then set -- "$@" --codequality "$KN_CODEQUALITY"; fi
+        if [ -n "$KN_HTML" ]; then set -- "$@" --html "$KN_HTML"; fi
         raw="$KN_WORK/kube-noob-gate.out"
         status="$KN_WORK/kube-noob-gate-status"
         # From here nothing may abort before the status is written: a step that dies between the gate and its outputs
@@ -208,6 +210,7 @@ spec:
           # read, summarised or uploaded as this run's.
           rm -f "$raw" "$KN_REPORT" "$KN_SUMMARY" "$KN_SARIF"
           if [ -n "$KN_CODEQUALITY" ]; then rm -f "$KN_CODEQUALITY"; fi
+          if [ -n "$KN_HTML" ]; then rm -f "$KN_HTML"; fi
           kube-noob gate "$@" --format json > "$raw" || rc=$?
           # Workflow commands and the JSON report both come out on stdout, so the stream is captured once and split: the
           # `::` lines are echoed to the log, where Actions turns them into annotations, and the rest is the report.

@@ -50,6 +50,10 @@ def _load() -> ModuleType:
 
 mod = _load()
 VERSION: str = mod.tree_version(ROOT)
+sys.path.insert(0, str(ROOT / "scripts"))
+import krew_manifest  # noqa: E402
+
+KREW_ARCHIVE: bytes = krew_manifest.archive(VERSION)
 
 
 @pytest.fixture(scope="module")
@@ -119,6 +123,15 @@ def _world(plan: Any, version: str = VERSION) -> dict[str, Any]:
             200, f"<ul>{lessons}</ul><footer><p>Built from kube-noob {version}. Every example</p></footer>"
         ),
     }
+    if plan.action_tag:
+        world[f"{API}/commits/{plan.action_tag}"] = _resp(200, SHA)
+        world[f"{API}/commits/v{version}"] = _resp(200, SHA)
+    if plan.krew_uri:
+        world[plan.krew_uri] = _resp(200, KREW_ARCHIVE)
+    if plan.artifacthub:
+        world[f"https://ghcr.io/v2/{plan.artifacthub}/manifests/artifacthub.io"] = _resp(
+            200, {"schemaVersion": 2}, {"Docker-Content-Digest": "sha256:a"}
+        )
     for tag in plan.image_tags:
         world[f"https://ghcr.io/v2/kube-noob/kube-noob/manifests/{tag}"] = _resp(
             200, {"schemaVersion": 2}, {"Docker-Content-Digest": "sha256:i"}
@@ -925,3 +938,73 @@ def test_the_maintainers_page_says_when_a_release_is_shipped() -> None:
     assert re.search(r"shipped when\s+`scripts/release_deliverables\.py`\s+exits 0", text), (
         "MAINTENANCE.md must state the definition: a release is shipped when the ledger exits 0"
     )
+
+
+# ----- the release channels (G539): the Marketplace's v0 tag, the krew archive, the Artifact Hub metadata -----
+
+
+def test_the_channel_rows_are_derived_from_the_files_that_promise_them(plan: Any) -> None:
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert re.search(r"^\s*MAJOR_TAG: v0\s*$", release, re.M) and plan.action_tag == "v0"
+    manifest = yaml.safe_load((ROOT / "krew/noob.yaml").read_text(encoding="utf-8"))
+    platform = manifest["spec"]["platforms"][0]
+    assert (plan.krew_uri, plan.krew_sha256) == (platform["uri"], platform["sha256"])
+    meta = yaml.safe_load((ROOT / "deploy/helm/artifacthub-repo.yml").read_text(encoding="utf-8")) or {}
+    assert bool(plan.artifacthub) == bool(meta.get("repositoryID")), (
+        "the metadata is owed only once the owner has registered the repository and committed its ID"
+    )
+
+
+def test_every_channel_row_is_delivered_in_a_world_where_the_release_got_everywhere(plan: Any) -> None:
+    rows = _rows(plan, _world(plan))
+    assert rows["action:v0"].state == mod.DELIVERED, rows["action:v0"]
+    assert rows["krew:archive"].state == mod.DELIVERED, rows["krew:archive"]
+
+
+def test_a_v0_tag_on_another_commit_is_missing_and_says_where_it_points(plan: Any) -> None:
+    world = _world(plan)
+    world[f"{API}/commits/v0"] = _resp(200, "9" * 40)
+    row = _rows(plan, world)["action:v0"]
+    assert row.state == mod.MISSING and "9999999999" in row.seen
+    world[f"{API}/commits/v0"] = _resp(422, {"message": "No commit found for SHA: v0"})
+    assert _rows(plan, world)["action:v0"].state == mod.MISSING
+    world[f"{API}/commits/v0"] = mod.FetchError("timed out")
+    assert _rows(plan, world)["action:v0"].state == mod.NOT_KNOWN
+
+
+def test_a_krew_archive_that_is_not_the_one_the_manifest_names_is_missing(plan: Any) -> None:
+    world = _world(plan)
+    world[plan.krew_uri] = _resp(200, b"another archive")
+    row = _rows(plan, world)["krew:archive"]
+    assert row.state == mod.MISSING and "sha256" in row.seen
+    world[plan.krew_uri] = _resp(404)
+    assert _rows(plan, world)["krew:archive"].state == mod.MISSING
+    world[plan.krew_uri] = _resp(503)
+    assert _rows(plan, world)["krew:archive"].state == mod.NOT_KNOWN
+
+
+def test_a_registered_artifact_hub_repository_owes_its_metadata_artifact(tmp_path: Path, plan: Any) -> None:
+    tree = _tree(tmp_path)
+    (tree / "deploy/helm/artifacthub-repo.yml").write_text(
+        "repositoryID: 3b5a7c1e-0000-4000-8000-000000000000\n", encoding="utf-8"
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mod, "lessons", lambda _tree: plan.lessons)
+        registered = mod.derive(tree, VERSION)
+    assert registered.artifacthub == "kube-noob/charts/kube-noob"
+    world = _world(registered)
+    assert _rows(registered, world)["artifacthub:metadata"].state == mod.DELIVERED
+    world["https://ghcr.io/v2/kube-noob/charts/kube-noob/manifests/artifacthub.io"] = _resp(404)
+    assert _rows(registered, world)["artifacthub:metadata"].state == mod.MISSING
+
+
+def test_a_tag_from_before_a_channel_existed_owes_nothing_for_it(tmp_path: Path, plan: Any) -> None:
+    tree = _tree(tmp_path)
+    release = tree / ".github/workflows/release.yml"
+    release.write_text(re.sub(r"(?m)^\s*MAJOR_TAG: v0\s*\n", "", release.read_text(encoding="utf-8")), "utf-8")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mod, "lessons", lambda _tree: plan.lessons)
+        old = mod.derive(tree, VERSION)
+    assert (old.action_tag, old.krew_uri, old.artifacthub) == ("", "", "")
+    rows = _rows(old, _world(old))
+    assert not any(r.startswith(("action:", "krew:", "artifacthub:")) for r in rows)

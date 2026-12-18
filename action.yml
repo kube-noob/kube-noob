@@ -72,7 +72,7 @@ inputs:
     required: false
     default: high
   sarif:
-    description: Where to write the SARIF file (upload it with github/codeql-action/upload-sarif).
+    description: Where to write the SARIF file (upload-sarif "true" sends it to code scanning).
     required: false
     default: kube-noob.sarif
   annotations:
@@ -82,6 +82,22 @@ inputs:
       says how many are not shown; the SARIF file and the job summary carry all of them.
     required: false
     default: "true"
+  html:
+    description: >-
+      Where to write the gate's self-contained HTML report (one file, nothing the browser fetches), uploaded as a
+      workflow artifact named by html-artifact. Empty (the default) writes and uploads none.
+    required: false
+    default: ""
+  html-artifact:
+    description: The name of the workflow artifact the HTML report is uploaded as.
+    required: false
+    default: kube-noob-report
+  upload-sarif:
+    description: >-
+      "true" uploads the SARIF file to GitHub code scanning with github/codeql-action/upload-sarif, whatever the
+      gate decided. Off by default: it needs `security-events: write` on the calling job, which the caller grants.
+    required: false
+    default: "false"
 outputs:
   result:
     description: >-
@@ -115,19 +131,26 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+    # The caller's Python is left alone: setup-python with update-environment false puts nothing on the job's PATH,
+    # and kube-noob runs from a venv in RUNNER_TEMP that only the gate step below puts on its own PATH. A job that
+    # set up another Python before this action still has that Python, and none of kube-noob's packages, after it.
+    - id: python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
-    - name: Install kube-noob from this action's source (dependencies pinned by hash)
+        update-environment: false
+    - name: Install kube-noob from this action's source into a private venv (dependencies pinned by hash)
       shell: bash
+      env:
+        KN_PYTHON: ${{ steps.python.outputs.python-path }}
+        KN_VENV: ${{ runner.temp }}/kube-noob-venv
       run: |
         set -euo pipefail
-        python -m venv "$RUNNER_TEMP/kube-noob-venv"
-        pip="$RUNNER_TEMP/kube-noob-venv/bin/pip"
+        "$KN_PYTHON" -m venv "$KN_VENV"
+        pip="$KN_VENV/bin/pip"
         "$pip" install --disable-pip-version-check --quiet --require-hashes --only-binary=:all: \
           -r "$GITHUB_ACTION_PATH/requirements.lock" -r "$GITHUB_ACTION_PATH/requirements-build.lock"
         "$pip" install --disable-pip-version-check --quiet --no-deps --no-build-isolation "$GITHUB_ACTION_PATH"
-        echo "$RUNNER_TEMP/kube-noob-venv/bin" >> "$GITHUB_PATH"
     - if: inputs.chart != ''
       uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
     - id: gate
@@ -150,10 +173,24 @@ runs:
         KN_FAIL_ON: ${{ inputs.fail-on }}
         KN_SARIF: ${{ inputs.sarif }}
         KN_ANNOTATIONS: ${{ inputs.annotations }}
+        KN_HTML: ${{ inputs.html }}
+        KN_VENV: ${{ runner.temp }}/kube-noob-venv
         KN_WORK: ${{ runner.temp }}
         KN_SUMMARY: ${{ runner.temp }}/kube-noob-summary.md
         KN_REPORT: ${{ runner.temp }}/kube-noob-gate.json
       # One script for the action, the Tekton Task and the GitLab template; it writes result, exit-code, evidence,
       # because and audit to GITHUB_OUTPUT for every exit code, and the headline plus the gate's summary to the step
       # summary (G291).
-      run: sh "$GITHUB_ACTION_PATH/scripts/ci/gate.sh"
+      run: PATH="$KN_VENV/bin:$PATH" sh "$GITHUB_ACTION_PATH/scripts/ci/gate.sh"
+    # always(): a gate that failed is the run whose report a reviewer needs to open.
+    - if: always() && inputs.html != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.html-artifact }}
+        path: ${{ inputs.html }}
+        if-no-files-found: warn
+    - if: always() && inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ inputs.sarif }}
+        category: kube-noob

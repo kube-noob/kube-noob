@@ -841,17 +841,29 @@ kube-noob gate --chart deploy/helm/shop --values deploy/helm/shop/values-prod.ya
   --summary kube-noob-summary.md
 ```
 
-GitHub Actions (add `github/codeql-action/upload-sarif` after it to see findings in code scanning):
+GitHub Actions. `@v0` follows the latest 0.x release (the release workflow moves it); pin a release tag such as
+`@v0.14.0`, or its commit, when a new release must not change your gate unannounced:
 
 ```yaml
-- uses: kube-noob/kube-noob@<tag>
-  with:
-    chart: deploy/helm/shop
-    values: deploy/helm/shop/values-prod.yaml
-    containerfiles: Containerfile
-    platform: openshift
-    version: "4.20"
+permissions:
+  contents: read
+  security-events: write   # only for upload-sarif
+steps:
+  - uses: actions/checkout@v4
+  - uses: kube-noob/kube-noob@v0
+    with:
+      chart: deploy/helm/shop
+      values: deploy/helm/shop/values-prod.yaml
+      containerfiles: Containerfile
+      platform: openshift
+      version: "4.20"
+      html: kube-noob-report.html   # uploaded as the artifact `kube-noob-report` (html-artifact renames it)
+      upload-sarif: "true"          # off by default: sends the SARIF to code scanning, whatever the gate decided
 ```
+
+The action installs kube-noob into a private venv under the runner's temp folder and puts nothing on your job's
+`PATH`: a Python your job set up before it is still the Python after it, without kube-noob's packages (G539). The
+HTML report and the SARIF upload run even when the gate fails, because that is the run a reviewer opens.
 
 The action also prints the findings as annotations, so they appear on the pull request instead of only in the log
 (`--github-annotations` does the same from the CLI; `annotations: "false"` turns it off). Findings at or above

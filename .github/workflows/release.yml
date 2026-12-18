@@ -442,6 +442,44 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --generate-notes --verify-tag
           fi
 
+  action-major-tag:
+    # The GitHub Marketplace listing tells users `uses: kube-noob/kube-noob@v0`, so v0 has to follow each release.
+    # This job moves refs/tags/v0, and nothing else, to the commit of the tag being released, after the release page
+    # exists. It refuses (and writes nothing) for a tag that is not v0.X.Y -- a pre-release, or a 1.0 that needs a
+    # decision about MAJOR_TAG first -- and for a tag whose commit is not this run's. Nothing waits on it: a refused
+    # move is a red job to look at, never a held-back release. scripts/release_deliverables.py checks v0 afterwards.
+    needs: github-release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # Not measured yet: this job is new. It makes three API calls.
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      MAJOR_TAG: v0
+    steps:
+      - name: Move the floating major tag to this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${GITHUB_REF_NAME}" | grep -Eqx "${MAJOR_TAG}\.[0-9]+\.[0-9]+" \
+            || [ "$(printf '%s' "${GITHUB_REF_NAME}" | wc -l)" -ne 0 ]; then
+            echo "::error title=${MAJOR_TAG}::${GITHUB_REF_NAME} is not a ${MAJOR_TAG}.X.Y release, so ${MAJOR_TAG} was not moved. A pre-release never moves it; a new major needs MAJOR_TAG changed in release.yml first."
+            exit 1
+          fi
+          commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}" --jq .sha)"
+          if [ "${commit}" != "${GITHUB_SHA}" ]; then
+            echo "::error title=${MAJOR_TAG}::${GITHUB_REF_NAME} is ${commit}, not this run's ${GITHUB_SHA}, so ${MAJOR_TAG} was not moved."
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${MAJOR_TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${MAJOR_TAG}" -f sha="${commit}" -F force=true
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${MAJOR_TAG}" -f sha="${commit}"
+          fi
+          echo "${MAJOR_TAG} -> ${GITHUB_REF_NAME} (${commit})"
+
   videos:
     # The release's demo videos: 4K masters and 1080p copies with captions, rendered from this tag and attached to the
     # release created above (videos.yml). Kept after the release so a render problem never holds back the release.
@@ -521,7 +559,9 @@ jobs:
     # Nothing needs this job, so it holds no publish back. It will be red at first on every release until the
     # Homebrew pull request lands, for the reason the homebrew job is: the formula on main still serves the
     # previous version. Re-run it after the merge and it checks again.
-    needs: [publish-pypi, image, chart-publish, publish-mcp-registry, homebrew, brew, github-release, videos, site, site-videos]
+    needs:
+      [publish-pypi, image, chart-publish, publish-mcp-registry, homebrew, brew, github-release, action-major-tag,
+       videos, site, site-videos]
     if: always() && github.event_name == 'push'
     runs-on: ubuntu-latest
     # Not measured yet: this job is new. The reads take under a minute; the budget is the eighteen minutes it may
