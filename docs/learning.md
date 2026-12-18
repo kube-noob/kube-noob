@@ -256,6 +256,15 @@ this repository's `tests/fixtures`, for instance `mechanism/deploy/complete` and
 are for the repository and for a page built from it: the installed package ships no `tests/`, so a walk never
 opens or prints them. Every entry is held to a directory that exists and whose walk reaches a verdict (G423).
 
+Every hop also carries a `short:` title of at most 24 characters ("No wildcard in a role" for
+`no-role-uses-a-wildcard`). It is what a drawing writes under the hop, where the full title does not fit and the id
+is not something a learner reads; a hop without one is refused by the videos rather than labelled with its id (G541).
+The [lessons video](../demos/video/stage/videos.json) (`lessons`) walks three of these lessons -- RBAC and
+ServiceAccounts, A packet meets a NetworkPolicy, and Autoscaling -- on the first two bundles each one names, the one
+that holds and the one that breaks, with every hop, count and exit code taken from `learn mechanism` when the video is
+built. "A node goes dark" is not among them: it borrows the request walk's bundles and is broken on both, so it has no
+bundle that holds to show.
+
 ### Watching the walk
 
 ```

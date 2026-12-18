@@ -24,6 +24,9 @@ Facts:
   walk.complete_exit, walk.broken_exit, walk.fragment_exit
                                                  `kube-noob learn mechanism` on the three inputs the walk video
                                                  shows (demos/video/facts.py WALKS)
+  lessons.count, lessons.<key>.hops, .holds, .unchecked, .broken, .rules, .holds_exit, .broken_exit
+                                                 `kube-noob learn mechanism` on the two bundles each lesson of the
+                                                 lessons video ships (demos/video/facts.py LESSON_WALKS)
   protocol.steps, protocol.score                 `kube-noob demo protocol` (the walkthrough's chapter 3)
   sidecar.version, sidecar.tools, sidecar.peak, sidecar.limit
                                                  the transcript scripts/demo_sidecar_kind.sh records on a kind cluster
@@ -65,6 +68,20 @@ WALKS = {
     "broken": "tests/fixtures/mechanism/broken",
     "fragment": "tests/fixtures/mechanism/complete/bundle.yaml",
 }
+#: The lessons video (G541): three more lessons, each walked on the two bundles it names under `examples:` in
+#: src/kube_noob/data/curriculum.yaml, the first that holds and the second that breaks. The walks are `<key>_holds`
+#: and `<key>_broken`, and the paths are the lesson's own, so none is typed here. "A node goes dark" is not one of
+#: them: it borrows the request walk's two bundles and is broken on both (tests/fixtures/mechanism/README.md), so it
+#: has no bundle that holds to show.
+LESSON_WALKS = {
+    "rbac": "mech-sec-rbac-and-serviceaccounts",
+    "netpol": "mech-net-network-policy",
+    "scaling": "mech-cp-autoscaling",
+}
+LESSON_RUNS = ("holds", "broken")
+#: The longest label the stage writes under a hop's dot: the hop's `short:` in the curriculum. A hop without one is
+#: refused, never labelled with its id slug.
+SHORT_MAX = 24
 #: A hop the walk stopped before. `learn mechanism` prints no mark for one -- it prints the sentence the scene
 #: shows under the path -- so this is the one state the video names itself, and it is never `holds`.
 NOT_WALKED = ("not-walked", "not walked")
@@ -111,6 +128,17 @@ RECORDING = re.compile(r"^@([a-z]+:[a-z]+)$")
 
 class FactError(ValueError):
     pass
+
+
+def _focus(steps: list[dict[str, Any]]) -> int:
+    """The hop a hops scene reads out on its card: the first BROKEN or unjudged one, else the first that does not
+    hold (a hop not checked). The card is the scene's story, so a broken walk reads out a broken hop even when a
+    hop nothing records comes before it."""
+    for states in (("fails", "cannot-judge"), ("not-observable", "not-walked")):
+        found = next((i for i, s in enumerate(steps) if s["state"] in states), None)
+        if found is not None:
+            return found
+    return 0
 
 
 def _num(x: float) -> int | float:
@@ -380,6 +408,7 @@ class Facts:
             "tool": self._audit,
             "scan": self._scan,
             "walk": self._walk,
+            "lessons": self._lessons,
             "contain": self._contain,
         }
         self._walks: dict[str, dict[str, Any]] = {}
@@ -515,13 +544,28 @@ class Facts:
         verdict += ["", f"$ echo $?  -> {self._values['scan.exit']}"]
         self._recordings["scan:verdict"] = verdict
 
-    def _walk_one(self, name: str) -> dict[str, Any]:
+    @staticmethod
+    def _labels(lesson: str) -> dict[str, str]:
+        """Each hop's label under its dot: its `short:` in the curriculum. A hop with none, or one too long to fit,
+        refuses to render; the id slug is never drawn in its place."""
+        from kube_noob.learn import mechanism as mech
+
+        out: dict[str, str] = {}
+        for s in mech.lessons()[lesson]["steps"]:
+            short = s.get("short")
+            if not isinstance(short, str) or not short.strip() or short == s["id"]:
+                raise FactError(f"{lesson}: hop {s['id']!r} has no short title (`short:` in curriculum.yaml)")
+            if len(short) > SHORT_MAX:
+                raise FactError(f"{lesson}: hop {s['id']!r} has a short title over {SHORT_MAX} characters: {short!r}")
+            out[str(s["id"])] = short
+        return out
+
+    def _walk_one(self, lesson: str, path: str) -> dict[str, Any]:
         """One run of `learn mechanism`, as the scene draws it: the command, every declared hop with the mark the
-        command printed for it, the reason, the finding, and the exit code the process returned."""
-        path = WALKS[name]
+        command printed for it, its short title, the reason, the finding, and the exit code the process returned."""
         if not (PRODUCT / path).exists():
             raise FactError(f"{PRODUCT / path} not found (KN_PRODUCT_ROOT={os.environ.get('KN_PRODUCT_ROOT', '')!r})")
-        args = ["learn", "mechanism", WALK_LESSON, "-f", path]
+        args = ["learn", "mechanism", lesson, "-f", path]
         runs = [
             subprocess.run(
                 [sys.executable, "-m", "kube_noob", *args, *extra],
@@ -568,6 +612,9 @@ class Facts:
             for s, mark in zip(walked["steps"], marks, strict=True)
         ]
         note = next((ln for ln in as_text.stdout.splitlines() if "were not walked" in ln), "")
+        labels = self._labels(lesson)
+        for s in steps:
+            s["label"] = labels[s["id"]]
         return {
             "command": f"kube-noob {' '.join(args)}",
             "title": str(walked["title"]),
@@ -592,7 +639,8 @@ class Facts:
 
         from kube_noob.learn import mechanism as mech
 
-        walks = {name: self._walk_one(name) for name in WALKS}
+        walks = {name: self._walk_one(WALK_LESSON, path) for name, path in WALKS.items()}
+        labels = self._labels(WALK_LESSON)
         done, broken, part = walks["complete"], walks["broken"], walks["fragment"]
         declared = mech.lessons()[WALK_LESSON]["steps"]
         states = [s["state"] for s in done["steps"]]
@@ -609,18 +657,17 @@ class Facts:
             # Every declared hop is drawn, and one the walk stopped before is drawn as exactly that.
             w["steps"] += [
                 {"id": str(d["id"]), "title": str(d["title"]), "state": NOT_WALKED[0], "mark": NOT_WALKED[1]}
-                | {"why": "", "finding": ""}
+                | {"why": "", "finding": "", "label": labels[str(d["id"])]}
                 for d in declared[len(w["steps"]) :]
             ]
             if [s["id"] for s in w["steps"]] != [str(d["id"]) for d in declared]:
                 raise FactError(f"`{w['command']}` walks hops the lesson does not declare, or in another order")
-            # The hop the scene reads out: the first one that is anything but `holds`.
-            w["focus"] = next(i for i, s in enumerate(w["steps"]) if s["state"] != "holds")
+            w["focus"] = _focus(w["steps"])
             del w["counts"], w["stoppedAt"]
         rule = re.search(r"\bKN-[A-Z]+\d+\b", fails[0]["finding"])
         if not rule:
             raise FactError(f"{WALKS['broken']}: the broken hop names no rule")
-        self._walks = walks
+        self._walks.update(walks)
         self._values.update(
             {
                 "walk.hops": len(declared),
@@ -639,6 +686,62 @@ class Facts:
         width = max(len(str(d.get("kind"))) for d in docs)
         self._recordings["walk:bundle"] = [f"# {WALKS['complete']}/"] + [
             f"{d.get('kind')!s:<{width}}  {d['metadata'].get('namespace')}/{d['metadata']['name']}" for d in docs
+        ]
+
+    def _lessons(self) -> None:
+        """The lessons video: each lesson of LESSON_WALKS walked on the two bundles it ships, through the command.
+        Nothing here is typed: the hops, marks, labels, counts, rules and exit codes are what `learn mechanism`
+        returned, and the bundles are the lesson's own `examples:`.
+
+        The group refuses to render rather than mislead. Each pair of scenes says the first bundle holds on every
+        hop a manifest can answer for and leaves the rest not checked, and that the second breaks hops with the
+        rules that say so and still reaches the end; if the command stops telling either, it raises.
+        """
+        from kube_noob.learn import mechanism as mech
+
+        lessons = mech.lessons()
+        walks: dict[str, dict[str, Any]] = {}
+        values: dict[str, Any] = {"lessons.count": len(LESSON_WALKS)}
+        for key, lid in LESSON_WALKS.items():
+            examples = mech.examples(lessons[lid])
+            if len(examples) < len(LESSON_RUNS):
+                raise FactError(f"{lid} no longer ships a bundle that holds and one that breaks (`examples:`)")
+            ok, bad = (self._walk_one(lid, f"tests/fixtures/{ex}") for ex in examples[: len(LESSON_RUNS)])
+            declared = [str(d["id"]) for d in lessons[lid]["steps"]]
+            states = [s["state"] for s in ok["steps"]]
+            holds, unchecked = states.count("holds"), states.count("not-observable")
+            if ok["exit"] != 0 or ok["stoppedAt"] or holds + unchecked != len(states) or not holds or not unchecked:
+                raise FactError(f"`{ok['command']}` no longer holds on every hop a manifest can answer for")
+            fails = [s for s in bad["steps"] if s["state"] == "fails" and s["finding"]]
+            if bad["exit"] != 1 or not fails or bad["stoppedAt"]:
+                raise FactError(f"`{bad['command']}`: no hop is BROKEN with the walk reaching the end")
+            for w in (ok, bad):
+                if [s["id"] for s in w["steps"]] != declared:
+                    raise FactError(f"`{w['command']}` walks hops the lesson does not declare, or in another order")
+                w["focus"] = _focus(w["steps"])
+                del w["counts"], w["stoppedAt"]
+            rules = sorted({r for s in fails for r in re.findall(r"\bKN-[A-Z]+\d+\b", s["finding"])})
+            if not rules:
+                raise FactError(f"`{bad['command']}`: the broken hops name no rule")
+            walks[f"{key}_{LESSON_RUNS[0]}"], walks[f"{key}_{LESSON_RUNS[1]}"] = ok, bad
+            values.update(
+                {
+                    f"lessons.{key}.hops": len(declared),
+                    f"lessons.{key}.holds": holds,
+                    f"lessons.{key}.unchecked": unchecked,
+                    f"lessons.{key}.broken": len(fails),
+                    f"lessons.{key}.rules": ", ".join(rules),
+                    f"lessons.{key}.holds_exit": ok["exit"],
+                    f"lessons.{key}.broken_exit": bad["exit"],
+                }
+            )
+        self._walks.update(walks)
+        self._values.update(values)
+        # The opening terminal: the bundles each lesson names, as the curriculum names them.
+        self._recordings["lessons:examples"] = ["# examples: in curriculum.yaml, under tests/fixtures/"] + [
+            line
+            for lid in LESSON_WALKS.values()
+            for line in (lid, *(f"  {ex}" for ex in mech.examples(lessons[lid])[: len(LESSON_RUNS)]))
         ]
 
     def _contain(self) -> None:
@@ -985,10 +1088,12 @@ class Facts:
         return json.loads(json.dumps(self._payoff))
 
     def walk(self, name: str) -> dict[str, Any]:
-        """One hops scene: `learn mechanism` on one of WALKS, every declared hop with its mark, and the exit code."""
-        self._ensure("walk")
-        if name not in self._walks:
-            raise FactError(f"unknown walk {name!r}; see WALKS in demos/video/facts.py")
+        """One hops scene: `learn mechanism` on one of WALKS or of the lessons video's walks (LESSON_WALKS), every
+        declared hop with its mark and short title, and the exit code."""
+        lesson_walks = {f"{k}_{r}" for k in LESSON_WALKS for r in LESSON_RUNS}
+        if name not in WALKS and name not in lesson_walks:
+            raise FactError(f"unknown walk {name!r}; see WALKS and LESSON_WALKS in demos/video/facts.py")
+        self._ensure("walk" if name in WALKS else "lessons")
         return json.loads(json.dumps(self._walks[name]))
 
     def contain(self, name: str) -> dict[str, Any]:
