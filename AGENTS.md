@@ -176,6 +176,11 @@ the skipped file stays in `unreadable` and the accepted record stays in `notAudi
 JSON and YAML and in the MCP result alike. A waiver is an answer about less evidence, never a cleaner answer about
 the same evidence.
 
+`posture contain` reads it the same way (G537): a path out it proved -- in the configuration, or an ordered attack
+sequence seen inside a pod -- is 1 even beside evidence that could not prove it lost nothing, because missing events
+cannot unsee the events that are there; the objectives only that evidence would have cleared stay undetermined and
+are listed. 5 is for a run that reached no verdict: missing, unprovable or contradictory evidence.
+
 A command whose own answer is a decision rather than a score reads the same rule the other way round: when it
 cannot decide whether to allow something, no verdict was reached, so that is a 5 and not a 1. That is the same
 sentence, not an exception to it.

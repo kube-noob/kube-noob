@@ -1126,7 +1126,10 @@ def _runtime_controls() -> list[Control]:
                 "created in any namespace, another pod entered), a cloud role taken",
                 "steps are joined only by the pod's UID, or its name and account, never by time alone; a step two "
                 "pods could have made is listed as unlinked",
-                "two or more kinds of step on one pod are one sequence, and its workload is undetermined",
+                "two or more kinds of step on one pod are one sequence, and its workload is undetermined; one in "
+                "time order with somebody seen inside the pod (an exec, attach or port-forward into it, a Falco alert "
+                "at Error or above in it, its token used from an address neither its own nor its node's) is proven, "
+                "and its workload is not contained, exit 1, beside evidence that is unproven too",
             ),
             "kube-noob posture contain -f k8s/ --audit-log audit.log --sensor-events falco.json",
             ("T1609", "T1550.001", "T1098.006"),
