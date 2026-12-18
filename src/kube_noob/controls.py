@@ -909,7 +909,9 @@ def _runtime_controls() -> list[Control]:
             (
                 "a write after collection to something the verdict rests on (RBAC, NetworkPolicy, admission, a "
                 "namespace, a workload)",
-                "a command run in a pod, or an ephemeral container added",
+                "a command run in a pod, a terminal attached, a port forwarded into it or a request proxied to it "
+                "(get or create), or an ephemeral container added",
+                "a verb, or a pod subresource, Kubernetes does not document: undetermined, and named",
                 "a request allowed under a binding the input does not hold, which refutes rbac-input-complete",
                 "a pod's token used from an address that is neither the pod's nor its node's (Pods exported with "
                 "their status)",
@@ -931,9 +933,9 @@ def _runtime_controls() -> list[Control]:
             ("runtime",),
             ("runtime-evidence",),
             (
-                "each request the verdict relies on the log for (a command run in a pod, an ephemeral container, the "
-                "kubelet's API, a token minted, a change to RBAC, a NetworkPolicy or a workload) put to the policy, "
-                "for any user and any namespace",
+                "each request the verdict relies on the log for (a command run in a pod, a port forwarded or a request "
+                "proxied into one, an ephemeral container, the kubelet's API, a token minted, a change to RBAC, a "
+                "NetworkPolicy or a workload) put to the policy, for any user and any namespace",
                 "a rule that leaves one of them unwritten for anybody makes the report undetermined",
             ),
             "kube-noob posture contain -f k8s/ --audit-log audit.log --audit-policy audit-policy.yaml",
@@ -951,8 +953,12 @@ def _runtime_controls() -> list[Control]:
                 "Falco alerts at Warning and above, and Tetragon TracingPolicy hits, on a reviewed workload's pod",
                 "stock Falco rules Falco ships below Warning (a shell, a reverse shell, the API server, cloud "
                 "metadata, remote copy tools) read by their name at any priority; any other quiet rule is named",
-                "a flow the dataplane forwarded out of a reviewed pod (Hubble, GKE Dataplane V2, OVN-Kubernetes ACL "
-                "logs) to the metadata endpoint, the internet or a kubelet",
+                "a flow the dataplane let out of a reviewed pod (Hubble FORWARDED, AUDIT or REDIRECTED; GKE Dataplane "
+                "V2, OVN-Kubernetes ACL logs) to the metadata endpoint, the API server, the internet or a kubelet",
+                "a Hubble flow out of a reviewed pod that its NetworkPolicies do not allow, or one let through in "
+                "policy-audit mode, refutes cni-enforces-networkpolicy: what it closed is undetermined",
+                "a Hubble flow whose verdict cannot say it went through (ERROR, VERDICT_UNKNOWN), to a path out: "
+                "undetermined; a verdict, direction or type Cilium does not document: undetermined, and named",
                 "a kube-noob tripwire alert, read back to the workload and the assumption it refutes",
                 "a canary (posture tripwires --canary, posture contain --canary --collected-at): the sensor's own "
                 "pipeline shown to see a known no-op on each node and runtime class a reviewed pod runs on; none seen, "

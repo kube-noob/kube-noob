@@ -262,7 +262,7 @@ def assess_documents(
                 merged.setdefault(ref, {}).setdefault(oid, ([], []))[0].extend(found)
     sensed: dict[str, Any] | None = None
     if sensors is not None:
-        sensed = _sensed(sensors, named, merged, images or [], _arches(data), inv)
+        sensed = _sensed(sensors, named, merged, images or [], _arches(data), inv, docs=data, cni=prof.cni)
         if canary is not None:
             seen, why, coverage = canary_module.witness(sensors, named, merged, canary, since)
             seen["auditExecsSetAside"] = exempted
@@ -505,6 +505,9 @@ def _sensed(
     images: list[Any] | None = None,
     arches: dict[str, str] | None = None,
     inv: ap.Inventory | None = None,
+    *,
+    docs: list[dict[str, Any]] | None = None,
+    cni: str | None = None,
 ) -> dict[str, Any]:
     """Each alert about a reviewed workload's pod takes its RC-1 away; one about a pod the input does not hold, in a
     namespace it read, takes RC-4 away for that namespace (a workload the review never saw). G493. What ran in each
@@ -664,6 +667,7 @@ def _sensed(
                 dst = f"running:a pod the input does not hold, {f.ns}/{who}, connected to {f.what}"
                 edge = Edge(f"workload:{ref}", dst, "reaches", "undetermined", source, sensor_module.BASIS)
                 merged.setdefault(ref, {}).setdefault("RC-4", ([], []))[0].append(edge)
+    refuted_by_flows = _refuted_by_flows(sensors, w, merged, docs or [], cni)
     # G528: what a sensor says it dropped on a node is missing for every workload that runs, or may run, there.
     from kube_noob.containment import completeness
 
@@ -684,6 +688,8 @@ def _sensed(
             "not name: any reviewed workload may share that node, and kube-noob cannot tell which",
         ]
     out["refuted"] = refuted[: sensor_module.MAX_LISTED]
+    out["refutedByFlows"] = refuted_by_flows[: sensor_module.MAX_LISTED]
+    out["refutedByFlowsWithheld"] = max(0, len(refuted_by_flows) - sensor_module.MAX_LISTED)
     from kube_noob.containment import processes
 
     # Always, whatever the file held: a sensor file with no process event leaves every workload "no process seen".
@@ -702,6 +708,80 @@ def _sensed(
             "the Pods with their status",
         ]
     return out
+
+
+#: How many refuting flows one workload's objective names as edges; the rest are listed under refutedByFlows.
+MAX_REFUTING_EDGES = 5
+
+
+def _refuted_by_flows(
+    sensors: SensorLog, w: Any, merged: dict[str, Any], docs: list[dict[str, Any]], cni: str | None
+) -> list[dict[str, Any]]:
+    """G536: a connection out of a reviewed pod that Hubble shows went through, and that the workload's NetworkPolicies
+    as the input holds them do not allow -- or that Cilium let through in policy-audit mode -- refutes
+    `cni-enforces-networkpolicy` for that workload. Every objective with a path that assumption closes is then
+    undetermined, the flow named; one the flow itself is a path out of is not contained already (its own edge). A
+    flow the policies allow changes nothing, and so does one whose policies nothing rests on. Whether they allow it is
+    asked of `observed.Allows`, the comparison `posture netpol` makes; where that cannot be told, it is not passed."""
+    from kube_noob.containment import enums, observed
+    from kube_noob.containment import sensors as sensor_module
+    from kube_noob.containment.model import Edge, Source
+
+    flows = [f for f in sensors.flows if f.sensor == "Hubble" and f.sure and f.pod and f.ns]
+    flows += [f for f in sensors.passed.values() if f.sensor == "Hubble"]
+    allows: observed.Allows | None = None
+    rows: list[dict[str, Any]] = []
+    named: dict[tuple[str, str], int] = {}
+    for f in flows:
+        owners = w.of_pod(f.ns, f.pod)
+        if not owners:
+            continue  # a pod no reviewed workload owns: what its own flows say is read where it is placed
+        where = f.what or (f"{f.dst_ns}/{f.dst_pod}" if f.dst_pod else f.dst_ip or "an address not given")
+        if not f.what and f.port is not None:
+            where += f", {f.proto or 'port'} {f.port}"
+        for ref in owners:
+            if f.verdict in enums.NOT_ENFORCED:
+                allowed: bool | None = False
+                why = "Cilium let it through in policy-audit mode (AUDIT): a policy would have dropped it"
+            else:
+                if allows is None:
+                    allows = observed.Allows(docs, cni)
+                dst = observed.End(f.dst_ns, f.dst_pod, f.dst_ip, f.dst_labels)
+                allowed, why = allows.egress(ref, dst, f.proto, f.port)
+                if allowed:
+                    continue
+                why = (
+                    "its NetworkPolicies, as the input holds them, do not allow it"
+                    if allowed is False
+                    else f"whether its NetworkPolicies allow it cannot be told: {why}"
+                )
+            state = "refuted" if allowed is False else "undetermined"
+            rows.append(
+                {
+                    "assumption": network.CNI_ENFORCES,
+                    "workload": ref,
+                    "pod": f"{f.ns}/{f.pod}",
+                    "to": where,
+                    "verdict": f.verdict,
+                    "at": f.at,
+                    "state": state,
+                    "why": why,
+                }
+            )
+            doubt = "refuted" if allowed is False else "in doubt"
+            said = (
+                f"network:paths closed only by NetworkPolicy ({network.CNI_ENFORCES} {doubt}): pod {f.pod} reached "
+                f"{where} ({f.verdict}, Hubble, {f.at or 'an unknown time'}), and {why}"
+            )
+            source = Source("export", sensors.digest, f"Hubble flow {f.at or '(no time)'}")
+            for oid, (edges, _unfollowed) in merged.get(ref, {}).items():
+                if not any(network.CNI_ENFORCES in e.assumptions for e in edges):
+                    continue
+                if named.get((ref, oid), 0) >= MAX_REFUTING_EDGES:
+                    continue
+                named[(ref, oid)] = named.get((ref, oid), 0) + 1
+                edges.append(Edge(f"workload:{ref}", said, "reaches", "undetermined", source, sensor_module.BASIS))
+    return rows
 
 
 def _token_mounted(named: list[tuple[str, Any]], inv: ap.Inventory | None) -> dict[str, bool]:
@@ -1128,6 +1208,20 @@ def _sensor_lines(sensed: dict[str, Any] | None) -> list[str]:
         out.append(
             f"  tripwire fired: '{flat(r['guard'])}' for '{flat(r['workload'])}' in pod '{flat(r['pod'])}' "
             f"at {flat(r['at'])}"
+        )
+    flows_against = sensed.get("refutedByFlows") or []
+    for r in flows_against[:10]:
+        out.append(
+            f"  {flat(r['assumption'])} {'refuted' if r['state'] == 'refuted' else 'in doubt'} for "
+            f"'{flat(r['workload'])}': pod '{flat(r['pod'])}' reached {flat(r['to'])} ({flat(r['verdict'])}, "
+            f"{flat(r['at'])}); {flat(r['why'])}"
+        )
+    extra = max(0, len(flows_against) - 10) + int(sensed.get("refutedByFlowsWithheld") or 0)
+    if extra:
+        out.append(f"  and {extra} more connection(s) against a NetworkPolicy; --format json lists the first 50")
+    for u in (sensed.get("unjudged") or [])[:10]:
+        out.append(
+            f"  no decision for {flat(u['source'])} {flat(u['field'])} {flat(u['value'])} ({u['count']} record(s))"
         )
     if sensed["unmatched"]:
         out.append("  pods no workload here owns: " + ", ".join(f"'{flat(p)}'" for p in sensed["unmatched"][:10]))

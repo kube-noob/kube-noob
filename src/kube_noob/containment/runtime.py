@@ -42,6 +42,7 @@ from urllib.parse import parse_qs, unquote
 
 from kube_noob import limits
 from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
+from kube_noob.containment import enums
 from kube_noob.containment.model import Edge, Source
 from kube_noob.errors import ConfigError
 from kube_noob.sanitize import loads_bounded
@@ -340,6 +341,8 @@ class Log:
     policy_unread: list[str] | None = None
     #: What the policy sets that changes nothing here, said so nobody has to wonder (`omitManagedFields`).
     policy_notes: list[str] = field(default_factory=list)
+    #: (source, field, value) -> events carrying a value no table in containment.enums decides (G536).
+    unjudged: dict[tuple[str, str, str], int] = field(default_factory=dict)
 
     @property
     def dated(self) -> int:
@@ -429,6 +432,14 @@ class Log:
                     )
         if self.unread:
             out.append(f"{self.unread} line(s) of the log could not be read as audit events")
+        if self.unjudged:
+            n = sum(self.unjudged.values())
+            some = ", ".join(f"{fld} {val}" for (_, fld, val) in sorted(self.unjudged)[:5])
+            out.append(
+                f"{n} audit event(s) carry a value kube-noob has no decision for ({some}"
+                f"{', ...' if len(self.unjudged) > 5 else ''}): what they did is not judged, so it is not known to "
+                "be nothing"
+            )
         if self.since is not None and self.last is not None and self.last < self.since:
             out.append("the log ends before the input was collected, so it says nothing about what came after")
         if _ADMIN_ONLY in self.export_notes:
@@ -608,11 +619,24 @@ def _address(text: str) -> str:
     return str(mapped or ip)
 
 
+def _unjudged(e: Event) -> list[tuple[str, str]]:
+    """(field, value) for each value of an event that no table decides (G536). An event with no resource is a
+    non-resource request (discovery, health), whose verb is the HTTP method's and names no object."""
+    if not e.resource:
+        return []
+    out: list[tuple[str, str]] = []
+    if enums.AUDIT_VERB.decide(e.verb) not in {enums.READ, enums.WRITE}:
+        out.append((enums.AUDIT_VERB.field, enums.shown(e.verb)))
+    if not e.group and e.resource == "pods" and e.sub and enums.POD_SUBRESOURCE.decide(e.sub) is None:
+        out.append((enums.POD_SUBRESOURCE.field, enums.shown(e.sub)))
+    return out
+
+
 def _matters(e: Event) -> bool:
     """Whether an event can bear on any verdict; the rest are counted and not kept."""
     return (
         e.verb in _WRITES
-        or e.sub in {"exec", "attach", "proxy"}
+        or e.sub in enums.ENTERING | {"proxy"}
         or (e.user.startswith("system:serviceaccount:") and bool(e.pod or e.reason))
         # A request made with a pod's bound token, whoever it impersonated: the token was still presented (rt18 H1).
         or bool(e.token[1])
@@ -722,6 +746,9 @@ def read(
                 log.unread += 1
                 continue
             event = _event(item)
+            for fld, value in _unjudged(event):
+                key = ("audit-log", fld, value)
+                log.unjudged[key] = log.unjudged.get(key, 0) + 1
             if event.when is not None:
                 log.spans[-1].times.append(event.when.timestamp())
             else:
@@ -790,10 +817,11 @@ def _minted(e: Event) -> bool:
 
 
 def _entering(e: Event) -> tuple[str, str] | None:
-    """(namespace, pod) when the event puts somebody inside a running pod: exec, attach, an ephemeral container, or the
-    kubelet's own exec reached through `nodes/proxy`. None otherwise. A manifest carries no trace of any of them, so
-    one from before the input was collected is not in the input either."""
-    if not e.group and e.resource == "pods" and e.sub in {"exec", "attach"}:
+    """(namespace, pod) when the event puts somebody inside a running pod: exec, attach, a port forwarded into it or a
+    request proxied to it (G536: `enums.POD_SUBRESOURCE`, any verb -- a WebSocket upgrade is a get), an ephemeral
+    container, or the kubelet's own exec reached through `nodes/proxy`. None otherwise. A manifest carries no trace of
+    any of them, so one from before the input was collected is not in the input either."""
+    if not e.group and e.resource == "pods" and e.sub in enums.ENTERING - {"ephemeralcontainers"}:
         return e.ns, e.name
     if not e.group and e.resource == "pods" and e.sub == "ephemeralcontainers" and e.verb in _WRITES:
         return e.ns, e.name
@@ -835,7 +863,12 @@ def _how(e: Event) -> str:
             if _kubelet_path(e).startswith("checkpoint/")
             else "ran a command in it through its kubelet"
         )
-    return {"exec": "ran a command in it", "attach": "attached to it"}.get(e.sub, "added a container to it")
+    return {
+        "exec": "ran a command in it",
+        "attach": "attached to it",
+        "portforward": "forwarded a port into it",
+        "proxy": "sent a request to its ports through the API server",
+    }.get(e.sub, "added a container to it")
 
 
 def _on_node(w: _Workloads, node: str) -> list[str]:

@@ -31,7 +31,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from kube_noob.containment import runtime
+from kube_noob.containment import enums, runtime
 from kube_noob.containment.cloud import CloudLog
 from kube_noob.containment.sensors import SensorLog
 
@@ -69,10 +69,11 @@ NEGATIVE_ONLY = (
 #: be holding up (G531). Read from the readers, and `tests/test_containment_unproven_evidence.py` holds each row to
 #: the objective ids its reader's module names:
 #:
-#: - ``audit-log``: `runtime.judge` and `runtime._touches` (an exec, attach or port-forward into a pod and a kubelet
-#:   proxy are RC-1; a token minted or used from elsewhere, an impersonation, a write to RBAC or a CSR approval are
-#:   RC-2, RC-3 and RC-5; a write to a network policy, or a workload the input does not hold, is RC-4; a write to an
-#:   admission control, a namespace or an APIService is RC-5; a write to a cloud identity kind is RC-8), and
+#: - ``audit-log``: `runtime.judge` and `runtime._touches` (an exec, attach, port-forward or proxy into a pod -- every
+#:   value `enums.POD_SUBRESOURCE` decides `enters`, any verb -- and a kubelet proxy are RC-1; a token minted or
+#:   used from elsewhere, an impersonation, a write to RBAC or a CSR approval are RC-2, RC-3 and RC-5; a write to a
+#:   network policy, or a workload the input does not hold, is RC-4; a write to an admission control, a namespace or
+#:   an APIService is RC-5; a write to a cloud identity kind is RC-8), and
 #:   `chains.read`, which needs the audit log and takes RC-2 away.
 #: - ``falco``: `assess._sensed` (an alert in a reviewed pod is RC-1, a network rule or a pod the input does not hold
 #:   RC-4, a credential read RC-3, a node-escape primitive or a tripwire RC-7 and RC-1) and `canary.witness` (RC-1).
@@ -532,6 +533,11 @@ def section(
         sources.append(cloud(cloud_log, cloud_reasons or []))
     if log is None and sensed is None and cloud_log is None:
         return None
+    # G536: how many of the values upstream documents for the fields each source's reader branches on have a
+    # decision, and which values met in the input had none (each also a reason under the source's own section).
+    unjudged = {**(log.unjudged if log is not None else {}), **(sensed.unjudged if sensed is not None else {})}
+    for src in sources:
+        src["enumDecisions"] = enums.coverage(str(src["source"]), unjudged)
     states = [s["state"] for s in sources]
     return {
         "state": next((x for x in (INCOMPLETE, UNPROVEN, UNPROVABLE) if x in states), NO_GAP if sources else UNPROVEN),
