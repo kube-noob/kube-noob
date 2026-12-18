@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Only one of the nine walkable lessons had a video, and the one that did labelled its hops with id slugs (G541).** A learner saw `edge-names-a-service-here` under a dot, and RBAC, NetworkPolicy and autoscaling were walked nowhere on screen. The release now renders `lessons` (about 100 s): RBAC and ServiceAccounts, A packet meets a NetworkPolicy and Autoscaling, each walked on the bundle that holds and the bundle that breaks from its own `examples:`, every hop, count, rule and exit code taken from `learn mechanism` when the video is built (`demos/video/facts.py` `LESSON_WALKS`) and refused when the command stops telling that story. Every hop in the curriculum gains a `short:` title of at most 24 characters, which both hop videos now draw instead of the slug; a hop without one refuses to render. "A node goes dark" is not in it: it has no bundle that holds. The stage's layout check also refuses a hop label over two lines or touching its neighbour, and a command wider than its title bar.
 - **An attack seen in progress read `undetermined`, exit 5 -- the same exit as a missing log (G537).** `posture
   contain` joined a Critical Falco shell, an exec into the pod, its token used from another address and an AWS role
   taken into one pod's ordered attack sequence, and then only took the verdict away: a pipeline that treats 5 as
