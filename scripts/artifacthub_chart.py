@@ -74,10 +74,18 @@ def changes(text: str) -> list[str]:
 
 
 def _image_repository(values: str) -> str:
-    m = re.search(r"^image:\s*\n(?:[ \t]+.*\n)*?[ \t]+repository:\s*(\S+)", values, re.M)
-    if not m:
-        raise Underivable(f"{VALUES}: no image.repository")
-    return m.group(1)
+    # Line by line, not one backtracking regex: the top-level `image:` block, then its `repository:` key.
+    inside = False
+    for line in values.splitlines():
+        if not inside:
+            inside = line.rstrip() == "image:"
+            continue
+        if line and not line[0].isspace():
+            break
+        key, _, value = line.strip().partition(":")
+        if key == "repository" and value.strip():
+            return value.strip().split()[0]
+    raise Underivable(f"{VALUES}: no image.repository")
 
 
 def _block(items: list[str]) -> list[str]:
@@ -101,7 +109,7 @@ def render(root: Path) -> str:
         if line and not line.startswith(" "):
             raise Underivable(f"{CHART}: `annotations:` must be the last block (found {line!r} after it)")
         m = re.match(r"  ([\w./-]+):(.*)$", line)
-        if m and not m.group(1).startswith("artifacthub.io/"):
+        if m and m.group(1).split("/", 1)[0] != "artifacthub.io":
             if m.group(2).strip() in {"|", ">", "|-", ">-"}:
                 raise Underivable(f"{CHART}:{n}: a multi-line annotation that is not artifacthub.io/* is not kept")
             kept.append(line)
