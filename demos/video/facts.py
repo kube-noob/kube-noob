@@ -100,7 +100,8 @@ CONTAIN_EVIDENCE = (
     "--collected-at",
     "2026-12-08T10:00:00Z",
 )
-#: The four kinds of evidence the runtime scene says took the verdict away, as the report words each reason.
+#: The four kinds of evidence the runtime scene names, as the report words each reason; with them the sequence they
+#: make, which since G537 is proven (in order, somebody seen inside the pod) and makes the pod not contained, exit 1.
 CONTAIN_TAKEN = (
     "running:jane ran a command in it",
     "running:its token was used from",
@@ -870,20 +871,24 @@ class Facts:
             raise FactError(f"{CONTAIN}/runtime is not contained on its own, so no evidence would take anything away")
         chains = rep["runtime"]["chains"]
         if (
-            rep["exitCode"] != 5
-            or w["verdict"] != "undetermined"
+            rep["exitCode"] != 1
+            or rep["verdict"] != "not-contained"
+            or w["verdict"] != "not-contained"
+            or w["objectives"].get("RC-2") != "not-contained"
             or len(taken) != len(CONTAIN_TAKEN)
             or not all(any(t in r for r in taken) for t in CONTAIN_TAKEN)
             or rep["evidence"]["unrecognised"]
             or sorted(f["kind"] for f in files) != ["audit-log", "audit-policy", "cloud-events", "sensor-events"]
             or len(chains) != 1
             or not chains[0]["ordered"]
+            or chains[0].get("proven") is not True
             or chains[0]["sequence"] != ["entered", "token away", "cloud"]
             or [s["step"] for s in chains[0]["steps"]] != ["entered", "entered", "token away", "cloud"]
         ):
             raise FactError(
-                f"{CONTAIN}/runtime/evidence no longer takes the verdict away by an exec, a token used elsewhere, a "
-                "Falco alert and a CloudTrail exchange, each file read by its own reader, in one attack sequence"
+                f"{CONTAIN}/runtime/evidence no longer makes the pod not contained (exit 1) by an exec, a token used "
+                "elsewhere, a Falco alert and a CloudTrail exchange, each file read by its own reader, in one proven "
+                "attack sequence"
             )
         found = {
             "audit-log": rep["runtime"]["events"],

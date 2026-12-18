@@ -397,8 +397,8 @@
           "contain": "sequence",
           "min": 13.0,
           "caption": "Evidence can take a verdict away. Never give one.",
-          "vo": "A command run in it, a Falco alert, its token used from another address, then an AWS role taken. kube-noob reads them as one pod's attack sequence, in order. Each takes the verdict away, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
-          "say": "A command run in it, a Falco alert, its token, used from another address, then an A W S role, taken. kube noob reads them as one pod's attack sequence, in order. Each takes the verdict away, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back."
+          "vo": "A command run in it, a Falco alert, its token used from another address, then an AWS role taken. kube-noob reads them as one pod's attack sequence, in order, seen inside it: not contained, and it exits {contain.runtime_exit}. A log that shows nothing never gives one back.",
+          "say": "A command run in it, a Falco alert, its token, used from another address, then an A W S role, taken. kube noob reads them as one pod's attack sequence, in order, seen inside it. Not contained, and it exits {contain.runtime_exit:words}. A log that shows nothing never gives one back."
         },
         {
           "kind": "lanes",

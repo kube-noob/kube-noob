@@ -7,7 +7,8 @@ keeps:
 - **Identity joins steps, time never does.** Pod UID when both steps carry it, else pod name and ServiceAccount; two
   pods of one account with different UIDs are two pods, and a step that could belong to either is ``unlinked``.
 - **A chain is two or more different steps of one pod**, and it takes RC-2 away (undetermined) from each workload
-  owning the pod. The steps keep their own edges.
+  owning the pod; a proven one (in order, with a direct observation of compromise) holds it, not contained (G537,
+  `tests/test_containment_attack_sequence.py`). The steps keep their own edges.
 - **Recon alone changes nothing**: a controller asks what it may do every day. It is listed under ``recon``.
 - **Order is reported, never assumed**: a step with no time makes the chain ``ordered: false``, and it is listed.
 - **A cloud exchange joins only when the cloud reader attributed it to this cluster** (`--cloud-cluster`).
@@ -149,7 +150,13 @@ def _web(report: Doc) -> Doc:
 
 
 def _sequence_edges(report: Doc) -> list[str]:
-    return [s["path"] for w in report["workloads"] for s in w["ledger"]["supply"] if "attack sequence" in s["path"]]
+    # A proven sequence holds, so it is a path to cut; any other is evidence to supply (G537).
+    return [
+        s["path"]
+        for w in report["workloads"]
+        for s in [*w["ledger"]["cut"], *w["ledger"]["supply"]]
+        if "attack sequence" in s["path"]
+    ]
 
 
 FULL = [HOME, _exec(10), _review(20), _away(30), _bind(40)]
@@ -176,16 +183,20 @@ def test_entered_recon_token_away_and_a_rolebinding_on_one_pod_are_one_ordered_c
     assert chain["ordered"] is True and chain["workloads"] == ["Pod/shop/web"]
     assert [s["link"] for s in chain["steps"]] == ["pod name", "pod uid", "pod uid", "pod uid"]
     web = _web(report)
-    assert web["objectives"]["RC-2"] == "undetermined"
+    # G537: in order, with somebody seen inside the pod and its token used away, the chain is proven, and holds RC-2
+    # (it read undetermined, exit 5, before; tests/test_containment_attack_sequence.py holds the rule).
+    assert chain["proven"] is True and web["objectives"]["RC-2"] == "not-contained"
     assert _sequence_edges(report) == ["running:attack sequence on pod web: entered -> recon -> token away -> escalate"]
 
 
 def test_a_chain_takes_rc2_away_where_its_steps_alone_do_not() -> None:
     """Somebody entered the pod (RC-1) and its token asked what it may do (nothing alone): together, one intrusion
-    that holds the pod's identity, so RC-2 is undetermined."""
+    that holds the pod's identity. The exec is a direct observation and the two are in order, so since G537 the chain
+    is proven and RC-2 is not contained (it read undetermined before); an unordered one stays undetermined
+    (`test_a_step_with_no_time_leaves_the_chain_listed_and_not_ordered`)."""
     report = _run([HOME, _exec(10), _review(20)])
     web = _web(report)
-    assert web["objectives"]["RC-2"] == "undetermined", web["objectives"]
+    assert web["objectives"]["RC-2"] == "not-contained", web["objectives"]
     assert _sequence_edges(report) == ["running:attack sequence on pod web: entered -> recon"]
     # The control: the entry alone leaves RC-2 where the review put it.
     alone = _web(_run([HOME, _exec(10)]))

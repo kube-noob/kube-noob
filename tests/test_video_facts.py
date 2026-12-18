@@ -413,7 +413,7 @@ def test_the_containment_video_shows_what_posture_contain_printed(facts: vfacts.
     assert (facts.get("contain.stepup_exit"), facts.get("contain.lateral_exit"), facts.get("contain.runtime_exit")) == (
         1,
         1,
-        5,
+        1,  # G537: a proven attack sequence is not contained, exit 1 (it was undetermined, exit 5)
     )
     _, body = _contain_cli(root / "stepup", fmt="json")
     (w,) = json.loads(body)["workloads"]
@@ -468,7 +468,7 @@ def test_the_containment_video_refuses_to_render_a_story_the_command_no_longer_t
     for change, why in (
         (lambda d: rewrite(d / "stepup" / "manifests.yaml", "privileged: true", "privileged: false"), "no longer"),
         (lambda d: rewrite(d / "lateral" / "manifests.yaml", "      hostPID: true\n", ""), "web is no longer"),
-        (lambda d: (d / "runtime" / "evidence" / "falco.json").unlink(), "no longer takes the verdict away"),
+        (lambda d: (d / "runtime" / "evidence" / "falco.json").unlink(), "no longer makes the pod not contained"),
         (lambda d: rewrite(d / "runtime" / "manifests.yaml", '["Egress"]', '["Ingress"]'), "not contained on its own"),
         (
             lambda d: rewrite(
