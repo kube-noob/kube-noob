@@ -84,31 +84,18 @@ GUARDED_IMPORTS = frozenset(
         # The Compliance Operator results reader's must-gather half, for the same reason; the reader itself
         # (kube_noob.compliance_results: objects handed to it as YAML, never read from a path) ships.
         "kube_noob.mustgather.compliance",
-        # The containment verdict recognises a cloud credential in a pod's env by the variable's name, so its identity
-        # reader spells out credential variable names, which the directory's scan refuses anywhere in a plugin. The
-        # CLI (`posture contain`) and the stdio server offer it; the Claude plugin does not offer containment_assess.
-        "kube_noob.containment",
-        "kube_noob.containment.admission",
-        "kube_noob.containment.assess",
-        "kube_noob.containment.auditpolicy",
-        # contain's own budgets (G524): imported by the toolkit only where it offers containment_assess.
-        "kube_noob.containment.budget",
-        "kube_noob.containment.cloud",
-        "kube_noob.containment.html",
-        "kube_noob.containment.remedy",
-        "kube_noob.containment.sensors",
-        "kube_noob.containment.tripwires",
-        "kube_noob.containment.deputies",
-        "kube_noob.containment.identity",
-        "kube_noob.containment.inpod",
-        "kube_noob.containment.model",
-        "kube_noob.containment.network",
-        "kube_noob.containment.peers",
-        "kube_noob.containment.profile",
-        "kube_noob.containment.runtime",
-        # The controls catalogue reads the containment modules and the image audit above, so it goes with them (the
-        # plugin then does not offer list_controls rather than offering a tool that cannot import).
-        "kube_noob.controls",
+        # The containment verdict and the controls catalogue ship (G538): `containment_assess` takes every input as
+        # text from the caller, and the identity reader builds the cloud credential variable names it recognises in a
+        # pod's env from their parts, so the copy spells out none. Out stay the readers that open a path on this
+        # machine, which only `posture contain` uses: `--evidence DIR` walks a directory, `--since FILE` opens a
+        # previous report and the attestation reader a statement (the review keys paths and the page words the
+        # headline with kube_noob.containment.compare, which opens nothing), and their exports (OSCAL, receipts).
+        "kube_noob.containment.evidence",
+        "kube_noob.containment.since",
+        "kube_noob.containment.attestation",
+        # `--image-layout DIR` opens an OCI layout on disk; the process reader names its type only for the type
+        # checker (TYPE_CHECKING), and the plugin is never handed a layout.
+        "kube_noob.build.oci",
     }
 )
 # LLM SDKs never ship in the plugin, even if one returns to the core dependencies; the plugin runs the MCP server only.
