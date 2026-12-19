@@ -579,8 +579,18 @@ def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tup
     def add(kind: str, what: str, decides: bool) -> None:
         out.append(_Finding(kind, k.name, k.pod, binary, what, decides))
 
-    if k.spec is None:
-        add("unnamed-container", f"ran in container '{k.name or '(none named)'}', which the spec does not name", False)
+    if k.spec is None and k.name:
+        # A container the spec does not name (started through the CRI beside the pod, or added after the export) is
+        # not the workload the manifest describes: what it ran decides RC-1, never a note (Fable FP-2, G547).
+        add(
+            "unnamed-container",
+            f"ran in container '{k.name}', which the spec does not name: a container started outside the pod spec "
+            "is not the workload reviewed, so what this pod runs is not settled",
+            True,
+        )
+    elif k.spec is None:
+        # The record names the pod and no container: the sensor did not say which, which is not a container started.
+        add("unnamed-container", "ran in a container the record does not name", False)
     mount = next((m for m in k.mounts if _under(binary, m.path)), None)
     # Named by the manifest only when this very exec is the declared one, not when any exec of the file is.
     named = _declared_by(binary, r, k)

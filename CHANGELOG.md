@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A shell in a container the pod spec does not name was listed and the workload read contained (G547).** A
+  container started beside a reviewed pod through the container runtime never reaches the API server; Tetragon saw
+  it, the review noted it and still passed. Whatever such a container runs now leaves RC-1 undetermined, and
+  `kube-noob drill` stages it as `shadow-container` where the sensor file holds Tetragon records.
 - **A sensor proven at one moment read as proven for the whole review (G546).** Falco metrics snapshots that stopped
   an hour before the audit log did, or a single canary fired at the start, left the source `no gap found` for a
   window it said nothing about. The review now runs from the collection to the audit log's last event, the report

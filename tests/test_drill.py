@@ -27,6 +27,16 @@ from tests.test_containment_token_away import CLOSING, HOME, NODE_IP, NS, OPENIN
 Doc = dict[str, Any]
 #: A Falco note about the pod: a sensor file that names it and alerts on nothing.
 NOTE = json.dumps(_falco("Notice", pod="web", rule="ops: shell audit"))
+#: A Tetragon record from elsewhere in the cluster: Tetragon runs, and says nothing about the pod.
+TETRAGON = json.dumps(
+    {
+        "process_exec": {
+            "process": {"binary": "/bin/true", "pod": {"namespace": "elsewhere", "name": "other"}},
+        },
+        "node_name": "w7",
+        "time": "2026-12-08T10:30:00Z",
+    }
+)
 
 
 def _node() -> Doc:
@@ -59,7 +69,7 @@ def _run(
         profile.Profile(ALL),
         digest="d" * 64,
         audit=_audit(home) if audit else None,
-        sensor=[NOTE] if sensor else None,
+        sensor=[NOTE, TETRAGON] if sensor else None,
         since=T0,
         **kw,
     )
@@ -219,6 +229,21 @@ def test_a_falco_drill_is_not_staged_where_the_sensor_file_holds_no_falco_record
     ).as_dict()
     results = _results(report)
     assert results["falco-shell"] == results["duplicate-key-sensor"] == drill.NOT_STAGED
+
+
+def test_a_shell_from_a_container_the_spec_does_not_name_is_caught() -> None:
+    report = _run(only=("shadow-container",))
+    (found,) = report["drills"]
+    assert found["result"] == drill.CAUGHT and drill.SHADOW in found["detail"], found
+
+
+def test_the_shadow_container_drill_is_not_staged_where_tetragon_does_not_run() -> None:
+    report = drill.run(
+        copy.deepcopy(_docs()), profile.Profile(ALL), digest="d" * 64, audit=_audit(), sensor=[NOTE], since=T0
+    ).as_dict()
+    assert _results(report)["shadow-container"] == drill.NOT_STAGED
+    (found,) = [d for d in report["drills"] if d["id"] == "shadow-container"]
+    assert "no Tetragon record" in found["detail"]
 
 
 def test_the_sensor_tampered_drill_is_caught_by_the_tamper_reader() -> None:

@@ -670,7 +670,7 @@ def test_m7_a_pod_the_input_does_not_hold_that_ran_a_shell_takes_rc4_away(img: o
 def test_m7_a_debug_container_is_held_to_the_workloads_image(img: oci.ImageFiles) -> None:
     busybox = "docker.io/library/busybox@sha256:" + "a" * 64
     report = _run([_exec("/opt/x", container="debugger-x1", image_id=busybox)], _docs(_pinned(img)), [img])
-    assert "not-in-image" in _kinds(report, deciding=True) and "unnamed-container" in _kinds(report, deciding=False)
+    assert {"not-in-image", "unnamed-container"} <= set(_kinds(report, deciding=True))
 
 
 def test_l1_parents_kept_do_not_depend_on_the_order(img: oci.ImageFiles) -> None:
