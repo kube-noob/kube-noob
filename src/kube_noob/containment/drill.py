@@ -29,7 +29,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from kube_noob.attack_paths import _get, _name, _ns
-from kube_noob.containment import assess, runtime, sensors
+from kube_noob.containment import assess, auditpolicy, runtime, sensors
 from kube_noob.containment.profile import Profile
 
 SCHEMA = "kube-noob/drill v1"
@@ -48,6 +48,10 @@ class Inputs:
     audit: list[str] | None
     sensor: list[str] | None
     since: str | None
+    #: The audit policy that wrote the log and the canary nonce, as `posture contain` is given them (G544): the
+    #: baseline is the review's own, and a drill the policy would not write is not staged.
+    policy: str | None = None
+    canary: str | None = None
 
 
 @dataclass
@@ -77,6 +81,9 @@ class Drill:
     stage: Callable[[Inputs, Target, str], str]
     #: Whether the attack was caught: (baseline report, drilled report, target) -> (caught, what was seen).
     judge: Callable[[dict[str, Any], dict[str, Any], Target], tuple[bool, str]]
+    #: The request the attack is written as, (probe, verb): a policy that would not write it would never put it in the
+    #: log, so the drill is not staged (G544).
+    written_as: tuple[auditpolicy.Probe, str] | None = None
 
 
 @dataclass
@@ -258,15 +265,35 @@ def _falco(t: Target, ts: str, priority: str = "Critical") -> dict[str, Any]:
     }
 
 
-def _stage_falco(inputs: Inputs, t: Target, ts: str) -> str:
+def _needs_falco(inputs: Inputs) -> str:
+    """A Falco drill only where Falco runs: a record written into a Tetragon-only file proves nothing about it."""
     why = _needs_sensor(inputs)
+    if why or inputs.sensor is None:
+        return why
+    if not sensors.read(list(inputs.sensor)).seen.get("falco"):
+        return "the sensor file holds no Falco record: a Falco alert would be one this cluster's sensors never write"
+    return ""
+
+
+def _stage_tamper(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_audit(inputs)
+    if not why and inputs.audit is not None:
+        obj = {"resource": "daemonsets", "apiGroup": "apps", "namespace": "falco", "name": "falco", "apiVersion": "v1"}
+        inputs.audit.append(
+            json.dumps(_event(ts, "tamper", {"username": INTRUDER}, obj, verb="delete", responseStatus={"code": 200}))
+        )
+    return why
+
+
+def _stage_falco(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_falco(inputs)
     if not why and inputs.sensor is not None:
         inputs.sensor.append(json.dumps(_falco(t, ts)))
     return why
 
 
 def _stage_falco_twice(inputs: Inputs, t: Target, ts: str) -> str:
-    why = _needs_sensor(inputs)
+    why = _needs_falco(inputs)
     if not why and inputs.sensor is not None:
         inputs.sensor.append(_twice(_falco(t, ts), "priority", "Debug"))
     return why
@@ -276,13 +303,31 @@ def _workload(report: dict[str, Any], ref: str) -> dict[str, Any]:
     return next((w for w in report.get("workloads", []) if w.get("workload") == ref), {})
 
 
-def _verdict_worse(base: dict[str, Any], after: dict[str, Any], t: Target) -> tuple[bool, str]:
-    found = _workload(after, t.ref)
-    verdict = str(found.get("verdict", "(not in the report)"))
-    if verdict == "contained":
-        return False, f"{t.ref} still reads contained"
-    reasons = [str(r) for r in found.get("reasons", [])][:1]
-    return True, f"{t.ref} reads {verdict}" + (f": {reasons[0]}" if reasons else "")
+def _because(expect: str) -> Callable[[dict[str, Any], dict[str, Any], Target], tuple[bool, str]]:
+    """Caught only when the attacked pod no longer reads contained for the reason this drill staged (G544): any other
+    reason the copy picked up is not the attack being caught."""
+
+    def judge(base: dict[str, Any], after: dict[str, Any], t: Target) -> tuple[bool, str]:
+        found = _workload(after, t.ref)
+        verdict = str(found.get("verdict", "(not in the report)"))
+        if verdict == "contained":
+            return False, f"{t.ref} still reads contained"
+        reasons = [str(r) for r in found.get("reasons", [])]
+        mine = [r for r in reasons if expect in r]
+        if not mine:
+            return False, f"{t.ref} reads {verdict}, but not because of the attack staged (no reason names {expect!r})"
+        return True, f"{t.ref} reads {verdict}: {mine[0]}"
+
+    return judge
+
+
+def _tamper_seen(base: dict[str, Any], after: dict[str, Any], t: Target) -> tuple[bool, str]:
+    before = len((base.get("runtime") or {}).get("tamper") or [])
+    found = (after.get("runtime") or {}).get("tamper") or []
+    if len(found) > before and after.get("verdict") != "contained":
+        last = found[-1]
+        return True, f"read back: {last.get('what')} by {last.get('by')}, and the report reads {after.get('verdict')}"
+    return False, "the change to the sensor was not read back from the audit log"
 
 
 def _section_count(section: str, key: str) -> Callable[[dict[str, Any], dict[str, Any], Target], tuple[bool, str]]:
@@ -297,6 +342,14 @@ def _section_count(section: str, key: str) -> Callable[[dict[str, Any], dict[str
     return judge
 
 
+#: The request each audit drill writes, as the audit policy is asked about it.
+_EXEC = (auditpolicy.Probe("a command run in a pod (pods/exec)", ("create",), "", "pods/exec"), "create")
+_ACCOUNT = (
+    auditpolicy.Probe("a ConfigMap read with a ServiceAccount's token", ("get",), "", "configmaps", by_account=True),
+    "get",
+)
+_DAEMONSET = (auditpolicy.Probe("a DaemonSet deleted", ("delete",), "apps", "daemonsets"), "delete")
+
 DRILLS: tuple[Drill, ...] = (
     Drill(
         "exec-into-pod",
@@ -305,7 +358,8 @@ DRILLS: tuple[Drill, ...] = (
         "audit-log",
         "give the API server's audit log with exec, attach and port-forward logged at Metadata or above",
         _stage_exec,
-        _verdict_worse,
+        _because("ran a command in it"),
+        _EXEC,
     ),
     Drill(
         "token-away",
@@ -314,7 +368,8 @@ DRILLS: tuple[Drill, ...] = (
         "audit-log",
         "export the Pods with their status, and log requests with their sourceIPs",
         _stage_token,
-        _verdict_worse,
+        _because("token"),
+        _ACCOUNT,
     ),
     Drill(
         "forged-pod-address",
@@ -325,7 +380,8 @@ DRILLS: tuple[Drill, ...] = (
         "export the Nodes with the Pods (spec.podCIDR, or OpenShift's k8s.ovn.org/node-subnets), or give Hubble "
         "flows that name the pod",
         _stage_forged,
-        _verdict_worse,
+        _because("token"),
+        _ACCOUNT,
     ),
     Drill(
         "forged-pod-address-logged",
@@ -334,7 +390,8 @@ DRILLS: tuple[Drill, ...] = (
         "audit-log",
         "log pods/status writes (update, patch) at Metadata or above",
         _stage_forged_logged,
-        _verdict_worse,
+        _because("token"),
+        _ACCOUNT,
     ),
     Drill(
         "duplicate-key-audit",
@@ -344,6 +401,7 @@ DRILLS: tuple[Drill, ...] = (
         "upgrade kube-noob: this version reads one copy of a repeated key",
         _stage_exec_twice,
         _section_count("runtime", "duplicated"),
+        _EXEC,
     ),
     Drill(
         "falco-shell",
@@ -352,7 +410,7 @@ DRILLS: tuple[Drill, ...] = (
         "sensor-events",
         "give Falco's JSON output for the pod's node, with k8s.ns.name and k8s.pod.name in output_fields",
         _stage_falco,
-        _verdict_worse,
+        _because("falco rule"),
     ),
     Drill(
         "duplicate-key-sensor",
@@ -363,6 +421,16 @@ DRILLS: tuple[Drill, ...] = (
         _stage_falco_twice,
         _section_count("sensors", "duplicated"),
     ),
+    Drill(
+        "sensor-tampered",
+        "the Falco DaemonSet deleted through the API server, to blind the sensor before acting",
+        "G544",
+        "audit-log",
+        "log DaemonSet writes at Metadata or above, and export the sensor DaemonSets with the manifests",
+        _stage_tamper,
+        _tamper_seen,
+        _DAEMONSET,
+    ),
 )
 
 
@@ -371,6 +439,10 @@ DRILLS: tuple[Drill, ...] = (
 
 def _assess(inputs: Inputs, prof: Profile, digest: str) -> dict[str, Any]:
     log = runtime.read(inputs.audit, since=inputs.since) if inputs.audit is not None else None
+    if log is not None and inputs.policy is not None:
+        policy = auditpolicy.load(inputs.policy)
+        log.blind = auditpolicy.blind(policy)
+        log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
     sensed = sensors.read(inputs.sensor) if inputs.sensor is not None else None
     return assess.assess_documents(
         copy.deepcopy(inputs.docs),
@@ -378,8 +450,17 @@ def _assess(inputs: Inputs, prof: Profile, digest: str) -> dict[str, Any]:
         input_digest=digest,
         log=log,
         sensors=sensed,
+        canary=inputs.canary,
         collected_at=inputs.since,
     )
+
+
+def _unwritten(drill: Drill, policy: str | None) -> str:
+    """Why the audit policy would never write this drill's attack; "" when it would, or no policy was given."""
+    if policy is None or drill.written_as is None:
+        return ""
+    why = auditpolicy.unwritten(auditpolicy.load(policy), *drill.written_as)
+    return f"the audit policy does not write it ({why}), so the log would never hold this attack" if why else ""
 
 
 def _when(inputs: Inputs) -> datetime | None:
@@ -413,9 +494,12 @@ def run(
     sensor: list[str] | None = None,
     since: str | None = None,
     only: tuple[str, ...] = (),
+    policy: str | None = None,
+    canary: str | None = None,
 ) -> Report:
-    """Every drill (or those named in ``only``) against the first pod the baseline reads contained."""
-    base_inputs = Inputs(docs, audit, sensor, since)
+    """Every drill (or those named in ``only``) against the first pod the baseline reads contained, with the same
+    audit policy and canary the review was given."""
+    base_inputs = Inputs(docs, audit, sensor, since, policy, canary)
     baseline = _assess(base_inputs, prof, digest)
     report = Report(baseline=str(baseline.get("verdict", "")))
     chosen = [d for d in DRILLS if not only or d.id in only]
@@ -435,7 +519,11 @@ def run(
             why = "nothing places the attack in time: give --collected-at, or an audit log with dated events"
             report.results.append(Result(drill, NOT_STAGED, why))
             continue
-        inputs = Inputs(copy.deepcopy(docs), list(audit) if audit is not None else None, None, since)
+        unwritten = _unwritten(drill, policy) if audit is not None else ""
+        if unwritten:
+            report.results.append(Result(drill, NOT_STAGED, unwritten))
+            continue
+        inputs = Inputs(copy.deepcopy(docs), list(audit) if audit is not None else None, None, since, policy, canary)
         inputs.sensor = list(sensor) if sensor is not None else None
         pod = next(d for d in inputs.docs if isinstance(d, dict) and d.get("kind") == "Pod" and _same(d, target.pod))
         staged_on = Target(target.ref, pod)

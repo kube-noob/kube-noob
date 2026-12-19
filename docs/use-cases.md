@@ -1365,7 +1365,7 @@ staged and never counted as caught. Nothing is run and no file is changed. Exit 
 missed; 5: nothing could be staged.
 
 ```bash
-kube-noob drill -f export/ --profile containment.yaml --audit-log audit.log --sensor-events falco.json --collected-at 2026-12-08T10:00:00Z
+kube-noob drill -f export/ --profile containment.yaml --audit-log audit.log --audit-policy audit-policy.yaml --sensor-events falco.json --collected-at 2026-12-08T10:00:00Z
 kube-noob drill --only list
 ```
 

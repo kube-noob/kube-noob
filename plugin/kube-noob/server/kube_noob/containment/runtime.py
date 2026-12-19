@@ -1535,9 +1535,13 @@ def judge(
     input_digest: str,
     nodes: Iterable[Any] = (),
     endpoints: dict[tuple[str, str], set[str]] | None = None,
+    docs: Iterable[Any] = (),
 ) -> tuple[dict[str, dict[str, list[Edge]]], dict[str, Any]]:
     """(workload -> objective -> edges the log adds, the report's `runtime` section). ``tokenless``: the workloads the
-    static reading says hold no token."""
+    static reading says hold no token. ``docs``: every document of the input, for the sensors it identifies (G544)."""
+    from kube_noob.containment import tamper as tamper_module
+
+    tampered = tamper_module.read(log.events, docs)
     w = _Workloads(sites)
     bindings = {(str(b.get("kind")), _ns(b), _name(b)) for b in inv.of("RoleBinding", "ClusterRoleBinding")}
     cluster_bindings = {(k, n) for k, _, n in bindings}
@@ -1706,7 +1710,11 @@ def judge(
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
         "tokenUse": _token_use(compared, other_uid, w, uncompared, unchecked),
-        "reasons": log.reasons,
+        # G544: a change to what a sensor or the audit log runs from is its own reason, never an edge.
+        "reasons": [*log.reasons, *(t.reason for t in tampered[:MAX_LISTED])],
+        "tamper": [t.as_dict() for t in tampered[:MAX_LISTED]],
+        "tamperWithheld": max(0, len(tampered) - MAX_LISTED),
+        "tamperBySource": tamper_module.by_source(tampered),
         "policy": (
             {"given": True, "unwritten": len(log.blind)}
             if log.blind is not None

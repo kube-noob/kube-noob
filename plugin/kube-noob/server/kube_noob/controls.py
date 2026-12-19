@@ -1331,11 +1331,16 @@ def _runtime_controls() -> list[Control]:
                 "validationActions [Audit, Warn] and failurePolicy Ignore; [Deny] and Fail only with --guard-enforce",
                 "named, not covered: a control plane's --audit-policy-file, ValidatingAdmissionPolicy objects (the "
                 "API server sends no admission configuration object to admission), a sensor missing from the input",
-                "its Audit annotations land in the API server's audit log, and are not read back by posture contain",
+                "read back by posture contain --audit-log (G544): an update, patch or delete that was not refused of "
+                "a Falco or Tetragon DaemonSet (by image, or named falco or tetragon), a ConfigMap one mounts or any "
+                "in a namespace named after a sensor, a sensor pod deleted, a sensor namespace deleted, any "
+                "TracingPolicy, or OpenShift's apiservers/cluster is listed under runtime.tamper, makes that source "
+                "incomplete and the report undetermined, guard or no guard",
                 "written and never applied",
             ),
             "kube-noob posture tripwires -f cluster-export/ --tamper-guard --break-glass-group sre-break-glass",
             (),
+            evidence=("--audit-log",),
         ),
         Control(
             "RUN-EXEC-GATE",

@@ -522,8 +522,11 @@ def section(
     cloud_reasons: list[str] | None,
     since: datetime | None = None,
     reviewed: frozenset[str] = frozenset(),
+    tampered: dict[str, list[str]] | None = None,
 ) -> dict[str, Any] | None:
-    """The report's ``evidenceCompleteness``; None when no runtime evidence was given (nothing to be complete)."""
+    """The report's ``evidenceCompleteness``; None when no runtime evidence was given (nothing to be complete).
+    ``tampered``: source -> each change to what it runs from that the audit log holds (G544); the source is
+    incomplete, whatever else it proved."""
     sources: list[dict[str, Any]] = []
     if log is not None:
         sources.append(audit(log))
@@ -538,6 +541,11 @@ def section(
     unjudged = {**(log.unjudged if log is not None else {}), **(sensed.unjudged if sensed is not None else {})}
     for src in sources:
         src["enumDecisions"] = enums.coverage(str(src["source"]), unjudged)
+    for src in sources:
+        changed = (tampered or {}).get(str(src["source"]), [])
+        if changed:
+            src["incomplete"] = [*changed, *src["incomplete"]][:MAX_LISTED]
+            src["state"] = INCOMPLETE
     states = [s["state"] for s in sources]
     return {
         "state": next((x for x in (INCOMPLETE, UNPROVEN, UNPROVABLE) if x in states), NO_GAP if sources else UNPROVEN),
