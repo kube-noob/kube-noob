@@ -400,3 +400,93 @@ def notes(policy: Policy) -> list[str]:
         f"omitManagedFields is set ({where}): it leaves metadata.managedFields out of request and response bodies, "
         "and no check here reads a body, so nothing the verdict relies on is lost to it"
     ]
+
+
+def _rule_takes(
+    rule: Rule, user: str, groups: tuple[str, ...], verb: str, ns: str, group: str, resource: str, sub: str, name: str
+) -> bool:
+    """Whether the rule matches this one resource request: `ruleMatches` and `ruleMatchesResource` of
+    k8s.io/apiserver/pkg/audit/policy/checker.go, read for one request rather than a kind of request."""
+    if rule.users and user not in rule.users:
+        return False
+    if rule.groups and not set(rule.groups) & set(groups):
+        return False
+    if rule.verbs and verb not in rule.verbs:
+        return False
+    if rule.non_resource:
+        return False  # a rule of non-resource URLs only does not match a resource request
+    if rule.namespaces and ns not in rule.namespaces:
+        return False
+    if not rule.resources:
+        return True
+    combined = f"{resource}/{sub}" if sub else resource
+    for g, names, objects in rule.resources:
+        if g != group:
+            continue
+        if not names:
+            return True
+        if objects and name not in objects:
+            continue
+        for n in names:
+            if n in {combined, "*"} or (sub and n == f"*/{sub}") or (n.endswith("/*") and n[:-2] == resource):
+                return True
+    return False
+
+
+def written(
+    policy: Policy,
+    user: str,
+    groups: tuple[str, ...],
+    verb: str,
+    ns: str,
+    group: str,
+    resource: str,
+    sub: str,
+    name: str,
+) -> tuple[str, frozenset[str], int | None]:
+    """(level, stages left out, the rule's index) at which ``policy`` writes this request; level None, and index
+    None, when no rule matches it (G552)."""
+    for rule in policy.rules:
+        if _rule_takes(rule, user, groups, verb, ns, group, resource, sub, name):
+            return rule.level, rule.omitted, rule.index
+    return "None", policy.omitted, None
+
+
+def contradicted(policy: Policy, shapes: dict[Any, int], dropped: int = 0) -> list[str]:
+    """Where the log says ``policy`` is not the policy that wrote it (Fable FP-7, G552): a request written that the
+    policy writes nothing for, written at a stage it leaves out, or at a level it does not give. A policy that is not
+    the one the cluster ran cannot say what the log leaves out, so the reading of what is absent rests on nothing.
+    One line per rule and what it says, with how many lines of the log contradict it and one of them."""
+    found: dict[tuple[str, str], list[Any]] = {}
+    for (level, stage, user, groups, verb, ns, group, resource, sub, name), count in shapes.items():
+        expect, omitted, index = written(policy, user, groups, verb, ns, group, resource, sub, name)
+        rule = f"rule {index}" if index is not None else "no rule"
+        if expect == "None":
+            why = f"{rule} writes nothing for such a request"
+        elif stage in omitted:
+            why = f"{rule} leaves out the {stage} stage"
+        elif level != expect:
+            why = f"{rule} writes it at {expect}, and the log holds it at {level}"
+        else:
+            continue
+        what = f"{verb} {group + '/' if group else ''}{resource}{'/' + sub if sub else ''} by {user or '(no user)'}"
+        seen = found.setdefault((rule, why), [0, what])
+        seen[0] += count
+    out = [
+        f"is not the one that wrote the log: {why} -- {n:,} line(s), such as {what}"
+        for (_, why), (n, what) in sorted(found.items())
+    ]
+    if dropped:
+        out.append(
+            f"was held against {len(shapes):,} kinds of request in the log, and {dropped:,} line(s) of further kinds "
+            "were not compared"
+        )
+    return out if found else []
+
+
+def apply(policy: Policy, log: Any) -> None:
+    """Set what ``policy`` says about the audit log ``log`` (a `runtime.Log`): the requests it leaves unwritten, what
+    of it this reader could not read, where the log contradicts it (G552), and its notes."""
+    log.blind = blind(policy)
+    log.policy_unread = unread(policy) + contradicted(policy, log.shapes, log.shapes_dropped)
+    log.policy_notes = notes(policy)

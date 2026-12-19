@@ -90,6 +90,35 @@ LEASE_MIN_RENEWALS = 30
 GAP_REASONS = 3
 
 
+#: (level, stage, user, groups, verb, namespace, API group, resource, subresource, name) of one request (G552).
+Shape = tuple[str, str, str, tuple[str, ...], str, str, str, str, str, str]
+#: Kinds of request kept for the policy check: a cluster's objects, not its lines.
+MAX_SHAPES = 200_000
+
+
+def _shape(item: dict[str, Any], event: Event) -> Shape | None:
+    """The request as `--audit-policy` matches it, with what the API server wrote for it; None for a request to a
+    non-resource URL, which no rule read here decides, or a line without its level or stage."""
+    level, stage = _text(item.get("level")), _text(item.get("stage"))
+    if not level or not stage or not isinstance(item.get("objectRef"), dict) or not event.resource:
+        return None
+    user = item.get("user")
+    groups = user.get("groups") if isinstance(user, dict) else None
+    named = tuple(sorted(g for g in groups if isinstance(g, str))) if isinstance(groups, list) else ()
+    return (
+        level,
+        stage,
+        event.authenticated,
+        named,
+        event.verb,
+        event.ns,
+        event.group,
+        event.resource,
+        event.sub,
+        event.name,
+    )
+
+
 @dataclass
 class Span:
     """One file of the audit log (rt36 H3): when each event in it was written, and how many carry no time."""
@@ -385,6 +414,11 @@ class Log:
     policy_notes: list[str] = field(default_factory=list)
     #: (source, field, value) -> events carrying a value no table in containment.enums decides (G536).
     unjudged: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    #: Each kind of resource request the log holds, as the audit policy matches it (level, stage, user, groups, verb,
+    #: namespace, API group, resource, subresource, name) -> how many lines: held against `--audit-policy` (G552).
+    shapes: dict[Shape, int] = field(default_factory=dict)
+    #: Lines whose kind was not kept once ``MAX_SHAPES`` kinds were.
+    shapes_dropped: int = 0
 
     @property
     def dated(self) -> int:
@@ -823,6 +857,12 @@ def read(
                 log.unread += 1
                 continue
             event = _event(item)
+            shape = _shape(item, event)
+            if shape is not None:
+                if shape in log.shapes or len(log.shapes) < MAX_SHAPES:
+                    log.shapes[shape] = log.shapes.get(shape, 0) + 1
+                else:
+                    log.shapes_dropped += 1
             for fld, value in _unjudged(event):
                 key = ("audit-log", fld, value)
                 log.unjudged[key] = log.unjudged.get(key, 0) + 1

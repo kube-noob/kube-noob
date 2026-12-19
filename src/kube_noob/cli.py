@@ -6367,8 +6367,7 @@ def _posture_contain_run(a: argparse.Namespace, fmt: str) -> int:
             policy_text = _read(a.audit_policy) if a.audit_policy else evidence.text(ev_policy[0])
             policy_digest = hashlib.sha256(policy_text.encode("utf-8", "replace")).hexdigest()
             policy = auditpolicy.load(policy_text)
-            log.blind = auditpolicy.blind(policy)
-            log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
+            auditpolicy.apply(policy, log)
     sensed = None
     if a.sensor_events or ev_sensor:
         from kube_noob.containment import sensors
