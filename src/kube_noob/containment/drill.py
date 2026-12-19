@@ -643,8 +643,7 @@ def _assess(inputs: Inputs, prof: Profile, digest: str) -> dict[str, Any]:
     log = runtime.read(inputs.audit, since=inputs.since) if inputs.audit is not None else None
     if log is not None and inputs.policy is not None:
         policy = auditpolicy.load(inputs.policy)
-        log.blind = auditpolicy.blind(policy)
-        log.policy_unread, log.policy_notes = auditpolicy.unread(policy), auditpolicy.notes(policy)
+        auditpolicy.apply(policy, log)
     sensed = sensors.read(inputs.sensor) if inputs.sensor is not None else None
     return assess.assess_documents(
         copy.deepcopy(inputs.docs),
