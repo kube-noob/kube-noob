@@ -13,6 +13,7 @@ from typing import Any
 
 import jsonschema
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 VIDEO = ROOT / "demos" / "video"
@@ -242,3 +243,9 @@ def test_the_rollout_lesson_is_in_the_video_and_its_lines_say_what_its_bundles_s
     scenes = {s.get("walk"): s for s in _spec()["videos"]["lessons"]["scenes"] if s["kind"] == "hops"}
     broken = scenes["rollout_broken"]["vo"]
     assert "tag" in broken and "liveness" in broken and "grace period" in broken
+    # The words the line types are the broken bundle's own values, so the line cannot outlive the bundle.
+    bundle = (ROOT / "tests" / "fixtures" / "mechanism" / "rollout" / "broken" / "bundle.yaml").read_text("utf-8")
+    pod = yaml.safe_load(bundle)["spec"]["template"]["spec"]
+    assert "every second" in broken and pod["containers"][0]["livenessProbe"]["periodSeconds"] == 1
+    assert "grace period of zero" in broken and pod["terminationGracePeriodSeconds"] == 0
+    assert "@sha256:" not in pod["containers"][0]["image"]

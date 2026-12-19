@@ -281,7 +281,7 @@ LAYOUTS: dict[str, Layout] = {
             "the-selector-keeps-its-pods": Spot(_WORKLOAD),
             "the-controller-sees-the-new-template": Spot((40.0, 66.0), "rack", "Controller manager", word="CTRL"),
             "the-new-image-is-pinned": Spot(_WORKLOAD),
-            "a-cold-start-is-not-killed": Spot(_WORKLOAD),
+            "liveness-is-not-a-hair-trigger": Spot(_WORKLOAD),
             "new-pods-say-when-they-are-ready": Spot(_WORKLOAD),
             "the-controller-trades-old-pods-for-new": Spot(_EDGE, "rack", "Old and new ReplicaSets", word="RS"),
             "old-pods-get-time-to-finish": Spot(_WORKLOAD),

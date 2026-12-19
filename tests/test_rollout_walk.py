@@ -29,7 +29,7 @@ LESSON = "mech-cp-roll-out-a-new-version"
 JUDGED = {
     "the-selector-keeps-its-pods": ("KN-V010",),
     "the-new-image-is-pinned": ("KN-S012",),
-    "a-cold-start-is-not-killed": ("KN-C003",),
+    "liveness-is-not-a-hair-trigger": ("KN-C003",),
     "new-pods-say-when-they-are-ready": ("KN-C001",),
     "old-pods-get-time-to-finish": ("KN-C011",),
 }
@@ -83,20 +83,24 @@ def _did(rule: str, docs: list[dict[str, Any]]) -> str:
         ("KN-S012", _docs("broken"), "fires"),
         ("KN-S012", _changed(lambda d: _container(d).update(image="registry.example.com/web:latest")), "fires"),
         ("KN-S012", [UNRELATED], "abstains"),
+        ("KN-S012", [*_docs(), UNRELATED], "silent"),
         # The cold-start hop: no liveness probe is KN-C002's question, not this one's, so it stays silent.
         ("KN-C003", _docs(), "silent"),
         ("KN-C003", _docs("broken"), "fires"),
         ("KN-C003", _changed(lambda d: _container(d).pop("livenessProbe")), "silent"),
         ("KN-C003", [UNRELATED], "abstains"),
+        ("KN-C003", [*_docs(), UNRELATED], "silent"),
         # The readiness hop.
         ("KN-C001", _docs(), "silent"),
         ("KN-C001", _changed(lambda d: _container(d).pop("readinessProbe")), "fires"),
         ("KN-C001", [UNRELATED], "abstains"),
+        ("KN-C001", [*_docs(), UNRELATED], "silent"),
         # The old pods' hop: unset is the 30 s default, 0 is the kill.
         ("KN-C011", _docs(), "silent"),
         ("KN-C011", _docs("broken"), "fires"),
         ("KN-C011", _changed(lambda d: _pod(d).pop("terminationGracePeriodSeconds")), "silent"),
         ("KN-C011", [UNRELATED], "abstains"),
+        ("KN-C011", [*_docs(), UNRELATED], "silent"),
     ],
 )
 def test_the_measurement_table(rule: str, docs: list[dict[str, Any]], expected: str) -> None:
@@ -123,7 +127,7 @@ def test_the_walk_reaches_its_verdict_and_never_counts_what_it_did_not_check(
     assert broken == (
         set()
         if which == "complete"
-        else {"the-new-image-is-pinned", "a-cold-start-is-not-killed", "old-pods-get-time-to-finish"}
+        else {"the-new-image-is-pinned", "liveness-is-not-a-hair-trigger", "old-pods-get-time-to-finish"}
     )
 
 
@@ -154,3 +158,29 @@ def test_a_rollout_that_also_breaks_its_selector_is_broken_at_the_first_hop() ->
     assert walked["verdict"] == "broken"
     assert walked["steps"][0]["verdict"] == M.FAILS
     assert [f["ruleId"] for f in walked["steps"][0]["findings"]] == ["KN-V010"]
+
+
+def _as_kind(kind: str) -> list[dict[str, Any]]:
+    """The complete bundle's workload as another kind: a Pod gets the template's spec, the others keep the template."""
+    d = copy.deepcopy(_docs()[0])
+    if kind == "Pod":
+        return [{"apiVersion": "v1", "kind": "Pod", "metadata": d["metadata"], "spec": _pod(d)}]
+    d["kind"] = kind
+    d["spec"].pop("strategy", None)
+    d["spec"].pop("progressDeadlineSeconds", None)
+    if kind == "DaemonSet":
+        d["spec"].pop("replicas", None)
+    if kind == "StatefulSet":
+        d["spec"]["serviceName"] = "web"
+        d["spec"]["updateStrategy"] = {"type": "OnDelete"}
+    return [d]
+
+
+@pytest.mark.parametrize("kind", ["Pod", "StatefulSet", "DaemonSet"])
+def test_a_workload_that_is_not_a_deployment_stops_the_walk(kind: str) -> None:
+    """Every observable hop `needs` a Deployment, so a StatefulSet rolled out OnDelete, a DaemonSet or a bare Pod is not
+    walked as if it were one. Each of these walked `complete` at exit 0 with `reads:` in place of `needs:` (G554
+    review), and no other test told the two apart."""
+    report = analyze(yaml.safe_dump_all(_as_kind(kind)), "kubernetes", None, partial_bundle=False).as_dict()
+    walked = M.walk(M.lessons()[LESSON], report)
+    assert (walked["verdict"], walked["exitCode"], walked["stoppedAt"]) == ("stopped", 5, "the-selector-keeps-its-pods")

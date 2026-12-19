@@ -264,7 +264,7 @@ WALKS: dict[str, tuple[str, tuple[str, ...]]] = {
         "the-selector-keeps-its-pods",
         (
             "the-new-image-is-pinned",
-            "a-cold-start-is-not-killed",
+            "liveness-is-not-a-hair-trigger",
             "new-pods-say-when-they-are-ready",
             "old-pods-get-time-to-finish",
         ),

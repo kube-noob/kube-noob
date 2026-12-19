@@ -507,8 +507,8 @@
           "min": 9.0,
           "walk": "rollout_holds",
           "caption": "{lessons.rollout.holds} hops hold. {lessons.rollout.unchecked} not checked.",
-          "vo": "Roll out a new version. A rollout is a reconcile loop: the controller watches, sees the new template, and trades old pods for new. {lessons.rollout.holds} hops are in the manifest and hold. The {lessons.rollout.unchecked} the running cluster decides are not checked.",
-          "say": "Roll out a new version. A rollout is a reconcile loop: the controller watches, sees the new template, and trades old pods for new. {lessons.rollout.holds:words} hops are in the manifest, and hold. The {lessons.rollout.unchecked:words} the running cluster decides are not checked."
+          "vo": "Roll out a new version. A rollout is a reconcile loop: the controller watches, sees the new template, and trades old pods for new. {lessons.rollout.holds} hops are in the manifest and hold. The {lessons.rollout.unchecked} no rule reads are not checked, and not counted as passed.",
+          "say": "Roll out a new version. A rollout is a reconcile loop: the controller watches, sees the new template, and trades old pods for new. {lessons.rollout.holds:words} hops are in the manifest, and hold. The {lessons.rollout.unchecked:words} no rule reads are not checked, and not counted as passed."
         },
         {
           "kind": "hops",

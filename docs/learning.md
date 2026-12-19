@@ -203,11 +203,14 @@ What happens after you change a Deployment. Nothing "runs" a rollout: the Deploy
 sees that the pod template changed, and keeps creating and deleting pods until what runs matches what you asked for.
 That is a reconcile loop, and this walk follows it in eight hops. Five are in the manifest: the selector matches the
 template it rolls out (KN-V010); every container names its image by digest, so every new pod runs the reviewed bytes
-(KN-S012, which reads a version tag at INFO); no liveness probe kills a new pod for starting slowly (KN-C003); the
+(KN-S012, which reads a version tag at INFO); no liveness probe fires on a single miss or faster than every 5 seconds
+(KN-C003, which does not read initialDelaySeconds or a startupProbe); the
 containers declare a readiness probe, which is how the controller knows a new pod can serve before it takes an old one
 away (KN-C001); and no pod template sets a grace period of zero (KN-C011). The three between them -- the controller
 seeing the new template and writing a new ReplicaSet, trading old pods for new within `maxSurge` and `maxUnavailable`,
-and each old pod's kubelet stopping it -- are **not checked**, because a running cluster decides them.
+and each old pod's kubelet stopping it -- are **not checked**: a running cluster decides them, and the strategy fields
+that shape the second (`type`, `maxSurge`, `maxUnavailable`, `paused`) are in the manifest but no rule in this build
+reads them.
 
 Two things the walk does not do, on purpose. A PodDisruptionBudget does not slow a rollout, so no hop reads one. And a
 ReadWriteOnce claim mounted by a rolling Deployment can leave the surge pod stuck on a Multi-Attach error: `kube-noob
