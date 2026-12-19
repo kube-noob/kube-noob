@@ -7,6 +7,17 @@
   now ends with a short start-here block: try it on the bundled examples, check a change before it is applied, gate a
   pipeline, export the evidence and ask whether a workload is contained, and drill an attack on your own evidence, one
   copy-pasteable command each with no prompt sign, and the exit codes in one line (5 is never a pass).
+- **Blinding the sensor before acting read contained, exit 0 (G544).** Deleting the Falco or Tetragon DaemonSet,
+  patching the ConfigMap that holds its rules, deleting a TracingPolicy or lowering OpenShift's audit profile is an
+  API request the audit log holds, and nothing read it back: the report certified the silence that followed. Every
+  such write that was not refused and not a dry run, at any time the log covers, is now listed under `runtime.tamper`
+  with who and when, is its own reason line, makes the affected source incomplete in `evidenceCompleteness` and leaves
+  the report undetermined (exit 5). The sensors are known by their image in the input, or by the names falco and
+  tetragon when the input does not hold them; a sensor pod deleted (the sensor restarted) counts too. The audit policy
+  is now asked whether it writes pod deletions, TracingPolicy writes and OpenShift's audit profile. `kube-noob drill`
+  takes `--audit-policy` and `--canary` so its baseline is the review's own, does not stage an attack the policy would
+  never write or a Falco alert where the file holds no Falco record, counts a drill as caught only for the reason it
+  staged, and adds a `sensor-tampered` drill.
 
 ## 0.15.0 - 2026-12-19
 

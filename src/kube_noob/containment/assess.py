@@ -264,6 +264,7 @@ def assess_documents(
             input_digest=log.digest,
             nodes=_node_docs(data),
             endpoints=sensors.endpoints if sensors is not None else None,
+            docs=data,
         )
         for ref, by_objective in seen_edges.items():
             for oid, found in by_objective.items():
@@ -343,11 +344,15 @@ def assess_documents(
         witness=sensed.get("canary") if sensed else None,
         cloud_log=cloud,
         cloud_reasons=clouded["reasons"] if clouded else None,
+        # G544: a source whose DaemonSet, rules or audit profile was changed in the log is incomplete.
+        tampered=ran.get("tamperBySource") if ran is not None else None,
         # When the input was collected, and the nodes it places a reviewed pod on: a sensor's proof is of a time and
         # of a node, and has to be of these (rt37 M3).
         since=runtime.parse_time(collected_at) if collected_at else (log.since if log is not None else None),
         reviewed=frozenset(str(s.spec["nodeName"]) for _, s in named if s.spec.get("nodeName")),
     )
+    if ran is not None:
+        ran.pop("tamperBySource", None)
     rested = {a for rs in by_ref.values() for r in rs for e in r.edges for a in e.assumptions}
     states = [w["verdict"] for w in workloads]
     if not workloads or refused or not_read or (ran is not None and ran["reasons"]) or (sensed and sensed["reasons"]):

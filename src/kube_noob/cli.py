@@ -2369,6 +2369,13 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--sensor-events", action="append", default=[], help="Falco, Tetragon or Hubble JSON lines")
     dr.add_argument("--collected-at", default=None, help="when the manifests were collected (RFC 3339 with a zone)")
     dr.add_argument(
+        "--audit-policy",
+        default=None,
+        help="the audit policy that wrote --audit-log, as for `posture contain`: a drill it would not write is "
+        "not staged",
+    )
+    dr.add_argument("--canary", default=None, help="the canary nonce, as for `posture contain`")
+    dr.add_argument(
         "--only", action="append", default=[], help="run only this drill (repeat); `--only list` names them"
     )
     hk = sub.add_parser(
@@ -6116,6 +6123,10 @@ def _drill_cmd(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("drill reads its manifests from files, not standard input")
     if a.collected_at:
         runtime.parse_time(a.collected_at)
+    if a.audit_policy and not a.audit_log:
+        raise ConfigError("--audit-policy says what wrote --audit-log; give the log too")
+    if a.audit_policy and not Path(a.audit_policy).is_file():
+        raise ConfigError(f"--audit-policy names one file: {a.audit_policy}")
     for flag, files in (("--audit-log", a.audit_log), ("--sensor-events", a.sensor_events)):
         for f in files:
             if not Path(f).is_file():
@@ -6144,6 +6155,8 @@ def _drill_cmd(a: argparse.Namespace, fmt: str) -> int:
         sensor=lines(a.sensor_events, "utf-8-sig"),
         since=a.collected_at,
         only=tuple(a.only),
+        policy=_read(a.audit_policy) if a.audit_policy else None,
+        canary=a.canary,
     ).as_dict()
     if a.format == "text":
         for line in drill.render_text(report):
