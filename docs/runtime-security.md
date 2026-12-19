@@ -899,7 +899,9 @@ without what the API server writes, and apart from it every status field a reade
 addresses, phase and UID, a Node's addresses, a controller's replica counts); a Secret's key names are bound and its
 values never are -- the profile and the assumptions and CNI it names, every evidence file's path and SHA-256 and the
 flags that named it, `--collected-at`, the canary's nonce and what it witnessed, the `kube-noob collect` marker, the
-report's digest, and every workload's verdict with each objective's state. With `--fix`, the reviewed manifests are
+report's digest, the code that decided (`scope.code`: a digest of every file of the kube-noob package that ran, by
+its path inside the package, G553), and every workload's verdict with each objective's state. With `--fix`, the
+reviewed manifests are
 the fixed ones: the receipt holds their digests, their verdict read with the same profile and evidence, and the
 remediation section's counts. There is no clock and no absolute path in it, so the same review writes the same bytes
 in any checkout. It prints its `payloadDigest`.
@@ -915,7 +917,9 @@ exits with the worse of this run's verdict and the receipt's: a verdict that got
 because evidence can only take a verdict away. A receipt that cannot be read, is of another schema, version or command,
 whose payload does not match its digest, whose integrity or envelope block is not the one kube-noob writes, or that is
 not consistent with itself is refused with exit 4 before anything is assessed. Bytes that differ while nothing bound
-does (a status field no reader reads, a comment, a Secret's value) are a note, not a failure. With a receipt checked,
+does (a status field no reader reads, a comment, a Secret's value) are a note, not a failure. So is a run by other code
+than the receipt's: a version string does not pin the readers and decision tables that decided, the code digest
+does, and `receiptCheck.receipt` gives both (`codeDigest`, `codeDigestNow`). With a receipt checked,
 `exitCode` in `--format json` and `yaml` is the command's and the assessment's own is `assessmentExitCode`; the text
 view's first line and the page's headline are the receipt's outcome.
 
