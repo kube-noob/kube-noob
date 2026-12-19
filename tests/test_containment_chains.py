@@ -416,7 +416,11 @@ def test_a_write_from_before_the_input_was_collected_is_not_a_step() -> None:
     early = _bind(40) | {"stageTimestamp": "2026-12-08T09:59:30Z", "requestReceivedTimestamp": "2026-12-08T09:59:30Z"}
     report = _run([HOME, early, _review(20)])
     assert report["runtime"]["chains"] == []
-    assert report["verdict"] == "contained"
+    # Not a step, and not a pass either: the input holds no RoleBinding "evil", so the write is not in it (G548).
+    assert report["verdict"] == "undetermined"
+    assert [c["how"] for c in report["runtime"]["changed"]] == [
+        "before the input was collected at 2026-12-08T10:00:00+00:00, and the input does not hold it"
+    ]
 
 
 def test_a_pods_token_entering_another_pod_is_its_own_step() -> None:

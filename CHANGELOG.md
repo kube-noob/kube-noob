@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A write dated just before `--collected-at` was taken to be in the input, whether or not it was (G548).** A
+  ClusterRoleBinding created 30 seconds before the collection time that the export did not hold, or a NetworkPolicy
+  deleted a second before it that the export still held, read contained, exit 0: a slow export or a skewed clock
+  hid it. The last accepted write to each object before the collection is now held against the input; where the
+  input contradicts it, it counts as a change after the review, listed under `runtime.changed` with why.
+  `kube-noob drill` stages it as `write-before-collection`.
 - **A shell in a container the pod spec does not name was listed and the workload read contained (G547).** A
   container started beside a reviewed pod through the container runtime never reaches the API server; Tetragon saw
   it, the review noted it and still passed. Whatever such a container runs now leaves RC-1 undetermined, and

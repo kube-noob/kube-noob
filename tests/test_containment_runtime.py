@@ -170,7 +170,8 @@ def test_an_exec_into_a_pod_nothing_here_owns_is_named_and_not_dropped() -> None
 
 @pytest.mark.parametrize("at", ["2026-12-08T09:59:59Z", "2026-12-08T09:59:59.999999Z"])
 def test_a_change_from_before_the_input_was_collected_is_already_in_it(at: str) -> None:
-    before = _event("delete", "networkpolicies", "deny", "networking.k8s.io", at=at)
+    # The input agrees: it holds no policy "old". One it still holds is a contradiction (G548).
+    before = _event("delete", "networkpolicies", "old", "networking.k8s.io", at=at)
     assert _run([before, QUIET])["verdict"] == "contained"
     assert _run([before, QUIET], since=None)["verdict"] == "undetermined"  # nobody said when the input was collected
 
