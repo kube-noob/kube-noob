@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Deleting a stretch of the audit log but another node's Lease renewals hid it (G556).** G550 reads a silence in
+  the whole file; keeping one node's renewals kept the file busy. Each node's own renewals are now read too: a node
+  that renews nothing for longer than four of its intervals, with no write by the node controller marking it (as a
+  real outage leaves), is a hole, and the audit log is incomplete.
 - **An `--audit-policy` that was not the cluster's was believed (G552).** What a quiet audit log rules out is read from
   the policy given, and nothing checked that the policy wrote that log: a template or an older copy claiming every
   exec is logged made a log with no exec mean nobody ran one. Each resource request in the log is now matched
