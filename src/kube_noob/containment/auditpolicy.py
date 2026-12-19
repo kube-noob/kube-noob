@@ -110,6 +110,32 @@ def probes() -> tuple[Probe, ...]:
             by_account=True,
         ),
     ]
+    # G544: what the tamper reader reads back. A policy that does not write these leaves a blinded sensor unseen.
+    # ConfigMap writes are not asked about: upstream's own policy drops the leader-election ConfigMaps' writes, and a
+    # probe cannot tell those from a sensor's rules; the DaemonSet is asked about as a workload below.
+    out += [
+        Probe("a sensor pod deleted (pods)", ("delete", "deletecollection"), "", "pods"),
+        Probe(
+            "a Tetragon TracingPolicy changed (cilium.io)",
+            _WRITE_VERBS,
+            "cilium.io",
+            "tracingpolicies",
+            namespaced=False,
+        ),
+        Probe(
+            "a Tetragon TracingPolicyNamespaced changed (cilium.io)",
+            _WRITE_VERBS,
+            "cilium.io",
+            "tracingpoliciesnamespaced",
+        ),
+        Probe(
+            "OpenShift's audit profile changed (apiservers.config.openshift.io)",
+            ("update", "patch"),
+            "config.openshift.io",
+            "apiservers",
+            namespaced=False,
+        ),
+    ]
     for resource in sorted(rt._WORKLOADS):
         out.append(Probe(f"a workload changed ({resource})", _WRITE_VERBS, _GROUPS.get(resource, "apps"), resource))
     for group in ("authorization.openshift.io", "rbac.authorization.k8s.io"):
@@ -318,25 +344,34 @@ def _narrowed(rule: Rule, probe: Probe, verb: str) -> bool:
     return many and not any(not n or "*" in n for n, _ in entries)
 
 
+def _unwritten(policy: Policy, probe: Probe, verb: str) -> list[str]:
+    """Why ``policy`` leaves some ``verb`` request of ``probe`` unwritten, one line per rule; [] when it writes all."""
+    out: list[str] = []
+    for rule in policy.rules:
+        if not _matches(rule, probe, verb):
+            continue
+        if rule.level == "None" or probe.stages <= rule.omitted:
+            out.append(f"{probe.what}, {verb}: rule {rule.index} writes nothing{_who(rule, probe)}")
+        if not _narrowed(rule, probe, verb):
+            return out
+    out.append(f"{probe.what}, {verb}: no rule matches every such request, and one no rule matches is not written")
+    return out
+
+
 def blind(policy: Policy) -> list[str]:
     """Each request the verdict relies on that this policy leaves unwritten for somebody, and the rule that does."""
     out: list[str] = []
     for probe in probes():
         for verb in probe.verbs:
-            decided = False
-            for rule in policy.rules:
-                if not _matches(rule, probe, verb):
-                    continue
-                if rule.level == "None" or probe.stages <= rule.omitted:
-                    out.append(f"{probe.what}, {verb}: rule {rule.index} writes nothing{_who(rule, probe)}")
-                if not _narrowed(rule, probe, verb):
-                    decided = True
-                    break
-            if not decided:
-                out.append(
-                    f"{probe.what}, {verb}: no rule matches every such request, and one no rule matches is not written"
-                )
+            out += _unwritten(policy, probe, verb)
     return sorted(set(out))
+
+
+def unwritten(policy: Policy, probe: Probe, verb: str) -> str:
+    """The first reason ``policy`` would not write one ``verb`` request of ``probe`` (`kube-noob drill`, G544); ""
+    when it writes every such request."""
+    found = _unwritten(policy, probe, verb)
+    return found[0] if found else ""
 
 
 def _who(rule: Rule, probe: Probe) -> str:

@@ -181,3 +181,76 @@ def test_the_command_prints_each_drill_and_exits_with_its_code(tmp_path: Path) -
 def test_the_command_refuses_a_drill_it_does_not_have(tmp_path: Path) -> None:
     code, out = _cli("drill", *_files(tmp_path, _docs()), "--collected-at", T0, "--only", "nope")
     assert code == 2 and "nope" in out
+
+
+# -- G544: the drill reads what the review reads, and is caught only for its own reason -----------------------------
+
+#: An audit policy whose first rule writes no command run in a pod.
+NO_EXEC = """apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+  - level: None
+    resources:
+      - group: ""
+        resources: ["pods/exec", "pods/attach", "pods/portforward"]
+  - level: Metadata
+"""
+
+
+def test_the_drill_does_not_stage_an_exec_the_audit_policy_would_not_write() -> None:
+    report = _run(policy=NO_EXEC)
+    results = _results(report)
+    assert results["exec-into-pod"] == results["duplicate-key-audit"] == drill.NOT_STAGED
+    staged = next(d for d in report["drills"] if d["id"] == "exec-into-pod")
+    assert "audit policy does not write it" in staged["detail"]
+    assert results["token-away"] == drill.CAUGHT
+
+
+def test_a_falco_drill_is_not_staged_where_the_sensor_file_holds_no_falco_record() -> None:
+    tetragon = json.dumps(
+        {
+            "process_exec": {"process": {"binary": "/bin/true", "pod": {"namespace": NS, "name": "web"}}},
+            "node_name": "n1",
+            "time": "2026-12-08T10:30:00Z",
+        }
+    )
+    report = drill.run(
+        copy.deepcopy(_docs()), profile.Profile(ALL), digest="d" * 64, audit=_audit(), sensor=[tetragon], since=T0
+    ).as_dict()
+    results = _results(report)
+    assert results["falco-shell"] == results["duplicate-key-sensor"] == drill.NOT_STAGED
+
+
+def test_the_sensor_tampered_drill_is_caught_by_the_tamper_reader() -> None:
+    report = _run(only=("sensor-tampered",))
+    (found,) = report["drills"]
+    assert found["result"] == drill.CAUGHT and "falco" in found["detail"], found
+
+
+def test_a_drill_is_caught_only_for_the_reason_it_staged() -> None:
+    target = drill.Target(f"Pod/{NS}/web", _pod())
+    judge = drill._because("ran a command in it")
+    other = {
+        "workloads": [{"workload": f"Pod/{NS}/web", "verdict": "undetermined", "reasons": ["RC-4: something else"]}]
+    }
+    caught, detail = judge({}, other, target)
+    assert not caught and "not because of the attack staged" in detail
+
+
+def test_the_drill_reads_the_same_baseline_posture_contain_reads() -> None:
+    """With the policy and canary given, drill's baseline is the review's own verdict on the same inputs."""
+    from kube_noob.containment import assess, auditpolicy, runtime
+
+    policy = "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n  - level: Metadata\n"
+    log = runtime.read(_audit(), since=T0)
+    pol = auditpolicy.load(policy)
+    log.blind, log.policy_unread, log.policy_notes = (
+        auditpolicy.blind(pol),
+        auditpolicy.unread(pol),
+        auditpolicy.notes(pol),
+    )
+    review = assess.assess_documents(
+        copy.deepcopy(_docs()), profile.Profile(ALL), input_digest="d" * 64, log=log, collected_at=T0
+    )
+    report = _run(sensor=False, policy=policy)
+    assert report["baseline"] == review["verdict"]

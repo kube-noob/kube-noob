@@ -537,9 +537,9 @@ def test_the_catalogue_lists_each_new_control_with_its_evidence_source() -> None
     persist, tamper, gate = by_id["RUN-PERSIST"], by_id["RUN-TAMPER"], by_id["RUN-EXEC-GATE"]
     assert persist["evidence"] == ["--sensor-events"]
     assert gate["evidence"] == ["--audit-log"]
-    # The guard writes Audit annotations into the API server's log; no reader takes a verdict from them yet.
-    assert tamper["evidence"] == []
-    assert any("not read back" in c for c in tamper["checks"])
+    # G544: what got past the guard is read back from the audit log (it used to say "not read back").
+    assert tamper["evidence"] == ["--audit-log"]
+    assert any("read back by posture contain --audit-log (G544)" in c for c in tamper["checks"])
     for c in (persist, tamper, gate):
         assert c["family"] == "runtime-evidence" and c["command"].startswith("kube-noob posture tripwires")
         assert c["id"] in controls.NIST
