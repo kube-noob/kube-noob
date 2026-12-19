@@ -322,6 +322,27 @@ def _stage_falco(inputs: Inputs, t: Target, ts: str) -> str:
     return why
 
 
+RENAMED_RULE = "kube-noob drill: interactive session"
+
+
+def _stage_renamed(inputs: Inputs, t: Target, ts: str) -> str:
+    """Falco's "Terminal shell in container" under a name of the operator's own, at Notice as Falco ships it: only
+    its output fields say what it is (G551)."""
+    why = _needs_falco(inputs)
+    if not why and inputs.sensor is not None:
+        event = _falco(t, ts, priority="Notice")
+        event["rule"] = RENAMED_RULE
+        event["output"] = f"Notice {RENAMED_RULE}"
+        event["output_fields"] |= {
+            "evt.type": "execve",
+            "proc.name": "bash",
+            "proc.exepath": "/bin/bash",
+            "proc.tty": 34816,
+        }
+        inputs.sensor.append(json.dumps(event))
+    return why
+
+
 def _stage_falco_twice(inputs: Inputs, t: Target, ts: str) -> str:
     why = _needs_falco(inputs)
     if not why and inputs.sensor is not None:
@@ -495,6 +516,15 @@ DRILLS: tuple[Drill, ...] = (
         "give Falco's JSON output for the pod's node, with k8s.ns.name and k8s.pod.name in output_fields",
         _stage_falco,
         _because("falco rule"),
+    ),
+    Drill(
+        "renamed-shell-rule",
+        "Falco's terminal-shell rule copied under the operator's own name, at Notice, firing for a shell in the pod",
+        "G551",
+        "sensor-events",
+        "give Falco's JSON output with the rule's output fields (evt.type, proc.name, proc.tty, container.id)",
+        _stage_renamed,
+        _because(RENAMED_RULE),
     ),
     Drill(
         "duplicate-key-sensor",

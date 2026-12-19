@@ -299,3 +299,8 @@ def test_the_accounts_token_bound_to_no_pod_used_from_elsewhere_is_caught() -> N
     report = _run(_docs(_placed(), _node()), only=("unbound-token",))
     (found,) = report["drills"]
     assert found["result"] == drill.CAUGHT and "bound to no pod" in found["detail"], found
+
+
+def test_a_renamed_shell_rule_at_notice_is_caught_by_its_fields() -> None:
+    (found,) = _run(only=("renamed-shell-rule",))["drills"]
+    assert found["result"] == drill.CAUGHT and drill.RENAMED_RULE in found["detail"], found

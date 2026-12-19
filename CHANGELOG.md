@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Falco's terminal-shell rule copied under another name was only a note (G551).** Below Warning, Falco rules were
+  read by their stock names; an operator's copy of "Terminal shell in container" under a name of their own, at
+  Notice as Falco ships it, read contained for a shell in a reviewed pod, exit 0. Any rule whose output fields
+  record an exec of a shell, with a terminal attached, in a container is now read as that rule. `kube-noob drill`
+  stages it as `renamed-shell-rule`.
 - **A reviewed workload's service account token that names no pod was never compared (G549).** A legacy Secret
   token, or one a TokenRequest minted with no bound object, used from an outside address left the workload
   contained, exit 0: only pod-bound tokens were held against the pod's address. Such a token is now held against

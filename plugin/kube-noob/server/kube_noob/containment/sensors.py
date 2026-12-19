@@ -75,6 +75,11 @@ SHELL_PATHS = (
     "/usr/bin/bash",
 )
 NOT_WITNESSED = "not witnessed: run posture tripwires --canary"
+#: The names a shell runs under (`proc.name`, the kernel's comm, which a copy keeps): with `SHELL_PATHS` for
+#: `proc.exepath`, what makes an exec a shell's when a rule's name says nothing (G551).
+SHELL_NAMES = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "busybox"})
+#: Falco's `evt.type` for a process started.
+EXEC_TYPES = frozenset({"execve", "execveat"})
 
 BASIS = "runtime sensor alerts (Falco, Tetragon), as read by kube_noob.containment.sensors"
 NOTE = "a sensor that raised no alert is not evidence that nothing happened"
@@ -944,6 +949,8 @@ class Alert:
     access: Access | None = None
     #: A Falco rule below Warning, kept for what its access may show (rt28 H1): no edge unless a primitive is judged.
     quiet: bool = False
+    #: What the event's own fields show when its rule's name says nothing (G551), for the reason.
+    shown: str = ""
 
 
 @dataclass
@@ -1396,6 +1403,25 @@ def _kprobe_primitive(hook: str, event: dict[str, Any]) -> _Read:
     return _Read(None, unread)
 
 
+def _terminal_shell(fields: dict[str, Any]) -> str:
+    """What a Falco event records when it is Falco's own "Terminal shell in container" under any name (G551, Fable
+    FP-6): a shell executed (`evt.type`), a terminal attached (`proc.tty` not 0), in a container (`container.id`, not
+    the host). Empty when any of the three is missing: a shell with no terminal is a script, and a rule's name alone
+    is read by :func:`stock`."""
+    if _text(fields.get("evt.type")).lower() not in EXEC_TYPES:
+        return ""
+    name, path = _text(fields.get("proc.name")), _text(fields.get("proc.exepath"))
+    if name not in SHELL_NAMES and path not in SHELL_PATHS:
+        return ""
+    tty = fields.get("proc.tty")
+    if isinstance(tty, bool) or not isinstance(tty, int | str) or str(tty).strip() in {"", "0"}:
+        return ""
+    container = _text(fields.get("container.id"))
+    if not container or container == "host":
+        return ""
+    return f"an interactive shell ({path or name}) with a terminal attached ({tty}), as its own fields record"
+
+
 def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Quiet | bool | None:
     """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
@@ -1421,6 +1447,10 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Q
     # own priority, it is read as before.
     if level in FALCO_QUIET and _text(fields.get("container.id")) == "host":
         objective = None
+    # G551: a rule no list names that records a terminal shell in a container is that rule, renamed (Fable FP-6).
+    shown = _terminal_shell(fields) if syscall and objective is None else ""
+    if shown:
+        objective = "RC-1"
     primitive = _falco_primitive(rule, fields) if objective is not None and syscall else None
     # G522: any alert's own file access, when no stock rule's name already says what it was -- below Warning too: a
     # Notice rule that shows a shell reading the token is a token read, whatever priority it was written at (rt28 H1).
@@ -1445,13 +1475,14 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Q
         _text(body.get("time")),
         _text(body.get("hostname")),
         objective or "RC-1",
-        objective is not None,
+        objective is not None and not shown,
         primitive=primitive,
         # Falco writes `host` for a process on the node itself: never placed, never a pass (rt25 H1).
         host=primitive is not None and primitive.basis == ESCAPE_BASIS and _text(fields.get("container.id")) == "host",
         unread=reading.unread,
         access=access,
         quiet=quiet,
+        shown=shown,
     )
 
 
