@@ -31,6 +31,7 @@ from typing import Any
 from kube_noob.attack_paths import _get, _name, _ns
 from kube_noob.containment import assess, auditpolicy, runtime, sensors
 from kube_noob.containment.profile import Profile
+from kube_noob.sanitize import loads_bounded
 
 SCHEMA = "kube-noob/drill v1"
 #: The address every drill uses for the attacker: TEST-NET-3 (RFC 5737), which no cluster routes.
@@ -298,6 +299,55 @@ def _stage_unbound(inputs: Inputs, t: Target, ts: str) -> str:
     return why
 
 
+#: How long a stretch of the log the deleting drill removes: 19 renewals of a node's 10 s Lease, the most the rule
+#: before G550 let through on a quiet cluster.
+DELETED_SECONDS = 190
+
+
+def _stage_deleted(inputs: Inputs, t: Target, ts: str) -> str:
+    """Every audit line written in the ``DELETED_SECONDS`` from ``ts``, deleted: what an intruder who can write the
+    log, or a pipeline that drops, leaves behind (G550). Staged only on a log with a rhythm to judge a silence by."""
+    why = _needs_audit(inputs)
+    if why or inputs.audit is None:
+        return why
+    log = runtime.read(list(inputs.audit), since=inputs.since)
+    if all(sp.threshold is None for sp in log.spans):
+        return (
+            "the audit log has no rhythm to judge a silence by (too few events, or one file sparser than one every "
+            f"{runtime.RHYTHM_CEILING:g} s): give a whole file, with the nodes' Lease renewals in it"
+        )
+    start = runtime.parse_time(ts)
+    if start is None:
+        return "the drill's own time does not parse"
+    end = start + timedelta(seconds=DELETED_SECONDS)
+    kept = []
+    for line in inputs.audit:
+        try:
+            at = runtime.parse_time(str(loads_bounded(line).get("stageTimestamp") or ""))
+        except (ValueError, AttributeError, RecursionError):
+            at = None
+        if at is None or not start <= at <= end:
+            kept.append(line)
+    if len(kept) == len(inputs.audit):
+        return f"the audit log holds no event in the {DELETED_SECONDS} s from {ts} to delete"
+    inputs.audit[:] = kept
+    return ""
+
+
+def _holed(base: dict[str, Any], after: dict[str, Any], t: Target) -> tuple[bool, str]:
+    """Caught when the report names the deleted stretch as a hole it did not name before and does not read contained.
+    A hole is the whole log's (G528): it takes the report's verdict away, not one pod's."""
+
+    def named(report: dict[str, Any]) -> list[str]:
+        return [str(r) for r in (report.get("runtime") or {}).get("reasons", []) if "holds no event between" in str(r)]
+
+    new = [r for r in named(after) if r not in named(base)]
+    verdict = str(after.get("verdict", "(no verdict)"))
+    if verdict == "contained" or not new:
+        return False, f"the report reads {verdict}, and names no new hole in the audit log"
+    return True, f"the report reads {verdict}: {new[0]}"
+
+
 EARLY_BINDING = "kube-noob-drill-early"
 
 
@@ -514,6 +564,15 @@ DRILLS: tuple[Drill, ...] = (
         _stage_tamper,
         _tamper_seen,
         _DAEMONSET,
+    ),
+    Drill(
+        "audit-lines-deleted",
+        f"every audit log line in {DELETED_SECONDS} seconds deleted, as many as 19 renewals of a node's Lease",
+        "G550",
+        "audit-log",
+        "give whole audit log files, with the nodes' Lease renewals in them",
+        _stage_deleted,
+        _holed,
     ),
     Drill(
         "unbound-token",
