@@ -50,6 +50,9 @@ to a digest kept outside it (a CI variable, a reviewed commit message), which is
 from __future__ import annotations
 
 import copy
+import functools
+import hashlib
+from pathlib import Path
 from typing import Any
 
 from kube_noob import receipt as rc
@@ -92,6 +95,36 @@ NOT_BOUND = {
     "image-layout": "an --image-layout directory is read but not bound: a layout is a directory of blobs, and the "
     "image's digest is what the manifests pin",
 }
+
+
+CODE_COVERS = (
+    "every file of the kube-noob package that ran, by its path inside the package and its SHA-256 (compiled caches "
+    "left out): the readers and decision tables that decided, which a version string alone does not pin"
+)
+
+
+def digest_tree(root: Path) -> dict[str, Any]:
+    """The digest of every file under ``root`` but compiled caches, by its path relative to ``root`` (G553): the same
+    code installed anywhere gives the same digest, and one byte of one file moves it."""
+    h = hashlib.sha256()
+    files = sorted(
+        f for f in root.rglob("*") if f.is_file() and "__pycache__" not in f.parts and f.suffix not in {".pyc", ".pyo"}
+    )
+    for f in files:
+        h.update(f"{f.relative_to(root).as_posix()}\0{hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
+    return {"sha256": h.hexdigest(), "files": len(files), "covers": CODE_COVERS}
+
+
+@functools.cache
+def _installed() -> dict[str, Any]:
+    import kube_noob
+
+    return digest_tree(Path(kube_noob.__file__).resolve().parent)
+
+
+def code_digest() -> dict[str, Any] | None:
+    """The digest of the kube-noob that is running (G553), computed once per process."""
+    return dict(_installed())
 
 
 def _normalised(obj: dict[str, Any]) -> dict[str, Any]:
@@ -280,6 +313,7 @@ def build(
         "collection": collection,
         "remediation": remediation_counts(report.get("remediation")),
         "reportDigest": rc.digest_of(report),
+        "code": code_digest(),
         "notBound": [NOT_BOUND["image-layout"]] if settings.get("imageLayouts") else [],
     }
     verdict = {
@@ -571,6 +605,21 @@ def check(
             f"the receipt was written by kube-noob {version or '(unstated)'} and this is {__version__}: a verdict "
             "that reads worse may be the newer readers, and is still a failure"
         )
+    # G553: the version string does not pin the code; its digest does.
+    code_then = str((scope.get("code") or {}).get("sha256") or "")
+    now_code = code_digest()
+    code_now = str((now_code or {}).get("sha256") or "")
+    if not code_then:
+        notes.append(
+            "the receipt binds no code digest (written before kube-noob bound one): which readers and decision "
+            "tables decided it is known only by its version string"
+        )
+    elif code_then != code_now:
+        notes.append(
+            f"the receipt was decided by other code than this run's (digest {code_then[:12]}, this run "
+            f"{code_now[:12] or '(not computed)'}), whatever the version says: readers or decision tables differ, "
+            "so a verdict that moved may be the code, and one that did not is still this code's reading"
+        )
     if not spec_moved and not state_moved and report["inputDigest"] != reviewed.get("inputDigest"):
         secret = ", or a Secret's values, which a receipt never binds" if found["secrets"] else ""
         notes.append(
@@ -597,6 +646,8 @@ def check(
         "receipt": {
             "payloadDigest": doc["integrity"].get("payloadDigest"),
             "toolVersion": version,
+            "codeDigest": code_then,
+            "codeDigestNow": code_now,
             "reviewed": "the fixed manifests (--fix)" if fixed is not None else "the manifests given",
         },
         "manifests": {

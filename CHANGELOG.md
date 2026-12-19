@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A containment receipt binds the code that decided, not only its version (G553).** A development build, a patched
+  install or a fork can carry the same version string with other readers or decision tables. The receipt now holds
+  `scope.code`, a digest of every file of the kube-noob package that ran, by its path inside the package, and
+  `--verify-receipt` says when the code that re-reads it is not the code that decided.
 - **An `--audit-policy` that was not the cluster's was believed (G552).** What a quiet audit log rules out is read from
   the policy given, and nothing checked that the policy wrote that log: a template or an older copy claiming every
   exec is logged made a log with no exec mean nobody ran one. Each resource request in the log is now matched
