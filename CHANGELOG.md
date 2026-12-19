@@ -7,6 +7,11 @@
   Notice as Falco ships it, read contained for a shell in a reviewed pod, exit 0. Any rule whose output fields
   record an exec of a shell, with a terminal attached, in a container is now read as that rule. `kube-noob drill`
   stages it as `renamed-shell-rule`.
+- **A quiet cluster's audit log could lose three minutes unnoticed (G550).** Where node Lease renewals every 10
+  seconds set a file's rhythm, a hole had to be longer than 200 seconds, so 19 deleted renewals and everything
+  between them read contained, exit 0. Where a file carries steady renewals, a silence longer than four renewal
+  intervals (one Lease duration, 40 seconds by default) is now a hole: no node outage stops every renewal at once.
+  `kube-noob drill` stages it as `audit-lines-deleted`.
 - **A reviewed workload's service account token that names no pod was never compared (G549).** A legacy Secret
   token, or one a TokenRequest minted with no bound object, used from an outside address left the workload
   contained, exit 0: only pod-bound tokens were held against the pod's address. Such a token is now held against

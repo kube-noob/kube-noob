@@ -12,6 +12,7 @@ import copy
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +84,10 @@ def _results(report: dict[str, Any]) -> dict[str, str]:
 def test_every_drill_is_caught_where_the_nodes_are_exported() -> None:
     report = _run(_docs(_placed(), _node()))
     assert report["target"] == f"Pod/{NS}/web" and report["baseline"] in {"contained", "undetermined"}
-    assert set(_results(report).values()) == {drill.CAUGHT}, report["drills"]
+    results = _results(report)
+    # A log of two events has no rhythm to judge a silence by: the deleting drill is refused, not passed (G550).
+    assert results.pop("audit-lines-deleted") == drill.NOT_STAGED
+    assert set(results.values()) == {drill.CAUGHT}, report["drills"]
     assert report["exitCode"] == 0
 
 
@@ -304,3 +308,47 @@ def test_the_accounts_token_bound_to_no_pod_used_from_elsewhere_is_caught() -> N
 def test_a_renamed_shell_rule_at_notice_is_caught_by_its_fields() -> None:
     (found,) = _run(only=("renamed-shell-rule",))["drills"]
     assert found["result"] == drill.CAUGHT and drill.RENAMED_RULE in found["detail"], found
+
+
+def _renewals(n: int = 400) -> list[str]:
+    """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
+    start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)
+    out = []
+    for i in range(n):
+        at = (start + timedelta(seconds=10 * i)).isoformat().replace("+00:00", "Z")
+        ref = {"resource": "leases", "namespace": "kube-node-lease", "name": "w7", "apiGroup": "coordination.k8s.io"}
+        out.append(
+            json.dumps(
+                {
+                    "kind": "Event",
+                    "apiVersion": "audit.k8s.io/v1",
+                    "level": "Metadata",
+                    "auditID": f"lease-{i}",
+                    "stage": "ResponseComplete",
+                    "verb": "update",
+                    "user": {"username": "system:node:w7"},
+                    "objectRef": ref,
+                    "responseStatus": {"code": 200},
+                    "stageTimestamp": at,
+                }
+            )
+        )
+    return out
+
+
+def test_a_deleted_stretch_of_a_quiet_clusters_log_is_caught() -> None:
+    report = drill.run(
+        copy.deepcopy(_docs()),
+        profile.Profile(ALL),
+        digest="d" * 64,
+        audit=_renewals(),
+        since=T0,
+        only=("audit-lines-deleted",),
+    ).as_dict()
+    (found,) = report["drills"]
+    assert found["result"] == drill.CAUGHT and "holds no event between" in found["detail"], found
+
+
+def test_the_deleting_drill_is_not_staged_on_a_log_with_no_rhythm() -> None:
+    (found,) = _run(only=("audit-lines-deleted",))["drills"]
+    assert found["result"] == drill.NOT_STAGED and "no rhythm" in found["detail"]
