@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A containment receipt binds the code that decided, not only its version (G553).** A development build, a patched
+  install or a fork can carry the same version string with other readers or decision tables. The receipt now holds
+  `scope.code`, a digest of every file of the kube-noob package that ran, by its path inside the package, and
+  `--verify-receipt` says when the code that re-reads it is not the code that decided.
 - **Falco's terminal-shell rule copied under another name was only a note (G551).** Below Warning, Falco rules were
   read by their stock names; an operator's copy of "Terminal shell in container" under a name of their own, at
   Notice as Falco ships it, read contained for a shell in a reviewed pod, exit 0. Any rule whose output fields
