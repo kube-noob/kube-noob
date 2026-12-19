@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`kube-noob --help` listed 53 commands and said nothing about where to start (G545).** GPT and Gemini, asked
+  separately how a first-time user gives up on a tool like this, both put "which of these do I run?" first. The help
+  now ends with a short start-here block: try it on the bundled examples, check a change before it is applied, gate a
+  pipeline, export the evidence and ask whether a workload is contained, and drill an attack on your own evidence, one
+  copy-pasteable command each with no prompt sign, and the exit codes in one line (5 is never a pass).
 - **Blinding the sensor before acting read contained, exit 0 (G544).** Deleting the Falco or Tetragon DaemonSet,
   patching the ConfigMap that holds its rules, deleting a TracingPolicy or lowering OpenShift's audit profile is an
   API request the audit log holds, and nothing read it back: the report certified the silence that followed. Every

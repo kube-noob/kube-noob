@@ -2039,6 +2039,26 @@ def _one_file_each(parser: argparse.ArgumentParser) -> None:
                 _one_file_each(sub)
 
 
+#: The end of `kube-noob --help` (G545): what a first-time user came to do, one command each, and the exit codes.
+#: tests/test_cli_start_here.py parses every command line with the real parser; no prompt sign, so a line pastes.
+START_HERE = """start here (offline: nothing is run in a cluster, nothing is sent):
+  try it on the bundled examples
+    kube-noob demo --list
+  check a change before it is applied
+    kube-noob verify -f k8s/
+  gate a pipeline (SARIF and a summary)
+    kube-noob gate -f k8s/
+  is a workload contained? write the read-only export script, read it, run it with sh, then read the export
+    kube-noob collect --platform openshift --out export > collect.sh
+    kube-noob posture contain -f export/manifests --evidence export/evidence --collected-at "$(cat export/collected-at)"
+  would it catch an attack on your own evidence?
+    kube-noob drill -f export/manifests --audit-log audit.log --collected-at 2026-12-08T10:00:00Z
+
+exit codes: 0 pass or contained; 1 a finding, not contained, or an audit that could not decide; 5 undetermined: the
+evidence was not enough to decide (never a pass); 2 a usage error; 4 refused input. `kube-noob <command> --help` says
+more."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     # The help names contain's budgets from the constants, so it cannot drift from them (G524); the module is small.
     from kube_noob.containment import budget as contain_budget
@@ -2075,6 +2095,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="kube-noob",
         description="Kubernetes/OpenShift/ROSA/Helm/RHACS audit, debugging and learning tools. No AI inside.",
         parents=[common],
+        epilog=START_HERE,
+        # The start-here commands are copied and pasted: argparse must not rewrap them.
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     # No set_defaults here: the global options' actions are shared with every subcommand (parents=[common]), so a
     # parser-level default would reset a value given before the subcommand (`kube-noob --config X doctor`).
