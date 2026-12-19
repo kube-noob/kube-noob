@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A reviewed workload's service account token that names no pod was never compared (G549).** A legacy Secret
+  token, or one a TokenRequest minted with no bound object, used from an outside address left the workload
+  contained, exit 0: only pod-bound tokens were held against the pod's address. Such a token is now held against
+  every exported pod running as the account and their nodes; used from anywhere else, or from where nothing places
+  it, RC-2 is undetermined and the account is listed under `tokenUse.unbound`. `kube-noob drill` stages it as
+  `unbound-token`.
 - **A write dated just before `--collected-at` was taken to be in the input, whether or not it was (G548).** A
   ClusterRoleBinding created 30 seconds before the collection time that the export did not hold, or a NetworkPolicy
   deleted a second before it that the export still held, read contained, exit 0: a slow export or a skewed clock

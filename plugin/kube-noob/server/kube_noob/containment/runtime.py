@@ -283,6 +283,9 @@ class Event:
     token: tuple[str, str, str] = ("", "", "")
     #: Who authenticated, before any impersonation (rt5 F5).
     authenticated: str = ""
+    #: The ServiceAccount whose token was presented when that token names no pod (a legacy Secret token, a
+    #: TokenRequest with no bound object): empty for a pod-bound token and for any other credential (G549).
+    unbound: str = ""
     #: What admission wrote about the object it let through (G498): Pod Security's audit violation, the dimension it
     #: exempted the request on, and every ValidatingAdmissionPolicy that failed without denying it.
     psa_violation: str = ""
@@ -539,6 +542,8 @@ def _event(body: dict[str, Any]) -> Event:
     user = user if isinstance(user, dict) else {}
     # The account a request acted as is the one impersonated, not the one that asked to impersonate it.
     presented = _bound(user)
+    who = _text(user.get("username"))
+    unbound = who if who.startswith("system:serviceaccount:") and not presented[1] else ""
     acted = body.get("impersonatedUser")
     user = acted if isinstance(acted, dict) and isinstance(acted.get("username"), str) else user
     code = _get(body, "responseStatus", "code")
@@ -566,6 +571,7 @@ def _event(body: dict[str, Any]) -> Event:
         request=(_text(body.get("auditID")), _text(body.get("requestReceivedTimestamp"))),
         source=_address(remote),
         token=presented,
+        unbound=unbound,
         authenticated=_text(body.get("user", {}).get("username")) if isinstance(body.get("user"), dict) else "",
         psa_violation=_annotation(notes, _PSA_VIOLATIONS),
         psa_exempt=_annotation(notes, _PSA_EXEMPT) or _annotation(notes, _PSA_ERROR),
@@ -648,7 +654,14 @@ def _matters(e: Event) -> bool:
         or (e.user.startswith("system:serviceaccount:") and bool(e.pod or e.reason))
         # A request made with a pod's bound token, whoever it impersonated: the token was still presented (rt18 H1).
         or bool(e.token[1])
+        # And with an account's token that names no pod, unless a control-plane controller's (G549).
+        or (bool(e.unbound) and not e.unbound.startswith(_CONTROL_PLANE))
     )
+
+
+#: The namespaces whose ServiceAccounts the control plane's own controllers run as, each with an unbound token on
+#: every request they make: a reviewed workload does not run as one, and keeping them all would keep the whole log.
+_CONTROL_PLANE = ("system:serviceaccount:kube-system:", "system:serviceaccount:openshift-infra:")
 
 
 #: How deep a managed service's envelope may nest an audit event: a record list, its record, its string payload.
@@ -1504,14 +1517,84 @@ def _token_away(
     return away, len(candidates), other_uid, uncompared, sorted(unchecked)
 
 
+@dataclass
+class _Unbound:
+    """Requests made with a reviewed account's token that names no pod, from an address no pod of it is at (G549)."""
+
+    why: str
+    requests: int = 0
+    sources: set[str] = field(default_factory=set)
+    first: str = ""
+
+
+def _unbound_away(log: Log, w: _Workloads, known: dict[tuple[str, str], _Placed]) -> dict[str, _Unbound]:
+    """Account -> its requests with a token bound to no pod, made from an address that is no pod's running as it nor
+    their node's, for each account a reviewed workload runs as (Fable FP-4, G549). A pod-bound token is compared with
+    its own pod (G487); this token carries only the account, so every placed pod of the account is its home. Where no
+    pod of the account is placed, or the log hides where requests come from, nothing places the request, and it is
+    listed for the same reason."""
+    placed = {a for p in known.values() if not p.doubt for a in p.addresses}
+    hidden = not log.sources & placed
+    homes: dict[tuple[str, str], set[str]] = {}
+    for (ns, pod), found in known.items():
+        spec = (w._pods.get((ns, pod)) or {}).get("spec")
+        if found.doubt or not isinstance(spec, dict):
+            continue
+        sa = str(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
+        homes.setdefault((ns, sa), set()).update(found.addresses)
+    out: dict[str, _Unbound] = {}
+    for e in log.events:
+        if not e.unbound:
+            continue
+        ns, _, sa = e.unbound.removeprefix("system:serviceaccount:").partition(":")
+        if (ns, sa) not in w.by_account:
+            continue
+        home = homes.get((ns, sa), set())
+        if not e.source:
+            why = "the log does not say where the request came from"
+        elif not home:
+            why = (
+                "the input holds no Pod running as it with a status (a cluster export's), so no address to compare with"
+            )
+        elif hidden:
+            why = (
+                "no request in the log came from a pod's own address or node's: something between the pods and the API "
+                "server (a load balancer, NAT) hides where requests come from"
+            )
+        elif e.source in home:
+            continue
+        else:
+            why = "it is no address of a pod running as the account, nor of their nodes"
+        seen = out.setdefault(e.unbound, _Unbound(why=why))
+        seen.requests += 1
+        seen.first = seen.first or e.at
+        if e.source:
+            seen.sources.add(e.source)
+    return out
+
+
 def _token_use(
     compared: int,
     other_uid: int,
     w: _Workloads,
     uncompared: dict[tuple[str, str], _Uncompared] | None = None,
     unchecked: list[tuple[str, str]] | None = None,
+    unbound: dict[str, _Unbound] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {"compared": compared, "earlierPod": other_uid}
+    listed_unbound = [
+        {
+            "account": account,
+            "requests": u.requests,
+            "first": u.first,
+            "sources": sorted(u.sources)[:3],
+            "sourcesWithheld": max(0, len(u.sources) - 3),
+            "why": u.why,
+        }
+        for account, u in sorted((unbound or {}).items())
+    ]
+    out["unbound"] = listed_unbound[:MAX_LISTED]
+    out["unboundWithheld"] = max(0, len(listed_unbound) - MAX_LISTED)
     shown = [f"{ns}/{pod}" for ns, pod in unchecked or []]
     out["addressesUnchecked"] = shown[:MAX_LISTED]
     out["addressesUncheckedWithheld"] = max(0, len(shown) - MAX_LISTED)
@@ -1648,6 +1731,21 @@ def judge(
                 f"the pod's own address cannot be told: {u.why}"
             )
             add(ref, ("RC-2",), "can", dst, "audit log")
+    # A reviewed account's token that names no pod, used where no pod of the account is (Fable FP-4, G549): it holds
+    # every right the workload's pods hold, so where it was used decides RC-2 as a pod's own token does. It is not
+    # proven taken from the pod (it may have been minted for something else), so undetermined, not not contained.
+    unbound = _unbound_away(log, w, _pod_addresses(w, nodes, endpoints, log))
+    for account, away_ in unbound.items():
+        ns, _, sa = account.removeprefix("system:serviceaccount:").partition(":")
+        where = ", ".join(sorted(away_.sources)[:3])
+        if len(away_.sources) > 3:
+            where += f" and {len(away_.sources) - 3} more"
+        for ref in w.by_account.get((ns, sa), []):
+            dst = (
+                f"running:service account {sa}'s token, bound to no pod, was used in {away_.requests} request(s) "
+                f"from {where or '(no address)'}: {away_.why}"
+            )
+            add(ref, ("RC-2",), "can", dst, f"audit event {away_.first or '(no time)'}")
     # A write the log dates before the collection, which the input does not show: the review read a cluster that was
     # not there at `--collected-at` (Fable FP-3, G548).
     for e, why in _unheld(log, _held(docs)):
@@ -1789,7 +1887,7 @@ def judge(
         "kubeletWithheld": max(0, len(kubelet) - MAX_LISTED),
         "tokenAway": [_entry(e, pod=f"{ns}/{pod}", **{"from": e.source}) for e, ns, pod in away[:MAX_LISTED]],
         "tokenAwayWithheld": max(0, len(away) - MAX_LISTED),
-        "tokenUse": _token_use(compared, other_uid, w, uncompared, unchecked),
+        "tokenUse": _token_use(compared, other_uid, w, uncompared, unchecked, unbound),
         # G544: a change to what a sensor or the audit log runs from is its own reason, never an edge.
         "reasons": [*log.reasons, *(t.reason for t in tampered[:MAX_LISTED])],
         "tamper": [t.as_dict() for t in tampered[:MAX_LISTED]],

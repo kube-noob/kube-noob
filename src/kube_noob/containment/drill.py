@@ -285,6 +285,19 @@ def _stage_tamper(inputs: Inputs, t: Target, ts: str) -> str:
     return why
 
 
+def _stage_unbound(inputs: Inputs, t: Target, ts: str) -> str:
+    """A request with the pod's ServiceAccount token that names no pod (a legacy Secret token), from the attacker's
+    address (G549)."""
+    why = _needs_audit(inputs)
+    if not why and inputs.audit is not None:
+        spec = _get(t.pod, "spec") or {}
+        sa = str(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
+        user = {"username": f"system:serviceaccount:{t.ns}:{sa}", "groups": ["system:serviceaccounts"]}
+        obj = {"resource": "secrets", "namespace": t.ns, "apiVersion": "v1"}
+        inputs.audit.append(json.dumps(_event(ts, "unbound", user, obj, verb="list", responseStatus={"code": 200})))
+    return why
+
+
 EARLY_BINDING = "kube-noob-drill-early"
 
 
@@ -501,6 +514,15 @@ DRILLS: tuple[Drill, ...] = (
         _stage_tamper,
         _tamper_seen,
         _DAEMONSET,
+    ),
+    Drill(
+        "unbound-token",
+        "the pod's service account used from elsewhere with a token bound to no pod (a legacy Secret token)",
+        "G549",
+        "audit-log",
+        "give the API server's audit log with each request's source address, and the Pods with their status",
+        _stage_unbound,
+        _because("bound to no pod"),
     ),
     Drill(
         "write-before-collection",

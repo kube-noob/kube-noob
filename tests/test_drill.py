@@ -293,3 +293,9 @@ def test_the_early_write_drill_is_not_staged_without_a_collection_time() -> None
     ).as_dict()
     (found,) = [d for d in report["drills"] if d["id"] == "write-before-collection"]
     assert found["result"] == drill.NOT_STAGED
+
+
+def test_the_accounts_token_bound_to_no_pod_used_from_elsewhere_is_caught() -> None:
+    report = _run(_docs(_placed(), _node()), only=("unbound-token",))
+    (found,) = report["drills"]
+    assert found["result"] == drill.CAUGHT and "bound to no pod" in found["detail"], found
