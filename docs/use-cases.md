@@ -1359,8 +1359,9 @@ A verdict is only as good as the readers behind it, on the evidence you actually
 same manifests, audit log and sensor events, picks the first exported Pod the review reads contained, and writes one
 attack at a time into a copy: a command run in the pod, its token used from another address, that address forged
 into the Pod's status (with and without the `pods/status` patch in the log), a Critical Falco alert, a line that
-gives one key twice, the Falco DaemonSet deleted, a shell from a container the Pod's spec does not name, and a
-ClusterRoleBinding created 30 seconds before `--collected-at` that the export does not hold. Each copy is assessed again. A drill is caught when the pod stops reading contained, or the
+gives one key twice, the Falco DaemonSet deleted, a shell from a container the Pod's spec does not name, a
+ClusterRoleBinding created 30 seconds before `--collected-at` that the export does not hold, and the Pod's service
+account used from elsewhere with a token bound to no pod. Each copy is assessed again. A drill is caught when the pod stops reading contained, or the
 reader refuses the smuggled line; a missed one says what to export to catch it; one your evidence cannot carry is not
 staged and never counted as caught. Nothing is run and no file is changed. Exit 0: every staged drill caught; 1: one
 missed; 5: nothing could be staged.

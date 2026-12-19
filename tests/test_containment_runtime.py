@@ -403,12 +403,22 @@ def test_a_workload_changed_in_a_reviewed_namespace_that_the_input_does_not_hold
 
 # -- the log against an accepted assumption ---------------------------------------------------------------------------
 
-HELD = [_dep("web", {"automountServiceAccountToken": True}), *BASE]
+#: The workload's own pod, exported with its status: the account's requests below come from its address, so where its
+#: token was used is placed (G549) and each case is about the right the account used.
+POD_IP = "10.244.1.7"
+PLACED = {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {"name": "web-5d8f-x7k2q", "namespace": NS},
+    "spec": {"serviceAccountName": "default", "containers": [{"name": "app", "image": "nginx"}]},
+    "status": {"podIP": POD_IP, "podIPs": [{"ip": POD_IP}]},
+}
+HELD = [_dep("web", {"automountServiceAccountToken": True}), PLACED, *BASE]
 
 
 def _as_sa(verb: str, resource: str, reason: str, **over: Any) -> Doc:
     notes = {"authorization.k8s.io/decision": "allow", "authorization.k8s.io/reason": reason}
-    return _event(verb, resource, "x", user=SA, annotations=notes, **over)
+    return _event(verb, resource, "x", user=SA, annotations=notes, sourceIPs=[POD_IP], **over)
 
 
 def test_a_right_the_account_used_and_the_input_does_not_grant_refutes_the_rbac_assumption() -> None:

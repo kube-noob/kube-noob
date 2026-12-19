@@ -195,6 +195,10 @@ kube-noob follows four ways:
   addresses Hubble saw it use, and any `pods/status` write by anybody but its own kubelet. Where they disagree, its
   token use is undetermined; where nothing corroborates the address, the pod is listed under `addressesUnchecked`
   (G542).
+  A token that names no pod (a legacy Secret token, or one a TokenRequest minted with no bound object) carries only
+  the account, with every right the workload's pods hold. Used from an address that is no pod's running as that
+  account nor their node's, or from one nothing places, it leaves RC-2 undetermined and is listed under
+  `tokenUse.unbound` (G549). The control plane's own controllers in `kube-system` and `openshift-infra` are not read.
 - **The evidence itself.** Deleting the Falco or Tetragon DaemonSet, patching its rules, deleting a TracingPolicy or lowering OpenShift's audit profile is an API request, so the audit log holds it. Each one that was not refused is listed under `runtime.tamper`, makes that source incomplete and the report undetermined (G544): a blinded sensor's silence is never a pass.
 - **Deputies.** Writing a Tekton `TaskRun` or a Flux `Kustomization` makes a controller act with its own rights.
   Each such right is named with the setting that closes it, and left undetermined.
