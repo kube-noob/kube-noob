@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -806,6 +807,70 @@ def _print_report(rep: dict[str, Any]) -> None:
             print(f"[RED-TEAM {label}] {sc['scenarioId']}: {sc['question']}")
             for e in sc["evidence"][:4]:
                 print(f"           - {_one_line(e)}")
+
+
+#: Where the `fix` line of an audit's `next:` block writes. A new file in the current directory: the input is never
+#: the output, so following the suggestion cannot change what was audited (G555).
+FIXED_COPY = "kube-noob-fixed.yaml"
+
+
+def _typed_back(path: str) -> str | None:
+    """``path`` as a shell word a person can paste, or None when it cannot be shown as typed.
+
+    A path is the caller's text. One that `sanitize.visible` would change holds a character that does not print, so
+    the line shown would not be the path that exists, and printed raw it could rewrite the terminal (G272), so it is
+    not offered as part of a command at all. Bounded for the same reason as every other line of the report.
+    """
+    from kube_noob.sanitize import visible
+
+    if not path or path == "-" or len(path) > 512 or visible(path) != path or "\n" in path:
+        return None
+    return shlex.quote(path)
+
+
+def audit_next_steps(rep: dict[str, Any], source: str, code: int) -> list[str]:
+    """The `next:` block that ends the audit's text view: what to run after the verdict just printed (G555).
+
+    Chosen from the report and nothing else. Findings listed: `explain` the first one, and `fix` the input into a new
+    file. Exit 0: `gate` on the same input, which is this check in CI. Undetermined: the objects nobody read, and the
+    two honest ways on -- no command, because none makes an object the rules cannot read into one they can. Every
+    command is held to the real parser by `tests/test_audit_next_steps.py`.
+    """
+    steps: list[tuple[str, str | None]] = []
+    undetermined = (rep.get("summary") or {}).get("verdict") == "undetermined"
+    if undetermined:
+        steps.append(
+            (
+                "the objects under 'not audited' were not read, so this is no pass: give them in a form the rules "
+                "read, or accept each one with an owner and an expiry under notAudited: in an --exceptions file",
+                None,
+            )
+        )
+    findings = rep.get("findings") or []
+    typed = _typed_back(source)
+    if findings:
+        rule = str(findings[0].get("ruleId") or "")
+        if re.fullmatch(r"KN-[A-Z]{1,3}\d{3}", rule):
+            steps.append(("why the first finding matters, and how to fix it", f"kube-noob explain {rule}"))
+        if typed is not None:
+            steps.append(
+                (
+                    f"write the fixes that are safe to make mechanically to {FIXED_COPY} (your file is not changed)",
+                    f"kube-noob fix -f {typed} -o {FIXED_COPY}",
+                )
+            )
+        elif source and source != "-":
+            steps.append(("the input's path cannot be typed back as it is shown, so no fix command is printed", None))
+    if code == 0 and not undetermined and typed is not None:
+        steps.append(("the same check in CI, with SARIF and a summary", f"kube-noob gate -f {typed}"))
+    if not steps:
+        return []
+    lines = ["", "next:"]
+    for why, command in steps:
+        lines.append(f"  {why}")
+        if command is not None:
+            lines.append(f"    {command}")
+    return lines
 
 
 def _print_exceptions(rep: dict[str, Any]) -> None:
@@ -4413,6 +4478,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             elif a.format == "text":
                 _print_report(rep)
                 _print_exceptions(rep)
+                for line in audit_next_steps(rep, a.file, receipt_module.audit_exit_code(rep, a.fail_on)):
+                    print(line)
                 for b in unreadable:
                     print(f"not read: {b['path']} ({b['why']})", file=sys.stderr)
             elif a.compact:
