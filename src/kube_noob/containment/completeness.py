@@ -297,10 +297,11 @@ def _node(name: str) -> str:
 NO_CANARY = "no canary was seen"
 
 
-def _heartbeat_short(host: str, beat: Any, since: datetime | None) -> list[str]:
+def _heartbeat_short(host: str, beat: Any, since: datetime | None, until: datetime | None = None) -> list[str]:
     """Why one host's metrics snapshots do not prove Falco dropped nothing since the input was collected; empty when
     they do. Proof is two or more different snapshots, at different times that can be read, over which `scap.n_evts`
-    rose, with every drop counter present, no restart between them, and the collection inside their span."""
+    rose, with every drop counter present, no restart between them, the collection inside their span, and their
+    span reaching ``until``, the end of the review (G546): what came after the last snapshot is in none."""
     short: list[str] = []
     if not host:
         # rt37 L4: two Falcos that name no host are one key here, and their snapshots one series.
@@ -353,7 +354,30 @@ def _heartbeat_short(host: str, beat: Any, since: datetime | None) -> list[str]:
                 f"{runtime._shown(since.timestamp())}, outside them: what Falco dropped since then, or before its "
                 "first snapshot, is in no snapshot given"
             )
+        if until is not None and beat.span[1] < until.timestamp():
+            short.append(
+                f"its last snapshot is at {beat.last} and the review runs to {runtime._shown(until.timestamp())}, "
+                f"when the audit log ends: what Falco dropped in the {runtime._span(until.timestamp() - beat.span[1])} "
+                "after is in no snapshot given (export the sensor output after the audit log, G546)"
+            )
     return short
+
+
+def _covered(sightings: list[dict[str, Any]], until: datetime | None) -> tuple[set[str], dict[str, str]]:
+    """(nodes a canary covers for the whole review, node -> the last canary time where it covers one moment only).
+    A canary shows its sensor working when it ran and nothing after (G546): a node is covered when one was seen
+    there at or after ``until``, the end of the review; without an end any canary counts, as before."""
+    last: dict[str, tuple[float, str]] = {}
+    for s in sightings:
+        node, at = str(s.get("node")), str(s.get("at") or "")
+        when = runtime._time(at)
+        stamp = when.timestamp() if when is not None else float("-inf")
+        if node not in last or stamp > last[node][0]:
+            last[node] = (stamp, at)
+    if until is None:
+        return set(last), {}
+    covered = {n for n, (stamp, _) in last.items() if stamp >= until.timestamp()}
+    return covered, {n: at for n, (_, at) in last.items() if n not in covered}
 
 
 def sensors(
@@ -362,8 +386,11 @@ def sensors(
     *,
     since: datetime | None = None,
     reviewed: frozenset[str] = frozenset(),
+    until: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """One entry per sensor whose records the file holds: what it says it dropped, by node and with the count; a
+    """``until``: when the review ends, the audit log's last event (G546); None when no audit log says.
+
+    One entry per sensor whose records the file holds: what it says it dropped, by node and with the count; a
     Falco heartbeat that counted no drop; a canary that was seen; and the nodes with neither. ``since``: when the
     input was collected. ``reviewed``: the nodes the input places a reviewed pod on -- each must be shown covered by
     every sensor given that has a check for it, whether or not the sensor's file names the node (rt37 M3)."""
@@ -409,8 +436,17 @@ def sensors(
             )
         proven: list[str] = []
         not_proven: list[str] = []
-        # A canary is this sensor's own: Falco seeing one says nothing about Tetragon on that node (rt37 H2).
-        witnessed = {str(s.get("node")) for s in seen_by.get(sensor, [])}
+        # A canary is this sensor's own: Falco seeing one says nothing about Tetragon on that node (rt37 H2). It
+        # covers the review only when one was seen at or after its end (G546).
+        witnessed, moment = _covered(seen_by.get(sensor, []), until)
+        end = runtime._shown(until.timestamp()) if until is not None else ""
+        for node in sorted(moment)[:MAX_LISTED]:
+            not_proven.append(
+                f"that {sensor} on {_node(node)} kept watching after its canary at {moment[node]}: the review runs to "
+                f"{end}, when the audit log ends, and "
+                "a canary shows its sensor working at one moment; fire it again at the end of the window "
+                "(`posture tripwires --canary`), then export the sensor output"
+            )
         for s in sorted(seen_by.get(sensor, []), key=lambda s: (str(s.get("node")), str(s.get("at"))))[:MAX_LISTED]:
             proven.append(
                 f"{sensor} saw the canary on node {s.get('node')} at {s.get('at')}: one process, on that node, at "
@@ -420,7 +456,7 @@ def sensors(
             for host in sorted(log.heartbeats):
                 if host in by_node:
                     continue  # it dropped: said above
-                short = _heartbeat_short(host, log.heartbeats[host], since)
+                short = _heartbeat_short(host, log.heartbeats[host], since, until)
                 beat = log.heartbeats[host]
                 if not short:
                     proven.append(
@@ -434,7 +470,7 @@ def sensors(
         # Every node this sensor must be shown to cover: the ones its records name, and the ones a reviewed pod runs
         # on -- a Falco proven on n1 says nothing about the pod on n2 (rt37 M3).
         wanted = {*nodes, *reviewed} if FAILABLE_CHECKS[sensor] else set()
-        told = {*by_node, *witnessed, *(log.heartbeats if sensor == "falco" else ())}
+        told = {*by_node, *witnessed, *moment, *(log.heartbeats if sensor == "falco" else ())}
         quiet = sorted(n for n in wanted if n not in told)
         named = ", ".join(_node(n) for n in quiet[:5]) + (f" and {len(quiet) - 5} more" if len(quiet) > 5 else "")
         if sensor == "falco" and (quiet or not nodes):
@@ -530,8 +566,11 @@ def section(
     sources: list[dict[str, Any]] = []
     if log is not None:
         sources.append(audit(log))
+    # G546: the review runs from the collection to the audit log's last event; a sensor proven for less is not
+    # proven for the review.
+    until = log.last if log is not None else None
     if sensed is not None:
-        sources += sensors(sensed, witness, since=since, reviewed=reviewed)
+        sources += sensors(sensed, witness, since=since, reviewed=reviewed, until=until)
     if cloud_log is not None:
         sources.append(cloud(cloud_log, cloud_reasons or []))
     if log is None and sensed is None and cloud_log is None:
@@ -550,6 +589,14 @@ def section(
     return {
         "state": next((x for x in (INCOMPLETE, UNPROVEN, UNPROVABLE) if x in states), NO_GAP if sources else UNPROVEN),
         "sources": sources,
+        "window": {
+            "from": runtime._shown(since.timestamp()) if since is not None else "",
+            "to": runtime._shown(until.timestamp()) if until is not None else "",
+            "how": "from when the input was collected to the audit log's last event; a sensor must be shown to "
+            "cover all of it (G546)"
+            if until is not None
+            else "no audit log was given, so nothing says when the review ends",
+        },
         "note": NOTE,
     }
 

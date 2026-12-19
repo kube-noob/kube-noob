@@ -308,6 +308,13 @@ one (Hubble, CloudTrail); `no gap found` means every check that could be made wa
 | Hubble | a `lost_events` record | - | a flow the datapath never handed it, one an export allow or deny filter left out, flows an aggregation setting folded into one |
 | CloudTrail | an empty or unreadable file | - | a log file that was never downloaded: the trail's digest files are not read |
 
+Each proof is an interval, and the review is one too (G546): from `--collected-at` to the audit log's last event,
+given as `evidenceCompleteness.window`. Falco's metrics snapshots prove a node only when they reach the end of that
+window; what came after the last snapshot is in none of them. A canary shows its sensor working at the moment it
+fired and nothing after, so a node is covered only by a canary seen there at or after the window's end: fire one
+again with `posture tripwires --canary` when the review period ends, then export the sensor output. Without an
+audit log nothing says when the review ends, and the span rules above stand alone.
+
 The audit log's holes are read from timestamps, because audit IDs carry no order, and file by file, because each
 API server of a highly available control plane writes its own log: merged into one timeline, a server whose log
 stopped is filled in by the ones that went on. Give each `--audit-log` file as it is. Rotated files follow one

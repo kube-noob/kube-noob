@@ -6,6 +6,11 @@
   container started beside a reviewed pod through the container runtime never reaches the API server; Tetragon saw
   it, the review noted it and still passed. Whatever such a container runs now leaves RC-1 undetermined, and
   `kube-noob drill` stages it as `shadow-container` where the sensor file holds Tetragon records.
+- **A sensor proven at one moment read as proven for the whole review (G546).** Falco metrics snapshots that stopped
+  an hour before the audit log did, or a single canary fired at the start, left the source `no gap found` for a
+  window it said nothing about. The review now runs from the collection to the audit log's last event, the report
+  says so under `evidenceCompleteness.window`, and a node is proven only by snapshots that reach its end or a canary
+  seen at or after it; otherwise the source is unproven and names the last snapshot or canary time.
 - **`kube-noob --help` listed 53 commands and said nothing about where to start (G545).** GPT and Gemini, asked
   separately how a first-time user gives up on a tool like this, both put "which of these do I run?" first. The help
   now ends with a short start-here block: try it on the bundled examples, check a change before it is applied, gate a
