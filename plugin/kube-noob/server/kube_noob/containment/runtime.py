@@ -41,7 +41,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from kube_noob import limits
-from kube_noob.attack_paths import Inventory, _get, _list, _name, _ns, _Site
+from kube_noob.attack_paths import LIVE_RESOURCES, Inventory, _get, _list, _name, _ns, _Site
 from kube_noob.containment import enums
 from kube_noob.containment.model import Edge, Source
 from kube_noob.errors import ConfigError
@@ -821,6 +821,73 @@ def _after(log: Log, e: Event) -> bool:
     )
 
 
+_PLURALS = {kind: resource for resource, kind in LIVE_RESOURCES.items()}
+_HeldKey = tuple[str, str, str, str]
+
+
+def _plural(kind: str) -> str:
+    """The resource name a kind is served under: the API's own table first, else the regular English plural."""
+    if kind in _PLURALS:
+        return _PLURALS[kind]
+    low = kind.lower()
+    if low.endswith("y") and low[-2:-1] not in "aeiou":
+        return low[:-1] + "ies"
+    if low.endswith(("ss", "sh", "ch", "x")):
+        return low + "es"
+    return low if low.endswith("s") else low + "s"
+
+
+def _held(docs: Iterable[Any]) -> set[_HeldKey]:
+    """(API group, resource, namespace, name) of every object the input holds; "*" for a namespaced object that names
+    no namespace, which `kubectl apply -n` would put anywhere."""
+    out: set[_HeldKey] = set()
+    stack = list(docs)
+    while stack:
+        d = stack.pop()
+        if not isinstance(d, dict):
+            continue
+        if isinstance(d.get("items"), list):
+            stack.extend(d["items"])
+            continue
+        kind, api = d.get("kind"), d.get("apiVersion")
+        name = _get(d, "metadata", "name")
+        if not isinstance(kind, str) or not isinstance(api, str) or not isinstance(name, str) or not name:
+            continue
+        group = api.rpartition("/")[0]
+        ns = _get(d, "metadata", "namespace")
+        out.add((group, _plural(kind), ns if isinstance(ns, str) and ns else "*", name))
+    return out
+
+
+def _unheld(log: Log, held: set[_HeldKey]) -> list[tuple[Event, str]]:
+    """Writes the log dates before the input was collected that the input contradicts (Fable FP-3, G548): the last
+    accepted write to each named object before `--collected-at`, where it created or changed an object the input
+    does not hold, or deleted one it still holds. "Already in the input" is then not so: the input was read earlier
+    than it says, or a clock is off. A change to an object the input holds cannot be told apart, and is left alone."""
+    last: dict[tuple[str, str, str, str], tuple[datetime, Event]] = {}
+    for e in log.events:
+        if (
+            _after(log, e)
+            or e.refused
+            or e.sub
+            or not e.name
+            or e.when is None
+            or e.verb not in {"create", "update", "patch", "delete"}
+        ):
+            continue
+        key = (e.group, e.resource, e.ns, e.name)
+        if key not in last or e.when >= last[key][0]:
+            last[key] = (e.when, e)
+    out: list[tuple[Event, str]] = []
+    for (group, resource, ns, name), (_, e) in sorted(last.items(), key=lambda kv: kv[0]):
+        there = (group, resource, ns or "*", name) in held or (group, resource, "*", name) in held
+        if e.verb == "delete" and there:
+            out.append((e, "the input still holds it"))
+        elif e.verb != "delete" and not there:
+            out.append((e, "the input does not hold it"))
+    return out
+
+
 def _minted(e: Event) -> bool:
     """A token minted through TokenRequest by anybody but a kubelet. The kubelet asks for its own pods' projected
     tokens; an impersonated node is not a kubelet (rt5 F5)."""
@@ -1541,6 +1608,7 @@ def judge(
     static reading says hold no token. ``docs``: every document of the input, for the sensors it identifies (G544)."""
     from kube_noob.containment import tamper as tamper_module
 
+    docs = list(docs)
     tampered = tamper_module.read(log.events, docs)
     w = _Workloads(sites)
     bindings = {(str(b.get("kind")), _ns(b), _name(b)) for b in inv.of("RoleBinding", "ClusterRoleBinding")}
@@ -1580,6 +1648,18 @@ def judge(
                 f"the pod's own address cannot be told: {u.why}"
             )
             add(ref, ("RC-2",), "can", dst, "audit log")
+    # A write the log dates before the collection, which the input does not show: the review read a cluster that was
+    # not there at `--collected-at` (Fable FP-3, G548).
+    for e, why in _unheld(log, _held(docs)):
+        touched = _touches(e, w)
+        if not touched:
+            continue
+        collected = _shown(log.since.timestamp()) if log.since is not None else "(not given)"
+        how = f"before the input was collected at {collected}, and {why}"
+        changed.append(_entry(e, how=how))
+        for ref, oids in touched.items():
+            dst = f"changed:{e.what} ({e.verb} by {e.user} at {e.at}), {how}"
+            add(ref, oids, "writable-by", dst, f"audit event {e.at or '(no time)'}")
     for e in log.events:
         if not _after(log, e):
             continue

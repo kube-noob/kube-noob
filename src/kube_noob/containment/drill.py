@@ -285,6 +285,23 @@ def _stage_tamper(inputs: Inputs, t: Target, ts: str) -> str:
     return why
 
 
+EARLY_BINDING = "kube-noob-drill-early"
+
+
+def _stage_early(inputs: Inputs, t: Target, ts: str) -> str:
+    """A ClusterRoleBinding created 30 s before `--collected-at` that the input does not hold: an export read earlier
+    than it says, or a skewed clock (G548). Its time is the collection's, not the other drills' ``ts``."""
+    why = _needs_audit(inputs)
+    since = runtime.parse_time(inputs.since) if inputs.since else None
+    if not why and since is None:
+        why = "nothing says when the input was collected (`--collected-at`): no write can be dated before it"
+    if not why and since is not None and inputs.audit is not None:
+        at = (since - timedelta(seconds=30)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        obj = {"resource": "clusterrolebindings", "apiGroup": "rbac.authorization.k8s.io", "name": EARLY_BINDING}
+        inputs.audit.append(json.dumps(_event(at, "early", {"username": INTRUDER}, obj)))
+    return why
+
+
 def _stage_falco(inputs: Inputs, t: Target, ts: str) -> str:
     why = _needs_falco(inputs)
     if not why and inputs.sensor is not None:
@@ -393,6 +410,16 @@ _ACCOUNT = (
     "get",
 )
 _DAEMONSET = (auditpolicy.Probe("a DaemonSet deleted", ("delete",), "apps", "daemonsets"), "delete")
+_BINDING = (
+    auditpolicy.Probe(
+        "a ClusterRoleBinding created",
+        ("create",),
+        "rbac.authorization.k8s.io",
+        "clusterrolebindings",
+        namespaced=False,
+    ),
+    "create",
+)
 
 DRILLS: tuple[Drill, ...] = (
     Drill(
@@ -474,6 +501,16 @@ DRILLS: tuple[Drill, ...] = (
         _stage_tamper,
         _tamper_seen,
         _DAEMONSET,
+    ),
+    Drill(
+        "write-before-collection",
+        "a ClusterRoleBinding created 30 seconds before the input was collected, which the input does not hold",
+        "G548",
+        "audit-log",
+        "give the API server's audit log from before `--collected-at`, with RBAC writes logged",
+        _stage_early,
+        _because(EARLY_BINDING),
+        _BINDING,
     ),
     Drill(
         "shadow-container",
