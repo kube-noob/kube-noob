@@ -255,7 +255,7 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml
 | Flag | Reads | What takes a verdict away |
 |---|---|---|
 | `--audit-log` | the API server's audit log (JSON lines; AKS and EKS exports) | a write to what the verdict rests on, a command run in a pod (or a terminal attached, a port forwarded, a request proxied into it, `get` or `create`), a token used from elsewhere, a pod admitted past Pod Security |
-| `--audit-policy` | the `audit.k8s.io/v1` Policy that wrote the log | a rule that leaves unwritten, for anybody, a request the verdict relies on the log to show |
+| `--audit-policy` | the `audit.k8s.io/v1` Policy that wrote the log | a rule that leaves unwritten, for anybody, a request the verdict relies on the log to show; a line in the log the policy would not have written, or not at that level or stage (G552) |
 | `--sensor-events` | Falco, Tetragon, Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs | an alert about a reviewed pod; a flow out of one |
 | `--cloud-events` | CloudTrail (IRSA, ROSA with STS, EKS Pod Identity) | an exchange of a reviewed account's token for an AWS role, on a cluster `--cloud-cluster` names |
 
@@ -384,6 +384,10 @@ offers one as a second source for the other's assertion. A path out that is prov
 What makes each source `no gap found`:
 
 - **The audit log:** a file with a rhythm and no hole, `--collected-at` inside it, and `--audit-policy`.
+  The policy must be the one that wrote the log (G552): every resource request in the log is matched against it,
+  rule by rule as the API server does (users, userGroups, verbs, namespaces, resources, resourceNames, omitStages),
+  and a line it would write nothing for, or write at another level, or at a stage it leaves out, says it is not.
+  What the log leaves out is then read from nothing, and the audit log is not proven.
 - **Falco, per host:** two or more different metrics snapshots, at different times that can be read, over which
   `scap.n_evts` rose, each carrying both drop counters at zero, with no restart between them -- and
   `--collected-at` inside their span, since snapshots from another day say nothing about this review. The same

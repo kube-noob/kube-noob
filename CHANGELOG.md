@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **An `--audit-policy` that was not the cluster's was believed (G552).** What a quiet audit log rules out is read from
+  the policy given, and nothing checked that the policy wrote that log: a template or an older copy claiming every
+  exec is logged made a log with no exec mean nobody ran one. Each resource request in the log is now matched
+  against the policy as the API server matches it; a line the policy would not write, or not at its level or stage,
+  is named, and the audit log is not proven from it.
 - **A quiet cluster's audit log could lose three minutes unnoticed (G550).** Where node Lease renewals every 10
   seconds set a file's rhythm, a hole had to be longer than 200 seconds, so 19 deleted renewals and everything
   between them read contained, exit 0. Where a file carries steady renewals, a silence longer than four renewal
