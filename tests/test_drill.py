@@ -305,6 +305,11 @@ def test_the_accounts_token_bound_to_no_pod_used_from_elsewhere_is_caught() -> N
     assert found["result"] == drill.CAUGHT and "bound to no pod" in found["detail"], found
 
 
+def test_a_renamed_shell_rule_at_notice_is_caught_by_its_fields() -> None:
+    (found,) = _run(only=("renamed-shell-rule",))["drills"]
+    assert found["result"] == drill.CAUGHT and drill.RENAMED_RULE in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

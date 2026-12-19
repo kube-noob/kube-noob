@@ -595,6 +595,8 @@ def _sensed(
                     refuted.append({"guard": tripwires.PERSIST, "workload": ref, "pod": f"{a.ns}/{a.pod}", "at": a.at})
                     _persisted(merged, ref, a, sensors.digest, f"tetragon {a.rule}")
         what = f"{a.sensor} rule '{a.rule}' ({a.severity}) fired in pod {a.pod} at {a.at or 'an unknown time'}"
+        if a.shown:
+            what += f": {a.shown}"
         owners = w.of_pod(a.ns, a.pod)
         if not owners:
             unmatched.append(f"{a.ns}/{a.pod}")

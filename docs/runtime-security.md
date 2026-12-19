@@ -259,6 +259,12 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml
 | `--sensor-events` | Falco, Tetragon, Hubble, GKE Dataplane V2, OVN-Kubernetes ACL logs | an alert about a reviewed pod; a flow out of one |
 | `--cloud-events` | CloudTrail (IRSA, ROSA with STS, EKS Pod Identity) | an exchange of a reviewed account's token for an AWS role, on a cluster `--cloud-cluster` names |
 
+A Falco alert at Warning or above is read whatever its rule is called. Below Warning, a stock rule is read by its
+name (Falco ships "Terminal shell in container" at Notice), and any other rule by what its own output fields record:
+`evt.type` an exec, `proc.name` or `proc.exepath` a shell, `proc.tty` not 0, and `container.id` a container is an
+interactive shell in the pod, whatever the operator named the rule (G551). Keep those fields in a renamed rule's
+output. A shell with no terminal is a script, and stays a note.
+
 A contained verdict rests on accepted assumptions. `posture tripwires` compiles the ones a syscall in the pod can
 refute into Falco rules for your own Falco, plus guards on the verdict's own claims (a token read in a pod whose
 mount is off; a kernel module loaded or a host escape hatch written; a setns, mount or BPF call, or a read of the
