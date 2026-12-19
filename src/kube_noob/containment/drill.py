@@ -299,6 +299,50 @@ def _stage_falco_twice(inputs: Inputs, t: Target, ts: str) -> str:
     return why
 
 
+SHADOW = "kube-noob-drill-shadow"
+
+
+def _shadow_exec(t: Target, ts: str) -> dict[str, Any]:
+    """A Tetragon process_exec of a shell in the pod, from a container its spec does not name: one started beside the
+    pod through the CRI, which the API server never sees (G547)."""
+    return {
+        "process_exec": {
+            "process": {
+                "binary": "/bin/sh",
+                "arguments": "-i",
+                "start_time": ts,
+                "pod": {
+                    "namespace": t.ns,
+                    "name": t.name,
+                    "container": {"name": SHADOW, "image": {"id": "", "name": "kube-noob-drill.invalid/shadow:1"}},
+                },
+            },
+            "parent": {"binary": "/usr/bin/containerd-shim-runc-v2"},
+        },
+        "node_name": str(_get(t.pod, "spec", "nodeName") or "kube-noob-drill"),
+        "time": ts,
+    }
+
+
+def _needs_tetragon(inputs: Inputs) -> str:
+    """A Tetragon drill only where Tetragon runs, as for Falco (G544)."""
+    why = _needs_sensor(inputs)
+    if why or inputs.sensor is None:
+        return why
+    if not sensors.read(list(inputs.sensor)).seen.get("tetragon"):
+        return (
+            "the sensor file holds no Tetragon record: a process_exec would be one this cluster's sensors never write"
+        )
+    return ""
+
+
+def _stage_shadow(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_tetragon(inputs)
+    if not why and inputs.sensor is not None:
+        inputs.sensor.append(json.dumps(_shadow_exec(t, ts)))
+    return why
+
+
 def _workload(report: dict[str, Any], ref: str) -> dict[str, Any]:
     return next((w for w in report.get("workloads", []) if w.get("workload") == ref), {})
 
@@ -430,6 +474,16 @@ DRILLS: tuple[Drill, ...] = (
         _stage_tamper,
         _tamper_seen,
         _DAEMONSET,
+    ),
+    Drill(
+        "shadow-container",
+        "a shell run in the pod from a container its spec does not name, started through the container runtime "
+        "beside the pod",
+        "G547",
+        "sensor-events",
+        "give Tetragon's process_exec events for the pod's node, with the pod and container names",
+        _stage_shadow,
+        _because(SHADOW),
     ),
 )
 

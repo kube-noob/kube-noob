@@ -1358,8 +1358,8 @@ kube-noob posture contain -f k8s/ --profile containment.yaml --verify-receipt co
 A verdict is only as good as the readers behind it, on the evidence you actually export. `kube-noob drill` takes the
 same manifests, audit log and sensor events, picks the first exported Pod the review reads contained, and writes one
 attack at a time into a copy: a command run in the pod, its token used from another address, that address forged
-into the Pod's status (with and without the `pods/status` patch in the log), a Critical Falco alert, and a line that
-gives one key twice. Each copy is assessed again. A drill is caught when the pod stops reading contained, or the
+into the Pod's status (with and without the `pods/status` patch in the log), a Critical Falco alert, a line that
+gives one key twice, the Falco DaemonSet deleted, and a shell from a container the Pod's spec does not name. Each copy is assessed again. A drill is caught when the pod stops reading contained, or the
 reader refuses the smuggled line; a missed one says what to export to catch it; one your evidence cannot carry is not
 staged and never counted as caught. Nothing is run and no file is changed. Exit 0: every staged drill caught; 1: one
 missed; 5: nothing could be staged.

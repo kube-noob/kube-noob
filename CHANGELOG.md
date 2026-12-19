@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A shell in a container the pod spec does not name was listed and the workload read contained (G547).** A
+  container started beside a reviewed pod through the container runtime never reaches the API server; Tetragon saw
+  it, the review noted it and still passed. Whatever such a container runs now leaves RC-1 undetermined, and
+  `kube-noob drill` stages it as `shadow-container` where the sensor file holds Tetragon records.
 - **`kube-noob --help` listed 53 commands and said nothing about where to start (G545).** GPT and Gemini, asked
   separately how a first-time user gives up on a tool like this, both put "which of these do I run?" first. The help
   now ends with a short start-here block: try it on the bundled examples, check a change before it is applied, gate a
