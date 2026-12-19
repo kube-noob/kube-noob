@@ -7,6 +7,11 @@
   exec is logged made a log with no exec mean nobody ran one. Each resource request in the log is now matched
   against the policy as the API server matches it; a line the policy would not write, or not at its level or stage,
   is named, and the audit log is not proven from it.
+- **Falco's terminal-shell rule copied under another name was only a note (G551).** Below Warning, Falco rules were
+  read by their stock names; an operator's copy of "Terminal shell in container" under a name of their own, at
+  Notice as Falco ships it, read contained for a shell in a reviewed pod, exit 0. Any rule whose output fields
+  record an exec of a shell, with a terminal attached, in a container is now read as that rule. `kube-noob drill`
+  stages it as `renamed-shell-rule`.
 - **A quiet cluster's audit log could lose three minutes unnoticed (G550).** Where node Lease renewals every 10
   seconds set a file's rhythm, a hole had to be longer than 200 seconds, so 19 deleted renewals and everything
   between them read contained, exit 0. Where a file carries steady renewals, a silence longer than four renewal
