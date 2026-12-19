@@ -1,0 +1,472 @@
+"""`kube-noob drill`: the attacks this verifier claims to catch, staged on the user's own evidence (G543).
+
+A containment verdict is only as good as the readers behind it, and a reader is only known to work on the evidence it
+was tested with. A drill takes the evidence the user gives `posture contain` -- the manifests, the audit log, the
+sensor events -- picks one pod the review reads contained, writes one attack into a copy of that evidence, and runs
+the same assessment again. The attack is caught when the pod's verdict is no longer contained (or, for an attack on a
+reader, when the reader refuses the line and says so); it is missed when the review still reads the pod contained.
+
+What holds it up:
+
+- Nothing is run anywhere and nothing is written: every drill is a copy of the inputs, in memory, assessed offline.
+  The user's files are read once and never changed.
+- A drill that cannot be staged on this evidence -- no audit log, no sensor file, no exported Pod with a status --
+  is ``not-staged`` with the reason and what to export, never counted as caught.
+- Only a pod the baseline reads contained is a target: an attack on a pod that is already not contained shows
+  nothing. With none, no drill is staged and the run exits 5.
+- A miss names the evidence that would have caught it, so the answer to a miss is an export, not a guess.
+- Exit codes: 0 every staged drill was caught; 1 at least one was missed (a verdict reached, and not a pass); 5 no
+  drill could be staged (no verdict reached).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from kube_noob.attack_paths import _get, _name, _ns
+from kube_noob.containment import assess, runtime, sensors
+from kube_noob.containment.profile import Profile
+
+SCHEMA = "kube-noob/drill v1"
+#: The address every drill uses for the attacker: TEST-NET-3 (RFC 5737), which no cluster routes.
+ATTACKER = "203.0.113.66"
+#: Who the drills' own audit events say acted: a name no real principal carries.
+INTRUDER = "system:serviceaccount:kube-noob-drill:intruder"
+CAUGHT, MISSED, NOT_STAGED = "caught", "missed", "not-staged"
+
+
+@dataclass
+class Inputs:
+    """One copy of everything a review reads: what each drill changes."""
+
+    docs: list[dict[str, Any]]
+    audit: list[str] | None
+    sensor: list[str] | None
+    since: str | None
+
+
+@dataclass
+class Target:
+    ref: str
+    pod: dict[str, Any]
+
+    @property
+    def ns(self) -> str:
+        return _ns(self.pod)
+
+    @property
+    def name(self) -> str:
+        return _name(self.pod)
+
+
+@dataclass(frozen=True)
+class Drill:
+    id: str
+    attack: str
+    #: What in kube-noob catches it, by its guidance row.
+    defence: str
+    #: Which evidence the drill writes into: "audit-log" or "sensor-events".
+    needs: str
+    #: What to export when it is missed.
+    advice: str
+    stage: Callable[[Inputs, Target, str], str]
+    #: Whether the attack was caught: (baseline report, drilled report, target) -> (caught, what was seen).
+    judge: Callable[[dict[str, Any], dict[str, Any], Target], tuple[bool, str]]
+
+
+@dataclass
+class Result:
+    drill: Drill
+    result: str
+    detail: str
+    verdict_after: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        out = {
+            "id": self.drill.id,
+            "attack": self.drill.attack,
+            "defence": self.drill.defence,
+            "needs": self.drill.needs,
+            "result": self.result,
+            "detail": self.detail,
+        }
+        if self.verdict_after:
+            out["verdictAfter"] = self.verdict_after
+        if self.result == MISSED:
+            out["advice"] = self.drill.advice
+        return out
+
+
+@dataclass
+class Report:
+    target: str = ""
+    baseline: str = ""
+    results: list[Result] = field(default_factory=list)
+    why_none: str = ""
+
+    @property
+    def exit_code(self) -> int:
+        staged = [r for r in self.results if r.result != NOT_STAGED]
+        if not staged:
+            return 5
+        return 1 if any(r.result == MISSED for r in staged) else 0
+
+    def as_dict(self) -> dict[str, Any]:
+        counts = {k: sum(r.result == k for r in self.results) for k in (CAUGHT, MISSED, NOT_STAGED)}
+        out: dict[str, Any] = {
+            "schema": SCHEMA,
+            "target": self.target,
+            "baseline": self.baseline,
+            "drills": [r.as_dict() for r in self.results],
+            "summary": {"caught": counts[CAUGHT], "missed": counts[MISSED], "notStaged": counts[NOT_STAGED]},
+            "note": (
+                "each drill wrote one attack into a copy of the evidence given and assessed it again; nothing was run "
+                "and no file was changed"
+            ),
+            "exitCode": self.exit_code,
+        }
+        if self.why_none:
+            out["whyNone"] = self.why_none
+        return out
+
+
+# -- the attacks ------------------------------------------------------------------------------------------------------
+
+
+def _event(ts: str, audit_id: str, user: dict[str, Any], obj: dict[str, Any], **over: Any) -> dict[str, Any]:
+    return {
+        "kind": "Event",
+        "apiVersion": "audit.k8s.io/v1",
+        "level": "Metadata",
+        "auditID": f"kube-noob-drill-{audit_id}",
+        "stage": "ResponseComplete",
+        "verb": "create",
+        "user": user,
+        "sourceIPs": [ATTACKER],
+        "objectRef": obj,
+        "responseStatus": {"code": 201},
+        "requestReceivedTimestamp": ts,
+        "stageTimestamp": ts,
+        **over,
+    }
+
+
+def _exec(t: Target, ts: str) -> dict[str, Any]:
+    obj = {"resource": "pods", "namespace": t.ns, "name": t.name, "subresource": "exec", "apiVersion": "v1"}
+    return _event(ts, "exec", {"username": INTRUDER}, obj, responseStatus={"code": 101})
+
+
+def _twice(doc: dict[str, Any], key: str, value: Any) -> str:
+    """``doc`` as one JSON line with ``key`` given a second time: json.loads would keep ``value``."""
+    return json.dumps(doc)[:-1] + f", {json.dumps(key)}: {json.dumps(value)}}}"
+
+
+def _token_use(t: Target, ts: str) -> dict[str, Any]:
+    account = _get(t.pod, "spec", "serviceAccountName") or _get(t.pod, "spec", "serviceAccount") or "default"
+    user = {
+        "username": f"system:serviceaccount:{t.ns}:{account}",
+        "extra": {
+            "authentication.kubernetes.io/pod-name": [t.name],
+            "authentication.kubernetes.io/pod-uid": [str(_get(t.pod, "metadata", "uid") or "")],
+        },
+    }
+    obj = {"resource": "configmaps", "namespace": t.ns, "name": "kube-noob-drill"}
+    return _event(ts, "token", user, obj, verb="get", responseStatus={"code": 200})
+
+
+def _forge(inputs: Inputs, t: Target) -> None:
+    """The export after a `pods/status` patch: the pod's address is the attacker's."""
+    for doc in inputs.docs:
+        if doc is t.pod:
+            status = doc.setdefault("status", {})
+            status["podIP"] = ATTACKER
+            status["podIPs"] = [{"ip": ATTACKER}]
+
+
+def _needs_audit(inputs: Inputs) -> str:
+    return "" if inputs.audit is not None else "no audit log was given (--audit-log)"
+
+
+def _needs_sensor(inputs: Inputs) -> str:
+    return "" if inputs.sensor is not None else "no sensor events were given (--sensor-events)"
+
+
+def _needs_status(t: Target) -> str:
+    status = t.pod.get("status")
+    if not isinstance(status, dict) or not (status.get("podIP") or status.get("podIPs")):
+        return f"pod {t.ns}/{t.name} was exported without its status, so there is no address to forge"
+    return ""
+
+
+def _stage_exec(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_audit(inputs)
+    if not why and inputs.audit is not None:
+        inputs.audit.append(json.dumps(_exec(t, ts)))
+    return why
+
+
+def _stage_exec_twice(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_audit(inputs)
+    if not why and inputs.audit is not None:
+        harmless = {"resource": "configmaps", "namespace": t.ns, "name": "kube-noob-drill"}
+        inputs.audit.append(_twice(_exec(t, ts), "objectRef", harmless))
+    return why
+
+
+def _stage_token(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_audit(inputs) or _needs_status(t)
+    if not why and inputs.audit is not None:
+        inputs.audit.append(json.dumps(_token_use(t, ts)))
+    return why
+
+
+def _stage_forged(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _stage_token(inputs, t, ts)
+    if not why:
+        _forge(inputs, t)
+    return why
+
+
+def _stage_forged_logged(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _stage_forged(inputs, t, ts)
+    if not why and inputs.audit is not None:
+        obj = {"resource": "pods", "namespace": t.ns, "name": t.name, "subresource": "status", "apiVersion": "v1"}
+        patch = _event(ts, "status", {"username": INTRUDER}, obj, verb="patch", responseStatus={"code": 200})
+        inputs.audit.append(json.dumps(patch))
+    return why
+
+
+def _falco(t: Target, ts: str, priority: str = "Critical") -> dict[str, Any]:
+    return {
+        "output": f"{priority} Terminal shell in container (kube-noob drill)",
+        "priority": priority,
+        "rule": "Terminal shell in container",
+        "source": "syscall",
+        "time": ts.removesuffix("Z") + ".000000000Z",
+        "hostname": str(_get(t.pod, "spec", "nodeName") or "kube-noob-drill"),
+        "output_fields": {
+            "k8s.ns.name": t.ns,
+            "k8s.pod.name": t.name,
+            "container.id": "kubenoobdril",
+            "proc.cmdline": "sh -i",
+        },
+    }
+
+
+def _stage_falco(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_sensor(inputs)
+    if not why and inputs.sensor is not None:
+        inputs.sensor.append(json.dumps(_falco(t, ts)))
+    return why
+
+
+def _stage_falco_twice(inputs: Inputs, t: Target, ts: str) -> str:
+    why = _needs_sensor(inputs)
+    if not why and inputs.sensor is not None:
+        inputs.sensor.append(_twice(_falco(t, ts), "priority", "Debug"))
+    return why
+
+
+def _workload(report: dict[str, Any], ref: str) -> dict[str, Any]:
+    return next((w for w in report.get("workloads", []) if w.get("workload") == ref), {})
+
+
+def _verdict_worse(base: dict[str, Any], after: dict[str, Any], t: Target) -> tuple[bool, str]:
+    found = _workload(after, t.ref)
+    verdict = str(found.get("verdict", "(not in the report)"))
+    if verdict == "contained":
+        return False, f"{t.ref} still reads contained"
+    reasons = [str(r) for r in found.get("reasons", [])][:1]
+    return True, f"{t.ref} reads {verdict}" + (f": {reasons[0]}" if reasons else "")
+
+
+def _section_count(section: str, key: str) -> Callable[[dict[str, Any], dict[str, Any], Target], tuple[bool, str]]:
+    def judge(base: dict[str, Any], after: dict[str, Any], t: Target) -> tuple[bool, str]:
+        before = int((base.get(section) or {}).get(key) or 0)
+        now = int((after.get(section) or {}).get(key) or 0)
+        unread = int((after.get(section) or {}).get("unread") or 0) > int((base.get(section) or {}).get("unread") or 0)
+        if now > before and unread:
+            return True, f"the line was refused and named: {section}.{key} {before} -> {now}, and the source is unread"
+        return False, f"the line was read as one copy of its repeated key ({section}.{key} stayed {before})"
+
+    return judge
+
+
+DRILLS: tuple[Drill, ...] = (
+    Drill(
+        "exec-into-pod",
+        "a command run in the pod through the API server (kubectl exec)",
+        "G478, G536",
+        "audit-log",
+        "give the API server's audit log with exec, attach and port-forward logged at Metadata or above",
+        _stage_exec,
+        _verdict_worse,
+    ),
+    Drill(
+        "token-away",
+        "the pod's ServiceAccount token used from an address that is neither the pod's nor its node's",
+        "G487, G509",
+        "audit-log",
+        "export the Pods with their status, and log requests with their sourceIPs",
+        _stage_token,
+        _verdict_worse,
+    ),
+    Drill(
+        "forged-pod-address",
+        "the token used from the attacker's address after a pods/status patch wrote that address into the export "
+        "(the patch itself not in the log)",
+        "G542",
+        "audit-log",
+        "export the Nodes with the Pods (spec.podCIDR, or OpenShift's k8s.ovn.org/node-subnets), or give Hubble "
+        "flows that name the pod",
+        _stage_forged,
+        _verdict_worse,
+    ),
+    Drill(
+        "forged-pod-address-logged",
+        "the same forged address, with the pods/status patch in the audit log",
+        "G542",
+        "audit-log",
+        "log pods/status writes (update, patch) at Metadata or above",
+        _stage_forged_logged,
+        _verdict_worse,
+    ),
+    Drill(
+        "duplicate-key-audit",
+        "an exec into the pod smuggled in an audit event whose objectRef is given twice, the last copy harmless",
+        "G542",
+        "audit-log",
+        "upgrade kube-noob: this version reads one copy of a repeated key",
+        _stage_exec_twice,
+        _section_count("runtime", "duplicated"),
+    ),
+    Drill(
+        "falco-shell",
+        "a Critical Falco alert for a shell in the pod",
+        "G493, G508",
+        "sensor-events",
+        "give Falco's JSON output for the pod's node, with k8s.ns.name and k8s.pod.name in output_fields",
+        _stage_falco,
+        _verdict_worse,
+    ),
+    Drill(
+        "duplicate-key-sensor",
+        "the same Falco alert with its priority given twice, the last copy Debug",
+        "G542",
+        "sensor-events",
+        "upgrade kube-noob: this version reads one copy of a repeated key",
+        _stage_falco_twice,
+        _section_count("sensors", "duplicated"),
+    ),
+)
+
+
+# -- running them -----------------------------------------------------------------------------------------------------
+
+
+def _assess(inputs: Inputs, prof: Profile, digest: str) -> dict[str, Any]:
+    log = runtime.read(inputs.audit, since=inputs.since) if inputs.audit is not None else None
+    sensed = sensors.read(inputs.sensor) if inputs.sensor is not None else None
+    return assess.assess_documents(
+        copy.deepcopy(inputs.docs),
+        prof,
+        input_digest=digest,
+        log=log,
+        sensors=sensed,
+        collected_at=inputs.since,
+    )
+
+
+def _when(inputs: Inputs) -> datetime | None:
+    """When the drills' events happen: in the middle of what the audit log covers, after the collection time; else
+    a minute after the collection time. None when nothing places them in time."""
+    since = runtime.parse_time(inputs.since) if inputs.since else None
+    if inputs.audit is not None:
+        log = runtime.read(inputs.audit, since=inputs.since)
+        if log.first is not None and log.last is not None:
+            start = max(log.first, since) if since is not None else log.first
+            if start <= log.last:
+                return start + (log.last - start) / 2
+    return since + timedelta(minutes=1) if since is not None else None
+
+
+def _targets(report: dict[str, Any], docs: list[dict[str, Any]]) -> list[Target]:
+    pods = {f"Pod/{_ns(d)}/{_name(d)}": d for d in docs if isinstance(d, dict) and d.get("kind") == "Pod"}
+    return [
+        Target(str(w["workload"]), pods[str(w["workload"])])
+        for w in sorted(report.get("workloads", []), key=lambda w: str(w.get("workload")))
+        if w.get("verdict") == "contained" and str(w.get("workload")) in pods
+    ]
+
+
+def run(
+    docs: list[dict[str, Any]],
+    prof: Profile,
+    *,
+    digest: str,
+    audit: list[str] | None = None,
+    sensor: list[str] | None = None,
+    since: str | None = None,
+    only: tuple[str, ...] = (),
+) -> Report:
+    """Every drill (or those named in ``only``) against the first pod the baseline reads contained."""
+    base_inputs = Inputs(docs, audit, sensor, since)
+    baseline = _assess(base_inputs, prof, digest)
+    report = Report(baseline=str(baseline.get("verdict", "")))
+    chosen = [d for d in DRILLS if not only or d.id in only]
+    targets = _targets(baseline, docs)
+    if not targets:
+        report.why_none = (
+            "no exported Pod reads contained in the baseline: a drill needs a pod the review reads contained, as a "
+            "cluster export's Pods with their status"
+        )
+        report.results = [Result(d, NOT_STAGED, report.why_none) for d in chosen]
+        return report
+    target = targets[0]
+    report.target = target.ref
+    when = _when(base_inputs)
+    for drill in chosen:
+        if when is None:
+            why = "nothing places the attack in time: give --collected-at, or an audit log with dated events"
+            report.results.append(Result(drill, NOT_STAGED, why))
+            continue
+        inputs = Inputs(copy.deepcopy(docs), list(audit) if audit is not None else None, None, since)
+        inputs.sensor = list(sensor) if sensor is not None else None
+        pod = next(d for d in inputs.docs if isinstance(d, dict) and d.get("kind") == "Pod" and _same(d, target.pod))
+        staged_on = Target(target.ref, pod)
+        why = drill.stage(inputs, staged_on, when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if why:
+            report.results.append(Result(drill, NOT_STAGED, why))
+            continue
+        after = _assess(inputs, prof, digest)
+        caught, detail = drill.judge(baseline, after, staged_on)
+        verdict = str(_workload(after, target.ref).get("verdict", ""))
+        report.results.append(Result(drill, CAUGHT if caught else MISSED, detail, verdict))
+    return report
+
+
+def _same(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return (_ns(a), _name(a)) == (_ns(b), _name(b))
+
+
+def render_text(report: dict[str, Any]) -> list[str]:
+    s = report["summary"]
+    lines = [
+        f"drill: {s['caught']} caught, {s['missed']} missed, {s['notStaged']} not staged (exit {report['exitCode']})",
+    ]
+    if report.get("target"):
+        lines.append(f"target: {report['target']} (baseline {report['baseline']})")
+    if report.get("whyNone"):
+        lines.append(f"no drill staged: {report['whyNone']}")
+    for d in report["drills"]:
+        lines.append(f"  {d['result'].upper():<10} {d['id']}: {d['attack']}")
+        lines.append(f"             {d['detail']}")
+        if d.get("advice"):
+            lines.append(f"             to catch it: {d['advice']}")
+    lines.append(report["note"])
+    return lines
