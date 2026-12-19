@@ -79,6 +79,13 @@ GAP_SECONDS = int(GAP_FACTOR * RHYTHM_CEILING)
 #: filtered export, and its silences mean nothing. Counted as instants, never lines: one request is two or three
 #: lines at one time (RequestReceived, ResponseStarted, ResponseComplete), and a burst is many.
 GAP_MIN_EVENTS = 100
+#: G550, Fable FP-5. A kubelet renews its node's Lease every 10 s, and the Lease lasts 40 s: four renewals. A file
+#: that carries steady renewals has a clock of its own, and a silence in the whole file longer than four of its
+#: renewal intervals is every node's renewal stopping at once, which no node outage does. Without this a quiet
+#: cluster, whose log is mostly renewals, had a median of 10 s and let 200 s of deleted events through.
+LEASE_FACTOR = 4
+#: Renewals of one node's Lease, at different times, before its interval is read: five minutes at 10 s.
+LEASE_MIN_RENEWALS = 30
 #: Holes named one by one in the reasons; the section lists up to MAX_LISTED.
 GAP_REASONS = 3
 
@@ -94,9 +101,12 @@ class Span:
     undated: int = 0
     #: Lines of the file that are not blank: none at all is an empty file, which is not a quiet one (rt37 L3).
     lines: int = 0
+    #: Node name -> when its own kubelet renewed its Lease, as written once a request completed (G550).
+    leases: dict[str, list[float]] = field(default_factory=dict)
     _ordered: list[float] | None = field(default=None, repr=False)
     _instants: list[float] | None = field(default=None, repr=False)
     _counted: int = field(default=-1, repr=False)
+    _renewal: tuple[int, float | None] = field(default=(-1, None), repr=False)
 
     @property
     def ordered(self) -> list[float]:
@@ -131,8 +141,34 @@ class Span:
         return median if median is not None and median <= RHYTHM_CEILING else None
 
     @property
+    def renewal(self) -> float | None:
+        """The shortest median interval at which a node's kubelet renewed its own Lease in this file, among nodes
+        renewing steadily (``LEASE_MIN_RENEWALS`` or more, no slower than ``RHYTHM_CEILING``); None without one."""
+        counted = sum(len(t) for t in self.leases.values())
+        if self._renewal[0] == counted:
+            return self._renewal[1]
+        found = []
+        for times in self.leases.values():
+            instants = sorted(set(times))
+            if len(instants) >= LEASE_MIN_RENEWALS:
+                median = statistics.median(b - a for a, b in itertools.pairwise(instants))
+                if 0 < median <= RHYTHM_CEILING:
+                    found.append(median)
+        self._renewal = (counted, min(found, default=None))
+        return self._renewal[1]
+
+    @property
+    def leased(self) -> bool:
+        """Whether node Lease renewals, not the file's own median, set its threshold (G550)."""
+        renewal, rhythm = self.renewal, self.rhythm
+        return renewal is not None and (rhythm is None or LEASE_FACTOR * renewal < GAP_FACTOR * rhythm)
+
+    @property
     def threshold(self) -> float | None:
-        """The silence that is a hole in this file, in seconds; None when it has no rhythm."""
+        """The silence that is a hole in this file, in seconds; None when it has no rhythm. Where nodes renew their
+        Leases in it steadily, no more than ``LEASE_FACTOR`` renewal intervals (G550)."""
+        if self.leased and self.renewal is not None:
+            return max(float(GAP_FLOOR), LEASE_FACTOR * self.renewal)
         rhythm = self.rhythm
         return max(float(GAP_FLOOR), GAP_FACTOR * rhythm) if rhythm is not None else None
 
@@ -373,7 +409,11 @@ class Log:
         """(file, from, to, the file's median interval) for each silence inside one file that is a hole there, in
         the claimed window (after the input was collected, when that is known), longest first. A file with no
         rhythm has none found: that is said as not proven (`completeness`), never as no hole."""
-        found = [(sp.name, a, b, float(sp.rhythm or 0.0)) for sp in self.spans for a, b in sp.holes(self._since)]
+        found = [
+            (sp.name, a, b, float((sp.renewal if sp.leased else sp.rhythm) or 0.0))
+            for sp in self.spans
+            for a, b in sp.holes(self._since)
+        ]
         found.sort(key=lambda g: (g[1] - g[2], g[1], g[0]))
         return found
 
@@ -466,12 +506,18 @@ class Log:
                 "written or copied, and what followed is not in it"
             )
         holes = self.holes
+        leased = {sp.name for sp in self.spans if sp.leased}
         for name, start, end, rhythm in holes[:GAP_REASONS]:
-            beside = (
-                f"{(end - start) / rhythm:,.0f} times its median interval of {rhythm:.3g} s"
-                if rhythm
-                else "in a file whose events otherwise come within the same instant"
-            )
+            if rhythm and name in leased:
+                beside = (
+                    f"{(end - start) / rhythm:,.0f} times the {rhythm:.3g} s at which each node's kubelet renewed its "
+                    f"Lease in it, longer than the {LEASE_FACTOR * rhythm:.3g} s a Lease lasts: no node outage stops "
+                    "every renewal at once"
+                )
+            elif rhythm:
+                beside = f"{(end - start) / rhythm:,.0f} times its median interval of {rhythm:.3g} s"
+            else:
+                beside = "in a file whose events otherwise come within the same instant"
             out.append(
                 f"the log{_in(name)} holds no event between {_shown(start)} and {_shown(end)} ({_span(end - start)}), "
                 f"{beside}: a rotated file that was not given, or events the pipeline dropped, so what happened then "
@@ -782,6 +828,16 @@ def read(
                 log.unjudged[key] = log.unjudged.get(key, 0) + 1
             if event.when is not None:
                 log.spans[-1].times.append(event.when.timestamp())
+                if (
+                    event.resource == "leases"
+                    and event.ns == "kube-node-lease"
+                    and event.verb in {"update", "patch"}
+                    and event.name
+                    and event.authenticated == f"system:node:{event.name}"
+                    and item.get("stage") in {None, "ResponseComplete"}
+                    and not event.refused
+                ):
+                    log.spans[-1].leases.setdefault(event.name, []).append(event.when.timestamp())
             else:
                 log.spans[-1].undated += 1
             if event.source and len(log.sources) < MAX_SOURCES:
