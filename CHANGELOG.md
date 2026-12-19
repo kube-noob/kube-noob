@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **No lesson followed a change after it was stored (G554).** Every walk ended where a pod first became ready, so
+  nothing taught what happens when a Deployment is changed. `kube-noob learn mechanism mech-cp-roll-out-a-new-version`
+  walks the reconcile loop a rollout is, in eight hops: five a manifest answers (the selector keeps its pods, the new
+  image is pinned, a cold start is not killed by its liveness probe, new pods say when they are ready, old pods get a
+  grace period) and three a running cluster decides, which the walk says it did not check. Its two example bundles are
+  under `tests/fixtures/mechanism/rollout`.
 - **An `--audit-policy` that was not the cluster's was believed (G552).** What a quiet audit log rules out is read from
   the policy given, and nothing checked that the policy wrote that log: a template or an older copy claiming every
   exec is logged made a log with no exec mean nobody ran one. Each resource request in the log is now matched

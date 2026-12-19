@@ -268,6 +268,106 @@ tracks:
               a replica the autoscaler adds is a Pod like any other: it needs a node with room for its requests.
               Whether one exists, or a cluster autoscaler adds one, is decided in a running cluster and no
               manifest records it, so kube-noob does not check it and does not count it as passed.
+      - id: mech-cp-roll-out-a-new-version
+        title: Roll out a new version
+        layer: control-plane
+        docs: [kubernetes]
+        examples: [mechanism/rollout/complete, mechanism/rollout/broken]
+        objectives:
+          - Follow what happens after you change a Deployment's pod template, from the controller that is watching
+            it to the last old pod being stopped
+          - See that a rollout is a reconcile loop -- the controller keeps comparing what you asked for with what
+            is running -- and which of its steps your manifest decides
+        keyPoints:
+          - Nothing "runs" a rollout. The Deployment controller watches Deployments, sees that the pod template's
+            hash changed, and keeps creating and deleting pods until the running ones match the template again.
+          - The controller only knows a new pod is ready because the pod says so. Without a readiness probe a pod is
+            ready when its process starts, and an old pod is taken away for one that cannot serve yet.
+          - A PodDisruptionBudget does not slow a rollout down; maxSurge and maxUnavailable do. A budget only
+            governs evictions, such as a node drain.
+          - A ReadWriteOnce volume mounted by a rolling Deployment can leave the surge pod stuck on a Multi-Attach
+            error. kube-noob audit reads that as KN-ST002 when the claim is in the input; this walk does not, because
+            a Deployment with no claim at all would stop it there.
+        steps:
+          - id: the-selector-keeps-its-pods
+            short: Selector keeps its pods
+            title: The Deployment's selector matches the pod template it rolls out
+            # Measured (G554): KN-V010 fires on a selector that no longer matches the template's labels, is silent
+            # on one that does, and abstains with no workload in the input, so a bundle without one stops here.
+            needs: [Deployment]
+            holds: >-
+              the selector matches the labels of the pod template, so the pods the controller creates are pods it
+              counts as its own. The API server refuses a template its selector does not match, and on apps/v1 the
+              selector itself cannot be changed once the Deployment exists
+            rules: [KN-V010]
+          - id: the-controller-sees-the-new-template
+            short: Controller sees change
+            title: The Deployment controller sees the new template and starts a new ReplicaSet
+            observable: false
+            holds: >-
+              the controller watches Deployments through the API server, notices that the pod template's hash
+              changed, and writes a new ReplicaSet for the new template beside the old one. That is a running
+              controller manager's list and watch, and no manifest records it, so kube-noob does not check it and
+              does not count it as passed.
+          - id: the-new-image-is-pinned
+            short: New image pinned
+            title: Every container names the image it rolls out by digest
+            # Measured (G554): fires on `:latest` and, at INFO, on a version tag, both of which the walk reads; silent
+            # on a digest; abstains with no pod spec in the input.
+            needs: [Deployment]
+            holds: >-
+              every container names its image by digest, so every new pod runs the bytes that were reviewed, and
+              rolling back brings back the bytes that ran before. A tag can be moved between one node's pull and
+              the next
+            rules: [KN-S012]
+          - id: a-cold-start-is-not-killed
+            short: Cold start not killed
+            title: No liveness probe here kills a new pod for starting slowly
+            # Measured (G554): fires on periodSeconds below 5, failureThreshold below 2, or a timeout as long as the
+            # period; silent with no liveness probe at all (KN-C002 asks that, and is not this hop's); abstains with
+            # no long-running workload in the input.
+            needs: [Deployment]
+            holds: >-
+              no liveness probe here checks more often than every 5 seconds, gives up after a single miss, or
+              waits for an answer as long as it waits between checks, so a new version that starts cold is not
+              restarted over and over while the rollout waits for it. A startupProbe is the field for a slow start
+            rules: [KN-C003]
+          - id: new-pods-say-when-they-are-ready
+            short: New pods report ready
+            title: The containers declare a readiness probe
+            needs: [Deployment]
+            holds: >-
+              the containers declare a readiness probe, so the controller counts a new pod as available only when
+              it can serve, and only then takes an old one away. Whether the probe succeeds is runtime state no
+              manifest holds
+            rules: [KN-C001]
+          - id: the-controller-trades-old-pods-for-new
+            short: Old pods traded for new
+            title: The controller scales the new ReplicaSet up and the old one down, within maxSurge and maxUnavailable
+            observable: false
+            holds: >-
+              step by step, the controller adds new pods up to maxSurge above the desired count and removes old
+              ones while no more than maxUnavailable are missing, and marks the rollout as failed if it makes no
+              progress for progressDeadlineSeconds. The counts it acts on are live readiness, which no manifest
+              records, so kube-noob does not check it and does not count it as passed.
+          - id: old-pods-get-time-to-finish
+            short: Grace period kept
+            title: No pod template here sets a grace period of zero
+            # Measured (G554): fires on 0; silent when unset, which is the 30 second default.
+            needs: [Deployment]
+            holds: >-
+              no pod template here sets terminationGracePeriodSeconds to 0, so an old pod is sent SIGTERM and given
+              time to finish the requests it holds before it is killed. Whether the process handles SIGTERM is in
+              the image, not the manifest
+            rules: [KN-C011]
+          - id: the-kubelet-stops-each-old-pod
+            short: Old pods stopped
+            title: Each old pod leaves the Service's endpoints and its kubelet stops it
+            observable: false
+            holds: >-
+              the endpoints controller takes the old pod out of every Service, and its kubelet runs any preStop
+              hook, sends SIGTERM, waits the grace period and then kills what is left. That happens on a running
+              node and no manifest records it, so kube-noob does not check it and does not count it as passed.
       - id: mech-net-request-to-pod
         title: A request finds your Pod
         layer: network

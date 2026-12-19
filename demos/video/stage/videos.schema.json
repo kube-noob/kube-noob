@@ -168,7 +168,9 @@
             "netpol_holds",
             "netpol_broken",
             "scaling_holds",
-            "scaling_broken"
+            "scaling_broken",
+            "rollout_holds",
+            "rollout_broken"
           ]
         },
         "contain": {

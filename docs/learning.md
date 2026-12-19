@@ -13,7 +13,7 @@ that loop offline:
   comes from.
 - **No cluster, no cloud bill, no network.** It runs on a laptop, in a classroom or on an air-gapped machine.
 
-The curriculum has 6 tracks (Kubernetes, OpenShift, ROSA HCP, Helm, RHACS/StackRox), with 25 lessons, 9 graded
+The curriculum has 6 tracks (Kubernetes, OpenShift, ROSA HCP, Helm, RHACS/StackRox), with 26 lessons, 9 graded
 exercises and 15 quiz questions.
 
 ## Running a class
@@ -193,6 +193,27 @@ is KN-V025's finding in `kube-noob audit`; a walk judges one namespace, so given
 stops. Two limits are in the hops' own sentences: KN-C012 reads CPU utilization only, so a memory utilization
 target with no memory request is not read, and no rule asks that a workload have an autoscaler at all.
 
+### Roll out a new version
+
+```
+kube-noob learn mechanism mech-cp-roll-out-a-new-version -f ./manifests
+```
+
+What happens after you change a Deployment. Nothing "runs" a rollout: the Deployment controller watches Deployments,
+sees that the pod template changed, and keeps creating and deleting pods until what runs matches what you asked for.
+That is a reconcile loop, and this walk follows it in eight hops. Five are in the manifest: the selector matches the
+template it rolls out (KN-V010); every container names its image by digest, so every new pod runs the reviewed bytes
+(KN-S012, which reads a version tag at INFO); no liveness probe kills a new pod for starting slowly (KN-C003); the
+containers declare a readiness probe, which is how the controller knows a new pod can serve before it takes an old one
+away (KN-C001); and no pod template sets a grace period of zero (KN-C011). The three between them -- the controller
+seeing the new template and writing a new ReplicaSet, trading old pods for new within `maxSurge` and `maxUnavailable`,
+and each old pod's kubelet stopping it -- are **not checked**, because a running cluster decides them.
+
+Two things the walk does not do, on purpose. A PodDisruptionBudget does not slow a rollout, so no hop reads one. And a
+ReadWriteOnce claim mounted by a rolling Deployment can leave the surge pod stuck on a Multi-Attach error: `kube-noob
+audit` reads that as KN-ST002 when the claim is in the input, but KN-ST002 reaches no verdict on a Deployment with no
+claim at all, so as a hop it would stop every stateless walk. It is a key point of the lesson instead (G554).
+
 ### RBAC and ServiceAccounts
 
 ```
@@ -259,8 +280,8 @@ opens or prints them. Every entry is held to a directory that exists and whose w
 Every hop also carries a `short:` title of at most 24 characters ("No wildcard in a role" for
 `no-role-uses-a-wildcard`). It is what a drawing writes under the hop, where the full title does not fit and the id
 is not something a learner reads; a hop without one is refused by the videos rather than labelled with its id (G541).
-The [lessons video](../demos/video/stage/videos.json) (`lessons`) walks three of these lessons -- RBAC and
-ServiceAccounts, A packet meets a NetworkPolicy, and Autoscaling -- on the first two bundles each one names, the one
+The [lessons video](../demos/video/stage/videos.json) (`lessons`) walks four of these lessons -- RBAC and
+ServiceAccounts, A packet meets a NetworkPolicy, Autoscaling, and Roll out a new version -- on the first two bundles each one names, the one
 that holds and the one that breaks, with every hop, count and exit code taken from `learn mechanism` when the video is
 built. "A node goes dark" is not among them: it borrows the request walk's bundles and is broken on both, so it has no
 bundle that holds to show.
