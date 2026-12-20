@@ -269,8 +269,13 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml
 A Falco alert at Warning or above is read whatever its rule is called. Below Warning, a stock rule is read by its
 name (Falco ships "Terminal shell in container" at Notice), and any other rule by what its own output fields record:
 `evt.type` an exec, `proc.name` or `proc.exepath` a shell, `proc.tty` not 0, and `container.id` a container is an
-interactive shell in the pod, whatever the operator named the rule (G551). Keep those fields in a renamed rule's
-output. A shell with no terminal is a script, and stays a note. A host process that enters a container through the node's container runtime
+interactive shell in the pod, whatever the operator named the rule (G551). The same reading catches three more
+shapes a renamed Notice rule, or a Tetragon `process_exec`, can record (G570): `evt.type` `dup`/`dup2`/`dup3` with
+`evt.rawres` 0, 1 or 2 and `fd.type` `ipv4` or `ipv6` (stdout or stdin onto a network socket); a shell command line
+containing `/dev/tcp/` or `/dev/udp/`; and `evt.type=connect` with `fd.sip` `169.254.169.254`. Keep those fields in
+the rule's output. A shell with no terminal and none of those is a script, and stays a note. A dup onto a file, a
+connect to any other address, and `/dev/tcp` with no port after it stay notes too. A host process that enters a
+container through the node's container runtime
 (`crictl exec`, `crictl attach`, `ctr task exec`, `runc exec`, `nerdctl exec`, `docker exec`) never reaches the API
 server, so the audit log holds no `pods/exec` for it. Where its arguments name a container the export's Pods report
 (`status.containerStatuses[].containerID`, or a prefix of 12 or more hex digits), on that pod's node, it decides the

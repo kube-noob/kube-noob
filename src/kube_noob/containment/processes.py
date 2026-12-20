@@ -75,6 +75,8 @@ WRITABLE = ("/tmp/", "/dev/", "/run/", "/var/tmp/")  # noqa: S108 - paths inside
 #: Volumes the kubelet always mounts read-only, whatever the mount says.
 READ_ONLY_VOLUMES = frozenset({"configMap", "secret", "downwardAPI", "projected"})
 SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "busybox"})
+#: Bash opens a socket for `/dev/tcp/HOST/PORT` and `/dev/udp/HOST/PORT`. The slash after the word is that form (G570).
+_DEV_NET = re.compile(r"(?:^|[\s'\"<>|&;=])/dev/(tcp|udp)/")
 NET_TOOLS = frozenset(
     {"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp", "openssl"}
 )
@@ -636,6 +638,12 @@ def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tup
         start = k.entry[0] if k.entry else "not known"
         text = f"{tool} ran in a container whose entrypoint is {start}, and no probe, hook or entrypoint ran it"
         add("shell-or-tool", f"{text}; {why}" if why else text, bool(why))
+    if posixpath.basename(binary) in SHELLS:
+        # An ordinary image may run a shell, and that finding decides nothing. A command line that redirects through
+        # /dev/tcp or /dev/udp is not that shell: bash opens a socket for it (G570).
+        found = next((m.group(1) for a in sorted(r.args) if (m := _DEV_NET.search(a))), "")
+        if found:
+            add("network-redirect", f"its command line redirects through /dev/{found}/", True)
     return origin, out
 
 

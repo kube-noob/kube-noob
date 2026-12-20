@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A network redirect under another name read contained (G570).** Falco ships the reverse-shell rule and the
+  cloud-metadata rule at Notice. Copied under an operator's own name they were notes, and a shell with no terminal
+  was a script, including `bash -c 'bash -i >& /dev/tcp/…'`. A dup of stdin, stdout or stderr onto an `ipv4` or
+  `ipv6` socket, a shell command line through `/dev/tcp/` or `/dev/udp/`, and a connect to `169.254.169.254` now
+  decide, from the fields, whatever the rule is called. A dup onto a file, a connect to any other address, and the
+  same shell without the redirect stay notes. `kube-noob drill` stages them as `stdio-to-network`, `metadata-connect`
+  and `dev-tcp`.
 - **A time a second on the wrong side of another clock decided (G560).** `--collected-at` is the collector's clock,
   the audit log the API server's, Falco and canaries each node's. A Falco snapshot a moment after the audit log ended
   proved the whole window, and a write a second before the collection was taken to be in the export. Across two clocks

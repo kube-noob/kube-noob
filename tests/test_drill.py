@@ -315,6 +315,21 @@ def test_a_renamed_shell_rule_at_notice_is_caught_by_its_fields() -> None:
     assert found["result"] == drill.CAUGHT and drill.RENAMED_RULE in found["detail"], found
 
 
+def test_a_renamed_stdio_redirect_is_caught_by_its_fields() -> None:
+    (found,) = _run(only=("stdio-to-network",))["drills"]
+    assert found["result"] == drill.CAUGHT and "network socket" in found["detail"], found
+
+
+def test_a_renamed_metadata_connect_is_caught_by_its_fields() -> None:
+    (found,) = _run(only=("metadata-connect",))["drills"]
+    assert found["result"] == drill.CAUGHT and drill.METADATA_RULE in found["detail"], found
+
+
+def test_a_shell_through_dev_tcp_is_caught() -> None:
+    (found,) = _run(only=("dev-tcp",))["drills"]
+    assert found["result"] == drill.CAUGHT and "/dev/tcp" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)
