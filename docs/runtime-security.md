@@ -266,7 +266,11 @@ A Falco alert at Warning or above is read whatever its rule is called. Below War
 name (Falco ships "Terminal shell in container" at Notice), and any other rule by what its own output fields record:
 `evt.type` an exec, `proc.name` or `proc.exepath` a shell, `proc.tty` not 0, and `container.id` a container is an
 interactive shell in the pod, whatever the operator named the rule (G551). Keep those fields in a renamed rule's
-output. A shell with no terminal is a script, and stays a note.
+output. A shell with no terminal is a script, and stays a note. A host process that enters a container through the node's container runtime
+(`crictl exec`, `crictl attach`, `ctr task exec`, `runc exec`, `nerdctl exec`, `docker exec`) never reaches the API
+server, so the audit log holds no `pods/exec` for it. Where its arguments name a container the export's Pods report
+(`status.containerStatuses[].containerID`, or a prefix of 12 or more hex digits), on that pod's node, it decides the
+pod's RC-1 (G559). Reading a container (`crictl inspect`, `logs`, `ps`) enters nothing.
 
 A contained verdict rests on accepted assumptions. `posture tripwires` compiles the ones a syscall in the pod can
 refute into Falco rules for your own Falco, plus guards on the verdict's own claims (a token read in a pod whose

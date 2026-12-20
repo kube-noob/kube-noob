@@ -375,6 +375,37 @@ def _stage_falco(inputs: Inputs, t: Target, ts: str) -> str:
 RENAMED_RULE = "kube-noob drill: interactive session"
 
 
+def _stage_runtime_exec(inputs: Inputs, t: Target, ts: str) -> str:
+    """`crictl exec` into the pod's first container, run on its node: a host process Falco sees, with the container's
+    ID in its arguments (G559). Staged only where the pod's status gives a container ID and the node."""
+    why = _needs_falco(inputs)
+    if why or inputs.sensor is None:
+        return why
+    statuses = _get(t.pod, "status", "containerStatuses") or []
+    ids = [s.get("containerID") for s in statuses if isinstance(s, dict) and "://" in str(s.get("containerID") or "")]
+    node = str(_get(t.pod, "spec", "nodeName") or "")
+    if not ids or not node:
+        return "the pod's status gives no container ID, or its spec no node: nothing would name the container"
+    cid = str(ids[0]).split("://", 1)[1][:13]
+    event = {
+        "output": "Notice kube-noob drill: host process",
+        "priority": "Notice",
+        "rule": "kube-noob drill: host process",
+        "source": "syscall",
+        "time": ts,
+        "hostname": node,
+        "output_fields": {
+            "container.id": "host",
+            "evt.type": "execve",
+            "proc.name": "crictl",
+            "proc.exepath": "/usr/bin/crictl",
+            "proc.cmdline": f"crictl exec -it {cid} sh",
+        },
+    }
+    inputs.sensor.append(json.dumps(event))
+    return ""
+
+
 def _stage_renamed(inputs: Inputs, t: Target, ts: str) -> str:
     """Falco's "Terminal shell in container" under a name of the operator's own, at Notice as Falco ships it: only
     its output fields say what it is (G551)."""
@@ -566,6 +597,15 @@ DRILLS: tuple[Drill, ...] = (
         "give Falco's JSON output for the pod's node, with k8s.ns.name and k8s.pod.name in output_fields",
         _stage_falco,
         _because("falco rule"),
+    ),
+    Drill(
+        "runtime-cli-exec",
+        "`crictl exec` into the pod's container, run on its node through the container runtime, past the API server",
+        "G559",
+        "sensor-events",
+        "give Falco's output for host processes, and the Pods with their status (container IDs and node)",
+        _stage_runtime_exec,
+        _because("crictl exec"),
     ),
     Drill(
         "renamed-shell-rule",

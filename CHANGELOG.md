@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`crictl exec` on the node into a reviewed container was dropped as a host process (G559).** Entering a container
+  through the node's container runtime writes no `pods/exec` to the audit log, and Falco and Tetragon see a process on
+  the host, which was not read. A container-runtime CLI that enters a container (`crictl exec`/`attach`, `ctr task
+  exec`, `runc exec`, `nerdctl`/`docker`/`podman exec`) whose arguments name a container the export's Pods report, on
+  that pod's node, now decides the pod's RC-1. `kube-noob drill` stages it as `runtime-cli-exec`.
 - **A pod's address was taken as its own before the pod existed (G557).** Pod IPs are reused: a reviewed account's
   token bound to no pod, used from an address another pod held at the time, read as used at home. A pod's own
   addresses now count from its `status.startTime`; earlier requests from them are not that pod's, and do not show
