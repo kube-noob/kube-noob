@@ -338,7 +338,10 @@ holes are reported as not proven -- never found, and never ruled out. So the lon
 300 seconds. Where a file carries steady node Lease renewals (each node's kubelet renewing its own Lease, 30 times or
 more), the hole is shorter (G550): a silence longer than four renewal intervals, 40 seconds at the default 10, is a
 hole. A Lease lasts four renewals, and a silence in the whole file is every node's renewal stopping at once, which
-no node outage does; one node going down while others renew leaves the file busy and is no hole. `omitManagedFields` in the policy is noted and costs nothing: it removes `metadata.managedFields`
+no node outage does. Each node's own renewals are read too (G556): one node renewing nothing for longer than four
+of its intervals, while the rest of the file goes on, is a hole unless the node controller wrote that Node in the
+gap, as it does when a node really goes down. Deleting every line of a stretch but another node's renewals keeps the
+file busy, and is caught this way. `omitManagedFields` in the policy is noted and costs nothing: it removes `metadata.managedFields`
 from request and response bodies, and no check reads a body, which is also why `Metadata` is level enough for
 every request the verdict relies on.
 

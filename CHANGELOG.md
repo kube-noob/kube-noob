@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Deleting a stretch of the audit log but another node's Lease renewals hid it (G556).** G550 reads a silence in
+  the whole file; keeping one node's renewals kept the file busy. Each node's own renewals are now read too: a node
+  that renews nothing for longer than four of its intervals, with no write by the node controller marking it (as a
+  real outage leaves), is a hole, and the audit log is incomplete.
 - **A containment receipt binds the code that decided, not only its version (G553).** A development build, a patched
   install or a fork can carry the same version string with other readers or decision tables. The receipt now holds
   `scope.code`, a digest of every file of the kube-noob package that ran, by its path inside the package, and
