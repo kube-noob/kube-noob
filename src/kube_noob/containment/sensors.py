@@ -15,11 +15,12 @@ Read, one JSON object per line:
   records: a busybox applet of those, an interpreter one-liner that calls a shell, ``nsenter``, ``ssh -R`` / ``-W``,
   a shell piped through ``mkfifo`` or to ``nc``, and ``kubectl`` or ``oc`` talking to the API (G573-G578), plus a
   fetch or decode into a shell, a host mount, a kernel module, a host-disk ``dd`` and a write to a host startup file
-  (G581-G586).
+  (G581-G586), ``unshare`` of a namespace, ``chroot`` of a path, an iptables or nft flush, and a setuid ``chmod``
+  (G588-G590).
 - **Tetragon** (the export file or `export-stdout`): one top-level key naming the event. A `process_kprobe`,
   `process_tracepoint`, `process_uprobe` or `process_lsm` event comes from a TracingPolicy the operator wrote, so it
   is a detection (its `policy_name` is the rule); `process_exec` and `process_exit` are what a running pod does, and
-  are counted only, unless the command line is an attack shape (G570, G573-G586, judged in
+  are counted only, unless the command line is an attack shape (G570, G573-G590, judged in
   `containment.processes`). The pod is `<event>.process.pod.{namespace,name}`. Each `process_exec` also goes into a
   per-pod ledger of what ran (`containment.processes`, G515), which a reviewed workload is held to.
 
@@ -1568,7 +1569,7 @@ def _handed_shell(fields: dict[str, Any]) -> str:
 
 
 def _command_shape(fields: dict[str, Any]) -> str:
-    """An attack the command line itself records, under any rule name (G573-G586).
+    """An attack the command line itself records, under any rule name (G573-G590).
 
     ``nc`` by its own name is already :func:`_handed_shell`. This is the rest: a busybox applet, an interpreter
     one-liner that calls a shell, ``nsenter`` into another namespace, ``ssh -R`` or ``ssh -W``, a shell piped to

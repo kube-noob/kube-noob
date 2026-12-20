@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **`chmod` that sets the setuid or setgid bit read contained (G590).** `chmod 4755`, `6755` and `u+s` now decide
+  RC-1, including inside `sh -c` and as a busybox applet. `chmod 644`, `chmod 755`, `chmod u+x`, sticky-only
+  `chmod 1777` and `chmod --help` stay notes. `kube-noob drill` stages it as `setuid-chmod`.
+- **`iptables -F` or `nft flush ruleset` read contained (G589).** Flushing the filter, deleting a chain, or setting a
+  chain policy to ACCEPT now decides RC-1, including `ip6tables` and the `-nft` / `-legacy` names, and inside `sh -c`.
+  `iptables -L`, `iptables -P INPUT DROP`, `nft list ruleset` and `iptables --help` stay notes. `kube-noob drill`
+  stages it as `filter-flush`.
+- **`unshare` of a namespace, or `chroot` of a path, read contained (G588).** `unshare -m` / `--net` / `-r` and
+  `chroot /host` (or `chroot /`) now decide RC-1, including inside `sh -c` and as a busybox applet. `unshare --help`,
+  `unshare` with no namespace flag, `chroot --help` and `chroot` with no path stay notes. `kube-noob drill` stages
+  them as `unshare` and `chroot`.
 - **`kube-noob doctor` names the code and the known-issues corpus it is running (G587).** The text and the JSON give
   the SHA-256 of the installed package (the same digest a containment receipt binds) and of the known-issues files
   the index would use. A newer local copy in the data directory is that digest; an older copy, one whose

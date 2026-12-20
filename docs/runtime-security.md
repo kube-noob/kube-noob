@@ -294,7 +294,11 @@ piped into a shell decides (G582); `openssl version` and `openssl enc -d` writin
 arguments, `mount -t tmpfs` and `mount --bind /tmp` do not. `modprobe` or `insmod` of a module decides (G584);
 `modinfo`, `lsmod` and `modprobe -n` do not. `dd if=` of a host disk, `/dev/mem`, `/dev/kmem` or `/proc/kcore` decides
 (G585); `dd if=/dev/zero` does not. A redirect onto `/etc/ld.so.preload`, `/etc/cron`, `/etc/crontab`,
-`/root/.ssh/` or `/proc/sys/kernel/core_pattern` decides (G586); a redirect under `/tmp` does not. `busybox nc -zv`, `python -c 'print(1)'`
+`/root/.ssh/` or `/proc/sys/kernel/core_pattern` decides (G586); a redirect under `/tmp` does not. `unshare` with a
+namespace flag (`-m`, `--net`, `-r`, `--mount-proc`) and `chroot` of a path decide (G588); `unshare --help`, `unshare`
+with no namespace flag, and `chroot` with no path do not. `iptables -F`, `iptables -P INPUT ACCEPT` and `nft flush
+ruleset` decide (G589); `iptables -L` and `iptables -P INPUT DROP` do not. `chmod 4755` and `chmod u+s` decide (G590);
+`chmod 644`, `chmod u+x` and sticky-only `chmod 1777` do not. `busybox nc -zv`, `python -c 'print(1)'`
 (including one that only mentions `/bin/sh`), `nsenter --help`, a plain `ssh`, `echo | nc -zv` and `kubectl version
 --client` stay notes. A host process that enters a
 container through the node's container runtime

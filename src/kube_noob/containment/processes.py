@@ -31,8 +31,9 @@ What each workload is held to, per container:
   declared arguments, or a child of one); a pod that ran an image other than the digest its manifest pins; a command
   line that is the attack itself, in any image: ``busybox nc -e`` a shell, an interpreter one-liner that calls a
   shell, ``nsenter`` into another namespace, ``ssh -R`` or ``ssh -W``, a shell through ``mkfifo`` or piped to ``nc``,
-  and ``kubectl`` or ``oc`` talking to the API (G573-G578). The same programs probing, printing or running
-  ``version --client`` stay listed.
+  and ``kubectl`` or ``oc`` talking to the API (G573-G578). ``unshare`` of a new namespace, ``chroot`` onto a
+  path, an ``iptables`` or ``nft`` flush, and ``chmod`` that sets the setuid or setgid bit decide the same way
+  (G588-G590). The same programs probing, printing, listing rules or setting an ordinary mode stay listed.
 - **listed only**: such a tool anywhere else; an image referenced by tag only, or one the runtime named by an ID no
   layout links to a digest (not compared, which is not a pass); a container the spec does not name; a reviewed
   workload with no process seen (silence is not a clean bill).
@@ -111,9 +112,7 @@ _OTHER_DECODE = re.compile(
 _MOUNT_TYPE = r"(?:proc|sysfs|cgroup2?|debugfs|securityfs|tracefs)\b"
 _MOUNT_DISK = r"/dev/(?:sd[a-z]|vd[a-z]|xvd[a-z]|nvme|hd[a-z]|mmcblk)"
 _MOUNT_BIND = r"--bind(?:=|\s+)/(?:proc|sys|host|var/lib/kubelet|etc)(?:/|\s|$)"
-_MOUNT_ATTACK = re.compile(
-    rf"(?:^|\s)(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}|(?:^|\s){_MOUNT_DISK}|(?:^|\s){_MOUNT_BIND}"
-)
+_MOUNT_ATTACK = re.compile(rf"(?:^|\s)(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}|(?:^|\s){_MOUNT_DISK}|(?:^|\s){_MOUNT_BIND}")
 _MOUNT_LINE = re.compile(
     rf"(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}"
     rf"|(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?{_MOUNT_DISK}"
@@ -133,6 +132,39 @@ _HOST_WRITE = re.compile(
     r">>?\s*(?:/etc/ld\.so\.preload|/etc/crontab|/etc/cron(?:\.d)?(?:/|\s|$)|/root/\.ssh/"
     r"|/proc/sys/kernel/core_pattern)"
 )
+#: ``unshare -m`` creates a namespace. ``--help`` and ``unshare`` with no namespace flag do not (G588).
+_UNSHARE_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_UNSHARE_LONG = re.compile(
+    r"(?:^|\s)(?:--mount-proc|--map-root-user|--map-current-user|--map-auto|--propagation|"
+    r"--mount|--uts|--ipc|--net|--pid|--user|--cgroup|--time)(?![A-Za-z0-9])"
+)
+_UNSHARE_SHORT = re.compile(r"(?:^|\s)-[A-Za-z]*[mnuipUCTr][A-Za-z]*(?![A-Za-z0-9])")
+_UNSHARE_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])unshare\s+([^\n;|&]+)")
+#: ``chroot /host``. A new root is a word that starts with ``/``. Help and no path stay notes (G588).
+_CHROOT_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_CHROOT_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])chroot\s+([^\n;|&]+)")
+#: ``iptables -F`` and ``nft flush ruleset``. Listing, and a policy of DROP, stay notes (G589).
+_FILTER_BINS = frozenset(
+    {
+        "iptables",
+        "ip6tables",
+        "iptables-nft",
+        "iptables-legacy",
+        "ip6tables-nft",
+        "ip6tables-legacy",
+    }
+)
+_IPTABLES_FLUSH = re.compile(r"(?:^|\s)(?:-F|--flush|-X|--delete-chain)(?![A-Za-z0-9])")
+_IPTABLES_POLICY = re.compile(r"(?:^|\s)(?:-P|--policy)\b[^\n]*\bACCEPT\b")
+_NFT_FLUSH = re.compile(r"(?:^|\s)flush\s+(?:ruleset|table|chain)\b")
+_FILTER_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])(iptables-nft|iptables-legacy|ip6tables-nft|ip6tables-legacy|iptables|ip6tables|nft)"
+    r"\s+([^\n;|&]+)"
+)
+#: ``chmod 4755`` or ``u+s``. A 3-digit mode, sticky-only ``1777`` and ``u+x`` stay notes (G590).
+_CHMOD_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_CHMOD_PLUS_S = re.compile(r"(?:^|[\s,])[ugoa]*\+[rwxXst]*s[rwxXst]*")
+_CHMOD_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])chmod\s+([^\n;|&]+)")
 _KUBE_ATTACK = re.compile(
     r"(?:^|\s)(?:exec|debug|attach|port-forward|cp|proxy)(?:\s|$)"
     r"|(?:^|\s)get\s+secrets?\b"
@@ -714,6 +746,7 @@ def _effective(program: str, cmdline: str) -> tuple[str, str]:
                 applet in _HANDED_TOOLS
                 or applet in _WRAPPERS
                 or applet in {"nsenter", "ssh", "kubectl", "oc", "mount", "modprobe", "insmod", "dd"}
+                or applet in {"unshare", "chroot", "chmod", "iptables", "ip6tables", "nft"}
                 or _INTERPRETER.match(applet) is not None
             )
             if known:
@@ -722,6 +755,44 @@ def _effective(program: str, cmdline: str) -> tuple[str, str]:
     if words and posixpath.basename(words[0]) == name:
         return name, " ".join(words[1:])
     return name, cmdline
+
+
+def _new_namespace(arguments: str) -> bool:
+    """True when ``unshare`` is asked for a new namespace. Help and no namespace flag stay a note (G588)."""
+    if not arguments.strip() or _UNSHARE_NOTE.search(arguments):
+        return False
+    return _UNSHARE_LONG.search(arguments) is not None or _UNSHARE_SHORT.search(arguments) is not None
+
+
+def _changes_root(arguments: str) -> bool:
+    """True when ``chroot`` is given a new root. Help and no path stay notes (G588)."""
+    if not arguments.strip() or _CHROOT_NOTE.search(arguments):
+        return False
+    return any(word.strip("'\"").startswith("/") for word in arguments.split())
+
+
+def _flushes_filter(name: str, arguments: str) -> bool:
+    """True when this program flushes filter rules or sets a chain policy to ACCEPT (G589)."""
+    if name == "nft":
+        return _NFT_FLUSH.search(arguments) is not None
+    if name not in _FILTER_BINS:
+        return False
+    return _IPTABLES_FLUSH.search(arguments) is not None or _IPTABLES_POLICY.search(arguments) is not None
+
+
+def _sets_privilege_bit(arguments: str) -> bool:
+    """True when ``chmod`` sets the setuid or setgid bit. An ordinary mode and sticky-only stay notes (G590)."""
+    if not arguments.strip() or _CHMOD_NOTE.search(arguments):
+        return False
+    if _CHMOD_PLUS_S.search(arguments):
+        return True
+    for raw in arguments.split():
+        word = raw.strip("'\"")
+        if word.startswith("-") or re.fullmatch(r"[0-7]{4,5}", word) is None:
+            continue
+        if int(word[:-3], 8) & 0o6:
+            return True
+    return False
 
 
 def _loads_module(arguments: str) -> bool:
@@ -756,6 +827,14 @@ def _attack_of(name: str, arguments: str) -> tuple[str, str]:
         return "kernel-module", "loads a kernel module"
     if name == "dd" and _DD_IF.search(arguments):
         return "host-disk", "reads a host disk or memory device"
+    if name == "unshare" and _new_namespace(arguments):
+        return "unshare", "unshare enters a new namespace"
+    if name == "chroot" and _changes_root(arguments):
+        return "chroot", "chroot changes the root"
+    if _flushes_filter(name, arguments):
+        return "filter-flush", "flushes packet filter rules"
+    if name == "chmod" and _sets_privilege_bit(arguments):
+        return "setuid", "sets a setuid or setgid bit"
     return "", ""
 
 
@@ -780,6 +859,18 @@ def _wrapped(cmdline: str) -> tuple[str, str]:
         return "host-disk", "reads a host disk or memory device"
     if _HOST_WRITE.search(cmdline):
         return "host-write", "writes a host startup file"
+    entered = _UNSHARE_IN_SHELL.search(cmdline)
+    if entered and _new_namespace(entered.group(1)):
+        return "unshare", "unshare enters a new namespace"
+    rooted = _CHROOT_IN_SHELL.search(cmdline)
+    if rooted and _changes_root(rooted.group(1)):
+        return "chroot", "chroot changes the root"
+    flushed = _FILTER_IN_SHELL.search(cmdline)
+    if flushed and _flushes_filter(flushed.group(1), flushed.group(2)):
+        return "filter-flush", "flushes packet filter rules"
+    mode = _CHMOD_IN_SHELL.search(cmdline)
+    if mode and _sets_privilege_bit(mode.group(1)):
+        return "setuid", "sets a setuid or setgid bit"
     return "", ""
 
 
@@ -793,9 +884,12 @@ def attack_command(program: str, cmdline: str) -> tuple[str, str]:
     that names the ServiceAccount token file does too (G579). ``curl`` or ``wget`` piped into a shell (G581),
     ``xxd -r`` or ``openssl enc -d`` / ``base64 -d`` piped into a shell (G582), ``mount`` of proc, sysfs, cgroup or a
     host disk (G583), ``modprobe`` / ``insmod`` (G584), ``dd if=`` of a host disk or ``/dev/mem`` (G585), and a
-    redirect onto ``ld.so.preload``, cron or ``authorized_keys`` (G586) decide the same way. The program
+    redirect onto ``ld.so.preload``, cron or ``authorized_keys`` (G586) decide the same way. ``unshare`` with a
+    namespace flag and ``chroot`` of a path (G588), ``iptables -F`` / ``nft flush ruleset`` and a policy of ACCEPT
+    (G589), and ``chmod`` that sets the setuid or setgid bit (G590) decide the same way. The program
     doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``, ``ca.crt``,
-    ``mount -t tmpfs``, ``modprobe -n``, ``dd if=/dev/zero`` -- is
+    ``mount -t tmpfs``, ``modprobe -n``, ``dd if=/dev/zero``, ``unshare`` with no namespace flag, ``chroot`` with no
+    path, ``iptables -L``, ``iptables -P DROP`` and ``chmod 644`` -- is
     ("", "").
     """
     if _TOKEN_ON_LINE.search(cmdline):

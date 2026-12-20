@@ -410,6 +410,26 @@ def test_a_write_to_ld_preload_is_caught() -> None:
     assert found["result"] == drill.CAUGHT and "host startup" in found["detail"], found
 
 
+def test_unshare_of_a_namespace_is_caught() -> None:
+    (found,) = _run(only=("unshare",))["drills"]
+    assert found["result"] == drill.CAUGHT and "new namespace" in found["detail"], found
+
+
+def test_chroot_to_a_host_path_is_caught() -> None:
+    (found,) = _run(only=("chroot",))["drills"]
+    assert found["result"] == drill.CAUGHT and "changes the root" in found["detail"], found
+
+
+def test_iptables_flush_is_caught() -> None:
+    (found,) = _run(only=("filter-flush",))["drills"]
+    assert found["result"] == drill.CAUGHT and "packet filter" in found["detail"], found
+
+
+def test_chmod_setuid_is_caught() -> None:
+    (found,) = _run(only=("setuid-chmod",))["drills"]
+    assert found["result"] == drill.CAUGHT and "setuid" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

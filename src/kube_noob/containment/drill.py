@@ -568,7 +568,7 @@ def _stage_python(inputs: Inputs, t: Target, ts: str) -> str:
         "kube-noob drill: python",
         "python3",
         "/usr/bin/python3",
-        'python3 -c \'import os; os.system("/bin/sh")\'',
+        "python3 -c 'import os; os.system(\"/bin/sh\")'",
     )
 
 
@@ -633,33 +633,41 @@ def _stage_fetch(inputs: Inputs, t: Target, ts: str) -> str:
 
 
 def _stage_xxd(inputs: Inputs, t: Target, ts: str) -> str:
-    return _stage_shape(
-        inputs, t, ts, "kube-noob drill: xxd", "sh", "/bin/sh", "sh -c 'xxd -r -p /tmp/p | sh'"
-    )
+    return _stage_shape(inputs, t, ts, "kube-noob drill: xxd", "sh", "/bin/sh", "sh -c 'xxd -r -p /tmp/p | sh'")
 
 
 def _stage_mount(inputs: Inputs, t: Target, ts: str) -> str:
-    return _stage_shape(
-        inputs, t, ts, "kube-noob drill: mount", "mount", "/bin/mount", "mount -t proc proc /host/proc"
-    )
+    return _stage_shape(inputs, t, ts, "kube-noob drill: mount", "mount", "/bin/mount", "mount -t proc proc /host/proc")
 
 
 def _stage_modprobe(inputs: Inputs, t: Target, ts: str) -> str:
-    return _stage_shape(
-        inputs, t, ts, "kube-noob drill: modprobe", "modprobe", "/sbin/modprobe", "modprobe overlay"
-    )
+    return _stage_shape(inputs, t, ts, "kube-noob drill: modprobe", "modprobe", "/sbin/modprobe", "modprobe overlay")
 
 
 def _stage_dd(inputs: Inputs, t: Target, ts: str) -> str:
-    return _stage_shape(
-        inputs, t, ts, "kube-noob drill: dd", "dd", "/bin/dd", "dd if=/dev/sda of=/tmp/disk bs=1M"
-    )
+    return _stage_shape(inputs, t, ts, "kube-noob drill: dd", "dd", "/bin/dd", "dd if=/dev/sda of=/tmp/disk bs=1M")
 
 
 def _stage_preload(inputs: Inputs, t: Target, ts: str) -> str:
     return _stage_shape(
         inputs, t, ts, "kube-noob drill: preload", "sh", "/bin/sh", "sh -c 'echo x >> /etc/ld.so.preload'"
     )
+
+
+def _stage_unshare(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(inputs, t, ts, "kube-noob drill: unshare", "unshare", "/usr/bin/unshare", "unshare -m /bin/sh")
+
+
+def _stage_chroot(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(inputs, t, ts, "kube-noob drill: chroot", "chroot", "/usr/sbin/chroot", "chroot /host /bin/sh")
+
+
+def _stage_flush(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(inputs, t, ts, "kube-noob drill: flush", "iptables", "/usr/sbin/iptables", "iptables -F")
+
+
+def _stage_setuid(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(inputs, t, ts, "kube-noob drill: setuid", "chmod", "/bin/chmod", "chmod 4755 /bin/sh")
 
 
 def _stage_init_late(inputs: Inputs, t: Target, ts: str) -> str:
@@ -1061,6 +1069,42 @@ DRILLS: tuple[Drill, ...] = (
         "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
         _stage_preload,
         _because("host startup"),
+    ),
+    Drill(
+        "unshare",
+        "unshare -m from the pod, under a Falco rule name of the operator's own",
+        "G588",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_unshare,
+        _because("new namespace"),
+    ),
+    Drill(
+        "chroot",
+        "chroot /host from the pod, under a Falco rule name of the operator's own",
+        "G588",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_chroot,
+        _because("changes the root"),
+    ),
+    Drill(
+        "filter-flush",
+        "iptables -F from the pod, under a Falco rule name of the operator's own",
+        "G589",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_flush,
+        _because("packet filter"),
+    ),
+    Drill(
+        "setuid-chmod",
+        "chmod 4755 of a shell from the pod, under a Falco rule name of the operator's own",
+        "G590",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_setuid,
+        _because("setuid"),
     ),
 )
 
