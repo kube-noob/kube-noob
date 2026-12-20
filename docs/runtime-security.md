@@ -288,7 +288,13 @@ or `create token`. The same line wrapped in `sh -c` is the same attack. A comman
 token file (`/var/run` or `/run` `.../serviceaccount/token`, or a file under `.../secrets/tokens/`) decides too,
 including `cat` of it and `curl` posting it (G579). A shell command line that runs `base64 -d` or `base64 --decode`
 and pipes the result to `sh` or `bash` decides too (G580); `base64 -d` of a file, and a decode piped to `sha256sum`,
-stay notes. `busybox nc -zv`, `python -c 'print(1)'`
+stay notes. `curl` or `wget` piped into a shell decides (G581). `xxd -r` or `openssl enc -d` / `openssl base64 -d`
+piped into a shell decides (G582); `openssl version` and `openssl enc -d` writing a file do not. `mount -t proc`,
+`mount` of `/dev/sd*` / `nvme` / `vd`, and `mount --bind` of `/proc`, `/sys` or `/host` decide (G583); `mount` with no
+arguments, `mount -t tmpfs` and `mount --bind /tmp` do not. `modprobe` or `insmod` of a module decides (G584);
+`modinfo`, `lsmod` and `modprobe -n` do not. `dd if=` of a host disk, `/dev/mem`, `/dev/kmem` or `/proc/kcore` decides
+(G585); `dd if=/dev/zero` does not. A redirect onto `/etc/ld.so.preload`, `/etc/cron`, `/etc/crontab`,
+`/root/.ssh/` or `/proc/sys/kernel/core_pattern` decides (G586); a redirect under `/tmp` does not. `busybox nc -zv`, `python -c 'print(1)'`
 (including one that only mentions `/bin/sh`), `nsenter --help`, a plain `ssh`, `echo | nc -zv` and `kubectl version
 --client` stay notes. A host process that enters a
 container through the node's container runtime

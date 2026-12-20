@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **A redirect onto a host startup file read as a script (G586).** `>> /etc/ld.so.preload`, `/etc/cron`, `/etc/crontab`,
+  `/root/.ssh/` or `/proc/sys/kernel/core_pattern` now decides RC-1. `echo hi > /tmp/out` stays a note. `kube-noob
+  drill` stages it as `host-write`.
+- **`dd if=` of a host disk or `/dev/mem` read contained (G585).** `dd` is not a shell. `if=/dev/sd*`, `nvme`, `vd`,
+  `xvd`, `hd`, `mmcblk`, `/dev/mem`, `/dev/kmem` or `/proc/kcore` now decides RC-1, including inside `sh -c`.
+  `dd if=/dev/zero` and `dd if=` of a file stay notes. `kube-noob drill` stages it as `host-disk`.
+- **`modprobe` or `insmod` read contained (G584).** Loading a module is not a shell. A module name now decides RC-1,
+  including inside `sh -c`. `modinfo`, `lsmod`, `modprobe -n` and `modprobe --help` stay notes. `kube-noob drill`
+  stages it as `kernel-module`.
+- **`mount` of proc, sysfs, cgroup or a host disk read contained (G583).** `mount -t` of `proc`, `sysfs`, `cgroup`,
+  `cgroup2`, `debugfs`, `securityfs` or `tracefs`, a `/dev/sd*` / `nvme` / `vd` source, and `mount --bind` of `/proc`,
+  `/sys`, `/host`, `/var/lib/kubelet` or `/etc` now decide RC-1. `mount` with no arguments, `mount -t tmpfs` and
+  `mount --bind /tmp` stay notes. `kube-noob drill` stages it as `mount-host`.
+- **`xxd -r` or `openssl enc -d` piped into a shell read as a script (G582).** Same hole as `base64 -d | sh` (G580),
+  for `xxd -r` / `--revert` and `openssl enc -d` or `openssl base64 -d`. `openssl version`, `xxd` of a file and
+  `openssl enc -d` writing a file stay notes. `kube-noob drill` stages it as `xxd-decode`.
+- **`curl | sh` and `wget | bash` read as a script (G581).** No terminal, no `/dev/tcp`, no `nc -e`. A `curl` or
+  `wget` piped into `sh` or `bash` now decides RC-1. `curl` of a URL, and `curl | wc`, stay notes. `kube-noob drill`
+  stages it as `fetch-shell`.
 - **`base64 -d` piped into a shell read as a script (G580).** The line has no terminal, no `/dev/tcp` and no `nc -e`.
   A shell command line with `base64 -d` or `base64 --decode` piped to `sh`, `bash` or `/bin/sh` now decides RC-1.
   `base64 -d` of a file, `echo | base64`, and `base64 -d | sha256sum` stay notes. `kube-noob drill` stages it as

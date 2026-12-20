@@ -380,6 +380,36 @@ def test_base64_decoded_into_a_shell_is_caught() -> None:
     assert found["result"] == drill.CAUGHT and "decodes a payload" in found["detail"], found
 
 
+def test_curl_piped_into_a_shell_is_caught() -> None:
+    (found,) = _run(only=("fetch-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "fetches a script" in found["detail"], found
+
+
+def test_xxd_decoded_into_a_shell_is_caught() -> None:
+    (found,) = _run(only=("xxd-decode",))["drills"]
+    assert found["result"] == drill.CAUGHT and "decodes a payload" in found["detail"], found
+
+
+def test_mount_of_proc_is_caught() -> None:
+    (found,) = _run(only=("mount-host",))["drills"]
+    assert found["result"] == drill.CAUGHT and "host filesystem" in found["detail"], found
+
+
+def test_modprobe_from_the_pod_is_caught() -> None:
+    (found,) = _run(only=("kernel-module",))["drills"]
+    assert found["result"] == drill.CAUGHT and "kernel module" in found["detail"], found
+
+
+def test_dd_of_a_host_disk_is_caught() -> None:
+    (found,) = _run(only=("host-disk",))["drills"]
+    assert found["result"] == drill.CAUGHT and "host disk" in found["detail"], found
+
+
+def test_a_write_to_ld_preload_is_caught() -> None:
+    (found,) = _run(only=("host-write",))["drills"]
+    assert found["result"] == drill.CAUGHT and "host startup" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

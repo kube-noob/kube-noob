@@ -100,6 +100,39 @@ _DECODE_SHELL = re.compile(
     r"base64\b[^\n|]*?(?:-d|--decode)\b[^\n|]*\|[^\n|]*?"
     r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
 )
+#: ``curl | sh`` and ``wget -O- | bash``. A pipe to ``wc`` is not a shell (G581).
+_SHELL_SINK = r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
+_FETCH_SHELL = re.compile(rf"(?:^|[^A-Za-z0-9])(?:curl|wget)\b[^\n|]*\|[^\n|]*?{_SHELL_SINK}")
+#: ``xxd -r | sh`` and ``openssl enc -d | sh`` / ``openssl base64 -d | sh`` (G582).
+_OTHER_DECODE = re.compile(
+    rf"(?:xxd\b[^\n|]*?(?:-r|--revert)\b|openssl\b[^\n|]*?\b(?:enc|base64)\b[^\n|]*?(?:-d|--decode)\b)"
+    rf"[^\n|]*\|[^\n|]*?{_SHELL_SINK}"
+)
+_MOUNT_TYPE = r"(?:proc|sysfs|cgroup2?|debugfs|securityfs|tracefs)\b"
+_MOUNT_DISK = r"/dev/(?:sd[a-z]|vd[a-z]|xvd[a-z]|nvme|hd[a-z]|mmcblk)"
+_MOUNT_BIND = r"--bind(?:=|\s+)/(?:proc|sys|host|var/lib/kubelet|etc)(?:/|\s|$)"
+_MOUNT_ATTACK = re.compile(
+    rf"(?:^|\s)(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}|(?:^|\s){_MOUNT_DISK}|(?:^|\s){_MOUNT_BIND}"
+)
+_MOUNT_LINE = re.compile(
+    rf"(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}"
+    rf"|(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?{_MOUNT_DISK}"
+    rf"|(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?{_MOUNT_BIND}"
+)
+_MODULE_NOTE = re.compile(r"(?:^|\s)(?:-n|--dry-run|--show-depends|-V|--version|-h|--help)(?:\s|$)")
+_MODULE_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])(?:modprobe|insmod)\s+([^\n;|&]+)")
+_DD_IF = re.compile(
+    r"(?:^|\s)if=(?:/dev/(?:mem|kmem|kcore|sd[a-z]\w*|vd[a-z]\w*|xvd[a-z]\w*|nvme\w*|hd[a-z]\w*|mmcblk\w*)"
+    r"|/proc/kcore)(?:\s|$)"
+)
+_DD_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])dd\b[^\n;|&]*if=(?:/dev/(?:mem|kmem|kcore|sd[a-z]\w*|vd[a-z]\w*|xvd[a-z]\w*"
+    r"|nvme\w*|hd[a-z]\w*|mmcblk\w*)|/proc/kcore)(?:\s|$)"
+)
+_HOST_WRITE = re.compile(
+    r">>?\s*(?:/etc/ld\.so\.preload|/etc/crontab|/etc/cron(?:\.d)?(?:/|\s|$)|/root/\.ssh/"
+    r"|/proc/sys/kernel/core_pattern)"
+)
 _KUBE_ATTACK = re.compile(
     r"(?:^|\s)(?:exec|debug|attach|port-forward|cp|proxy)(?:\s|$)"
     r"|(?:^|\s)get\s+secrets?\b"
@@ -680,7 +713,7 @@ def _effective(program: str, cmdline: str) -> tuple[str, str]:
             known = (
                 applet in _HANDED_TOOLS
                 or applet in _WRAPPERS
-                or applet in {"nsenter", "ssh", "kubectl", "oc"}
+                or applet in {"nsenter", "ssh", "kubectl", "oc", "mount", "modprobe", "insmod", "dd"}
                 or _INTERPRETER.match(applet) is not None
             )
             if known:
@@ -689,6 +722,13 @@ def _effective(program: str, cmdline: str) -> tuple[str, str]:
     if words and posixpath.basename(words[0]) == name:
         return name, " ".join(words[1:])
     return name, cmdline
+
+
+def _loads_module(arguments: str) -> bool:
+    """True when ``arguments`` name a module to load. A dry run, ``--help`` and no module stay a note (G584)."""
+    if not arguments.strip() or _MODULE_NOTE.search(arguments):
+        return False
+    return any(not word.startswith("-") for word in arguments.split())
 
 
 def _attack_of(name: str, arguments: str) -> tuple[str, str]:
@@ -710,6 +750,12 @@ def _attack_of(name: str, arguments: str) -> tuple[str, str]:
         return "pipe-shell", "pipes a shell to the network"
     if name in {"kubectl", "oc"} and _KUBE_ATTACK.search(arguments):
         return "kube-client", "kubectl or oc talks to the API"
+    if name == "mount" and _MOUNT_ATTACK.search(arguments):
+        return "mount-host", "mounts a host filesystem"
+    if name in {"modprobe", "insmod"} and _loads_module(arguments):
+        return "kernel-module", "loads a kernel module"
+    if name == "dd" and _DD_IF.search(arguments):
+        return "host-disk", "reads a host disk or memory device"
     return "", ""
 
 
@@ -725,6 +771,15 @@ def _wrapped(cmdline: str) -> tuple[str, str]:
         return "ssh-reverse", "ssh opens a reverse tunnel"
     if _KUBE_IN_SHELL.search(cmdline):
         return "kube-client", "kubectl or oc talks to the API"
+    if _MOUNT_LINE.search(cmdline):
+        return "mount-host", "mounts a host filesystem"
+    loaded = _MODULE_IN_SHELL.search(cmdline)
+    if loaded and _loads_module(loaded.group(1)):
+        return "kernel-module", "loads a kernel module"
+    if _DD_IN_SHELL.search(cmdline):
+        return "host-disk", "reads a host disk or memory device"
+    if _HOST_WRITE.search(cmdline):
+        return "host-write", "writes a host startup file"
     return "", ""
 
 
@@ -735,12 +790,22 @@ def attack_command(program: str, cmdline: str) -> tuple[str, str]:
     an image that has a shell (G574). ``nsenter`` with a namespace flag (G575), ``ssh -R`` or ``ssh -W`` (G576), a
     shell command line that uses ``mkfifo`` or pipes a shell to ``nc`` (G577), and ``kubectl`` or ``oc`` exec, debug,
     attach, port-forward, cp, proxy, ``get secrets`` or ``create token`` (G578) decide the same way. A command line
-    that names the ServiceAccount token file does too (G579). The program
-    doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``, ``ca.crt`` -- is
+    that names the ServiceAccount token file does too (G579). ``curl`` or ``wget`` piped into a shell (G581),
+    ``xxd -r`` or ``openssl enc -d`` / ``base64 -d`` piped into a shell (G582), ``mount`` of proc, sysfs, cgroup or a
+    host disk (G583), ``modprobe`` / ``insmod`` (G584), ``dd if=`` of a host disk or ``/dev/mem`` (G585), and a
+    redirect onto ``ld.so.preload``, cron or ``authorized_keys`` (G586) decide the same way. The program
+    doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``, ``ca.crt``,
+    ``mount -t tmpfs``, ``modprobe -n``, ``dd if=/dev/zero`` -- is
     ("", "").
     """
     if _TOKEN_ON_LINE.search(cmdline):
         return "token-path", "its command line names a ServiceAccount token"
+    if _FETCH_SHELL.search(cmdline):
+        return "fetch-shell", "fetches a script into a shell"
+    if _OTHER_DECODE.search(cmdline):
+        return "decode-shell", "decodes a payload into a shell"
+    if _HOST_WRITE.search(cmdline):
+        return "host-write", "writes a host startup file"
     name, arguments = _effective(program, cmdline)
     found = _attack_of(name, arguments)
     if found[0]:
