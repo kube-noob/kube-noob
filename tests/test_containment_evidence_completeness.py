@@ -337,7 +337,9 @@ def _snapshot(host: str = "n1", **fields: Any) -> Doc:
         "priority": "Informational",
         "source": "internal",
         "hostname": host,
-        "time": "2026-12-08T11:00:00.000000000Z",
+        # 30 s before the collection (SENSED_AT): a first snapshot at the collection's own instant is on another
+        # clock and cannot be ordered before it (G560).
+        "time": "2026-12-08T10:59:30.000000000Z",
         "output_fields": {
             "evt.hostname": host,
             "scap.n_evts": 91234,
@@ -363,7 +365,7 @@ def _drop(host: str = "n1", n: str = "4821") -> Doc:
     }
 
 
-LATER = "2026-12-08T12:00:00.000000000Z"
+LATER = "2026-12-08T12:00:30.000000000Z"
 
 
 def _later(host: str = "n1", **fields: Any) -> Doc:
@@ -378,7 +380,7 @@ def test_the_negative_control_a_real_metrics_snapshot_that_counts_no_drop_is_a_h
     assert src["incomplete"] == [] and src["heartbeats"][0]["snapshots"] == 2
     (said,) = src["proven"]
     assert "falco on n1 counted no dropped syscall event and no alert dropped from its output queue between" in said
-    assert "2026-12-08T11:00:00.000000000Z and 2026-12-08T12:00:00.000000000Z (2 metrics snapshots" in said
+    assert "2026-12-08T10:59:30.000000000Z and 2026-12-08T12:00:30.000000000Z (2 metrics snapshots" in said
     # Never complete: what came before the first snapshot and after the last is in neither (rt36 M3).
     # "no gap found" since G531, where it read "unproven": the one check Falco's file can pass, passed. What it can
     # never show is still said, and is not a check that failed.

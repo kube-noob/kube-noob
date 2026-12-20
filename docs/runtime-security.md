@@ -336,6 +336,14 @@ fired and nothing after, so a node is covered only by a canary seen there at or 
 again with `posture tripwires --canary` when the review period ends, then export the sensor output. Without an
 audit log nothing says when the review ends, and the span rules above stand alone.
 
+Three clocks are in play: the collector's (`--collected-at`), the API server's (the audit log) and each node's (Falco,
+Tetragon, a canary). Times on one clock are compared as written. Across two, kube-noob takes an order only with 5
+seconds to spare in the direction that proves less (G560): a Falco snapshot must come 5 s before the collection to
+start the window and 5 s after the audit log's last event to end it, a canary 5 s after that end, and an audit event
+within 5 s before `--collected-at` may be after it, so it is read as a change the review did not see. No time is
+rewritten. 5 s is under one 10 s Lease renewal and wider than healthy NTP; a node that stepped its clock further is
+not caught by it.
+
 The audit log's holes are read from timestamps, because audit IDs carry no order, and file by file, because each
 API server of a highly available control plane writes its own log: merged into one timeline, a server whose log
 stopped is filled in by the ones that went on. Give each `--audit-log` file as it is. Rotated files follow one

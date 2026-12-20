@@ -568,7 +568,7 @@ def test_the_negative_control_two_snapshots_that_span_the_collection_and_count_m
         ([_snapshot(), _snapshot(**{"scap.n_evts": 191234})], "two at different times are needed"),
         ([_snapshot(), _later(**{"scap.n_evts": 91234})], "scap.n_evts does not rise from its first snapshot"),
         (
-            [_snapshot(), _snapshot() | {"time": "2026-12-08T11:00:00.000000001Z"}],
+            [_snapshot(), _snapshot() | {"time": "2026-12-08T10:59:30.000000001Z"}],
             "two at different times are needed",
         ),
         ([_snapshot() | {"time": "yesterday"}, _later() | {"time": "later"}], "carry no time that can be read"),

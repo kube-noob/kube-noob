@@ -62,6 +62,11 @@ GAP_FACTOR = 20
 #: No silence shorter than this is called a hole, however dense the log: an API server restarting, or a leader
 #: election, is quiet for seconds, and a rule that fires on those fires on every cluster.
 GAP_FLOOR = 30
+#: G560 (Grok, 19 Dec, C). Seconds by which two clocks may disagree: the collector's (`--collected-at`), the API
+#: server's (the audit log) and each node's (Falco, Tetragon, a canary). Times on one clock are compared as written;
+#: across two, an order is taken only when it holds with this much doubt in the direction that proves less, and
+#: never by rewriting a time. Under one 10 s Lease renewal, so it hides no hole; wider than healthy NTP.
+CLOCK_SLACK = 5.0
 #: A file whose median interval is above this has no rhythm to judge a silence by: it is sparse, or filtered. Every
 #: kubelet renews its node's Lease every 10 seconds and controllers read on shorter loops, so an API server whose
 #: policy writes what the verdict relies on (a ServiceAccount's requests, any verb) writes far more often than once
@@ -986,11 +991,13 @@ def read(
 
 
 def _after(log: Log, e: Event) -> bool:
-    """Not shown to be from before the input was collected: what came before is already in it."""
+    """Not shown to be from before the input was collected: what came before is already in it. The audit log's
+    clock and the collector's may disagree by ``CLOCK_SLACK``: an event that close before `--collected-at` may be
+    after it (G560)."""
     return (
         log.since is None
         or e.when is None
-        or e.when >= log.since
+        or e.when.timestamp() > log.since.timestamp() - CLOCK_SLACK
         or _entering(e) is not None
         # A kubelet call and a node debugging pod leave nothing in the manifests, and a token minted before the review
         # is still valid after it (rt5 F3).

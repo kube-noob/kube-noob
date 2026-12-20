@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A time a second on the wrong side of another clock decided (G560).** `--collected-at` is the collector's clock,
+  the audit log the API server's, Falco and canaries each node's. A Falco snapshot a moment after the audit log ended
+  proved the whole window, and a write a second before the collection was taken to be in the export. Across two clocks
+  an order now holds only with 5 seconds to spare, in the direction that proves less; no time is rewritten. The
+  review window in `evidenceCompleteness.window` says so.
 - **`crictl exec` on the node into a reviewed container was dropped as a host process (G559).** Entering a container
   through the node's container runtime writes no `pods/exec` to the audit log, and Falco and Tetragon see a process on
   the host, which was not read. A container-runtime CLI that enters a container (`crictl exec`/`attach`, `ctr task
