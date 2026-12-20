@@ -912,6 +912,47 @@ class Heartbeat:
 
 #: Distinct metrics snapshots kept per host: at Falco's shortest interval that is days of them.
 MAX_BEATS = 20_000
+#: G559 (Grok, 19 Dec, A10). Container-runtime command lines that enter a container on the node, outside the API
+#: server: no `pods/exec` is written for them. Each CLI -> the words after it that enter a running container.
+RUNTIME_ENTRY = {
+    "crictl": (("exec",), ("attach",)),
+    "ctr": (("task", "exec"), ("tasks", "exec"), ("t", "exec")),
+    "nerdctl": (("exec",), ("attach",)),
+    "runc": (("exec",),),
+    "docker": (("exec",), ("attach",)),
+    "podman": (("exec",), ("attach",)),
+}
+#: Command lines kept for G559, the rest counted.
+MAX_RUNTIME_ENTRIES = 1_000
+
+
+@dataclass(frozen=True)
+class RuntimeEntry:
+    """A container-runtime CLI run on a node, with words that enter a container (G559): which container is read from
+    its arguments against the export, in `containment.assess`."""
+
+    sensor: str
+    node: str
+    binary: str
+    words: tuple[str, ...]
+    at: str
+
+
+def runtime_entry(sensor: str, node: str, binary: str, arguments: str, at: str) -> RuntimeEntry | None:
+    """The command line as a container-runtime entry, or None: the program must be one of `RUNTIME_ENTRY`, and the
+    words after it, flags left out, must hold one of its entering subcommands in order. Anywhere, not first: a global
+    flag's value (`runc --root DIR exec`, `ctr -n k8s.io task exec`) comes before it."""
+    base = posixpath.basename(binary.strip())
+    words = tuple(arguments.split())
+    if words and posixpath.basename(words[0]) == base:
+        words = words[1:]
+    entering = RUNTIME_ENTRY.get(base)
+    if not entering:
+        return None
+    plain = [w for w in words if not w.startswith("-")]
+    if not any(tuple(plain[i : i + len(verb)]) == verb for verb in entering for i in range(len(plain))):
+        return None
+    return RuntimeEntry(sensor, node, base, words, at)
 
 
 def _when(text: str) -> float | None:
@@ -995,6 +1036,9 @@ class SensorLog:
     passed: dict[tuple[str, str, str, str, str, int | None, str], Flow] = field(default_factory=dict)
     #: Pod processes Tetragon places in the node's own namespaces (G522), judged against each pod's spec.
     host_namespaces: dict[tuple[str, str, str, tuple[str, ...]], HostNamespace] = field(default_factory=dict)
+    #: Container-runtime CLIs run on a node to enter a container (G559), at most MAX_RUNTIME_ENTRIES; the rest counted.
+    runtime_entries: list[RuntimeEntry] = field(default_factory=list)
+    runtime_entries_withheld: int = 0
     #: The node each loss record names, "" for one that names none (G530): `lost`, by where.
     lost_nodes: set[str] = field(default_factory=set)
     #: (namespace, pod) -> the addresses Hubble saw it use, at either end of a flow (G542): what a pod's exported
@@ -1422,7 +1466,7 @@ def _terminal_shell(fields: dict[str, Any]) -> str:
     return f"an interactive shell ({path or name}) with a terminal attached ({tty}), as its own fields record"
 
 
-def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Quiet | bool | None:
+def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Quiet | RuntimeEntry | bool | None:
     """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
     fields = body.get("output_fields")
@@ -1447,6 +1491,16 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Q
     # own priority, it is read as before.
     if level in FALCO_QUIET and _text(fields.get("container.id")) == "host":
         objective = None
+    if syscall and _text(fields.get("container.id")) == "host" and _text(fields.get("evt.type")) in EXEC_TYPES:
+        entry = runtime_entry(
+            "falco",
+            _text(body.get("hostname")),
+            _text(fields.get("proc.exepath")) or _text(fields.get("proc.name")),
+            _text(fields.get("proc.cmdline")),
+            _text(body.get("time")),
+        )
+        if entry is not None:
+            return entry
     # G551: a rule no list names that records a terminal shell in a container is that rule, renamed (Fable FP-6).
     shown = _terminal_shell(fields) if syscall and objective is None else ""
     if shown:
@@ -1507,7 +1561,7 @@ def _tetragon_canary(body: dict[str, Any]) -> Canary | None:
     )
 
 
-def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | _Stop | Exec | bool | None:
+def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | _Stop | Exec | RuntimeEntry | bool | None:
     kinds = [k for k in body if k in TETRAGON_DETECTIONS or k in TETRAGON_QUIET or k in TETRAGON_LOSS]
     if len(kinds) != 1 or not isinstance(body[kinds[0]], dict):
         return False
@@ -1516,6 +1570,17 @@ def _tetragon(body: dict[str, Any]) -> Alert | Canary | _Lost | _Stop | Exec | b
         witness = _tetragon_canary(body)
         if witness is not None:
             return witness
+        process = body[kind].get("process")
+        if isinstance(process, dict) and not process.get("pod"):
+            entry = runtime_entry(
+                "tetragon",
+                _text(body.get("node_name")),
+                _text(process.get("binary")),
+                f"{_text(process.get('binary'))} {_text(process.get('arguments'))}",
+                _text(body.get("time")),
+            )
+            if entry is not None:
+                return entry
         return exec_of(body[kind], _text(body.get("time")), _text(body.get("node_name")), _k8s)
     if kind in TETRAGON_QUIET:
         return None
@@ -1953,7 +2018,21 @@ def read(lines: Iterable[str]) -> SensorLog:
             log.duplicated += 1
         except (ValueError, RecursionError):
             body = None
-        found: Alert | Canary | Flow | _Lost | _Stop | _Beat | _Other | _Quiet | _Unjudged | Exec | bool | None = False
+        found: (
+            Alert
+            | Canary
+            | Flow
+            | _Lost
+            | _Stop
+            | _Beat
+            | _Other
+            | _Quiet
+            | _Unjudged
+            | Exec
+            | RuntimeEntry
+            | bool
+            | None
+        ) = False
         if body is None and not twice:
             # Text that is not JSON may be an OVN ACL line; JSON refused for a repeated key is never one.
             found = _ovn(text)
@@ -2062,6 +2141,11 @@ def read(lines: Iterable[str]) -> SensorLog:
             beat.beats.append((_when(found.at), found.events, found.started, found.at))
         elif isinstance(found, _Other):
             log.other_sources += 1
+        elif isinstance(found, RuntimeEntry):
+            if len(log.runtime_entries) < MAX_RUNTIME_ENTRIES:
+                log.runtime_entries.append(found)
+            else:
+                log.runtime_entries_withheld += 1
         elif isinstance(found, Exec):
             log.noted += 1  # what a running pod does: counted as before, and kept in the ledger
             log.processes.add(found)
