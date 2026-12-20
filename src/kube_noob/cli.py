@@ -4478,8 +4478,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             elif a.format == "text":
                 _print_report(rep)
                 _print_exceptions(rep)
-                for line in audit_next_steps(rep, a.file, receipt_module.audit_exit_code(rep, a.fail_on)):
-                    print(line)
+                for step in audit_next_steps(rep, a.file, receipt_module.audit_exit_code(rep, a.fail_on)):
+                    print(step)
                 for b in unreadable:
                     print(f"not read: {b['path']} ({b['why']})", file=sys.stderr)
             elif a.compact:
