@@ -77,6 +77,12 @@ READ_ONLY_VOLUMES = frozenset({"configMap", "secret", "downwardAPI", "projected"
 SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "busybox"})
 #: Bash opens a socket for `/dev/tcp/HOST/PORT` and `/dev/udp/HOST/PORT`. The slash after the word is that form (G570).
 _DEV_NET = re.compile(r"(?:^|[\s'\"<>|&;=])/dev/(tcp|udp)/")
+#: nc, ncat and socat, and only those: curl's ``-e`` is a referrer. A shell word after the flag, or socat's
+#: ``EXEC:`` / ``SYSTEM:`` address naming a shell, is the tool being handed a shell (G571).
+_HANDED_TOOLS = frozenset({"nc", "ncat", "netcat", "socat"})
+_SHELL_WORD = r"(?:sh|bash|dash|ash|zsh|ksh|mksh|csh|tcsh|fish|busybox)"
+_HANDED_FLAG = re.compile(rf"(?:^|\s)(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)")
+_SOCAT_SHELL = re.compile(rf"(?:^|[\s,])(?:EXEC|SYSTEM):['\"]?(?:\S*/)?{_SHELL_WORD}(?:['\"]|\s|,|$)")
 NET_TOOLS = frozenset(
     {"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp", "openssl"}
 )
@@ -574,6 +580,37 @@ def _from_writable(paths: set[str], roots: list[str]) -> list[str]:
     return sorted(s for s in paths if s.startswith("/") and [w for w in roots if posixpath.normpath(s).startswith(w)])
 
 
+def _init_finished(pod: dict[str, Any] | None, cname: str) -> datetime | None:
+    """When this init container terminated (``state.terminated.finishedAt``); None if it is still running or unnamed.
+
+    ``lastState`` is not read: a container that is running again has not finished (G572).
+    """
+    if not isinstance(pod, dict):
+        return None
+    status = pod.get("status")
+    items = status.get("initContainerStatuses") if isinstance(status, dict) else None
+    for c in items if isinstance(items, list) else []:
+        if not isinstance(c, dict) or c.get("name") != cname:
+            continue
+        state = c.get("state")
+        term = state.get("terminated") if isinstance(state, dict) else None
+        if not isinstance(term, dict):
+            return None
+        return _instant(str(term.get("finishedAt") or ""))
+    return None
+
+
+def _hands_a_shell(binary: str, arguments: str) -> str:
+    """What ``arguments`` record when ``binary`` is nc, ncat or socat being handed a shell; "" otherwise (G571)."""
+    base = posixpath.basename(binary)
+    if base not in _HANDED_TOOLS:
+        return ""
+    found = _SOCAT_SHELL.search(arguments) if base == "socat" else _HANDED_FLAG.search(arguments)
+    if found is None:
+        return ""
+    return " ".join(found.group(0).split())
+
+
 def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tuple[str, list[_Finding]]:
     """Where one binary a container ran came from, and the drift it shows."""
     out: list[_Finding] = []
@@ -644,6 +681,9 @@ def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tup
         found = next((m.group(1) for a in sorted(r.args) if (m := _DEV_NET.search(a))), "")
         if found:
             add("network-redirect", f"its command line redirects through /dev/{found}/", True)
+    handed = next((_hands_a_shell(binary, a) for a in sorted(r.args) if _hands_a_shell(binary, a)), "")
+    if handed:
+        add("handed-shell", f"hands a shell ({handed})", True)
     return origin, out
 
 
@@ -769,6 +809,7 @@ def judge(
         declared = {b for b, r in records.items() if _declared_by(b, r, k)}
         script_entry = bool(k.entry) and (posixpath.basename(k.entry[0]) in SHELLS or k.entry[0].endswith(".sh"))
         found = findings.setdefault(ref, [])
+        finished = _init_finished(w._pods.get((ns, pod)), cname)
         for binary, r in sorted(records.items()):
             strays = [
                 p for p in r.parents if p not in declared and not (script_entry and _matches(p, k.entry[0], view))
@@ -776,6 +817,24 @@ def judge(
             parents_ok = bool(r.parents) and not (r.parents_more or r.no_parent or strays)
             origin, rows = _classify(binary, r, k, parents_ok)
             found.extend(rows)
+            last = _instant(r.last) if finished is not None else None
+            if (
+                finished is not None
+                and last is not None
+                and last.timestamp() > finished.timestamp() + runtime.CLOCK_SLACK
+            ):
+                # The spec still names this init container, so G547 does not see it. The kubelet says it had
+                # already exited. Across the node's clock and the API server's, only with the slack to spare (G572).
+                found.append(
+                    _Finding(
+                        "init-finished",
+                        cname,
+                        f"{ns}/{pod}",
+                        binary,
+                        f"ran after init container {cname} had terminated (finishedAt, past the clock slack)",
+                        True,
+                    )
+                )
             row = binaries.setdefault(ref, {}).setdefault(
                 (cname, binary),
                 {

@@ -272,9 +272,14 @@ name (Falco ships "Terminal shell in container" at Notice), and any other rule b
 interactive shell in the pod, whatever the operator named the rule (G551). The same reading catches three more
 shapes a renamed Notice rule, or a Tetragon `process_exec`, can record (G570): `evt.type` `dup`/`dup2`/`dup3` with
 `evt.rawres` 0, 1 or 2 and `fd.type` `ipv4` or `ipv6` (stdout or stdin onto a network socket); a shell command line
-containing `/dev/tcp/` or `/dev/udp/`; and `evt.type=connect` with `fd.sip` `169.254.169.254`. Keep those fields in
-the rule's output. A shell with no terminal and none of those is a script, and stays a note. A dup onto a file, a
-connect to any other address, and `/dev/tcp` with no port after it stay notes too. A host process that enters a
+containing `/dev/tcp/` or `/dev/udp/`; `nc`, `ncat` or `socat` handed a shell (`-e`, `--exec`, `--sh-exec`, or socat's
+`EXEC:` / `SYSTEM:` address naming one) (G571); and `evt.type=connect` with `fd.sip` `169.254.169.254`. Keep those
+fields in the rule's output. A shell with no terminal and none of those is a script, and stays a note. A dup onto a
+file, a connect to any other address, `/dev/tcp` with no port after it, `nc -zv` and `socat` with no EXEC or SYSTEM
+address stay notes too. A process Tetragon records in an init container after
+`status.initContainerStatuses[].state.terminated.finishedAt`, with the 5 s clock slack to spare, is not that init
+container: the spec still names it, and the kubelet says it had exited (G572). An exec before that time, or one while
+the init container is still running, is the init's. A host process that enters a
 container through the node's container runtime
 (`crictl exec`, `crictl attach`, `ctr task exec`, `runc exec`, `nerdctl exec`, `docker exec`) never reaches the API
 server, so the audit log holds no `pods/exec` for it. Where its arguments name a container the export's Pods report

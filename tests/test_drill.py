@@ -330,6 +330,16 @@ def test_a_shell_through_dev_tcp_is_caught() -> None:
     assert found["result"] == drill.CAUGHT and "/dev/tcp" in found["detail"], found
 
 
+def test_nc_handed_a_shell_is_caught_by_its_command_line() -> None:
+    (found,) = _run(only=("nc-handed-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "hands a shell" in found["detail"], found
+
+
+def test_a_process_after_the_init_container_exited_is_caught() -> None:
+    (found,) = _run(only=("init-after-exit",))["drills"]
+    assert found["result"] == drill.CAUGHT and "finishedAt" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

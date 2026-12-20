@@ -1539,12 +1539,37 @@ def _metadata_connect(fields: dict[str, Any]) -> str:
     return f"a connection to the cloud metadata service ({_METADATA_IP}), as its own fields record"
 
 
+_HANDED_TOOLS = frozenset({"nc", "ncat", "netcat", "socat"})
+_SHELL_WORD = r"(?:sh|bash|dash|ash|zsh|ksh|mksh|csh|tcsh|fish|busybox)"
+_HANDED_FLAG = re.compile(rf"(?:^|\s)(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)")
+_SOCAT_SHELL = re.compile(rf"(?:^|[\s,])(?:EXEC|SYSTEM):['\"]?(?:\S*/)?{_SHELL_WORD}(?:['\"]|\s|,|$)")
+
+
+def _handed_shell(fields: dict[str, Any]) -> str:
+    """nc, ncat or socat executed with a shell handed to it, under any rule name (G571).
+
+    ``nc -zv`` and ``socat`` with no EXEC or SYSTEM address are clients, and stay notes. curl is not in this set:
+    its ``-e`` is a referrer.
+    """
+    if _text(fields.get("evt.type")).lower() not in EXEC_TYPES or not _in_container(fields):
+        return ""
+    name = _text(fields.get("proc.name")) or posixpath.basename(_text(fields.get("proc.exepath")))
+    if name not in _HANDED_TOOLS:
+        return ""
+    cmdline = _text(fields.get("proc.cmdline"))
+    found = _SOCAT_SHELL.search(cmdline) if name == "socat" else _HANDED_FLAG.search(cmdline)
+    if found is None:
+        return ""
+    return f"{name} hands a shell ({' '.join(found.group(0).split())}), as its own fields record"
+
+
 def _by_fields(fields: dict[str, Any]) -> tuple[str, str]:
     """(objective, what the fields record) for a rule no stock name identifies; ("", "") when they record neither."""
     for objective, read in (
         ("RC-1", _terminal_shell),
         ("RC-1", _stdio_to_network),
         ("RC-1", _shell_redirect),
+        ("RC-1", _handed_shell),
         ("RC-4", _metadata_connect),
     ):
         shown = read(fields)

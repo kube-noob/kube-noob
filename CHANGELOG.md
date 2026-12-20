@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A process in an init container after it had exited read as that init container (G572).** The spec still names
+  the init container, so an exec in the same name was the init's own process. `status.initContainerStatuses[].state.terminated.finishedAt`
+  says it had terminated. An exec later than that, with the 5 s clock slack to spare, now decides RC-1. An exec
+  before it, one inside the slack, and an init container that is still running do not. `kube-noob drill` stages it
+  as `init-after-exit`.
+- **`nc -e /bin/sh` in an image that has a shell read contained (G571).** A network tool decides only in a read-only
+  or shell-less image, and a renamed Falco rule at Notice was a note. `nc` / `ncat` / `netcat` with `-e`, `--exec`
+  or `--sh-exec` naming a shell, and `socat` with an `EXEC:` or `SYSTEM:` address that names one, now decide from
+  the command line. `nc -zv`, `curl -e` and `socat` with neither address stay notes. `kube-noob drill` stages it as
+  `nc-handed-shell`.
 - **A network redirect under another name read contained (G570).** Falco ships the reverse-shell rule and the
   cloud-metadata rule at Notice. Copied under an operator's own name they were notes, and a shell with no terminal
   was a script, including `bash -c 'bash -i >& /dev/tcp/…'`. A dup of stdin, stdout or stderr onto an `ipv4` or
