@@ -168,7 +168,7 @@ def test_an_exec_into_a_pod_nothing_here_owns_is_named_and_not_dropped() -> None
     assert report["runtime"]["unmatched"] == ["shop/stranger"]
 
 
-@pytest.mark.parametrize("at", ["2026-12-08T09:59:59Z", "2026-12-08T09:59:59.999999Z"])
+@pytest.mark.parametrize("at", ["2026-12-08T09:59:54Z", "2026-12-08T09:59:54.999999Z"])
 def test_a_change_from_before_the_input_was_collected_is_already_in_it(at: str) -> None:
     # The input agrees: it holds no policy "old". One it still holds is a contradiction (G548).
     before = _event("delete", "networkpolicies", "old", "networking.k8s.io", at=at)
@@ -253,7 +253,7 @@ def test_only_the_clusters_own_controllers_are_trusted_to_make_pods(user: str) -
 
 def test_a_command_run_before_the_input_was_collected_is_not_in_the_input() -> None:
     """A Deployment's manifest carries no trace of an exec, so an earlier exec is not "already in" it."""
-    early = {**EXEC, "stageTimestamp": "2026-12-08T09:59:59Z"}
+    early = {**EXEC, "stageTimestamp": "2026-12-08T09:59:54Z"}
     assert _run([early, QUIET])["verdict"] == "undetermined"
 
 

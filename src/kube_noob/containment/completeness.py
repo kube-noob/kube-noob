@@ -354,17 +354,22 @@ def _heartbeat_short(host: str, beat: Any, since: datetime | None, until: dateti
                 "no --collected-at says when the input was collected, so its snapshots are not shown to cover the "
                 "time since"
             )
-        elif not beat.span[0] <= since.timestamp() < beat.span[1]:
+        elif not (beat.span[0] <= since.timestamp() - runtime.CLOCK_SLACK and since.timestamp() < beat.span[1]):
+            # G560: the node's clock and the collector's may disagree by CLOCK_SLACK, so the first snapshot must come
+            # that much before the collection to be before it.
             short.append(
                 f"its snapshots run from {beat.first} to {beat.last} and the input was collected at "
-                f"{runtime._shown(since.timestamp())}, outside them: what Falco dropped since then, or before its "
-                "first snapshot, is in no snapshot given"
+                f"{runtime._shown(since.timestamp())}, outside them or within {runtime.CLOCK_SLACK:g} s of their "
+                "start, which two clocks cannot order: what Falco dropped since then, or before its first snapshot, "
+                "is in no snapshot given"
             )
-        if until is not None and beat.span[1] < until.timestamp():
+        if until is not None and beat.span[1] < until.timestamp() + runtime.CLOCK_SLACK:
             short.append(
                 f"its last snapshot is at {beat.last} and the review runs to {runtime._shown(until.timestamp())}, "
-                f"when the audit log ends: what Falco dropped in the {runtime._span(until.timestamp() - beat.span[1])} "
-                "after is in no snapshot given (export the sensor output after the audit log, G546)"
+                f"when the audit log ends, and the node's clock and the API server's may disagree by "
+                f"{runtime.CLOCK_SLACK:g} s: what Falco dropped after "
+                f"{runtime._span(max(0.0, until.timestamp() - beat.span[1]))} before that is in no snapshot "
+                "given (export the sensor output after the audit log, G546, G560)"
             )
     return short
 
@@ -382,7 +387,8 @@ def _covered(sightings: list[dict[str, Any]], until: datetime | None) -> tuple[s
             last[node] = (stamp, at)
     if until is None:
         return set(last), {}
-    covered = {n for n, (stamp, _) in last.items() if stamp >= until.timestamp()}
+    # G560: a canary on a node's clock is after the audit log's end only with CLOCK_SLACK to spare.
+    covered = {n for n, (stamp, _) in last.items() if stamp >= until.timestamp() + runtime.CLOCK_SLACK}
     return covered, {n: at for n, (_, at) in last.items() if n not in covered}
 
 
@@ -599,7 +605,8 @@ def section(
             "from": runtime._shown(since.timestamp()) if since is not None else "",
             "to": runtime._shown(until.timestamp()) if until is not None else "",
             "how": "from when the input was collected to the audit log's last event; a sensor must be shown to "
-            "cover all of it (G546)"
+            f"cover all of it (G546), with {runtime.CLOCK_SLACK:g} s to spare at each end, since the collector's, "
+            "the API server's and each node's clocks may disagree (G560)"
             if until is not None
             else "no audit log was given, so nothing says when the review ends",
         },

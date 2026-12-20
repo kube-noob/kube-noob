@@ -30,14 +30,14 @@ def test_a_binding_created_before_collection_that_the_input_does_not_hold_is_not
 
 
 def test_a_policy_deleted_before_collection_that_the_input_still_holds_is_not_a_pass() -> None:
-    gone = _event("delete", "networkpolicies", "deny", NET, at="2026-12-08T09:59:59Z")
+    gone = _event("delete", "networkpolicies", "deny", NET, at="2026-12-08T09:59:50Z")
     report = _run([gone, QUIET])
     assert report["verdict"] != "contained"
     assert any("still holds" in c["how"] for c in report["runtime"]["changed"])
 
 
 def test_a_policy_deleted_before_collection_that_the_input_no_longer_holds_is_already_in_it() -> None:
-    gone = _event("delete", "networkpolicies", "old", NET, at="2026-12-08T09:59:59Z")
+    gone = _event("delete", "networkpolicies", "old", NET, at="2026-12-08T09:59:50Z")
     assert _run([gone, QUIET])["verdict"] == "contained"
 
 

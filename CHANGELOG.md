@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A time a second on the wrong side of another clock decided (G560).** `--collected-at` is the collector's clock,
+  the audit log the API server's, Falco and canaries each node's. A Falco snapshot a moment after the audit log ended
+  proved the whole window, and a write a second before the collection was taken to be in the export. Across two clocks
+  an order now holds only with 5 seconds to spare, in the direction that proves less; no time is rewritten. The
+  review window in `evidenceCompleteness.window` says so.
 - **A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded
   (G558).** The node's address is home for a pod's token because a masquerading CNI makes the pod's requests come
   from it. Where the same pod's token was also seen from its own pod address, a request from the node is now named as
