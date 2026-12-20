@@ -1721,7 +1721,20 @@ def _token_away(
             seen.requests += 1
             seen.sources.add(e.source)
         return [], 0, other_uid, uncompared, []
-    away = [(e, ns, pod) for e, ns, pod, home in candidates if not home]
+    # G558 (Grok, 19 Dec, A3 narrowed): a node's address is home for a pod's token because a CNI that masquerades pod
+    # traffic makes the pod's requests come from it. Where the same pod's token reached the API server from the
+    # pod's own address once it had started, its traffic is not masqueraded: a request from the node is from
+    # something on the node holding the pod's token, not the pod.
+    direct = {
+        (ns, pod)
+        for e, ns, pod, home in candidates
+        if home and e.source in known[(ns, pod)].own and known[(ns, pod)].theirs(e.source, e.when)
+    }
+    away = [
+        (e, ns, pod)
+        for e, ns, pod, home in candidates
+        if not home or ((ns, pod) in direct and e.source not in known[(ns, pod)].own)
+    ]
     return away, len(candidates), other_uid, uncompared, sorted(unchecked)
 
 
@@ -1931,9 +1944,19 @@ def judge(
 
     nodes = list(nodes)
     away, compared, other_uid, uncompared, unchecked = _token_away(log, w, nodes, endpoints)
+    placed = _pod_addresses(w, nodes, endpoints, log)
     for e, ns, pod in away:
+        at = placed.get((ns, pod))
         for ref in w.of_pod(ns, pod):
-            dst = f"running:its token was used from {e.source}, which is neither pod {pod}'s address nor its node's"
+            if at is not None and e.source in at.addresses:
+                own = ", ".join(sorted(at.own)[:2])
+                dst = (
+                    f"running:its token was used from {e.source}, pod {pod}'s node's address, while its own requests "
+                    f"reached the API server from its pod address ({own}): this pod's traffic is not masqueraded, so "
+                    "the request from the node came from something on the node holding its token (G558)"
+                )
+            else:
+                dst = f"running:its token was used from {e.source}, which is neither pod {pod}'s address nor its node's"
             add(ref, ("RC-2",), "can", dst, f"audit event {e.at or '(no time)'}")
     for (ns, pod), u in sorted(uncompared.items()):
         # Where the token was used cannot be told: the review holds no status for the pod (G509). Its own workload
@@ -1948,7 +1971,7 @@ def judge(
     # A reviewed account's token that names no pod, used where no pod of the account is (Fable FP-4, G549): it holds
     # every right the workload's pods hold, so where it was used decides RC-2 as a pod's own token does. It is not
     # proven taken from the pod (it may have been minted for something else), so undetermined, not not contained.
-    unbound = _unbound_away(log, w, _pod_addresses(w, nodes, endpoints, log))
+    unbound = _unbound_away(log, w, placed)
     for account, away_ in unbound.items():
         ns, _, sa = account.removeprefix("system:serviceaccount:").partition(":")
         where = ", ".join(sorted(away_.sources)[:3])
