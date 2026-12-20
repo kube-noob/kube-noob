@@ -50,9 +50,14 @@ def _node() -> Doc:
     }
 
 
+CONTAINER_ID = "4f2a9c1e7b3d5a6f8e0c2b4d6a8f0e1c3b5d7f9a1c3e5b7d9f0a2c4e6b8d0f1a"
+
+
 def _placed() -> Doc:
     pod = _pod()
     pod["spec"]["nodeName"] = "w7"
+    name = pod["spec"]["containers"][0]["name"]
+    pod["status"]["containerStatuses"] = [{"name": name, "containerID": f"containerd://{CONTAINER_ID}"}]
     return pod
 
 
@@ -352,3 +357,13 @@ def test_a_deleted_stretch_of_a_quiet_clusters_log_is_caught() -> None:
 def test_the_deleting_drill_is_not_staged_on_a_log_with_no_rhythm() -> None:
     (found,) = _run(only=("audit-lines-deleted",))["drills"]
     assert found["result"] == drill.NOT_STAGED and "no rhythm" in found["detail"]
+
+
+def test_crictl_exec_on_the_node_is_caught() -> None:
+    (found,) = _run(_docs(_placed(), _node()), only=("runtime-cli-exec",))["drills"]
+    assert found["result"] == drill.CAUGHT and "crictl exec" in found["detail"], found
+
+
+def test_the_runtime_cli_drill_is_not_staged_without_a_container_id() -> None:
+    (found,) = _run(only=("runtime-cli-exec",))["drills"]
+    assert found["result"] == drill.NOT_STAGED and "container ID" in found["detail"]

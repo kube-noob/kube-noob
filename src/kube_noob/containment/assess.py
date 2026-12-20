@@ -518,6 +518,70 @@ def _persisted(merged: dict[str, Any], ref: str, a: Any, digest: str, how: str) 
     merged.setdefault(ref, {}).setdefault("RC-7", ([], []))[0].append(edge)
 
 
+#: The shortest container-ID prefix a runtime CLI's argument is matched by: crictl and nerdctl accept a prefix, and
+#: twelve hex digits is the short form `crictl ps` prints.
+SHORT_ID = 12
+
+
+def _container_ids(docs: list[dict[str, Any]]) -> list[tuple[str, str, str, str]]:
+    """(container ID, namespace, pod, node) for every container the input's Pods report running (G559)."""
+    out = []
+    for doc in docs:
+        if not isinstance(doc, dict) or doc.get("kind") != "Pod" or not isinstance(doc.get("status"), dict):
+            continue
+        node = str(ap._get(doc, "spec", "nodeName") or "")
+        for key in ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"):
+            for status in ap._list(doc["status"].get(key)):
+                cid = status.get("containerID") if isinstance(status, dict) else None
+                if isinstance(cid, str) and "://" in cid:
+                    bare = cid.split("://", 1)[1].strip().lower()
+                    if len(bare) >= SHORT_ID:
+                        out.append((bare, ap._ns(doc), ap._name(doc), node))
+    return out
+
+
+def _runtime_entries(sensors: SensorLog, docs: list[dict[str, Any]]) -> list[Any]:
+    """Each container-runtime CLI that entered a reviewed pod's container on its node, as an alert on that pod (Grok,
+    19 Dec, A10, G559). `crictl exec <id>`, `ctr task exec`, `runc exec` and the like reach the container through the
+    node's runtime: the API server sees nothing, so no `pods/exec` is in the audit log. An argument that is a
+    container ID the export holds, or a prefix of one of at least ``SHORT_ID`` hex digits, names the pod; the command
+    must run on that pod's node when both say which."""
+    from kube_noob.containment import sensors as sensor_module
+
+    if not sensors.runtime_entries:
+        return []
+    known = _container_ids(docs)
+    out = []
+    for entry in sensors.runtime_entries:
+        found = set()
+        for given in entry.words:
+            word = given.lower()
+            if len(word) < SHORT_ID or any(c not in "0123456789abcdef" for c in word):
+                continue
+            for cid, ns, pod, node in known:
+                if cid.startswith(word) and (not node or not entry.node or node == entry.node):
+                    found.add((ns, pod, node or entry.node))
+        for ns, pod, node in sorted(found):
+            out.append(
+                sensor_module.Alert(
+                    entry.sensor,
+                    f"{entry.binary} {' '.join(entry.words)[:120]}",
+                    "runtime",
+                    ns,
+                    pod,
+                    entry.at,
+                    node,
+                    objective="RC-1",
+                    shown=(
+                        f"entered through the container runtime on node {node or '(not named)'} with "
+                        f"`{entry.binary} {' '.join(entry.words)[:120]}`, outside the API server: no pods/exec is "
+                        "written for it (G559)"
+                    ),
+                )
+            )
+    return out
+
+
 def _sensed(
     sensors: SensorLog,
     named: list[tuple[str, Any]],
@@ -546,7 +610,7 @@ def _sensed(
     mounted = _token_mounted(named, inv)
     # G522, rt28 H2: a node escape (RC-7, held or not) in a pod the review does not hold puts the node in doubt.
     elsewhere: list[tuple[str, str, str, str, str]] = []  # (namespace/pod, node, what, sensor and hook, basis)
-    for a in sensors.alerts:
+    for a in [*sensors.alerts, *_runtime_entries(sensors, docs or [])]:
         if not (a.pod and a.ns):
             continue
         if a.ns not in reviewed:
