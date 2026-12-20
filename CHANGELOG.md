@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **An audit ended without saying what to do next (G555).** A first-time reader reached the end of a long report with
+  no next command; GPT and Gemini both named it. The text view of `kube-noob audit` now ends with a `next:` block chosen
+  from its own verdict: `kube-noob explain` for the first finding and `kube-noob fix ... -o kube-noob-fixed.yaml` (a new
+  file, yours is not changed); `kube-noob gate` when the audit passed; and for an undetermined audit, what was not read
+  and the two honest ways on, with no command that pretends to fix it. JSON, YAML and SARIF are unchanged.
 - **A pod's address was taken as its own before the pod existed (G557).** Pod IPs are reused: a reviewed account's
   token bound to no pod, used from an address another pod held at the time, read as used at home. A pod's own
   addresses now count from its `status.startTime`; earlier requests from them are not that pod's, and do not show
