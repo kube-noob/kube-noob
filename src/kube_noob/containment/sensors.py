@@ -10,12 +10,14 @@ Read, one JSON object per line:
 - **Falco** (`json_output: true`): `rule`, `priority`, `time`, `output_fields."k8s.ns.name"` and
   `output_fields."k8s.pod.name"`. An alert is Warning or above. Notice and below are counted and change nothing, unless
   the fields are a stock detection read by what they record: an interactive shell (G551), stdout or stdin duplicated
-  onto a network socket, a shell command line through ``/dev/tcp`` or ``/dev/udp``, or a connect to the cloud metadata
-  address (G570).
+  onto a network socket, a shell command line through ``/dev/tcp`` or ``/dev/udp``, a connect to the cloud metadata
+  address (G570), ``nc`` / ``ncat`` / ``socat`` handed a shell (G571), or another attack the command line itself
+  records: a busybox applet of those, an interpreter one-liner that calls a shell, ``nsenter``, ``ssh -R`` / ``-W``,
+  a shell piped through ``mkfifo`` or to ``nc``, and ``kubectl`` or ``oc`` talking to the API (G573-G578).
 - **Tetragon** (the export file or `export-stdout`): one top-level key naming the event. A `process_kprobe`,
   `process_tracepoint`, `process_uprobe` or `process_lsm` event comes from a TracingPolicy the operator wrote, so it
   is a detection (its `policy_name` is the rule); `process_exec` and `process_exit` are what a running pod does, and
-  are counted only, unless the command line redirects through ``/dev/tcp`` or ``/dev/udp`` (G570, judged in
+  are counted only, unless the command line is an attack shape (G570, G573-G578, judged in
   `containment.processes`). The pod is `<event>.process.pod.{namespace,name}`. Each `process_exec` also goes into a
   per-pod ledger of what ran (`containment.processes`, G515), which a reviewed workload is held to.
 
@@ -1563,6 +1565,25 @@ def _handed_shell(fields: dict[str, Any]) -> str:
     return f"{name} hands a shell ({' '.join(found.group(0).split())}), as its own fields record"
 
 
+def _command_shape(fields: dict[str, Any]) -> str:
+    """An attack the command line itself records, under any rule name (G573-G578).
+
+    ``nc`` by its own name is already :func:`_handed_shell`. This is the rest: a busybox applet, an interpreter
+    one-liner that calls a shell, ``nsenter`` into another namespace, ``ssh -R`` or ``ssh -W``, a shell piped to
+    ``nc`` or through ``mkfifo``, and ``kubectl`` or ``oc`` talking to the API. A probe, a print, ``--help`` and
+    ``kubectl version`` stay notes.
+    """
+    if _text(fields.get("evt.type")).lower() not in EXEC_TYPES or not _in_container(fields):
+        return ""
+    from kube_noob.containment import processes
+
+    name = _text(fields.get("proc.name")) or posixpath.basename(_text(fields.get("proc.exepath")))
+    kind, what = processes.attack_command(name, _text(fields.get("proc.cmdline")))
+    if not what or (kind == "handed-shell" and name in _HANDED_TOOLS):
+        return ""
+    return f"{what}, as its own fields record"
+
+
 def _by_fields(fields: dict[str, Any]) -> tuple[str, str]:
     """(objective, what the fields record) for a rule no stock name identifies; ("", "") when they record neither."""
     for objective, read in (
@@ -1570,6 +1591,7 @@ def _by_fields(fields: dict[str, Any]) -> tuple[str, str]:
         ("RC-1", _stdio_to_network),
         ("RC-1", _shell_redirect),
         ("RC-1", _handed_shell),
+        ("RC-1", _command_shape),
         ("RC-4", _metadata_connect),
     ):
         shown = read(fields)

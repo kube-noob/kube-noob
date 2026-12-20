@@ -28,7 +28,11 @@ What each workload is held to, per container:
   capabilities); a path Tetragon did not record whole, or one through /proc or a file descriptor; a shell, network
   tool, loader or interpreter handed code, in a container declared readOnlyRootFilesystem or whose image has no shell,
   unless this very exec is declared (a probe Tetragon matched, a hook or entrypoint launched by the runtime with its
-  declared arguments, or a child of one); a pod that ran an image other than the digest its manifest pins.
+  declared arguments, or a child of one); a pod that ran an image other than the digest its manifest pins; a command
+  line that is the attack itself, in any image: ``busybox nc -e`` a shell, an interpreter one-liner that calls a
+  shell, ``nsenter`` into another namespace, ``ssh -R`` or ``ssh -W``, a shell through ``mkfifo`` or piped to ``nc``,
+  and ``kubectl`` or ``oc`` talking to the API (G573-G578). The same programs probing, printing or running
+  ``version --client`` stay listed.
 - **listed only**: such a tool anywhere else; an image referenced by tag only, or one the runtime named by an ID no
   layout links to a digest (not compared, which is not a pass); a container the spec does not name; a reviewed
   workload with no process seen (silence is not a clean bill).
@@ -83,6 +87,44 @@ _HANDED_TOOLS = frozenset({"nc", "ncat", "netcat", "socat"})
 _SHELL_WORD = r"(?:sh|bash|dash|ash|zsh|ksh|mksh|csh|tcsh|fish|busybox)"
 _HANDED_FLAG = re.compile(rf"(?:^|\s)(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)")
 _SOCAT_SHELL = re.compile(rf"(?:^|[\s,])(?:EXEC|SYSTEM):['\"]?(?:\S*/)?{_SHELL_WORD}(?:['\"]|\s|,|$)")
+#: A busybox multi-call names the real program in the first argument (`busybox nc -e /bin/sh`). Tetragon records
+#: that argument without argv0; Falco's ``proc.cmdline`` includes it (G573).
+_WRAPPERS = SHELLS | frozenset({"csh", "tcsh", "fish"})
+_NSENTER_FLAG = re.compile(r"(?:^|\s)(?:-t|--target|-m|--mount|-n|--net|-p|--pid|-u|--uts|-i|--ipc)(?:\s|=|$)")
+_SSH_REVERSE = re.compile(r"(?:^|\s)-[RW](?:\s|$)")
+_MKFIFO = re.compile(r"(?:^|[\s;|&])mkfifo(?:\s|$)")
+_PIPE_TO_NET = re.compile(r"\|[^\n|]*\b(?:nc|ncat|netcat|socat)\b")
+_INNER_SHELL = re.compile(r"/bin/(?:sh|bash|dash)\b|(?:^|[\s;|&])(?:sh|bash)\s+-i(?:\s|$)")
+_KUBE_ATTACK = re.compile(
+    r"(?:^|\s)(?:exec|debug|attach|port-forward|cp|proxy)(?:\s|$)"
+    r"|(?:^|\s)get\s+secrets?\b"
+    r"|(?:^|\s)create\s+token\b"
+    r"|(?:^|\s)--raw\s+\S*secrets\b"
+)
+#: An interpreter handed code that calls a shell, not one that prints. A mention of the path is not a call (G574).
+_INTERP_SHELL = re.compile(
+    r"os\.system\s*\(|os\.popen\s*\(|os\.exec[lvpe]+\s*\(|os\.dup2\s*\(|pty\.spawn\s*\(|PTY\.spawn\s*\(|subprocess\.\w+\s*\("
+    r"|shell_exec\s*\(|passthru\s*\(|child_process\b|fsockopen\s*\(|TCPSocket\b|IO\.popen\s*\(|IO::Socket\b"
+    r"|exec\s+['\"]/bin/(?:sh|bash)"
+)
+_NC_IN_SHELL = re.compile(
+    rf"(?:^|[^A-Za-z0-9])(?:nc|ncat|netcat)\b[^\n;|&]*?(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)"
+)
+_SSH_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])ssh\b[^\n;|&]*\s-[RW](?:\s|$)")
+_NSENTER_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])nsenter\b[^\n;|&]*(?:-t|--target|-m|--mount|--net|--pid|--uts|--ipc)(?:\s|=|$)"
+)
+_KUBE_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+(?:exec|debug|attach|port-forward|cp|proxy)\b"
+    r"|(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+get\s+secrets?\b"
+    r"|(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+create\s+token\b"
+    r"|(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+[^\n;|&]*--raw\s+\S*secrets\b"
+)
+_INTERP_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|nodejs|lua[0-9.]*)\b"
+    r"[^\n;|&]*(?:os\.system\s*\(|os\.dup2\s*\(|pty\.spawn\s*\(|PTY\.spawn\s*\(|subprocess\.\w+\s*\(|shell_exec\s*\("
+    r"|child_process\b|fsockopen\s*\(|IO::Socket\b)"
+)
 NET_TOOLS = frozenset(
     {"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp", "openssl"}
 )
@@ -611,6 +653,86 @@ def _hands_a_shell(binary: str, arguments: str) -> str:
     return " ".join(found.group(0).split())
 
 
+def _effective(program: str, cmdline: str) -> tuple[str, str]:
+    """(the program that runs, its arguments) after a busybox multi-call prefix and a leading argv0 (G573).
+
+    Tetragon's ``arguments`` omit argv0 (``nc -e /bin/sh`` when ``binary`` is ``/bin/busybox``). Falco's
+    ``proc.cmdline`` includes it (``busybox nc -e /bin/sh``).
+    """
+    name = posixpath.basename(program)
+    words = cmdline.split()
+    if name == "busybox":
+        if words and posixpath.basename(words[0]) == "busybox":
+            words = words[1:]
+        if words:
+            applet = posixpath.basename(words[0])
+            known = (
+                applet in _HANDED_TOOLS
+                or applet in _WRAPPERS
+                or applet in {"nsenter", "ssh", "kubectl", "oc"}
+                or _INTERPRETER.match(applet) is not None
+            )
+            if known:
+                return applet, " ".join(words[1:])
+        return name, " ".join(words)
+    if words and posixpath.basename(words[0]) == name:
+        return name, " ".join(words[1:])
+    return name, cmdline
+
+
+def _attack_of(name: str, arguments: str) -> tuple[str, str]:
+    """The attack this program's own arguments are; ("", "") when they are that program doing an ordinary job."""
+    if name in _HANDED_TOOLS:
+        shown = _hands_a_shell(name, arguments)
+        if shown:
+            return "handed-shell", f"hands a shell ({shown})"
+    if _INTERPRETER.match(name) and _code(arguments.split())[0] and _INTERP_SHELL.search(arguments):
+        return "interpreter-shell", "an interpreter handed code that runs a shell"
+    if name == "nsenter" and _NSENTER_FLAG.search(arguments):
+        return "nsenter", "nsenter enters another namespace"
+    if name == "ssh" and _SSH_REVERSE.search(arguments):
+        return "ssh-reverse", "ssh opens a reverse tunnel"
+    piped = _MKFIFO.search(arguments) or (_PIPE_TO_NET.search(arguments) and _INNER_SHELL.search(arguments))
+    if name in _WRAPPERS and piped:
+        return "pipe-shell", "pipes a shell to the network"
+    if name in {"kubectl", "oc"} and _KUBE_ATTACK.search(arguments):
+        return "kube-client", "kubectl or oc talks to the API"
+    return "", ""
+
+
+def _wrapped(cmdline: str) -> tuple[str, str]:
+    """The same attacks written inside a shell's command line, which a script finding does not see (G573-G578)."""
+    if _NC_IN_SHELL.search(cmdline) or _SOCAT_SHELL.search(cmdline):
+        return "handed-shell", "hands a shell (inside a shell command line)"
+    if _INTERP_IN_SHELL.search(cmdline):
+        return "interpreter-shell", "an interpreter handed code that runs a shell"
+    if _NSENTER_IN_SHELL.search(cmdline):
+        return "nsenter", "nsenter enters another namespace"
+    if _SSH_IN_SHELL.search(cmdline):
+        return "ssh-reverse", "ssh opens a reverse tunnel"
+    if _KUBE_IN_SHELL.search(cmdline):
+        return "kube-client", "kubectl or oc talks to the API"
+    return "", ""
+
+
+def attack_command(program: str, cmdline: str) -> tuple[str, str]:
+    """(finding kind, what the command line shows) when this is an attack shape; ("", "") when it is not.
+
+    A busybox applet is the program it names (G573). An interpreter's one-liner that calls a shell decides even in
+    an image that has a shell (G574). ``nsenter`` with a namespace flag (G575), ``ssh -R`` or ``ssh -W`` (G576), a
+    shell command line that uses ``mkfifo`` or pipes a shell to ``nc`` (G577), and ``kubectl`` or ``oc`` exec, debug,
+    attach, port-forward, cp, proxy, ``get secrets`` or ``create token`` (G578) decide the same way. The program
+    doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version`` -- is ("", "").
+    """
+    name, arguments = _effective(program, cmdline)
+    found = _attack_of(name, arguments)
+    if found[0]:
+        return found
+    if name in _WRAPPERS:
+        return _wrapped(cmdline)
+    return "", ""
+
+
 def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tuple[str, list[_Finding]]:
     """Where one binary a container ran came from, and the drift it shows."""
     out: list[_Finding] = []
@@ -681,9 +803,9 @@ def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tup
         found = next((m.group(1) for a in sorted(r.args) if (m := _DEV_NET.search(a))), "")
         if found:
             add("network-redirect", f"its command line redirects through /dev/{found}/", True)
-    handed = next((_hands_a_shell(binary, a) for a in sorted(r.args) if _hands_a_shell(binary, a)), "")
-    if handed:
-        add("handed-shell", f"hands a shell ({handed})", True)
+    handed = next((hit for a in sorted(r.args) if (hit := attack_command(binary, a))[0]), ("", ""))
+    if handed[0]:
+        add(handed[0], handed[1], True)
     return origin, out
 
 

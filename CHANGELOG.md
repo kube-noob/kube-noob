@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **`kubectl` or `oc` inside the pod, talking to the API, read contained (G578).** `exec`, `debug`, `attach`,
+  `port-forward`, `cp`, `proxy`, `get secrets`, `create token` and `--raw` of a secrets URL now decide RC-1, including
+  inside `sh -c` and under a renamed Falco rule at Notice. `kubectl version --client`, `oc version` and `kubectl get
+  pods` stay notes. `kube-noob drill` stages it as `kube-client`.
+- **A shell piped to `nc` through `mkfifo` read contained (G577).** The line has no `/dev/tcp` and `nc` is not handed
+  `-e`, so it was a script. A shell command line with `mkfifo`, or that pipes `/bin/sh` or `sh -i` to `nc`, `ncat` or
+  `socat`, now decides RC-1. `echo | wc` and `echo | nc -zv` stay notes. `kube-noob drill` stages it as `pipe-shell`.
+- **`ssh -R` from the pod read contained (G576).** `ssh` is a network tool, and that finding decides only in a
+  read-only or shell-less image. `ssh -R` and `ssh -W` now decide RC-1, including inside `sh -c`. A plain `ssh` to a
+  host stays a note. `kube-noob drill` stages it as `ssh-reverse`.
+- **`nsenter` into another namespace read contained (G575).** It is not a shell and not a network tool, so the exec
+  was listed and the workload stayed contained. `nsenter` with `-t`, `--target`, `-m`, `--mount`, `-n`, `--net`,
+  `-p`, `--pid`, `-u`, `--uts`, `-i` or `--ipc` now decides RC-1. `nsenter --help` stays a note. `kube-noob drill`
+  stages it as `nsenter`.
+- **`python -c` that calls a shell read contained (G574).** An interpreter handed code decides only in a read-only or
+  shell-less image, so `os.system("/bin/sh")`, `PTY.spawn`, `child_process`, `shell_exec` and `IO::Socket` stayed
+  notes. They now decide RC-1, under any Falco rule name. `python -c 'print(1)'`, a print that only mentions
+  `/bin/sh`, and `python /app/server.py` stay notes. `kube-noob drill` stages it as `interpreter-shell`.
+- **`busybox nc -e /bin/sh` read contained (G573).** The binary is `busybox`, so the handed-shell check (G571) did not
+  see `nc`. A busybox applet is now the program it names, on Tetragon's arguments and on Falco's `proc.cmdline`.
+  `busybox nc -zv` stays a note. `kube-noob drill` stages it as `busybox-handed-shell`.
 - **A process in an init container after it had exited read as that init container (G572).** The spec still names
   the init container, so an exec in the same name was the init's own process. `status.initContainerStatuses[].state.terminated.finishedAt`
   says it had terminated. An exec later than that, with the 5 s clock slack to spare, now decides RC-1. An exec

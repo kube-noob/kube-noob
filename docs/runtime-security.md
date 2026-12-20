@@ -279,7 +279,14 @@ file, a connect to any other address, `/dev/tcp` with no port after it, `nc -zv`
 address stay notes too. A process Tetragon records in an init container after
 `status.initContainerStatuses[].state.terminated.finishedAt`, with the 5 s clock slack to spare, is not that init
 container: the spec still names it, and the kubelet says it had exited (G572). An exec before that time, or one while
-the init container is still running, is the init's. A host process that enters a
+the init container is still running, is the init's. A command line that is the attack itself decides in an ordinary
+image too, under any Falco rule name and from Tetragon's `process.arguments` (G573-G578): `busybox nc -e /bin/sh`,
+`python`/`perl`/`ruby`/`node`/`php` handed code that calls a shell (`os.system(`, `PTY.spawn(`, `child_process`,
+`shell_exec(`), `nsenter` with a namespace flag, `ssh -R` or `ssh -W`, a shell command line with `mkfifo` or that
+pipes `/bin/sh` to `nc`, and `kubectl` or `oc` `exec`, `debug`, `attach`, `port-forward`, `cp`, `proxy`, `get secrets`
+or `create token`. The same line wrapped in `sh -c` is the same attack. `busybox nc -zv`, `python -c 'print(1)'`
+(including one that only mentions `/bin/sh`), `nsenter --help`, a plain `ssh`, `echo | nc -zv` and `kubectl version
+--client` stay notes. A host process that enters a
 container through the node's container runtime
 (`crictl exec`, `crictl attach`, `ctr task exec`, `runc exec`, `nerdctl exec`, `docker exec`) never reaches the API
 server, so the audit log holds no `pods/exec` for it. Where its arguments name a container the export's Pods report

@@ -340,6 +340,36 @@ def test_a_process_after_the_init_container_exited_is_caught() -> None:
     assert found["result"] == drill.CAUGHT and "finishedAt" in found["detail"], found
 
 
+def test_busybox_nc_handed_a_shell_is_caught() -> None:
+    (found,) = _run(only=("busybox-handed-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "hands a shell" in found["detail"], found
+
+
+def test_an_interpreter_one_liner_that_runs_a_shell_is_caught() -> None:
+    (found,) = _run(only=("interpreter-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "runs a shell" in found["detail"], found
+
+
+def test_nsenter_into_another_namespace_is_caught() -> None:
+    (found,) = _run(only=("nsenter",))["drills"]
+    assert found["result"] == drill.CAUGHT and "another namespace" in found["detail"], found
+
+
+def test_ssh_reverse_from_the_pod_is_caught() -> None:
+    (found,) = _run(only=("ssh-reverse",))["drills"]
+    assert found["result"] == drill.CAUGHT and "reverse tunnel" in found["detail"], found
+
+
+def test_a_shell_piped_to_nc_is_caught() -> None:
+    (found,) = _run(only=("pipe-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "pipes a shell" in found["detail"], found
+
+
+def test_kubectl_exec_inside_the_pod_is_caught() -> None:
+    (found,) = _run(only=("kube-client",))["drills"]
+    assert found["result"] == drill.CAUGHT and "talks to the API" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)
