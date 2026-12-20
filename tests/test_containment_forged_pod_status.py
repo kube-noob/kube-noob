@@ -121,7 +121,7 @@ def _why(report: Doc) -> str:
 
 
 def test_the_negative_control_addresses_the_node_corroborates_are_compared() -> None:
-    report = _run([HOME, _use([NODE_IP], n=2)], _placed(), _node())
+    report = _run([HOME, _use([POD_IP], n=2)], _placed(), _node())
     assert report["verdict"] == "contained", _web(report)["reasons"]
     use = report["runtime"]["tokenUse"]
     assert use["compared"] == 2 and use["uncompared"] == [] and use["addressesUnchecked"] == []
@@ -195,7 +195,7 @@ def test_a_pod_ip_hubble_never_saw_the_pod_use_is_a_contradiction() -> None:
 
 
 def test_the_negative_control_hubble_seeing_the_exported_address_corroborates_it() -> None:
-    report = _run([HOME, _use([NODE_IP], n=2)], _placed(), flows=[_hubble(POD_IP)])
+    report = _run([HOME, _use([POD_IP], n=2)], _placed(), flows=[_hubble(POD_IP)])
     assert report["verdict"] == "contained", _web(report)["reasons"]
     assert report["runtime"]["tokenUse"]["addressesUnchecked"] == []
 
@@ -207,7 +207,7 @@ def test_a_status_write_by_anybody_but_the_pods_kubelet_makes_its_addresses_untr
 
 
 def test_the_negative_control_its_own_kubelet_writing_status_is_how_status_is_written() -> None:
-    report = _run([_status_write(f"system:node:{NODE}"), HOME, _use([NODE_IP], n=2)], _placed(), _node())
+    report = _run([_status_write(f"system:node:{NODE}"), HOME, _use([POD_IP], n=2)], _placed(), _node())
     assert report["verdict"] == "contained", _web(report)["reasons"]
 
 
@@ -217,7 +217,7 @@ def test_another_nodes_kubelet_writing_the_status_is_not_its_own() -> None:
 
 
 def test_a_refused_status_write_changed_nothing() -> None:
-    report = _run([_status_write("mallory", code=403), HOME, _use([NODE_IP], n=2)], _placed(), _node())
+    report = _run([_status_write("mallory", code=403), HOME, _use([POD_IP], n=2)], _placed(), _node())
     assert report["verdict"] == "contained", _web(report)["reasons"]
 
 
