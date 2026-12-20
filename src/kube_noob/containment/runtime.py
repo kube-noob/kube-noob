@@ -86,6 +86,12 @@ GAP_MIN_EVENTS = 100
 LEASE_FACTOR = 4
 #: Renewals of one node's Lease, at different times, before its interval is read: five minutes at 10 s.
 LEASE_MIN_RENEWALS = 30
+#: G556 (Grok, 19 Dec): who writes a Node when its kubelet stops renewing. A node whose Lease lapses is marked
+#: NotReady by the node lifecycle controller, so a gap in one node's renewals with no such write is lines missing,
+#: not a node down: deleting every line of a stretch but another node's renewals keeps the file loud.
+NODE_CONTROLLERS = frozenset({"system:serviceaccount:kube-system:node-controller", "system:kube-controller-manager"})
+#: How a node's own renewal gap names itself among the holes: "<file>, node <name>" and this.
+RENEWALS = "'s Lease renewals"
 #: Holes named one by one in the reasons; the section lists up to MAX_LISTED.
 GAP_REASONS = 3
 
@@ -132,6 +138,8 @@ class Span:
     lines: int = 0
     #: Node name -> when its own kubelet renewed its Lease, as written once a request completed (G550).
     leases: dict[str, list[float]] = field(default_factory=dict)
+    #: Node name -> when the node controller wrote that Node (G556): what a real outage leaves in the log.
+    marked: dict[str, list[float]] = field(default_factory=dict)
     _ordered: list[float] | None = field(default=None, repr=False)
     _instants: list[float] | None = field(default=None, repr=False)
     _counted: int = field(default=-1, repr=False)
@@ -211,6 +219,34 @@ class Span:
         if least is None:
             return []
         return [(a, b) for a, b in itertools.pairwise(self.ordered) if b - a > least and (since is None or b > since)]
+
+    def node_holes(self, since: float | None) -> list[tuple[str, float, float, float]]:
+        """(node, from, to, its renewal interval) for each stretch in which one node's own kubelet, renewing steadily,
+        renewed nothing for longer than ``LEASE_FACTOR`` of its intervals, while the file kept other lines, and the
+        node controller wrote nothing about that node (G556). A whole-file silence is :meth:`holes`'s; a node really
+        down is marked by its controller."""
+        whole = self.holes(since)
+        out: list[tuple[str, float, float, float]] = []
+        for node, times in sorted(self.leases.items()):
+            instants = sorted(set(times))
+            if len(instants) < LEASE_MIN_RENEWALS:
+                continue
+            median = statistics.median(b - a for a, b in itertools.pairwise(instants))
+            if not 0 < median <= RHYTHM_CEILING:
+                continue
+            least = max(float(GAP_FLOOR), LEASE_FACTOR * median)
+            marks = self.marked.get(node, [])
+            for a, b in itertools.pairwise(instants):
+                if b - a <= least or (since is not None and b <= since):
+                    continue
+                if any(a <= m <= b for m in marks):
+                    continue
+                # What a whole-file silence already names is not named again: only the stretch it leaves counts.
+                covered = sum(max(0.0, min(b, wb) - max(a, wa)) for wa, wb in whole)
+                if (b - a) - covered <= least:
+                    continue
+                out.append((node, a, b, median))
+        return out
 
 
 _WRITES = frozenset({"create", "update", "patch", "delete", "deletecollection"})
@@ -447,6 +483,10 @@ class Log:
             (sp.name, a, b, float((sp.renewal if sp.leased else sp.rhythm) or 0.0))
             for sp in self.spans
             for a, b in sp.holes(self._since)
+        ] + [
+            (f"{sp.name}, node {node}{RENEWALS}", a, b, interval)
+            for sp in self.spans
+            for node, a, b, interval in sp.node_holes(self._since)
         ]
         found.sort(key=lambda g: (g[1] - g[2], g[1], g[0]))
         return found
@@ -542,7 +582,13 @@ class Log:
         holes = self.holes
         leased = {sp.name for sp in self.spans if sp.leased}
         for name, start, end, rhythm in holes[:GAP_REASONS]:
-            if rhythm and name in leased:
+            if rhythm and name.endswith(RENEWALS):
+                beside = (
+                    f"{(end - start) / rhythm:,.0f} times the {rhythm:.3g} s at which that node's kubelet renewed its "
+                    "Lease, while the rest of the file went on and the node controller wrote nothing about the node: "
+                    "a node that is down is marked, so lines are missing"
+                )
+            elif rhythm and name in leased:
                 beside = (
                     f"{(end - start) / rhythm:,.0f} times the {rhythm:.3g} s at which each node's kubelet renewed its "
                     f"Lease in it, longer than the {LEASE_FACTOR * rhythm:.3g} s a Lease lasts: no node outage stops "
@@ -552,6 +598,14 @@ class Log:
                 beside = f"{(end - start) / rhythm:,.0f} times its median interval of {rhythm:.3g} s"
             else:
                 beside = "in a file whose events otherwise come within the same instant"
+            if name.endswith(RENEWALS):
+                where, _, node = name.removesuffix(RENEWALS).rpartition(", node ")
+                out.append(
+                    f"the log{_in(where)} holds no renewal of node {node}'s Lease between {_shown(start)} and "
+                    f"{_shown(end)} ({_span(end - start)}), {beside}: lines were deleted or dropped there, so what "
+                    "happened then may not be in it"
+                )
+                continue
             out.append(
                 f"the log{_in(name)} holds no event between {_shown(start)} and {_shown(end)} ({_span(end - start)}), "
                 f"{beside}: a rotated file that was not given, or events the pipeline dropped, so what happened then "
@@ -878,6 +932,16 @@ def read(
                     and not event.refused
                 ):
                     log.spans[-1].leases.setdefault(event.name, []).append(event.when.timestamp())
+                if (
+                    event.resource == "nodes"
+                    and not event.group
+                    and event.name
+                    and event.sub in {"", "status"}
+                    and event.verb in {"update", "patch"}
+                    and event.authenticated in NODE_CONTROLLERS
+                    and not event.refused
+                ):
+                    log.spans[-1].marked.setdefault(event.name, []).append(event.when.timestamp())
             else:
                 log.spans[-1].undated += 1
             if event.source and len(log.sources) < MAX_SOURCES:
