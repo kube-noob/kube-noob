@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`kube-noob doctor` names the code and the known-issues corpus it is running (G587).** The text and the JSON give
+  the SHA-256 of the installed package (the same digest a containment receipt binds) and of the known-issues files
+  the index would use. A newer local copy in the data directory is that digest; an older copy, one whose
+  `retrievedAt` is not a date, and one with no usable record stay the bundled digest and say why. Nothing is fetched.
 - **A redirect onto a host startup file read as a script (G586).** `>> /etc/ld.so.preload`, `/etc/cron`, `/etc/crontab`,
   `/root/.ssh/` or `/proc/sys/kernel/core_pattern` now decides RC-1. `echo hi > /tmp/out` stays a note. `kube-noob
   drill` stages it as `host-write`.

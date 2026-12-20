@@ -5257,11 +5257,22 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         # first line with `CONFLICT:` on the last, and `"status": "ok"` beside a non-empty list in the JSON --
         # the exact defect this check was added to remove, one line further down the page.
         report["status"] = "conflict" if report["conflicts"] else "ok"
+        from kube_noob.containment.receipt import code_digest
+        from kube_noob.known_issues import corpus_digest
+
+        identity = {"code": code_digest(), "knownIssues": corpus_digest(s.data_dir)}
         if a.format == "text":
             print(render_text(report))
             print(f"Knowledge: {line(s.data_dir)}")
+            code = identity["code"] or {}
+            issues = identity["knownIssues"]
+            print(f"  code           {code.get('sha256', '(not computed)')} ({code.get('files', 0)} files)")
+            print(
+                f"  known issues   {issues['sha256']} ({issues['source']}, {issues['files']} files)"
+                + (f"; {issues['note']}" if issues.get("note") else "")
+            )
         else:
-            _emit({**report, "knowledge": status(s.data_dir)}, fmt)
+            _emit({**report, "knowledge": status(s.data_dir), "identity": identity}, fmt)
         return 1 if report["conflicts"] else 0
     raise ConfigError(f"unknown command {a.cmd}")
 
