@@ -68,7 +68,7 @@ WALKS = {
     "broken": "tests/fixtures/mechanism/broken",
     "fragment": "tests/fixtures/mechanism/complete/bundle.yaml",
 }
-#: The lessons video (G541): three more lessons, each walked on the two bundles it names under `examples:` in
+#: The lessons video (G541, G554): four lessons, each walked on the two bundles it names under `examples:` in
 #: src/kube_noob/data/curriculum.yaml, the first that holds and the second that breaks. The walks are `<key>_holds`
 #: and `<key>_broken`, and the paths are the lesson's own, so none is typed here. "A node goes dark" is not one of
 #: them: it borrows the request walk's two bundles and is broken on both (tests/fixtures/mechanism/README.md), so it
@@ -77,6 +77,7 @@ LESSON_WALKS = {
     "rbac": "mech-sec-rbac-and-serviceaccounts",
     "netpol": "mech-net-network-policy",
     "scaling": "mech-cp-autoscaling",
+    "rollout": "mech-cp-roll-out-a-new-version",
 }
 LESSON_RUNS = ("holds", "broken")
 #: The longest label the stage writes under a hop's dot: the hop's `short:` in the curriculum. A hop without one is
@@ -128,6 +129,15 @@ RECORDING = re.compile(r"^@([a-z]+:[a-z]+)$")
 
 class FactError(ValueError):
     pass
+
+
+def _paired(examples: tuple[str, ...]) -> list[str]:
+    """A lesson's bundle that holds and the one that breaks, as one brace line when they share a directory."""
+    pair = examples[: len(LESSON_RUNS)]
+    parents = {ex.rsplit("/", 1)[0] for ex in pair}
+    if len(pair) == len(LESSON_RUNS) and len(parents) == 1 and all("/" in ex for ex in pair):
+        return [f"  {parents.pop()}/{{{','.join(ex.rsplit('/', 1)[1] for ex in pair)}}}"]
+    return [f"  {ex}" for ex in pair]
 
 
 def _focus(steps: list[dict[str, Any]]) -> int:
@@ -737,11 +747,11 @@ class Facts:
             )
         self._walks.update(walks)
         self._values.update(values)
-        # The opening terminal: the bundles each lesson names, as the curriculum names them.
+        # The opening terminal: the bundles each lesson names, as the curriculum names them, each pair as one shell
+        # brace line (`mechanism/rbac/{complete,broken}`). Three lines a lesson overflowed the terminal at four
+        # lessons and cut its first lines under the title bar (G554); a pair in two directories is written out.
         self._recordings["lessons:examples"] = ["# examples: in curriculum.yaml, under tests/fixtures/"] + [
-            line
-            for lid in LESSON_WALKS.values()
-            for line in (lid, *(f"  {ex}" for ex in mech.examples(lessons[lid])[: len(LESSON_RUNS)]))
+            line for lid in LESSON_WALKS.values() for line in (lid, *_paired(mech.examples(lessons[lid])))
         ]
 
     def _contain(self) -> None:
