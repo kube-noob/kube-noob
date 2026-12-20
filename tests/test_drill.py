@@ -370,6 +370,11 @@ def test_kubectl_exec_inside_the_pod_is_caught() -> None:
     assert found["result"] == drill.CAUGHT and "talks to the API" in found["detail"], found
 
 
+def test_curl_posting_the_serviceaccount_token_is_caught() -> None:
+    (found,) = _run(only=("token-on-cmdline",))["drills"]
+    assert found["result"] == drill.CAUGHT and "ServiceAccount token" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

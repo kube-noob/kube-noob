@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A command line that names the ServiceAccount token read contained (G579).** A token *open* is decided from Falco's
+  file fields. `cat` of the token, and `curl` or `wget` posting it, carry only the command line, and `curl` decides
+  only in a read-only or shell-less image. The path `.../serviceaccount/token` (under `/var/run` or `/run`) and a file
+  under `.../secrets/tokens/` now decide RC-1, including inside `sh -c` and under a renamed Falco rule at Notice.
+  `ca.crt`, `namespace` and `curl` of an ordinary URL stay notes. `kube-noob drill` stages it as `token-on-cmdline`.
 - **`kubectl` or `oc` inside the pod, talking to the API, read contained (G578).** `exec`, `debug`, `attach`,
   `port-forward`, `cp`, `proxy`, `get secrets`, `create token` and `--raw` of a secrets URL now decide RC-1, including
   inside `sh -c` and under a renamed Falco rule at Notice. `kubectl version --client`, `oc version` and `kubectl get

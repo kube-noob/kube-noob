@@ -125,6 +125,12 @@ _INTERP_IN_SHELL = re.compile(
     r"[^\n;|&]*(?:os\.system\s*\(|os\.dup2\s*\(|pty\.spawn\s*\(|PTY\.spawn\s*\(|subprocess\.\w+\s*\(|shell_exec\s*\("
     r"|child_process\b|fsockopen\s*\(|IO::Socket\b)"
 )
+#: The ServiceAccount token file, under /var/run and /run (the same directory). ``ca.crt`` and ``namespace`` beside it
+#: are not the token (G579). Custom projected tokens live under secrets/tokens/.
+_TOKEN_ON_LINE = re.compile(
+    r"(?:/var/run|/run)/secrets/kubernetes\.io/serviceaccount/token(?:[^A-Za-z0-9._]|$)"
+    r"|(?:/var/run|/run)/secrets/tokens/[^\s'\"]+"
+)
 NET_TOOLS = frozenset(
     {"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp", "openssl"}
 )
@@ -721,9 +727,13 @@ def attack_command(program: str, cmdline: str) -> tuple[str, str]:
     A busybox applet is the program it names (G573). An interpreter's one-liner that calls a shell decides even in
     an image that has a shell (G574). ``nsenter`` with a namespace flag (G575), ``ssh -R`` or ``ssh -W`` (G576), a
     shell command line that uses ``mkfifo`` or pipes a shell to ``nc`` (G577), and ``kubectl`` or ``oc`` exec, debug,
-    attach, port-forward, cp, proxy, ``get secrets`` or ``create token`` (G578) decide the same way. The program
-    doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version`` -- is ("", "").
+    attach, port-forward, cp, proxy, ``get secrets`` or ``create token`` (G578) decide the same way. A command line
+    that names the ServiceAccount token file does too (G579). The program
+    doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``, ``ca.crt`` -- is
+    ("", "").
     """
+    if _TOKEN_ON_LINE.search(cmdline):
+        return "token-path", "its command line names a ServiceAccount token"
     name, arguments = _effective(program, cmdline)
     found = _attack_of(name, arguments)
     if found[0]:

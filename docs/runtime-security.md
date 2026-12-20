@@ -284,7 +284,9 @@ image too, under any Falco rule name and from Tetragon's `process.arguments` (G5
 `python`/`perl`/`ruby`/`node`/`php` handed code that calls a shell (`os.system(`, `PTY.spawn(`, `child_process`,
 `shell_exec(`), `nsenter` with a namespace flag, `ssh -R` or `ssh -W`, a shell command line with `mkfifo` or that
 pipes `/bin/sh` to `nc`, and `kubectl` or `oc` `exec`, `debug`, `attach`, `port-forward`, `cp`, `proxy`, `get secrets`
-or `create token`. The same line wrapped in `sh -c` is the same attack. `busybox nc -zv`, `python -c 'print(1)'`
+or `create token`. The same line wrapped in `sh -c` is the same attack. A command line that names the ServiceAccount
+token file (`/var/run` or `/run` `.../serviceaccount/token`, or a file under `.../secrets/tokens/`) decides too,
+including `cat` of it and `curl` posting it (G579). `busybox nc -zv`, `python -c 'print(1)'`
 (including one that only mentions `/bin/sh`), `nsenter --help`, a plain `ssh`, `echo | nc -zv` and `kubectl version
 --client` stay notes. A host process that enters a
 container through the node's container runtime
