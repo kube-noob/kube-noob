@@ -199,6 +199,9 @@ kube-noob follows four ways:
   the account, with every right the workload's pods hold. Used from an address that is no pod's running as that
   account nor their node's, or from one nothing places, it leaves RC-2 undetermined and is listed under
   `tokenUse.unbound` (G549). The control plane's own controllers in `kube-system` and `openshift-infra` are not read.
+  Pod IPs are reused, so a pod's own address counts as its own only from its `status.startTime` (G557): a request
+  from that address before then came from whatever pod held it, and a request from a pod's address before it started
+  does not show that the log sees where requests come from. Its node's addresses count at any time.
 - **The evidence itself.** Deleting the Falco or Tetragon DaemonSet, patching its rules, deleting a TracingPolicy or lowering OpenShift's audit profile is an API request, so the audit log holds it. Each one that was not refused is listed under `runtime.tamper`, makes that source incomplete and the report undetermined (G544): a blinded sensor's silence is never a pass.
 - **Deputies.** Writing a Tekton `TaskRun` or a Flux `Kustomization` makes a controller act with its own rights.
   Each such right is named with the setting that closes it, and left undetermined.
