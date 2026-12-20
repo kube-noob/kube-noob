@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **An Ed25519 signature can be checked offline, and the private key is not in the package (G591).** `kube-noob blob
+  sign` writes a signature for a file with a PKCS8 key you pass (`--key`, mode 600, outside the package). `kube-noob
+  blob verify --pinned` checks it against the public key shipped in the package, with no call to Fulcio or Rekor. A
+  missing signature is exit 5. A signature that does not match the file and the key is exit 1. `kube-noob doctor` and
+  `kube-noob blob key` print that public key's fingerprint and say the private half is not held. No release asset is
+  signed with this key yet.
 - **`chmod` that sets the setuid or setgid bit read contained (G590).** `chmod 4755`, `6755` and `u+s` now decide
   RC-1, including inside `sh -c` and as a busybox applet. `chmod 644`, `chmod 755`, `chmod u+x`, sticky-only
   `chmod 1777` and `chmod --help` stay notes. `kube-noob drill` stages it as `setuid-chmod`.

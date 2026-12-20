@@ -2254,6 +2254,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="resolve each input's recorded path under DIR, for a receipt checked in a different checkout of the "
         "same files (the digests still have to match; a path that resolves nowhere is still exit 5)",
     )
+    blob = sub.add_parser(
+        "blob",
+        help="Sign a file, or check an Ed25519 signature offline (no Fulcio, no Rekor)",
+        description="kube-noob ships one public key and no private key. `blob verify --pinned` checks a signature "
+        "against that key. `blob sign` reads a private key you pass with --key, which must be outside the package "
+        "and mode 600. A missing signature is exit 5, not a pass. A signature that does not match is exit 1. "
+        "Example: kube-noob blob verify dist/kube_noob.whl --signature dist/kube_noob.whl.sig --pinned",
+    )
+    blobsub = blob.add_subparsers(dest="blob_cmd", required=True)
+    _patch(blobsub, common)
+    blobsub.add_parser("key", help="Print the pinned public key's fingerprint. The private key is not in the package")
+    blobs = blobsub.add_parser("sign", help="Sign a file with an Ed25519 private key you hold")
+    blobs.add_argument("path", help="the file to sign")
+    blobs.add_argument("--key", required=True, help="PKCS8 Ed25519 private key, mode 600, outside the package")
+    blobs.add_argument("-o", "--output", required=True, help="where to write the signature document")
+    blobv = blobsub.add_parser("verify", help="Check a signature. Exit 5 when there is nothing to check, never 0")
+    blobv.add_argument("path", help="the file the signature claims to cover")
+    blobv.add_argument("--signature", required=True, help="the signature document `blob sign` wrote")
+    blobv.add_argument("--public-key", default=None, help="a PEM Ed25519 public key. Not a private key")
+    blobv.add_argument(
+        "--pinned",
+        action="store_true",
+        help="use the public key shipped in this package instead of --public-key",
+    )
     exc_p = sub.add_parser(
         "exceptions",
         help="Check an exception list: owner, reason, expiry and scope of every entry",
@@ -5261,20 +5285,72 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         from kube_noob.known_issues import corpus_digest
 
         identity = {"code": code_digest(), "knownIssues": corpus_digest(s.data_dir)}
+        from kube_noob.blobsign import pinned_identity
+
+        identity["releaseKey"] = pinned_identity()
         if a.format == "text":
             print(render_text(report))
             print(f"Knowledge: {line(s.data_dir)}")
             code = identity["code"] or {}
             issues = identity["knownIssues"]
+            release = identity["releaseKey"]
             print(f"  code           {code.get('sha256', '(not computed)')} ({code.get('files', 0)} files)")
             print(
                 f"  known issues   {issues['sha256']} ({issues['source']}, {issues['files']} files)"
                 + (f"; {issues['note']}" if issues.get("note") else "")
             )
+            print(
+                f"  release key    {release.get('sha256') or '(not computed)'} "
+                f"(public, {release.get('algorithm', 'ed25519')})"
+            )
         else:
             _emit({**report, "knowledge": status(s.data_dir), "identity": identity}, fmt)
         return 1 if report["conflicts"] else 0
+    if a.cmd == "blob":
+        return _blob_cmd(a, fmt)
     raise ConfigError(f"unknown command {a.cmd}")
+
+
+def _blob_cmd(a: argparse.Namespace, fmt: str) -> int:
+    """Sign or verify one file. The private key never comes from the package (G591)."""
+    from kube_noob import blobsign
+
+    if a.blob_cmd == "key":
+        info = blobsign.pinned_identity()
+        if a.format == "text":
+            if info.get("sha256"):
+                print(f"release key    {info['sha256']} (public, {info['algorithm']})")
+                print("private key    not in this package")
+            else:
+                print(f"release key    (not computed) {info.get('note', '')}")
+        else:
+            _emit(info, fmt)
+        return 0 if info.get("sha256") else 5
+    if a.blob_cmd == "sign":
+        signed = blobsign.sign_blob(Path(a.path), Path(a.key), Path(a.output))
+        shown = {k: v for k, v in signed.items() if k != "signature"}
+        if a.format == "text":
+            print(f"wrote {a.output}")
+            print(f"sha256         {signed['sha256']}")
+            print(f"public key     {signed['publicKey']}")
+        else:
+            _emit(shown, fmt)
+        return 0
+    if a.blob_cmd != "verify":
+        raise ConfigError(f"unknown blob command {a.blob_cmd!r}")
+    if a.pinned == (a.public_key is not None):
+        raise ConfigError("pass --pinned or --public-key, one of them, not both and not neither")
+    pem = blobsign.pinned_public_pem() if a.pinned else Path(a.public_key).read_bytes()
+    result = blobsign.verify_blob(Path(a.path), Path(a.signature), pem)
+    if a.format == "text":
+        print(result["reason"])
+        if result.get("sha256"):
+            print(f"sha256         {result['sha256']}")
+        if result.get("publicKey"):
+            print(f"public key     {result['publicKey']}")
+    else:
+        _emit(result, fmt)
+    return int(result["code"])
 
 
 def _model_conflicts(llm: Any, what: str) -> list[str]:
