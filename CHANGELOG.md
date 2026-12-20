@@ -7,6 +7,20 @@
   from its own verdict: `kube-noob explain` for the first finding and `kube-noob fix ... -o kube-noob-fixed.yaml` (a new
   file, yours is not changed); `kube-noob gate` when the audit passed; and for an undetermined audit, what was not read
   and the two honest ways on, with no command that pretends to fix it. JSON, YAML and SARIF are unchanged.
+- **No lesson followed a change after it was stored (G554).** Every walk ended where a pod first became ready, so
+  nothing taught what happens when a Deployment is changed. `kube-noob learn mechanism mech-cp-roll-out-a-new-version`
+  walks the reconcile loop a rollout is, in eight hops: five a manifest answers (the selector keeps its pods, the new
+  image is pinned, no liveness probe is a hair trigger, new pods say when they are ready, no grace period is zero) and
+  three no rule in this build reads, which the walk says it did not check. Its two example bundles are
+  under `tests/fixtures/mechanism/rollout`.
+- **Deleting a stretch of the audit log but another node's Lease renewals hid it (G556).** G550 reads a silence in
+  the whole file; keeping one node's renewals kept the file busy. Each node's own renewals are now read too: a node
+  that renews nothing for longer than four of its intervals, with no write by the node controller marking it (as a
+  real outage leaves), is a hole, and the audit log is incomplete.
+- **A containment receipt binds the code that decided, not only its version (G553).** A development build, a patched
+  install or a fork can carry the same version string with other readers or decision tables. The receipt now holds
+  `scope.code`, a digest of every file of the kube-noob package that ran, by its path inside the package, and
+  `--verify-receipt` says when the code that re-reads it is not the code that decided.
 - **An `--audit-policy` that was not the cluster's was believed (G552).** What a quiet audit log rules out is read from
   the policy given, and nothing checked that the policy wrote that log: a template or an older copy claiming every
   exec is logged made a log with no exec mean nobody ran one. Each resource request in the log is now matched

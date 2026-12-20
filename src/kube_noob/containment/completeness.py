@@ -197,7 +197,13 @@ def audit(log: runtime.Log) -> dict[str, Any]:
                     f"that {_file(sp.name)} has no hole, or covers any time at all: none of its events is dated"
                 )
             continue
-        if least is not None and longest is not None and median is not None and not sp.holes(since):
+        if (
+            least is not None
+            and longest is not None
+            and median is not None
+            and not sp.holes(since)
+            and not sp.node_holes(since)
+        ):
             beside = f", {longest / median:,.1f} times its median interval of {secs(median)}" if median else ""
             proven.append(
                 f"{_file(sp.name)}: no silence longer than {least:.0f} s among {len(sp.times):,} event(s) from "

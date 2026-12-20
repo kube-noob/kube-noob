@@ -1,4 +1,4 @@
-"""The lessons video (G541): three more mechanism lessons walked hop by hop, each on the two bundles it ships under
+"""The lessons video (G541, G554): four mechanism lessons walked hop by hop, each on the two bundles it ships under
 `examples:` in the curriculum, with every hop, mark, count and exit code taken from `kube-noob learn mechanism` when
 the video is built (demos/video/facts.py), and every hop labelled with its short title instead of its id slug."""
 
@@ -13,6 +13,7 @@ from typing import Any
 
 import jsonschema
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 VIDEO = ROOT / "demos" / "video"
@@ -21,7 +22,7 @@ sys.path.insert(0, str(VIDEO / "stage"))
 
 import facts as vfacts  # noqa: E402
 
-LESSON_WALK_NAMES = [f"{k}_{run}" for k in ("rbac", "netpol", "scaling") for run in ("holds", "broken")]
+LESSON_WALK_NAMES = [f"{k}_{run}" for k in ("rbac", "netpol", "scaling", "rollout") for run in ("holds", "broken")]
 
 
 @pytest.fixture(scope="module")
@@ -121,7 +122,7 @@ def test_a_hop_with_no_short_title_refuses_to_render(monkeypatch: pytest.MonkeyP
 # -- the lessons video ----------------------------------------------------------------------------------------------
 
 
-def test_the_lessons_video_walks_three_lessons_on_the_bundles_each_one_ships(facts: vfacts.Facts) -> None:
+def test_the_lessons_video_walks_four_lessons_on_the_bundles_each_one_ships(facts: vfacts.Facts) -> None:
     from kube_noob.learn import mechanism as mech
 
     spec = _spec()["videos"]["lessons"]
@@ -146,7 +147,7 @@ def test_the_lessons_video_walks_three_lessons_on_the_bundles_each_one_ships(fac
 
 
 def test_the_lessons_facts_are_the_counts_the_command_reports(facts: vfacts.Facts) -> None:
-    assert facts.get("lessons.count") == len(vfacts.LESSON_WALKS) == 3
+    assert facts.get("lessons.count") == len(vfacts.LESSON_WALKS) == 4
     for key in vfacts.LESSON_WALKS:
         ok, bad = facts.walk(f"{key}_holds"), facts.walk(f"{key}_broken")
         states = [s["state"] for s in ok["steps"]]
@@ -221,6 +222,30 @@ def test_the_opening_terminal_lists_the_bundles_the_lessons_name(facts: vfacts.F
     lessons = _lessons()
     want = ["# examples: in curriculum.yaml, under tests/fixtures/"]
     for lid in vfacts.LESSON_WALKS.values():
-        want += [lid, *(f"  {ex}" for ex in mech.examples(lessons[lid])[:2])]
+        holds, breaks = mech.examples(lessons[lid])[:2]
+        parent = holds.rsplit("/", 1)[0]
+        assert breaks.rsplit("/", 1)[0] == parent, lid
+        want += [lid, f"  {parent}/{{{holds.rsplit('/', 1)[1]},{breaks.rsplit('/', 1)[1]}}}"]
     assert facts.recording("lessons:examples") == want
+    # Four lessons at three lines each overflowed the terminal and cut its first lines under the title bar (G554):
+    # each pair is one shell brace line, so the opening terminal is one line per lesson and one per pair.
+    assert len(want) <= 1 + 2 * len(vfacts.LESSON_WALKS) <= 10
     assert _spec()["videos"]["lessons"]["scenes"][0]["term"] == ["@lessons:examples"]
+
+
+def test_the_rollout_lesson_is_in_the_video_and_its_lines_say_what_its_bundles_show(facts: vfacts.Facts) -> None:
+    """G554: the rollout walk joins the lessons video. Its broken scene names the three mistakes its bundle carries,
+    and the rules the command returns for them are the three that read those fields."""
+    assert vfacts.LESSON_WALKS["rollout"] == "mech-cp-roll-out-a-new-version"
+    assert facts.get("lessons.rollout.rules") == "KN-C003, KN-C011, KN-S012"
+    assert facts.get("lessons.rollout.broken") == 3
+    assert facts.get("lessons.rollout.unchecked") == 3
+    scenes = {s.get("walk"): s for s in _spec()["videos"]["lessons"]["scenes"] if s["kind"] == "hops"}
+    broken = scenes["rollout_broken"]["vo"]
+    assert "tag" in broken and "liveness" in broken and "grace period" in broken
+    # The words the line types are the broken bundle's own values, so the line cannot outlive the bundle.
+    bundle = (ROOT / "tests" / "fixtures" / "mechanism" / "rollout" / "broken" / "bundle.yaml").read_text("utf-8")
+    pod = yaml.safe_load(bundle)["spec"]["template"]["spec"]
+    assert "every second" in broken and pod["containers"][0]["livenessProbe"]["periodSeconds"] == 1
+    assert "grace period of zero" in broken and pod["terminationGracePeriodSeconds"] == 0
+    assert "@sha256:" not in pod["containers"][0]["image"]
