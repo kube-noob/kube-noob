@@ -433,7 +433,7 @@
       ]
     },
     "lessons": {
-      "title": "kube-noob: three more lessons, walked hop by hop",
+      "title": "kube-noob: four lessons, walked hop by hop",
       "cta": "uv tool install kube-noob",
       "scenes": [
         {
@@ -441,8 +441,8 @@
           "min": 6.5,
           "caption": "One bundle that holds. One that breaks.",
           "captionPos": "top",
-          "vo": "RBAC. A network policy. An autoscaler. Each of these lessons ships two bundles: one that holds, and one that breaks.",
-          "say": "R-back. A network policy. An autoscaler. Each of these lessons ships two bundles: one that holds, and one that breaks.",
+          "vo": "RBAC. A network policy. An autoscaler. A rollout. Each of these lessons ships two bundles: one that holds, and one that breaks.",
+          "say": "R-back. A network policy. An autoscaler. A rollout. Each of these lessons ships two bundles: one that holds, and one that breaks.",
           "term": [
             "@lessons:examples"
           ]
@@ -501,6 +501,22 @@
           "caption": "{lessons.scaling.broken} hops BROKEN: {lessons.scaling.rules}",
           "vo": "Drop the CPU request, set replicas beside the autoscaler, and leave a floor of one. {lessons.scaling.broken} hops break, each with its rule. Exit {lessons.scaling.broken_exit}.",
           "say": "Drop the CPU request, set replicas beside the autoscaler, and leave a floor of one. {lessons.scaling.broken:words} hops break, each with its rule. Exit {lessons.scaling.broken_exit:words}."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "rollout_holds",
+          "caption": "{lessons.rollout.holds} hops hold. {lessons.rollout.unchecked} not checked.",
+          "vo": "Roll out a new version. A rollout is a reconcile loop: the controller watches, sees the new template, and trades old pods for new. {lessons.rollout.holds} hops are in the manifest and hold. The {lessons.rollout.unchecked} no rule reads are not checked, and not counted as passed.",
+          "say": "Roll out a new version. A rollout is a reconcile loop: the controller watches, sees the new template, and trades old pods for new. {lessons.rollout.holds:words} hops are in the manifest, and hold. The {lessons.rollout.unchecked:words} no rule reads are not checked, and not counted as passed."
+        },
+        {
+          "kind": "hops",
+          "min": 9.0,
+          "walk": "rollout_broken",
+          "caption": "{lessons.rollout.broken} hops BROKEN: {lessons.rollout.rules}",
+          "vo": "Now pull a tag instead of a digest, probe liveness every second, and set a grace period of zero. {lessons.rollout.broken} hops break, each with its rule. Exit {lessons.rollout.broken_exit}.",
+          "say": "Now pull a tag instead of a digest, probe liveness every second, and set a grace period of zero. {lessons.rollout.broken:words} hops break, each with its rule. Exit {lessons.rollout.broken_exit:words}."
         },
         {
           "kind": "split",

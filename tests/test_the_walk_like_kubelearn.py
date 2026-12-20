@@ -44,6 +44,7 @@ NODE_DARK = "mech-cp-a-node-goes-dark"
 NETPOL = "mech-net-network-policy"
 DEPLOY = "mech-cp-deploy-an-app"
 AUTOSCALE = "mech-cp-autoscaling"
+ROLLOUT = "mech-cp-roll-out-a-new-version"
 
 #: Every walkable lesson against every fixture written for it, and one fragment that stops.
 CASES = [
@@ -65,6 +66,8 @@ CASES = [
     (DEPLOY, FIXTURES / "deploy" / "broken"),
     (AUTOSCALE, FIXTURES / "autoscaling" / "complete"),
     (AUTOSCALE, FIXTURES / "autoscaling" / "broken"),
+    (ROLLOUT, FIXTURES / "rollout" / "complete"),
+    (ROLLOUT, FIXTURES / "rollout" / "broken"),
 ]
 IDS = [f"{lesson}:{path.parent.name}/{path.name}" for lesson, path in CASES]
 

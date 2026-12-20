@@ -37,6 +37,7 @@ The mechanism walks, each lesson's `complete` example with every workload's `con
 | mech-sec-a-pod-steps-up           | (new, G511)   | stopped, 5 at the-container-cannot-gain-privileges           |
 | mech-net-network-policy           | complete, 0   | complete, 0: no hop of it reads a workload kind (see the test) |
 | mech-cp-autoscaling (G435, later) | not written   | stopped, 5 at autoscaler-names-a-target-that-is-here         |
+| mech-cp-roll-out-a-new-version    | (new, G554)   | stopped, 5 at the-selector-keeps-its-pods                    |
 """
 
 from __future__ import annotations
@@ -258,6 +259,15 @@ WALKS: dict[str, tuple[str, tuple[str, ...]]] = {
     "mech-sec-a-pod-steps-up": (
         "the-container-cannot-gain-privileges",
         ("no-capability-is-added", "the-container-is-not-the-node", "the-pod-carries-no-identity"),
+    ),
+    "mech-cp-roll-out-a-new-version": (
+        "the-selector-keeps-its-pods",
+        (
+            "the-new-image-is-pinned",
+            "liveness-is-not-a-hair-trigger",
+            "new-pods-say-when-they-are-ready",
+            "old-pods-get-time-to-finish",
+        ),
     ),
 }
 

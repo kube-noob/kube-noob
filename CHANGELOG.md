@@ -6,6 +6,12 @@
   token bound to no pod, used from an address another pod held at the time, read as used at home. A pod's own
   addresses now count from its `status.startTime`; earlier requests from them are not that pod's, and do not show
   that the log sees where requests come from.
+- **No lesson followed a change after it was stored (G554).** Every walk ended where a pod first became ready, so
+  nothing taught what happens when a Deployment is changed. `kube-noob learn mechanism mech-cp-roll-out-a-new-version`
+  walks the reconcile loop a rollout is, in eight hops: five a manifest answers (the selector keeps its pods, the new
+  image is pinned, no liveness probe is a hair trigger, new pods say when they are ready, no grace period is zero) and
+  three no rule in this build reads, which the walk says it did not check. Its two example bundles are
+  under `tests/fixtures/mechanism/rollout`.
 - **Deleting a stretch of the audit log but another node's Lease renewals hid it (G556).** G550 reads a silence in
   the whole file; keeping one node's renewals kept the file busy. Each node's own renewals are now read too: a node
   that renews nothing for longer than four of its intervals, with no write by the node controller marking it (as a

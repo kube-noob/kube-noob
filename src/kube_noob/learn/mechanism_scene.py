@@ -273,6 +273,21 @@ LAYOUTS: dict[str, Layout] = {
             "scheduler-places-the-new-replicas": Spot(_EDGE, "sched", "Scheduler"),
         },
     ),
+    "mech-cp-roll-out-a-new-version": Layout(
+        floor=_PLATE,
+        steps={
+            # The Deployment's own hops share its card; the reconcile loop is the controller manager watching it, the
+            # two ReplicaSets it trades pods between, and the kubelet on the node where an old pod is stopped.
+            "the-selector-keeps-its-pods": Spot(_WORKLOAD),
+            "the-controller-sees-the-new-template": Spot((40.0, 66.0), "rack", "Controller manager", word="CTRL"),
+            "the-new-image-is-pinned": Spot(_WORKLOAD),
+            "liveness-is-not-a-hair-trigger": Spot(_WORKLOAD),
+            "new-pods-say-when-they-are-ready": Spot(_WORKLOAD),
+            "the-controller-trades-old-pods-for-new": Spot(_EDGE, "rack", "Old and new ReplicaSets", word="RS"),
+            "old-pods-get-time-to-finish": Spot(_WORKLOAD),
+            "the-kubelet-stops-each-old-pod": Spot(_NODES[0], "node", "kubelet on the node", slots=("v1", "starting")),
+        },
+    ),
 }
 
 #: The plain row: how far apart along the floor's x axis, how many to a row, how far apart the rows.

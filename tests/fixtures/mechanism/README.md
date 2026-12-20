@@ -56,6 +56,17 @@ needed, since with no Secret in the input KN-S027 abstains and the last observab
   a CPU utilization target (KN-C012), `spec.replicas` beside the autoscaler (KN-C014) and a floor of one
   (KN-C007). Exit 0 and 1.
 
+## `rollout/` -- the rolling-update walk (`mech-cp-roll-out-a-new-version`, G554)
+
+- `rollout/complete/` — one Deployment that surges one pod and takes none away until it is ready: its selector matches
+  its template, its image is a digest, its liveness probe gives a cold start room, it declares a readiness probe and
+  its pods get 45 seconds to finish. Five observable hops hold, three are not checked. Exit 0.
+- `rollout/broken/` — the same Deployment with a version tag (KN-S012, at INFO), a liveness probe every second that
+  gives up after one miss (KN-C003) and `terminationGracePeriodSeconds: 0` (KN-C011). Exit 1.
+
+Every rule on this path reads the Deployment in front of it, so `rollout/complete/bundle.yaml` as a single file walks
+to the same answer as its directory (`tests/test_rollout_walk.py`).
+
 Each lesson names its own pair under `examples:` in `src/kube_noob/data/curriculum.yaml`, relative to
 `tests/fixtures`, and `tests/test_a_lesson_names_its_examples.py` holds every entry to a directory that exists
 and walks to a verdict (G423). `mech-cp-a-node-goes-dark` borrows `complete/` and `broken/` above and reaches
