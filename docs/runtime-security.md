@@ -314,6 +314,8 @@ node's own credentials). Every rule warns and
 never blocks. When one fires, give Falco's JSON output back to `posture contain --sensor-events`, which reads it
 back to the workload and the assumption it refutes. An unfired tripwire proves nothing.
 
+The learning cut of that rule is the `monitors` video (`demos/video/stage/videos.json`). It is drawn by the same stage as the other videos, not by a text-to-video model: Chromium frames of `stage.html`, `{contain.runtime_exit}` filled by running `posture contain`, Kokoro for the voice. A generated model would invent the exit code and garble the commands, so `demos/ai-video-prompts.md` is only a matching script. kube-noob still runs no sensor and applies no file. You apply the Falco rules, or the Tetragon text `--enforce` writes. That text only posts unless you also pass `--enforce-mode enforce`. Then you export what the sensor saw, and `posture contain --sensor-events` is the check. A quiet log, a silent sensor and an unfired tripwire still never become a pass.
+
 ```bash
 kube-noob posture tripwires -f cluster-export/ --profile profile.yaml
 kube-noob posture contain -f cluster-export/ --profile profile.yaml --sensor-events falco.json

@@ -1,10 +1,11 @@
 # Prompts for a text-to-video model
 
-Three short videos to generate with a text-to-video model (for example Sora, Grok or a similar tool). Paste each
-scene's prompt as one generation, then cut the clips together and add the voice-over. To skip the video model, render
-all three locally with `demos/video/stage/build.sh` (real terminal text; see [README.md](README.md)). The on-screen
-text and voice-over columns are the captions and voice-over of `demos/video/stage/videos.json`, word for word
-(tests/test_video_facts.py compares them), so a generated cut says what the rendered one says.
+These scene prompts can be pasted into a text-to-video model, one generation at a time, then cut together. That model
+is not how kube-noob renders the videos. The rendered cut is `demos/video/stage/build.sh`: Chromium frames of
+`stage.html`, every number filled by running kube-noob, and a Kokoro voice. A generated model invents on-screen
+text and exit codes, so the on-screen text and voice-over columns are the captions and voice-over of
+`demos/video/stage/videos.json`, word for word (tests/test_video_facts.py compares them). To skip the video model,
+render locally with `demos/video/stage/build.sh` (real terminal text; see [README.md](README.md)).
 
 ## Before you generate
 
@@ -109,3 +110,15 @@ text and voice-over columns are the captions and voice-over of `demos/video/stag
 | 10 | 12 s | The same conveyor. Three of the new stones flash red as they rise; one old stone cracks as it is pulled away too fast. A red badge appears in the corner. | {lessons.rollout.broken} hops BROKEN: {lessons.rollout.rules} | Now pull a tag instead of a digest, probe liveness every second, and set a grace period of zero. {lessons.rollout.broken} hops break, each with its rule. Exit {lessons.rollout.broken_exit}. |
 | 11 | 7 s | Split screen: on the left a solid green stone, on the right a hollow dashed one; a bright line between them refuses to join. The rocket stands on the line, holding a clipboard. | Not checked is not passed. | {lessons.count} mechanisms, one rule. A hop nothing read is never reported as a hop that works. |
 | 12 | 6 s | The terminal window turns calm green; two green lines type out (blank text to overlay later). The rocket gives a small nod rather than a thumbs up. | Walk a lesson on your own manifests | Pick a lesson and walk it on your own manifests. Get it at kube-noob dot com. |
+
+## Video 8: a quiet sensor is not a pass (59 seconds)
+
+| # | Length | Prompt | On-screen text | Voice-over |
+|---|---|---|---|---|
+| 1 | 7 s | A dark navy control room; one terminal window floats in the centre, its lines dim and still. The room pulses red once, as if a missing alarm were the alarm. Cinematic, shallow depth of field, no readable text. | A quiet sensor is not a pass. | A Falco rule that never fired, a Tetragon policy that posted nothing, an audit log with no line. None of those is a contained pod. |
+| 2 | 6 s | The pulse settles. The friendly cartoon rocket with a round window flies in from the lower left on a green-blue arc and stops beside the terminal, head tilted as if reading. Clean 3D illustration style, soft rim light. | kube-noob runs no sensor. | kube-noob holds no key and never applies a policy. It writes the text. Your Falco or Tetragon watches. You bring the export back. |
+| 3 | 9 s | Blank glowing terminal window (overlay the three real tripwire commands). The first line is calm green, the second amber, the third stays dark until a small switch is flipped by hand. | Warn first. Enforce only when asked. | posture tripwires writes Falco rules that warn and never block. With enforce it writes a Tetragon policy that only posts. It writes a policy that kills a process only when you also ask for enforce mode. |
+| 4 | 8 s | Three small plates slide in one under another: a green eye, an amber bell, a red stop that stays unlit until a hand turns a key. The rocket does not press the key. | Silence is not an answer. | A contained verdict needs the assumptions a profile accepted, and the export that would take them away. A file that shows nothing is not the third answer. It is no answer. |
+| 5 | 12 s | One green glass cube. Four small amber sparks land on it one after another, joined in order by a thin amber thread, and the green fades a step with each one. No spark that is missing lights the cube green again. | What the export showed, in order. | Point sensor events at the export. kube-noob reads the sequence it finds, in order, seen inside the pod, and exits {contain.runtime_exit}. A file that shows nothing never gives that verdict back. |
+| 6 | 7 s | Split screen: on the left a solid green cube, on the right the same cube drawn as a hollow dashed outline with a dark, silent sensor beside it; a bright line between them refuses to join. The rocket stands on the line, holding a clipboard. | Not fired is not held. | That is the whole rule. An unfired tripwire, a quiet log and a silent sensor never turn a pod into one that is contained. |
+| 7 | 6 s | The terminal window turns calm green; two green lines type out (blank text to overlay later). The rocket gives a small nod rather than a thumbs up. | Ask it of your own exports | Ask it of your own exports. Get it at kube-noob dot com. |

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A quiet sensor had no learning cut, so silence could be read as enforcement (G592).** The `monitors` video walks
+  the runtime path on the same stage as the other videos: Falco rules that warn and never block, Tetragon text that
+  only posts until enforce mode is also asked for, the attack sequence `posture contain` reads from an export, and
+  the rule that an unfired tripwire is not a pass. It is rendered by that stage, not by a video model. The release
+  renders it with the other videos.
 - **An Ed25519 signature can be checked offline, and the private key is not in the package (G591).** `kube-noob blob
   sign` writes a signature for a file with a PKCS8 key you pass (`--key`, mode 600, outside the package). `kube-noob
   blob verify --pinned` checks it against the public key shipped in the package, with no call to Fulcio or Rekor. A
