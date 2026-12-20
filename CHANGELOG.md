@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A pod's address was taken as its own before the pod existed (G557).** Pod IPs are reused: a reviewed account's
+  token bound to no pod, used from an address another pod held at the time, read as used at home. A pod's own
+  addresses now count from its `status.startTime`; earlier requests from them are not that pod's, and do not show
+  that the log sees where requests come from.
 - **Deleting a stretch of the audit log but another node's Lease renewals hid it (G556).** G550 reads a silence in
   the whole file; keeping one node's renewals kept the file busy. Each node's own renewals are now read too: a node
   that renews nothing for longer than four of its intervals, with no write by the node controller marking it (as a

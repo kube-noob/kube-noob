@@ -432,6 +432,8 @@ class Log:
     #: The addresses requests came from, any request by anybody (at most MAX_SOURCES): whether the log sees where
     #: requests come from at all (G487).
     sources: set[str] = field(default_factory=set)
+    #: Source address -> the latest time a request came from it (G557), for the sources kept.
+    last_from: dict[str, float] = field(default_factory=dict)
     #: What the audit policy that wrote this log leaves unwritten (G490); None when no policy was given.
     blind: list[str] | None = None
     #: What a managed service's envelopes said about the log as a whole (G501): an admin-only category, a page.
@@ -944,8 +946,11 @@ def read(
                     log.spans[-1].marked.setdefault(event.name, []).append(event.when.timestamp())
             else:
                 log.spans[-1].undated += 1
-            if event.source and len(log.sources) < MAX_SOURCES:
+            if event.source and (event.source in log.sources or len(log.sources) < MAX_SOURCES):
                 log.sources.add(event.source)
+                if event.when is not None:
+                    stamp = event.when.timestamp()
+                    log.last_from[event.source] = max(stamp, log.last_from.get(event.source, stamp))
             if item.get("stage") == "RequestReceived":
                 # Nothing is decided yet, and the same request is logged again when it is -- unless the audit policy
                 # omits later stages. Somebody entering a pod is kept even so; its answer, if logged, refuses it.
@@ -1393,6 +1398,20 @@ class _Placed:
     #: Whether anything but the Pod itself -- its node's pod CIDR or addresses, a Hubble flow -- agreed with its pod
     #: IPs, the address a request from the pod comes from.
     checked: bool = False
+    #: Its own pod IPs (not its node's), and when it started (`status.startTime`): before then, an address of its
+    #: own was another pod's (G557). None when the status does not say.
+    own: frozenset[str] = frozenset()
+    started: float | None = None
+    started_at: str = ""
+
+    def theirs(self, address: str, when: datetime | None) -> bool:
+        """Whether a request from ``address`` at ``when`` came from this pod or its node: an address of its own only
+        once it had started (G557). Its node's addresses were the node's before the pod ran."""
+        if address not in self.addresses:
+            return False
+        if address not in self.own or self.started is None or when is None:
+            return True
+        return when.timestamp() >= self.started
 
 
 def _str(value: Any) -> bool:
@@ -1556,6 +1575,26 @@ def _doubt(
     return "", checked
 
 
+def _host_addresses(status: dict[str, Any]) -> set[str]:
+    """The node's addresses a Pod's status gives: a pod on the host network has them as its pod IPs too."""
+    found = {status.get("hostIP")} | {x.get("ip") for x in _list(status.get("hostIPs")) if isinstance(x, dict)}
+    return {_address(a) for a in found if isinstance(a, str) and a.strip()}
+
+
+def _sees_sources(log: Log, known: dict[tuple[str, str], _Placed]) -> bool:
+    """Whether some request in the log came from an address the input places, at a time it was that pod's or node's
+    (G557): a node's address any time, a pod's own only from when it started. Otherwise something between the pods
+    and the API server hides where requests come from, or the address was another pod's then."""
+    for found in known.values():
+        if found.doubt:
+            continue
+        for a in found.addresses & log.sources:
+            last = log.last_from.get(a)
+            if a not in found.own or found.started is None or last is None or last >= found.started:
+                return True
+    return False
+
+
 def _pod_addresses(
     w: _Workloads,
     nodes: Iterable[Any] = (),
@@ -1581,7 +1620,19 @@ def _pod_addresses(
         addresses = {_address(a) for a in found if isinstance(a, str) and a.strip()}
         if addresses:
             doubt, checked = _doubt(pod, status, known_nodes, endpoints or {}, writers)
-            out[(_ns(pod), _name(pod))] = _Placed(_text(_get(pod, "metadata", "uid")), addresses, doubt, checked)
+            mine = {status.get("podIP")} | {x.get("ip") for x in _list(status.get("podIPs")) if isinstance(x, dict)}
+            own = frozenset(_address(a) for a in mine if isinstance(a, str) and a.strip())
+            began = _text(status.get("startTime"))
+            started = _time(began)
+            out[(_ns(pod), _name(pod))] = _Placed(
+                _text(_get(pod, "metadata", "uid")),
+                addresses,
+                doubt,
+                checked,
+                own - _host_addresses(status),
+                started.timestamp() if started is not None else None,
+                began if started is not None else "",
+            )
     return out
 
 
@@ -1619,9 +1670,6 @@ def _token_away(
     known = _pod_addresses(w, nodes, endpoints, log)
     uncompared: dict[tuple[str, str], _Uncompared] = {}
     unchecked: set[tuple[str, str]] = set()
-    #: Every address the input places, any pod's or node's. A load balancer or NAT cannot produce one of them; an
-    #: address the input contradicts places nothing.
-    placed = {a for p in known.values() if not p.doubt for a in p.addresses}
     candidates: list[tuple[Event, str, str, bool]] = []
     other_uid = 0
 
@@ -1662,7 +1710,7 @@ def _token_away(
         candidates.append((e, ns, pod, e.source in addresses))
     # A request by anybody from an address the input places -- a pod's, the thief's own pod's (rt4 F1), a kubelet's
     # from its node -- shows that the log sees where requests come from.
-    if not candidates or not log.sources & placed:
+    if not candidates or not _sees_sources(log, known):
         # Nothing could be compared: every request with a pod's token is one nobody placed (G509).
         hidden = (
             "no request in the log came from a pod's own address or node's, so something between the pods and the "
@@ -1693,15 +1741,14 @@ def _unbound_away(log: Log, w: _Workloads, known: dict[tuple[str, str], _Placed]
     its own pod (G487); this token carries only the account, so every placed pod of the account is its home. Where no
     pod of the account is placed, or the log hides where requests come from, nothing places the request, and it is
     listed for the same reason."""
-    placed = {a for p in known.values() if not p.doubt for a in p.addresses}
-    hidden = not log.sources & placed
-    homes: dict[tuple[str, str], set[str]] = {}
+    hidden = not _sees_sources(log, known)
+    homes: dict[tuple[str, str], list[tuple[str, _Placed]]] = {}
     for (ns, pod), found in known.items():
         spec = (w._pods.get((ns, pod)) or {}).get("spec")
         if found.doubt or not isinstance(spec, dict):
             continue
         sa = str(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
-        homes.setdefault((ns, sa), set()).update(found.addresses)
+        homes.setdefault((ns, sa), []).append((pod, found))
     out: dict[str, _Unbound] = {}
     for e in log.events:
         if not e.unbound:
@@ -1709,7 +1756,8 @@ def _unbound_away(log: Log, w: _Workloads, known: dict[tuple[str, str], _Placed]
         ns, _, sa = e.unbound.removeprefix("system:serviceaccount:").partition(":")
         if (ns, sa) not in w.by_account:
             continue
-        home = homes.get((ns, sa), set())
+        home = homes.get((ns, sa), [])
+        later = [(pod, p) for pod, p in home if e.source in p.addresses and not p.theirs(e.source, e.when)]
         if not e.source:
             why = "the log does not say where the request came from"
         elif not home:
@@ -1721,8 +1769,14 @@ def _unbound_away(log: Log, w: _Workloads, known: dict[tuple[str, str], _Placed]
                 "no request in the log came from a pod's own address or node's: something between the pods and the API "
                 "server (a load balancer, NAT) hides where requests come from"
             )
-        elif e.source in home:
+        elif any(p.theirs(e.source, e.when) for _, p in home):
             continue
+        elif later:
+            pod, p = later[0]
+            why = (
+                f"the pod of the account at that address ({ns}/{pod}) started at {p.started_at}, after the request: "
+                "the address was another pod's then (G557)"
+            )
         else:
             why = "it is no address of a pod running as the account, nor of their nodes"
         seen = out.setdefault(e.unbound, _Unbound(why=why))
