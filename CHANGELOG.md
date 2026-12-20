@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded
+  (G558).** The node's address is home for a pod's token because a masquerading CNI makes the pod's requests come
+  from it. Where the same pod's token was also seen from its own pod address, a request from the node is now named as
+  something on the node holding the pod's token, and RC-2 is undetermined.
 - **A pod's address was taken as its own before the pod existed (G557).** Pod IPs are reused: a reviewed account's
   token bound to no pod, used from an address another pod held at the time, read as used at home. A pod's own
   addresses now count from its `status.startTime`; earlier requests from them are not that pod's, and do not show

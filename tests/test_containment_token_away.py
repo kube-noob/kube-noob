@@ -122,12 +122,13 @@ def _web(report: Doc) -> Doc:
 
 
 def test_the_negative_control_a_token_used_from_its_own_pod_or_node_is_quiet() -> None:
-    """Requests from the pod's address, and from its node's (a CNI that masquerades traffic leaving the pod network),
-    are the token where it belongs."""
-    report = _run([HOME, _use([NODE_IP], n=2)])
-    assert report["verdict"] == "contained", _web(report)["reasons"]
-    assert report["runtime"]["tokenAway"] == []
-    assert report["runtime"]["tokenUse"]["compared"] == 2
+    """Requests from the pod's address, or all from its node's (a CNI that masquerades traffic leaving the pod
+    network), are the token where it belongs. Both at once is G558's case."""
+    for uses in ([HOME, _use([POD_IP], n=2)], [_use([NODE_IP], at="2026-12-08T10:30:00Z", n=1), _use([NODE_IP], n=2)]):
+        report = _run(uses)
+        assert report["verdict"] == "contained", _web(report)["reasons"]
+        assert report["runtime"]["tokenAway"] == []
+        assert report["runtime"]["tokenUse"]["compared"] == 2
 
 
 def test_a_token_used_from_another_address_takes_the_verdict_away() -> None:

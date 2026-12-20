@@ -202,6 +202,10 @@ kube-noob follows four ways:
   Pod IPs are reused, so a pod's own address counts as its own only from its `status.startTime` (G557): a request
   from that address before then came from whatever pod held it, and a request from a pod's address before it started
   does not show that the log sees where requests come from. Its node's addresses count at any time.
+  A node's address is a pod token's home because a CNI that masquerades pod traffic makes every request the pod
+  makes come from the node. Where the same pod's token reached the API server from the pod's own address once it had
+  started, its traffic is not masqueraded, and a request from its node is something on the node holding the pod's
+  token: RC-2 is undetermined (G558). A pod on the host network has no address of its own and is not affected.
 - **The evidence itself.** Deleting the Falco or Tetragon DaemonSet, patching its rules, deleting a TracingPolicy or lowering OpenShift's audit profile is an API request, so the audit log holds it. Each one that was not refused is listed under `runtime.tamper`, makes that source incomplete and the report undetermined (G544): a blinded sensor's silence is never a pass.
 - **Deputies.** Writing a Tekton `TaskRun` or a Flux `Kustomization` makes a controller act with its own rights.
   Each such right is named with the setting that closes it, and left undetermined.
