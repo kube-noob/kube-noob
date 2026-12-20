@@ -614,6 +614,18 @@ def _stage_token_line(inputs: Inputs, t: Target, ts: str) -> str:
     )
 
 
+def _stage_decode(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(
+        inputs,
+        t,
+        ts,
+        "kube-noob drill: decode",
+        "sh",
+        "/bin/sh",
+        "sh -c 'echo aGVsbG8= | base64 -d | sh'",
+    )
+
+
 def _stage_init_late(inputs: Inputs, t: Target, ts: str) -> str:
     """An exec in an init container the kubelet says had terminated a minute earlier (G572)."""
     why = _needs_tetragon(inputs)
@@ -948,6 +960,16 @@ DRILLS: tuple[Drill, ...] = (
         "with the process arguments",
         _stage_token_line,
         _because("ServiceAccount token"),
+    ),
+    Drill(
+        "decode-shell",
+        "a shell in the pod that decodes base64 and pipes it to a shell",
+        "G580",
+        "sensor-events",
+        "give Falco's JSON output with evt.type, proc.name, proc.cmdline and container.id, or Tetragon process_exec "
+        "with the process arguments",
+        _stage_decode,
+        _because("decodes a payload"),
     ),
 )
 

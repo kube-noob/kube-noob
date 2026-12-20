@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`base64 -d` piped into a shell read as a script (G580).** The line has no terminal, no `/dev/tcp` and no `nc -e`.
+  A shell command line with `base64 -d` or `base64 --decode` piped to `sh`, `bash` or `/bin/sh` now decides RC-1.
+  `base64 -d` of a file, `echo | base64`, and `base64 -d | sha256sum` stay notes. `kube-noob drill` stages it as
+  `decode-shell`.
 - **A command line that names the ServiceAccount token read contained (G579).** A token *open* is decided from Falco's
   file fields. `cat` of the token, and `curl` or `wget` posting it, carry only the command line, and `curl` decides
   only in a read-only or shell-less image. The path `.../serviceaccount/token` (under `/var/run` or `/run`) and a file

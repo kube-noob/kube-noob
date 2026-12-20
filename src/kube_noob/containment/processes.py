@@ -95,6 +95,11 @@ _SSH_REVERSE = re.compile(r"(?:^|\s)-[RW](?:\s|$)")
 _MKFIFO = re.compile(r"(?:^|[\s;|&])mkfifo(?:\s|$)")
 _PIPE_TO_NET = re.compile(r"\|[^\n|]*\b(?:nc|ncat|netcat|socat)\b")
 _INNER_SHELL = re.compile(r"/bin/(?:sh|bash|dash)\b|(?:^|[\s;|&])(?:sh|bash)\s+-i(?:\s|$)")
+#: ``echo … | base64 -d | sh``. The decode flag and the pipe to a shell must both be there (G580).
+_DECODE_SHELL = re.compile(
+    r"base64\b[^\n|]*?(?:-d|--decode)\b[^\n|]*\|[^\n|]*?"
+    r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
+)
 _KUBE_ATTACK = re.compile(
     r"(?:^|\s)(?:exec|debug|attach|port-forward|cp|proxy)(?:\s|$)"
     r"|(?:^|\s)get\s+secrets?\b"
@@ -698,6 +703,8 @@ def _attack_of(name: str, arguments: str) -> tuple[str, str]:
         return "nsenter", "nsenter enters another namespace"
     if name == "ssh" and _SSH_REVERSE.search(arguments):
         return "ssh-reverse", "ssh opens a reverse tunnel"
+    if name in _WRAPPERS and _DECODE_SHELL.search(arguments):
+        return "decode-shell", "decodes a payload into a shell"
     piped = _MKFIFO.search(arguments) or (_PIPE_TO_NET.search(arguments) and _INNER_SHELL.search(arguments))
     if name in _WRAPPERS and piped:
         return "pipe-shell", "pipes a shell to the network"
