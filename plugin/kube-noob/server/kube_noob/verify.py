@@ -38,6 +38,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 from kube_noob import limits, sanitize
 from kube_noob.debug import shell
@@ -801,6 +802,7 @@ def _redact(cmd: shell.Command) -> str:
     name, a `NAME=V` of a credential's name, `://user:pw@` in any word -- and every word is one printable line."""
     out: list[str] = []
     words = cmd.words[:24]
+    http_masks = _http_masks(cmd)
     login = cmd.tool in {"oc", "kubectl"} and any(w.text in {"login", "registry"} for w in cmd.words[1:3])
     skip_next = False
     pending: str | None = None  # what to show instead of the next word
@@ -811,6 +813,9 @@ def _redact(cmd: shell.Command) -> str:
         if skip_next or pending is not None:
             out.append(show(pending if pending is not None else "...", 120))
             skip_next, pending = False, None
+            continue
+        if i in http_masks:
+            out.append(show(http_masks[i], 120))
             continue
         if name in _CREDENTIAL_FLAGS or (login and name == "-p"):
             if eq:
@@ -898,6 +903,8 @@ def plan(
             _cloud_cluster(cmd, tool, args, out)
         elif tool in shell.KUBE_TOOLS:
             _kube_command(cmd, line, tool, args, out, tree, base, stdin, inline_files, written, platform, version)
+        elif tool.lower() in _HTTP_CLIENTS:
+            _http_client(cmd, tool.lower(), line, out)
         why = _writes(cmd, "")
         if why:
             written.append(why)
@@ -999,6 +1006,378 @@ def _entry(out: _Read, cmd: shell.Command, tool: str, cls: str) -> str:
         entry["via"] = [show(v, 60) for v in cmd.via]
     out.commands.append(entry)
     return "«" + shown.replace("«", "‹").replace("»", "›") + "»"
+
+
+# -- HTTP clients that talk to the API server directly (G561) ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _HttpSpec:
+    """How one HTTP client spells its options: the short letters and long names that take a value."""
+
+    short: frozenset[str]
+    long: frozenset[str]
+
+
+#: curl options that take a value (curl --help all, 8.x), so a value is never read as a URL or a flag.
+_CURL = _HttpSpec(
+    frozenset("XHdouAebcFTwxmKCrYyzEDUQPt"),
+    frozenset(
+        {"--request", "--header", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode",
+         "--json", "--form", "--form-string", "--upload-file", "--output", "--user", "--user-agent", "--referer",
+         "--cookie", "--cookie-jar", "--write-out", "--proxy", "--max-time", "--config", "--continue-at",
+         "--range", "--speed-limit", "--speed-time", "--time-cond", "--cert", "--key", "--cacert", "--capath",
+         "--cert-type", "--key-type", "--pass", "--proxy-user", "--quote", "--telnet-option", "--dump-header",
+         "--url", "--oauth2-bearer", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time",
+         "--resolve", "--connect-to", "--interface", "--local-port", "--max-filesize", "--max-redirs",
+         "--limit-rate", "--trace", "--trace-ascii", "--stderr", "--unix-socket", "--abstract-unix-socket",
+         "--output-dir", "--proxy-header", "--preproxy", "--noproxy", "--socks4", "--socks4a", "--socks5",
+         "--socks5-hostname", "--crlfile", "--pinnedpubkey", "--ciphers", "--tls13-ciphers", "--curves",
+         "--aws-sigv4", "--variable", "--expand-url", "--url-query", "--dns-servers", "--doh-url", "--hostpubmd5",
+         "--hostpubsha256", "--pubkey", "--login-options", "--sasl-authzid", "--proto", "--proto-redir",
+         "--proto-default", "--request-target", "--service-name", "--engine", "--egd-file", "--random-file",
+         "--etag-save", "--etag-compare", "--hsts", "--alt-svc", "--happy-eyeballs-timeout-ms", "--parallel-max",
+         "--keepalive-time", "--expect100-timeout", "--mail-from", "--mail-rcpt", "--mail-auth", "--ftp-port",
+         "--ftp-method", "--ftp-account", "--ftp-alternative-to-user", "--krb", "--delegation", "--netrc-file",
+         "--proxy-cacert", "--proxy-capath", "--proxy-cert", "--proxy-cert-type", "--proxy-key", "--proxy-key-type",
+         "--proxy-pass", "--proxy-ciphers", "--proxy-crlfile", "--proxy-pinnedpubkey", "--proxy-service-name",
+         "--proxy-tls13-ciphers", "--proxy-tlsauthtype", "--proxy-tlspassword", "--proxy-tlsuser", "--tlsauthtype",
+         "--tlspassword", "--tlsuser", "--tftp-blksize", "--create-file-mode", "--ip-tos",
+         "--vlan-priority", "--rate", "--ech", "--ssl-sessions", "--sigalgs"}
+    ),
+)  # fmt: skip
+#: GNU Wget 1.x and Wget2 options that take a value.
+_WGET = _HttpSpec(
+    frozenset("oaeOiBtTwQPUlARDIXY"),
+    frozenset(
+        {"--output-file", "--append-output", "--execute", "--output-document", "--input-file", "--base", "--tries",
+         "--timeout", "--wait", "--waitretry", "--quota", "--directory-prefix", "--user-agent", "--level",
+         "--accept", "--reject", "--domains", "--exclude-domains", "--include-directories", "--exclude-directories",
+         "--header", "--user", "--password", "--http-user", "--http-password", "--proxy-user", "--proxy-password",
+         "--method", "--body-data", "--body-file", "--post-data", "--post-file", "--load-cookies", "--save-cookies",
+         "--ca-certificate", "--ca-directory", "--certificate", "--certificate-type", "--private-key",
+         "--private-key-type", "--referer", "--bind-address", "--limit-rate", "--dns-timeout", "--connect-timeout",
+         "--read-timeout", "--config", "--local-encoding", "--remote-encoding", "--restrict-file-names",
+         "--secure-protocol", "--default-page", "--max-redirect", "--progress", "--ftp-user", "--ftp-password",
+         "--accept-regex", "--reject-regex", "--regex-type", "--crl-file", "--pinnedpubkey", "--random-file",
+         "--egd-file", "--hsts-file", "--warc-file", "--warc-header", "--warc-max-size", "--warc-cdx",
+         "--warc-dedup", "--warc-tempdir", "--rejected-log", "--use-askpass"}
+    ),
+)  # fmt: skip
+#: HTTPie (`http`, `https`) and xh (`xh`, `xhs`) options that take a value.
+_HTTPIE = _HttpSpec(
+    frozenset("aAopPs"),
+    frozenset(
+        {"--auth", "--auth-type", "--bearer", "--output", "--print", "--history-print", "--style", "--pretty",
+         "--session", "--session-read-only", "--verify", "--cert", "--cert-key", "--cert-key-pass", "--proxy",
+         "--max-redirects", "--timeout", "--default-scheme", "--format-options", "--response-charset",
+         "--response-mime", "--boundary", "--ssl", "--ciphers", "--raw", "--resolve", "--interface", "--unix-socket",
+         "--http-version", "--max-headers"}
+    ),
+)  # fmt: skip
+_HTTP_CLIENTS = {"curl": _CURL, "wget": _WGET, "wget2": _WGET, "http": _HTTPIE, "https": _HTTPIE, "xh": _HTTPIE,
+                 "xhs": _HTTPIE}  # fmt: skip
+#: The API server's in-cluster Service name, in every form a pod's resolver completes.
+_API_HOSTS = frozenset({"kubernetes", "kubernetes.default", "kubernetes.default.svc"})
+#: A path only the API server serves: a namespace, an object in one, a cluster-scoped core resource, or a resource
+#: under an API group (a dotted group, or one of the built-in groups without a dot). Searched anywhere in the path,
+#: because a proxy in front of the API server (Rancher's `/k8s/clusters/ID/`) forwards the same path under a prefix.
+_K8S_PATH = re.compile(
+    r"(?:^|/)(?:api/v1/(?:namespaces|nodes|persistentvolumes|componentstatuses|pods|services|secrets|configmaps"
+    r"|serviceaccounts|endpoints|events|persistentvolumeclaims|replicationcontrollers|resourcequotas|limitranges"
+    r"|podtemplates|bindings)"
+    r"|apis/(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|apps|batch|autoscaling|policy)/v[0-9]+(?:(?:alpha|beta)[0-9]+)?"
+    r"/[a-z][a-z0-9.-]*)"
+    r"(?:[/?#]|\Z)",
+)
+#: Through `kubectl proxy` on this machine, the API server's own prefixes.
+_PROXY_PATH = re.compile(r"/(?:api|apis)(?:/.*)?\Z", re.DOTALL)
+#: Subresources that run code or open a connection in the cluster: `kubectl exec`, `attach`, `port-forward` and
+#: the API server's proxy to a pod, Service or node. `exec` is a GET with an upgrade, so the method does not decide.
+_K8S_RUNS = re.compile(
+    r"/(?:pods/[^/?#]+/(?:exec|attach|portforward|proxy)|(?:services|nodes)/[^/?#]+/proxy)(?:[/?#]|\Z)"
+)
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_EXPANSION = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-]")
+_BARE_EXPANSION = re.compile(r"(?:\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-])\Z")
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_METHOD_WORD = re.compile(r"[A-Za-z]+\Z")
+#: A header that carries a credential, by name; its value is never shown.
+_SECRET_HEADER = re.compile(
+    r"\s*(authorization|proxy-authorization|cookie|[\w-]*(?:token|api-?key|secret|auth)[\w-]*)\s*:", re.IGNORECASE
+)
+#: Options whose whole value is a credential (`user:password`, a bearer token, a cookie).
+_SECRET_OPTIONS = frozenset(
+    {"-u", "--user", "-U", "--proxy-user", "--oauth2-bearer", "-b", "--cookie", "--pass", "--proxy-pass",
+     "--password", "--http-password", "--proxy-password", "--ftp-password", "--tlspassword", "--proxy-tlspassword",
+     "-a", "--auth", "--bearer", "--cert-key-pass"}
+)  # fmt: skip
+_HEADER_OPTIONS = frozenset({"-H", "--header", "--proxy-header"})
+
+
+@dataclass(frozen=True)
+class _Opt:
+    name: str  # `-X`, `--request`; a positional word is ""
+    value: shell.Word | None
+    at: int  # the index in cmd.words of the word that names the option (or is the positional)
+    value_at: int  # the index of the value's word; equal to `at` when the value is attached to it
+    prefix: str = ""  # the text of the word before an attached value (`-sX`, `--request=`)
+
+
+def _http_options(cmd: shell.Command, spec: _HttpSpec, wget: bool = False) -> list[_Opt]:
+    """Each option and positional word of an HTTP client, in order, with the value of each option that takes one:
+    `-X V`, `-XV`, `-sXV` (a cluster of short options ends at the first that takes a value), `--request V`,
+    `--request=V`. After `--` every word is positional."""
+    words = cmd.words
+    out: list[_Opt] = []
+    i, ended = 1, False
+    while i < len(words):
+        w = words[i]
+        t = w.text
+        if ended or not t.startswith("-") or t == "-":
+            out.append(_Opt("", w, i, i))
+            i += 1
+            continue
+        if t == "--":
+            ended = True
+            i += 1
+            continue
+        if t.startswith("--"):
+            name, eq, value = t.partition("=")
+            if eq:
+                out.append(_Opt(name, shell.Word(value, w.dynamic, value), i, i, name + "="))
+                i += 1
+            elif name in spec.long:
+                nxt = words[i + 1] if i + 1 < len(words) else None
+                out.append(_Opt(name, nxt, i, i + 1))
+                i += 2
+            else:
+                out.append(_Opt(name, None, i, i))
+                i += 1
+            continue
+        # wget's own two-letter short options (`-nv`, `-nc`, `-nd`, `-nH`, `-np`) take no value
+        if wget and len(t) == 3 and t[1] == "n":
+            out.append(_Opt(t, None, i, i))
+            i += 1
+            continue
+        j, consumed = 1, False
+        while j < len(t):
+            letter = t[j]
+            if letter in spec.short:
+                rest = t[j + 1 :]
+                if rest:
+                    out.append(_Opt("-" + letter, shell.Word(rest, w.dynamic, rest), i, i, t[: j + 1]))
+                    i += 1
+                else:
+                    nxt = words[i + 1] if i + 1 < len(words) else None
+                    out.append(_Opt("-" + letter, nxt, i, i + 1))
+                    i += 2
+                consumed = True
+                break
+            out.append(_Opt("-" + letter, None, i, i))
+            j += 1
+        if not consumed:
+            i += 1
+    return out
+
+
+def _url_text(word: shell.Word, values: dict[str, shell.Word]) -> str | None:
+    """A URL word as text verify can read: a variable assigned a literal on the line is put in, the in-cluster
+    API server's own variables are the API server, and any other expansion is a host nothing matches. None when the
+    word is one expansion and nothing else, so it may be options as well as a URL."""
+    text = word.text
+    if not word.dynamic:
+        return text
+
+    def known(m: re.Match[str]) -> str:
+        name = m.group(1) or m.group(2)
+        if name == "KUBERNETES_SERVICE_HOST":
+            return "kubernetes.default.svc"
+        if name in {"KUBERNETES_SERVICE_PORT", "KUBERNETES_SERVICE_PORT_HTTPS"}:
+            return "443"
+        v = values.get(name)
+        return v.text if v is not None and not v.dynamic and "$" not in v.text else m.group(0)
+
+    text = _VAR.sub(known, text)
+    if _BARE_EXPANSION.match(text):
+        return None
+    return _EXPANSION.sub("unread.invalid", text)
+
+
+def _api_target(url: str) -> tuple[bool, bool]:
+    """(whether the URL is the Kubernetes API server, whether it names a subresource that runs code)."""
+    if url.startswith(":") and not url.startswith("://"):
+        url = "http://localhost" + url  # HTTPie's and xh's `:8001/api` and `:/api`
+    elif "://" not in url:
+        if not url or url.startswith(("/", "@", ".", "-")):
+            return False, False  # a path with no host is a file, not a request
+        url = "http://" + url  # curl and wget take `host/path` without a scheme
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return False, False
+    path = parts.path or "/"
+    api = (
+        host in _API_HOSTS
+        or host.startswith("kubernetes.default.svc.")
+        or port == 6443
+        or bool(_K8S_PATH.search(path))
+        or (bool(_LOOPBACK.match(host)) and bool(_PROXY_PATH.match(path)))
+    )
+    return api, api and bool(_K8S_RUNS.search(path))
+
+
+def _http_masks(cmd: shell.Command) -> dict[int, str]:
+    """For an HTTP client, what to show instead of each word that holds a credential: the value of `-u`, `--user`,
+    `--oauth2-bearer`, `--cookie`, `--password`, `--auth`, `--bearer` and their kin, a credential header's value
+    (`-H 'Authorization: ...'`, `--header=Cookie: ...`, HTTPie's `Authorization:...` item), attached or not."""
+    spec = _HTTP_CLIENTS.get(cmd.tool.lower())
+    if spec is None:
+        return {}
+    masks: dict[int, str] = {}
+    for o in _http_options(cmd, spec, wget=spec is _WGET):
+        v = o.value
+        if not o.name:
+            m = _SECRET_HEADER.match(v.text) if spec is _HTTPIE and v is not None else None
+            if m is not None:
+                masks[o.at] = m.group(1) + ":..."
+            continue
+        if v is None:
+            continue
+        if o.name in _SECRET_OPTIONS:
+            shown = "..."
+        elif o.name in _HEADER_OPTIONS:
+            m = _SECRET_HEADER.match(v.text)
+            if m is None:
+                continue
+            shown = m.group(1) + ": ..."
+        else:
+            continue
+        if o.value_at == o.at:
+            masks[o.at] = o.prefix + shown
+        else:
+            masks[o.value_at] = shown
+    return masks
+
+
+def _httpie_data(item: str) -> bool:
+    """An HTTPie/xh request item that sends a body: `k=v`, `k:=json`, `k@file`, `k=@file`, `k:=@file`. A header
+    `K:v` and a query `k==v` do not."""
+    m = re.search(r":=@|:=|==|=@|=|@|:", item)
+    return m is not None and m.group(0) not in {":", "=="}
+
+
+def _http_client(cmd: shell.Command, tool: str, line: shell.Line, out: _Read) -> None:
+    """curl, wget, HTTPie and xh: a request to the Kubernetes API server is a cluster change verify does not see,
+    unless it only reads. A request to any other host is not judged here (G561)."""
+    spec = _HTTP_CLIENTS[tool]
+    opts = _http_options(cmd, spec, wget=spec is _WGET)
+    httpie = spec is _HTTPIE
+    urls: list[str] = []
+    opaque: list[str] = []  # why the method cannot be read
+    method: shell.Word | None = None
+    data = head = get = upload = offline = False
+    positional: list[shell.Word] = []
+    for o in opts:
+        n, v = o.name, o.value
+        if not n:
+            positional.append(v)  # type: ignore[arg-type]
+            continue
+        if (tool == "curl" and n in {"-X", "--request"}) or (tool.startswith("wget") and n == "--method"):
+            method = v
+        elif tool == "curl" and n == "--url" and v is not None:
+            positional.append(v)
+        elif tool == "curl" and n in {"-d", "--data", "--data-ascii", "--data-binary", "--data-raw",
+                                      "--data-urlencode", "--json", "-F", "--form", "--form-string"}:  # fmt: skip
+            data = True
+        elif tool == "curl" and n in {"-T", "--upload-file"}:
+            upload = True
+        elif tool == "curl" and n in {"-G", "--get"}:
+            get = True
+        elif tool == "curl" and n in {"-I", "--head"}:
+            head = True
+        elif tool == "curl" and n in {"-K", "--config"}:
+            opaque.append("it reads more options from a file")
+        elif tool == "curl" and n in {"-:", "--next"}:
+            opaque.append("--next starts another request with other options")
+        elif not httpie and tool != "curl" and n in {"--post-data", "--post-file"}:
+            data = True
+        elif not httpie and tool != "curl" and n in {"--spider"}:
+            head = True
+        elif not httpie and tool != "curl" and n in {"-e", "--execute", "--config"}:
+            opaque.append("it runs wgetrc commands, which can set the method and the body")
+        elif httpie and n in {"--raw"}:
+            data = True
+        elif httpie and n == "--offline":
+            offline = True
+    if offline:
+        return
+    if httpie:
+        if len(positional) >= 2 and (
+            _METHOD_WORD.match(positional[0].text) or _BARE_EXPANSION.match(positional[0].text)
+        ):
+            method, positional = positional[0], positional[1:]
+        if positional:
+            first = _url_text(positional[0], line.values)
+            if first is not None:
+                urls.append(first)
+            items = positional[1:]
+            if any(i.dynamic and _BARE_EXPANSION.match(i.text) for i in items) and method is None:
+                opaque.append("a request item is a variable, which may send a body")
+            data = data or any(_httpie_data(i.text) for i in items)
+            if cmd.source is not None or cmd.stdin is not None:
+                data = data or not any(o.name in {"-I", "--ignore-stdin"} for o in opts)
+    else:
+        for p in positional:
+            u = _url_text(p, line.values)
+            if u is None:
+                opaque.append(f"{frame(p.raw or p.text, 40)} is a variable, which may hold options")
+            else:
+                urls.append(u)
+    targets = [_api_target(u) for u in urls]
+    if not any(api for api, _ in targets):
+        return
+    runs = any(r for _, r in targets)
+    if method is not None and method.dynamic:
+        opaque.append(f"the method is {frame(method.raw or method.text, 40)}, which is set at run time")
+    if method is not None and not method.dynamic:
+        verb = method.text.upper()
+    elif head:
+        verb = "HEAD"
+    elif upload:
+        verb = "PUT"
+    elif data and not get:
+        verb = "POST"
+    else:
+        verb = "GET"
+    if runs:
+        shown = _entry(out, cmd, tool, "runs-code")
+        out.undetermined.append(f"{shown}: {_EXEC_REASON} through the Kubernetes API server")
+        return
+    if opaque:
+        shown = _entry(out, cmd, tool, "changes-state")
+        out.undetermined.append(
+            f"{shown}: sends a request to the Kubernetes API server whose method verify cannot read "
+            f"({opaque[0]}), so what it changes is not known"
+        )
+        return
+    if verb in _READ_METHODS:
+        _entry(out, cmd, tool, "read-only")
+        return
+    shown = _entry(out, cmd, tool, "destructive" if verb == "DELETE" else "changes-state")
+    if verb in _WRITE_METHODS:
+        out.undetermined.append(
+            f"{shown}: {verb} to the Kubernetes API server changes cluster state; verify reads no cluster, so what "
+            "that changes is not known"
+        )
+    else:
+        out.undetermined.append(
+            f"{shown}: sends {frame(verb, 20)} to the Kubernetes API server, a method verify does not model, so "
+            "what it changes is not known"
+        )
 
 
 _READ_VERBS = frozenset({"list", "ls", "get", "describe", "status", "show", "version", "info"})
