@@ -114,6 +114,23 @@ def test_not_determined_asks_the_user_with_the_reason(ws: Path) -> None:
         assert "not determined" in reason and "cannot be turned off from a command" in reason, cmd
 
 
+def test_a_request_that_deletes_through_the_api_server_asks_and_a_read_passes(ws: Path) -> None:
+    """G561: `curl -X DELETE` to the API server passed the hook silently, as an allow."""
+    api = "https://kubernetes.default.svc/api/v1/namespaces/prod"
+    for cmd in (
+        f"curl -X DELETE {api}",
+        f"curl -sk -H 'Authorization: Bearer sekrit' -XDELETE {api} | jq .",
+        f"wget --method=DELETE {api}",
+        f"http DELETE {api}",
+    ):
+        code, out, err = _hook(_input(cmd, ws), {})
+        assert code == 0 and err == "", cmd
+        reason = _asked(out)
+        assert "Kubernetes API server" in reason and "sekrit" not in reason, cmd
+    assert _hook(_input(f"curl -s {api}", ws), {}) == (0, "", "")
+    assert _hook(_input("curl -X DELETE https://example.com/x", ws), {}) == (0, "", "")
+
+
 def test_a_deny_still_blocks_with_exit_2(ws: Path) -> None:
     code, out, err = _hook(_input("kubectl apply -f k8s/bad.yaml -f https://example.com/x.yaml", ws), {})
     assert code == 2 and out == "" and "KN-S013" in err and "not determined" in err
