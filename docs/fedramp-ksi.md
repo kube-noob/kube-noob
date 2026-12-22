@@ -25,7 +25,7 @@ One line each on what the evidence shows and, more importantly, what it does not
 - **Shows:** whether a workload could be redeployed to a known state at all -- a mutable image reference (KN-S012), a pull secret that exists only in another namespace (KN-C013), a replica count fighting an HPA (KN-C014), a resource claim no object in the bundle defines (KN-C015), a request above its limit (KN-C006).
 - **Does not show:** how changes reach the cluster, which is what the indicator is about. This is the widest row in the table because it cites `cm-6` (Configuration Settings) and a third of kube-noob's rules are evidence about `cm-6`, so the count here is a weak signal and the named findings are the useful part.
 - kube-noob controls: CM-2, CM-6, CM-7
-- Rules that are evidence (56), of which the sentences above name 5: `KN-C006`, `KN-C013`, `KN-C014`, `KN-C015`, `KN-C017`, `KN-N005`, `KN-N009`, `KN-N010`, `KN-N011`, `KN-S001`, `KN-S002`, `KN-S003` and 44 more
+- Rules that are evidence (60), of which the sentences above name 5: `KN-C006`, `KN-C013`, `KN-C014`, `KN-C015`, `KN-C017`, `KN-N005`, `KN-N009`, `KN-N010`, `KN-N011`, `KN-S001`, `KN-S002`, `KN-S003` and 48 more
 
 | Rule named above | Its own title, so the sentence can be checked against it |
 |---|---|
@@ -104,7 +104,7 @@ One line each on what the evidence shows and, more importantly, what it does not
 - **Shows:** the privileges a workload asks the cluster for and the ones RBAC hands out: privileged containers (KN-S001), escalation left on (KN-S002), running as root (KN-S003), capabilities added or not dropped (KN-S005, KN-S006), host namespaces and hostPath (KN-S009, KN-S010), a service-account token mounted where nothing uses it (KN-S014), wildcard grants (KN-S015), bindings to cluster-admin (KN-S016), escalation paths through RBAC (KN-S017), a role granted to everyone (KN-S028), and a namespace enforcing no pod security level (KN-S032).
 - **Does not show:** anything about people. No identity provider, no MFA, no joiner-mover-leaver process, and no evidence that the privileges that are declared were ever reviewed by anyone.
 - kube-noob controls: AC-14, AC-3, AC-4, AC-6, SC-39, SC-4
-- Rules that are evidence (33), of which the sentences above name 13: `KN-N001`, `KN-N004`, `KN-N006`, `KN-N007`, `KN-N008`, `KN-N012`, `KN-N014`, `KN-S001`, `KN-S002`, `KN-S003`, `KN-S004`, `KN-S005` and 21 more
+- Rules that are evidence (37), of which the sentences above name 13: `KN-N001`, `KN-N004`, `KN-N006`, `KN-N007`, `KN-N008`, `KN-N012`, `KN-N014`, `KN-S001`, `KN-S002`, `KN-S003`, `KN-S004`, `KN-S005` and 25 more
 
 | Rule named above | Its own title, so the sentence can be checked against it |
 |---|---|
@@ -127,7 +127,7 @@ One line each on what the evidence shows and, more importantly, what it does not
 - **Shows:** standing authorisation written into manifests: wildcard verbs and resources (KN-S015), a binding to cluster-admin (KN-S016), roles permitting escalate, bind or impersonate (KN-S017), a role granted to every authenticated user (KN-S028), and a permissive SecurityContextConstraints (KN-S019).
 - **Does not show:** whether access is time-bound, which is the whole substance of just-in-time. A manifest records a grant, not when it was requested, who approved it, or when it expires.
 - kube-noob controls: AC-3, AC-4, AC-5, AC-6, AC-6(10), AC-6(5), CM-7, SC-39
-- Rules that are evidence (41), of which the sentences above name 5: `KN-N001`, `KN-N004`, `KN-N005`, `KN-N006`, `KN-N007`, `KN-N008`, `KN-N009`, `KN-N010`, `KN-N011`, `KN-N012`, `KN-N014`, `KN-S001` and 29 more
+- Rules that are evidence (45), of which the sentences above name 5: `KN-N001`, `KN-N004`, `KN-N005`, `KN-N006`, `KN-N007`, `KN-N008`, `KN-N009`, `KN-N010`, `KN-N011`, `KN-N012`, `KN-N014`, `KN-S001` and 33 more
 
 | Rule named above | Its own title, so the sentence can be checked against it |
 |---|---|

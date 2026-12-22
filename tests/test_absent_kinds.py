@@ -943,12 +943,14 @@ def _kinds_asked(tree: Any, names: Iterable[str]) -> dict[str, set[str]]:
     import ast
 
     from kube_noob.audit import cprules as cprules_module
+    from kube_noob.audit import pssrules as pssrules_module
     from kube_noob.audit import rules as rules_module
 
-    # Both modules that hold rule bodies: KN-S037..KN-S041 live in `cprules.py` so the generated plugin copy of
-    # `rules.py` stays under the directory's 256 KiB per-file limit, and a walk that read only `rules.py` would
-    # quietly stop checking five rules -- a gate that passes because it looked at less.
-    namespace = {**vars(rules_module), **vars(cprules_module)}
+    # Every module that holds rule bodies: KN-S037..KN-S041 live in `cprules.py` and KN-S042..KN-S045 in
+    # `pssrules.py` so the generated plugin copy of `rules.py` stays under the directory's 256 KiB per-file limit,
+    # and a walk that read only `rules.py` would quietly stop checking them -- a gate that passes because it looked
+    # at less.
+    namespace = {**vars(rules_module), **vars(cprules_module), **vars(pssrules_module)}
     funcs: dict[str, ast.FunctionDef] = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
 
     def constant(expr: ast.expr) -> Any:
@@ -1045,7 +1047,7 @@ def _by_kind_calls_per_rule() -> dict[str, set[str]]:
     # Every module that holds a `@rule` body, not just `rules.py` (see `_kinds_asked`).
     audit = ROOT / "src" / "kube_noob" / "audit"
     body: list[ast.stmt] = []
-    for name in ("rules.py", "cprules.py"):
+    for name in ("rules.py", "cprules.py", "pssrules.py"):
         body += ast.parse((audit / name).read_text(encoding="utf-8")).body
     tree = ast.Module(body=body, type_ignores=[])
     checks: dict[str, str] = {}

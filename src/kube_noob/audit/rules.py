@@ -3112,8 +3112,11 @@ _SYSCTL_META = ("+", "=")
 def _s022(ctx: AuditContext, r: Rule) -> Iterator[Finding]:
     for d, pt in ctx.workloads():
         sysctls = get_path(pt.spec, ("securityContext", "sysctls"))
+        if sysctls is not None and not isinstance(sysctls, list):
+            ctx.cannot_decide(r.rule_id, "sysctls is not a list", d.ref())
         for i, s in enumerate(sysctls if isinstance(sysctls, list) else []):
             if not isinstance(s, dict):
+                ctx.cannot_decide(r.rule_id, "a sysctls entry is not a mapping", d.ref())
                 continue
             name, value = str(s.get("name", "")), str(s.get("value", ""))
             if any(ch in name or ch in value for ch in _SYSCTL_META):
@@ -5224,13 +5227,15 @@ def run_rules(ctx: AuditContext, stages: set[Stage] | None = None, evaluated: li
     return findings
 
 
-# Registers KN-S037..KN-S041, which live in their own module so the generated plugin copy of this one stays
-# under the directory's 256 KiB per-file limit. Last line of the module on purpose: these rules import the
-# decorator and the helpers above, so the import resolves only once this module is fully built. Importing it
-# here, rather than leaving it to a caller, keeps `RULES` the same whatever path reached this module.
+# Registers KN-S037..KN-S041 (`pssrules` below does KN-S042..KN-S045, G599), which live in their own module so
+# the generated plugin copy of this one stays under the directory's 256 KiB per-file limit. Last lines of the module
+# on purpose: these rules import the decorator and the helpers above, so the import resolves only once this module
+# is fully built. Importing it here, rather than leaving it to a caller, keeps `RULES` the same whatever path
+# reached this module.
 from kube_noob.audit import cprules as _cprules  # noqa: E402,F401  (registration import; see cprules.py)
 
 # The one declaration of each rule's evidence dependency and the one check of it (G369), in their own module so
 # the generated plugin copy of this one stays under the directory's 256 KiB per-file limit. Last lines, with
 # `cprules` and for the same reason: this module is what `evidence` reads, and it is fully built by this line.
 from kube_noob.audit import evidence as _evidence  # noqa: E402  (circular by construction; see evidence.py)
+from kube_noob.audit import pssrules as _pssrules  # noqa: E402,F401  (registration import, as cprules)

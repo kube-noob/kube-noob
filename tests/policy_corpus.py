@@ -659,6 +659,58 @@ def apiservice(rng: random.Random, i: int) -> dict[str, Any]:
     }
 
 
+# Pod Security baseline fields (KN-S042..KN-S045, G599), every value of a shape the API accepts, on both sides of
+# the baseline list. A shape the API refuses never reaches an admission policy, so it is not here.
+PSS_SELINUX = (
+    {"type": "container_t"},
+    {"type": "container_engine_t"},
+    {"type": "spc_t"},
+    {"type": ""},
+    {"level": "s0:c1,c2"},
+    {"user": "system_u"},
+    {"role": ""},
+    {"role": "sysadm_r"},
+)
+PSS_APPARMOR = ({"type": "RuntimeDefault"}, {"type": "Localhost", "localhostProfile": "p"}, {"type": "Unconfined"})
+PSS_ANNOTATION = ("runtime/default", "localhost/p", "", "unconfined")
+PSS_HOST_PROCESS = ({"hostProcess": False}, {"hostProcess": True}, {"runAsUserName": "x"})
+PSS_SYSCTLS = (
+    [{"name": "net.ipv4.tcp_keepalive_time", "value": "1"}],
+    [{"name": "kernel.msgmax", "value": "1"}],
+    [{"name": "net.ipv4.ping_group_range", "value": "0 1"}, {"name": "vm.swappiness", "value": "1"}],
+)
+
+
+def pss_workload(rng: random.Random, i: int, kinds: tuple[str, ...] = KINDS) -> dict[str, Any]:
+    """A workload with the Pod Security baseline fields set, at pod level, container level and in the annotation."""
+    w = workload(rng, i, kinds)
+    if w["kind"] == "Pod":
+        meta, spec = w["metadata"], w["spec"]
+    else:
+        template = w["spec"]["jobTemplate"]["spec"]["template"] if w["kind"] == "CronJob" else w["spec"]["template"]
+        meta, spec = template.setdefault("metadata", {}), template["spec"]
+    targets = [spec.setdefault("securityContext", {})] if rng.random() < 0.6 else []
+    for c in spec["containers"]:
+        if rng.random() < 0.5:
+            targets.append(c.setdefault("securityContext", {}))
+    for sc in targets:
+        for key, values in (
+            ("seLinuxOptions", PSS_SELINUX),
+            ("appArmorProfile", PSS_APPARMOR),
+            ("windowsOptions", PSS_HOST_PROCESS),
+        ):
+            if rng.random() < 0.3:
+                sc[key] = copy.deepcopy(rng.choice(values))
+    if targets and targets[0] is spec.get("securityContext") and rng.random() < 0.3:
+        targets[0]["sysctls"] = copy.deepcopy(rng.choice(PSS_SYSCTLS))
+    if rng.random() < 0.3:
+        name = rng.choice([c["name"] for c in spec["containers"]] + ["other"])
+        meta.setdefault("annotations", {})[f"container.apparmor.security.beta.kubernetes.io/{name}"] = rng.choice(
+            PSS_ANNOTATION
+        )
+    return w
+
+
 def corpus(seed: int, n: int, openshift: bool) -> list[dict[str, Any]]:
     rng = random.Random(seed)
     makers = [rbac, binding, service, ingress, netpol, storage_class, pdb, configmap, secret, persistent_volume]
@@ -675,4 +727,6 @@ def corpus(seed: int, n: int, openshift: bool) -> list[dict[str, Any]]:
     # same one it always was and no existing rule's cross-check moved.
     extra = random.Random(seed + 37)
     out.extend(apiservice(extra, n + i) for i in range(max(n // 20, 8)))
+    pss_rng = random.Random(seed + 599)
+    out.extend(pss_workload(pss_rng, 2 * n + i, kinds) for i in range(max(n // 6, 24)))
     return out

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A Pod that ran `spc_t`, unconfined AppArmor or an unsafe sysctl passed the gate (G599).** `gate --fail-on low` exited 0, `audit` had no finding and `verify` allowed a Pod with `seLinuxOptions.type: spc_t`, `appArmorProfile: Unconfined` and the sysctl `kernel.msgmax`, while `posture contain` on the same file reported three paths out of the pod: no audit rule or generated admission policy read SELinux, AppArmor or `windowsOptions.hostProcess`, and KN-S022 read sysctls only for '+' and '=' and skipped a list or entry it could not read as clean. The Pod Security baseline checks are now KN-S042 (SELinux), KN-S043 (AppArmor), KN-S044 (HostProcess, critical) and KN-S045 (sysctls outside the safe set), in the audit and in `policy generate`; a value the rules cannot read is undetermined, and the audit and `posture contain` judge these fields with one function, so a path out the second reports is always a finding or undetermined in the first.
 - **`doctor` names Ed25519 among the primitives it calls (G591).** The algorithm line and the SC-13 row omitted the signature code that already shipped. They now say an Ed25519 file signature, public key only. No other algorithm was added.
  Loading a BPF program now decides RC-1, including `loadall` and
   inside `sh -c`. `bpftool prog show`, `bpftool map dump` and `bpftool --help` stay notes. `kube-noob drill` stages

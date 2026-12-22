@@ -179,11 +179,16 @@ TEMPLATES: dict[str, Template] = {
                 "KN-S022",
                 "KN-S023",
                 "KN-S025",
+                "KN-S042",
+                "KN-S043",
+                "KN-S044",
+                "KN-S045",
             ),
             ("T1611", "T1068"),
             "no privileged mode, host namespaces or hostPath; drop capabilities; allowPrivilegeEscalation: false; no "
             "gitRepo volume, no '+' or '=' in a sysctl, no workingDir under /proc, no shell characters in a subPath "
-            "(published runtime breakouts)",
+            "(published runtime breakouts); no custom SELinux type, unconfined AppArmor, HostProcess or unsafe sysctl "
+            "(Pod Security baseline)",
         ),
         Template(
             "TM-E04",
