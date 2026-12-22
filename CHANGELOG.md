@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-22
+
 - **Explaining a long one-line Kyverno denial cost seconds of CPU (G600).** The reader that scans `policy: rule: 'message'` tokens tried a name at every character, and inside a long run of name characters each try backtracked up to 252 places: 650 runs of 300 letters took 1.2 s locally and 3.1 s on a CI runner, against the 3 s the hostile-input test allows. A name now starts only after a character a name cannot hold, and the same input takes 0.2 s.
 
 - **The directory plugin's icon is where the directory reads it.** The Claude directory's check of the 0.15.0 submission of `plugin/kube-noob-skills` warned "Icon isn't at .claude-plugin/icon.png": the icon sat at the plugin root, where an older manifest reference put every file but `plugin.json`. It now sits beside `plugin.json`, as `plugin/kube-noob` already has it, and `icon` names that path.
