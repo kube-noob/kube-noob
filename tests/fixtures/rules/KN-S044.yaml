@@ -43,6 +43,7 @@ bad: |
       metadata:
         labels: {app: web}
       spec:
+        hostNetwork: true
         securityContext:
           windowsOptions: {hostProcess: true}
         containers:
