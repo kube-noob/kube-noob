@@ -26,10 +26,10 @@ server and ships Python, a lockfile and other types outside the allowed list (AG
 
 | File | Bytes | Type |
 |---|---:|---|
-| `.claude-plugin/plugin.json` | 1,240 | JSON |
+| `.claude-plugin/icon.png` | 13,676 | image (PNG) |
+| `.claude-plugin/plugin.json` | 1,255 | JSON |
 | `LICENSE` | 11,357 | licence text |
 | `README.md` | 4,060 | Markdown |
-| `icon.png` | 13,676 | image (PNG) |
 | `skills/helm-charts/SKILL.md` | 11,978 | Markdown |
 | `skills/kube-debugging/SKILL.md` | 15,376 | Markdown |
 | `skills/kube-master-controller/SKILL.md` | 14,473 | Markdown |

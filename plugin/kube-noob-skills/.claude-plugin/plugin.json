@@ -23,5 +23,5 @@
     "sre",
     "security"
   ],
-  "icon": "./icon.png"
+  "icon": "./.claude-plugin/icon.png"
 }

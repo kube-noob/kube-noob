@@ -136,8 +136,9 @@ def test_every_text_file_is_utf_8_with_no_nul_byte() -> None:
 
 
 def test_the_icon_is_a_png_and_not_an_archive() -> None:
-    icon = PUBLISHED / "icon.png"
-    assert icon.is_file(), "the manifest names ./icon.png"
+    manifest = json.loads((PUBLISHED / ".claude-plugin" / "plugin.json").read_text())
+    icon = PUBLISHED / manifest["icon"]
+    assert icon.is_file(), f"the manifest names {manifest['icon']}"
     raw = icon.read_bytes()
     assert raw[:8] == b"\x89PNG\r\n\x1a\n", "icon.png must be a real PNG"
     # The directory refuses an image that looks like it holds a zip archive. A PNG never needs these signatures.

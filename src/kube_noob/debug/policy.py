@@ -224,7 +224,10 @@ _KYV_EVENT = re.compile(
     r"policy (?P<policy>" + _NAME + r")/(?P<rule>" + _NAME + r") (?:fail|failed|error)(?:ed)?:? (?P<msg>[^\n]+)"
 )
 _KYV_PATH = re.compile(r"failed at path (?P<path>/[^\s']*)")
-_KYV_TOKEN = re.compile(r"(?P<name>" + _NAME + r"):\s+(?=(?P<next>'|" + _NAME + r":))")
+# A name starts where a name cannot continue. Without the lookbehind every character of a long run of name
+# characters was a fresh start whose bounded quantifier backtracked up to 252 places before the missing `:` failed it,
+# so 650 runs of 300 letters took 1.2 to 3 s of CPU.
+_KYV_TOKEN = re.compile(r"(?<![-a-z0-9.])(?P<name>" + _NAME + r"):\s+(?=(?P<next>'|" + _NAME + r":))")
 
 # --- Kyverno CEL policy types (policies.kyverno.io/v1): ValidatingPolicy, MutatingPolicy, ImageValidatingPolicy ----
 #
