@@ -422,14 +422,23 @@ def test_the_time_is_linear_in_the_object_up_to_the_budget() -> None:
     import time
 
     def took(n: int) -> tuple[float, dict[str, Any]]:
+        # The best of three: a runner shared with other test workers (pytest-xdist) can stall one 0.1 s
+        # measurement for longer than it lasts, which made the ratio 14 with nothing quadratic in the code. The
+        # fastest run is the one that measures the code; a quadratic review is slow in every run.
         doc = _review(_pod(containers=n))
-        start = time.perf_counter()
-        out: dict[str, Any] = adm.review(doc, cfg)["response"]
-        return time.perf_counter() - start, out
+        best = float("inf")
+        out: dict[str, Any] = {}
+        for _ in range(3):
+            start = time.perf_counter()
+            out = adm.review(doc, cfg)["response"]
+            best = min(best, time.perf_counter() - start)
+        return best, out
 
     took(200)
     quarter, _ = took(small)
-    with bounds.bounded(bounds.NO_HANG, honest_seconds=0.6, guards="the largest object the webhook evaluates"):
+    with bounds.bounded(
+        bounds.NO_HANG, honest_seconds=1.8, guards="the largest object the webhook evaluates, three times"
+    ):
         whole, out = took(large)
     assert whole < quarter * 8, f"{whole:.2f}s for {large} containers against {quarter:.2f}s for {small}"
     assert out["allowed"] is False and "[KN-S001]" in out["status"]["message"], "evaluated, not refused"
