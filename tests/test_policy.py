@@ -759,7 +759,9 @@ def test_cli_drops_terminal_escapes(capsys: pytest.CaptureFixture[str]) -> None:
 def test_explain_stays_fast_on_hostile_input(text: str) -> None:
     import time
 
-    # CPU time of this process: a busy machine (parallel jobs) must not fail it, a quadratic path still does
-    start = time.process_time()
+    # CPU time of this thread: a busy machine (parallel jobs) must not fail it, a quadratic path still does.
+    # process_time counted every thread in the process, so under pytest-xdist a worker's other threads were billed
+    # to this call: 3.3 s in CI for a call that takes 0.03 s. explain() starts no thread.
+    start = time.thread_time()
     explain(text)
-    assert time.process_time() - start < 3.0
+    assert time.thread_time() - start < 3.0
