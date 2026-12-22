@@ -83,7 +83,19 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --upgrade pip && pip install -e ".[dev]"
-      - run: pytest --cov --cov-report=term-missing:skip-covered --cov-fail-under=80
+      # The coverage floor is measured once, on 3.13; the other versions run the same tests without the tracer,
+      # which made a run 2.3 times slower (test_verify.py: 54 s bare, 122 s with branch coverage). Every version
+      # spreads the files over the runner's cores. --dist loadfile keeps a file's tests in one process, so a
+      # module-level fixture or cache is never shared between workers.
+      - name: Tests
+        env:
+          PY: ${{ matrix.python }}
+        run: |
+          if [ "$PY" = "3.13" ]; then
+            pytest -n auto --dist loadfile --cov --cov-report=term-missing:skip-covered --cov-fail-under=80
+          else
+            pytest -n auto --dist loadfile -p no:cov
+          fi
       - name: Build sdist + wheel
         run: python -m build
       - name: Install wheel in a clean venv and smoke-test
