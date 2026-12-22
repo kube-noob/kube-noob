@@ -765,3 +765,18 @@ def test_explain_stays_fast_on_hostile_input(text: str) -> None:
     start = time.thread_time()
     explain(text)
     assert time.thread_time() - start < 3.0
+
+
+def test_a_kyverno_name_token_starts_only_where_a_name_can_start() -> None:
+    """The one-line Kyverno reader scanned `name: name: 'message'` from every position. Starting inside a run of
+    name characters, its bounded quantifier backtracked up to 252 places before failing, so 650 runs of 300
+    letters cost 1.2 to 3 s of CPU and tripped test_explain_stays_fast_on_hostile_input on a shared runner. A name
+    now starts only after a character a name cannot hold."""
+    from kube_noob.debug.policy import _KYV_TOKEN
+
+    line = "policies require-labels: check-team: 'label team is required'"
+    m = _KYV_TOKEN.search(line)
+    assert m is not None and m["name"] == "require-labels" and m["next"] == "check-team:"
+    inside = _KYV_TOKEN.search(line, line.index("labels"))
+    assert inside is not None and inside["name"] == "check-team", "never a name from the middle of another name"
+    assert _KYV_TOKEN.search("aaaa: 'x'", 2) is None
