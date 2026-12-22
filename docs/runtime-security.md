@@ -269,8 +269,46 @@ kube-noob posture contain -f cluster-export/ --profile profile.yaml
 A Falco alert at Warning or above is read whatever its rule is called. Below Warning, a stock rule is read by its
 name (Falco ships "Terminal shell in container" at Notice), and any other rule by what its own output fields record:
 `evt.type` an exec, `proc.name` or `proc.exepath` a shell, `proc.tty` not 0, and `container.id` a container is an
-interactive shell in the pod, whatever the operator named the rule (G551). Keep those fields in a renamed rule's
-output. A shell with no terminal is a script, and stays a note. A host process that enters a container through the node's container runtime
+interactive shell in the pod, whatever the operator named the rule (G551). The same reading catches three more
+shapes a renamed Notice rule, or a Tetragon `process_exec`, can record (G570): `evt.type` `dup`/`dup2`/`dup3` with
+`evt.rawres` 0, 1 or 2 and `fd.type` `ipv4` or `ipv6` (stdout or stdin onto a network socket); a shell command line
+containing `/dev/tcp/` or `/dev/udp/`; `nc`, `ncat` or `socat` handed a shell (`-e`, `--exec`, `--sh-exec`, or socat's
+`EXEC:` / `SYSTEM:` address naming one) (G571); and `evt.type=connect` with `fd.sip` `169.254.169.254`. Keep those
+fields in the rule's output. A shell with no terminal and none of those is a script, and stays a note. A dup onto a
+file, a connect to any other address, `/dev/tcp` with no port after it, `nc -zv` and `socat` with no EXEC or SYSTEM
+address stay notes too. A process Tetragon records in an init container after
+`status.initContainerStatuses[].state.terminated.finishedAt`, with the 5 s clock slack to spare, is not that init
+container: the spec still names it, and the kubelet says it had exited (G572). An exec before that time, or one while
+the init container is still running, is the init's. A command line that is the attack itself decides in an ordinary
+image too, under any Falco rule name and from Tetragon's `process.arguments` (G573-G578): `busybox nc -e /bin/sh`,
+`python`/`perl`/`ruby`/`node`/`php` handed code that calls a shell (`os.system(`, `PTY.spawn(`, `child_process`,
+`shell_exec(`), `nsenter` with a namespace flag, `ssh -R` or `ssh -W`, a shell command line with `mkfifo` or that
+pipes `/bin/sh` to `nc`, and `kubectl` or `oc` `exec`, `debug`, `attach`, `port-forward`, `cp`, `proxy`, `get secrets`
+or `create token`. The same line wrapped in `sh -c` is the same attack. A command line that names the ServiceAccount
+token file (`/var/run` or `/run` `.../serviceaccount/token`, or a file under `.../secrets/tokens/`) decides too,
+including `cat` of it and `curl` posting it (G579). A shell command line that runs `base64 -d` or `base64 --decode`
+and pipes the result to `sh` or `bash` decides too (G580); `base64 -d` of a file, and a decode piped to `sha256sum`,
+stay notes. `curl` or `wget` piped into a shell decides (G581). `xxd -r` or `openssl enc -d` / `openssl base64 -d`
+piped into a shell decides (G582); `openssl version` and `openssl enc -d` writing a file do not. `mount -t proc`,
+`mount` of `/dev/sd*` / `nvme` / `vd`, and `mount --bind` of `/proc`, `/sys` or `/host` decide (G583); `mount` with no
+arguments, `mount -t tmpfs` and `mount --bind /tmp` do not. `modprobe` or `insmod` of a module decides (G584);
+`modinfo`, `lsmod` and `modprobe -n` do not. `dd if=` of a host disk, `/dev/mem`, `/dev/kmem` or `/proc/kcore` decides
+(G585); `dd if=/dev/zero` does not. A redirect onto `/etc/ld.so.preload`, `/etc/cron`, `/etc/crontab`,
+`/root/.ssh/` or `/proc/sys/kernel/core_pattern` decides (G586); a redirect under `/tmp` does not. `unshare` with a
+namespace flag (`-m`, `--net`, `-r`, `--mount-proc`) and `chroot` of a path decide (G588); `unshare --help`, `unshare`
+with no namespace flag, and `chroot` with no path do not. `iptables -F`, `iptables -P INPUT ACCEPT` and `nft flush
+ruleset` decide (G589); `iptables -L` and `iptables -P INPUT DROP` do not. `chmod 4755` and `chmod u+s` decide (G590);
+`chmod 644`, `chmod u+x` and sticky-only `chmod 1777` do not. `pivot_root` of a path decides (G593); `pivot_root
+--help` does not. `setpriv --reuid=0`, a capability added with `+`, `capsh --keep=1` and `capsh --uid=0` decide
+(G594); `setpriv --dump`, `capsh --print` and a drop (`--inh-caps=-all`, `--drop=all`) do not. `sysctl -w` of
+`kernel.modprobe`, `kernel.core_pattern` or `kernel.sysrq`, and a write to `/proc/sys/kernel/modprobe`,
+`/proc/sys/kernel/sysrq` or `/proc/sysrq-trigger`, decide (G595); `sysctl -a` and `sysctl -w vm.swappiness` do not.
+A path under `/proc/1/root` decides (G596); `/proc/1/status` and `/proc/self/root` do not. `kexec -l` or `kexec -e`
+decides (G597); `kexec --help` and `kexec -u` do not. `bpftool prog load` decides (G598); `bpftool prog show` does
+not. `busybox nc -zv`, `python -c 'print(1)'`
+(including one that only mentions `/bin/sh`), `nsenter --help`, a plain `ssh`, `echo | nc -zv` and `kubectl version
+--client` stay notes. A host process that enters a
+container through the node's container runtime
 (`crictl exec`, `crictl attach`, `ctr task exec`, `runc exec`, `nerdctl exec`, `docker exec`) never reaches the API
 server, so the audit log holds no `pods/exec` for it. Where its arguments name a container the export's Pods report
 (`status.containerStatuses[].containerID`, or a prefix of 12 or more hex digits), on that pod's node, it decides the
@@ -282,6 +320,8 @@ mount is off; a kernel module loaded or a host escape hatch written; a setns, mo
 node's own credentials). Every rule warns and
 never blocks. When one fires, give Falco's JSON output back to `posture contain --sensor-events`, which reads it
 back to the workload and the assumption it refutes. An unfired tripwire proves nothing.
+
+The learning cut of that rule is the `monitors` video (`demos/video/stage/videos.json`). It is drawn by the same stage as the other videos, not by a text-to-video model: Chromium frames of `stage.html`, `{contain.runtime_exit}` filled by running `posture contain`, Kokoro for the voice. A generated model would invent the exit code and garble the commands, so `demos/ai-video-prompts.md` is only a matching script. kube-noob still runs no sensor and applies no file. You apply the Falco rules, or the Tetragon text `--enforce` writes. That text only posts unless you also pass `--enforce-mode enforce`. Then you export what the sensor saw, and `posture contain --sensor-events` is the check. A quiet log, a silent sensor and an unfired tripwire still never become a pass.
 
 ```bash
 kube-noob posture tripwires -f cluster-export/ --profile profile.yaml

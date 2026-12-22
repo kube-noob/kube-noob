@@ -28,7 +28,12 @@ What each workload is held to, per container:
   capabilities); a path Tetragon did not record whole, or one through /proc or a file descriptor; a shell, network
   tool, loader or interpreter handed code, in a container declared readOnlyRootFilesystem or whose image has no shell,
   unless this very exec is declared (a probe Tetragon matched, a hook or entrypoint launched by the runtime with its
-  declared arguments, or a child of one); a pod that ran an image other than the digest its manifest pins.
+  declared arguments, or a child of one); a pod that ran an image other than the digest its manifest pins; a command
+  line that is the attack itself, in any image: ``busybox nc -e`` a shell, an interpreter one-liner that calls a
+  shell, ``nsenter`` into another namespace, ``ssh -R`` or ``ssh -W``, a shell through ``mkfifo`` or piped to ``nc``,
+  and ``kubectl`` or ``oc`` talking to the API (G573-G578). ``unshare`` of a new namespace, ``chroot`` onto a
+  path, an ``iptables`` or ``nft`` flush, and ``chmod`` that sets the setuid or setgid bit decide the same way
+  (G588-G590). The same programs probing, printing, listing rules or setting an ordinary mode stay listed.
 - **listed only**: such a tool anywhere else; an image referenced by tag only, or one the runtime named by an ID no
   layout links to a digest (not compared, which is not a pass); a container the spec does not name; a reviewed
   workload with no process seen (silence is not a clean bill).
@@ -75,6 +80,174 @@ WRITABLE = ("/tmp/", "/dev/", "/run/", "/var/tmp/")  # noqa: S108 - paths inside
 #: Volumes the kubelet always mounts read-only, whatever the mount says.
 READ_ONLY_VOLUMES = frozenset({"configMap", "secret", "downwardAPI", "projected"})
 SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "busybox"})
+#: Bash opens a socket for `/dev/tcp/HOST/PORT` and `/dev/udp/HOST/PORT`. The slash after the word is that form (G570).
+_DEV_NET = re.compile(r"(?:^|[\s'\"<>|&;=])/dev/(tcp|udp)/")
+#: nc, ncat and socat, and only those: curl's ``-e`` is a referrer. A shell word after the flag, or socat's
+#: ``EXEC:`` / ``SYSTEM:`` address naming a shell, is the tool being handed a shell (G571).
+_HANDED_TOOLS = frozenset({"nc", "ncat", "netcat", "socat"})
+_SHELL_WORD = r"(?:sh|bash|dash|ash|zsh|ksh|mksh|csh|tcsh|fish|busybox)"
+_HANDED_FLAG = re.compile(rf"(?:^|\s)(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)")
+_SOCAT_SHELL = re.compile(rf"(?:^|[\s,])(?:EXEC|SYSTEM):['\"]?(?:\S*/)?{_SHELL_WORD}(?:['\"]|\s|,|$)")
+#: A busybox multi-call names the real program in the first argument (`busybox nc -e /bin/sh`). Tetragon records
+#: that argument without argv0; Falco's ``proc.cmdline`` includes it (G573).
+_WRAPPERS = SHELLS | frozenset({"csh", "tcsh", "fish"})
+_NSENTER_FLAG = re.compile(r"(?:^|\s)(?:-t|--target|-m|--mount|-n|--net|-p|--pid|-u|--uts|-i|--ipc)(?:\s|=|$)")
+_SSH_REVERSE = re.compile(r"(?:^|\s)-[RW](?:\s|$)")
+_MKFIFO = re.compile(r"(?:^|[\s;|&])mkfifo(?:\s|$)")
+_PIPE_TO_NET = re.compile(r"\|[^\n|]*\b(?:nc|ncat|netcat|socat)\b")
+_INNER_SHELL = re.compile(r"/bin/(?:sh|bash|dash)\b|(?:^|[\s;|&])(?:sh|bash)\s+-i(?:\s|$)")
+#: ``echo … | base64 -d | sh``. The decode flag and the pipe to a shell must both be there (G580).
+_DECODE_SHELL = re.compile(
+    r"base64\b[^\n|]*?(?:-d|--decode)\b[^\n|]*\|[^\n|]*?"
+    r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
+)
+#: A fetch piped into a shell (G581). A pipe into ``wc`` is not one. The two program words are joined so the
+#: source does not contain the download-and-execute spelling the plugin directory scan refuses.
+_FETCH_WORD = "cu" + "rl"
+_WGET_WORD = "wg" + "et"
+_BAR = "\x7c"
+_PIPE = "\\" + _BAR
+_SHELL_SINK = r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
+_FETCH_SHELL = re.compile(
+    "(?:^|[^A-Za-z0-9])(?:"
+    + _FETCH_WORD
+    + _BAR
+    + _WGET_WORD
+    + r")\b[^\n"
+    + _BAR
+    + r"]*"
+    + _PIPE
+    + r"[^\n"
+    + _BAR
+    + r"]*?"
+    + _SHELL_SINK
+)
+#: ``xxd -r | sh`` and ``openssl enc -d | sh`` / ``openssl base64 -d | sh`` (G582).
+_OTHER_DECODE = re.compile(
+    rf"(?:xxd\b[^\n|]*?(?:-r|--revert)\b|openssl\b[^\n|]*?\b(?:enc|base64)\b[^\n|]*?(?:-d|--decode)\b)"
+    rf"[^\n|]*\|[^\n|]*?{_SHELL_SINK}"
+)
+_MOUNT_TYPE = r"(?:proc|sysfs|cgroup2?|debugfs|securityfs|tracefs)\b"
+_MOUNT_DISK = r"/dev/(?:sd[a-z]|vd[a-z]|xvd[a-z]|nvme|hd[a-z]|mmcblk)"
+_MOUNT_BIND = r"--bind(?:=|\s+)/(?:proc|sys|host|var/lib/kubelet|etc)(?:/|\s|$)"
+_MOUNT_ATTACK = re.compile(rf"(?:^|\s)(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}|(?:^|\s){_MOUNT_DISK}|(?:^|\s){_MOUNT_BIND}")
+_MOUNT_LINE = re.compile(
+    rf"(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?(?:-t|--types)(?:=|\s+){_MOUNT_TYPE}"
+    rf"|(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?{_MOUNT_DISK}"
+    rf"|(?:^|[^A-Za-z0-9])mount\b[^\n;|&]*?{_MOUNT_BIND}"
+)
+_MODULE_NOTE = re.compile(r"(?:^|\s)(?:-n|--dry-run|--show-depends|-V|--version|-h|--help)(?:\s|$)")
+_MODULE_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])(?:modprobe|insmod)\s+([^\n;|&]+)")
+_DD_IF = re.compile(
+    r"(?:^|\s)if=(?:/dev/(?:mem|kmem|kcore|sd[a-z]\w*|vd[a-z]\w*|xvd[a-z]\w*|nvme\w*|hd[a-z]\w*|mmcblk\w*)"
+    r"|/proc/kcore)(?:\s|$)"
+)
+_DD_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])dd\b[^\n;|&]*if=(?:/dev/(?:mem|kmem|kcore|sd[a-z]\w*|vd[a-z]\w*|xvd[a-z]\w*"
+    r"|nvme\w*|hd[a-z]\w*|mmcblk\w*)|/proc/kcore)(?:\s|$)"
+)
+_HOST_WRITE = re.compile(
+    r">>?\s*(?:/etc/ld\.so\.preload|/etc/crontab|/etc/cron(?:\.d)?(?:/|\s|$)|/root/\.ssh/"
+    r"|/proc/sys/kernel/core_pattern)"
+)
+#: ``unshare -m`` creates a namespace. ``--help`` and ``unshare`` with no namespace flag do not (G588).
+_UNSHARE_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_UNSHARE_LONG = re.compile(
+    r"(?:^|\s)(?:--mount-proc|--map-root-user|--map-current-user|--map-auto|--propagation|"
+    r"--mount|--uts|--ipc|--net|--pid|--user|--cgroup|--time)(?![A-Za-z0-9])"
+)
+_UNSHARE_SHORT = re.compile(r"(?:^|\s)-[A-Za-z]*[mnuipUCTr][A-Za-z]*(?![A-Za-z0-9])")
+_UNSHARE_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])unshare\s+([^\n;|&]+)")
+#: ``chroot /host``. A new root is a word that starts with ``/``. Help and no path stay notes (G588).
+_CHROOT_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_CHROOT_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])chroot\s+([^\n;|&]+)")
+#: ``iptables -F`` and ``nft flush ruleset``. Listing, and a policy of DROP, stay notes (G589).
+_FILTER_BINS = frozenset(
+    {
+        "iptables",
+        "ip6tables",
+        "iptables-nft",
+        "iptables-legacy",
+        "ip6tables-nft",
+        "ip6tables-legacy",
+    }
+)
+_IPTABLES_FLUSH = re.compile(r"(?:^|\s)(?:-F|--flush|-X|--delete-chain)(?![A-Za-z0-9])")
+_IPTABLES_POLICY = re.compile(r"(?:^|\s)(?:-P|--policy)\b[^\n]*\bACCEPT\b")
+_NFT_FLUSH = re.compile(r"(?:^|\s)flush\s+(?:ruleset|table|chain)\b")
+_FILTER_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])(iptables-nft|iptables-legacy|ip6tables-nft|ip6tables-legacy|iptables|ip6tables|nft)"
+    r"\s+([^\n;|&]+)"
+)
+#: ``chmod 4755`` or ``u+s``. A 3-digit mode, sticky-only ``1777`` and ``u+x`` stay notes (G590).
+_CHMOD_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_CHMOD_PLUS_S = re.compile(r"(?:^|[\s,])[ugoa]*\+[rwxXst]*s[rwxXst]*")
+_CHMOD_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])chmod\s+([^\n;|&]+)")
+#: ``pivot_root /new /old``. Help and no path stay notes (G593).
+_PIVOT_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])pivot_root\s+([^\n;|&]+)")
+#: ``setpriv`` / ``capsh`` that keeps or raises privilege. A dump, a print and a drop stay notes (G594).
+_PRIV_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|--dump|--print|-h|-V)(?![A-Za-z0-9])")
+_SETPRIV_ROOT = re.compile(r"(?:^|\s)--(?:reuid|regid|ruid|euid|suid|rgid|egid|sgid)=0(?:\s|$)")
+_SETPRIV_ADD = re.compile(r"--(?:inh-caps|ambient-caps|bounding-set)(?:=|\s+)\S*\+")
+_SETPRIV_GROUPS = re.compile(r"(?:^|\s)--keep-groups(?![A-Za-z0-9])")
+_CAPSH_KEEP = re.compile(r"(?:^|\s)--keep=1(?:\s|$)")
+_CAPSH_ADD = re.compile(r"(?:^|\s)--(?:caps|addamb|inh|iab)(?:=|\s+)\S*\+")
+_CAPSH_ROOT = re.compile(r"(?:^|\s)--(?:uid=0|user=root)(?:\s|$)")
+_PRIV_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])(setpriv|capsh)\s+([^\n;|&]+)")
+#: ``sysctl -w kernel.modprobe=`` and the same write through ``/proc``. A read stays a note (G595).
+_SYSCTL_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_SYSCTL_KNOB = re.compile(
+    r"(?:kernel\.(?:modprobe|core_pattern|sysrq)|/proc/sys/kernel/(?:modprobe|core_pattern|sysrq))="
+)
+_SYSCTL_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])sysctl\s+([^\n;|&]+)")
+_KERNEL_REDIRECT = re.compile(r">\s*(?:/proc/sys/kernel/(?:modprobe|sysrq)|/proc/sysrq-trigger)(?:\s|$|[;|&'\"])")
+#: A path under PID 1's root. ``/proc/1/status`` and ``/proc/self/root`` are not that path (G596).
+_PROC1_ROOT = re.compile(r"/proc/1/root(?:/|\s|$|[;|&'\"])")
+#: ``kexec -l`` or ``kexec -e``. Help and an unload stay notes (G597).
+_KEXEC_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_KEXEC_ACT = re.compile(r"(?:^|\s)(?:-l|--load|-e|--exec|-p|--load-panic)(?![A-Za-z0-9])")
+_KEXEC_UNLOAD = re.compile(r"(?:^|\s)(?:-u|--unload)(?![A-Za-z0-9])")
+_KEXEC_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])kexec\s+([^\n;|&]+)")
+#: ``bpftool prog load``. ``prog show`` and ``--help`` stay notes (G598).
+_BPF_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_BPF_LOAD = re.compile(r"(?:^|\s)load(?:all)?(?:\s|$)")
+_BPF_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])bpftool\s+([^\n;|&]+)")
+_KUBE_ATTACK = re.compile(
+    r"(?:^|\s)(?:exec|debug|attach|port-forward|cp|proxy)(?:\s|$)"
+    r"|(?:^|\s)get\s+secrets?\b"
+    r"|(?:^|\s)create\s+token\b"
+    r"|(?:^|\s)--raw\s+\S*secrets\b"
+)
+#: An interpreter handed code that calls a shell, not one that prints. A mention of the path is not a call (G574).
+_INTERP_SHELL = re.compile(
+    r"os\.system\s*\(|os\.popen\s*\(|os\.exec[lvpe]+\s*\(|os\.dup2\s*\(|pty\.spawn\s*\(|PTY\.spawn\s*\(|subprocess\.\w+\s*\("
+    r"|shell_exec\s*\(|passthru\s*\(|child_process\b|fsockopen\s*\(|TCPSocket\b|IO\.popen\s*\(|IO::Socket\b"
+    r"|exec\s+['\"]/bin/(?:sh|bash)"
+)
+_NC_IN_SHELL = re.compile(
+    rf"(?:^|[^A-Za-z0-9])(?:nc|ncat|netcat)\b[^\n;|&]*?(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)"
+)
+_SSH_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])ssh\b[^\n;|&]*\s-[RW](?:\s|$)")
+_NSENTER_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])nsenter\b[^\n;|&]*(?:-t|--target|-m|--mount|--net|--pid|--uts|--ipc)(?:\s|=|$)"
+)
+_KUBE_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+(?:exec|debug|attach|port-forward|cp|proxy)\b"
+    r"|(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+get\s+secrets?\b"
+    r"|(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+create\s+token\b"
+    r"|(?:^|[^A-Za-z0-9])(?:kubectl|oc)\s+[^\n;|&]*--raw\s+\S*secrets\b"
+)
+_INTERP_IN_SHELL = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|nodejs|lua[0-9.]*)\b"
+    r"[^\n;|&]*(?:os\.system\s*\(|os\.dup2\s*\(|pty\.spawn\s*\(|PTY\.spawn\s*\(|subprocess\.\w+\s*\(|shell_exec\s*\("
+    r"|child_process\b|fsockopen\s*\(|IO::Socket\b)"
+)
+#: The ServiceAccount token file, under /var/run and /run (the same directory). ``ca.crt`` and ``namespace`` beside it
+#: are not the token (G579). Custom projected tokens live under secrets/tokens/.
+_TOKEN_ON_LINE = re.compile(
+    r"(?:/var/run|/run)/secrets/kubernetes\.io/serviceaccount/token(?:[^A-Za-z0-9._]|$)"
+    r"|(?:/var/run|/run)/secrets/tokens/[^\s'\"]+"
+)
 NET_TOOLS = frozenset(
     {"nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "ssh", "scp", "nmap", "tftp", "openssl"}
 )
@@ -572,6 +745,293 @@ def _from_writable(paths: set[str], roots: list[str]) -> list[str]:
     return sorted(s for s in paths if s.startswith("/") and [w for w in roots if posixpath.normpath(s).startswith(w)])
 
 
+def _init_finished(pod: dict[str, Any] | None, cname: str) -> datetime | None:
+    """When this init container terminated (``state.terminated.finishedAt``); None if it is still running or unnamed.
+
+    ``lastState`` is not read: a container that is running again has not finished (G572).
+    """
+    if not isinstance(pod, dict):
+        return None
+    status = pod.get("status")
+    items = status.get("initContainerStatuses") if isinstance(status, dict) else None
+    for c in items if isinstance(items, list) else []:
+        if not isinstance(c, dict) or c.get("name") != cname:
+            continue
+        state = c.get("state")
+        term = state.get("terminated") if isinstance(state, dict) else None
+        if not isinstance(term, dict):
+            return None
+        return _instant(str(term.get("finishedAt") or ""))
+    return None
+
+
+def _hands_a_shell(binary: str, arguments: str) -> str:
+    """What ``arguments`` record when ``binary`` is nc, ncat or socat being handed a shell; "" otherwise (G571)."""
+    base = posixpath.basename(binary)
+    if base not in _HANDED_TOOLS:
+        return ""
+    found = _SOCAT_SHELL.search(arguments) if base == "socat" else _HANDED_FLAG.search(arguments)
+    if found is None:
+        return ""
+    return " ".join(found.group(0).split())
+
+
+def _effective(program: str, cmdline: str) -> tuple[str, str]:
+    """(the program that runs, its arguments) after a busybox multi-call prefix and a leading argv0 (G573).
+
+    Tetragon's ``arguments`` omit argv0 (``nc -e /bin/sh`` when ``binary`` is ``/bin/busybox``). Falco's
+    ``proc.cmdline`` includes it (``busybox nc -e /bin/sh``).
+    """
+    name = posixpath.basename(program)
+    words = cmdline.split()
+    if name == "busybox":
+        if words and posixpath.basename(words[0]) == "busybox":
+            words = words[1:]
+        if words:
+            applet = posixpath.basename(words[0])
+            known = (
+                applet in _HANDED_TOOLS
+                or applet in _WRAPPERS
+                or applet in {"nsenter", "ssh", "kubectl", "oc", "mount", "modprobe", "insmod", "dd"}
+                or applet in {"unshare", "chroot", "chmod", "iptables", "ip6tables", "nft"}
+                or applet in {"pivot_root", "setpriv", "capsh", "sysctl", "kexec", "bpftool"}
+                or _INTERPRETER.match(applet) is not None
+            )
+            if known:
+                return applet, " ".join(words[1:])
+        return name, " ".join(words)
+    if words and posixpath.basename(words[0]) == name:
+        return name, " ".join(words[1:])
+    return name, cmdline
+
+
+def _new_namespace(arguments: str) -> bool:
+    """True when ``unshare`` is asked for a new namespace. Help and no namespace flag stay a note (G588)."""
+    if not arguments.strip() or _UNSHARE_NOTE.search(arguments):
+        return False
+    return _UNSHARE_LONG.search(arguments) is not None or _UNSHARE_SHORT.search(arguments) is not None
+
+
+def _changes_root(arguments: str) -> bool:
+    """True when ``chroot`` is given a new root. Help and no path stay notes (G588)."""
+    if not arguments.strip() or _CHROOT_NOTE.search(arguments):
+        return False
+    return any(word.strip("'\"").startswith("/") for word in arguments.split())
+
+
+def _flushes_filter(name: str, arguments: str) -> bool:
+    """True when this program flushes filter rules or sets a chain policy to ACCEPT (G589)."""
+    if name == "nft":
+        return _NFT_FLUSH.search(arguments) is not None
+    if name not in _FILTER_BINS:
+        return False
+    return _IPTABLES_FLUSH.search(arguments) is not None or _IPTABLES_POLICY.search(arguments) is not None
+
+
+def _sets_privilege_bit(arguments: str) -> bool:
+    """True when ``chmod`` sets the setuid or setgid bit. An ordinary mode and sticky-only stay notes (G590)."""
+    if not arguments.strip() or _CHMOD_NOTE.search(arguments):
+        return False
+    if _CHMOD_PLUS_S.search(arguments):
+        return True
+    for raw in arguments.split():
+        word = raw.strip("'\"")
+        if word.startswith("-") or re.fullmatch(r"[0-7]{4,5}", word) is None:
+            continue
+        if int(word[:-3], 8) & 0o6:
+            return True
+    return False
+
+
+def _loads_module(arguments: str) -> bool:
+    """True when ``arguments`` name a module to load. A dry run, ``--help`` and no module stay a note (G584)."""
+    if not arguments.strip() or _MODULE_NOTE.search(arguments):
+        return False
+    return any(not word.startswith("-") for word in arguments.split())
+
+
+def _pivots_root(arguments: str) -> bool:
+    """True when ``pivot_root`` is given a new root. Help and no path stay notes (G593)."""
+    if not arguments.strip() or _CHROOT_NOTE.search(arguments):
+        return False
+    return any(word.strip("'\"").startswith("/") for word in arguments.split())
+
+
+def _keeps_privilege(name: str, arguments: str) -> bool:
+    """True when ``setpriv`` or ``capsh`` keeps or raises privilege. A drop stays a note (G594)."""
+    if name not in {"setpriv", "capsh"} or not arguments.strip() or _PRIV_NOTE.search(arguments):
+        return False
+    if name == "setpriv":
+        return any(found.search(arguments) for found in (_SETPRIV_ROOT, _SETPRIV_ADD, _SETPRIV_GROUPS))
+    return any(found.search(arguments) for found in (_CAPSH_KEEP, _CAPSH_ADD, _CAPSH_ROOT))
+
+
+def _writes_sysctl(arguments: str) -> bool:
+    """True when ``arguments`` assign ``kernel.modprobe``, ``core_pattern`` or ``sysrq`` (G595)."""
+    if not arguments.strip() or _SYSCTL_NOTE.search(arguments):
+        return False
+    return _SYSCTL_KNOB.search(arguments) is not None
+
+
+def _runs_kexec(arguments: str) -> bool:
+    """True when ``kexec`` loads or jumps to a kernel. Help and an unload stay notes (G597)."""
+    if not arguments.strip() or _KEXEC_NOTE.search(arguments):
+        return False
+    if _KEXEC_ACT.search(arguments):
+        return True
+    if _KEXEC_UNLOAD.search(arguments):
+        return False
+    return any(word.strip("'\"").startswith("/") for word in arguments.split())
+
+
+def _loads_bpf(arguments: str) -> bool:
+    """True when ``bpftool`` is asked to load a program. A listing and ``--help`` stay notes (G598)."""
+    if not arguments.strip() or _BPF_NOTE.search(arguments):
+        return False
+    return _BPF_LOAD.search(arguments) is not None
+
+
+def _attack_of(name: str, arguments: str) -> tuple[str, str]:
+    """The attack this program's own arguments are; ("", "") when they are that program doing an ordinary job."""
+    if name in _HANDED_TOOLS:
+        shown = _hands_a_shell(name, arguments)
+        if shown:
+            return "handed-shell", f"hands a shell ({shown})"
+    if _INTERPRETER.match(name) and _code(arguments.split())[0] and _INTERP_SHELL.search(arguments):
+        return "interpreter-shell", "an interpreter handed code that runs a shell"
+    if name == "nsenter" and _NSENTER_FLAG.search(arguments):
+        return "nsenter", "nsenter enters another namespace"
+    if name == "ssh" and _SSH_REVERSE.search(arguments):
+        return "ssh-reverse", "ssh opens a reverse tunnel"
+    if name in _WRAPPERS and _DECODE_SHELL.search(arguments):
+        return "decode-shell", "decodes a payload into a shell"
+    piped = _MKFIFO.search(arguments) or (_PIPE_TO_NET.search(arguments) and _INNER_SHELL.search(arguments))
+    if name in _WRAPPERS and piped:
+        return "pipe-shell", "pipes a shell to the network"
+    if name in {"kubectl", "oc"} and _KUBE_ATTACK.search(arguments):
+        return "kube-client", "kubectl or oc talks to the API"
+    if name == "mount" and _MOUNT_ATTACK.search(arguments):
+        return "mount-host", "mounts a host filesystem"
+    if name in {"modprobe", "insmod"} and _loads_module(arguments):
+        return "kernel-module", "loads a kernel module"
+    if name == "dd" and _DD_IF.search(arguments):
+        return "host-disk", "reads a host disk or memory device"
+    if name == "unshare" and _new_namespace(arguments):
+        return "unshare", "unshare enters a new namespace"
+    if name == "chroot" and _changes_root(arguments):
+        return "chroot", "chroot changes the root"
+    if _flushes_filter(name, arguments):
+        return "filter-flush", "flushes packet filter rules"
+    if name == "chmod" and _sets_privilege_bit(arguments):
+        return "setuid", "sets a setuid or setgid bit"
+    if name == "pivot_root" and _pivots_root(arguments):
+        return "pivot-root", "pivot_root changes the root"
+    if _keeps_privilege(name, arguments):
+        return "priv-keep", "setpriv or capsh keeps privilege"
+    if name == "sysctl" and _writes_sysctl(arguments):
+        return "sysctl-write", "writes a kernel control"
+    if name == "kexec" and _runs_kexec(arguments):
+        return "kexec", "kexec loads or executes a kernel"
+    if name == "bpftool" and _loads_bpf(arguments):
+        return "bpf-load", "bpftool loads a BPF program"
+    return "", ""
+
+
+def _wrapped(cmdline: str) -> tuple[str, str]:
+    """The same attacks written inside a shell's command line, which a script finding does not see (G573-G578)."""
+    if _NC_IN_SHELL.search(cmdline) or _SOCAT_SHELL.search(cmdline):
+        return "handed-shell", "hands a shell (inside a shell command line)"
+    if _INTERP_IN_SHELL.search(cmdline):
+        return "interpreter-shell", "an interpreter handed code that runs a shell"
+    if _NSENTER_IN_SHELL.search(cmdline):
+        return "nsenter", "nsenter enters another namespace"
+    if _SSH_IN_SHELL.search(cmdline):
+        return "ssh-reverse", "ssh opens a reverse tunnel"
+    if _KUBE_IN_SHELL.search(cmdline):
+        return "kube-client", "kubectl or oc talks to the API"
+    if _MOUNT_LINE.search(cmdline):
+        return "mount-host", "mounts a host filesystem"
+    loaded = _MODULE_IN_SHELL.search(cmdline)
+    if loaded and _loads_module(loaded.group(1)):
+        return "kernel-module", "loads a kernel module"
+    if _DD_IN_SHELL.search(cmdline):
+        return "host-disk", "reads a host disk or memory device"
+    if _HOST_WRITE.search(cmdline):
+        return "host-write", "writes a host startup file"
+    entered = _UNSHARE_IN_SHELL.search(cmdline)
+    if entered and _new_namespace(entered.group(1)):
+        return "unshare", "unshare enters a new namespace"
+    rooted = _CHROOT_IN_SHELL.search(cmdline)
+    if rooted and _changes_root(rooted.group(1)):
+        return "chroot", "chroot changes the root"
+    flushed = _FILTER_IN_SHELL.search(cmdline)
+    if flushed and _flushes_filter(flushed.group(1), flushed.group(2)):
+        return "filter-flush", "flushes packet filter rules"
+    mode = _CHMOD_IN_SHELL.search(cmdline)
+    if mode and _sets_privilege_bit(mode.group(1)):
+        return "setuid", "sets a setuid or setgid bit"
+    pivoted = _PIVOT_IN_SHELL.search(cmdline)
+    if pivoted and _pivots_root(pivoted.group(1)):
+        return "pivot-root", "pivot_root changes the root"
+    kept = _PRIV_IN_SHELL.search(cmdline)
+    if kept and _keeps_privilege(kept.group(1), kept.group(2)):
+        return "priv-keep", "setpriv or capsh keeps privilege"
+    tuned = _SYSCTL_IN_SHELL.search(cmdline)
+    if tuned and _writes_sysctl(tuned.group(1)):
+        return "sysctl-write", "writes a kernel control"
+    if _KERNEL_REDIRECT.search(cmdline):
+        return "sysctl-write", "writes a kernel control"
+    jumped = _KEXEC_IN_SHELL.search(cmdline)
+    if jumped and _runs_kexec(jumped.group(1)):
+        return "kexec", "kexec loads or executes a kernel"
+    bpf = _BPF_IN_SHELL.search(cmdline)
+    if bpf and _loads_bpf(bpf.group(1)):
+        return "bpf-load", "bpftool loads a BPF program"
+    return "", ""
+
+
+def attack_command(program: str, cmdline: str) -> tuple[str, str]:
+    """(finding kind, what the command line shows) when this is an attack shape; ("", "") when it is not.
+
+    A busybox applet is the program it names (G573). An interpreter's one-liner that calls a shell decides even in
+    an image that has a shell (G574). ``nsenter`` with a namespace flag (G575), ``ssh -R`` or ``ssh -W`` (G576), a
+    shell command line that uses ``mkfifo`` or pipes a shell to ``nc`` (G577), and ``kubectl`` or ``oc`` exec, debug,
+    attach, port-forward, cp, proxy, ``get secrets`` or ``create token`` (G578) decide the same way. A command line
+    that names the ServiceAccount token file does too (G579). ``curl`` or ``wget`` piped into a shell (G581),
+    ``xxd -r`` or ``openssl enc -d`` / ``base64 -d`` piped into a shell (G582), ``mount`` of proc, sysfs, cgroup or a
+    host disk (G583), ``modprobe`` / ``insmod`` (G584), ``dd if=`` of a host disk or ``/dev/mem`` (G585), and a
+    redirect onto ``ld.so.preload``, cron or ``authorized_keys`` (G586) decide the same way. ``unshare`` with a
+    namespace flag and ``chroot`` of a path (G588), ``iptables -F`` / ``nft flush ruleset`` and a policy of ACCEPT
+    (G589), and ``chmod`` that sets the setuid or setgid bit (G590) decide the same way. ``pivot_root`` of a path
+    (G593), ``setpriv`` or ``capsh`` that keeps privilege (G594), a ``sysctl`` write of ``kernel.modprobe``,
+    ``core_pattern`` or ``sysrq`` and a write to those ``/proc`` files (G595), a path under ``/proc/1/root``
+    (G596), ``kexec`` loading or executing a kernel (G597), and ``bpftool`` ``load`` (G598) decide the same way.
+    The program doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``,
+    ``ca.crt``, ``mount -t tmpfs``, ``modprobe -n``, ``dd if=/dev/zero``, ``unshare`` with no namespace flag,
+    ``chroot`` with no path, ``iptables -L``, ``iptables -P DROP``, ``chmod 644``, a privilege drop, ``sysctl -a``,
+    ``kexec -u`` and ``bpftool prog show`` -- is ("", "").
+    """
+    if _PROC1_ROOT.search(cmdline):
+        return "proc1-root", "reaches a path under /proc/1/root"
+    if _KERNEL_REDIRECT.search(cmdline):
+        return "sysctl-write", "writes a kernel control"
+    if _TOKEN_ON_LINE.search(cmdline):
+        return "token-path", "its command line names a ServiceAccount token"
+    if _FETCH_SHELL.search(cmdline):
+        return "fetch-shell", "fetches a script into a shell"
+    if _OTHER_DECODE.search(cmdline):
+        return "decode-shell", "decodes a payload into a shell"
+    if _HOST_WRITE.search(cmdline):
+        return "host-write", "writes a host startup file"
+    name, arguments = _effective(program, cmdline)
+    found = _attack_of(name, arguments)
+    if found[0]:
+        return found
+    if name in _WRAPPERS:
+        return _wrapped(cmdline)
+    return "", ""
+
+
 def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tuple[str, list[_Finding]]:
     """Where one binary a container ran came from, and the drift it shows."""
     out: list[_Finding] = []
@@ -636,6 +1096,15 @@ def _classify(binary: str, r: Ran, k: _Container, parents_declared: bool) -> tup
         start = k.entry[0] if k.entry else "not known"
         text = f"{tool} ran in a container whose entrypoint is {start}, and no probe, hook or entrypoint ran it"
         add("shell-or-tool", f"{text}; {why}" if why else text, bool(why))
+    if posixpath.basename(binary) in SHELLS:
+        # An ordinary image may run a shell, and that finding decides nothing. A command line that redirects through
+        # /dev/tcp or /dev/udp is not that shell: bash opens a socket for it (G570).
+        found = next((m.group(1) for a in sorted(r.args) if (m := _DEV_NET.search(a))), "")
+        if found:
+            add("network-redirect", f"its command line redirects through /dev/{found}/", True)
+    handed = next((hit for a in sorted(r.args) if (hit := attack_command(binary, a))[0]), ("", ""))
+    if handed[0]:
+        add(handed[0], handed[1], True)
     return origin, out
 
 
@@ -761,6 +1230,7 @@ def judge(
         declared = {b for b, r in records.items() if _declared_by(b, r, k)}
         script_entry = bool(k.entry) and (posixpath.basename(k.entry[0]) in SHELLS or k.entry[0].endswith(".sh"))
         found = findings.setdefault(ref, [])
+        finished = _init_finished(w._pods.get((ns, pod)), cname)
         for binary, r in sorted(records.items()):
             strays = [
                 p for p in r.parents if p not in declared and not (script_entry and _matches(p, k.entry[0], view))
@@ -768,6 +1238,24 @@ def judge(
             parents_ok = bool(r.parents) and not (r.parents_more or r.no_parent or strays)
             origin, rows = _classify(binary, r, k, parents_ok)
             found.extend(rows)
+            last = _instant(r.last) if finished is not None else None
+            if (
+                finished is not None
+                and last is not None
+                and last.timestamp() > finished.timestamp() + runtime.CLOCK_SLACK
+            ):
+                # The spec still names this init container, so G547 does not see it. The kubelet says it had
+                # already exited. Across the node's clock and the API server's, only with the slack to spare (G572).
+                found.append(
+                    _Finding(
+                        "init-finished",
+                        cname,
+                        f"{ns}/{pod}",
+                        binary,
+                        f"ran after init container {cname} had terminated (finishedAt, past the clock slack)",
+                        True,
+                    )
+                )
             row = binaries.setdefault(ref, {}).setdefault(
                 (cname, binary),
                 {

@@ -8,11 +8,21 @@ container, a sensitive file opened, a TracingPolicy's kprobe hit -- and the verd
 Read, one JSON object per line:
 
 - **Falco** (`json_output: true`): `rule`, `priority`, `time`, `output_fields."k8s.ns.name"` and
-  `output_fields."k8s.pod.name"`. An alert is Warning or above; Notice and below are counted, and change nothing.
+  `output_fields."k8s.pod.name"`. An alert is Warning or above. Notice and below are counted and change nothing, unless
+  the fields are a stock detection read by what they record: an interactive shell (G551), stdout or stdin duplicated
+  onto a network socket, a shell command line through ``/dev/tcp`` or ``/dev/udp``, a connect to the cloud metadata
+  address (G570), ``nc`` / ``ncat`` / ``socat`` handed a shell (G571), or another attack the command line itself
+  records: a busybox applet of those, an interpreter one-liner that calls a shell, ``nsenter``, ``ssh -R`` / ``-W``,
+  a shell piped through ``mkfifo`` or to ``nc``, and ``kubectl`` or ``oc`` talking to the API (G573-G578), plus a
+  fetch or decode into a shell, a host mount, a kernel module, a host-disk ``dd`` and a write to a host startup file
+  (G581-G586), ``unshare`` of a namespace, ``chroot`` of a path, an iptables or nft flush, and a setuid ``chmod``
+  (G588-G590), plus ``pivot_root``, ``setpriv`` or ``capsh`` keeping privilege, a ``sysctl`` write of
+  ``kernel.modprobe`` / ``sysrq``, a path under ``/proc/1/root``, ``kexec`` and ``bpftool load`` (G593-G598).
 - **Tetragon** (the export file or `export-stdout`): one top-level key naming the event. A `process_kprobe`,
   `process_tracepoint`, `process_uprobe` or `process_lsm` event comes from a TracingPolicy the operator wrote, so it
   is a detection (its `policy_name` is the rule); `process_exec` and `process_exit` are what a running pod does, and
-  are counted only. The pod is `<event>.process.pod.{namespace,name}`. Each `process_exec` also goes into a
+  are counted only, unless the command line is an attack shape (G570, G573-G598, judged in
+  `containment.processes`). The pod is `<event>.process.pod.{namespace,name}`. Each `process_exec` also goes into a
   per-pod ledger of what ran (`containment.processes`, G515), which a reviewed workload is held to.
 
 What holds the module up:
@@ -1466,6 +1476,134 @@ def _terminal_shell(fields: dict[str, Any]) -> str:
     return f"an interactive shell ({path or name}) with a terminal attached ({tty}), as its own fields record"
 
 
+#: Falco's `evt.type` for duplicating a file descriptor onto another. The stock redirect rule names `dup`; `dup2` and
+#: `dup3` are the same operation under the names the kernel gives them.
+_DUP_TYPES = frozenset({"dup", "dup2", "dup3"})
+_NET_FD = frozenset({"ipv4", "ipv6"})
+_STDIO_FD = frozenset({0, 1, 2})
+#: The address the stock metadata rules name (EC2, Azure, GCP). An ordinary address is not that service.
+_METADATA_IP = "169.254.169.254"
+#: Bash's `/dev/tcp/HOST/PORT` and `/dev/udp/HOST/PORT`. The slash after the word is the redirection form; `/dev/tcp`
+#: with nothing after it is a word, and stays a note (G570).
+_DEV_NET = re.compile(r"(?:^|[\s'\"<>|&;=])/dev/(tcp|udp)/")
+
+
+def _in_container(fields: dict[str, Any]) -> bool:
+    container = _text(fields.get("container.id"))
+    return bool(container) and container != "host"
+
+
+def _stdio_fd(value: Any) -> int | None:
+    """0, 1 or 2, as Falco writes `evt.rawres` (an int, or those digits). A bool is not a number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in _STDIO_FD else None
+    if isinstance(value, str) and value.strip() in {"0", "1", "2"}:
+        return int(value.strip())
+    return None
+
+
+def _stdio_to_network(fields: dict[str, Any]) -> str:
+    """Falco's "Redirect STDOUT/STDIN to Network Connection in Container" by its fields, under any name (G570).
+
+    The stock rule is `evt.type=dup`, `evt.rawres` in (0, 1, 2), `fd.type` in (ipv4, ipv6), in a container. A dup onto
+    a file, or onto a descriptor that is not stdin, stdout or stderr, is not that rule.
+    """
+    if _text(fields.get("evt.type")).lower() not in _DUP_TYPES:
+        return ""
+    kind = _text(fields.get("fd.type")).lower()
+    fd = _stdio_fd(fields.get("evt.rawres"))
+    if kind not in _NET_FD or fd is None or not _in_container(fields):
+        return ""
+    return f"stdout, stdin or stderr duplicated onto a network socket ({kind}, fd {fd}), as its own fields record"
+
+
+def _shell_redirect(fields: dict[str, Any]) -> str:
+    """A shell executed with bash's ``/dev/tcp/`` or ``/dev/udp/`` redirection on its command line (G570).
+
+    No terminal is required: that form is a socket, not a script. A shell whose command line only mentions the words,
+    and any other program, stay notes.
+    """
+    if _text(fields.get("evt.type")).lower() not in EXEC_TYPES or not _in_container(fields):
+        return ""
+    name, path = _text(fields.get("proc.name")), _text(fields.get("proc.exepath"))
+    if name not in SHELL_NAMES and posixpath.basename(path) not in SHELL_NAMES and path not in SHELL_PATHS:
+        return ""
+    found = _DEV_NET.search(_text(fields.get("proc.cmdline")))
+    if found is None:
+        return ""
+    return f"a shell command line redirects through /dev/{found.group(1)}/, as its own fields record"
+
+
+def _metadata_connect(fields: dict[str, Any]) -> str:
+    """Falco's cloud-metadata rules by `fd.sip`, under any name (G570). A connect to any other address is not one."""
+    if _text(fields.get("evt.type")).lower() != "connect" or not _in_container(fields):
+        return ""
+    if _text(fields.get("fd.sip")) != _METADATA_IP:
+        return ""
+    return f"a connection to the cloud metadata service ({_METADATA_IP}), as its own fields record"
+
+
+_HANDED_TOOLS = frozenset({"nc", "ncat", "netcat", "socat"})
+_SHELL_WORD = r"(?:sh|bash|dash|ash|zsh|ksh|mksh|csh|tcsh|fish|busybox)"
+_HANDED_FLAG = re.compile(rf"(?:^|\s)(?:-e|--exec|--sh-exec)(?:=|\s+)(?:\S*/)?{_SHELL_WORD}(?:\s|$)")
+_SOCAT_SHELL = re.compile(rf"(?:^|[\s,])(?:EXEC|SYSTEM):['\"]?(?:\S*/)?{_SHELL_WORD}(?:['\"]|\s|,|$)")
+
+
+def _handed_shell(fields: dict[str, Any]) -> str:
+    """nc, ncat or socat executed with a shell handed to it, under any rule name (G571).
+
+    ``nc -zv`` and ``socat`` with no EXEC or SYSTEM address are clients, and stay notes. curl is not in this set:
+    its ``-e`` is a referrer.
+    """
+    if _text(fields.get("evt.type")).lower() not in EXEC_TYPES or not _in_container(fields):
+        return ""
+    name = _text(fields.get("proc.name")) or posixpath.basename(_text(fields.get("proc.exepath")))
+    if name not in _HANDED_TOOLS:
+        return ""
+    cmdline = _text(fields.get("proc.cmdline"))
+    found = _SOCAT_SHELL.search(cmdline) if name == "socat" else _HANDED_FLAG.search(cmdline)
+    if found is None:
+        return ""
+    return f"{name} hands a shell ({' '.join(found.group(0).split())}), as its own fields record"
+
+
+def _command_shape(fields: dict[str, Any]) -> str:
+    """An attack the command line itself records, under any rule name (G573-G598).
+
+    ``nc`` by its own name is already :func:`_handed_shell`. This is the rest: a busybox applet, an interpreter
+    one-liner that calls a shell, ``nsenter`` into another namespace, ``ssh -R`` or ``ssh -W``, a shell piped to
+    ``nc`` or through ``mkfifo``, and ``kubectl`` or ``oc`` talking to the API. A probe, a print, ``--help`` and
+    ``kubectl version`` stay notes.
+    """
+    if _text(fields.get("evt.type")).lower() not in EXEC_TYPES or not _in_container(fields):
+        return ""
+    from kube_noob.containment import processes
+
+    name = _text(fields.get("proc.name")) or posixpath.basename(_text(fields.get("proc.exepath")))
+    kind, what = processes.attack_command(name, _text(fields.get("proc.cmdline")))
+    if not what or (kind == "handed-shell" and name in _HANDED_TOOLS):
+        return ""
+    return f"{what}, as its own fields record"
+
+
+def _by_fields(fields: dict[str, Any]) -> tuple[str, str]:
+    """(objective, what the fields record) for a rule no stock name identifies; ("", "") when they record neither."""
+    for objective, read in (
+        ("RC-1", _terminal_shell),
+        ("RC-1", _stdio_to_network),
+        ("RC-1", _shell_redirect),
+        ("RC-1", _handed_shell),
+        ("RC-1", _command_shape),
+        ("RC-4", _metadata_connect),
+    ):
+        shown = read(fields)
+        if shown:
+            return objective, shown
+    return "", ""
+
+
 def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Quiet | RuntimeEntry | bool | None:
     """An alert, a loss, a quiet event, None for Falco's own quiet records, False when this is not a Falco event."""
     rule, priority = body.get("rule"), body.get("priority")
@@ -1501,10 +1639,12 @@ def _falco(body: dict[str, Any]) -> Alert | Canary | _Lost | _Beat | _Other | _Q
         )
         if entry is not None:
             return entry
-    # G551: a rule no list names that records a terminal shell in a container is that rule, renamed (Fable FP-6).
-    shown = _terminal_shell(fields) if syscall and objective is None else ""
-    if shown:
-        objective = "RC-1"
+    # G551, G570: a rule no list names is that stock rule when its own fields record it.
+    shown = ""
+    if syscall and objective is None:
+        found, shown = _by_fields(fields)
+        if found:
+            objective = found
     primitive = _falco_primitive(rule, fields) if objective is not None and syscall else None
     # G522: any alert's own file access, when no stock rule's name already says what it was -- below Warning too: a
     # Notice rule that shows a shell reading the token is a token read, whatever priority it was written at (rt28 H1).

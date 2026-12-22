@@ -542,6 +542,83 @@
           "min": 4.5
         }
       ]
+    },
+    "monitors": {
+      "title": "kube-noob: a quiet sensor is not a pass",
+      "cta": "uv tool install kube-noob",
+      "scenes": [
+        {
+          "kind": "alarm",
+          "min": 6.5,
+          "caption": "A quiet sensor is not a pass.",
+          "captionPos": "top",
+          "vo": "A Falco rule that never fired, a Tetragon policy that posted nothing, an audit log with no line. None of those is a contained pod.",
+          "term": [
+            "$ kube-noob posture tripwires -f ./manifests --profile profile.yaml",
+            "# warns. an unfired rule proves nothing"
+          ]
+        },
+        {
+          "kind": "arrive",
+          "min": 5.5,
+          "caption": "kube-noob runs no sensor.",
+          "vo": "kube-noob holds no key and never applies a policy. It writes the text. Your Falco or Tetragon watches. You bring the export back.",
+          "say": "kube noob holds no key and never applies a policy. It writes the text. Your Falco or Tetragon watches. You bring the export back."
+        },
+        {
+          "kind": "shell",
+          "min": 9.0,
+          "caption": "Warn first. Enforce only when asked.",
+          "vo": "posture tripwires writes Falco rules that warn and never block. With enforce it writes a Tetragon policy that only posts. It writes a policy that kills a process only when you also ask for enforce mode.",
+          "say": "posture tripwires writes Falco rules that warn and never block. With enforce it writes a Tetragon policy that only posts. It writes a policy that kills a process only when you also ask for enforce mode.",
+          "term": [
+            "kube-noob posture tripwires -f ./manifests --profile profile.yaml",
+            "kube-noob posture tripwires -f ./manifests --profile profile.yaml --enforce",
+            "kube-noob posture tripwires -f ./manifests --profile profile.yaml --enforce --enforce-mode enforce"
+          ]
+        },
+        {
+          "kind": "explain",
+          "min": 8.0,
+          "caption": "Silence is not an answer.",
+          "vo": "A contained verdict needs the assumptions a profile accepted, and the export that would take them away. A file that shows nothing is not the third answer. It is no answer.",
+          "answer": [
+            "warn: Falco rules, never a block",
+            "monitor: Tetragon posts the event and does not kill",
+            "enforce: Override and Sigkill, only when asked"
+          ]
+        },
+        {
+          "kind": "evidence",
+          "contain": "sequence",
+          "min": 12.0,
+          "caption": "What the export showed, in order.",
+          "vo": "Point sensor events at the export. kube-noob reads the sequence it finds, in order, seen inside the pod, and exits {contain.runtime_exit}. A file that shows nothing never gives that verdict back.",
+          "say": "Point sensor events at the export. kube noob reads the sequence it finds, in order, seen inside the pod, and exits {contain.runtime_exit:words}. A file that shows nothing never gives that verdict back."
+        },
+        {
+          "kind": "split",
+          "min": 7.0,
+          "caption": "Not fired is not held.",
+          "vo": "That is the whole rule. An unfired tripwire, a quiet log and a silent sensor never turn a pod into one that is contained."
+        },
+        {
+          "kind": "cta",
+          "min": 6.0,
+          "caption": "Ask it of your own exports",
+          "captionPos": "lower",
+          "vo": "Ask it of your own exports. Get it at kube-noob dot com.",
+          "say": "Ask it of your own exports. Get it at kube noob dot com.",
+          "term": [
+            "uv tool install kube-noob",
+            "kube-noob posture contain -f ./manifests --sensor-events ./exports"
+          ]
+        },
+        {
+          "kind": "end",
+          "min": 4.5
+        }
+      ]
     }
   }
 }

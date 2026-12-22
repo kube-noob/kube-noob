@@ -20,6 +20,7 @@ duplicate (see ``kube_noob.tickets``). A release-note issue that is also in the 
 from __future__ import annotations
 
 import functools
+import hashlib
 import re
 import threading
 from collections.abc import Callable
@@ -772,6 +773,52 @@ def _read_parts(files: list[Any]) -> tuple[list[Issue], dict[str, Any]]:
 def bundled() -> tuple[list[Issue], dict[str, Any]]:
     root = resources.files("kube_noob").joinpath("data", "known_issues")
     return _read_parts([f for f in root.iterdir() if f.name.endswith(".json")])
+
+
+def _json_parts(root: Any) -> list[Any]:
+    return sorted((f for f in root.iterdir() if f.name.endswith(".json")), key=lambda p: p.name)
+
+
+def _file_digest(files: list[Any]) -> str:
+    """SHA-256 of these JSON parts, by name then content. One byte of one file moves it (G587)."""
+    h = hashlib.sha256()
+    for f in files:
+        raw = f.read_bytes()
+        h.update(f"{f.name}\0{hashlib.sha256(raw).hexdigest()}\n".encode())
+    return h.hexdigest()
+
+
+def corpus_digest(data_dir: Path | None = None) -> dict[str, Any]:
+    """The known-issues files ``get_index`` would use, and why a local copy was not.
+
+    A newer local copy in ``<dataDir>/known_issues`` replaces the bundled snapshot. An older copy, one whose
+    ``retrievedAt`` is not a date, and one with no usable record do not: their digest is not reported as the corpus
+    that ran.
+    """
+    root = resources.files("kube_noob").joinpath("data", "known_issues")
+    bundled_files = _json_parts(root)
+    _, bundled_meta = _read_parts(bundled_files)
+    chosen = bundled_files
+    source = "bundled"
+    note = ""
+    local = data_dir / "known_issues" if data_dir else None
+    if local and local.is_dir():
+        local_files = _json_parts(local)
+        if local_files:
+            local_issues, local_meta = _read_parts(local_files)
+            when = local_meta.get("retrievedAt")
+            if not valid_date(when):
+                note = "a local copy in known_issues/ was not used: its retrievedAt is not a date"
+            elif not local_issues:
+                note = "a local copy in known_issues/ was not used: it held no usable record"
+            elif str(when) >= str(bundled_meta.get("retrievedAt", "")):
+                chosen, source = local_files, "data-dir"
+            else:
+                note = (
+                    "a local copy in known_issues/ was not used: its retrievedAt "
+                    f"{when} is older than the bundled release notes ({bundled_meta.get('retrievedAt')})"
+                )
+    return {"sha256": _file_digest(chosen), "files": len(chosen), "source": source, "note": note}
 
 
 def get_index(data_dir: Path | None = None) -> Index:

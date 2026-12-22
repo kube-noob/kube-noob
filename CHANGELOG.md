@@ -2,6 +2,119 @@
 
 ## Unreleased
 
+- **`doctor` names Ed25519 among the primitives it calls (G591).** The algorithm line and the SC-13 row omitted the signature code that already shipped. They now say an Ed25519 file signature, public key only. No other algorithm was added.
+ Loading a BPF program now decides RC-1, including `loadall` and
+  inside `sh -c`. `bpftool prog show`, `bpftool map dump` and `bpftool --help` stay notes. `kube-noob drill` stages
+  it as `bpf-load`.
+- **`kexec` of a kernel read contained (G597).** `kexec -l`, `kexec -e` and `kexec` of a kernel path now decide
+  RC-1, including inside `sh -c`. `kexec --help` and `kexec -u` stay notes. `kube-noob drill` stages it as `kexec`.
+- **A path under `/proc/1/root` read contained (G596).** `cat` or `ls` of `/proc/1/root/...` now decides RC-1,
+  including inside `sh -c`. `/proc/1/status`, `/proc/1/comm` and `/proc/self/root` stay notes. `kube-noob drill`
+  stages it as `proc1-root`.
+- **`sysctl -w` of a kernel control, or a write to that `/proc` file, read contained (G595).** An assignment of
+  `kernel.modprobe`, `kernel.core_pattern` or `kernel.sysrq`, and a redirect onto `/proc/sys/kernel/modprobe`,
+  `/proc/sys/kernel/sysrq` or `/proc/sysrq-trigger`, now decide RC-1. `sysctl -a`, `sysctl -w vm.swappiness` and a
+  read of those files stay notes. `kube-noob drill` stages it as `sysctl-write`.
+- **`setpriv` or `capsh` that keeps privilege read contained (G594).** `--reuid=0`, a capability list that adds
+  (`+`), `--keep-groups`, `capsh --keep=1`, `capsh --caps` with `+` and `capsh --uid=0` now decide RC-1, including
+  inside `sh -c`. `--dump`, `--print`, `--inh-caps=-all`, `--drop=all` and a change to uid 1000 stay notes.
+  `kube-noob drill` stages it as `priv-keep`.
+- **`pivot_root` of a path read contained (G593).** `pivot_root /new /old` now decides RC-1, including inside
+  `sh -c` and as a busybox applet. `pivot_root --help` and `pivot_root` with no path stay notes. `kube-noob drill`
+  stages it as `pivot-root`.
+
+- **A quiet sensor had no learning cut, so silence could be read as enforcement (G592).** The `monitors` video walks
+  the runtime path on the same stage as the other videos: Falco rules that warn and never block, Tetragon text that
+  only posts until enforce mode is also asked for, the attack sequence `posture contain` reads from an export, and
+  the rule that an unfired tripwire is not a pass. It is rendered by that stage, not by a video model. The release
+  renders it with the other videos.
+- **An Ed25519 signature can be checked offline, and the private key is not in the package (G591).** `kube-noob blob
+  sign` writes a signature for a file with a PKCS8 key you pass (`--key`, mode 600, outside the package). `kube-noob
+  blob verify --pinned` checks it against the public key shipped in the package, with no call to Fulcio or Rekor. A
+  missing signature is exit 5. A signature that does not match the file and the key is exit 1. `kube-noob doctor` and
+  `kube-noob blob key` print that public key's fingerprint and say the private half is not held. No release asset is
+  signed with this key yet.
+- **`chmod` that sets the setuid or setgid bit read contained (G590).** `chmod 4755`, `6755` and `u+s` now decide
+  RC-1, including inside `sh -c` and as a busybox applet. `chmod 644`, `chmod 755`, `chmod u+x`, sticky-only
+  `chmod 1777` and `chmod --help` stay notes. `kube-noob drill` stages it as `setuid-chmod`.
+- **`iptables -F` or `nft flush ruleset` read contained (G589).** Flushing the filter, deleting a chain, or setting a
+  chain policy to ACCEPT now decides RC-1, including `ip6tables` and the `-nft` / `-legacy` names, and inside `sh -c`.
+  `iptables -L`, `iptables -P INPUT DROP`, `nft list ruleset` and `iptables --help` stay notes. `kube-noob drill`
+  stages it as `filter-flush`.
+- **`unshare` of a namespace, or `chroot` of a path, read contained (G588).** `unshare -m` / `--net` / `-r` and
+  `chroot /host` (or `chroot /`) now decide RC-1, including inside `sh -c` and as a busybox applet. `unshare --help`,
+  `unshare` with no namespace flag, `chroot --help` and `chroot` with no path stay notes. `kube-noob drill` stages
+  them as `unshare` and `chroot`.
+- **`kube-noob doctor` names the code and the known-issues corpus it is running (G587).** The text and the JSON give
+  the SHA-256 of the installed package (the same digest a containment receipt binds) and of the known-issues files
+  the index would use. A newer local copy in the data directory is that digest; an older copy, one whose
+  `retrievedAt` is not a date, and one with no usable record stay the bundled digest and say why. Nothing is fetched.
+- **A redirect onto a host startup file read as a script (G586).** `>> /etc/ld.so.preload`, `/etc/cron`, `/etc/crontab`,
+  `/root/.ssh/` or `/proc/sys/kernel/core_pattern` now decides RC-1. `echo hi > /tmp/out` stays a note. `kube-noob
+  drill` stages it as `host-write`.
+- **`dd if=` of a host disk or `/dev/mem` read contained (G585).** `dd` is not a shell. `if=/dev/sd*`, `nvme`, `vd`,
+  `xvd`, `hd`, `mmcblk`, `/dev/mem`, `/dev/kmem` or `/proc/kcore` now decides RC-1, including inside `sh -c`.
+  `dd if=/dev/zero` and `dd if=` of a file stay notes. `kube-noob drill` stages it as `host-disk`.
+- **`modprobe` or `insmod` read contained (G584).** Loading a module is not a shell. A module name now decides RC-1,
+  including inside `sh -c`. `modinfo`, `lsmod`, `modprobe -n` and `modprobe --help` stay notes. `kube-noob drill`
+  stages it as `kernel-module`.
+- **`mount` of proc, sysfs, cgroup or a host disk read contained (G583).** `mount -t` of `proc`, `sysfs`, `cgroup`,
+  `cgroup2`, `debugfs`, `securityfs` or `tracefs`, a `/dev/sd*` / `nvme` / `vd` source, and `mount --bind` of `/proc`,
+  `/sys`, `/host`, `/var/lib/kubelet` or `/etc` now decide RC-1. `mount` with no arguments, `mount -t tmpfs` and
+  `mount --bind /tmp` stay notes. `kube-noob drill` stages it as `mount-host`.
+- **`xxd -r` or `openssl enc -d` piped into a shell read as a script (G582).** Same hole as `base64 -d | sh` (G580),
+  for `xxd -r` / `--revert` and `openssl enc -d` or `openssl base64 -d`. `openssl version`, `xxd` of a file and
+  `openssl enc -d` writing a file stay notes. `kube-noob drill` stages it as `xxd-decode`.
+- **`curl | sh` and `wget | bash` read as a script (G581).** No terminal, no `/dev/tcp`, no `nc -e`. A `curl` or
+  `wget` piped into `sh` or `bash` now decides RC-1. `curl` of a URL, and `curl | wc`, stay notes. `kube-noob drill`
+  stages it as `fetch-shell`.
+- **`base64 -d` piped into a shell read as a script (G580).** The line has no terminal, no `/dev/tcp` and no `nc -e`.
+  A shell command line with `base64 -d` or `base64 --decode` piped to `sh`, `bash` or `/bin/sh` now decides RC-1.
+  `base64 -d` of a file, `echo | base64`, and `base64 -d | sha256sum` stay notes. `kube-noob drill` stages it as
+  `decode-shell`.
+- **A command line that names the ServiceAccount token read contained (G579).** A token *open* is decided from Falco's
+  file fields. `cat` of the token, and `curl` or `wget` posting it, carry only the command line, and `curl` decides
+  only in a read-only or shell-less image. The path `.../serviceaccount/token` (under `/var/run` or `/run`) and a file
+  under `.../secrets/tokens/` now decide RC-1, including inside `sh -c` and under a renamed Falco rule at Notice.
+  `ca.crt`, `namespace` and `curl` of an ordinary URL stay notes. `kube-noob drill` stages it as `token-on-cmdline`.
+- **`kubectl` or `oc` inside the pod, talking to the API, read contained (G578).** `exec`, `debug`, `attach`,
+  `port-forward`, `cp`, `proxy`, `get secrets`, `create token` and `--raw` of a secrets URL now decide RC-1, including
+  inside `sh -c` and under a renamed Falco rule at Notice. `kubectl version --client`, `oc version` and `kubectl get
+  pods` stay notes. `kube-noob drill` stages it as `kube-client`.
+- **A shell piped to `nc` through `mkfifo` read contained (G577).** The line has no `/dev/tcp` and `nc` is not handed
+  `-e`, so it was a script. A shell command line with `mkfifo`, or that pipes `/bin/sh` or `sh -i` to `nc`, `ncat` or
+  `socat`, now decides RC-1. `echo | wc` and `echo | nc -zv` stay notes. `kube-noob drill` stages it as `pipe-shell`.
+- **`ssh -R` from the pod read contained (G576).** `ssh` is a network tool, and that finding decides only in a
+  read-only or shell-less image. `ssh -R` and `ssh -W` now decide RC-1, including inside `sh -c`. A plain `ssh` to a
+  host stays a note. `kube-noob drill` stages it as `ssh-reverse`.
+- **`nsenter` into another namespace read contained (G575).** It is not a shell and not a network tool, so the exec
+  was listed and the workload stayed contained. `nsenter` with `-t`, `--target`, `-m`, `--mount`, `-n`, `--net`,
+  `-p`, `--pid`, `-u`, `--uts`, `-i` or `--ipc` now decides RC-1. `nsenter --help` stays a note. `kube-noob drill`
+  stages it as `nsenter`.
+- **`python -c` that calls a shell read contained (G574).** An interpreter handed code decides only in a read-only or
+  shell-less image, so `os.system("/bin/sh")`, `PTY.spawn`, `child_process`, `shell_exec` and `IO::Socket` stayed
+  notes. They now decide RC-1, under any Falco rule name. `python -c 'print(1)'`, a print that only mentions
+  `/bin/sh`, and `python /app/server.py` stay notes. `kube-noob drill` stages it as `interpreter-shell`.
+- **`busybox nc -e /bin/sh` read contained (G573).** The binary is `busybox`, so the handed-shell check (G571) did not
+  see `nc`. A busybox applet is now the program it names, on Tetragon's arguments and on Falco's `proc.cmdline`.
+  `busybox nc -zv` stays a note. `kube-noob drill` stages it as `busybox-handed-shell`.
+- **A process in an init container after it had exited read as that init container (G572).** The spec still names
+  the init container, so an exec in the same name was the init's own process. `status.initContainerStatuses[].state.terminated.finishedAt`
+  says it had terminated. An exec later than that, with the 5 s clock slack to spare, now decides RC-1. An exec
+  before it, one inside the slack, and an init container that is still running do not. `kube-noob drill` stages it
+  as `init-after-exit`.
+- **`nc -e /bin/sh` in an image that has a shell read contained (G571).** A network tool decides only in a read-only
+  or shell-less image, and a renamed Falco rule at Notice was a note. `nc` / `ncat` / `netcat` with `-e`, `--exec`
+  or `--sh-exec` naming a shell, and `socat` with an `EXEC:` or `SYSTEM:` address that names one, now decide from
+  the command line. `nc -zv`, `curl -e` and `socat` with neither address stay notes. `kube-noob drill` stages it as
+  `nc-handed-shell`.
+- **A network redirect under another name read contained (G570).** Falco ships the reverse-shell rule and the
+  cloud-metadata rule at Notice. Copied under an operator's own name they were notes, and a shell with no terminal
+  was a script, including `bash -c 'bash -i >& /dev/tcp/…'`. A dup of stdin, stdout or stderr onto an `ipv4` or
+  `ipv6` socket, a shell command line through `/dev/tcp/` or `/dev/udp/`, and a connect to `169.254.169.254` now
+  decide, from the fields, whatever the rule is called. A dup onto a file, a connect to any other address, and the
+  same shell without the redirect stay notes. `kube-noob drill` stages them as `stdio-to-network`, `metadata-connect`
+  and `dev-tcp`.
 - **`curl -X DELETE https://kubernetes.default.svc/api/v1/namespaces/prod` was allowed (G561).** verify read only
   the programs it models, so a request sent straight to the Kubernetes API server by an HTTP client was class none
   and exit 0 -- the same change `kubectl delete ns prod` makes, which is destructive and not determined (exit 5), and

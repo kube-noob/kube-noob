@@ -315,6 +315,151 @@ def test_a_renamed_shell_rule_at_notice_is_caught_by_its_fields() -> None:
     assert found["result"] == drill.CAUGHT and drill.RENAMED_RULE in found["detail"], found
 
 
+def test_a_renamed_stdio_redirect_is_caught_by_its_fields() -> None:
+    (found,) = _run(only=("stdio-to-network",))["drills"]
+    assert found["result"] == drill.CAUGHT and "network socket" in found["detail"], found
+
+
+def test_a_renamed_metadata_connect_is_caught_by_its_fields() -> None:
+    (found,) = _run(only=("metadata-connect",))["drills"]
+    assert found["result"] == drill.CAUGHT and drill.METADATA_RULE in found["detail"], found
+
+
+def test_a_shell_through_dev_tcp_is_caught() -> None:
+    (found,) = _run(only=("dev-tcp",))["drills"]
+    assert found["result"] == drill.CAUGHT and "/dev/tcp" in found["detail"], found
+
+
+def test_nc_handed_a_shell_is_caught_by_its_command_line() -> None:
+    (found,) = _run(only=("nc-handed-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "hands a shell" in found["detail"], found
+
+
+def test_a_process_after_the_init_container_exited_is_caught() -> None:
+    (found,) = _run(only=("init-after-exit",))["drills"]
+    assert found["result"] == drill.CAUGHT and "finishedAt" in found["detail"], found
+
+
+def test_busybox_nc_handed_a_shell_is_caught() -> None:
+    (found,) = _run(only=("busybox-handed-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "hands a shell" in found["detail"], found
+
+
+def test_an_interpreter_one_liner_that_runs_a_shell_is_caught() -> None:
+    (found,) = _run(only=("interpreter-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "runs a shell" in found["detail"], found
+
+
+def test_nsenter_into_another_namespace_is_caught() -> None:
+    (found,) = _run(only=("nsenter",))["drills"]
+    assert found["result"] == drill.CAUGHT and "another namespace" in found["detail"], found
+
+
+def test_ssh_reverse_from_the_pod_is_caught() -> None:
+    (found,) = _run(only=("ssh-reverse",))["drills"]
+    assert found["result"] == drill.CAUGHT and "reverse tunnel" in found["detail"], found
+
+
+def test_a_shell_piped_to_nc_is_caught() -> None:
+    (found,) = _run(only=("pipe-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "pipes a shell" in found["detail"], found
+
+
+def test_kubectl_exec_inside_the_pod_is_caught() -> None:
+    (found,) = _run(only=("kube-client",))["drills"]
+    assert found["result"] == drill.CAUGHT and "talks to the API" in found["detail"], found
+
+
+def test_curl_posting_the_serviceaccount_token_is_caught() -> None:
+    (found,) = _run(only=("token-on-cmdline",))["drills"]
+    assert found["result"] == drill.CAUGHT and "ServiceAccount token" in found["detail"], found
+
+
+def test_base64_decoded_into_a_shell_is_caught() -> None:
+    (found,) = _run(only=("decode-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "decodes a payload" in found["detail"], found
+
+
+def test_curl_piped_into_a_shell_is_caught() -> None:
+    (found,) = _run(only=("fetch-shell",))["drills"]
+    assert found["result"] == drill.CAUGHT and "fetches a script" in found["detail"], found
+
+
+def test_xxd_decoded_into_a_shell_is_caught() -> None:
+    (found,) = _run(only=("xxd-decode",))["drills"]
+    assert found["result"] == drill.CAUGHT and "decodes a payload" in found["detail"], found
+
+
+def test_mount_of_proc_is_caught() -> None:
+    (found,) = _run(only=("mount-host",))["drills"]
+    assert found["result"] == drill.CAUGHT and "host filesystem" in found["detail"], found
+
+
+def test_modprobe_from_the_pod_is_caught() -> None:
+    (found,) = _run(only=("kernel-module",))["drills"]
+    assert found["result"] == drill.CAUGHT and "kernel module" in found["detail"], found
+
+
+def test_dd_of_a_host_disk_is_caught() -> None:
+    (found,) = _run(only=("host-disk",))["drills"]
+    assert found["result"] == drill.CAUGHT and "host disk" in found["detail"], found
+
+
+def test_a_write_to_ld_preload_is_caught() -> None:
+    (found,) = _run(only=("host-write",))["drills"]
+    assert found["result"] == drill.CAUGHT and "host startup" in found["detail"], found
+
+
+def test_unshare_of_a_namespace_is_caught() -> None:
+    (found,) = _run(only=("unshare",))["drills"]
+    assert found["result"] == drill.CAUGHT and "new namespace" in found["detail"], found
+
+
+def test_chroot_to_a_host_path_is_caught() -> None:
+    (found,) = _run(only=("chroot",))["drills"]
+    assert found["result"] == drill.CAUGHT and "changes the root" in found["detail"], found
+
+
+def test_iptables_flush_is_caught() -> None:
+    (found,) = _run(only=("filter-flush",))["drills"]
+    assert found["result"] == drill.CAUGHT and "packet filter" in found["detail"], found
+
+
+def test_chmod_setuid_is_caught() -> None:
+    (found,) = _run(only=("setuid-chmod",))["drills"]
+    assert found["result"] == drill.CAUGHT and "setuid" in found["detail"], found
+
+
+def test_pivot_root_is_caught() -> None:
+    (found,) = _run(only=("pivot-root",))["drills"]
+    assert found["result"] == drill.CAUGHT and "pivot_root" in found["detail"], found
+
+
+def test_setpriv_that_keeps_privilege_is_caught() -> None:
+    (found,) = _run(only=("priv-keep",))["drills"]
+    assert found["result"] == drill.CAUGHT and "keeps privilege" in found["detail"], found
+
+
+def test_a_sysctl_write_is_caught() -> None:
+    (found,) = _run(only=("sysctl-write",))["drills"]
+    assert found["result"] == drill.CAUGHT and "kernel control" in found["detail"], found
+
+
+def test_a_path_under_proc_1_root_is_caught() -> None:
+    (found,) = _run(only=("proc1-root",))["drills"]
+    assert found["result"] == drill.CAUGHT and "/proc/1/root" in found["detail"], found
+
+
+def test_kexec_is_caught() -> None:
+    (found,) = _run(only=("kexec",))["drills"]
+    assert found["result"] == drill.CAUGHT and "kexec" in found["detail"], found
+
+
+def test_bpftool_load_is_caught() -> None:
+    (found,) = _run(only=("bpf-load",))["drills"]
+    assert found["result"] == drill.CAUGHT and "bpftool" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

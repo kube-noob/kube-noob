@@ -172,6 +172,15 @@ bundles as release assets is the fix and is owed; until it lands, the honest sta
 operator cannot verify a kube-noob release from the release alone**, and the digests in `sbom.spdx.json` plus
 `sha256sum` are what they have.
 
+There is a separate check that does not ask Fulcio or Rekor, and it does not close that gap by itself. `kube-noob
+blob verify FILE --signature FILE.sig --pinned` checks an Ed25519 signature against the one public key in the
+package (`src/kube_noob/data/release_ed25519.pub`, printed by `kube-noob blob key` and by `kube-noob doctor`). The
+private key is not in the repository and not in the package. `blob sign --key` will use a PKCS8 file you keep
+outside the package, mode 600, and refuses a key that is inside the package or readable by anyone else. A missing
+signature is exit 5, not a pass. **No release asset is signed with this key yet**, so `--pinned` does not make a
+wheel or image from GitHub verified. It verifies a file you signed. Keyless `cosign verify` above is still how a
+machine with a network checks the image.
+
 Two things this does not say. The evidence receipts are a different claim and are unaffected: they are
 digest-bound and replayable, they are not signatures, and `receipt verify` needs no network (see above). And
 nothing here is a reason to skip verification where a network exists -- the commands work, they are the right
