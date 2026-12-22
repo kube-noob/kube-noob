@@ -111,7 +111,7 @@ if need pip-audit "ci/lint: pip-audit on requirements.lock"; then
 fi
 
 # ---- ci/test: the coverage floor is part of the gate, so run pytest the way CI runs it.
-"$py" -m pytest --cov --cov-report=term-missing:skip-covered --cov-fail-under=80 -q
+"$py" -m pytest -n auto --dist loadfile --cov --cov-report=term-missing:skip-covered --cov-fail-under=80 -q
 "$py" -m kube_noob selftest
 
 # ---- ci/test: the wheel is built, installed clean, and driven -- none of which `pytest` touches.

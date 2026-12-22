@@ -190,6 +190,14 @@ def test_the_release_cadence_claim_counts_the_tags_that_exist() -> None:
     root = Path(__file__).resolve().parents[1]
     if not git or not (root / ".git").exists():
         pytest.skip("not a git checkout")
+    # A shallow clone (CI's checkout) holds whichever tags something fetched into it: another test fetches v0.9.2
+    # on demand, so under pytest-xdist this counted 1 tag or 0 depending on which file ran first. Only a full
+    # clone knows how many releases there are.
+    shallow = subprocess.run(
+        [git, "rev-parse", "--is-shallow-repository"], capture_output=True, text=True, cwd=root, check=False
+    ).stdout.strip()
+    if shallow != "false":
+        pytest.skip("a shallow clone does not hold every release tag")
     tags = subprocess.run(
         [git, "tag", "--list", "v*.*.*"], capture_output=True, text=True, cwd=root, check=False
     ).stdout.split()

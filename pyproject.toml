@@ -49,6 +49,9 @@ dev = [
   "anthropic>=2.0,<3",
   "pytest>=8.3",
   "pytest-cov>=5",
+  # Runs the suite across the runner's cores (`-n auto --dist loadfile`): one process took 25 to 55 minutes per
+  # Python version for 15,000 tests, most of it the coverage tracer.
+  "pytest-xdist>=3.6",
   # Pinned exactly, not floored. `ruff>=0.8` installed whatever was newest, so a ruff release that adds a lint
   # rule turned every open pull request red with no change to this repository, and the version a contributor
   # had locally was a different linter from the one the `lint` job ran. Bump it deliberately, in its own commit.
