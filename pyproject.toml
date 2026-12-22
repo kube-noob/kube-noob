@@ -55,7 +55,7 @@ dev = [
   # Pinned exactly, not floored. `ruff>=0.8` installed whatever was newest, so a ruff release that adds a lint
   # rule turned every open pull request red with no change to this repository, and the version a contributor
   # had locally was a different linter from the one the `lint` job ran. Bump it deliberately, in its own commit.
-  "ruff==0.17.7",
+  "ruff==0.17.8",
   "mypy==2.5.0",
   "types-PyYAML>=6.0",
   "build>=1.2",
