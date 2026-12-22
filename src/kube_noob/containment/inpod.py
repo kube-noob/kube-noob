@@ -56,6 +56,7 @@ from kube_noob.attack_paths import (
     _sites,
     _strs,
 )
+from kube_noob.audit import pss
 from kube_noob.audit.podspec import EMBEDDED_CONTAINER_KEYS, INJECTED_CONTAINERS
 from kube_noob.audit.rules import DANGEROUS_CAPS, PSS_RESTRICTED_ALLOWED_ADD
 from kube_noob.containment.model import Absence, Edge, ObjectiveResult, Source
@@ -76,24 +77,12 @@ BASIS = "pod security standards restricted, as read by kube_noob.containment.inp
 RESTRICTED_VOLUMES = frozenset(
     {"configMap", "csi", "downwardAPI", "emptyDir", "ephemeral", "persistentVolumeClaim", "projected", "secret"}
 )
-#: Pod Security `baseline`'s safe sysctls (the restricted profile inherits the list).
-SAFE_SYSCTLS = frozenset(
-    {
-        "kernel.shm_rmid_forced",
-        "net.ipv4.ip_local_port_range",
-        "net.ipv4.ip_unprivileged_port_start",
-        "net.ipv4.tcp_syncookies",
-        "net.ipv4.ping_group_range",
-        "net.ipv4.ip_local_reserved_ports",
-        "net.ipv4.tcp_keepalive_time",
-        "net.ipv4.tcp_fin_timeout",
-        "net.ipv4.tcp_keepalive_intvl",
-        "net.ipv4.tcp_keepalive_probes",
-    }
-)
-#: The SELinux types `baseline` allows; a user or a role of any value is refused.
-SAFE_SELINUX_TYPES = frozenset({"", "container_t", "container_init_t", "container_kvm_t", "container_engine_t"})
-_APPARMOR_ANNOTATION = "container.apparmor.security.beta.kubernetes.io/"
+#: Pod Security `baseline`'s safe sysctls and SELinux types (the restricted profile inherits both). The values, and
+#: every judgement of the SELinux, AppArmor, HostProcess and sysctl fields below, are `kube_noob.audit.pss`'s, which
+#: the audit's KN-S042..KN-S045 read too, so the two cannot disagree about a value (G599).
+SAFE_SYSCTLS = pss.SAFE_SYSCTLS
+SAFE_SELINUX_TYPES = pss.SAFE_SELINUX_TYPES
+_APPARMOR_ANNOTATION = pss.APPARMOR_ANNOTATION
 _POD_BOOLS = ("hostPID", "hostIPC", "hostNetwork")
 #: The built-in SCCs that set every restricted field a manifest may leave unset (OpenShift 4.11 and later).
 RESTRICTED_SCCS = frozenset({"restricted-v2", "nonroot-v2"})
@@ -221,19 +210,15 @@ def _pod_level(b: _Builder, spec: dict[str, Any], base: str) -> dict[str, Any] |
     if not isinstance(raw, dict):
         b.unknown("spec:malformed securityContext", f"{base}securityContext")
         return None
-    hp = _get(raw, "windowsOptions", "hostProcess")
-    if hp is not None and not isinstance(hp, bool):
+    if pss.host_process(raw.get("windowsOptions")) == pss.MALFORMED:
         b.unknown("spec:malformed windowsOptions.hostProcess", f"{base}securityContext.windowsOptions.hostProcess")
-    sysctls = raw.get("sysctls")
-    if sysctls is not None and not isinstance(sysctls, list):
-        b.unknown("spec:malformed sysctls", f"{base}securityContext.sysctls")
-    for j, s in enumerate(_list(sysctls)):
-        at = f"{base}securityContext.sysctls[{j}]"
-        name = s.get("name") if isinstance(s, dict) else None
-        if not isinstance(name, str):
-            b.unknown("spec:malformed sysctl", at)
-        elif name not in SAFE_SYSCTLS:
-            b.holds(f"unsafe sysctl {name}", at)
+    for j, verdict, name in pss.sysctls(raw.get("sysctls")):
+        if j is None:
+            b.unknown("spec:malformed sysctls", f"{base}securityContext.sysctls")
+        elif verdict == pss.MALFORMED:
+            b.unknown("spec:malformed sysctl", f"{base}securityContext.sysctls[{j}]")
+        else:
+            b.holds(f"unsafe sysctl {name}", f"{base}securityContext.sysctls[{j}]")
     return raw
 
 
@@ -346,21 +331,21 @@ def _container(
     # AppArmor: the field, or the annotation for this container.
     apparmor, apparmor_at = eff("appArmorProfile")
     if apparmor is not None and not windows:
-        kind = apparmor.get("type") if isinstance(apparmor, dict) else None
-        if kind == "Unconfined":
+        verdict = pss.apparmor_profile(apparmor)
+        if verdict == pss.FORBIDDEN:
             b.holds("AppArmor unconfined", apparmor_at)
-        elif kind not in {"RuntimeDefault", "Localhost"}:
+        elif verdict == pss.MALFORMED:
             b.unknown("spec:malformed appArmorProfile", apparmor_at)
         else:
             b.ruled_out("AppArmor unconfined", apparmor_at)
     name = c.get("name")
     key = f"{_APPARMOR_ANNOTATION}{name}"
     if isinstance(name, str) and key in annotations and not windows:
-        note = annotations[key]
         note_at = f"metadata.annotations.{key}"
-        if note == "unconfined":
+        verdict = pss.apparmor_annotation(annotations[key])
+        if verdict == pss.FORBIDDEN:
             b.holds("AppArmor unconfined (annotation)", note_at)
-        elif not (note == "runtime/default" or (isinstance(note, str) and note.startswith("localhost/"))):
+        elif verdict == pss.MALFORMED:
             b.unknown("AppArmor annotation outside runtime/default and localhost/*", note_at)
         else:
             b.ruled_out("AppArmor unconfined (annotation)", note_at)
@@ -368,21 +353,19 @@ def _container(
     # SELinux: a type outside the container types, or any user or role.
     selinux, selinux_at = eff("seLinuxOptions")
     if selinux is not None and not windows:
-        if not isinstance(selinux, dict):
-            b.unknown("spec:malformed seLinuxOptions", selinux_at)
-        else:
-            if str(selinux.get("type") or "") not in SAFE_SELINUX_TYPES:
-                b.holds(f"SELinux type {selinux.get('type')}", f"{selinux_at}.type")
-            for f in ("user", "role"):
-                if selinux.get(f):
-                    b.holds(f"SELinux {f} {selinux.get(f)}", f"{selinux_at}.{f}")
+        for f, verdict, value in pss.selinux(selinux):
+            if not f:
+                b.unknown("spec:malformed seLinuxOptions", selinux_at)
+            elif verdict == pss.MALFORMED:
+                b.unknown(f"spec:malformed seLinuxOptions.{f}", f"{selinux_at}.{f}")
+            else:
+                b.holds(f"SELinux {f} {value}", f"{selinux_at}.{f}")
 
     if "privileged" in sc and not isinstance(sc["privileged"], bool):
         b.unknown("spec:malformed privileged", f"{at}.securityContext.privileged")
     if sc.get("procMount") not in (None, "Default", "Unmasked"):
         b.unknown("spec:malformed procMount", f"{at}.securityContext.procMount")
-    hp = _get(sc, "windowsOptions", "hostProcess")
-    if hp is not None and not isinstance(hp, bool):
+    if pss.host_process(sc.get("windowsOptions")) == pss.MALFORMED:
         b.unknown("spec:malformed windowsOptions.hostProcess", f"{at}.securityContext.windowsOptions.hostProcess")
     b.closed("no other step up", at)
 

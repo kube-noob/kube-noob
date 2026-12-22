@@ -192,6 +192,11 @@ RULE_CONTROLS: dict[str, tuple[str, ...]] = {
     "KN-S021": ("SI-2", "CM-7", "SC-39"),  # a deprecated volume driver with a published breakout
     "KN-S022": ("SI-2", "SC-39", "CM-7"),
     "KN-S023": ("SI-2", "SC-39"),
+    # Pod Security baseline fields no other rule read (G599): each lifts a layer of the container's isolation.
+    "KN-S042": ("AC-6", "CM-7", "SC-39"),
+    "KN-S043": ("AC-6", "CM-7", "SC-39"),
+    "KN-S044": ("AC-6", "CM-7", "SC-39"),  # a host process: as KN-S001 is
+    "KN-S045": ("CM-7", "SC-39"),
     "KN-S024": ("SI-2", "SA-22"),  # a component below its fixed releases, from a retired project
     "KN-S025": ("SI-2", "SI-10", "SC-39"),  # shell syntax in a path kubelet handed to PowerShell
     "KN-S026": ("IA-5(7)", "SC-28"),

@@ -1234,7 +1234,7 @@ What each one checks:
 
 What each one checks:
 
-- **SPEC-POD** Pod and control-plane security settings: 27 checks: KN-S001, KN-S002, KN-S003, KN-S005, KN-S006, KN-S007, KN-S008, KN-S009, KN-S010, KN-S011, KN-S014, KN-S019, KN-S020, KN-S021, KN-S022, KN-S023, KN-S025, KN-S029, KN-S030, KN-S031, KN-S032, KN-S035, KN-S037, KN-S038, KN-S039, KN-S040, KN-S041.
+- **SPEC-POD** Pod and control-plane security settings: 31 checks: KN-S001, KN-S002, KN-S003, KN-S005, KN-S006, KN-S007, KN-S008, KN-S009, KN-S010, KN-S011, KN-S014, KN-S019, KN-S020, KN-S021, KN-S022, KN-S023, KN-S025, KN-S029, KN-S030, KN-S031, KN-S032, KN-S035, KN-S037, KN-S038, KN-S039, KN-S040, KN-S041, KN-S042, KN-S043, KN-S044, KN-S045.
 - **SPEC-RBAC** RBAC grants: KN-S015 RBAC wildcard grants; KN-S016 Binding to cluster-admin; KN-S017 RBAC privilege-escalation paths; KN-S028 RBAC binding grants a role to everyone.
 - **SPEC-SECRET** Credentials in manifests: KN-S013 Secret value hard-coded in environment; KN-S018 Secret material committed in manifests; KN-S026 Credential stored in a ConfigMap; KN-S027 Legacy ServiceAccount token Secret.
 - **SPEC-NET** Network exposure and policy: 16 checks: KN-N001, KN-N002, KN-N003, KN-N004, KN-N005, KN-N006, KN-N007, KN-N008, KN-N009, KN-N010, KN-N011, KN-N012, KN-N013, KN-N014, KN-V015, KN-V016.

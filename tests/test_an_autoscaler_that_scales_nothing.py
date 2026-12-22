@@ -282,7 +282,7 @@ def test_no_rule_matches_a_scale_target_inline_any_more() -> None:
     """One resolver. A fourth inline `ref.get("name") == d.name` is how two rules come to disagree about a target."""
     audit = ROOT / "src" / "kube_noob" / "audit"
     callers: dict[str, int] = {}
-    for module in ("rules.py", "cprules.py"):
+    for module in ("rules.py", "cprules.py", "pssrules.py"):
         tree = ast.parse((audit / module).read_text(encoding="utf-8"))
         for fn in (n for n in tree.body if isinstance(n, ast.FunctionDef)):
             source = ast.unparse(fn)

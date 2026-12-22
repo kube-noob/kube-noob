@@ -68,7 +68,7 @@ Claude on Google Vertex AI with Assured Workloads, or a model you host inside th
 - No 3PAO assessment, Iron Bank listing, DISA STIG review of the image, or CISA secure software development
   attestation has been done.
 
-## The 103 audit rules and their controls
+## The 107 audit rules and their controls
 
 | Rule | What it checks | NIST SP 800-53 Rev. 5 controls |
 |---|---|---|
@@ -144,6 +144,10 @@ Claude on Google Vertex AI with Assured Workloads, or a model you host inside th
 | KN-S039 | etcd serves clients or peers in plaintext, or without client certificates | SC-8, SC-8(1), AC-3 |
 | KN-S040 | OpenShift API server does not encrypt resources at rest | SC-28, SC-28(1) |
 | KN-S041 | OpenShift LDAP identity provider connects without TLS | SC-8, SC-8(1), IA-5 |
+| KN-S042 | SELinux type, user or role outside Pod Security baseline | AC-6, CM-7, SC-39 |
+| KN-S043 | AppArmor unconfined | AC-6, CM-7, SC-39 |
+| KN-S044 | Windows HostProcess container | AC-6, CM-7, SC-39 |
+| KN-S045 | Pod sysctl outside the Pod Security baseline safe set | CM-7, SC-39 |
 | KN-ST001 | ReadWriteMany requested from a ReadWriteOnce-only StorageClass | CM-6 |
 | KN-ST002 | ReadWriteOnce volume shared by a rolling Deployment | CM-6, CP-10 |
 | KN-ST003 | Zonal storage with Immediate volume binding | SC-36, CM-6 |

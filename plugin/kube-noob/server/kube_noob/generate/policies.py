@@ -37,6 +37,7 @@ from typing import Any, Literal
 import yaml
 
 from kube_noob import __version__
+from kube_noob.audit import pss
 from kube_noob.audit.exceptions import Checked
 from kube_noob.audit.rbacscope import (
     BOOTSTRAP_LABELS,
@@ -65,7 +66,7 @@ from kube_noob.audit.rules import (
     Rule,
     ingress_nginx_vulnerable_tag_regex,
 )
-from kube_noob.catalog import OPENSHIFT_FAMILY, PROVISIONERS, ROSA_FAMILY, SOURCES, parse_minor
+from kube_noob.catalog import OPENSHIFT_FAMILY, PROVISIONERS, ROSA_FAMILY, SOURCES, k8s_version_for, parse_minor
 
 Engine = Literal["vap", "kyverno"]
 Mode = Literal["audit", "enforce"]
@@ -571,6 +572,69 @@ def registry_cel(allowed: Sequence[str]) -> str | None:
     return f"variables.containers.all(c, !has(c.image) || c.image.matches('{_BLANK_IMAGE}') || {allowed_cel})"
 
 
+def _apparmor_annotations_ok(meta: str) -> str:
+    """Every AppArmor annotation in ``meta`` (a metadata path) is one Pod Security baseline allows (`pss`)."""
+    v = f"{meta}.annotations[k]"
+    ok = f"({v} == '' || {v} == 'runtime/default' || ({v}.startsWith('localhost/') && {v} != 'localhost/'))"
+    return f"{meta}.annotations.all(k, !k.startsWith('{pss.APPARMOR_ANNOTATION}') || {ok})"
+
+
+def _k8s_minor(platform: str, platform_version: str | None) -> tuple[int, int] | None:
+    """The Kubernetes minor the audit's context reads for this target (`engine.build_context`); None, the newest
+    lists, only where the audit itself would refuse the version."""
+    try:
+        return parse_minor(k8s_version_for(platform, platform_version))
+    except ValueError:
+        return None
+
+
+def _pss_checks(minor: tuple[int, int] | None) -> list[Check]:
+    """KN-S042..KN-S045 (G599): each field where Pod Security admission reads it -- the pod's own value and each
+    container's -- against the values `kube_noob.audit.pss` allows at this Kubernetes minor. A value of a shape the
+    API refuses (which the audit calls undetermined) never reaches a validating policy: object validation runs
+    first."""
+    types = _quoted(sorted(pss.safe_selinux_types(minor)))
+    sysctls = _quoted(sorted(pss.safe_sysctls(minor)))
+    safe_aa = _quoted(sorted(pss.SAFE_APPARMOR_TYPES))
+
+    def selinux(v: str) -> str:
+        o = f"{v}.seLinuxOptions"
+        return (
+            f"(!has({o}) || ((!has({o}.type) || {o}.type in {types}) && "
+            f"(!has({o}.user) || {o}.user == '') && (!has({o}.role) || {o}.role == '')))"
+        )
+
+    def apparmor(v: str) -> str:
+        return f"(!has({v}.appArmorProfile) || {v}.appArmorProfile.type in {safe_aa})"
+
+    def host_process(v: str) -> str:
+        return f"!(has({v}.windowsOptions) && has({v}.windowsOptions.hostProcess) && {v}.windowsOptions.hostProcess)"
+
+    def per_container(judge: Any) -> str:
+        return f"variables.containers.all(c, !has(c.securityContext) || {judge('c.securityContext')})"
+
+    template = "object.spec.template"
+    cron = "object.spec.jobTemplate.spec.template"
+    annotations = (
+        f"object.kind != 'Pod' || !has(object.metadata.annotations) || {_apparmor_annotations_ok('object.metadata')}",
+        f"object.kind != 'CronJob' || !has({cron}.metadata) || !has({cron}.metadata.annotations) || "
+        f"{_apparmor_annotations_ok(f'{cron}.metadata')}",
+        f"object.kind in ['Pod', 'CronJob'] || !has({template}.metadata) || !has({template}.metadata.annotations) || "
+        f"{_apparmor_annotations_ok(f'{template}.metadata')}",
+    )
+    return [
+        Check("KN-S042", _POD_KINDS, (selinux("variables.podSC"), per_container(selinux)), pod=True),
+        Check("KN-S043", _POD_KINDS, (apparmor("variables.podSC"), per_container(apparmor), *annotations), pod=True),
+        Check("KN-S044", _POD_KINDS, (host_process("variables.podSC"), per_container(host_process)), pod=True),
+        Check(
+            "KN-S045",
+            _POD_KINDS,
+            (f"!has(variables.podSC.sysctls) || variables.podSC.sysctls.all(s, has(s.name) && s.name in {sysctls})",),
+            pod=True,
+        ),
+    ]
+
+
 def _checks(
     platform: str,
     platform_version: str | None,
@@ -799,6 +863,7 @@ def _checks(
             ),
             pod=True,
         ),
+        *_pss_checks(_k8s_minor(platform, platform_version)),
         Check(
             "KN-S024",
             _POD_KINDS,

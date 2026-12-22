@@ -60,8 +60,8 @@ specific and generate there but have nothing to match on plain Kubernetes:
 
 | Platform | Rules generated | Not generated |
 | --- | --- | --- |
-| kubernetes | 48 | 55 |
-| openshift 4.20 | 55 | 48 |
+| kubernetes | 52 | 55 |
+| openshift 4.20 | 59 | 48 |
 
 Run `kube-noob policy generate --platform <your platform>` and read the header for the list that applies to you.
 The reasons fall into three honest categories:
