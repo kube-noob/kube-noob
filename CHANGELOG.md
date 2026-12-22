@@ -115,6 +115,17 @@
   decide, from the fields, whatever the rule is called. A dup onto a file, a connect to any other address, and the
   same shell without the redirect stay notes. `kube-noob drill` stages them as `stdio-to-network`, `metadata-connect`
   and `dev-tcp`.
+- **`curl -X DELETE https://kubernetes.default.svc/api/v1/namespaces/prod` was allowed (G561).** verify read only
+  the programs it models, so a request sent straight to the Kubernetes API server by an HTTP client was class none
+  and exit 0 -- the same change `kubectl delete ns prod` makes, which is destructive and not determined (exit 5), and
+  the Claude Code hook let it through silently. curl, wget, HTTPie (`http`, `https`) and xh (`xh`, `xhs`) are now
+  read: a request to the API server (its in-cluster name, `$KUBERNETES_SERVICE_HOST`, port 6443, `kubectl proxy` on
+  loopback, or a path only the API server serves) whose method is POST, PUT or PATCH is `changes-state`, DELETE is
+  `destructive`, and both are not determined; a method set at run time is not determined too, and an `exec`,
+  `attach`, `portforward` or `proxy` subresource is `runs-code`. A GET, HEAD or OPTIONS is `read-only` and allowed,
+  like `kubectl get`, with the method curl itself would send (the last `-X`, `-G` turning `-d` into a query). A
+  request to any other host, and a URL that is one variable verify cannot read, keep their old answer. A credential
+  in the request (`-H 'Authorization: ...'`, `-u`, `--auth`, a cookie) is never shown.
 - **A time a second on the wrong side of another clock decided (G560).** `--collected-at` is the collector's clock,
   the audit log the API server's, Falco and canaries each node's. A Falco snapshot a moment after the audit log ended
   proved the whole window, and a write a second before the collection was taken to be in the export. Across two clocks
