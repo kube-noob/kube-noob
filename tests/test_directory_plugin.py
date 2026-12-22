@@ -675,13 +675,16 @@ def test_the_plugin_names_no_package_launcher_and_no_engine_that_fetches_one() -
     assert not [c for c in _commands() if c.runs and "kubectl" in c.line]
 
 
-def test_the_icon_is_at_the_plugin_root() -> None:
-    """The manifest reference: "Put every other plugin file at the plugin root, not inside `.claude-plugin/`"."""
+def test_the_icon_is_where_the_directory_reads_it() -> None:
+    """The directory's check on the 0.15.0 submission (2026-12-22): "Icon isn't at .claude-plugin/icon.png. Move the
+    icon to .claude-plugin/icon.png." The manifest reference once said every file but plugin.json goes at the plugin
+    root, and this test held the icon there; the directory, which is the only reader of `icon`, now asks for it
+    beside plugin.json, as plugin/kube-noob already has it."""
     manifest = json.loads((LITE / ".claude-plugin" / "plugin.json").read_text())
-    icon = manifest["icon"]
-    assert icon.startswith("./") and not icon.startswith("./.claude-plugin/"), icon
-    assert (LITE / icon).is_file()
-    assert [p.name for p in (LITE / ".claude-plugin").iterdir()] == ["plugin.json"]
+    assert manifest["icon"] == "./.claude-plugin/icon.png"
+    assert (LITE / manifest["icon"]).is_file()
+    assert sorted(p.name for p in (LITE / ".claude-plugin").iterdir()) == ["icon.png", "plugin.json"]
+    assert not (LITE / "icon.png").exists()
 
 
 # --- every command's table row is checked against the command's real output -------------------------------------

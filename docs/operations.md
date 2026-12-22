@@ -97,7 +97,7 @@ earns one refusal per category and the findings cannot be cleared by fixing anyt
 rejections of that folder mean.
 
 `plugin/kube-noob-skills` is the same seven skills driving the CLI the user installs themselves, and it is eleven
-files: seven `SKILL.md`, `README.md`, `LICENSE`, `.claude-plugin/plugin.json` and a 512x512 `icon.png`. It carries no
+files: seven `SKILL.md`, `README.md`, `LICENSE`, `.claude-plugin/plugin.json` and a 512x512 `.claude-plugin/icon.png`. It carries no
 hook, no MCP server, no package-manager file, no lockfile and no code. `claude plugin validate` passes on it with
 nothing to report. What that command does not check, and what was checked by hand (G380): every text file is ASCII or
 UTF-8 with no NUL byte, no file begins `#!`, the icon is a real PNG and not an archive wearing the name, the largest
