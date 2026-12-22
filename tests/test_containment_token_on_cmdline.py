@@ -53,9 +53,7 @@ def test_the_negative_control_the_namespace_file_and_a_plain_curl_stay_notes() -
     )
     assert _kinds(report, deciding=True) == []
     assert _workload(report)["verdict"] == "contained"
-    report = _processes(
-        [_exec("/bin/cat", args="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")], _docs(IMAGE)
-    )
+    report = _processes([_exec("/bin/cat", args="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")], _docs(IMAGE))
     assert _kinds(report, deciding=True) == []
     report = _processes([_exec("/usr/bin/curl", args="https://example.invalid/health")], _docs(IMAGE))
     assert _kinds(report, deciding=True) == []

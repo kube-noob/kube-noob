@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **`doctor` names Ed25519 among the primitives it calls (G591).** The algorithm line and the SC-13 row omitted the signature code that already shipped. They now say an Ed25519 file signature, public key only. No other algorithm was added.
+ Loading a BPF program now decides RC-1, including `loadall` and
+  inside `sh -c`. `bpftool prog show`, `bpftool map dump` and `bpftool --help` stay notes. `kube-noob drill` stages
+  it as `bpf-load`.
+- **`kexec` of a kernel read contained (G597).** `kexec -l`, `kexec -e` and `kexec` of a kernel path now decide
+  RC-1, including inside `sh -c`. `kexec --help` and `kexec -u` stay notes. `kube-noob drill` stages it as `kexec`.
+- **A path under `/proc/1/root` read contained (G596).** `cat` or `ls` of `/proc/1/root/...` now decides RC-1,
+  including inside `sh -c`. `/proc/1/status`, `/proc/1/comm` and `/proc/self/root` stay notes. `kube-noob drill`
+  stages it as `proc1-root`.
+- **`sysctl -w` of a kernel control, or a write to that `/proc` file, read contained (G595).** An assignment of
+  `kernel.modprobe`, `kernel.core_pattern` or `kernel.sysrq`, and a redirect onto `/proc/sys/kernel/modprobe`,
+  `/proc/sys/kernel/sysrq` or `/proc/sysrq-trigger`, now decide RC-1. `sysctl -a`, `sysctl -w vm.swappiness` and a
+  read of those files stay notes. `kube-noob drill` stages it as `sysctl-write`.
+- **`setpriv` or `capsh` that keeps privilege read contained (G594).** `--reuid=0`, a capability list that adds
+  (`+`), `--keep-groups`, `capsh --keep=1`, `capsh --caps` with `+` and `capsh --uid=0` now decide RC-1, including
+  inside `sh -c`. `--dump`, `--print`, `--inh-caps=-all`, `--drop=all` and a change to uid 1000 stay notes.
+  `kube-noob drill` stages it as `priv-keep`.
+- **`pivot_root` of a path read contained (G593).** `pivot_root /new /old` now decides RC-1, including inside
+  `sh -c` and as a busybox applet. `pivot_root --help` and `pivot_root` with no path stay notes. `kube-noob drill`
+  stages it as `pivot-root`.
+
 - **A quiet sensor had no learning cut, so silence could be read as enforcement (G592).** The `monitors` video walks
   the runtime path on the same stage as the other videos: Falco rules that warn and never block, Tetragon text that
   only posts until enforce mode is also asked for, the attack sequence `posture contain` reads from an export, and

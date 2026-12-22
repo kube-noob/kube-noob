@@ -5292,8 +5292,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             print(render_text(report))
             print(f"Knowledge: {line(s.data_dir)}")
             code = identity["code"] or {}
-            issues = identity["knownIssues"]
-            release = identity["releaseKey"]
+            issues = identity["knownIssues"] or {}
+            release = identity["releaseKey"] or {}
             print(f"  code           {code.get('sha256', '(not computed)')} ({code.get('files', 0)} files)")
             print(
                 f"  known issues   {issues['sha256']} ({issues['source']}, {issues['files']} files)"

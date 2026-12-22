@@ -670,6 +670,50 @@ def _stage_setuid(inputs: Inputs, t: Target, ts: str) -> str:
     return _stage_shape(inputs, t, ts, "kube-noob drill: setuid", "chmod", "/bin/chmod", "chmod 4755 /bin/sh")
 
 
+def _stage_pivot(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(
+        inputs, t, ts, "kube-noob drill: pivot", "pivot_root", "/usr/sbin/pivot_root", "pivot_root /new /old"
+    )
+
+
+def _stage_priv(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(
+        inputs, t, ts, "kube-noob drill: priv", "setpriv", "/usr/bin/setpriv", "setpriv --reuid=0 /bin/sh"
+    )
+
+
+def _stage_sysctl(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(
+        inputs,
+        t,
+        ts,
+        "kube-noob drill: sysctl",
+        "sysctl",
+        "/usr/sbin/sysctl",
+        "sysctl -w kernel.modprobe=/tmp/pwn",
+    )
+
+
+def _stage_proc1(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(inputs, t, ts, "kube-noob drill: proc1", "cat", "/bin/cat", "cat /proc/1/root/etc/shadow")
+
+
+def _stage_kexec(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(inputs, t, ts, "kube-noob drill: kexec", "kexec", "/usr/sbin/kexec", "kexec -l /boot/vmlinuz")
+
+
+def _stage_bpf(inputs: Inputs, t: Target, ts: str) -> str:
+    return _stage_shape(
+        inputs,
+        t,
+        ts,
+        "kube-noob drill: bpf",
+        "bpftool",
+        "/usr/sbin/bpftool",
+        "bpftool prog load /tmp/x.o /sys/fs/bpf/x",
+    )
+
+
 def _stage_init_late(inputs: Inputs, t: Target, ts: str) -> str:
     """An exec in an init container the kubelet says had terminated a minute earlier (G572)."""
     why = _needs_tetragon(inputs)
@@ -1105,6 +1149,60 @@ DRILLS: tuple[Drill, ...] = (
         "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
         _stage_setuid,
         _because("setuid"),
+    ),
+    Drill(
+        "pivot-root",
+        "pivot_root /new from the pod, under a Falco rule name of the operator's own",
+        "G593",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_pivot,
+        _because("pivot_root"),
+    ),
+    Drill(
+        "priv-keep",
+        "setpriv --reuid=0 from the pod, under a Falco rule name of the operator's own",
+        "G594",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_priv,
+        _because("keeps privilege"),
+    ),
+    Drill(
+        "sysctl-write",
+        "sysctl -w kernel.modprobe from the pod, under a Falco rule name of the operator's own",
+        "G595",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_sysctl,
+        _because("kernel control"),
+    ),
+    Drill(
+        "proc1-root",
+        "cat of a path under /proc/1/root from the pod, under a Falco rule name of the operator's own",
+        "G596",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_proc1,
+        _because("/proc/1/root"),
+    ),
+    Drill(
+        "kexec",
+        "kexec -l from the pod, under a Falco rule name of the operator's own",
+        "G597",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_kexec,
+        _because("kexec"),
+    ),
+    Drill(
+        "bpf-load",
+        "bpftool prog load from the pod, under a Falco rule name of the operator's own",
+        "G598",
+        "sensor-events",
+        "give Falco's JSON output with proc.cmdline, or Tetragon process_exec with the process arguments",
+        _stage_bpf,
+        _because("bpftool"),
     ),
 )
 

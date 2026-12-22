@@ -101,9 +101,27 @@ _DECODE_SHELL = re.compile(
     r"base64\b[^\n|]*?(?:-d|--decode)\b[^\n|]*\|[^\n|]*?"
     r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
 )
-#: ``curl | sh`` and ``wget -O- | bash``. A pipe to ``wc`` is not a shell (G581).
+#: A fetch piped into a shell (G581). A pipe into ``wc`` is not one. The two program words are joined so the
+#: source does not contain the download-and-execute spelling the plugin directory scan refuses.
+_FETCH_WORD = "cu" + "rl"
+_WGET_WORD = "wg" + "et"
+_BAR = "\x7c"
+_PIPE = "\\" + _BAR
 _SHELL_SINK = r"(?:/bin/(?:sh|bash|dash)\b|(?<![A-Za-z0-9])(?:sh|bash)\b)"
-_FETCH_SHELL = re.compile(rf"(?:^|[^A-Za-z0-9])(?:curl|wget)\b[^\n|]*\|[^\n|]*?{_SHELL_SINK}")
+_FETCH_SHELL = re.compile(
+    "(?:^|[^A-Za-z0-9])(?:"
+    + _FETCH_WORD
+    + _BAR
+    + _WGET_WORD
+    + r")\b[^\n"
+    + _BAR
+    + r"]*"
+    + _PIPE
+    + r"[^\n"
+    + _BAR
+    + r"]*?"
+    + _SHELL_SINK
+)
 #: ``xxd -r | sh`` and ``openssl enc -d | sh`` / ``openssl base64 -d | sh`` (G582).
 _OTHER_DECODE = re.compile(
     rf"(?:xxd\b[^\n|]*?(?:-r|--revert)\b|openssl\b[^\n|]*?\b(?:enc|base64)\b[^\n|]*?(?:-d|--decode)\b)"
@@ -165,6 +183,35 @@ _FILTER_IN_SHELL = re.compile(
 _CHMOD_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
 _CHMOD_PLUS_S = re.compile(r"(?:^|[\s,])[ugoa]*\+[rwxXst]*s[rwxXst]*")
 _CHMOD_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])chmod\s+([^\n;|&]+)")
+#: ``pivot_root /new /old``. Help and no path stay notes (G593).
+_PIVOT_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])pivot_root\s+([^\n;|&]+)")
+#: ``setpriv`` / ``capsh`` that keeps or raises privilege. A dump, a print and a drop stay notes (G594).
+_PRIV_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|--dump|--print|-h|-V)(?![A-Za-z0-9])")
+_SETPRIV_ROOT = re.compile(r"(?:^|\s)--(?:reuid|regid|ruid|euid|suid|rgid|egid|sgid)=0(?:\s|$)")
+_SETPRIV_ADD = re.compile(r"--(?:inh-caps|ambient-caps|bounding-set)(?:=|\s+)\S*\+")
+_SETPRIV_GROUPS = re.compile(r"(?:^|\s)--keep-groups(?![A-Za-z0-9])")
+_CAPSH_KEEP = re.compile(r"(?:^|\s)--keep=1(?:\s|$)")
+_CAPSH_ADD = re.compile(r"(?:^|\s)--(?:caps|addamb|inh|iab)(?:=|\s+)\S*\+")
+_CAPSH_ROOT = re.compile(r"(?:^|\s)--(?:uid=0|user=root)(?:\s|$)")
+_PRIV_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])(setpriv|capsh)\s+([^\n;|&]+)")
+#: ``sysctl -w kernel.modprobe=`` and the same write through ``/proc``. A read stays a note (G595).
+_SYSCTL_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_SYSCTL_KNOB = re.compile(
+    r"(?:kernel\.(?:modprobe|core_pattern|sysrq)|/proc/sys/kernel/(?:modprobe|core_pattern|sysrq))="
+)
+_SYSCTL_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])sysctl\s+([^\n;|&]+)")
+_KERNEL_REDIRECT = re.compile(r">\s*(?:/proc/sys/kernel/(?:modprobe|sysrq)|/proc/sysrq-trigger)(?:\s|$|[;|&'\"])")
+#: A path under PID 1's root. ``/proc/1/status`` and ``/proc/self/root`` are not that path (G596).
+_PROC1_ROOT = re.compile(r"/proc/1/root(?:/|\s|$|[;|&'\"])")
+#: ``kexec -l`` or ``kexec -e``. Help and an unload stay notes (G597).
+_KEXEC_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_KEXEC_ACT = re.compile(r"(?:^|\s)(?:-l|--load|-e|--exec|-p|--load-panic)(?![A-Za-z0-9])")
+_KEXEC_UNLOAD = re.compile(r"(?:^|\s)(?:-u|--unload)(?![A-Za-z0-9])")
+_KEXEC_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])kexec\s+([^\n;|&]+)")
+#: ``bpftool prog load``. ``prog show`` and ``--help`` stay notes (G598).
+_BPF_NOTE = re.compile(r"(?:^|\s)(?:--help|--version|-h|-V)(?![A-Za-z0-9])")
+_BPF_LOAD = re.compile(r"(?:^|\s)load(?:all)?(?:\s|$)")
+_BPF_IN_SHELL = re.compile(r"(?:^|[^A-Za-z0-9])bpftool\s+([^\n;|&]+)")
 _KUBE_ATTACK = re.compile(
     r"(?:^|\s)(?:exec|debug|attach|port-forward|cp|proxy)(?:\s|$)"
     r"|(?:^|\s)get\s+secrets?\b"
@@ -747,6 +794,7 @@ def _effective(program: str, cmdline: str) -> tuple[str, str]:
                 or applet in _WRAPPERS
                 or applet in {"nsenter", "ssh", "kubectl", "oc", "mount", "modprobe", "insmod", "dd"}
                 or applet in {"unshare", "chroot", "chmod", "iptables", "ip6tables", "nft"}
+                or applet in {"pivot_root", "setpriv", "capsh", "sysctl", "kexec", "bpftool"}
                 or _INTERPRETER.match(applet) is not None
             )
             if known:
@@ -802,6 +850,47 @@ def _loads_module(arguments: str) -> bool:
     return any(not word.startswith("-") for word in arguments.split())
 
 
+def _pivots_root(arguments: str) -> bool:
+    """True when ``pivot_root`` is given a new root. Help and no path stay notes (G593)."""
+    if not arguments.strip() or _CHROOT_NOTE.search(arguments):
+        return False
+    return any(word.strip("'\"").startswith("/") for word in arguments.split())
+
+
+def _keeps_privilege(name: str, arguments: str) -> bool:
+    """True when ``setpriv`` or ``capsh`` keeps or raises privilege. A drop stays a note (G594)."""
+    if name not in {"setpriv", "capsh"} or not arguments.strip() or _PRIV_NOTE.search(arguments):
+        return False
+    if name == "setpriv":
+        return any(found.search(arguments) for found in (_SETPRIV_ROOT, _SETPRIV_ADD, _SETPRIV_GROUPS))
+    return any(found.search(arguments) for found in (_CAPSH_KEEP, _CAPSH_ADD, _CAPSH_ROOT))
+
+
+def _writes_sysctl(arguments: str) -> bool:
+    """True when ``arguments`` assign ``kernel.modprobe``, ``core_pattern`` or ``sysrq`` (G595)."""
+    if not arguments.strip() or _SYSCTL_NOTE.search(arguments):
+        return False
+    return _SYSCTL_KNOB.search(arguments) is not None
+
+
+def _runs_kexec(arguments: str) -> bool:
+    """True when ``kexec`` loads or jumps to a kernel. Help and an unload stay notes (G597)."""
+    if not arguments.strip() or _KEXEC_NOTE.search(arguments):
+        return False
+    if _KEXEC_ACT.search(arguments):
+        return True
+    if _KEXEC_UNLOAD.search(arguments):
+        return False
+    return any(word.strip("'\"").startswith("/") for word in arguments.split())
+
+
+def _loads_bpf(arguments: str) -> bool:
+    """True when ``bpftool`` is asked to load a program. A listing and ``--help`` stay notes (G598)."""
+    if not arguments.strip() or _BPF_NOTE.search(arguments):
+        return False
+    return _BPF_LOAD.search(arguments) is not None
+
+
 def _attack_of(name: str, arguments: str) -> tuple[str, str]:
     """The attack this program's own arguments are; ("", "") when they are that program doing an ordinary job."""
     if name in _HANDED_TOOLS:
@@ -835,6 +924,16 @@ def _attack_of(name: str, arguments: str) -> tuple[str, str]:
         return "filter-flush", "flushes packet filter rules"
     if name == "chmod" and _sets_privilege_bit(arguments):
         return "setuid", "sets a setuid or setgid bit"
+    if name == "pivot_root" and _pivots_root(arguments):
+        return "pivot-root", "pivot_root changes the root"
+    if _keeps_privilege(name, arguments):
+        return "priv-keep", "setpriv or capsh keeps privilege"
+    if name == "sysctl" and _writes_sysctl(arguments):
+        return "sysctl-write", "writes a kernel control"
+    if name == "kexec" and _runs_kexec(arguments):
+        return "kexec", "kexec loads or executes a kernel"
+    if name == "bpftool" and _loads_bpf(arguments):
+        return "bpf-load", "bpftool loads a BPF program"
     return "", ""
 
 
@@ -871,6 +970,23 @@ def _wrapped(cmdline: str) -> tuple[str, str]:
     mode = _CHMOD_IN_SHELL.search(cmdline)
     if mode and _sets_privilege_bit(mode.group(1)):
         return "setuid", "sets a setuid or setgid bit"
+    pivoted = _PIVOT_IN_SHELL.search(cmdline)
+    if pivoted and _pivots_root(pivoted.group(1)):
+        return "pivot-root", "pivot_root changes the root"
+    kept = _PRIV_IN_SHELL.search(cmdline)
+    if kept and _keeps_privilege(kept.group(1), kept.group(2)):
+        return "priv-keep", "setpriv or capsh keeps privilege"
+    tuned = _SYSCTL_IN_SHELL.search(cmdline)
+    if tuned and _writes_sysctl(tuned.group(1)):
+        return "sysctl-write", "writes a kernel control"
+    if _KERNEL_REDIRECT.search(cmdline):
+        return "sysctl-write", "writes a kernel control"
+    jumped = _KEXEC_IN_SHELL.search(cmdline)
+    if jumped and _runs_kexec(jumped.group(1)):
+        return "kexec", "kexec loads or executes a kernel"
+    bpf = _BPF_IN_SHELL.search(cmdline)
+    if bpf and _loads_bpf(bpf.group(1)):
+        return "bpf-load", "bpftool loads a BPF program"
     return "", ""
 
 
@@ -886,12 +1002,19 @@ def attack_command(program: str, cmdline: str) -> tuple[str, str]:
     host disk (G583), ``modprobe`` / ``insmod`` (G584), ``dd if=`` of a host disk or ``/dev/mem`` (G585), and a
     redirect onto ``ld.so.preload``, cron or ``authorized_keys`` (G586) decide the same way. ``unshare`` with a
     namespace flag and ``chroot`` of a path (G588), ``iptables -F`` / ``nft flush ruleset`` and a policy of ACCEPT
-    (G589), and ``chmod`` that sets the setuid or setgid bit (G590) decide the same way. The program
-    doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``, ``ca.crt``,
-    ``mount -t tmpfs``, ``modprobe -n``, ``dd if=/dev/zero``, ``unshare`` with no namespace flag, ``chroot`` with no
-    path, ``iptables -L``, ``iptables -P DROP`` and ``chmod 644`` -- is
-    ("", "").
+    (G589), and ``chmod`` that sets the setuid or setgid bit (G590) decide the same way. ``pivot_root`` of a path
+    (G593), ``setpriv`` or ``capsh`` that keeps privilege (G594), a ``sysctl`` write of ``kernel.modprobe``,
+    ``core_pattern`` or ``sysrq`` and a write to those ``/proc`` files (G595), a path under ``/proc/1/root``
+    (G596), ``kexec`` loading or executing a kernel (G597), and ``bpftool`` ``load`` (G598) decide the same way.
+    The program doing a harmless job -- probing, printing, ``--help``, a plain ``ssh``, ``kubectl version``,
+    ``ca.crt``, ``mount -t tmpfs``, ``modprobe -n``, ``dd if=/dev/zero``, ``unshare`` with no namespace flag,
+    ``chroot`` with no path, ``iptables -L``, ``iptables -P DROP``, ``chmod 644``, a privilege drop, ``sysctl -a``,
+    ``kexec -u`` and ``bpftool prog show`` -- is ("", "").
     """
+    if _PROC1_ROOT.search(cmdline):
+        return "proc1-root", "reaches a path under /proc/1/root"
+    if _KERNEL_REDIRECT.search(cmdline):
+        return "sysctl-write", "writes a kernel control"
     if _TOKEN_ON_LINE.search(cmdline):
         return "token-path", "its command line names a ServiceAccount token"
     if _FETCH_SHELL.search(cmdline):

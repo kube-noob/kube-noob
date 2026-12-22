@@ -430,6 +430,36 @@ def test_chmod_setuid_is_caught() -> None:
     assert found["result"] == drill.CAUGHT and "setuid" in found["detail"], found
 
 
+def test_pivot_root_is_caught() -> None:
+    (found,) = _run(only=("pivot-root",))["drills"]
+    assert found["result"] == drill.CAUGHT and "pivot_root" in found["detail"], found
+
+
+def test_setpriv_that_keeps_privilege_is_caught() -> None:
+    (found,) = _run(only=("priv-keep",))["drills"]
+    assert found["result"] == drill.CAUGHT and "keeps privilege" in found["detail"], found
+
+
+def test_a_sysctl_write_is_caught() -> None:
+    (found,) = _run(only=("sysctl-write",))["drills"]
+    assert found["result"] == drill.CAUGHT and "kernel control" in found["detail"], found
+
+
+def test_a_path_under_proc_1_root_is_caught() -> None:
+    (found,) = _run(only=("proc1-root",))["drills"]
+    assert found["result"] == drill.CAUGHT and "/proc/1/root" in found["detail"], found
+
+
+def test_kexec_is_caught() -> None:
+    (found,) = _run(only=("kexec",))["drills"]
+    assert found["result"] == drill.CAUGHT and "kexec" in found["detail"], found
+
+
+def test_bpftool_load_is_caught() -> None:
+    (found,) = _run(only=("bpf-load",))["drills"]
+    assert found["result"] == drill.CAUGHT and "bpftool" in found["detail"], found
+
+
 def _renewals(n: int = 400) -> list[str]:
     """A quiet cluster's log: node w7's kubelet renews its Lease every 10 s from 09:59."""
     start = datetime(2026, 12, 8, 9, 59, tzinfo=UTC)

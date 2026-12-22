@@ -714,6 +714,12 @@ NOT_DRIVEN: dict[str, str] = {
     "drill": "exits 5 on the shared fixture, which holds no audit log or sensor events to stage a drill on; it "
     "prints posture contain's own workload references and reasons through _tprint and _emit, and is driven with "
     "evidence in tests/test_drill.py::test_the_command_prints_each_drill_and_exits_with_its_code",
+    "blob key": "prints the pinned public fingerprint and reads no file the caller names; held in "
+    "tests/test_blob_signature.py::test_doctor_names_the_pinned_release_key",
+    "blob sign": "refuses a missing, packaged, or group-readable key and signs nothing; exit 2, not the 0/1/3 rule. "
+    "Held in tests/test_blob_signature.py",
+    "blob verify": "a missing signature is exit 5 and a mismatch is exit 1; held in "
+    "tests/test_blob_signature.py::test_a_missing_signature_is_not_a_pass",
     "posture harden": "exits 5 on the shared fixture (it holds no witnessed recording), which this loop reads as a "
     "failure; driven with the same hostile manifests and a sensor file in "
     "tests/test_harden_profiles.py::test_hostile_names_reach_no_output_and_no_file",

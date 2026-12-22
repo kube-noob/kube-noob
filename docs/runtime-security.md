@@ -298,7 +298,14 @@ arguments, `mount -t tmpfs` and `mount --bind /tmp` do not. `modprobe` or `insmo
 namespace flag (`-m`, `--net`, `-r`, `--mount-proc`) and `chroot` of a path decide (G588); `unshare --help`, `unshare`
 with no namespace flag, and `chroot` with no path do not. `iptables -F`, `iptables -P INPUT ACCEPT` and `nft flush
 ruleset` decide (G589); `iptables -L` and `iptables -P INPUT DROP` do not. `chmod 4755` and `chmod u+s` decide (G590);
-`chmod 644`, `chmod u+x` and sticky-only `chmod 1777` do not. `busybox nc -zv`, `python -c 'print(1)'`
+`chmod 644`, `chmod u+x` and sticky-only `chmod 1777` do not. `pivot_root` of a path decides (G593); `pivot_root
+--help` does not. `setpriv --reuid=0`, a capability added with `+`, `capsh --keep=1` and `capsh --uid=0` decide
+(G594); `setpriv --dump`, `capsh --print` and a drop (`--inh-caps=-all`, `--drop=all`) do not. `sysctl -w` of
+`kernel.modprobe`, `kernel.core_pattern` or `kernel.sysrq`, and a write to `/proc/sys/kernel/modprobe`,
+`/proc/sys/kernel/sysrq` or `/proc/sysrq-trigger`, decide (G595); `sysctl -a` and `sysctl -w vm.swappiness` do not.
+A path under `/proc/1/root` decides (G596); `/proc/1/status` and `/proc/self/root` do not. `kexec -l` or `kexec -e`
+decides (G597); `kexec --help` and `kexec -u` do not. `bpftool prog load` decides (G598); `bpftool prog show` does
+not. `busybox nc -zv`, `python -c 'print(1)'`
 (including one that only mentions `/bin/sh`), `nsenter --help`, a plain `ssh`, `echo | nc -zv` and `kubectl version
 --client` stay notes. A host process that enters a
 container through the node's container runtime
