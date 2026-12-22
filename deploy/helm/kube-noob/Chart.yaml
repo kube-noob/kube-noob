@@ -57,7 +57,7 @@ annotations:
     - "`curl -X DELETE https://kubernetes.default.svc/api/v1/namespaces/prod` was allowed (G561)."
     - "A time a second on the wrong side of another clock decided (G560)."
     - "`crictl exec` on the node into a reviewed container was dropped as a host process (G559)."
-    - "**A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded"
+    - "A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded (G558)."
     - "An audit ended without saying what to do next (G555)."
     - "A pod's address was taken as its own before the pod existed (G557)."
     - "No lesson followed a change after it was stored (G554)."
