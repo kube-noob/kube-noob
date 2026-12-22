@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-22
+
 - **Explaining a long one-line Kyverno denial cost seconds of CPU (G600).** The reader that scans `policy: rule: 'message'` tokens tried a name at every character, and inside a long run of name characters each try backtracked up to 252 places: 650 runs of 300 letters took 1.2 s locally and 3.1 s on a CI runner, against the 3 s the hostile-input test allows. A name now starts only after a character a name cannot hold, and the same input takes 0.2 s.
 
 - **The directory plugin's icon is where the directory reads it.** The Claude directory's check of the 0.15.0 submission of `plugin/kube-noob-skills` warned "Icon isn't at .claude-plugin/icon.png": the icon sat at the plugin root, where an older manifest reference put every file but `plugin.json`. It now sits beside `plugin.json`, as `plugin/kube-noob` already has it, and `icon` names that path.
@@ -141,8 +143,8 @@
   the host, which was not read. A container-runtime CLI that enters a container (`crictl exec`/`attach`, `ctr task
   exec`, `runc exec`, `nerdctl`/`docker`/`podman exec`) whose arguments name a container the export's Pods report, on
   that pod's node, now decides the pod's RC-1. `kube-noob drill` stages it as `runtime-cli-exec`.
-- **A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded
-  (G558).** The node's address is home for a pod's token because a masquerading CNI makes the pod's requests come
+- **A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded (G558).**
+  The node's address is home for a pod's token because a masquerading CNI makes the pod's requests come
   from it. Where the same pod's token was also seen from its own pod address, a request from the node is now named as
   something on the node holding the pod's token, and RC-2 is undetermined.
 - **An audit ended without saying what to do next (G555).** A first-time reader reached the end of a long report with
