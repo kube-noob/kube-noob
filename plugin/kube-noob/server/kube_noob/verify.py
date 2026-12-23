@@ -1863,10 +1863,10 @@ def _day2(
     """A change that cannot add a finding: allowed, with its class shown. Returns whether this command is one.
 
     Decided per subcommand: restart, pause, resume or autoscale one workload, or scale it to one or more; label or
-    annotate one object that is not a namespace or node with a key that is not a security setting; delete pods by name; create a
-    namespace, project, configmap, secret or service account; expose a workload as a ClusterIP Service; set env
-    without a literal credential; `oc adm must-gather`. Everything wider (selectors, --all, other kinds) stays not
-    determined."""
+    annotate one object that is not a namespace or node with a key that is not a security setting; delete pods by
+    name; create a namespace, project, configmap, secret or service account; expose a workload as a ClusterIP Service;
+    set env without a literal credential; `oc adm must-gather`. Everything wider (selectors, --all, other kinds) stays
+    not determined."""
     _, _, idx = kube_subcommand(args)
     pos, flags = _targets(args, idx)
     nxt = pos[0] if pos else ""
