@@ -524,6 +524,10 @@ class _Model:
         self.touched: set[str] = set()  # the namespaces it reads the Services of
         self.lost: list[Obj] = []  # volumes that are deleted
         self.kept: list[Obj] = []  # volumes released and kept
+        self.sized: list[tuple[str, str, Obj, int]] = []  # resource, kind, workload and the pods it is left with
+        self.evicted: list[Obj] = []  # pods a drain moves off its node
+        self.held: set[Key] = set()  # claims a pod still mounts, which are removed only when it stops
+        self.refused = False  # admission would refuse the pods this needs
 
     # reading
 
@@ -628,7 +632,9 @@ class _Model:
         if above is not None:
             self.miss(f"{who} is owned by {above.get('kind')} {above.get('name')}, which sets its count back")
         if want != have:
-            self.effects.append(("replicas", next(p for p, k, _ in _KINDS.values() if k == kind), o, want))
+            plural = next(p for p, k, _ in _KINDS.values() if k == kind)
+            self.effects.append(("replicas", plural, o, want))
+            self.sized.append((plural, kind, o, want))
         self.touched.add(_ns(o))
         pods = [p for p in self.pods_of(kind, o) if _active(p)]
         if want >= have:
@@ -712,6 +718,7 @@ class _Model:
             )
         ]
         if users:
+            self.held.add((_ns(claim), _name(claim)))
             self.out.breaks.append(
                 f"the claim {_ns(claim)}/{_name(claim)} is mounted by {_names(users)}: it is removed as soon as that "
                 "stops, and the replacement does not get this volume"
@@ -842,6 +849,7 @@ class _Model:
             self.out.ends.append(f"{_names(bare)} have no controller, so nothing recreates them")
         self.effects.append(("cordoned", "nodes", {"metadata": {"name": node}}, None))
         self.touched |= {_ns(p) for p in evicted}
+        self.evicted = evicted
         self.replace([p for p in evicted if _controller(p) is not None])
         if not _on(self.args, "--disable-eviction"):
             self._budgets_block(evicted)
@@ -973,7 +981,7 @@ class _Model:
                 continue
             size = _sub(volume, "spec", "capacity", "storage") or "unknown size"
             policy = _sub(volume, "spec", "persistentVolumeReclaimPolicy")
-            if policy in {"Delete", "Retain"}:
+            if policy in {"Delete", "Retain"} and (ns, name) not in self.held:
                 (self.lost if policy == "Delete" else self.kept).append(volume)
             if policy == "Delete":
                 self.out.destroys.append(f"the volume of claim {ns}/{name} ({size}): its reclaim policy is Delete")
@@ -1078,6 +1086,7 @@ class _Model:
         if again:
             now = webhooks.refused_now(self.w, again)
             self.out.breaks += now.refuses
+            self.refused = bool(now.refuses)
             for m in now.may_refuse:
                 self.miss(m)
             # Many may not list webhooks, or read the namespace of one: said, and no reason to withhold the rest.

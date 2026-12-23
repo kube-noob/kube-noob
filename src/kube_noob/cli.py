@@ -2548,19 +2548,21 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="Hold the last `plan --promise` to what the cluster did, and keep the score",
         description="Run it after the command. Reads the cluster again and says whether what plan promised came true: "
         "the pods that were to stop, the Services that were to go dark, the volumes that were to be deleted, and that "
-        "nothing else went dark. The answer goes into a record on this machine, misses included; `--record` shows it. "
+        "no other Service of those namespaces stopped answering. The answer goes into a record on this machine, misses "
+        "included; `--record` shows it. "
         "Nothing is sent anywhere and nothing is changed in the cluster. Exit codes: 0 every claim held, 1 at least "
-        "one did not, 2 a usage error, 4 a promise or a record that cannot be used, 5 not settled (the command did "
-        "not run, this is another cluster, or something was not read). Example: kube-noob --cluster-enabled prove",
+        "one did not and nothing was moving any more, 2 a usage error, 4 a promise or a record that cannot be used, "
+        "5 not settled (the command did not run or is not over, this is another cluster, or something was not read). "
+        "Example: kube-noob --cluster-enabled prove",
     )
-    pv.add_argument("promise", nargs="?", metavar="ID", help="which promise (default: the last one that is open)")
+    pv.add_argument("promise", nargs="?", metavar="ID", help="which promise (default: the last one made)")
     pv.add_argument(
         "--wait", type=_seconds, default=120.0, metavar="SECONDS", help="how long it may take (default: 120)"
     )
     pv.add_argument(
         "--record", action="store_true", help="show how often plan was right on each cluster, and each miss"
     )
-    pv.add_argument("--case", metavar="FILE", help="write a miss as a case to share, with every name in it replaced")
+    pv.add_argument("--case", metavar="FILE", help="write a miss as a case to share, with the names in it replaced")
     dr = sub.add_parser(
         "drill",
         help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
@@ -6517,9 +6519,9 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
 
         try:
             made = proof.promise(result, model)
-            proof.Book(s.data_dir).keep(made)
         except proof.ProofError as exc:
             why = str(exc)
+        proof.Book(s.data_dir).keep(made)
     if a.format == "text":
         _tprint(impact.text(result))
         if made is not None:
@@ -6539,12 +6541,13 @@ def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.record:
         if a.promise or a.case:
             raise ConfigError("--record shows the whole record: pass no promise and no --case with it")
-        score = proof.track(*book.entries())
+        entries, broken = book.entries()
+        score = proof.track(entries, broken, book.open_ones(entries))
         if a.format == "text":
             _tprint(proof.track_text(score))
         else:
             _emit(score, fmt)
-        return 5 if score["broken"] else 0
+        return 4 if score["broken"] else 0
     if a.case:
         if not a.promise:
             raise ConfigError(
@@ -6557,18 +6560,19 @@ def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         if target.exists():
             raise ConfigError(f"{target} exists already")
         receipt_module.write_text(target, proof.case_text(book.load(a.promise), entry))
-        _tprint(f"wrote {target}: every name in it was replaced; read it before you share it")
+        _tprint(f"wrote {target}: its names were replaced; read it before you share it")
         return 0
-    earlier = next((e for e in book.entries()[0] if a.promise and e["promise"] == a.promise), None)
+    ident = a.promise or book.last()
+    earlier = next((e for e in book.entries()[0] if e["promise"] == ident), None)
     if earlier is not None:
         outcome = {**earlier, "made": f"settled {earlier['at']}", "notSeen": []}
     else:
         if not s.cluster.enabled:
             raise ConfigError("prove reads the cluster again (read-only): pass --cluster-enabled")
-        doc = book.load(a.promise)
+        doc = book.load(ident)
         outcome = proof.settle(doc, lambda: _live_world(s, doc["context"])[0], a.wait)
         if outcome["outcome"] != "not-settled":
-            book.settle(doc, outcome)
+            outcome = {**outcome, **{k: v for k, v in book.settle(doc, outcome).items() if k in outcome}}
     if a.format == "text":
         _tprint(proof.text(outcome))
     else:

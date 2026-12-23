@@ -8,16 +8,18 @@ somebody's demo.
 
 What it does so that the score is worth something:
 
-- It scores only a command that ran. The object it names must be gone, scaled, restarted or cordoned; otherwise the
-  answer is "not settled" and nothing is recorded.
+- It scores only a command that looks to have run: the object it names must be gone, scaled or restarted, and a
+  drained node cordoned and empty. A pod that something else replaced looks the same, so a promise lapses.
 - It scores only the cluster the promise was made on, told by the uid of its kube-system namespace.
-- Whether a Service answers is read from its Endpoints, which the cluster writes, and not worked out again by the model
-  that made the prediction.
-- The claim that nothing else breaks is scored too: a Service that answered before, that ``plan`` did not name and that
-  no longer answers is a miss, even when something else may have caused it.
-- What could not be read is not settled, and never counted as held.
-- Each entry carries the digest of the one before, so taking a miss out of the record breaks it. That shows an edit; it
-  does not stop someone from writing a whole new record.
+- It scores only what a later reading can show. A warning that a Service is dark for a while, or that a budget is
+  broken, leaves nothing to look up, so a "no" that rests on one of those is checked and not scored.
+- Whether a Service answers is read from its Endpoints and not worked out again by the model that made the prediction.
+- That no other Service of those namespaces stops answering is a claim too. One that does is a miss, even when
+  something else may have caused it.
+- What could not be read is not settled. Neither is a cluster that is still moving: only what stays otherwise than
+  promised, with nothing changing for a minute, is a miss.
+- Each entry carries the digest of the one before, and the last digest is kept beside the record, so taking a miss out
+  shows. That does not stop someone from writing a whole new record.
 
 A miss can be exported (``prove --case``) as the objects the prediction was made from, reduced to the fields it reads,
 with every name replaced. Replayed with ``plan -f``, it gives the same answer again, so it can become a test.
@@ -44,10 +46,16 @@ World = impact.World
 
 SCHEMA = "kube-noob.promise/1"
 RECORD = "record.jsonl"
+HEAD = "head.json"
+LAST = "last.json"
 _ID = re.compile(r"[0-9a-f]{12}\Z")
 #: A cluster-wide read can hold a great many objects; a promise is a small file on a laptop.
 MAX_CASE = 4_000_000
-SCORED = frozenset({"allow", "deny"})
+#: How long nothing may change before what is not as promised counts as a miss.
+STILL = 60.0
+#: After this a cluster has changed for so many other reasons that nothing is learned from it.
+LAPSE = dt.timedelta(hours=2)
+CLAIMS = ("stops", "replaced", "sized", "dark", "keeps", "lost", "kept")
 
 
 class ProofError(KubeNoobError):
@@ -56,6 +64,10 @@ class ProofError(KubeNoobError):
 
 def _now() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
+
+
+def _dicts(v: Any) -> list[Obj]:
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
 
 
 def _uid(o: Obj) -> str:
@@ -88,7 +100,10 @@ def answering(world: World, namespace: str) -> set[str] | None:
         if any(isinstance(s, dict) and s.get("addresses") for s in subsets or [] if isinstance(subsets, list)):
             out.add(impact._name(e))
     services = world.items("services", namespace)
-    return None if services is None else out & {impact._name(s) for s in services}
+    if services is None:
+        return None
+    # Without a selector the endpoints are written by hand, and say nothing about whether anything answers.
+    return out & {impact._name(s) for s in services if impact._sub(s, "spec", "selector")}
 
 
 # -- the promise ----------------------------------------------------------------------------------------------------
@@ -100,6 +115,8 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         raise ProofError("nothing to promise: plan says the command itself is refused or hangs")
     if model is None or not model.effects:
         raise ProofError("nothing to promise: the command is not one plan models, or it names nothing that is there")
+    if model.refused:
+        raise ProofError("nothing to promise: a webhook that is down would refuse the new pods, which leaves no mark")
     world = model.w
     if isinstance(world, impact.FileWorld):
         raise ProofError("a promise is made about a live cluster, and these objects come from files")
@@ -109,6 +126,8 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
     before = []
     for how, resource, o, want in model.effects:
         seen = {**_at(o), "how": how, "resource": resource, "want": want}
+        if how == "absent" and impact._meta(o).get("deletionTimestamp"):
+            raise ProofError(f"{resource} {_path(seen)} is being deleted already, so whose doing it is cannot be told")
         if how == "restarted":
             seen["was"] = _restarted_at(o)
         if how == "cordoned":
@@ -117,7 +136,10 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
                 raise ProofError(f"{seen['name']} could not be read among the nodes, so a drain of it cannot be told")
             if impact._sub(node, "spec", "unschedulable") is True:
                 raise ProofError(f"node {seen['name']} is cordoned already, so whether it is drained cannot be told")
+            if not model.evicted:
+                raise ProofError(f"nothing on node {seen['name']} would move, so a drain of it leaves nothing to check")
             seen["uid"] = _uid(node)
+            seen["empty"] = [_at(p) for p in model.evicted]
         elif not seen["uid"]:
             raise ProofError(f"{resource} {_path(seen)} has no uid, so it cannot be told from one made later")
         before.append(seen)
@@ -128,18 +150,22 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         if up is None:
             raise ProofError(f"the services or endpoints of {ns} could not be read, so what goes dark cannot be told")
         keeps += [(ns, n) for n in sorted(up) if (ns, n) not in dark]
-    shrink = [{"uids": sorted(filter(None, map(_uid, pods))), "gone": gone} for pods, gone, _ in model.less]
     pods = {(_uid(p)): p for p in [*model.replaced.values(), *model.turned]}
     claims = {
         "stops": [_at(p) for p in model.stopped.values()],
         "replaced": [_at(p) for p in pods.values()],
-        "fewer": shrink,
+        "sized": [{**_at(o), "resource": r, "kind": k, "want": want} for r, k, o, want in model.sized],
         "dark": [{"namespace": ns, "name": n} for ns, n in sorted(dark)],
         "keeps": [{"namespace": ns, "name": n} for ns, n in keeps],
         "gaps": [{"namespace": ns, "name": n} for ns, n in sorted(gaps)],
         "lost": [_at(v) for v in model.lost],
         "kept": [_at(v) for v in model.kept],
     }
+    if not any(claims[k] for k in CLAIMS):
+        raise ProofError("nothing to promise: no running pod, answering Service or volume is touched by it")
+    # A deny is scored when some of the harm it rests on can be looked up, and an allow when anything can.
+    harm = ("stops", "dark", "lost")
+    asked = {"allow": CLAIMS, "deny": harm}.get(result["verdict"], ())
     doc = {
         "schema": SCHEMA,
         "kubeNoob": __version__,
@@ -148,6 +174,7 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         "context": result["context"],
         "command": result["command"],
         "verdict": result["verdict"],
+        "scored": any(claims[k] for k in asked),
         "ran": before,
         "claims": claims,
         "case": _case(result, model),
@@ -168,10 +195,11 @@ class _Look:
 
     def __init__(self, doc: Obj, world: World) -> None:
         self.doc, self.w = doc, world
-        self.wrong: list[str] = []  # settled, and not as promised
-        self.waiting: list[str] = []  # not as promised yet
+        self.other: list[str] = []  # not as promised, or not yet
         self.unread: list[str] = []
-        self.held = 0
+        self.held: dict[str, int] = {}
+        self.state: set[str] = set()  # what may still move: the pods of the namespaces, and whether each is ready
+        self.starting = False
         self.seen: dict[tuple[str, str | None], dict[str, Obj] | None] = {}
 
     def by_uid(self, resource: str, namespace: str | None) -> dict[str, Obj] | None:
@@ -194,14 +222,25 @@ class _Look:
             if e["how"] == "absent":
                 if now is not None and not impact._meta(now).get("deletionTimestamp"):
                     return f"{what} is still there"
+                if e["resource"] != "pods" and any(
+                    _path(_at(o)) == _path(e) for u, o in found.items() if u != e["uid"]
+                ):
+                    return f"{what} was made again since, so what it left behind cannot be seen"
             elif now is None:
                 return f"{what} is gone, which this command does not do"
             elif e["how"] == "replicas" and impact._sub(now, "spec", "replicas") != e["want"]:
                 return f"{what} does not ask for {e['want']} pods"
             elif e["how"] == "restarted" and _restarted_at(now) == e["was"]:
                 return f"{what} was not restarted"
-            elif e["how"] == "cordoned" and impact._sub(now, "spec", "unschedulable") is not True:
-                return f"{what} is not cordoned"
+            elif e["how"] == "cordoned":
+                if impact._sub(now, "spec", "unschedulable") is not True:
+                    return f"{what} is not cordoned"
+                for p in e["empty"]:
+                    live = self.by_uid("pods", p["namespace"])
+                    if live is None:
+                        return f"the pods of {p['namespace']} could not be read"
+                    if p["uid"] in live and impact._active(live[p["uid"]]):
+                        return f"{what} still runs {_path(p)}, so the drain is not over"
         return None
 
     def check(self) -> None:
@@ -211,9 +250,12 @@ class _Look:
                 live = self.by_uid("pods", p["namespace"])
                 if live is not None:
                     now = live.get(p["uid"])
-                    self.expect(now is None or not impact._active(now), f"pod {_path(p)} {says}")
-        for group in c["fewer"]:
-            self.fewer(group)
+                    self.expect(kind, now is None or not impact._active(now), f"pod {_path(p)} {says}")
+        for w in c["sized"]:
+            self.sized(w)
+        spaces = sorted({s["namespace"] for k in ("dark", "keeps", "stops", "replaced", "sized") for s in c[k]})
+        for ns in spaces:
+            self.motion(ns)
         for ns in sorted({s["namespace"] for k in ("dark", "keeps") for s in c[k]}):
             up = answering(self.w, ns)
             if up is None:
@@ -221,39 +263,43 @@ class _Look:
                 continue
             for s in c["dark"]:
                 if s["namespace"] == ns:
-                    self.expect(s["name"] not in up, f"Service {_path(s)} was to go dark and answers")
+                    self.expect("dark", s["name"] not in up, f"Service {_path(s)} was to go dark and answers")
             for s in c["keeps"]:
                 if s["namespace"] == ns:
-                    self.expect(s["name"] in up, f"Service {_path(s)} answered before and does not now, unforeseen")
+                    why = f"Service {_path(s)} answered before and does not now, unforeseen"
+                    self.expect("keeps", s["name"] in up, why)
         if c["lost"] or c["kept"]:
             volumes = self.by_uid("persistentvolumes", None)
             if volumes is not None:
                 for v in c["lost"]:
-                    self.expect(v["uid"] not in volumes, f"volume {v['name']} was to be deleted and is there")
+                    self.expect("lost", v["uid"] not in volumes, f"volume {v['name']} was to be deleted and is there")
                 for v in c["kept"]:
-                    if v["uid"] in volumes:
-                        self.held += 1
-                    else:
-                        self.wrong.append(f"volume {v['name']} was to be kept and is gone")
+                    self.expect("kept", v["uid"] in volumes, f"volume {v['name']} was to be kept and is gone")
 
-    def fewer(self, group: Obj) -> None:
-        live: set[str] = set()
-        for ns in sorted({e["namespace"] for e in self.doc["ran"]}):
-            pods = self.by_uid("pods", ns)
-            if pods is None:
-                return
-            live |= {u for u, p in pods.items() if impact._active(p)}
-        gone = len(group["uids"]) - len(live & set(group["uids"]))
-        if gone > group["gone"]:
-            self.wrong.append(f"{gone} pods stopped and {group['gone']} were to")
-        else:
-            self.expect(gone == group["gone"], f"{gone} pods stopped so far and {group['gone']} were to")
+    def sized(self, w: Obj) -> None:
+        """How many pods a workload is left with, by who owns them: a rollout on the way changes which, not how many."""
+        owner = (self.by_uid(w["resource"], w["namespace"]) or {}).get(w["uid"])
+        if owner is None:
+            return  # ran() has said so
+        model = impact._Model(self.w, impact._Args("scale"), w["namespace"])
+        n = sum(1 for p in model.pods_of(w["kind"], owner) if impact._active(p))
+        self.unread += model.out.missing
+        self.expect("sized", n == w["want"], f"{w['kind']} {_path(w)} was to be left with {w['want']} pods and has {n}")
 
-    def expect(self, held: bool, otherwise: str) -> None:
+    def motion(self, namespace: str) -> None:
+        for uid, p in (self.by_uid("pods", namespace) or {}).items():
+            ready = impact._ready(p)
+            again = [c.get("restartCount") or 0 for c in _dicts(impact._sub(p, "status", "containerStatuses"))]
+            self.state.add(f"{uid} {ready} {impact._active(p)} {again}")
+            # A pod that never restarted and is not ready is on its way; one that keeps restarting is not.
+            failing = any(again)
+            self.starting |= impact._active(p) and ready is False and not failing
+
+    def expect(self, claim: str, held: bool, otherwise: str) -> None:
         if held:
-            self.held += 1
+            self.held[claim] = self.held.get(claim, 0) + 1
         else:
-            self.waiting.append(otherwise)
+            self.other.append(otherwise)
 
 
 def settle(
@@ -263,40 +309,51 @@ def settle(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Obj:
-    """Read until every claim is answered or ``wait`` seconds are over. Something still not as promised then is wrong.
-    A promise that held is read once more after a moment, so a state that is passing does not settle it."""
+    """Read until every claim is answered or ``wait`` seconds are over. Held needs two readings that agree, so a state
+    that is passing does not settle it; a miss needs ``STILL`` seconds in which nothing changed and no pod was starting.
+    """
+    made = dt.datetime.fromisoformat(doc["made"])
+    if not dt.timedelta(minutes=-5) <= dt.datetime.now(dt.UTC) - made <= LAPSE:
+        why = f"the promise was made {doc['made']}, and since then the cluster may have changed for other reasons"
+        return _outcome(doc, "not-settled", None, [why])
     end = clock() + wait
     good = 0
+    before: Any = None
+    since = clock()
     while True:
         world = open_world()
         look = _Look(doc, world)
         here = cluster_id(world)
         if here != doc["cluster"]:
             why = "kube-system could not be read among the namespaces" if here is None else "this is another cluster"
-            return _outcome(doc, "not-settled", look, [why])
+            return _outcome(doc, "not-settled", None, [why])
         missing = look.ran()
         if missing is None:
             look.check()
-        late = clock() >= end
-        if missing is not None:
-            if late:
-                return _outcome(doc, "not-settled", look, [f"the command does not look to have run: {missing}"])
-        elif look.unread:
-            if late:
-                return _outcome(doc, "not-settled", look, look.unread)
-        elif look.wrong or (look.waiting and late):
-            return _outcome(doc, "wrong", look, look.wrong + look.waiting)
-        elif not look.waiting:
+        now = clock()
+        state = (missing, sorted(look.other), sorted(look.state), look.starting)
+        if state != before or look.starting:
+            before, since = state, now
+        if look.held and missing is None and not look.unread and not look.other:
             good += 1
             if good == 2:
                 return _outcome(doc, "held", look, [])
-            sleep(2)
-            continue
-        good = 0
-        sleep(min(2.0, max(0.1, end - clock())))
+        else:
+            good = 0
+            if look.other and missing is None and not look.unread and now - since >= STILL:
+                return _outcome(doc, "wrong", look, look.other)
+            if now >= end:
+                if missing is not None:
+                    why_not = [f"the command does not look to have run, or not to its end: {missing}"]
+                elif look.unread:
+                    why_not = look.unread
+                else:
+                    why_not = [f"not as promised yet: {x}" for x in look.other]
+                return _outcome(doc, "not-settled", None, why_not)
+        sleep(2.0)
 
 
-def _outcome(doc: Obj, outcome: str, look: _Look, why: list[str]) -> Obj:
+def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str]) -> Obj:
     gaps = [_path(s) for s in doc["claims"]["gaps"]]
     return {
         "promise": doc["id"],
@@ -304,7 +361,8 @@ def _outcome(doc: Obj, outcome: str, look: _Look, why: list[str]) -> Obj:
         "verdict": doc["verdict"],
         "made": doc["made"],
         "outcome": outcome,
-        "held": look.held if outcome != "not-settled" else 0,
+        "scored": bool(doc["scored"]),
+        "held": dict(sorted(look.held.items())) if look is not None else {},
         "why": [sanitize.visible(w) for w in dict.fromkeys(why)],
         # A Service that is back answers now: that it was dark in between is not something a later reading shows.
         "notSeen": [sanitize.visible(f"whether Service {g} was dark for a while, as plan said") for g in gaps],
@@ -312,6 +370,12 @@ def _outcome(doc: Obj, outcome: str, look: _Look, why: list[str]) -> Obj:
 
 
 # -- the record -----------------------------------------------------------------------------------------------------
+
+
+_ENTRY: dict[str, type] = {
+    **dict.fromkeys(("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome"), str),
+    "scored": bool, "held": dict, "why": list,
+}  # fmt: skip
 
 
 class Book:
@@ -322,24 +386,37 @@ class Book:
 
     def _open(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.dir.chmod(0o700)
 
-    def keep(self, doc: Obj) -> Path:
+    def keep(self, doc: Obj | None) -> None:
+        """Keep a promise as the last one; None says that the last `plan --promise` could keep none, so that a bare
+        `prove` does not settle an older one in its place."""
         self._open()
-        path = self.dir / f"{doc['id']}.json"
-        write_text(path, json_document(doc, sort_keys=True) + "\n")
-        return path
+        if doc is not None:
+            write_text(self.dir / f"{doc['id']}.json", json_document(doc, sort_keys=True) + "\n")
+        write_text(self.dir / LAST, json_document({"id": doc["id"] if doc else None}) + "\n")
 
-    def load(self, ident: str | None) -> Obj:
-        """The promise with this id, or the last one that is not settled."""
-        if ident is not None:
-            if not _ID.match(ident):
-                raise ConfigError(f"{ident[:40]!r} is not the id of a promise")
-            return self._read(self.dir / f"{ident}.json")
-        settled = {e["promise"] for e in self.entries()[0]}
-        open_ = [d for d in map(self._read, sorted(self.dir.glob("*.json"))) if d["id"] not in settled]
-        if not open_:
-            raise ConfigError("no promise is open: make one with `kube-noob --cluster-enabled plan --promise COMMAND`")
-        return max(open_, key=lambda d: str(d["made"]))
+    def last(self) -> str:
+        try:
+            ident = sanitize.loads_bounded((self.dir / LAST).read_text(encoding="utf-8"), 8).get("id")
+        except (OSError, ValueError, AttributeError):
+            ident = None
+        if not isinstance(ident, str):
+            raise ConfigError(
+                "the last `plan --promise` kept no promise, or there was none: make one with `kube-noob "
+                "--cluster-enabled plan --promise COMMAND`, or name one by its id"
+            )
+        return ident
+
+    def load(self, ident: str) -> Obj:
+        if not _ID.match(ident):
+            raise ConfigError(f"{ident[:40]!r} is not the id of a promise")
+        return self._read(self.dir / f"{ident}.json")
+
+    def open_ones(self, entries: list[Obj]) -> int:
+        """How many promises were never settled: a score that left them out would hide what was not looked at."""
+        settled = {e["promise"] for e in entries}
+        return sum(1 for p in self.dir.glob("*.json") if _ID.match(p.stem) and p.stem not in settled)
 
     @staticmethod
     def _read(path: Path) -> Obj:
@@ -358,24 +435,35 @@ class Book:
     def entries(self) -> tuple[list[Obj], str | None]:
         """The record, and where its chain is broken if it is."""
         try:
-            lines = (self.dir / RECORD).read_text(encoding="utf-8").removesuffix("\n").split("\n")
+            text = (self.dir / RECORD).read_text(encoding="utf-8")
         except FileNotFoundError:
-            return [], None
+            text = ""
         except (OSError, UnicodeError) as exc:
             raise ProofError("the record could not be read") from exc
         out: list[Obj] = []
-        last = ""
-        for i, line in enumerate(lines, 1):
+        for i, line in enumerate(text.removesuffix("\n").split("\n") if text else [], 1):
             try:
                 e = sanitize.loads_bounded(line, sanitize.MAX_JSON_DEPTH_FILE)
             except ValueError:
                 return out, f"line {i} is not an entry"
-            body = {k: v for k, v in e.items() if k != "digest"} if isinstance(e, dict) else {}
-            if not isinstance(e, dict) or e.get("after") != last or digest_of(body) != e.get("digest"):
+            if not isinstance(e, dict) or any(not isinstance(e.get(k), t) for k, t in _ENTRY.items()):
+                return out, f"line {i} is not an entry"
+            body = {k: v for k, v in e.items() if k != "digest"}
+            if e["after"] != (out[-1]["digest"] if out else "") or digest_of(body) != e["digest"]:
                 return out, f"line {i} does not follow from the one before: the record was edited"
-            last = e["digest"]
             out.append(e)
+        # The last digest is kept beside the record. One entry more than it knows is a run that was stopped in between.
+        head = self._head()
+        if head not in [e["digest"] for e in out[-2:]] and (out or head):
+            return out, "it does not end where it ended last time: entries were taken off its end"
         return out, None
+
+    def _head(self) -> str:
+        try:
+            found = sanitize.loads_bounded((self.dir / HEAD).read_text(encoding="utf-8"), 8)
+        except (OSError, ValueError):
+            return ""
+        return str(found.get("digest") or "") if isinstance(found, dict) else ""
 
     def settle(self, doc: Obj, outcome: Obj) -> Obj:
         """Write the outcome down, once. A promise that held is then forgotten; a miss is kept for its case."""
@@ -386,18 +474,20 @@ class Book:
                 raise ProofError(f"{self.dir / RECORD}: {broken}. Nothing was added to it; move it away to start again")
             earlier = next((e for e in entries if e["promise"] == doc["id"]), None)
             if earlier is not None:
+                # Another process settled it first, and what is in the record is the answer.
                 return earlier
             body = {
                 "after": entries[-1]["digest"] if entries else "",
                 "at": _now(),
                 "cluster": doc["cluster"],
                 "kubeNoob": doc["kubeNoob"],
-                **{k: outcome[k] for k in ("promise", "command", "verdict", "outcome", "held", "why")},
+                **{k: outcome[k] for k in ("promise", "command", "verdict", "scored", "outcome", "held", "why")},
             }
             entry = {**body, "digest": digest_of(body)}
             fd = os.open(self.dir / RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(canonical(entry) + "\n")
+            write_text(self.dir / HEAD, json_document({"digest": entry["digest"]}) + "\n")
         if outcome["outcome"] == "held":
             with contextlib.suppress(OSError):
                 (self.dir / f"{doc['id']}.json").unlink()
@@ -419,26 +509,24 @@ class Book:
             os.close(fd)
 
 
-def track(entries: list[Obj], broken: str | None) -> Obj:
-    """The score. Only a verdict plan stood behind counts: what it called not determined is listed and not scored."""
+def track(entries: list[Obj], broken: str | None, never_settled: int = 0) -> Obj:
+    """The score. Only what a later reading can show counts; the rest is listed and not scored."""
     clusters: dict[str, Obj] = {}
     for e in entries:
         row = clusters.setdefault(e["cluster"], {"cluster": e["cluster"], "scored": 0, "held": 0, "notScored": 0})
-        if e["verdict"] not in SCORED:
+        # A miss counts whatever plan's answer rested on.
+        if e["scored"] or e["outcome"] == "wrong":
+            row["scored"] += 1
+            row["held"] += e["outcome"] == "held"
+        else:
             row["notScored"] += 1
-            continue
-        row["scored"] += 1
-        row["held"] += e["outcome"] == "held"
-    misses = [
-        {k: e[k] for k in ("promise", "at", "cluster", "kubeNoob", "command", "verdict", "why")}
-        for e in entries
-        if e["outcome"] == "wrong"
-    ]
+    keys = ("promise", "at", "cluster", "kubeNoob", "command", "verdict", "why")
     return {
         "scored": sum(r["scored"] for r in clusters.values()),
         "held": sum(r["held"] for r in clusters.values()),
+        "neverSettled": never_settled,
         "clusters": sorted(clusters.values(), key=lambda r: str(r["cluster"])),
-        "misses": misses,
+        "misses": [{k: e[k] for k in keys} for e in entries if e["outcome"] == "wrong"],
         "broken": broken,
     }
 
@@ -469,7 +557,7 @@ _FIELDS: Obj = {
             "host": "text", "http": {"paths": [{"backend": _BACKEND}]},
             "backendRefs": [{"name": "text", "namespace": "text", "kind": "enum"}],
         }],
-        "ports": [{"port": "enum"}], "template": {"metadata": {"labels": "map"}},
+        "ports": [{"port": "port"}], "template": {"metadata": {"labels": "map"}},
         "volumes": [{"persistentVolumeClaim": {"claimName": "text"}, "emptyDir": "set", "ephemeral": "set"}],
         "volumeClaimTemplates": [{"metadata": {"name": "text"}}],
         "persistentVolumeClaimRetentionPolicy": {"whenDeleted": "enum", "whenScaled": "enum"},
@@ -481,7 +569,7 @@ _FIELDS: Obj = {
     "webhooks": [{
         "name": "text", "failurePolicy": "enum", "matchPolicy": "enum", "matchConditions": "set",
         "namespaceSelector": _SELECTOR, "objectSelector": _SELECTOR,
-        "clientConfig": {"url": "set", "service": {"namespace": "text", "name": "text", "port": "enum"}},
+        "clientConfig": {"url": "set", "service": {"namespace": "text", "name": "text", "port": "port"}},
         "rules": [{
             "operations": ["enum"], "apiGroups": ["enum"], "apiVersions": ["enum"], "resources": ["enum"],
             "scope": "enum",
@@ -512,28 +600,35 @@ _MARKS = (
     "helm.sh/resource-policy",
     "argocd.argoproj.io/tracking-id",
 )
-_MARK_WORDS = frozenset({"keep"})
+#: Names that are the same on every cluster. Every other name is replaced, one that is also a word of the API included.
+_PUBLIC = frozenset(
+    {"", "*", "default", "kube-system", "kube-public", "kube-node-lease", "kubernetes.io/metadata.name"}
+)
 _TOKEN = re.compile(r"[^\W_]+")
+_ORDINAL = re.compile(r"-\d{1,3}\Z")
 
 
 class _Names:
     """Other names for the same things. Each run of letters and digits gets its own, so `data-db-0` still belongs to
-    `db-0`; a short number stays, since a StatefulSet counts with it."""
+    `db-0`. Only a short number at the very end stays, since a StatefulSet counts with it."""
 
     def __init__(self) -> None:
         self.known: dict[str, str] = {}
+        self.ports: dict[int, int] = {}
 
     def text(self, value: str) -> str:
-        if value in _API_WORDS:
+        if value in _PUBLIC:
             return value
-        return _TOKEN.sub(lambda m: self._one(m[0]), value)
+        end = _ORDINAL.search(value)
+        head = value[: end.start()] if end else value
+        return _TOKEN.sub(lambda m: self._one(m[0]), head) + (end[0] if end else "")
 
     def _one(self, token: str) -> str:
-        if token.isascii() and token.isdigit() and len(token) <= 3:
-            return token
         return self.known.setdefault(token, f"x{len(self.known) + 1}")
 
     def reduce(self, value: Any, shape: Any) -> Any:
+        if shape == "port" and isinstance(value, int) and value != 443:  # 443 is what a webhook gets without one
+            return self.ports.setdefault(value, 8001 + len(self.ports))
         if value is None or (isinstance(value, (bool, int, float)) and shape != "set"):
             return value
         if isinstance(shape, dict):
@@ -556,7 +651,7 @@ class _Names:
             return self._map(value)
         if shape == "marks":
             kept = {k: v for k, v in value.items() if k in _MARKS} if isinstance(value, dict) else {}
-            return {k: v if v in _MARK_WORDS else self.text(str(v)) for k, v in kept.items()}
+            return {k: v if v == "keep" else self.text(str(v)) for k, v in kept.items()}
         if shape == "selector":  # a Service has a plain map here, everything else a LabelSelector
             labelled = isinstance(value, dict) and set(value) & {"matchLabels", "matchExpressions"}
             return self.reduce(value, _SELECTOR) if labelled or value == {} else self._map(value)
@@ -564,12 +659,14 @@ class _Names:
             return self._odd(value)
         if shape == "share":
             return value if re.match(r"\d{1,3}%\Z", value) else self.text(value)
+        if shape == "enum" and value in _API_WORDS:
+            return value
         return self.text(value)
 
     def _map(self, value: Any) -> Any:
         if not isinstance(value, dict):
             return self._odd(value)
-        return {self.text(str(k)): self.text(v) if isinstance(v, str) else v for k, v in value.items()}
+        return {self.text(str(k)): self.text(str(v)) for k, v in value.items()}
 
     @staticmethod
     def _odd(value: Any) -> Any:
@@ -587,16 +684,20 @@ class _Names:
             head, slash, name = p.partition("/")
             if by_kind and (slashed or i == 0):
                 words.append(head + (f"/{self.text(name)}" if slash else ""))
+            elif slash and head in {"node", "nodes"}:
+                words.append(f"{head}/{self.text(name)}")
             else:
                 words.append(self.text(p))
         for flag, value in args.flags.items():
             if flag in _CASE_FLAGS:
-                words.append(f"{flag}={self.text(value) if flag == '--selector' else value}")
+                plain = value.isascii() and (value.isdigit() or value.lower() in _FLAG_WORDS)
+                words.append(f"{flag}={value if plain else self.text(value)}")
         if namespace is not None:
             words.append(f"--namespace={self.text(namespace)}")
         return " ".join(words)
 
 
+_FLAG_WORDS = frozenset({"true", "false", "t", "f", "background", "foreground"})
 _CASE_FLAGS = frozenset(
     {
         "--replicas", "--cascade", "--force", "--all", "--selector", "--ignore-daemonsets", "--delete-emptydir-data",
@@ -641,7 +742,8 @@ def case_text(doc: Obj, entry: Obj) -> str:
         raise ProofError(f"this miss has no case: {case['none']}")
     kinds = sorted({_unnamed(w) for w in entry["why"]})
     head = [
-        f"# A prediction of kube-noob {doc['kubeNoob']} that did not hold. Every name in it was replaced.",
+        f"# A prediction of kube-noob {doc['kubeNoob']} that did not hold. Names were replaced; counts, sizes of",
+        "# rollouts, the number at the end of a name and the words of the Kubernetes API were not.",
         f"# predicted: {doc['verdict']}",
         *[f"# seen: {k}" for k in kinds],
         f"# replay: kube-noob plan -f THIS_FILE --complete '{case['command']}'",
@@ -657,31 +759,43 @@ def _unnamed(why: str) -> str:
 # -- the text -------------------------------------------------------------------------------------------------------
 
 
+_SAYS = {
+    "stops": "pods stopped", "replaced": "pods replaced", "sized": "workloads at their size",
+    "dark": "Services dark as said", "keeps": "Services still answering", "lost": "volumes deleted",
+    "kept": "volumes kept",
+}  # fmt: skip
+
+
 def text(outcome: Obj) -> str:
     lines = [f"kube-noob prove: {outcome['outcome']}", f"  command: {sanitize.one_line(outcome['command'])}"]
-    lines.append(f"  plan said: {outcome['verdict']} ({outcome['made']})")
+    lines.append(f"  plan said: {outcome['verdict']} ({sanitize.one_line(outcome['made'])})")
     if outcome["held"]:
-        lines.append(f"  claims that held: {outcome['held']}")
+        lines.append(f"  held: {', '.join(f'{n} {_SAYS[k]}' for k, n in outcome['held'].items())}")
+    if not outcome["scored"] and outcome["outcome"] == "held":
+        lines.append("  not scored: what plan's answer rested on is not something a later reading shows")
     if outcome["why"]:
         lines.append("not as promised:" if outcome["outcome"] == "wrong" else "why not:")
-        lines += [f"  - {w}" for w in outcome["why"]]
+        lines += [f"  - {sanitize.one_line(str(w))}" for w in outcome["why"]]
     if outcome["outcome"] == "wrong":
         lines.append("  something else may have changed the cluster in between; it is a miss all the same")
         lines.append(f"  to report it with every name replaced: kube-noob prove {outcome['promise']} --case FILE")
     if outcome["outcome"] == "not-settled":
-        lines.append("  nothing was recorded, and the promise is still open")
+        lines.append("  nothing was recorded, and the promise is still open: run it again once the change is over")
     lines += [f"  not seen: {n}" for n in outcome["notSeen"]]
     return "\n".join(lines)
 
 
 def track_text(t: Obj) -> str:
+    say = sanitize.one_line
     lines = [f"kube-noob prove --record: {t['held']} of {t['scored']} predictions held"]
     for r in t["clusters"]:
-        more = f", {r['notScored']} plan had not determined" if r["notScored"] else ""
-        lines.append(f"  cluster {r['cluster']}: {r['held']} of {r['scored']}{more}")
+        more = f", and {r['notScored']} that no later reading can score" if r["notScored"] else ""
+        lines.append(f"  cluster {say(r['cluster'])}: {r['held']} of {r['scored']}{more}")
+    if t["neverSettled"]:
+        lines.append(f"  promises that were never settled: {t['neverSettled']}")
     for m in t["misses"]:
-        lines.append(f"MISS {m['promise']} {m['at']} {sanitize.one_line(m['command'])} (plan said {m['verdict']})")
-        lines += [f"  - {sanitize.one_line(w)}" for w in m["why"]]
+        lines.append(f"MISS {say(m['promise'])} {say(m['at'])} {say(m['command'])} (plan said {say(m['verdict'])})")
+        lines += [f"  - {say(str(w))}" for w in m["why"]]
     if t["broken"]:
         lines.append(f"the record is broken: {t['broken']}; what is above is only what comes before that")
     return "\n".join(lines)

@@ -1518,25 +1518,31 @@ kubectl -n shop scale deploy/web --replicas=0
 kube-noob --cluster-enabled prove
 ```
 
-It reads the cluster again and says whether each claim came true: the pods that were to stop, the Services that were to go
-dark, the volumes that were to be deleted or kept, and that no other Service of those namespaces stopped answering. It
-exits 0 when every claim held, 1 when one did not, and 5 when it cannot be settled: the command did not run, this is
-another cluster, or something could not be read.
+It reads the cluster again and says whether each claim came true: the pods that were to stop or be replaced, the size a
+workload was to be left at, the Services that were to go dark, the volumes that were to be deleted or kept, and that no
+other Service of those namespaces stopped answering. It exits 0 when every claim held and 1 when one did not and nothing
+had changed for a minute. It exits 5 when that cannot be settled: the command did not run or is not over, this is another
+cluster, the promise is more than two hours old, or something could not be read. Nothing is recorded then, and you can
+run it again.
 
 ```bash
 kube-noob prove --record
 ```
 
-shows how often `plan` was right on each cluster, and every miss. Each entry carries the digest of the one before it, so
-taking a miss out shows; that does not stop someone from writing a new record. The record and the open promises stay in
-kube-noob's data directory, and nothing is sent anywhere.
+shows how often `plan` was right on each cluster, every miss, and how many promises were never settled. Each entry carries
+the digest of the one before it, and the last digest is kept beside the record, so taking a miss out shows; that does not
+stop someone from writing a new record. The record and the open promises stay in kube-noob's data directory, and nothing
+is sent anywhere.
+
+Three limits. Some of what `plan` warns of leaves no mark, such as a Service that was dark for a moment or a disruption
+budget that was broken; a "no" that rests only on those is checked and not scored. If someone else broke a Service of
+those namespaces in between, that counts as a miss: `prove` cannot tell whose change it was. And a deleted pod that a
+rollout replaced looks the same as one the command replaced.
 
 If a prediction was wrong, `kube-noob prove ID --case miss.yaml` writes the objects it was made from, reduced to the
-fields `plan` reads and with every name replaced. `plan -f miss.yaml --complete` gives the same wrong answer again, so
-attached to an issue it can become a test. Read it before you share it.
-
-A Service that was dark for a moment and is back is not something a later reading can show, and the answer says so. If
-someone else changed the cluster in between, that counts as a miss: `prove` cannot tell whose change it was.
+fields `plan` reads and with their names replaced. `plan -f miss.yaml --complete` gives the same answer again, so attached
+to an issue it can become a test. Counts, the number at the end of a name and the words of the Kubernetes API are kept, so
+read it before you share it.
 
 ### What happens when the guardrail itself goes down?
 

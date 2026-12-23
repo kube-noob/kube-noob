@@ -382,11 +382,12 @@ Where it is applied (found in the code):
 - `kube_noob/mustgather/report.py` `case_draft` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/report.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/operators.py` `_package_property` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `Book._head` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._read` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book.entries` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `Book.last` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `_outcome` calls `sanitize.visible`
 - `kube_noob/proof.py` `text` calls `sanitize.one_line`
-- `kube_noob/proof.py` `track_text` calls `sanitize.one_line`
 - `kube_noob/receipt.py` `load` calls `sanitize.loads_bounded`
 - `kube_noob/report_html.py` `_esc` calls `sanitize.visible_lines`
 - `kube_noob/rhacs.py` `load` calls `sanitize.loads_bounded`

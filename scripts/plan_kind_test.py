@@ -250,9 +250,14 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
     if not predicted["promise"]:
         problems.append("no promise was made")
     else:
-        code, proved = prove(predicted["promise"], 90)
+        code, proved = prove(predicted["promise"], 180)
         if (code, proved["outcome"]) != (0, "held"):
             problems.append(f"prove says {proved['outcome']} (exit {code}): {proved['why']}")
+        # What it says it looked up must be what this script counted for itself.
+        counted = {"stops": len(stops), "dark": len(dark), "keeps": len(left), "lost": lost}
+        looked = {k: proved["held"].get(k, 0) for k in counted}
+        if looked != counted:
+            problems.append(f"prove looked up {looked}, and there is {counted} to look up")
     if verdict != "deny" or name != "delete-namespace":
         kubectl("delete", "ns", ns, "--wait=false", check=False)
     return {
@@ -262,35 +267,47 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
 
 
 def run_miss() -> list[str]:
-    """Harm that was not promised, and a command that did not run yet: what `prove` must not call held."""
+    """What `prove` must not call held: a command that did not run yet, harm that was not promised, and promised harm
+    that did not come."""
+    problems = []
     ns = "plan-prove-miss"
     subprocess.run([KUBECTL, "apply", "-f", "-"], input=APP.format(ns=ns, image=IMAGE), text=True, check=True)
     before = settle(ns, lambda s: len(s["pods"]) == s["ready"] == PODS and s["answering"] == SERVICES)
     if before["answering"] != SERVICES:
         return [f"the application never became ready: {before}"]
     _, promised = predict(f"kubectl -n {ns} scale deploy/web --replicas=1")
-    problems = []
     code, early = prove(promised["promise"], 3)
-    if (code, early["outcome"]) != (5, "not-settled"):
-        problems.append(f"before the command ran, prove says {early['outcome']} (exit {code})")
+    if (code, early["outcome"]) != (5, "not-settled") or "does not ask for 1 pods" not in early["why"][0]:
+        problems.append(f"before the command ran, prove says {early['outcome']} (exit {code}): {early['why']}")
     kubectl("-n", ns, "scale", "deploy/web", "--replicas=1")
     kubectl("-n", ns, "scale", "deploy/one", "--replicas=0")
-    settle(ns, lambda s: "one" not in s["answering"])
-    code, late = prove(promised["promise"], 20)
+    code, late = prove(promised["promise"], 180)
     if (code, late["outcome"]) != (1, "wrong") or len(late["why"]) != 1 or f"Service {ns}/one " not in late["why"][0]:
         problems.append(f"after harm it had not promised, prove says {late['outcome']} (exit {code}): {late['why']}")
+
+    # The Service is given another pod to send to, so it does not go dark as promised.
+    _, dark = predict(f"kubectl -n {ns} scale deploy/web --replicas=0")
+    kubectl("-n", ns, "scale", "deploy/web", "--replicas=0")
+    kubectl("-n", ns, "patch", "service", "web", "-p", '{"spec":{"selector":{"app":"db"}}}')
+    code, kept = prove(dark["promise"], 180)
+    if (code, kept["outcome"]) != (1, "wrong") or not any("was to go dark and answers" in w for w in kept["why"]):
+        problems.append(f"after promised harm that did not come, prove says {kept['outcome']} (exit {code})")
+
     with tempfile.TemporaryDirectory() as tmp:
         case = Path(tmp) / "case.yaml"
         subprocess.run([KUBE_NOOB, "prove", promised["promise"], "--case", str(case)], check=True, timeout=60)
         text = case.read_text(encoding="utf-8")
-        if ns in text or "agnhost" in text:
-            problems.append("the case holds a name of the cluster it came from")
+        node = items("nodes")[0]["metadata"]["name"]
+        held = {json.dumps(n) for n in (ns, node, "web", "one", "db", "app", "data")}
+        if leaks := sorted(n for n in held if n in text):
+            problems.append(f"the case holds names of the cluster it came from: {leaks}")
         line = text.split("--complete '", 1)[1].split("'", 1)[0]
         again = subprocess.run(
             [KUBE_NOOB, "--format", "json", "plan", "-f", str(case), "--complete", line],
             capture_output=True, text=True, timeout=60, check=False,
         )  # fmt: skip
-        if json.loads(again.stdout)["verdict"] != promised["verdict"]:
+        replayed = json.loads(again.stdout)
+        if any(len(replayed[k]) != len(promised[k]) for k in ("stops", "breaks", "reduces", "destroys")):
             problems.append(f"the case gives another answer than the promise: {again.stdout[:400]}")
     kubectl("delete", "ns", ns, "--wait=false", check=False)
     return problems
