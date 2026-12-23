@@ -124,10 +124,10 @@ No MCP tool. Classified with the local-state writers above: it writes this machi
 
 Off until `cluster.enabled` is true. The backends are `KubectlBackend` (runs `kubectl` or `oc` with the operator's kubeconfig) and `InClusterBackend` (HTTPS to the API server with the pod's ServiceAccount token); the Claude plugin ships without them.
 
-- kubectl subcommands the backend runs: `get`, `logs`, `version`
+- kubectl subcommands the backend runs: `config current-context`, `config view`, `get`, `logs`, `version`
 - HTTP methods the in-cluster backend sends: `GET`
 - Verbs the API server is asked for: `get`, `list` (`watch` is never requested: no `--watch`, no `watch=true`)
-- Flags it can pass: `--all-namespaces`, `--container`, `--context`, `--field-selector`, `--namespace`, `--output`, `--previous`, `--request-timeout`, `--selector`, `--tail`
+- Flags it can pass: `--all-namespaces`, `--container`, `--context`, `--field-selector`, `--minify`, `--namespace`, `--output`, `--previous`, `--request-timeout`, `--selector`, `--tail`
 - API paths it builds: `/api/v1`, `/api/v1/namespaces/`, `/api/v1/namespaces/{namespace}/pods/{pod}/log`, `/apis/`, `/apis/{rdef.group_version}`, `/apis/{self.group_version}`, `/version`
 - Names, namespaces, selectors and containers taken from a caller must match strict patterns (`_NAME`, `_SELECTOR`, `_FIELD_SELECTOR`, `_CONTAINER` in `debug/cluster.py`), none of which admits `/`, `?`, `#` or a newline, so a name cannot add a path segment such as `/exec` or `/proxy`.
 - `resolve_resource` refuses `secrets` by name and any resource outside the allowlist below (51 resources, 64 short names); subresources such as `pods/exec` are not in it.

@@ -2111,6 +2111,8 @@ START_HERE = """start here (offline: nothing is run in a cluster, nothing is sen
     kube-noob demo --list
   check a change before it is applied
     kube-noob verify -f k8s/
+  what would this command break? (reads the cluster it names, read-only; -f reads an export instead)
+    kube-noob --cluster-enabled plan 'kubectl delete ns shop'
   gate a pipeline (SARIF and a summary)
     kube-noob gate -f k8s/
   is a workload contained? write the read-only export script, read it, run it with sh, then read the export
@@ -2441,6 +2443,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit 0 instead of 5 when the verdict is not-determined (the reasons are still printed). Off by "
         "default: a check before an action fails closed",
+    )
+    pl = sub.add_parser(
+        "plan",
+        help="What a kubectl command would stop, cut off and destroy, before it runs",
+        description="Reads one kubectl, oc or helm command (scale, delete, rollout restart, drain, helm uninstall) and "
+        "says what it does to what is running: the pods that stop, the Services left with no ready endpoint, the "
+        "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain. "
+        "The command is never run, nothing is changed and Secrets are never read. With --cluster-enabled the objects "
+        "come from the context the command itself names, read-only; with -f from files you exported. Exit codes: 0 "
+        "allow (everything it needed was read and nothing running loses its last pod, endpoint or volume), 1 deny "
+        "(something breaks), 2 a usage error, 4 refused input, 5 not determined (something was not read, or the "
+        "command is not one it models). Example: kube-noob --cluster-enabled plan 'kubectl delete ns shop'",
+    )
+    pl.add_argument("change", nargs="+", metavar="COMMAND", help="the command, quoted, or after `--`")
+    pl.add_argument("-f", "--file", action="append", default=[], help="exported objects instead of the live cluster")
+    pl.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the namespaces in them (every namespace, for a drain), so a "
+        "kind they lack is taken as not there; the answer is only as good as that",
     )
     dr = sub.add_parser(
         "drill",
@@ -5236,6 +5258,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return 0 if not rep["failures"] else 1
     if a.cmd == "verify":
         return _verify_cmd(a, s, fmt)
+    if a.cmd == "plan":
+        return _plan_cmd(a, s, fmt)
     if a.cmd == "drill":
         return _drill_cmd(a, fmt)
     if a.cmd == "hook":
@@ -6253,6 +6277,56 @@ def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
                 seen[ref] = seen.get(ref, 0) + 1
                 places[ref] = {"uri": path, "line": d.start_line, "document": d.index}
     return {ref: at for ref, at in places.items() if seen[ref] == 1}
+
+
+def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob plan` (G607): one command read as text, the objects read from the cluster it names or from files."""
+    import shlex
+
+    from kube_noob import impact
+
+    command = a.change[0] if len(a.change) == 1 else shlex.join(a.change)
+    if a.file and a.cluster_enabled:
+        raise ConfigError("pass -f files or --cluster-enabled, not both")
+    if a.complete and not a.file:
+        raise ConfigError("--complete says something about -f files; the cluster is read as it is")
+    if not a.file and not s.cluster.enabled:
+        raise ConfigError(
+            "plan compares the command with what is running: pass --cluster-enabled to read the cluster (read-only), "
+            "or -f with objects you exported"
+        )
+
+    def open_world(context: str | None) -> tuple[impact.World, str | None, str | None]:
+        if a.file:
+            return impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete), None, None
+        from kube_noob.debug.cluster import get_backend
+
+        # The context the COMMAND names, or the kubeconfig's current one: a `cluster.context` in kube-noob's own
+        # configuration is another cluster than the one kubectl would change.
+        backend = get_backend(s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": context})}))
+        current = getattr(backend, "current", None)
+        if current is None:
+            if context is not None:
+                raise ConfigError("the in-cluster backend reads this cluster only; the command names a context")
+            named = [Path(p) for p in os.environ.get("KUBECONFIG", "").split(os.pathsep) if p]
+            if any(p.is_file() for p in named or [Path.home() / ".kube" / "config"]):
+                raise ConfigError(
+                    "kubectl in this pod uses its kubeconfig, which may name another cluster than the one the "
+                    "in-cluster backend reads: set `cluster.backend: kubectl`"
+                )
+            return impact.LiveWorld(backend), None, None
+        found, namespace = current()
+        return impact.LiveWorld(backend), found, namespace
+
+    try:
+        result = impact.plan(command, open_world)
+    except impact.PlanError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        _tprint(impact.text(result))
+    else:
+        _emit(result, fmt)
+    return impact.exit_code(result)
 
 
 def _drill_cmd(a: argparse.Namespace, fmt: str) -> int:

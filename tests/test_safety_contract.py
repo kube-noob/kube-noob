@@ -207,7 +207,9 @@ def test_the_default_cluster_verbs_are_a_subset_of_get_list_watch(access: Any) -
     assert access.verbs and "get" in access.verbs, "the verbs must be derived, not empty"
     assert set(access.verbs) <= READ, access.verbs
     assert set(access.http_methods) == {"GET"}
-    assert set(access.kubectl_subcommands) <= {"get", "logs", "version"}, access.kubectl_subcommands
+    # The two `config` reads print the local kubeconfig's context and namespace; neither sends a request.
+    local = {"config current-context", "config view"}
+    assert set(access.kubectl_subcommands) <= {"get", "logs", "version"} | local, access.kubectl_subcommands
 
 
 def test_the_backend_never_asks_to_watch(access: Any) -> None:
@@ -589,6 +591,10 @@ def test_cluster_access_flags_a_write_in_the_backend(sc: ModuleType) -> None:
     post_bad = bad.replace("resp = c.get(path, params=params)", "resp = c.post(path, params=params)")
     assert post_bad != bad
     assert any("post" in p.lower() for p in sc.cluster_violations(sc.cluster_access(post_bad)))
+    # A local read of the kubeconfig is allowed by its two words; the rest of `kubectl config` writes that file (G607).
+    config_bad = bad.replace('["config", "current-context"]', '["config", "use-context", "x"]')
+    assert config_bad != bad
+    assert any("config use-context" in p for p in sc.cluster_violations(sc.cluster_access(config_bad)))
     watch_bad = bad.replace('params["labelSelector"] = selector', 'params["watch"] = "true"')
     assert watch_bad != bad
     assert sc.cluster_access(watch_bad).mentions_watch

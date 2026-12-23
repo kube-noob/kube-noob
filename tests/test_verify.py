@@ -1496,7 +1496,7 @@ def _doc_table() -> list[tuple[str, str, str]]:
     heading = "#### What verify allows, asks about and denies"
     if heading not in text:
         return []
-    section = text.split(heading, 1)[1].split("\n## ", 1)[0]
+    section = re.split(r"\n#{2,3} ", text.split(heading, 1)[1], maxsplit=1)[0]
     rows: list[tuple[str, str, str]] = []
     for line in section.splitlines():
         cells = [c.strip().replace("\x00", "|") for c in line.strip().strip("|").replace("\\|", "\x00").split("|")]

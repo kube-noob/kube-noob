@@ -697,6 +697,11 @@ DRIVEN: dict[str, list[list[str]]] = {
     "ksi": [["-f", "M"]],
     "build diagnose": [["-f", "EV"]],
     "verify": [["-f", "M"], ["--format", "yaml", "-f", "M"]],
+    # Deletes every Deployment of the namespace, so the hostile name is in the answer.
+    "plan": [
+        ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
+        ["--format", "yaml", "-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
+    ],
 }
 #: Commands not driven here, each with the reason. All of them still write through the same boundary, which
 #: `test_every_command_writes_through_the_boundary` holds for every command the parser has.
