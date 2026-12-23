@@ -2892,7 +2892,8 @@ class Toolkit:
                 "verdict: allow (everything it sends was read and adds nothing at or above fail_on), deny (it adds "
                 "such findings, or the command grants cluster-admin, the privileged SCC or wildcard RBAC), or "
                 "not-determined (a URL, -f - with no stdin, exec, a delete, a strategic-merge patch, a wrapper or "
-                "flag it does not model): treat not-determined as no, and ask the user. Give the command and the "
+                "flag it does not model): treat not-determined as no, and ask the user. not-checked means the line "
+                "holds no Kubernetes command, so nothing was judged: it is not an allow. Give the command and the "
                 "text of every file it names in `files`; nothing is read from disk and nothing runs. Returns the "
                 "findings the change adds with file, line, rule and fix, the command's class, what was not "
                 "evaluated, and the `kube-noob fix` command when the mechanical fixer clears a failing rule.",

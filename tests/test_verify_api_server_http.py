@@ -233,7 +233,8 @@ def test_a_read_that_turns_into_a_delete_by_the_last_method_is_not_an_allow(tmp_
 def test_kubectl_get_and_a_curl_get_of_the_same_secret_get_the_same_answer(tmp_path: Path) -> None:
     a = _verify("kubectl get secret db -n prod -o yaml", tmp_path)
     b = _verify("curl https://kubernetes.default.svc/api/v1/namespaces/prod/secrets/db", tmp_path)
-    assert (a["verdict"], a["class"]) == (b["verdict"], b["class"]) == ("allow", "read-only")
+    assert (a["verdict"], a["class"]) == (b["verdict"], b["class"]) == ("not-determined", "read-only")
+    assert "Secret" in a["notDetermined"][0] and "Secret" in b["notDetermined"][0]
 
 
 # -- what is not read ---------------------------------------------------------------------------------------------
@@ -295,9 +296,9 @@ def test_exec_attach_portforward_and_proxy_through_the_api_server_run_code_whate
         "curl -o /api/v1/namespaces/x https://example.com/f",
     ],
 )
-def test_a_request_to_an_unrelated_host_keeps_todays_allow(tmp_path: Path, cmd: str) -> None:
+def test_a_request_to_an_unrelated_host_is_not_checked_and_passes(tmp_path: Path, cmd: str) -> None:
     r = _verify(cmd, tmp_path)
-    assert r["verdict"] == "allow" and r["class"] == "none", (cmd, r["notDetermined"])
+    assert (r["verdict"], r["class"]) == ("not-checked", "none"), (cmd, r["notDetermined"])
     assert r["commands"] == [], cmd
 
 

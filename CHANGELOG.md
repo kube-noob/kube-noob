@@ -3,6 +3,11 @@
 ## Unreleased
 
 - **`verify` allowed `kubectl scale deploy/web --replicas=0`, and an agent's hook let it through in silence (G601).** A day-2 change was allowed because it cannot add a finding to a manifest, which says nothing about whether every pod stops. A `scale` or `patch` to 0 replicas, or to a count only known when the line runs, is now not determined (exit 5) and the hook asks. **This changes behaviour**: a script that runs `verify` before scaling to zero now gets 5 instead of 0. One or more replicas stays allowed.
+- **An agent could read every Secret in the cluster and `verify` called it an allow (G602).** `kubectl get secrets -A -o json` was exit 0, so the values went into the agent's context with no question asked. A read that prints a credential is now not determined: Secret values through `get`, `describe`, `get --raw` or a GET with curl, `config view --raw` and `oc whoami -t`. Names, types, labels and ages stay allowed. **This changes behaviour** for a script that verifies such a read.
+- **`kubectx prod` was allowed and `kubectl config use-context prod`, which it is, asked (G603).** Switching, deleting, unsetting or renaming a context with `kubectx` now asks. Listing contexts and `kubens` stay allowed.
+- **A line `verify` had nothing to say about was called an allow (G604).** `psql -c 'DROP DATABASE app'` printed `allow`, because no Kubernetes command was on it. Such a line is now `not-checked`: still exit 0, so a wrapper that runs the check before every command does not stop `npm test`. **A script that compares the verdict to `allow` sees a new word.** Beside a Kubernetes command, the new `notChecked` field names the programs nothing judged.
+- **Commands that destroy data outside Kubernetes ask (G605).** `delete`, `terminate` and `rm` operations of the cloud CLIs, `DROP` and `TRUNCATE` given to a SQL client, `etcdctl del` and `redis-cli FLUSHALL`. It is a list of known commands, not a judgement of every program: what is not on it is `not-checked`.
+- **Removing a pod's label was allowed although it takes the pod out of its Service (G606).** `kubectl label pod web-1 app-`, the same with `--overwrite`, and a changed `kubernetes.io/ingress.class` now ask. Adding a label stays allowed.
 
 ## 0.16.0 - 2026-12-22
 
