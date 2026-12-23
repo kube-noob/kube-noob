@@ -2148,11 +2148,15 @@ def _one_file_each(parser: argparse.ArgumentParser) -> None:
 
 #: The end of `kube-noob --help` (G545): what a first-time user came to do, one command each, and the exit codes.
 #: tests/test_cli_start_here.py parses every command line with the real parser; no prompt sign, so a line pastes.
-START_HERE = """start here (offline: nothing is run in a cluster, nothing is sent):
+START_HERE = """`kube-noob --help-all` lists every command.
+
+start here (offline: nothing is run in a cluster, nothing is sent):
   try it on the bundled examples
     kube-noob demo --list
   check a change before it is applied
     kube-noob verify -f k8s/
+  make a coding agent pass that check before it changes a cluster (Claude Code, Codex)
+    kube-noob hook install --write
   what would this command break? (reads the cluster it names, read-only; -f reads an export instead)
     kube-noob --cluster-enabled plan 'kubectl delete ns shop'
   gate a pipeline (SARIF and a summary)
@@ -2168,7 +2172,19 @@ evidence was not enough to decide (never a pass); 2 a usage error; 4 refused inp
 more."""
 
 
-def build_parser() -> argparse.ArgumentParser:
+#: What `kube-noob --help` lists; `--help-all` lists every command (G611). A list of 55 hides the few a person needs.
+FIRST_COMMANDS = ("verify", "plan", "hook", "audit", "gate", "fix", "insight", "doctor")
+
+
+class _HelpAll(argparse.Action):
+    """`--help-all`: the same help with every command in it."""
+
+    def __call__(self, parser: argparse.ArgumentParser, *_: Any) -> None:
+        build_parser(every_command=True).print_help()
+        parser.exit()
+
+
+def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     # The help names contain's budgets from the constants, so it cannot drift from them (G524); the module is small.
     from kube_noob.containment import budget as contain_budget
 
@@ -2212,7 +2228,13 @@ def build_parser() -> argparse.ArgumentParser:
     # parser-level default would reset a value given before the subcommand (`kube-noob --config X doctor`).
     # Defaults are filled in after parsing (GLOBAL_DEFAULTS).
     p.add_argument("--version", action="version", version=f"kube-noob {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("--help-all", action=_HelpAll, nargs=0, help="this help with every command in it")
+    sub = p.add_subparsers(
+        dest="cmd",
+        required=True,
+        metavar="COMMAND",
+        title="commands" if every_command else "the commands to know first",
+    )
     _add = sub.add_parser
 
     def add_parser(name: str, **kw: Any) -> argparse.ArgumentParser:
@@ -4267,6 +4289,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="replace files that already exist (never symbolic links)"
     )
     _one_file_each(p)
+    if not every_command:
+        # Only the listing is shortened: every command still parses, completes and prints its own --help.
+        listed = {c.dest: c for c in sub._choices_actions}
+        sub._choices_actions = [listed[name] for name in FIRST_COMMANDS]
     return p
 
 
