@@ -308,6 +308,7 @@ def _run_prove(b: RecordingBackend, _: Path) -> Any:
     out: list[Any] = []
     for line in (f"kubectl -n {NS} scale deploy web --replicas=0", f"kubectl delete ns {NS}", "kubectl drain n1"):
         result, model = impact.study(line, lambda _: (impact.LiveWorld(b), "here", NS))
+        out.append(result)
         try:
             doc = proof.promise(result, model)
         except proof.ProofError as exc:  # the fixture has no node to drain; that nodes are read is recorded

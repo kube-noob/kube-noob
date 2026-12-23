@@ -105,7 +105,7 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         raise ProofError("a promise is made about a live cluster, and these objects come from files")
     cluster = cluster_id(world)
     if cluster is None:
-        raise ProofError("the kube-system namespace could not be read, so this cluster cannot be told from another")
+        raise ProofError("kube-system could not be read among the namespaces, so this cluster cannot be told apart")
     before = []
     for how, resource, o, want in model.effects:
         seen = {**_at(o), "how": how, "resource": resource, "want": want}
@@ -114,7 +114,7 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         if how == "cordoned":
             node = next((n for n in world.items("nodes") or [] if impact._name(n) == seen["name"]), None)
             if node is None:
-                raise ProofError(f"node {seen['name']} could not be read, so whether it is drained cannot be told")
+                raise ProofError(f"{seen['name']} could not be read among the nodes, so a drain of it cannot be told")
             if impact._sub(node, "spec", "unschedulable") is True:
                 raise ProofError(f"node {seen['name']} is cordoned already, so whether it is drained cannot be told")
             seen["uid"] = _uid(node)
@@ -126,7 +126,7 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
     for ns in sorted(model.touched):
         up = answering(world, ns)
         if up is None:
-            raise ProofError(f"the Services or Endpoints of {ns} could not be read, so what goes dark cannot be told")
+            raise ProofError(f"the services or endpoints of {ns} could not be read, so what goes dark cannot be told")
         keeps += [(ns, n) for n in sorted(up) if (ns, n) not in dark]
     shrink = [{"uids": sorted(filter(None, map(_uid, pods))), "gone": gone} for pods, gone, _ in model.less]
     pods = {(_uid(p)): p for p in [*model.replaced.values(), *model.turned]}
@@ -217,7 +217,7 @@ class _Look:
         for ns in sorted({s["namespace"] for k in ("dark", "keeps") for s in c[k]}):
             up = answering(self.w, ns)
             if up is None:
-                self.unread.append(f"the Services or Endpoints of {ns} could not be read")
+                self.unread.append(f"the services or endpoints of {ns} could not be read")
                 continue
             for s in c["dark"]:
                 if s["namespace"] == ns:
@@ -272,7 +272,7 @@ def settle(
         look = _Look(doc, world)
         here = cluster_id(world)
         if here != doc["cluster"]:
-            why = "it could not be told which cluster this is" if here is None else "this is another cluster"
+            why = "kube-system could not be read among the namespaces" if here is None else "this is another cluster"
             return _outcome(doc, "not-settled", look, [why])
         missing = look.ran()
         if missing is None:
