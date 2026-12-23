@@ -288,6 +288,19 @@ def _run_check_traffic(b: RecordingBackend, _: Path) -> Any:
     return out
 
 
+def _run_plan(b: RecordingBackend, _: Path) -> Any:
+    from kube_noob import impact
+
+    lines = (f"kubectl -n {NS} scale deploy web --replicas=0", f"kubectl delete ns {NS}", "kubectl drain n1")
+    return [impact.plan(line, lambda _: (impact.LiveWorld(b), "here", NS)) for line in lines]
+
+
+def _run_outage(b: RecordingBackend, _: Path) -> Any:
+    from kube_noob import impact, webhooks
+
+    return webhooks.outage(impact.LiveWorld(b))
+
+
 def _run_check_namespace(b: RecordingBackend, data_dir: Path) -> Any:
     from kube_noob.watch import Watcher
 
@@ -350,6 +363,17 @@ RUNNERS: list[tuple[str, str, Any]] = [
         "the two endpoints' workloads and pods, their namespaces' labels, NetworkPolicies, the cluster-scoped tiers "
         "and the CNI's own version object",
         _run_check_traffic,
+    ),
+    (
+        "`plan`",
+        "what a command names and what depends on it: pods, Services and routes, claims and volumes, disruption "
+        "budgets, autoscalers and admission webhooks",
+        _run_plan,
+    ),
+    (
+        "`policy outage`",
+        "the admission webhooks, the namespaces' labels, and the Service and pods behind each webhook",
+        _run_outage,
     ),
     (
         "`watch`, `incidents` / `cluster_check_namespace`",

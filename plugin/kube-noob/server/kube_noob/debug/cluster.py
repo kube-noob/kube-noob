@@ -73,6 +73,14 @@ ALLOWED_RESOURCES: dict[str, ResourceDef] = {
     ),
     "poddisruptionbudgets": ResourceDef("policy/v1", "poddisruptionbudgets", True),
     "horizontalpodautoscalers": ResourceDef("autoscaling/v2", "horizontalpodautoscalers", True),
+    # Which program the API server asks before it admits an object, and what it does when that program is down
+    # (kube_noob.webhooks, G613). Addresses, selectors and a public CA certificate; no credential.
+    "validatingwebhookconfigurations": ResourceDef(
+        "admissionregistration.k8s.io/v1", "validatingwebhookconfigurations", False
+    ),
+    "mutatingwebhookconfigurations": ResourceDef(
+        "admissionregistration.k8s.io/v1", "mutatingwebhookconfigurations", False
+    ),
     "storageclasses": ResourceDef("storage.k8s.io/v1", "storageclasses", False),
     "routes": ResourceDef("route.openshift.io/v1", "routes", True),
     "clusteroperators": ResourceDef("config.openshift.io/v1", "clusteroperators", False),

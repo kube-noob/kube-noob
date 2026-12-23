@@ -55,6 +55,8 @@ _KINDS: dict[str, tuple[str, str, str]] = {
 _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
     "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
+    "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
+    "mutatingwebhookconfigurations": "MutatingWebhookConfiguration",
 }  # fmt: skip
 _WORKLOADS = ("deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs")
 #: What a namespace holds that this reads. Everything else in it is deleted too, and is named as not read.
@@ -211,6 +213,22 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
                   "spec.rules[]": dict, "spec.rules[].backendRefs": list, "spec.rules[].backendRefs[]": dict,
                   "spec.rules[].backendRefs[].name": str, "spec.rules[].backendRefs[].namespace": str},
 }  # fmt: skip
+_SELECTORS = ("namespaceSelector", "objectSelector")
+_WEBHOOK_SHAPE: dict[str, type | tuple[type, ...]] = {
+    "webhooks": list, "webhooks[]": dict, "webhooks[].name": str, "webhooks[].failurePolicy": str,
+    "webhooks[].matchPolicy": str, "webhooks[].matchConditions": list, "webhooks[].clientConfig": dict,
+    "webhooks[].clientConfig.url": str, "webhooks[].clientConfig.service": dict,
+    "webhooks[].clientConfig.service.name": str, "webhooks[].clientConfig.service.namespace": str,
+    "webhooks[].rules": list, "webhooks[].rules[]": dict, "webhooks[].rules[].scope": str,
+    **{f"webhooks[].rules[].{k}": list for k in ("operations", "apiGroups", "apiVersions", "resources")},
+    **{f"webhooks[].{s}": dict for s in _SELECTORS},
+    **{f"webhooks[].{s}.matchLabels": dict for s in _SELECTORS},
+    **{f"webhooks[].{s}.matchExpressions": list for s in _SELECTORS},
+    **{f"webhooks[].{s}.matchExpressions[]": dict for s in _SELECTORS},
+    **{f"webhooks[].{s}.matchExpressions[].values": list for s in _SELECTORS},
+    **{f"webhooks[].{s}.matchExpressions[].values[]": str for s in _SELECTORS},
+}  # fmt: skip
+_SHAPE["ValidatingWebhookConfiguration"] = _SHAPE["MutatingWebhookConfiguration"] = _WEBHOOK_SHAPE
 
 
 def _malformed(o: Obj, kind: str) -> str | None:
@@ -490,6 +508,8 @@ class _Model:
         self.replaced: dict[Key, Obj] = {}
         self.gone: list[tuple[str, Obj]] = []  # (kind, object) deleted by the command
         self.less: list[tuple[list[Obj], int, bool]] = []  # a workload's pods, how many stop, not-ready first
+        self.dark: dict[Key, bool] = {}  # Services left with nothing: for good, or until pods are replaced
+        self.started: list[Obj] = []  # pods like the new ones a scale-up or a rolling restart needs
         self.rolling: list[tuple[list[Obj], int]] = []  # a workload's pods, how many ready ones are down at once
 
     # reading
@@ -597,6 +617,7 @@ class _Model:
         pods = [p for p in self.pods_of(kind, o) if _active(p)]
         if want >= have:
             if want > have:
+                self.started += pods[:1]
                 self.out.notes.append(f"{who} goes from {have} to {want}; whether the cluster has room is not judged")
             return
         if want == 0:
@@ -747,6 +768,7 @@ class _Model:
         if down >= n:
             self.replace(pods)
             return
+        self.started += pods
         if kind != "StatefulSet":
             # These two take the pods that are not ready first, and count them as down.
             down = max(0, down - sum(1 for p in pods if _ready(p) is False))
@@ -893,6 +915,7 @@ class _Model:
         self._claims()
         self._services()
         self._floors()
+        self._admission()
         for k in self.stopped:
             self.out.stops.append(f"{k[0]}/{k[1]}")
         for k in self.replaced:
@@ -947,6 +970,7 @@ class _Model:
                 state = self._service(s, ns, pods, (ns, _name(s)) in deleted)
                 if state is not None:
                     dark[(ns, _name(s))] = state
+        self.dark = dark
         for ns in sorted({k[0] for k in dark}):
             self._fronts(ns, {k[1]: v for k, v in dark.items() if k[0] == ns})
 
@@ -1012,6 +1036,25 @@ class _Model:
                 if hit:
                     says = f"{kind} {ns}/{_name(f)} ({host(f)}) sends traffic to {', '.join(hit)}"
                     (self.out.breaks if any(dark[n] for n in hit) else self.out.interrupts).append(says)
+
+    def _admission(self) -> None:
+        """What an admission webhook does to this command, and this command to an admission webhook."""
+        from kube_noob import webhooks
+
+        if self.dark:
+            found, missing = webhooks.consequences(self.w, self.dark)
+            for for_good, says in found:
+                (self.out.breaks if for_good else self.out.interrupts).append(says)
+            for m in missing:
+                self.miss(m)
+        again = [*self.replaced.values(), *self.started]
+        if again:
+            refused, read = webhooks.refused_now(self.w, again)
+            self.out.breaks += refused
+            if not read:
+                self.out.notes.append(
+                    "whether an admission webhook that is down would refuse the new pods is not known"
+                )
 
     def _floors(self) -> None:
         """A deletion or a scale-down is not held back by a disruption budget, so going under one is said here."""
