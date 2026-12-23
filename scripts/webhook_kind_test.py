@@ -70,7 +70,9 @@ CASES: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = [
     ("object-label", {"rules": [rule(["pods"])], "objectSelector": {"matchLabels": {"probe": "yes"}}, **BY_LABEL},
      [pod(ON), pod(ON, {"probe": "yes"}), pod(OFF, {"probe": "yes"})]),
     ("every-resource", {"rules": [rule(["*"], "*", scope="Namespaced")], **BY_LABEL}, [pod(ON), CONFIGMAP, pod(OFF)]),
-    ("subresources-only", {"rules": [rule(["pods/*"])], **BY_LABEL}, [pod(ON)]),
+    # Documented as "all subresources of pods"; the API server sends pods themselves too (first seen here).
+    ("subresources-and-all", {"rules": [rule(["pods/*"])], **BY_LABEL}, [pod(ON), pod(OFF)]),
+    ("one-subresource", {"rules": [rule(["*/status"])], **BY_LABEL}, [pod(ON)]),
     ("other-operation", {"rules": [rule(["pods"], operations=["DELETE"])], **BY_LABEL}, [pod(ON)]),
     # A cluster-scoped object is sent whatever the namespaceSelector says, unless the rule's scope leaves it out.
     ("cluster-scoped", {"rules": [rule(["priorityclasses"], "scheduling.k8s.io")], **BY_LABEL}, [PRIORITY]),
