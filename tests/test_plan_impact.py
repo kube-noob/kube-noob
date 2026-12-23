@@ -1,0 +1,408 @@
+"""`kube-noob plan`: what a command would stop, cut off and destroy, before it runs (G607).
+
+The cluster here is a small one that answers like the read-only backend. tests/e2e_plan_kind.py holds the same
+predictions to a real cluster, by running the command and counting what is left.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from kube_noob import impact
+from kube_noob.cli import main
+from kube_noob.debug.cluster import BackendReadError, resolve_resource
+
+Obj = dict[str, Any]
+
+
+def _o(kind: str, name: str, ns: str | None = "shop", *, api: str = "v1", owner: Obj | None = None, **body: Any) -> Obj:
+    meta: Obj = {"name": name, "uid": f"{kind}-{ns}-{name}", **body.pop("meta", {})}
+    if ns:
+        meta["namespace"] = ns
+    if owner is not None:
+        m = owner["metadata"]
+        meta["ownerReferences"] = [{"kind": owner["kind"], "name": m["name"], "uid": m["uid"], "controller": True}]
+    return {"apiVersion": api, "kind": kind, "metadata": meta, **body}
+
+
+def _pod(name: str, owner: Obj | None, labels: Obj, *, ready: bool = True, node: str = "n1", **spec: Any) -> Obj:
+    return _o(
+        "Pod", name, owner=owner, meta={"labels": labels}, spec={"nodeName": node, **spec},
+        status={"phase": "Running", "conditions": [{"type": "Ready", "status": str(ready)}]},
+    )  # fmt: skip
+
+
+def shop() -> list[Obj]:
+    """web (3 pods, Service, Ingress), db (StatefulSet, 2 pods, Service, volumes), worker (no Service), one bare pod."""
+    web = _o("Deployment", "web", api="apps/v1", spec={"replicas": 3})
+    rs = _o("ReplicaSet", "web-1", api="apps/v1", owner=web, spec={"replicas": 3})
+    worker = _o("Deployment", "worker", api="apps/v1", spec={"replicas": 1})
+    wrs = _o("ReplicaSet", "worker-1", api="apps/v1", owner=worker, spec={"replicas": 1})
+    db = _o(
+        "StatefulSet",
+        "db",
+        api="apps/v1",
+        spec={"replicas": 2, "volumeClaimTemplates": [{"metadata": {"name": "data"}}]},
+    )
+    svc = lambda n, sel: _o("Service", n, spec={"selector": sel})  # noqa: E731
+    claims = [_o("PersistentVolumeClaim", f"data-db-{i}", spec={"volumeName": f"pv-{i}"}) for i in (0, 1)]
+    volumes = [
+        _o(
+            "PersistentVolume",
+            f"pv-{i}",
+            None,
+            spec={"persistentVolumeReclaimPolicy": p, "capacity": {"storage": "10Gi"}},
+        )
+        for i, p in ((0, "Delete"), (1, "Retain"))
+    ]
+    return [
+        _o("Namespace", "shop", None), web, rs, worker, wrs, db, *claims, *volumes,
+        *[_pod(f"web-1-{i}", rs, {"app": "web"}) for i in "abc"],
+        _pod("worker-1-a", wrs, {"app": "worker"}),
+        *[_pod(f"db-{i}", db, {"app": "db"}, node="n2") for i in (0, 1)],
+        _pod("debug", None, {"app": "debug"}, node="n3"),
+        svc("web", {"app": "web"}), svc("db", {"app": "db"}),
+        _o("Ingress", "shop", api="networking.k8s.io/v1", spec={"rules": [
+            {"host": "shop.example.com", "http": {"paths": [{"backend": {"service": {"name": "web"}}}]}}]}),
+        _o("PodDisruptionBudget", "db", api="policy/v1", spec={"selector": {"matchLabels": {"app": "db"}}},
+           status={"disruptionsAllowed": 0, "desiredHealthy": 2, "currentHealthy": 2}),
+    ]  # fmt: skip
+
+
+class Cluster:
+    """Answers like KubectlBackend: a list per resource, and kubectl's own words for one it does not serve."""
+
+    name = "fake"
+
+    def __init__(self, objects: list[Obj], refuse: set[str] | None = None) -> None:
+        self.objects, self.refuse, self.asked = objects, refuse or set(), []  # type: ignore[var-annotated]
+
+    def get(self, resource: str, name: str | None = None, namespace: str | None = None, **_: Any) -> Obj:
+        plural, rdef = resolve_resource(resource)  # the real allowlist: Secrets are refused
+        self.asked.append((plural, namespace))
+        if plural in self.refuse:
+            raise BackendReadError("x", stderr=f'Error from server (Forbidden): {plural} is forbidden: User "u"')
+        if plural in {"routes", "httproutes"}:
+            kind = f"{plural}.{rdef.group_version.split('/')[0]}"
+            raise BackendReadError("x", stderr=f'error: the server doesn\'t have a resource type "{kind}"')
+        from kube_noob.debug.cluster import _names_kind
+
+        found = [copy.deepcopy(o) for o in self.objects if _names_kind(o["kind"], plural)]
+        found = [o for o in found if namespace is None or o["metadata"].get("namespace") == namespace]
+        return {"kind": "List", "items": found}
+
+
+def _plan(command: str, objects: list[Obj] | None = None, refuse: set[str] | None = None, ns: str = "shop") -> Obj:
+    world = Cluster(shop() if objects is None else objects, refuse)
+    return impact.plan(command, lambda context: (impact.LiveWorld(world), context or "here", ns))
+
+
+def _says(rows: list[str], *words: str) -> bool:
+    return any(all(w in r for w in words) for r in rows)
+
+
+# -- scale ---------------------------------------------------------------------------------------------------------
+
+
+def test_scaling_to_zero_names_the_service_and_the_host_that_go_dark() -> None:
+    r = _plan("kubectl scale deploy/web --replicas=0")
+    assert r["verdict"] == "deny" and len(r["stops"]) == 3
+    assert _says(r["ends"], "Deployment shop/web", "no pod")
+    assert _says(r["breaks"], "Service shop/web", "last ready endpoint", "3 now")
+    assert _says(r["breaks"], "Ingress shop/shop", "shop.example.com", "web")
+    assert not _says(r["breaks"], "db"), "another workload's Service is untouched"
+
+
+def test_scaling_down_but_not_to_zero_is_a_reduction_and_not_an_outage() -> None:
+    r = _plan("kubectl scale deploy/web --replicas=1")
+    assert r["verdict"] == "allow", r
+    assert _says(r["reduces"], "Service shop/web", "from 3 to 1") and r["breaks"] == []
+
+
+def test_a_scale_down_removes_the_pods_that_are_not_ready_first() -> None:
+    objects = shop()
+    for o in objects:
+        if o["metadata"]["name"] in {"web-1-b", "web-1-c"}:
+            o["status"]["conditions"][0]["status"] = "False"
+    assert _plan("kubectl scale deploy/web --replicas=1", objects)["verdict"] == "allow"
+
+
+def test_a_statefulset_loses_its_highest_ordinals_and_going_under_a_budget_is_said() -> None:
+    r = _plan("kubectl scale sts db --replicas=1")
+    assert r["stops"] == ["shop/db-1"]
+    assert r["verdict"] == "deny" and _says(r["breaks"], "PodDisruptionBudget shop/db", "asks for 2", "1 remain")
+
+
+def test_a_statefulset_that_deletes_claims_when_scaled_destroys_their_volumes() -> None:
+    objects = shop()
+    db = next(o for o in objects if o["kind"] == "StatefulSet")
+    db["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenScaled": "Delete"}
+    r = _plan("kubectl scale sts db --replicas=0", objects)
+    assert _says(r["destroys"], "data-db-0", "10Gi") and _says(r["notes"], "data-db-1", "kept")
+    assert _plan("kubectl scale sts db --replicas=0")["destroys"] == [], "the default policy retains them"
+
+
+def test_scaling_up_or_to_the_same_count_breaks_nothing() -> None:
+    for n in (3, 5):
+        assert _plan(f"kubectl scale deploy web --replicas={n}")["verdict"] == "allow"
+
+
+# -- delete --------------------------------------------------------------------------------------------------------
+
+
+def test_deleting_a_namespace_counts_the_pods_the_endpoints_and_the_volumes() -> None:
+    r = _plan("kubectl delete ns shop")
+    assert r["verdict"] == "deny" and len(r["stops"]) == 7
+    assert _says(r["ends"], "7 running pods", "3 workloads")
+    assert _says(r["breaks"], "Service shop/web") and _says(r["breaks"], "Service shop/db")
+    assert _says(r["destroys"], "data-db-0") and not _says(r["destroys"], "data-db-1")
+    assert _says(r["notDetermined"], "custom resources"), "what a namespace holds and this cannot list is said"
+
+
+def test_an_empty_namespace_is_still_not_an_allow() -> None:
+    r = _plan("kubectl delete ns empty", [*shop(), _o("Namespace", "empty", None)])
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "custom resources")
+
+
+def test_deleting_a_pod_with_a_controller_interrupts_only_when_it_is_the_last_one() -> None:
+    assert _plan("kubectl delete pod web-1-a")["verdict"] == "allow"
+    objects = [o for o in shop() if o["metadata"]["name"] not in {"web-1-b", "web-1-c"}]
+    r = _plan("kubectl delete pod web-1-a", objects)
+    assert r["verdict"] == "deny" and _says(r["interrupts"], "Service shop/web", "until a replacement")
+    assert r["breaks"] == [] and r["stops"] == []
+
+
+def test_deleting_a_pod_nothing_recreates_says_so() -> None:
+    r = _plan("kubectl delete pod debug")
+    assert r["verdict"] == "deny" and _says(r["ends"], "Pod shop/debug", "nothing recreates it")
+
+
+def test_deleting_a_workload_without_a_service_still_stops_it() -> None:
+    r = _plan("kubectl delete deployment.apps worker")
+    assert r["verdict"] == "deny" and r["stops"] == ["shop/worker-1-a"] and r["breaks"] == []
+
+
+def test_deleting_a_service_or_a_claim() -> None:
+    assert _says(_plan("kubectl delete svc web")["breaks"], "Service shop/web is deleted", "3 pods answer")
+    r = _plan("kubectl delete pvc data-db-0")
+    assert r["verdict"] == "deny" and _says(r["destroys"], "data-db-0", "Delete")
+    kept = _plan("kubectl delete pvc data-db-1")
+    assert kept["destroys"] == [] and _says(kept["notes"], "kept")
+
+
+def test_a_deleted_service_with_no_selector_or_an_outside_name_still_breaks_its_callers() -> None:
+    by_hand = _o("Service", "legacy", spec={})
+    outside = _o("Service", "bank", spec={"type": "ExternalName", "externalName": "bank.example.com"})
+    for service, word in ((by_hand, "by hand"), (outside, "outside host")):
+        front = _o(
+            "Ingress",
+            "f",
+            api="networking.k8s.io/v1",
+            spec={"defaultBackend": {"service": {"name": service["metadata"]["name"]}}},
+        )
+        r = _plan(f"kubectl delete svc {service['metadata']['name']}", [*shop(), service, front])
+        assert r["verdict"] == "deny" and _says(r["breaks"], word) and _says(r["breaks"], "Ingress shop/f")
+
+
+def test_a_pod_of_an_older_workload_with_the_same_name_is_not_counted() -> None:
+    objects = shop()
+    for o in objects:
+        if o["metadata"]["name"] == "worker-1-a":
+            o["metadata"]["ownerReferences"][0]["uid"] = "a-replicaset-that-was-deleted"
+    assert _plan("kubectl scale deploy/worker --replicas=0", objects)["stops"] == []
+
+
+def test_a_pod_already_being_deleted_is_not_an_endpoint_that_is_left() -> None:
+    objects = shop()
+    for o in objects:
+        if o["metadata"]["name"] in {"web-1-b", "web-1-c"}:
+            o["metadata"]["deletionTimestamp"] = "2026-12-23T00:00:00Z"
+    r = _plan("kubectl delete pod web-1-a", objects)
+    assert r["verdict"] == "deny" and _says(r["interrupts"], "Service shop/web")
+
+
+def test_a_command_with_no_namespace_is_not_guessed_when_the_current_one_is_unknown() -> None:
+    r = impact.plan("kubectl delete pod web-1-a", lambda c: (impact.LiveWorld(Cluster(shop())), None, None))
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "add -n")
+
+
+def test_a_selector_and_several_names_choose_the_objects() -> None:
+    assert len(_plan("kubectl delete pods -l app=web")["replaces"]) == 3
+    assert len(_plan("kubectl delete pod/web-1-a pod/web-1-b")["replaces"]) == 2
+    assert _plan("kubectl delete pods -l 'app in (web)'")["verdict"] == "not-determined"
+
+
+# -- restart, drain, helm ------------------------------------------------------------------------------------------
+
+
+def test_a_rolling_restart_is_allowed_and_a_recreate_one_interrupts() -> None:
+    assert _plan("kubectl rollout restart deploy/web")["verdict"] == "allow"
+    objects = shop()
+    next(o for o in objects if o["metadata"]["name"] == "web")["spec"]["strategy"] = {"type": "Recreate"}
+    r = _plan("kubectl rollout restart deploy/web", objects)
+    assert r["verdict"] == "deny" and _says(r["interrupts"], "Service shop/web")
+
+
+@pytest.mark.parametrize(
+    ("rolling", "replicas", "down"),
+    [
+        ({}, 1, 0),
+        ({}, 4, 1),
+        ({"maxUnavailable": "100%"}, 3, 3),
+        ({"maxUnavailable": 0, "maxSurge": 0}, 1, 1),
+        ({"maxUnavailable": "50%", "maxSurge": 0}, 3, 1),
+        ({"maxUnavailable": "half"}, 3, None),
+    ],
+)
+def test_how_many_pods_a_rolling_update_takes_down(rolling: Obj, replicas: int, down: int | None) -> None:
+    assert impact._unavailable(rolling, replicas) == down
+
+
+def test_a_drain_names_the_budget_that_will_hang_it() -> None:
+    r = _plan("kubectl drain n2 --ignore-daemonsets")
+    assert r["verdict"] == "deny" and _says(r["blocks"], "PodDisruptionBudget shop/db", "no disruption")
+
+
+def test_a_drain_refuses_a_pod_without_a_controller_unless_forced() -> None:
+    assert _says(_plan("kubectl drain n3")["blocks"], "shop/debug", "--force")
+    r = _plan("kubectl drain n3 --force")
+    assert r["blocks"] == [] and _says(r["ends"], "nothing recreates")
+
+
+def test_a_helm_release_is_the_objects_marked_with_it() -> None:
+    objects = shop()
+    for o in objects:
+        if o["metadata"]["name"] == "web":
+            o["metadata"]["annotations"] = {
+                "meta.helm.sh/release-name": "front",
+                "meta.helm.sh/release-namespace": "shop",
+            }
+    r = _plan("helm uninstall front -n shop", objects)
+    assert r["verdict"] == "deny" and len(r["stops"]) == 3 and _says(r["breaks"], "Service shop/web")
+    assert _plan("helm uninstall other -n shop", objects)["verdict"] == "not-determined"
+
+
+# -- what is not known ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "resource"),
+    [
+        ("kubectl scale deploy/worker --replicas=2 -n shop", "deployments"),
+        ("kubectl delete pod web-1-a", "pods"),
+        ("kubectl delete pod web-1-a", "services"),
+        ("kubectl scale deploy/web --replicas=1", "replicasets"),
+        ("kubectl delete pvc data-db-1", "persistentvolumes"),
+        ("kubectl drain n1", "poddisruptionbudgets"),
+        ("kubectl rollout restart deploy/web", "pods"),
+    ],
+)
+def test_a_read_the_cluster_refused_is_never_an_allow(command: str, resource: str) -> None:
+    assert _plan(command, refuse={resource})["verdict"] != "allow"
+    r = _plan(command, refuse={resource})
+    assert _says(r["notDetermined"], resource) and any(resource in n["what"] for n in r["notRead"])
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kubectl delete deploy nope",
+        "kubectl delete deploy web --cascade=orphan",
+        "kubectl delete configmap x",
+        "kubectl delete all --all",
+        "kubectl delete deployments.example.com web",
+        "kubectl delete pod $POD",
+        "kubectl delete pod web-1-a -A",
+        "kubectl delete pod web-1-a --as=admin",
+        "kubectl delete pod web-1-a --kubeconfig=/tmp/other",
+        "KUBECONFIG=/tmp/other kubectl delete pod web-1-a",
+        "sudo kubectl delete pod web-1-a",
+        "kubectl delete pod web-1-a && kubectl delete ns shop",
+        "kubectl delete -f web.yaml",
+        "kubectl scale deploy/web --replicas=x",
+        "kubectl apply -f web.yaml",
+        "kubectl get pods",
+        "helm upgrade web ./chart",
+        "terraform destroy",
+        "echo hi",
+    ],
+)
+def test_a_command_it_does_not_model_is_not_determined_and_says_why(command: str) -> None:
+    r = _plan(command)
+    assert r["verdict"] == "not-determined" and r["notDetermined"], r
+
+
+def test_a_pod_with_no_recorded_readiness_is_not_taken_for_ready() -> None:
+    objects = shop()
+    for o in objects:
+        if o["kind"] == "Pod":
+            o.pop("status")
+    assert _plan("kubectl delete pod web-1-a", objects)["verdict"] == "not-determined"
+
+
+def test_the_objects_come_from_the_context_the_command_names() -> None:
+    asked: list[str | None] = []
+
+    def open_world(context: str | None) -> tuple[impact.World, str | None, str | None]:
+        asked.append(context)
+        return impact.LiveWorld(Cluster(shop())), context, "shop"
+
+    for flag in ("--context=prod", "--context prod"):
+        impact.plan(f"kubectl {flag} delete pod web-1-a", open_world)
+    impact.plan("helm uninstall web --kube-context prod", open_world)
+    impact.plan("kubectl delete pod web-1-a", open_world)
+    assert asked == ["prod", "prod", "prod", None]
+
+
+def test_a_credential_on_the_line_is_never_printed() -> None:
+    r = _plan("kubectl delete pod web-1-a --token=hunter2hunter2")
+    assert "hunter2" not in json.dumps(r) and "hunter2" not in impact.text(r)
+
+
+def test_secrets_are_never_asked_for() -> None:
+    world = Cluster(shop())
+    for command in ("kubectl delete ns shop", "helm uninstall web -n shop", "kubectl drain n1"):
+        impact.plan(command, lambda context: (impact.LiveWorld(world), None, "shop"))
+    assert world.asked and not [r for r, _ in world.asked if "secret" in r]
+
+
+# -- the command line ----------------------------------------------------------------------------------------------
+
+
+def _export(tmp_path: Path, objects: list[Obj]) -> str:
+    path = tmp_path / "export.yaml"
+    path.write_text(yaml.safe_dump({"apiVersion": "v1", "kind": "List", "items": objects}))
+    return str(path)
+
+
+def test_the_command_reads_an_export_and_exits_with_the_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    export = _export(tmp_path, shop())
+    assert main(["plan", "-f", export, "kubectl delete ns shop"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("kube-noob plan: deny\n") and "shop.example.com" in out and "data-db-0" in out
+    assert (
+        main(["--format", "json", "plan", "-f", export, "--", "kubectl", "-n", "shop", "delete", "pod", "debug"]) == 1
+    )
+    assert json.loads(capsys.readouterr().out)["namespace"] == "shop"
+    assert main(["plan", "-f", export, "kubectl delete pod web-1-a"]) == 5, "no namespace was named"
+
+
+def test_a_file_that_lacks_a_kind_does_not_say_there_is_none(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    export = _export(tmp_path, [o for o in shop() if o["kind"] != "Service"])
+    assert main(["--format", "json", "plan", "-f", export, "kubectl -n shop delete pod web-1-a"]) == 5
+    assert _says(json.loads(capsys.readouterr().out)["notDetermined"], "services")
+
+
+def test_without_a_cluster_or_a_file_it_is_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["plan", "kubectl delete ns shop"]) == 2
+    assert "--cluster-enabled" in capsys.readouterr().err

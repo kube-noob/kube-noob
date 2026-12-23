@@ -176,6 +176,14 @@ class KubectlBackend:
     def version(self) -> dict[str, Any]:
         return json.loads(self._run(["version", "--output", "json"]))  # type: ignore[no-any-return]
 
+    def current(self) -> tuple[str, str]:
+        """The context a kubectl command would use and its default namespace, from the kubeconfig (a local read:
+        no request reaches a cluster). A command that names a context is judged against that one, so this is what
+        ties an answer to the cluster the command would change (G607)."""
+        context = self.context or self._run(["config", "current-context"]).strip()
+        namespace = self._run(["config", "view", "--minify", "--output", "jsonpath={..namespace}"]).strip()
+        return context, namespace or "default"
+
 
 class InClusterBackend:
     name = "in-cluster"

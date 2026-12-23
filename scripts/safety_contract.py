@@ -237,6 +237,10 @@ def _tier_codes() -> set[str]:
 # What each kubectl subcommand the backend might use asks of the API server. A subcommand missing here is "unreviewed":
 # it counts as a violation until someone decides what it does and adds it.
 KUBECTL_API_VERBS: dict[str, tuple[str, ...]] = {
+    # Two local reads of the kubeconfig that reach no API server (G607). Named with their second word: every other
+    # `kubectl config` command can write that file, and stays a violation.
+    "config current-context": (),
+    "config view": (),
     "get": ("get", "list"),  # one named object is a get, a selector or a namespace sweep is a list
     "logs": ("get",),  # GET on the pods/log subresource
     "version": (),  # GET /version, a non-resource URL every authenticated caller may read
@@ -327,9 +331,11 @@ def cluster_access(backends_source: str | None = None, cluster_source: str | Non
                         subcommands.add(first)
             if n == 0 and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if node.func.attr == "_run" and node.args and isinstance(node.args[0], ast.List) and node.args[0].elts:
-                    first = _str_value(node.args[0].elts[0])
-                    if first:
-                        subcommands.add(first)
+                    words = [_str_value(e) for e in node.args[0].elts[:2]]
+                    if words[0] == "config":
+                        subcommands.add(f"config {words[1] if len(words) > 1 else None}")
+                    elif words[0]:
+                        subcommands.add(words[0])
                 owner = node.func.value
                 if node.func.attr in HTTP_API_VERBS and (
                     (isinstance(owner, ast.Name) and owner.id in clients)

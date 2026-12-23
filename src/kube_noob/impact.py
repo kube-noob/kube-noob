@@ -1,0 +1,1099 @@
+"""``kube-noob plan``: what a kubectl, oc or helm command would stop, cut off and destroy, before it runs (G607).
+
+``kubectl diff`` and a server-side dry run say which object changes. This says what the change does to what is
+running: the pods that stop, the Services left with no ready endpoint, the routes that then go nowhere, the volumes
+whose data is deleted, and the disruption budgets that would block a drain.
+
+The command is read as text and never run. The objects come from a live cluster through the read-only backend (the
+cluster the command itself names, never another), or from files the user exported. Secrets are never read.
+
+The verdict is `verify`'s, with its meaning:
+
+- ``deny``: something it read stops, is cut off, is destroyed or blocks. More evidence cannot undo that.
+- ``not-determined``: nothing was seen to break, and something it needed was not read, or the command is one it does
+  not model. A failed read is never an absence.
+- ``allow``: everything it needed was read, and nothing that is running loses its last pod, endpoint or volume.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from kube_noob.debug import shell
+from kube_noob.debug.steps import kube_root
+from kube_noob.errors import KubeNoobError
+
+Obj = dict[str, Any]
+
+#: Text lists show this many names; JSON has all of them.
+MAX_NAMES = 8
+_REDACTED = "<redacted"
+
+#: Every spelling kubectl accepts for the kinds this models: resource, singular and short names, and their group.
+_KINDS: dict[str, tuple[str, str, str]] = {
+    spelling: (plural, kind, group)
+    for spellings, plural, kind, group in (
+        ("pod pods po", "pods", "Pod", ""),
+        ("deployment deployments deploy", "deployments", "Deployment", "apps"),
+        ("statefulset statefulsets sts", "statefulsets", "StatefulSet", "apps"),
+        ("daemonset daemonsets ds", "daemonsets", "DaemonSet", "apps"),
+        ("replicaset replicasets rs", "replicasets", "ReplicaSet", "apps"),
+        ("job jobs", "jobs", "Job", "batch"),
+        ("cronjob cronjobs cj", "cronjobs", "CronJob", "batch"),
+        ("service services svc", "services", "Service", ""),
+        ("ingress ingresses ing", "ingresses", "Ingress", "networking.k8s.io"),
+        ("persistentvolumeclaim persistentvolumeclaims pvc", "persistentvolumeclaims", "PersistentVolumeClaim", ""),
+        ("namespace namespaces ns", "namespaces", "Namespace", ""),
+    )
+    for spelling in spellings.split()
+}
+
+_WORKLOADS = ("deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs")
+#: What a namespace holds that this reads. Everything else in it is deleted too, and is named as not read.
+_IN_NAMESPACE = (*_WORKLOADS, "pods", "services", "ingresses", "persistentvolumeclaims")
+
+
+class PlanError(KubeNoobError):
+    """The input itself cannot be used: a usage error, never a verdict."""
+
+
+# -- the objects --------------------------------------------------------------------------------------------------
+
+
+_NOT_HERE = "this cluster does not serve them, or the API server that does is down"
+
+
+class World(Protocol):
+    """Where objects come from. ``items`` is None when they could not be read, and the reason is in ``unread``."""
+
+    source: str
+    unread: dict[str, str]
+
+    def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None: ...
+
+
+class LiveWorld:
+    """The cluster, through the read-only backend. Each list is read once."""
+
+    def __init__(self, backend: Any) -> None:
+        self.backend = backend
+        self.source = f"the live cluster (read-only, through {backend.name})"
+        self.unread: dict[str, str] = {}
+        self._cache: dict[tuple[str, str | None], list[Obj] | None] = {}
+
+    def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
+        from kube_noob.debug.cluster import classify_read_failure, list_items, read, says_not_served
+
+        key = (resource, namespace)
+        if key in self._cache:
+            return self._cache[key]
+        found: list[Obj] | None
+        try:
+            found = list_items(read(self.backend, resource, namespace=namespace), resource, namespace)
+        except (KubeNoobError, ValueError) as exc:
+            if classify_read_failure(resource, exc) == "not-served":
+                found = []  # this cluster has no such API, so it holds none of them
+            else:
+                found = None
+                where = f"{resource} in {namespace}" if namespace else resource
+                # An aggregated API (OpenShift's Routes) that is down answers in the same words as one that is not
+                # there, so it stays not read; the words are kept apart so plain Kubernetes is not a page of errors.
+                self.unread[where] = _NOT_HERE if says_not_served(resource, exc) else " ".join(str(exc).split())[:200]
+        self._cache[key] = found
+        return found
+
+
+class FileWorld:
+    """Objects exported to files. A file cannot say that a kind it holds none of does not exist, so an absent kind is
+    not read; one that is there is taken as the whole of it, which the output says."""
+
+    def __init__(self, text: str) -> None:
+        from kube_noob.yamlio import load_documents
+
+        self.source = "the files given (taken as the whole cluster for each kind they hold)"
+        self.unread: dict[str, str] = {}
+        self._by: dict[str, list[Obj]] = {}
+        plurals = {kind: plural for plural, kind, _ in _KINDS.values()}
+        plurals |= {
+            "PersistentVolume": "persistentvolumes", "PodDisruptionBudget": "poddisruptionbudgets",
+            "HorizontalPodAutoscaler": "horizontalpodautoscalers", "Route": "routes", "HTTPRoute": "httproutes",
+            "Node": "nodes",
+        }  # fmt: skip
+        for doc in load_documents(text):
+            data = doc.data
+            if not isinstance(data, dict):
+                continue
+            plural = plurals.get(str(data.get("kind")))
+            meta = data.get("metadata")
+            if plural is None or not isinstance(meta, dict) or not isinstance(meta.get("name"), str):
+                continue
+            self._by.setdefault(plural, []).append(data)
+        if not self._by:
+            raise PlanError(
+                "the files hold no Kubernetes object this reads (export them with `kubectl get ... -o yaml`)"
+            )
+
+    def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
+        found = self._by.get(resource)
+        if found is None:
+            self.unread[resource] = "the files hold none, which does not mean the cluster has none"
+            return None
+        return [o for o in found if namespace is None or _ns(o) == namespace]
+
+
+def _meta(o: Obj) -> Obj:
+    m = o.get("metadata")
+    return m if isinstance(m, dict) else {}
+
+
+def _name(o: Obj) -> str:
+    return str(_meta(o).get("name") or "")
+
+
+def _ns(o: Obj) -> str:
+    return str(_meta(o).get("namespace") or "default")
+
+
+def _sub(o: Any, *path: str) -> Any:
+    for p in path:
+        o = o.get(p) if isinstance(o, dict) else None
+    return o
+
+
+def _strings(v: Any) -> dict[str, str]:
+    return {str(k): str(x) for k, x in v.items()} if isinstance(v, dict) else {}
+
+
+def _owners(o: Obj) -> list[Obj]:
+    refs = _meta(o).get("ownerReferences")
+    return [r for r in refs if isinstance(r, dict)] if isinstance(refs, list) else []
+
+
+def _owned_by(o: Obj, kind: str, owner: Obj) -> bool:
+    uid = _meta(owner).get("uid")
+    for r in _owners(o):
+        if r.get("kind") == kind and r.get("name") == _name(owner):
+            return not (uid and r.get("uid")) or r.get("uid") == uid
+    return False
+
+
+def _controller(o: Obj) -> Obj | None:
+    return next((r for r in _owners(o) if r.get("controller") is True), None)
+
+
+def _active(pod: Obj) -> bool:
+    """Running, or on its way to it: not finished, and not already being deleted."""
+    return _sub(pod, "status", "phase") not in {"Succeeded", "Failed"} and not _meta(pod).get("deletionTimestamp")
+
+
+def _ready(pod: Obj) -> bool | None:
+    conditions = _sub(pod, "status", "conditions")
+    if not isinstance(conditions, list):
+        return None  # a manifest, or a pod with no status yet: not known to be ready, nor known not to be
+    for c in conditions:
+        if isinstance(c, dict) and c.get("type") == "Ready":
+            return c.get("status") == "True"
+    return False
+
+
+def selects(selector: Any, labels: dict[str, str]) -> bool | None:
+    """Whether a policy/v1 LabelSelector selects these labels; None when it holds something this does not read. An
+    empty selector selects everything and a missing one selects nothing."""
+    if selector is None:
+        return False
+    if not isinstance(selector, dict) or set(selector) - {"matchLabels", "matchExpressions"}:
+        return None
+    exact = selector.get("matchLabels") or {}
+    rules = selector.get("matchExpressions") or []
+    if not isinstance(exact, dict) or not isinstance(rules, list):
+        return None
+    if any(labels.get(str(k)) != str(v) for k, v in exact.items()):
+        return False
+    for r in rules:
+        if not isinstance(r, dict):
+            return None
+        key, op, values = str(r.get("key")), r.get("operator"), r.get("values") or []
+        if op == "In":
+            ok = labels.get(key) in values
+        elif op == "NotIn":
+            ok = labels.get(key) not in values
+        elif op == "Exists":
+            ok = key in labels
+        elif op == "DoesNotExist":
+            ok = key not in labels
+        else:
+            return None
+        if not ok:
+            return False
+    return True
+
+
+# -- the command --------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class _Args:
+    """A kubectl command line, read against the flags this models for the verb."""
+
+    verb: str
+    positional: list[str] = field(default_factory=list)
+    flags: dict[str, str] = field(default_factory=dict)  # the last value given wins, as pflag sets it
+
+
+#: Flags that change nothing about what is affected, and whether each takes a value.
+_COMMON = {"--namespace": True, "--context": True, "--output": True, "--timeout": True, "--wait": False,
+           "--v": True, "--request-timeout": True, "--field-manager": True}  # fmt: skip
+_SHORT = {"n": "--namespace", "o": "--output", "v": "--v", "l": "--selector"}
+_FLAGS: dict[str, dict[str, bool]] = {
+    "scale": {"--replicas": True, "--current-replicas": True},
+    "delete": {"--grace-period": True, "--force": False, "--now": False, "--cascade": False, "--all": False,
+               "--selector": True, "--ignore-not-found": False},
+    "restart": {"--selector": True},
+    "drain": {"--ignore-daemonsets": False, "--delete-emptydir-data": False, "--delete-local-data": False,
+              "--force": False, "--grace-period": True, "--disable-eviction": False},
+    "uninstall": {"--keep-history": False, "--description": True, "--debug": False, "--no-hooks": False},
+}  # fmt: skip
+_FALSE = {"false", "f", "0"}
+
+
+class _NotRead(Exception):
+    """Why the command is one this does not model."""
+
+
+def _parse(verb: str, words: list[str]) -> _Args:
+    out = _Args(verb)
+    known = _COMMON | _FLAGS[verb]
+    if verb == "uninstall":
+        known = {**known, "--kube-context": True}
+    i = 0
+    while i < len(words):
+        t = words[i]
+        if t == "--":
+            out.positional.extend(words[i + 1 :])
+            break
+        if not t.startswith("-") or t == "-":
+            out.positional.append(t)
+            i += 1
+            continue
+        if t.startswith("--"):
+            name, eq, value = t.partition("=")
+        else:
+            name, eq, value = _SHORT.get(t[1], t), "=" if len(t) > 2 else "", t[2:].removeprefix("=")
+        if name not in known:
+            raise _NotRead(f"it carries {name[:40]}, a flag this does not model for {verb}")
+        if known[name] and not eq:
+            if i + 1 >= len(words):
+                raise _NotRead(f"{name} has no value")
+            value, i = words[i + 1], i + 1
+        out.flags[name] = value if known[name] or eq else "true"
+        i += 1
+    return out
+
+
+def _on(args: _Args, flag: str) -> bool:
+    return flag in args.flags and args.flags[flag].lower() not in _FALSE
+
+
+@dataclass
+class _Command:
+    args: _Args
+    context: str | None
+    namespace: str | None
+
+
+def read_command(text: str) -> _Command:
+    """The one kubectl, oc or helm command on the line. Raises ``_NotRead`` with the reason otherwise."""
+    line = shell.parse(text)
+    if line.opaque:
+        raise _NotRead(line.opaque[0])
+    if len(line.commands) != 1:
+        raise _NotRead(f"the line holds {len(line.commands)} commands, and one change is planned at a time")
+    cmd = line.commands[0]
+    tool = "kubectl" if cmd.tool in {"k", "kubecolor", "kubectl"} else cmd.tool
+    if tool not in {"kubectl", "oc", "helm"}:
+        raise _NotRead(f"{cmd.tool[:40]!r} is not kubectl, oc or helm")
+    if cmd.via:
+        raise _NotRead(f"it runs through {cmd.via[0][:40]}, which can change the kubeconfig or the identity it uses")
+    if cmd.assignments:
+        raise _NotRead(f"{cmd.assignments[0][:40]} is set in front of it, which can change the cluster it reaches")
+    if cmd.args_from_stdin or cmd.stdin is not None or cmd.source is not None:
+        raise _NotRead("it takes input this does not see")
+    run_time = next((w for w in cmd.words if w.dynamic or w.glob), None)
+    if run_time is not None:
+        raise _NotRead(f"{run_time.raw[:40]!r} is only known when the line runs")
+    words = [w.text for w in cmd.words[1:]]
+    if tool == "helm":
+        at = next((i for i, w in enumerate(words) if w in {"uninstall", "delete", "un", "del"}), -1)
+        if at < 0:
+            raise _NotRead("of helm's commands only `helm uninstall` is modelled")
+        args = _parse("uninstall", words[:at] + words[at + 1 :])
+        return _Command(args, args.flags.get("--kube-context") or args.flags.get("--context"),
+                        args.flags.get("--namespace"))  # fmt: skip
+    sub, _, at, unknown = kube_root(words)
+    if unknown or not sub or sub == "--":
+        raise _NotRead("its subcommand could not be read")
+    rest = words[:at] + words[at + 1 :]
+    if sub == "rollout":
+        then = next((i for i, w in enumerate(rest) if not w.startswith("-") and w == "restart"), -1)
+        if then < 0:
+            raise _NotRead("of `rollout` only `rollout restart` is modelled")
+        sub, rest = "restart", rest[:then] + rest[then + 1 :]
+    if tool == "oc" and sub == "adm":
+        then = next((i for i, w in enumerate(rest) if w == "drain"), -1)
+        if then < 0:
+            raise _NotRead("of `oc adm` only `oc adm drain` is modelled")
+        sub, rest = "drain", rest[:then] + rest[then + 1 :]
+    if sub not in _FLAGS or sub == "uninstall":
+        raise _NotRead(f"`{sub[:30]}` is not modelled (scale, delete, rollout restart, drain and helm uninstall are)")
+    args = _parse(sub, rest)
+    return _Command(args, args.flags.get("--context"), args.flags.get("--namespace"))
+
+
+def _targets(args: _Args) -> list[tuple[str, str, str]]:
+    """(plural, kind, name) for `TYPE NAME...`, `TYPE1,TYPE2 NAME` and `TYPE/NAME...`; the name is "" when `--all` or
+    a selector chooses the objects."""
+    pos = args.positional
+    if not pos:
+        raise _NotRead("it names no object")
+    pairs: list[tuple[str, str]]
+    if any("/" in p for p in pos):
+        if not all(p.count("/") == 1 for p in pos):
+            raise _NotRead("it mixes TYPE/NAME with other words")
+        pairs = [(p.split("/")[0], p.split("/")[1]) for p in pos]
+    else:
+        many = _on(args, "--all") or "--selector" in args.flags
+        if many and len(pos) > 1:
+            raise _NotRead("it gives both names and --all or a selector")
+        names = [""] if many else pos[1:]
+        if not names:
+            raise _NotRead("it names a kind and no object")
+        pairs = [(t, n) for t in pos[0].split(",") for n in names]
+    out = []
+    for typed, name in pairs:
+        short, _, suffix = typed.lower().partition(".")
+        entry = _KINDS.get(short)
+        # `deployments.apps` and `deployments.v1.apps` are the same resource; any other group is another API.
+        if entry is None or (suffix and re.sub(r"\Av\d\w*\.?", "", suffix) != entry[2]):
+            raise _NotRead(f"{typed[:60]!r} is a kind this does not model")
+        out.append((entry[0], entry[1], name))
+    return out
+
+
+# -- the consequences ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Impact:
+    """What changes for what is running. Every list holds sentences about named objects."""
+
+    deletes: list[str] = field(default_factory=list)
+    stops: list[str] = field(default_factory=list)  # pods that stop and do not come back
+    replaces: list[str] = field(default_factory=list)  # pods their controller recreates
+    ends: list[str] = field(default_factory=list)  # workloads left with no pod
+    breaks: list[str] = field(default_factory=list)  # Services and routes that lose their last ready endpoint
+    interrupts: list[str] = field(default_factory=list)  # the same, until the replacement is ready
+    destroys: list[str] = field(default_factory=list)  # volumes whose data is deleted
+    blocks: list[str] = field(default_factory=list)  # what makes the command itself fail or hang
+    reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
+    notes: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)  # what this could not read or does not model
+
+
+Key = tuple[str, str]
+
+
+class _Model:
+    def __init__(self, world: World, args: _Args, namespace: str) -> None:
+        self.w, self.args, self.ns = world, args, namespace
+        self.out = Impact()
+        self.stopped: dict[Key, Obj] = {}
+        self.replaced: dict[Key, Obj] = {}
+        self.gone: list[tuple[str, Obj]] = []  # (kind, object) deleted by the command
+        self.less: list[tuple[list[Obj], int, bool]] = []  # a workload's pods, how many stop, not-ready first
+
+    # reading
+
+    def need(self, resource: str, namespace: str | None, why: str) -> list[Obj]:
+        found = self.w.items(resource, namespace)
+        if found is None:
+            where = f" in {namespace}" if namespace else ""
+            self.miss(f"{resource}{where} could not be read, so {why}")
+            return []
+        return found
+
+    def miss(self, why: str) -> None:
+        if why not in self.out.missing:
+            self.out.missing.append(why)
+
+    def pods(self, namespace: str) -> list[Obj]:
+        return self.need("pods", namespace, "which pods stop is not known")
+
+    def pods_of(self, kind: str, owner: Obj) -> list[Obj]:
+        ns = _ns(owner)
+        pods = self.pods(ns)
+        if kind == "Deployment":
+            sets = [r for r in self.need("replicasets", ns, "which pods a Deployment runs is not known")
+                    if _owned_by(r, "Deployment", owner)]  # fmt: skip
+            return [p for p in pods if any(_owned_by(p, "ReplicaSet", r) for r in sets)]
+        if kind == "CronJob":
+            jobs = [j for j in self.need("jobs", ns, "which pods a CronJob runs is not known")
+                    if _owned_by(j, "CronJob", owner)]  # fmt: skip
+            return [p for p in pods if any(_owned_by(p, "Job", j) for j in jobs)]
+        return [p for p in pods if _owned_by(p, kind, owner)]
+
+    # recording
+
+    def stop(self, pods: Iterable[Obj]) -> int:
+        n = 0
+        for p in pods:
+            if _active(p):
+                n += 1
+                self.stopped[(_ns(p), _name(p))] = p
+        return n
+
+    def replace(self, pods: Iterable[Obj]) -> None:
+        for p in pods:
+            if _active(p):
+                self.replaced[(_ns(p), _name(p))] = p
+
+    # verbs
+
+    def find(self, plural: str, kind: str, name: str) -> list[Obj]:
+        """The objects a target names, or [] with the reason recorded."""
+        ns = None if kind == "Namespace" else self.ns
+        found = self.need(plural, ns, f"whether {kind.lower()} {name or 'objects'} exists is not known")
+        if name:
+            found = [o for o in found if _name(o) == name]
+            if not found and self.w.items(plural, ns) is not None:
+                where = "" if kind == "Namespace" else f" in namespace {self.ns}"
+                self.miss(
+                    f"no {kind} named {name}{where} was found, so the command would fail or meets another cluster"
+                )
+            return found
+        if "--selector" in self.args.flags:
+            wanted = _equality(self.args.flags["--selector"])
+            found = [o for o in found if all(_strings(_meta(o).get("labels")).get(k) == v for k, v in wanted.items())]
+        return found
+
+    def scale(self) -> None:
+        raw = self.args.flags.get("--replicas")
+        if raw is None or not re.match(r"(?:0|[1-9][0-9]{0,8})\Z", raw):
+            raise _NotRead("--replicas is not a count")
+        want = int(raw)
+        targets = _targets(self.args)
+        for plural, kind, name in targets:
+            if kind not in {"Deployment", "StatefulSet", "ReplicaSet"}:
+                raise _NotRead(f"scaling a {kind} is not modelled")
+            for o in self.find(plural, kind, name):
+                self._scale_one(kind, o, want)
+
+    def _scale_one(self, kind: str, o: Obj, want: int) -> None:
+        who = f"{kind} {_ns(o)}/{_name(o)}"
+        have = _sub(o, "spec", "replicas")
+        have = 1 if have is None else have
+        if not isinstance(have, int) or isinstance(have, bool):
+            self.miss(f"{who} has a replica count this cannot read")
+            return
+        self.managed(o, who)
+        self.autoscaled(kind, o, want)
+        above = _controller(o)
+        if above is not None:
+            self.miss(f"{who} is owned by {above.get('kind')} {above.get('name')}, which sets its count back")
+        pods = [p for p in self.pods_of(kind, o) if _active(p)]
+        if want >= have:
+            if want > have:
+                self.out.notes.append(f"{who} goes from {have} to {want}; whether the cluster has room is not judged")
+            return
+        if want == 0:
+            if self.stop(pods):
+                self.out.ends.append(f"{who} is left with no pod ({len(pods)} now)")
+        else:
+            gone = max(0, len(pods) - want)
+            self.out.reduces.append(f"{who} goes from {have} to {want} pods")
+            if kind == "StatefulSet":
+                # The controller removes the highest ordinals.
+                self.stop(sorted(pods, key=_ordinal, reverse=True)[:gone])
+            elif gone:
+                self.less.append((pods, gone, True))
+        if kind == "StatefulSet":
+            self.retention(o, "whenScaled", [p for k, p in self.stopped.items() if k[0] == _ns(o)])
+
+    def delete(self) -> None:
+        cascade = self.args.flags.get("--cascade", "background").lower()
+        if cascade not in {"true", "background", "foreground"}:
+            raise _NotRead(f"--cascade={cascade[:20]} leaves the dependents behind, which is not modelled")
+        for plural, kind, name in _targets(self.args):
+            for o in self.find(plural, kind, name):
+                if kind == "Namespace":
+                    self._namespace(o)
+                else:
+                    self._delete_one(kind, o)
+
+    def _delete_one(self, kind: str, o: Obj) -> None:
+        who = f"{kind} {_ns(o)}/{_name(o)}"
+        self.managed(o, who)
+        above = _controller(o)
+        if kind == "Pod":
+            if not _active(o):
+                self.out.deletes.append(f"{who}, which is not running")
+            elif above is None:
+                self.stop([o])
+                self.out.ends.append(f"{who} has no controller, so nothing recreates it")
+            else:
+                self.replace([o])
+                if _on(self.args, "--force") and above.get("kind") == "StatefulSet":
+                    self.out.notes.append(f"{who} with --force may run twice until its node confirms the first is gone")
+            return
+        self.out.deletes.append(who)
+        self.gone.append((kind, o))
+        if kind in {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"}:
+            pods = self.pods_of(kind, o)
+            if above is not None:
+                self.replace(pods)
+                self.out.notes.append(f"{who} is owned by {above.get('kind')} {above.get('name')}, which recreates it")
+            else:
+                n = self.stop(pods)
+                if n:
+                    self.out.ends.append(f"{who} is deleted with {_count(n, 'running pod')}")
+            if kind == "StatefulSet":
+                self.retention(o, "whenDeleted", [p for p in pods if _active(p)])
+
+    def _namespace(self, ns: Obj) -> None:
+        name = _name(ns)
+        if name in {"default", "kube-system", "kube-public"}:
+            self.out.blocks.append(f"the API server refuses to delete namespace {name}")
+            return
+        self.out.deletes.append(f"namespace {name} and everything in it")
+        self.managed(ns, f"namespace {name}")
+        workloads = 0
+        for plural in _IN_NAMESPACE:
+            kind = next(k for p, k, _ in _KINDS.values() if p == plural)
+            for o in self.need(plural, name, f"the {plural} it deletes are not known"):
+                if kind == "Pod":
+                    self.stop([o])
+                else:
+                    self.gone.append((kind, o))
+                    workloads += plural in _WORKLOADS and _controller(o) is None
+        if self.stopped:
+            self.out.ends.append(
+                f"namespace {name} loses {_count(len(self.stopped), 'running pod')} in {_count(workloads, 'workload')}"
+            )
+        self.miss(
+            f"the other kinds in namespace {name} (custom resources, ConfigMaps, Secrets, RBAC) are deleted too and "
+            "are not listed here; deleting a custom resource can delete what its operator made outside the cluster"
+        )
+
+    def restart(self) -> None:
+        for plural, kind, name in _targets(self.args):
+            if kind not in {"Deployment", "StatefulSet", "DaemonSet"}:
+                raise _NotRead(f"restarting a {kind} is not modelled")
+            for o in self.find(plural, kind, name):
+                self._restart_one(kind, o)
+
+    def _restart_one(self, kind: str, o: Obj) -> None:
+        who = f"{kind} {_ns(o)}/{_name(o)}"
+        pods = [p for p in self.pods_of(kind, o) if _active(p)]
+        how = _sub(o, "spec", "strategy" if kind == "Deployment" else "updateStrategy") or {}
+        named = how.get("type") if isinstance(how, dict) else None
+        if kind == "Deployment" and _sub(o, "spec", "paused") is True:
+            self.out.blocks.append(f"{who} is paused, and kubectl refuses to restart it")
+            return
+        if named == "OnDelete":
+            self.out.notes.append(f"{who} updates OnDelete: its pods keep running until each is deleted")
+            return
+        if not pods:
+            return
+        if (
+            named == "Recreate"
+            or (kind == "StatefulSet" and len(pods) == 1)
+            or (kind == "DaemonSet" and len(pods) == 1)
+        ):
+            self.replace(pods)
+            return
+        if kind == "Deployment":
+            down = _unavailable(_sub(how, "rollingUpdate") or {}, _sub(o, "spec", "replicas"))
+            if down is None:
+                self.miss(f"{who} has a rolling update setting this cannot read")
+                return
+            if down >= len(pods):
+                self.replace(pods)
+                return
+        self.out.replaces.append(f"{who}: {_count(len(pods), 'pod')}, a few at a time")
+
+    def drain(self) -> None:
+        if len(self.args.positional) != 1:
+            raise _NotRead("it does not name one node")
+        node = self.args.positional[0].removeprefix("node/").removeprefix("nodes/")
+        everywhere = self.need("pods", None, "which pods the node runs is not known")
+        here = [p for p in everywhere if _sub(p, "spec", "nodeName") == node and _active(p)]
+        if not here and self.w.items("pods") is not None:
+            self.miss(f"no pod runs on a node named {node}, so either it is empty or the name is wrong")
+        evicted: list[Obj] = []
+        empties, bare, daemons = [], [], 0
+        for p in here:
+            above = _controller(p)
+            if "kubernetes.io/config.mirror" in _strings(_meta(p).get("annotations")):
+                continue
+            if above is not None and above.get("kind") == "DaemonSet":
+                daemons += 1
+                continue
+            evicted.append(p)
+            if above is None:
+                bare.append(p)
+            volumes = _sub(p, "spec", "volumes")
+            if isinstance(volumes, list) and any(isinstance(v, dict) and "emptyDir" in v for v in volumes):
+                empties.append(p)
+        if daemons and not _on(self.args, "--ignore-daemonsets"):
+            self.out.blocks.append(
+                f"{_count(daemons, 'DaemonSet pod')} on {node}: drain refuses without --ignore-daemonsets, after it "
+                "has already cordoned the node"
+            )
+        if empties and not (_on(self.args, "--delete-emptydir-data") or _on(self.args, "--delete-local-data")):
+            self.out.blocks.append(
+                f"{_names(empties)} keep data in an emptyDir: drain refuses without --delete-emptydir-data"
+            )
+        elif empties:
+            self.out.destroys.append(f"the emptyDir data of {_names(empties)}")
+        if bare and not _on(self.args, "--force"):
+            self.out.blocks.append(f"{_names(bare)} have no controller: drain refuses without --force")
+        elif bare:
+            self.stop(bare)
+            self.out.ends.append(f"{_names(bare)} have no controller, so nothing recreates them")
+        self.replace([p for p in evicted if _controller(p) is not None])
+        if not _on(self.args, "--disable-eviction"):
+            self._budgets_block(evicted)
+        self.out.notes.append("whether the other nodes have room for the evicted pods is not judged")
+
+    def _budgets_block(self, evicted: list[Obj]) -> None:
+        for ns in sorted({_ns(p) for p in evicted}):
+            mine = [p for p in evicted if _ns(p) == ns]
+            for b in self.need("poddisruptionbudgets", ns, "whether a disruption budget blocks the drain is not known"):
+                hit = [p for p in mine if self._selected(b, p)]
+                if not hit:
+                    continue
+                left = _sub(b, "status", "disruptionsAllowed")
+                if not isinstance(left, int):
+                    self.miss(f"PodDisruptionBudget {ns}/{_name(b)} does not say how many disruptions it allows now")
+                elif left == 0:
+                    self.out.blocks.append(
+                        f"PodDisruptionBudget {ns}/{_name(b)} allows no disruption now, so the drain hangs on "
+                        f"{_names(hit)}"
+                    )
+                elif left < len(hit):
+                    self.out.notes.append(
+                        f"PodDisruptionBudget {ns}/{_name(b)} allows {left} at a time, so {_names(hit)} leave in turn"
+                    )
+
+    def _selected(self, budget: Obj, pod: Obj) -> bool:
+        got = selects(_sub(budget, "spec", "selector"), _strings(_meta(pod).get("labels")))
+        if got is None:
+            self.miss(f"PodDisruptionBudget {_ns(budget)}/{_name(budget)} has a selector this cannot read")
+        return bool(got)
+
+    def uninstall(self) -> None:
+        if len(self.args.positional) != 1:
+            raise _NotRead("it does not name one release")
+        release = self.args.positional[0]
+        found = 0
+        for plural in _IN_NAMESPACE:
+            kind = next(k for p, k, _ in _KINDS.values() if p == plural)
+            for o in self.need(plural, self.ns, f"the release's {plural} are not known"):
+                notes = _strings(_meta(o).get("annotations"))
+                if notes.get("meta.helm.sh/release-name") != release:
+                    continue
+                if notes.get("meta.helm.sh/release-namespace", self.ns) != self.ns:
+                    continue
+                found += 1
+                if notes.get("helm.sh/resource-policy") == "keep":
+                    self.out.notes.append(f"{kind} {self.ns}/{_name(o)} is marked keep, so it stays")
+                    continue
+                self._delete_one(kind, o)
+        if not found:
+            self.miss(f"nothing in namespace {self.ns} is marked as part of release {release}")
+        self.miss(
+            "a release can also hold kinds this does not read (custom resources, ConfigMaps, Secrets, RBAC, "
+            "cluster-wide objects) and hooks that run code"
+        )
+
+    # what follows from the pods and objects that go
+
+    def managed(self, o: Obj, who: str) -> None:
+        marks = {**_strings(_meta(o).get("labels")), **_strings(_meta(o).get("annotations"))}
+        if "argocd.argoproj.io/tracking-id" in marks or "argocd.argoproj.io/instance" in marks:
+            self.out.notes.append(f"{who} is managed by Argo CD, which may put it back")
+        elif any(k.endswith("toolkit.fluxcd.io/name") for k in marks):
+            self.out.notes.append(f"{who} is managed by Flux, which may put it back")
+
+    def autoscaled(self, kind: str, o: Obj, want: int) -> None:
+        for h in self.w.items("horizontalpodautoscalers", _ns(o)) or []:
+            ref = _sub(h, "spec", "scaleTargetRef") or {}
+            if isinstance(ref, dict) and ref.get("kind") == kind and ref.get("name") == _name(o):
+                does = "stops working while the count is 0" if want == 0 else "sets the count again"
+                self.out.notes.append(f"HorizontalPodAutoscaler {_ns(h)}/{_name(h)} targets it and {does}")
+
+    def retention(self, o: Obj, when: str, pods: list[Obj]) -> None:
+        """A StatefulSet may delete the claims of the pods it loses (persistentVolumeClaimRetentionPolicy)."""
+        if _sub(o, "spec", "persistentVolumeClaimRetentionPolicy", when) != "Delete" or not pods:
+            return
+        templates = _sub(o, "spec", "volumeClaimTemplates")
+        prefixes = [_name(t) for t in templates if isinstance(t, dict)] if isinstance(templates, list) else []
+        wanted = {f"{t}-{_name(p)}" for t in prefixes for p in pods if _owned_by(p, "StatefulSet", o)}
+        for c in self.need("persistentvolumeclaims", _ns(o), "which volumes it deletes is not known"):
+            if _name(c) in wanted:
+                self.gone.append(("PersistentVolumeClaim", c))
+
+    def follow(self) -> None:
+        self._claims()
+        self._services()
+        self._floors()
+        for k in self.stopped:
+            self.out.stops.append(f"{k[0]}/{k[1]}")
+        for k in self.replaced:
+            self.out.replaces.append(f"{k[0]}/{k[1]}")
+
+    def _claims(self) -> None:
+        claims = {(_ns(o), _name(o)): o for kind, o in self.gone if kind == "PersistentVolumeClaim"}
+        # A generic ephemeral volume's claim is owned by its pod, and goes with it.
+        for key, pod in {**self.stopped, **self.replaced}.items():
+            volumes = _sub(pod, "spec", "volumes")
+            if isinstance(volumes, list) and any(isinstance(v, dict) and "ephemeral" in v for v in volumes):
+                for c in self.need("persistentvolumeclaims", key[0], "which volumes go with the pods is not known"):
+                    if _owned_by(c, "Pod", pod):
+                        claims[(_ns(c), _name(c))] = c
+        if not claims:
+            return
+        volumes_read = self.need("persistentvolumes", None, "whether the data is deleted or kept is not known")
+        by_name = {_name(v): v for v in volumes_read}
+        readable = self.w.items("persistentvolumes") is not None
+        for (ns, name), c in sorted(claims.items()):
+            bound = _sub(c, "spec", "volumeName")
+            if not bound:
+                continue  # never bound, so it holds no data
+            volume = by_name.get(str(bound))
+            if volume is None:
+                if readable:
+                    self.miss(
+                        f"the volume of claim {ns}/{name} was not found, so whether its data is kept is not known"
+                    )
+                continue
+            size = _sub(volume, "spec", "capacity", "storage") or "unknown size"
+            policy = _sub(volume, "spec", "persistentVolumeReclaimPolicy")
+            if policy == "Delete":
+                self.out.destroys.append(f"the volume of claim {ns}/{name} ({size}): its reclaim policy is Delete")
+            elif policy == "Retain":
+                self.out.notes.append(f"the volume of claim {ns}/{name} ({size}) is kept, but released from its claim")
+            else:
+                self.miss(
+                    f"the volume of claim {ns}/{name} has reclaim policy {str(policy)[:20]}, which this does not model"
+                )
+
+    def _services(self) -> None:
+        deleted = {(_ns(o), _name(o)) for kind, o in self.gone if kind == "Service"}
+        touched = {k[0] for k in self.stopped} | {k[0] for k in self.replaced} | {k[0] for k in deleted}
+        touched |= {_ns(p) for pods, _, _ in self.less for p in pods}
+        dark: dict[Key, bool] = {}
+        for ns in sorted(touched):
+            pods = [p for p in self.pods(ns) if _active(p)]
+            for s in self.need("services", ns, "whether a Service loses its last endpoint is not known"):
+                state = self._service(s, ns, pods, (ns, _name(s)) in deleted)
+                if state is not None:
+                    dark[(ns, _name(s))] = state
+        for ns in sorted({k[0] for k in dark}):
+            self._fronts(ns, {k[1]: v for k, v in dark.items() if k[0] == ns})
+
+    def _service(self, s: Obj, ns: str, pods: list[Obj], deleted: bool) -> bool | None:
+        """True when the Service is left with nothing, False when only until pods are replaced, None otherwise."""
+        who = f"Service {ns}/{_name(s)}"
+        if _sub(s, "spec", "type") == "ExternalName":
+            if deleted:
+                self.out.breaks.append(f"{who} is deleted; it named an outside host")
+            return True if deleted else None
+        selector = _strings(_sub(s, "spec", "selector"))
+        if not selector:
+            if deleted:
+                self.out.breaks.append(f"{who} is deleted; its endpoints are set by hand")
+            return True if deleted else None
+        if any(_REDACTED in v for v in selector.values()):
+            self.miss(f"{who} has a selector this cannot read")
+            return None
+        behind = [p for p in pods if selector.items() <= _strings(_meta(p).get("labels")).items()]
+        any_state = _sub(s, "spec", "publishNotReadyAddresses") is True
+        states = {(_ns(p), _name(p)): True if any_state else _ready(p) for p in behind}
+        leaving = [k for k in states if k in self.stopped or k in self.replaced]
+        shrinking = [x for x in self.less if any((_ns(p), _name(p)) in states for p in x[0])]
+        if not deleted and not leaving and not shrinking:
+            return None
+        if any(v is None for v in states.values()):
+            self.miss(f"whether the pods behind {who} are ready is not recorded")
+            return None
+        before = sum(1 for v in states.values() if v)
+        if deleted:
+            if before:
+                self.out.breaks.append(f"{who} is deleted while {_count(before, 'pod')} answer on it")
+                return True
+            return None
+        if not before:
+            return None  # it answered nobody before
+        after = sum(1 for k, v in states.items() if v and k not in self.stopped)
+        for group, gone, unready_first in shrinking:
+            mine = [(_ns(p), _name(p)) for p in group]
+            ready = sum(1 for k in mine if states.get(k))
+            after -= min(ready, max(0, gone - (len(mine) - ready)) if unready_first else gone)
+        if after <= 0:
+            self.out.breaks.append(f"{who} loses its last ready endpoint ({before} now)")
+            return True
+        steady = sum(1 for k, v in states.items() if v and k not in self.stopped and k not in self.replaced)
+        if not steady and self.replaced:
+            self.out.interrupts.append(f"{who} has no ready endpoint until a replacement pod is ready")
+            return False
+        if after < before:
+            self.out.reduces.append(f"{who} goes from {before} to {after} ready endpoints")
+        return None
+
+    def _fronts(self, ns: str, dark: dict[str, bool]) -> None:
+        for resource, kind, backends, host in _FRONTS:
+            for f in self.w.items(resource, ns) or []:
+                hit = sorted(n for n in backends(f) if n in dark)
+                if hit:
+                    says = f"{kind} {ns}/{_name(f)} ({host(f)}) sends traffic to {', '.join(hit)}"
+                    (self.out.breaks if any(dark[n] for n in hit) else self.out.interrupts).append(says)
+
+    def _floors(self) -> None:
+        """A deletion or a scale-down is not held back by a disruption budget, so going under one is said here."""
+        if any(kind == "Namespace" for _, kind, _ in _safe_targets(self.args)):
+            return  # the budgets go with the namespace
+        for ns in sorted({k[0] for k in self.stopped} | {_ns(p) for pods, _, _ in self.less for p in pods}):
+            for b in self.w.items("poddisruptionbudgets", ns) or []:
+                floor, healthy = _sub(b, "status", "desiredHealthy"), _sub(b, "status", "currentHealthy")
+                if not isinstance(floor, int) or not isinstance(healthy, int) or floor <= 0:
+                    continue
+                gone = sum(1 for p in self.stopped.values() if _ns(p) == ns and _ready(p) and self._selected(b, p))
+                for pods, k, _ in self.less:
+                    if pods and _ns(pods[0]) == ns and self._selected(b, pods[0]):
+                        gone += k
+                if gone and healthy - gone < floor <= healthy:
+                    self.out.breaks.append(
+                        f"PodDisruptionBudget {ns}/{_name(b)} asks for {floor} healthy pods and {healthy - gone} "
+                        "remain (a budget does not stop a scale or a delete)"
+                    )
+
+
+def _safe_targets(args: _Args) -> list[tuple[str, str, str]]:
+    if args.verb != "delete":
+        return []
+    try:
+        return _targets(args)
+    except _NotRead:
+        return []
+
+
+def _equality(text: str) -> dict[str, str]:
+    out = {}
+    for part in text.split(","):
+        m = re.match(r"\s*([\w./-]+)\s*==?\s*([\w.-]*)\s*\Z", part)
+        if m is None:
+            raise _NotRead(f"the selector {text[:40]!r} is more than key=value pairs")
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _ordinal(pod: Obj) -> int:
+    tail = _name(pod).rsplit("-", 1)[-1]
+    return int(tail) if tail.isdigit() else -1
+
+
+def _unavailable(rolling: Any, replicas: Any) -> int | None:
+    """How many pods of a Deployment a rolling update may take down at once (deployment util ResolveFenceposts: the
+    surge rounds up, the unavailable down, and when both are 0 one pod may go)."""
+    total = 1 if replicas is None else replicas
+    if not isinstance(rolling, dict) or not isinstance(total, int):
+        return None
+
+    def of(value: Any, default: str, up: bool) -> int | None:
+        value = default if value is None else value
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        m = re.match(r"(\d{1,3})%\Z", str(value))
+        if m is None:
+            return None
+        share = int(m.group(1)) * total / 100
+        return math.ceil(share) if up else math.floor(share)
+
+    down, surge = of(rolling.get("maxUnavailable"), "25%", False), of(rolling.get("maxSurge"), "25%", True)
+    if down is None or surge is None:
+        return None
+    return 1 if down == 0 and surge == 0 else down
+
+
+def _ingress_backends(o: Obj) -> set[str]:
+    out = {_sub(o, "spec", "defaultBackend", "service", "name")}
+    for r in _sub(o, "spec", "rules") or []:
+        for p in _sub(r, "http", "paths") or []:
+            out.add(_sub(p, "backend", "service", "name"))
+    return {str(n) for n in out if n}
+
+
+def _ingress_host(o: Obj) -> str:
+    hosts = [str(r["host"]) for r in _sub(o, "spec", "rules") or [] if isinstance(r, dict) and r.get("host")]
+    return ", ".join(hosts[:3]) or "any host"
+
+
+def _route_backends(o: Obj) -> set[str]:
+    out = {_sub(o, "spec", "to", "name")}
+    out |= {_sub(b, "name") for b in _sub(o, "spec", "alternateBackends") or []}
+    return {str(n) for n in out if n}
+
+
+def _http_backends(o: Obj) -> set[str]:
+    out = set()
+    for r in _sub(o, "spec", "rules") or []:
+        for b in _sub(r, "backendRefs") or []:
+            if isinstance(b, dict) and b.get("kind", "Service") == "Service" and b.get("namespace", _ns(o)) == _ns(o):
+                out.add(str(b.get("name")))
+    return out
+
+
+def _http_host(o: Obj) -> str:
+    return ", ".join(str(h) for h in _sub(o, "spec", "hostnames") or ["any host"])
+
+
+_FRONTS: tuple[tuple[str, str, Callable[[Obj], set[str]], Callable[[Obj], str]], ...] = (
+    ("ingresses", "Ingress", _ingress_backends, _ingress_host),
+    ("routes", "Route", _route_backends, lambda o: str(_sub(o, "spec", "host") or "no host")),
+    ("httproutes", "HTTPRoute", _http_backends, _http_host),
+)
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _names(pods: list[Obj]) -> str:
+    named = [f"{_ns(p)}/{_name(p)}" for p in pods[:3]]
+    return ", ".join(named) + (f" and {len(pods) - 3} more" if len(pods) > 3 else "")
+
+
+# -- the answer ---------------------------------------------------------------------------------------------------
+
+
+def _shown(command: str) -> str:
+    """The line as it may be printed: a credential's value never appears, by verify's own rule."""
+    from kube_noob.verify import _redact
+
+    line = shell.parse(command)
+    if line.opaque or not line.commands:
+        return "(a line this could not read)"
+    return " ; ".join(_redact(c) for c in line.commands)[:400]
+
+
+def plan(command: str, open_world: Callable[[str | None], tuple[World, str | None, str | None]]) -> dict[str, Any]:
+    """The answer for one command line. ``open_world`` takes the context the command names (None for the current
+    one) and returns the objects, the context they came from and its default namespace."""
+    from kube_noob.sanitize import visible
+
+    out = Impact()
+    context: str | None = None
+    namespace: str | None = None
+    source = "nothing was read"
+    unread: dict[str, str] = {}
+    try:
+        cmd = read_command(command)
+        world, context, default = open_world(cmd.context)
+        source, unread = world.source, world.unread
+        kinds = {kind for _, kind, _ in _safe_targets(cmd.args)}
+        cluster_wide = cmd.args.verb == "drain" or kinds == {"Namespace"}
+        namespace = cmd.namespace or default
+        if namespace is None and not cluster_wide:
+            raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
+        model = _Model(world, cmd.args, namespace or "default")
+        out = model.out
+        getattr(model, cmd.args.verb)()
+        model.follow()
+    except _NotRead as exc:
+        out.missing.insert(0, f"this command is not planned: {exc}")
+    harm = bool(out.ends or out.breaks or out.interrupts or out.destroys or out.blocks)
+    verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
+
+    def clean(values: list[str]) -> list[str]:
+        return [visible(v) for v in dict.fromkeys(values)]
+
+    return {
+        "verdict": verdict,
+        "command": _shown(command),
+        "source": source,
+        "context": context,
+        "namespace": namespace,
+        **{
+            k: clean(getattr(out, k))
+            for k in (
+                "deletes",
+                "ends",
+                "stops",
+                "replaces",
+                "breaks",
+                "interrupts",
+                "destroys",
+                "blocks",
+                "reduces",
+                "notes",
+            )
+        },
+        "notDetermined": clean(out.missing),
+        "notRead": [{"what": visible(k), "why": visible(v)} for k, v in sorted(unread.items())],
+        "limits": LIMITS,
+    }
+
+
+LIMITS = [
+    "It is a reading of one moment: anything that changes before the command runs is not in it.",
+    "Clients that reach pods without a Service, and other clusters that depend on this one, are not seen.",
+]
+
+
+def exit_code(result: dict[str, Any]) -> int:
+    """AGENTS.md's table: 1 a verdict that is not a pass, 5 none was reached."""
+    return {"allow": 0, "deny": 1}.get(str(result["verdict"]), 5)
+
+
+_SECTIONS = (
+    ("blocks", "blocked by"),
+    ("destroys", "destroys data"),
+    ("breaks", "breaks"),
+    ("interrupts", "interrupts"),
+    ("ends", "stops"),
+    ("reduces", "reduces"),
+    ("deletes", "deletes"),
+)
+
+
+def text(result: dict[str, Any]) -> str:
+    lines = [f"kube-noob plan: {result['verdict']}", f"  command: {result['command']}"]
+    where = f"  read from: {result['source']}"
+    if result["context"]:
+        where += f", context {result['context']}"
+    if result["namespace"]:
+        where += f", namespace {result['namespace']}"
+    lines.append(where)
+
+    def section(title: str, rows: list[str]) -> None:
+        if rows:
+            lines.append(f"{title}:")
+            lines.extend(f"  - {r}" for r in rows[:MAX_NAMES])
+            if len(rows) > MAX_NAMES:
+                lines.append(f"  - and {len(rows) - MAX_NAMES} more (--format json lists all of them)")
+
+    for key, title in _SECTIONS:
+        section(title, result[key])
+    section(f"pods that stop ({len(result['stops'])})", result["stops"])
+    section("pods that are replaced", result["replaces"])
+    if result["verdict"] == "allow":
+        lines.append("nothing that is running loses its last pod, endpoint or volume")
+    section("not determined", result["notDetermined"])
+    section("not read", [f"{r['what']}: {r['why']}" for r in result["notRead"] if r["why"] != _NOT_HERE])
+    section("also", result["notes"])
+    section("limits", result["limits"])
+    return "\n".join(lines)

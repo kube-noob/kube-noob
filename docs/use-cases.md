@@ -1986,6 +1986,37 @@ command, `notChecked` names the other programs on the line that verify says noth
 | cluster-admin, the privileged SCC or wildcard RBAC granted in the command | `kubectl create clusterrolebinding x --clusterrole=cluster-admin --user=u` | deny |
 
 
+
+### See what a command would break before you run it
+
+`verify` judges a command from its text. `plan` reads what is running, so it can say what stops:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
+```
+
+It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
+go nowhere, the volumes whose data is deleted, and the disruption budgets that would hang a drain. The command is never
+run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+
+It models `scale`, `delete`, `rollout restart`, `drain` and `helm uninstall`. The objects come from the context the
+command itself names. Without cluster access, export them first and pass the files:
+
+```bash
+kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa -n shop -o yaml > shop.yaml
+kubectl get pv -o yaml > volumes.yaml
+kube-noob plan -f shop.yaml -f volumes.yaml 'kubectl -n shop delete deploy web'
+```
+
+| Exit code | Verdict | Meaning |
+|---|---|---|
+| 0 | allow | Everything it needed was read, and nothing running loses its last pod, endpoint or volume |
+| 1 | deny | Something breaks, is destroyed, or blocks the command |
+| 5 | not determined | Something was not read, or it does not model the command |
+
+What it does not see: clients that reach pods without a Service, whether the cluster has room for a replacement, custom
+resources in a namespace, and anything that changes between the reading and the command.
+
 ## Model builders
 
 Build the corpus, score answers with the deterministic reward and export datasets: see [training](training.md).

@@ -589,6 +589,10 @@ def test_cluster_access_flags_a_write_in_the_backend(sc: ModuleType) -> None:
     post_bad = bad.replace("resp = c.get(path, params=params)", "resp = c.post(path, params=params)")
     assert post_bad != bad
     assert any("post" in p.lower() for p in sc.cluster_violations(sc.cluster_access(post_bad)))
+    # A local read of the kubeconfig is allowed by its two words; the rest of `kubectl config` writes that file (G607).
+    config_bad = bad.replace('["config", "current-context"]', '["config", "use-context", "x"]')
+    assert config_bad != bad
+    assert any("config use-context" in p for p in sc.cluster_violations(sc.cluster_access(config_bad)))
     watch_bad = bad.replace('params["labelSelector"] = selector', 'params["watch"] = "true"')
     assert watch_bad != bad
     assert sc.cluster_access(watch_bad).mentions_watch

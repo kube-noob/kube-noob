@@ -107,7 +107,7 @@ def test_approvals_need_a_person_and_a_reason() -> None:
 
 
 def test_the_read_only_backends_cannot_write() -> None:
-    allowed = {"get", "logs", "version"}
+    allowed = {"get", "logs", "version", "current"}  # current: the kubeconfig's context, a local read (G607)
     for cls in (backends.KubectlBackend, backends.InClusterBackend):
         public = {n for n, _ in inspect.getmembers(cls, inspect.isfunction) if not n.startswith("_")}
         assert public <= allowed, (cls.__name__, public - allowed)
