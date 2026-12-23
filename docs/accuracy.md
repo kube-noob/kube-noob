@@ -14,6 +14,10 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 | Scale a Deployment from 3 to 1 | right | right | right | right |
 | Scale a StatefulSet from 2 to 1 | right | right | right | right |
 | Delete one pod of three | right | right | right | right |
+| Delete the only pod behind a Service: it is down until the new one is ready | not run | not run | not run | not run |
+| Scale a Deployment from 3 to 5 | not run | not run | not run | not run |
+| Restart a Deployment: its Service answers throughout | not run | not run | not run | not run |
+| Restart a StatefulSet of 2: its Service answers throughout | not run | not run | not run | not run |
 | Delete a Deployment | right | right | right | right |
 | Delete a StatefulSet with volumes | right | right | right | right |
 | Delete a Service | right | right | right | right |
@@ -55,7 +59,7 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 ## What this does not show
 
 - Each prediction is one small case: a Deployment, a StatefulSet with volumes, two Services, or one webhook. Your cluster is not that small.
-- `drain`, `rollout restart` and `helm uninstall` are modelled and tested, and not run on a real cluster yet.
+- `drain` and `helm uninstall` are modelled and tested, and not run on a real cluster yet.
 - Clients that reach pods without a Service, and whether there is room for new pods, are not predicted.
 
 Got one that is wrong? Open an issue with the command and what happened: it becomes a case here.
