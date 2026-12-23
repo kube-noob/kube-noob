@@ -145,6 +145,12 @@ def _verify(cmd: str, cwd: Path, **kw: object) -> dict:  # type: ignore[type-arg
     return verify.evaluate(plan.sources, command=plan, from_command=True, **{**OCP, **kw})  # type: ignore[arg-type]
 
 
+def _passes(r: dict) -> str:  # type: ignore[type-arg]
+    """What a line that is let through is called: `allow` only when a command was read and judged, else `not-checked`
+    (G604)."""
+    return "allow" if r["commands"] or r["files"] else "not-checked"
+
+
 GOOD_YAML = GOOD.read_text()
 PRIV_ONE = (
     "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: priv\n  namespace: shop\nspec:\n  selector:\n"
@@ -838,7 +844,7 @@ def test_an_unknown_program_that_names_a_kube_command_is_never_an_allow(ws: Path
 @pytest.mark.parametrize("cmd", WRAPPED_ORDINARY)
 def test_an_unknown_program_that_names_no_kube_command_still_passes(ws: Path, cmd: str) -> None:
     r = _verify(cmd, ws)
-    assert r["verdict"] == "allow", r["notDetermined"]
+    assert r["verdict"] == "not-checked" and verify.exit_code(r) == 0, r["notDetermined"]
 
 
 def test_the_corpus_has_at_least_forty_command_lines_of_each_shape() -> None:
@@ -851,7 +857,8 @@ def test_each_command_line_gets_the_verdict_its_effect_supports(
     ws: Path, cmd: str, verdict: str, klass: str | None
 ) -> None:
     r = _verify(cmd, ws)
-    assert r["verdict"] == verdict, (r["deny"], r["notDetermined"], r["findings"][:2])
+    want = _passes(r) if verdict == "allow" else verdict
+    assert r["verdict"] == want, (r["deny"], r["notDetermined"], r["findings"][:2])
     if klass is not None:
         assert r["class"] == klass
     if verdict == "not-determined":
@@ -1507,7 +1514,7 @@ DOC_ROWS = _doc_table()
 
 def test_the_documented_table_has_a_row_for_every_shape_the_code_decides() -> None:
     verdicts = {v for _, _, v in DOC_ROWS}
-    assert verdicts == {"allow", "ask", "deny"}, verdicts
+    assert verdicts == {"allow", "ask", "deny", "not checked"}, verdicts
     assert len(DOC_ROWS) >= 40
     assert len({e for _, e, _ in DOC_ROWS}) == len(DOC_ROWS), "every row has its own example"
     shapes = " ".join(s for s, _, _ in DOC_ROWS)
@@ -1527,7 +1534,7 @@ def test_the_documented_allow_ask_deny_table_is_what_the_code_does(
     """Finding 3: the allow set is the shipped contract, so every row of the table is run; docs and code cannot
     drift apart without this failing."""
     r = _verify(example, corpus_ws)
-    want = {"allow": "allow", "ask": "not-determined", "deny": "deny"}[verdict]
+    want = {"allow": "allow", "ask": "not-determined", "deny": "deny", "not checked": "not-checked"}[verdict]
     assert r["verdict"] == want, (shape, example, r["deny"], r["notDetermined"], r["findings"][:1])
 
 
@@ -1777,7 +1784,7 @@ def test_a_command_over_the_length_cap_is_allowed_only_when_it_names_no_kube_too
         f"echo <<EOF\n{filler}\nEOF",
     ):
         r = _verify(line, ws)
-        assert (r["verdict"], r["class"], r["commands"]) == ("allow", "none", []), line[:40]
+        assert (r["verdict"], r["class"], r["commands"]) == ("not-checked", "none", []), line[:40]
     # Fifth review: past the cap only a provably inert line is allowed; these were allowed when padded
     for line in (
         f'eval "ku""bectl delete ns prod" # {filler}',

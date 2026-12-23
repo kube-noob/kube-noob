@@ -40,7 +40,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from kube_noob import limits, sanitize
+from kube_noob import limits, sanitize, verify_scope
 from kube_noob.debug import shell
 from kube_noob.debug.steps import (
     DRY_RUN_VERBS,
@@ -310,6 +310,7 @@ class _Read:
     # so it is allowed, and the note says when a real run of the same line would have been denied.
     dry_sources: list[Any] = field(default_factory=list)
     dry_deny: list[str] = field(default_factory=list)
+    unchecked: list[str] = field(default_factory=list)  # programs on the line verify has no reader for (G604)
 
 
 def show(text: Any, limit: int = 200) -> str:
@@ -897,6 +898,7 @@ def plan(
         tool = cmd.tool
         args = [w.text for w in cmd.words[1:]]
         base = _base(tree, cmd.cwd)
+        read = len(out.commands)
         if tool in shell.DEPLOYERS:
             _deployer(cmd, tool, args, out, tree, base, inline_files, written)
         elif tool in _CLOUD_CLUSTER_CLIS:
@@ -905,6 +907,10 @@ def plan(
             _kube_command(cmd, line, tool, args, out, tree, base, stdin, inline_files, written, platform, version)
         elif tool.lower() in _HTTP_CLIENTS:
             _http_client(cmd, tool.lower(), line, out)
+        elif tool in {"kubectx", "kubens"}:
+            _context(cmd, tool, out)
+        if len(out.commands) == read:
+            _outside(cmd, tool, out)
         why = _writes(cmd, "")
         if why:
             written.append(why)
@@ -979,6 +985,25 @@ _CLOUD_CLUSTER_CLIS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     ),
     "doctl": (("kubernetes", "cluster"), frozenset({"list", "get", "kubeconfig", "ls", "g"})),
 }
+
+
+def _context(cmd: shell.Command, tool: str, out: _Read) -> None:
+    """`kubectx` and `kubens`, judged as the `kubectl config` commands they stand for (G603)."""
+    why = verify_scope.context_switch(tool, cmd.words[1:])
+    if why is None:
+        _entry(out, cmd, tool, "local")
+        return
+    out.undetermined.append(f"{_entry(out, cmd, tool, 'changes-state')}: {why}")
+
+
+def _outside(cmd: shell.Command, tool: str, out: _Read) -> None:
+    """A program that is no Kubernetes command: the ones known to destroy data are asked about (G605), and any other
+    is named as not checked, so a line verify said nothing about never reads as one it passed (G604)."""
+    why = verify_scope.data_loss(tool, cmd.words[1:])
+    if why is not None:
+        out.undetermined.append(f"{_entry(out, cmd, tool, 'destructive')}: {why}")
+    elif verify_scope.unchecked(tool, _NON_WRITERS) and tool not in out.unchecked:
+        out.unchecked.append(tool)
 
 
 def _cloud_cluster(cmd: shell.Command, tool: str, args: list[str], out: _Read) -> None:
@@ -1365,7 +1390,9 @@ def _http_client(cmd: shell.Command, tool: str, line: shell.Line, out: _Read) ->
         )
         return
     if verb in _READ_METHODS:
-        _entry(out, cmd, tool, "read-only")
+        shown = _entry(out, cmd, tool, "read-only")
+        if verb == "GET" and any(verify_scope.http_secret_read(u) for u in urls):
+            out.undetermined.append(f"{shown}: reads the values of Secrets from the Kubernetes API server")
         return
     shown = _entry(out, cmd, tool, "destructive" if verb == "DELETE" else "changes-state")
     if verb in _WRITE_METHODS:
@@ -1548,6 +1575,13 @@ def _kube_command(
         if why:
             out.undetermined.append(f"{shown}: {why}")
         return
+    if name in KUBE_CLIS and not help_only:
+        _, nxt, at = kube_subcommand(args)
+        why = verify_scope.secret_read(
+            name, sub, nxt, cmd.words[2 + at :], lambda f: not written and _holds_no_secret(f, tree, base)
+        )
+        if why:
+            out.undetermined.append(f"{shown}: {why}")
     if dry:
         # Judged as a real run would be, into a scratch result: what it would deny becomes the note, what it
         # would not determine is dropped (nothing persists, so there is nothing to ask about), and a program
@@ -1564,6 +1598,26 @@ def _kube_command(
     _kube_effect(
         cmd, line, tool, name, sub, args, cls, shown, out, tree, base, stdin, inline, written, platform, version
     )
+
+
+def _holds_no_secret(raw: str, tree: _Tree, base: Path | None) -> bool:
+    """Whether a file was read whole and every object in it says it is another kind than a Secret. A directory, a
+    URL, a link, a file outside the working directory and one that does not parse are all a no."""
+    where, _ = tree.locate(raw, base) if base is not None else (None, "")
+    if where is None:
+        return False
+    text, _ = tree.read(where)
+    if text is None:
+        return False
+    from kube_noob.errors import KubeNoobError
+    from kube_noob.yamlio import load_documents
+
+    try:
+        objects = [d.data for d in load_documents(text)]  # a List comes back as its items
+    except (KubeNoobError, ValueError):
+        return False
+    kinds = [o.get("kind") if isinstance(o, dict) else None for o in objects]
+    return bool(kinds) and all(isinstance(k, str) and not k.lower().startswith("secret") for k in kinds)
 
 
 def _kube_effect(
@@ -1892,6 +1946,15 @@ def _day2(
                     f"{shown}: labels or annotates the objects in a file, whose kinds (a namespace, a node) verify "
                     "does not read here; name the object instead"
                 )
+            return not probe
+        overwrite = any(
+            a == "--overwrite" or (a.startswith("--overwrite=") and a[12:].lower() not in {"false", "f", "0"})
+            for a in _before_dashes(args)
+        )
+        cut_off = verify_scope.detaches(sub, kind, [p for p in pos if "=" in p or p.endswith("-")], overwrite)
+        if cut_off:
+            if not probe:
+                out.undetermined.append(f"{shown}: {cut_off}")
             return not probe
         ok = _single(objects) and kind not in _NODE_OR_NS
     elif sub == "delete":
@@ -3393,6 +3456,8 @@ def evaluate(
             if not exception_list.review(exceptions).summary()["gate"]:
                 deny.append("the exception list has expired or refused entries (kube-noob exceptions check)")
     verdict = "deny" if deny else ("not-determined" if undetermined else "allow")
+    if verdict == "allow" and from_command and not cmd.commands and not sources:
+        verdict = "not-checked"  # no Kubernetes command on the line: verify says nothing about it, for or against
     shown = [_finding(f, floor) for f in added if floor is None or Severity.parse(f["severity"]) >= floor]
     below = len(added) - len(shown)
     klass = max((c["class"] for c in cmd.commands), key=CLASSES.index, default="none")
@@ -3415,6 +3480,8 @@ def evaluate(
         "files": [show(s.uri) for s in [*sources, *cmd.dry_sources]],
         "ran": [show(r, 300) for r in cmd.ran],
         "notEvaluated": not_evaluated,
+        # Programs on the line verify has no reader for: an `allow` is about the Kubernetes commands beside them.
+        "notChecked": [show(t, 60) for t in cmd.unchecked],
         "next": _next(shown, sources, platform, version, verdict, fail_on),
         "admission": (report or {}).get("admission"),
     }
@@ -3484,7 +3551,9 @@ def _next(
 
 
 def exit_code(result: dict[str, Any], allow_undetermined: bool = False) -> int:
-    """AGENTS.md's table, no new meaning: 1 findings at or above --fail-on, 5 incomplete evidence."""
+    """AGENTS.md's table, no new meaning: 1 findings at or above --fail-on, 5 incomplete evidence. `not-checked` is
+    0: the line holds nothing this check is about, and a wrapper that runs it before every command must not stop
+    `npm test`. The word, not the code, says that nothing was judged."""
     if result["verdict"] == "deny":
         return 1
     if result["verdict"] == "not-determined" and not allow_undetermined:
@@ -3494,6 +3563,10 @@ def exit_code(result: dict[str, Any], allow_undetermined: bool = False) -> int:
 
 def text(result: dict[str, Any], top: int = MAX_SHOWN) -> str:
     lines = [f"kube-noob verify: {result['verdict']}"]
+    if result["verdict"] == "not-checked":
+        lines.append(
+            "  this line holds no Kubernetes change for verify to judge, so nothing was judged: this is not an allow"
+        )
     target = result["platform"] + (f" {result['version']}" if result.get("version") else "")
     lines.append(f"  checked for {frame(target, 40)}, failing at {result['failOn']}; class: {result['class']}")
     for c in result["commands"]:
@@ -3501,6 +3574,9 @@ def text(result: dict[str, Any], top: int = MAX_SHOWN) -> str:
         lines.append(f"  command [{c['class']}]: {frame(c['command'], 400)}{via}")
     for r in result.get("ran") or []:
         lines.append(f"  ran: {frame(r, 300)}")
+    if result.get("notChecked"):
+        named = ", ".join(frame(t, 60) for t in result["notChecked"])
+        lines.append(f"  not checked: {named} (verify reads Kubernetes commands; it says nothing about these)")
     for d in result["deny"]:
         lines.append(f"  denied: {d}")
     for u in result["notDetermined"]:

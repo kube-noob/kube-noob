@@ -213,7 +213,8 @@ KUBE_BOOL_FLAGS = KUBE_GLOBAL_BOOL_FLAGS | frozenset(
      "--all-containers", "--include-not-recommended", "--to-latest", "--clear", "--confirm", "--orphans",
      "--windows-line-endings", "--resolve-image", "--append-hash", "--disable-filter", "--enable-helm",
      "--enable-alpha-plugins", "--enable-exec", "--no-wait", "--allow-explicit-upgrade",
-     "--allow-upgrade-with-warnings", "--to-multi-arch", "--pullspecs", "--commits", "--public", "--short"}
+     "--allow-upgrade-with-warnings", "--server-print", "--output-watch-events", "--show-events",
+     "--to-multi-arch", "--pullspecs", "--commits", "--public", "--short"}
 )  # fmt: skip
 #: helm's flags that take no value when given bare (helm/helm cmd/helm/*.go and pkg/action, master, 2026-11-13;
 #: `--dry-run` has a no-option default of "client" since 3.13).

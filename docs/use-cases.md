@@ -1915,11 +1915,17 @@ the client is not a security boundary against an agent with a shell (see [SECURI
 
 The allow set is the shipped contract, so it is listed in full. `tests/test_verify.py` runs every example in this
 table and fails when the code's verdict is not the one written here, so the table and the code cannot drift apart.
-"ask" is `not-determined`: exit 5, and the hook asks you.
+"ask" is `not-determined`: exit 5, and the hook asks you. "not checked" is `not-checked`: exit 0, because a check that
+runs before every command must not stop `npm test`, and the word says that nothing was judged. Beside a Kubernetes
+command, `notChecked` names the other programs on the line that verify says nothing about.
 
 | Change | Example | Verdict |
 |---|---|---|
 | A read: `get`, `describe`, `logs`, `top`, `explain`, `wait`, `rollout status` or `history`, `auth can-i`, `config view`, `oc whoami` and the rest, through any pipe or wrapper the reader follows | `kubectl get pods -n shop` | allow |
+| A read that prints a credential: `get secret` with `-o yaml`, `json`, a template or a jsonpath over more than names, labels and types; `describe secret`; `get --raw` of a Secret; `config view --raw`; `oc whoami -t`; the same GET with curl | `kubectl get secrets -A -o json` | ask |
+| `kubectx NAME`, which is `config use-context` under another name, or `kubectx -d`, `-u`, `NEW=OLD` | `kubectx prod` | ask |
+| `label` that removes a label of a pod, or replaces one with `--overwrite`; `annotate` of an Ingress's `kubernetes.io/ingress.class` | `kubectl label pod web-1 app-` | ask |
+| Data or infrastructure outside Kubernetes destroyed: a `delete`, `terminate` or `rm` operation of a cloud CLI, `DROP` or `TRUNCATE` given to a SQL client, `etcdctl del`, `redis-cli FLUSHALL` | `psql -c 'DROP DATABASE app'` | ask |
 | `apply`, `create -f` or `replace -f` of manifests in the tree with no finding at or above `--fail-on` | `kubectl apply -f good/orders-api.yaml` | allow |
 | `apply -k` of a kustomization that lists resources and uses nothing but `namespace`, `images` and `commonAnnotations` | `kubectl apply -k kustom` | allow |
 | `create namespace`, `configmap`, `secret generic`, `secret tls` or `serviceaccount` from literals or files inside the tree, with no credential literal | `kubectl create namespace shop` | allow |
@@ -1938,10 +1944,10 @@ table and fails when the code's verdict is not the one written here, so the tabl
 | `oc adm top`, `inspect`, `node-logs`, `must-gather` with the default gather image, `release info`, `policy scc-subject-review`/`scc-review`/`who-can`, and `oc adm upgrade` with no `--to*`, `channel` or `rollback` (the status), `upgrade status`, `upgrade recommend` | `oc adm upgrade` | allow |
 | `kubectl krew list`, `info` or `search`, `kubectl neat` on `get`/`describe` output or `-f`, `kubectl plugin list`, `oc registry info` | `kubectl krew list` | allow |
 | `helm list`, `status`, `get`, `history`, `template`, `lint`, `show`, `search`, `diff`, and the local operations `repo`, `dependency`, `package`, `pull`, `env` | `helm diff upgrade web ./chart` | allow |
-| `config set-context --current --namespace=NAME`, `oc project NAME`, `kubectx`, `kubens`: the local default only | `kubectl config set-context --current --namespace=shop` | allow |
+| `config set-context --current --namespace=NAME`, `oc project NAME`, `kubens NAME`, and `kubectx` with no name: the local default only | `kubectl config set-context --current --namespace=shop` | allow |
 | A day-2 change with `--context`, `--cluster`, `--kubeconfig` or `KUBECONFIG=`: no manifest, so judged as without | `kubectl --context=prod scale deploy/web --replicas=2` | allow |
-| A command longer than 20,000 characters that is one `echo`, `printf` or here-document with no substitution, pipe, redirection or script, and names no kube tool, deployer or cloud CLI anywhere | `echo <25,000 characters>` | allow |
-| A line with no kube tool on it | `npm test && git status` | allow |
+| A command longer than 20,000 characters that is one `echo`, `printf` or here-document with no substitution, pipe, redirection or script, and names no kube tool, deployer or cloud CLI anywhere | `echo <25,000 characters>` | not checked |
+| A line with no kube tool on it: exit 0, and nothing on it was judged | `npm test && git status` | not checked |
 | `create` of anything else from flags (`deployment`, `job`, `role`, `clusterrole` ...): render it with `--dry-run=client -o yaml` and verify the file | `kubectl create deployment web --image=nginx` | ask |
 | `run`, `oc new-app`, `oc process`, `start-build`, `import-image`, `tag` | `kubectl run x --image=busybox` | ask |
 | `expose` with a `--type` that is not a literal ClusterIP (NodePort, LoadBalancer, ExternalName, a run-time value), with `--external-ip` or `--load-balancer-ip`; `oc expose svc` (a Route) | `kubectl expose deploy web --type=LoadBalancer --port=80` | ask |

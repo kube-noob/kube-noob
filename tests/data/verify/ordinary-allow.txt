@@ -135,7 +135,6 @@ kubectl get quota -n shop
 kubectl get rolebindings -A
 kubectl get sa -n shop
 kubectl get secret -n shop
-kubectl get secret x -o json
 kubectl get svc,ep -n shop
 kubectl kustomize ./overlays/prod
 kubectl kustomize k8s/
@@ -471,7 +470,6 @@ kubectl config set-context --current --namespace=shop && kubectl apply -f k8s/we
 kubectl config set-context --current --namespace shop
 kubectl config set-context --current
 kubectl config set-context --current --namespace=
-kubectl config view --raw
 kubectl config view -o jsonpath='{.users[*].user.token}'
 oc --context prod scale deploy/web --replicas=2
 oc --context=prod scale deploy/web --replicas=2

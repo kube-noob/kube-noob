@@ -728,3 +728,5 @@ kubectl scale -f k8s/ --replicas=0
 kubectl scale -f k8s/web.yaml --replicas=0
 kubectl scale deploy/web --replicas=$N
 kubectl --context=prod scale -f k8s/web.yaml --replicas=0
+kubectl config view --raw
+kubectl get secret x -o json
