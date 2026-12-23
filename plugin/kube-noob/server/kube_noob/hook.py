@@ -79,7 +79,8 @@ MAX_REASON = 9_000
 SETTINGS_WRITE = (
     "kube-noob hook install --write",
     "the hook file of Claude Code (settings.json, or settings.local.json with --local) or Codex (hooks.json), in the "
-    "home folder with --user or the project with --project: the PreToolUse hook merged in, existing "
+    "home folder with --user or the project with --project: the PreToolUse hook (and with --prove the two that "
+    "predict and check each change) merged in, existing "
     "hooks kept, written atomically, refused through a symbolic link; without --write it prints the JSON only",
 )
 
@@ -99,6 +100,8 @@ class Options:
     executable: str = "kube-noob"
     #: The agent that reads the answer, a key of AGENTS.
     agent: str = "claude-code"
+    #: Also predict each change and hold the prediction to the cluster (kube_noob.hook_proof, G617). Reads the cluster.
+    prove: bool = False
 
     def args(self) -> str:
         """The flags for the settings snippet; every value is from a closed set or a version pattern, so the
@@ -173,6 +176,64 @@ def settings_snippet(options: Options | None = None) -> dict[str, Any]:
             ]
         }
     }
+
+
+def proof_snippet(options: Options) -> dict[str, Any]:
+    """The entries of ``--prove``, by event. None of them can block: they have no ``onFailure`` and always exit 0."""
+    import shlex
+
+    exe = shlex.quote(options.executable)
+    keep = {"type": "command", "command": f"{exe} hook before --cluster-enabled", "timeout": 30}
+    look = {"type": "command", "command": f"{exe} hook after --cluster-enabled", "async": True, "timeout": 1200}
+    out: dict[str, Any] = {"PreToolUse": [{"matcher": "Bash", "hooks": [keep]}]}
+    # Codex sends PostToolUse for a command that failed, too; Claude Code has an event of its own for that.
+    for event in ("PostToolUse", *(["PostToolUseFailure"] if options.agent == "claude-code" else [])):
+        out[event] = [{"matcher": "Bash", "hooks": [dict(look)]}]
+    return out
+
+
+def whole_snippet(options: Options) -> dict[str, Any]:
+    """Everything an install adds."""
+    out = settings_snippet(options)
+    if options.prove:
+        for event, groups in proof_snippet(options).items():
+            out["hooks"].setdefault(event, []).extend(groups)
+    return out
+
+
+def _is_proof_hook(command: str) -> bool:
+    import shlex
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return (
+        len(words) >= 3 and Path(words[0]).name == "kube-noob" and words[1:3] in (["hook", "before"], ["hook", "after"])
+    )
+
+
+def _merge_proof(out: dict[str, Any], options: Options) -> bool:
+    """Add what ``--prove`` installs to ``out``; whether anything changed. An entry of an earlier install, with another
+    path or timeout, is replaced: nothing here decides about a command, so there is no choice of the user to keep."""
+    before = copy.deepcopy(out)
+    for event, wanted in proof_snippet(options).items():
+        groups = out["hooks"].setdefault(event, [])
+        if not isinstance(groups, list):
+            raise InstallError(f"the settings file's `hooks.{event}` is not a list; fix it by hand first")
+        for g in list(groups):
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                continue
+            kept = [
+                h for h in g["hooks"] if not (isinstance(h, dict) and _is_proof_hook(str(h.get("command", "")).strip()))
+            ]
+            if len(kept) != len(g["hooks"]):
+                if kept:
+                    g["hooks"] = kept
+                else:
+                    groups.remove(g)
+        groups.extend(copy.deepcopy(wanted))
+    return out != before
 
 
 def _block(message: str) -> tuple[int, str, str]:
@@ -572,8 +633,15 @@ def settings_path(
 
 
 def merged(existing: dict[str, Any], options: Options | None = None) -> tuple[dict[str, Any], bool]:
-    """``existing`` with this hook added to PreToolUse, and whether anything changed. Every other key, event and
-    hook is kept as it was; a second install adds nothing."""
+    """``existing`` with what an install adds, and whether anything changed. Every other key, event and hook is kept
+    as it was; a second install adds nothing."""
+    out, changed = _merged_check(existing, options)
+    if options is not None and options.prove:
+        changed = _merge_proof(out, options) or changed
+    return out, changed
+
+
+def _merged_check(existing: dict[str, Any], options: Options | None = None) -> tuple[dict[str, Any], bool]:
     out = copy.deepcopy(existing)
     if out.get("disableAllHooks"):
         raise InstallError("the settings file turns every hook off (`disableAllHooks`); remove that first")

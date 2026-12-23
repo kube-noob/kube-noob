@@ -341,6 +341,48 @@ def run_miss() -> list[str]:
     return problems
 
 
+def hooked(which: str, event: str, command: str, use: str) -> str:
+    """What `kube-noob hook before|after` prints for one agent call, given the JSON the agent sends."""
+    call = {"hook_event_name": event, "tool_name": "Bash", "session_id": "ci", "tool_use_id": use, "cwd": "/"}
+    p = subprocess.run(
+        [KUBE_NOOB, "hook", which, "--cluster-enabled"], input=json.dumps({**call, "tool_input": {"command": command}}),
+        capture_output=True, text=True, timeout=1200, check=False, env={**os.environ, "KUBE_NOOB_DEBUG": "1"},
+    )  # fmt: skip
+    if p.returncode != 0 or p.stderr.strip():
+        raise RuntimeError(f"hook {which} exited {p.returncode}: {p.stderr.strip()}")
+    return p.stdout
+
+
+def run_hooks() -> list[str]:
+    """The two hooks around an agent's commands (G617): silent when the prediction held, and words when it did not."""
+    ns, problems = "plan-hooks", []
+    os.environ["KUBE_NOOB_DATA_DIR"] = tempfile.mkdtemp(prefix="plan-hooks-")
+    subprocess.run([KUBECTL, "apply", "-f", "-"], input=APP.format(ns=ns, image=IMAGE), text=True, check=True)
+    settle(ns, lambda s: len(s["pods"]) == s["ready"] == PODS and s["answering"] == SERVICES)
+    for use, line, harm in (
+        ("a", f"kubectl -n {ns} rollout restart deploy/web", None),
+        ("b", f"kubectl -n {ns} scale deploy/web --replicas=1", ("scale", "deploy/one", "--replicas=0")),
+    ):
+        if said := hooked("before", "PreToolUse", line, use):
+            problems.append(f"before {line!r} it says {said[:200]}")
+        kubectl(*line.split()[1:])
+        if harm:
+            kubectl("-n", ns, *harm)
+        said = hooked("after", "PostToolUse", line, use)
+        if harm and f"Service {ns}/one answered before" not in said:
+            problems.append(f"after harm nobody predicted, the agent is told {said[:300]!r}")
+        if not harm and said:
+            problems.append(f"after {line!r} went as predicted, it says {said[:300]}")
+    out = subprocess.run(
+        [KUBE_NOOB, "--format", "json", "prove", "--record"], capture_output=True, text=True, check=True
+    )
+    score = json.loads(out.stdout)
+    if (score["held"], score["scored"], score["agentCommandsNeverChecked"]) != (1, 2, 0):
+        problems.append(f"the record of the hooks says {score}")
+    kubectl("delete", "ns", ns, "--wait=false", check=False)
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -370,6 +412,14 @@ def main() -> int:
         print(f"prove on harm that was not promised: {'; '.join(missed) or 'a miss, as it should be'}")
         for p in missed:
             print(f"::error title=prove on {version}::{p}")
+        try:
+            silent = run_hooks()
+        except (RuntimeError, subprocess.SubprocessError, ValueError, LookupError) as exc:
+            silent = [f"it did not run: {exc}"]
+        print(f"hooks around an agent's commands: {'; '.join(silent) or 'as they should be'}")
+        for p in silent:
+            print(f"::error title=hooks on {version}::{p}")
+        missed += silent
     right = sum(r["correct"] for r in rows)
     a.out.write_text(json.dumps({"kubernetes": version, "cases": len(rows), "correct": right, "rows": rows}, indent=2))
     print(f"::notice title=plan accuracy on {version}::{right} of {len(rows)} predictions matched the cluster")

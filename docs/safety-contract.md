@@ -118,7 +118,7 @@ No MCP tool. Classified with the local-state writers above: it writes this machi
 
 | Command | Writes |
 |---|---|
-| `kube-noob hook install --write` | the hook file of Claude Code (settings.json, or settings.local.json with --local) or Codex (hooks.json), in the home folder with --user or the project with --project: the PreToolUse hook merged in, existing hooks kept, written atomically, refused through a symbolic link; without --write it prints the JSON only |
+| `kube-noob hook install --write` | the hook file of Claude Code (settings.json, or settings.local.json with --local) or Codex (hooks.json), in the home folder with --user or the project with --project: the PreToolUse hook (and with --prove the two that predict and check each change) merged in, existing hooks kept, written atomically, refused through a symbolic link; without --write it prints the JSON only |
 
 ## Live cluster access (tier R)
 
@@ -362,6 +362,9 @@ Where it is applied (found in the code):
 - `kube_noob/hook.py` `_run` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `write_settings` calls `sanitize.json_nesting_ok`
 - `kube_noob/hook.py` `write_settings` calls `sanitize.loads_bounded`
+- `kube_noob/hook_proof.py` `_call` calls `sanitize.loads_bounded`
+- `kube_noob/hook_proof.py` `_message` calls `sanitize.one_line`
+- `kube_noob/hook_proof.py` `_read` calls `sanitize.loads_bounded`
 - `kube_noob/insight.py` `_json` calls `sanitize.json_nesting_ok`
 - `kube_noob/insight.py` `insight` calls `sanitize.replace_surrogates`
 - `kube_noob/knowledge_status.py` `_corpus_as_of` calls `sanitize.loads_bounded`

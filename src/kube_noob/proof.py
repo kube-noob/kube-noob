@@ -50,6 +50,7 @@ World = impact.World
 
 SCHEMA = "kube-noob.promise/1"
 MADE = "made"
+PERSON, HOOK = "person", "hook"
 SETTLED = frozenset({"held", "wrong"})
 RECORD = "record.jsonl"
 HEAD = "head.json"
@@ -125,7 +126,11 @@ def answering(world: World, namespace: str) -> set[str] | None:
 # -- the promise ----------------------------------------------------------------------------------------------------
 
 
-def promise(result: Obj, model: impact._Model | None) -> Obj:
+def is_id(text: str) -> bool:
+    return _ID.match(text) is not None
+
+
+def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     """What ``plan`` claims, as facts to look up later. Raises when there is nothing that could be checked."""
     if result["blocks"]:
         raise ProofError("nothing to promise: plan says the command itself is refused or hangs")
@@ -205,6 +210,7 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         "schema": SCHEMA,
         "kubeNoob": __version__,
         "made": _now(),
+        "by": by,
         "cluster": cluster,
         "context": result["context"],
         "command": result["command"],
@@ -464,7 +470,8 @@ def settle(
                 else:
                     why_not = [f"not as promised yet: {x}" for x in look.other]
                 return _outcome(doc, "not-settled", None, why_not, ran_at)
-        sleep(2.0)
+        # A long watch reads less often once the first minute is over.
+        sleep(10.0 if wait > 300 and now - start > 60 else 2.0)
 
 
 def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at: dt.datetime | None = None) -> Obj:
@@ -487,7 +494,7 @@ def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at:
 # -- the record -----------------------------------------------------------------------------------------------------
 
 
-_TEXTS = ("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome", "ran")
+_TEXTS = ("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome", "ran", "by")
 _ENTRY: dict[str, type] = {
     **dict.fromkeys(_TEXTS, str),
     "scored": bool, "held": dict, "why": list,
@@ -505,9 +512,10 @@ class Book:
         if not self.dir.is_symlink():
             self.dir.chmod(0o700)
 
-    def keep(self, doc: Obj | None) -> None:
+    def keep(self, doc: Obj | None, last: bool = True) -> None:
         """Keep a promise as the last one; None says that the last `plan --promise` could keep none, so that a bare
-        `prove` does not settle an older one in its place."""
+        `prove` does not settle an older one in its place. ``last=False`` leaves the last one as it is: an agent's own
+        promises are not what a person's bare `prove` means."""
         self._open()
         if doc is not None:
             write_text(self.dir / f"{doc['id']}.json", json_document(doc, sort_keys=True) + "\n")
@@ -517,7 +525,8 @@ class Book:
             except ProofError:
                 (self.dir / f"{doc['id']}.json").unlink()
                 raise
-        write_text(self.dir / LAST, json_document({"id": doc["id"] if doc else None}) + "\n")
+        if last:
+            write_text(self.dir / LAST, json_document({"id": doc["id"] if doc else None}) + "\n")
 
     def last(self) -> str:
         try:
@@ -613,6 +622,7 @@ class Book:
                 "at": _now(),
                 "cluster": doc["cluster"],
                 "kubeNoob": doc["kubeNoob"],
+                "by": doc["by"],
                 **{k: outcome[k] for k in ("promise", "command", "verdict", "scored", "outcome", "held", "why", "ran")},
             }
             entry = {**body, "digest": digest_of(body)}
@@ -653,13 +663,17 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
     for e in entries:
         promises.setdefault(e["promise"], []).append(e)
     clusters: dict[str, Obj] = {}
-    misses, open_, later = [], [], 0
+    misses, open_, later, unseen = [], [], 0, 0
     keys = ("promise", "at", "cluster", "kubeNoob", "command", "verdict", "why")
     for all_ in promises.values():
         e = all_[-1]
         looks = sum(1 for x in all_ if x["outcome"] not in SETTLED | {MADE})
         row = clusters.setdefault(e["cluster"], {"cluster": e["cluster"], "scored": 0, "held": 0, "notScored": 0})
         said = {**{k: e[k] for k in keys}, "looksThatSettledNothing": looks}
+        if e["outcome"] == MADE and e["by"] == HOOK:
+            # Made before the agent's command was allowed to run, so most of these are commands that were stopped.
+            unseen += 1
+            continue
         if e["outcome"] == MADE:
             said["why"] = ["nobody has looked at it since it was made"]
         later += e["outcome"] == "held" and any(x["ran"] and x["outcome"] not in SETTLED for x in all_)
@@ -679,6 +693,7 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
         "misses": misses,
         "notSettled": open_,
         "heldOnlyLater": later,
+        "agentCommandsNeverChecked": unseen,
         "broken": broken,
     }
 
@@ -947,6 +962,9 @@ def track_text(t: Obj) -> str:
         lines.append(f"  cluster {say(r['cluster'])}: {r['held']} of {r['scored']}{more}")
     if t["heldOnlyLater"]:
         lines.append(f"  held only after a look that settled nothing: {t['heldOnlyLater']}")
+    if t["agentCommandsNeverChecked"]:
+        n = t["agentCommandsNeverChecked"]
+        lines.append(f"  agent commands that were stopped, or whose session ended before the check: {n}")
     for title, rows in (("MISS", t["misses"]), ("NOT SETTLED", t["notSettled"])):
         for m in rows:
             head = f"{title} {say(m['promise'])} {say(m['at'])} {say(m['command'])}"

@@ -1549,6 +1549,25 @@ fields `plan` reads and with their names replaced. `plan -f miss.yaml --complete
 to an issue it can become a test. Counts, the number at the end of a name and the words of the Kubernetes API are kept, so
 read it before you share it.
 
+### Can it check my agent's changes by itself?
+
+```bash
+kube-noob hook install --prove --write
+```
+
+This adds two more hooks beside the check that runs before a command, for Claude Code and Codex. When the agent runs a
+change `plan` models, the first keeps the prediction. The second watches the cluster in the background until the
+prediction is settled, for up to 17 minutes. If it held, nothing is said. If a Service went dark that nobody predicted, the
+agent and you are told what the cluster shows. `kube-noob prove --record` has the score.
+
+They read the cluster with your kubeconfig, read-only, which is why they are installed only with `--prove`. They cannot
+block a command or let one through, and if the cluster cannot be reached they do nothing. `KUBE_NOOB_DEBUG=1` in the
+agent's environment makes them say why. `KUBE_NOOB_HOOK=off` turns them off with the check.
+
+A line with more than one command, or one that sets a variable in front of kubectl, is not predicted. A session that ends
+takes its background check with it; the record then counts the prediction as never checked. The tests hold the hooks to the
+two agents' documentation and CI runs them around real commands, but no test runs Claude Code or Codex itself.
+
 ### What happens when the guardrail itself goes down?
 
 Kyverno, Gatekeeper, RHACS and most operators check changes through an admission webhook. When the program behind one is
