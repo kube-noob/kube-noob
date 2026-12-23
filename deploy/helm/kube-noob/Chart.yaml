@@ -2,8 +2,8 @@ apiVersion: v2
 name: kube-noob
 description: Kubernetes, OpenShift and ROSA audit, debugging and learning tools as an MCP server. No AI inside; offline by default.
 type: application
-version: 0.17.0
-appVersion: "0.17.0"
+version: 0.18.0
+appVersion: "0.18.0"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/kube-noob/kube-noob
 sources:
@@ -22,22 +22,15 @@ annotations:
     - name: website
       url: https://kube-noob.com
   artifacthub.io/changes: |
-    - "The README opens with the check before an agent changes a cluster (G612)."
-    - "`kube-noob --help` lists eight commands instead of all of them (G611)."
-    - "`verify` and the hook printed two kinds of credential back (G610)."
-    - "The check before a cluster change works in OpenAI Codex, and one command installs it (G610)."
-    - "`kube-noob plan` says what a command would break before it runs (G607)."
-    - "`verify` allowed `kubectl scale deploy/web --replicas=0`, and an agent's hook let it through in silence (G601)."
-    - "An agent could read every Secret in the cluster and `verify` called it an allow (G602)."
-    - "`kubectx prod` was allowed and `kubectl config use-context prod`, which it is, asked (G603)."
-    - "A line `verify` had nothing to say about was called an allow (G604)."
-    - "Commands that destroy data outside Kubernetes ask (G605)."
-    - "Removing a pod's label was allowed although it takes the pod out of its Service (G606)."
-    - "Other spellings of a Secret read ask too (G608)."
+    - "`kube-noob hook install --prove` checks what an agent's changes did, by itself (G617)."
+    - "`kube-noob prove` holds a prediction to what the cluster then did, and keeps the score (G616)."
+    - "`kube-noob policy exemptions` says which policy exemptions let through more than anybody named (G615)."
+    - "How accurate `plan` is, misses included, is published in docs/accuracy.md (G614)."
+    - "`kube-noob policy outage` says what the cluster does when a guardrail is down (G613)."
   artifacthub.io/containsSecurityUpdates: "false"
   artifacthub.io/images: |
     - name: kube-noob
-      image: ghcr.io/kube-noob/kube-noob:0.17.0
+      image: ghcr.io/kube-noob/kube-noob:0.18.0
   charts.openshift.io/name: kube-noob
   charts.openshift.io/provider: kube-noob
   charts.openshift.io/supportURL: https://github.com/kube-noob/kube-noob/issues
