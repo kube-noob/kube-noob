@@ -50,7 +50,7 @@ World = impact.World
 
 SCHEMA = "kube-noob.promise/1"
 MADE = "made"
-#: An agent said that the command of a promise ran; and one of its commands that changes a cluster and has no promise.
+#: An agent said that the command of a promise ran; and that one ran which changes a cluster and has no promise.
 RAN, OTHER = "ran", "other-change"
 PERSON, HOOK = "person", "hook"
 SETTLED = frozenset({"held", "wrong"})
@@ -520,12 +520,16 @@ _ENTRY: dict[str, type] = {
 
 
 def _touches(doc: Obj) -> Obj:
-    """What a promise expects to change, for telling its effects from those of another one: the Services that go
-    dark, for good or for a while, the workloads and the volumes."""
+    """What a promise expects to be gone or fewer, for telling its effects from those of another one: the Services that
+    go dark, for good or for a while, the volumes, and the workloads it scales or deletes. One it restarts, or takes a
+    pod of, is expected to be back, so that explains nothing."""
     c = doc["claims"]
     effects = {f"Service {_path(s)}" for k in ("dark", "gaps") for s in c[k]} | {v["uid"] for v in c["lost"]}
-    effects |= {f"{impact._KIND_OF[x['resource']]} {_path(x)}" for x in doc["ran"] if x["resource"] in impact._KIND_OF}
-    effects |= {f"{x['kind']} {_path(x)}" for k in ("back", "sized") for x in c[k]}
+    effects |= {
+        f"{impact._KIND_OF[x['resource']]} {_path(x)}"
+        for x in doc["ran"]
+        if x["how"] in {"replicas", "absent"} and x["resource"] in impact._KIND_OF
+    }
     return {"effects": sorted(effects)}
 
 
@@ -538,7 +542,9 @@ def overlapping(entries: list[Obj], ident: str) -> list[Obj]:
         return []
     done = {e["promise"] for e in entries[:at] if e["outcome"] in SETTLED}
     ran = {e["promise"] for e in entries if e["outcome"] == RAN or e["ran"]}
-    recent = dt.datetime.fromisoformat(entries[at]["at"]) - MOVING
+    made = dt.datetime.fromisoformat(entries[at]["at"])
+    # What was changed without a promise a moment before may still be on its way.
+    recent, just = made - MOVING, made - dt.timedelta(seconds=2 * STILL)
 
     def open_then(i: int, e: Obj) -> bool:
         return i > at or (e["promise"] not in done and dt.datetime.fromisoformat(e["at"]) >= recent)
@@ -548,7 +554,7 @@ def overlapping(entries: list[Obj], ident: str) -> list[Obj]:
         for i, e in enumerate(entries)
         if open_then(i, e)
         and (
-            (i > at and e["outcome"] == OTHER)
+            (e["outcome"] == OTHER and (i > at or dt.datetime.fromisoformat(e["at"]) >= just))
             or (e["outcome"] == MADE and e["promise"] in ran - {ident} and e["cluster"] == entries[at]["cluster"])
         )
     ]
@@ -565,9 +571,10 @@ def _excused(outcome: Obj, others: list[Obj]) -> Obj:
     """A miss without what another change explains; with nothing left of it, it is not settled."""
     by = {w: explained(outcome.get("about", {}).get(w, ""), others) for w in outcome["why"]}
     left = [w for w, o in by.items() if o is None]
-    if left or not by:
-        return {**outcome, "why": left}
     said = [f"{w}, and {o['command']!r} ran at about the same time" for w, o in by.items() if o is not None]
+    if left or not by:
+        # What the others explain stays to be read, and is not what makes it a miss.
+        return {**outcome, "why": left, "touches": {**(outcome.get("touches") or {}), "explained": said}}
     return {**outcome, "outcome": "not-settled", "held": {}, "why": said}
 
 

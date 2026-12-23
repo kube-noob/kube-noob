@@ -210,6 +210,7 @@ def _proof_hook(command: str) -> tuple[str, bool]:
         words = shlex.split(command)
     except ValueError:
         return "", False
+    words = words[: next((i for i, w in enumerate(words) if w.startswith("#")), None)]
     at = next((i for i, w in enumerate(words) if Path(w).name in {"kube-noob", "kube_noob"}), None)
     rest = words[at + 1 :] if at is not None else []
     i = next((i for i in range(len(rest) - 1) if rest[i] == "hook" and rest[i + 1] in {"before", "after"}), None)
@@ -223,7 +224,16 @@ def _proof_hook(command: str) -> tuple[str, bool]:
 
 
 def _sends_bash(matcher: Any) -> bool:
-    return _covers(matcher, "Bash") or (isinstance(matcher, str) and "Bash" in re.split(r"\s*[|,]\s*", matcher))
+    """Whether a matcher sends shell commands: every tool, a list with Bash in it, or a pattern that matches it."""
+    if _covers(matcher, "Bash"):
+        return True
+    if not isinstance(matcher, str):
+        return False
+    if "Bash" in re.split(r"\s*[|,]\s*", matcher):
+        return True
+    with contextlib.suppress(re.error):
+        return re.fullmatch(matcher, "Bash") is not None
+    return False
 
 
 def _merge_proof(out: dict[str, Any], options: Options) -> bool:
@@ -240,11 +250,15 @@ def _merge_proof(out: dict[str, Any], options: Options) -> bool:
             # An entry that is not sent shell commands does nothing, so it is not in the place of one that is.
             if not isinstance(g, dict) or not isinstance(g.get("hooks"), list) or not _sends_bash(g.get("matcher")):
                 continue
-            for i, h in enumerate(g["hooks"]):
+            kept = []
+            for h in g["hooks"]:
                 runs, stock = _proof_hook(str(h.get("command", ""))) if isinstance(h, dict) else ("", False)
-                if runs == which and stock:
-                    g["hooks"][i] = copy.deepcopy(wanted[0]["hooks"][0])
+                if runs == which and stock and there:
+                    continue  # a second copy would only watch the same change again
+                kept.append(copy.deepcopy(wanted[0]["hooks"][0]) if runs == which and stock else h)
                 there = there or runs == which
+            g["hooks"] = kept
+        groups[:] = [g for g in groups if not (isinstance(g, dict) and g.get("hooks") == [])]
         if not there:
             groups.extend(copy.deepcopy(wanted))
     return out != before

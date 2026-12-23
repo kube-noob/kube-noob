@@ -90,26 +90,35 @@ def after(
     if call is None:
         return ""
     doc, command = call
+    failed = doc["hook_event_name"] == "PostToolUseFailure"
     ident = _claim(book, _mark(doc, command))
     if ident is None:
-        if _changes_a_cluster(command, doc.get("cwd")):
-            book.note(proof.OTHER, impact._shown(command))
+        kind = "" if failed else _kind_of_change(command, doc.get("cwd"))
+        if kind:
+            book.note(proof.OTHER, kind)
+        return ""
+    if ident == _TAKEN:
         return ""
     promise = book.load(ident)
-    book.note(proof.RAN, promise["command"], promise)
+    if not failed:  # one that failed may have done nothing, so it explains nothing
+        book.note(proof.RAN, promise["command"], promise)
     if wait is None:
-        wait = WATCH_FAILED if doc["hook_event_name"] == "PostToolUseFailure" else WATCH
+        wait = WATCH_FAILED if failed else WATCH
     out = proof.settle(promise, lambda: open_world(promise["context"]), wait)
     entries = book.entries()[0]
     others = proof.overlapping(entries, ident)
-    already = _told_lately(entries, promise["cluster"])
+    already = _told_since(entries, promise)
     down = [x for x in out["unforeseen"] if x not in already and not _foreseen(x, others)]
     entry = book.add(promise, {**out, "touches": {"told": down}})
     if entry["outcome"] != "wrong":  # a miss is kept for its case
         with contextlib.suppress(OSError):
             (book.dir / f"{ident}.json").unlink()
-    more = [str(w) for w in entry["why"] if not out["about"].get(w, "").startswith("Service ")]
-    more = more if entry["outcome"] == "wrong" else []
+    more = []
+    if out["outcome"] == "wrong":
+        # What a predicted change explains is no news. What only an unpredicted one may explain is told, with it.
+        predicted = [o for o in others if o["outcome"] != proof.OTHER]
+        about = {w: a for w in out["why"] if not (a := out["about"].get(w, "")).startswith("Service ")}
+        more = [w for w, a in about.items() if proof.explained(a, predicted) is None]
     if not down and not more:
         return ""
     said = _message(entry, down, more, [o["command"] for o in others if o["outcome"] == proof.OTHER])
@@ -120,14 +129,30 @@ def after(
     return json.dumps(told) + "\n"
 
 
-def _changes_a_cluster(command: str, cwd: Any) -> bool:
-    """Whether a command without a promise is one that changes a cluster, as `verify` classes it."""
+#: The words a change without a promise is written down in. Nothing of the line itself is: it may hold a password.
+_TOOLS = frozenset({"kubectl", "oc", "helm", "helmfile", "kapp", "argocd", "flux", "terraform", "tofu", "pulumi"})
+_VERBS = frozenset(
+    {
+        "annotate", "apply", "autoscale", "cordon", "create", "delete", "drain", "edit", "exec", "expose", "install",
+        "label", "patch", "replace", "rollback", "rollout", "run", "scale", "set", "sync", "taint", "uncordon",
+        "uninstall", "up", "destroy", "upgrade",
+    }
+)  # fmt: skip
+
+
+def _kind_of_change(command: str, cwd: Any) -> str:
+    """The tool and the verb of a command without a promise that changes a cluster, as `verify` classes it; or ""."""
     from kube_noob import verify
 
     if not isinstance(cwd, str) or not Path(cwd).is_dir():
-        return False
-    found = verify.plan(command, cwd=Path(cwd), deadline=time.monotonic() + 10, platform="kubernetes", version=None)
-    return any(c["class"] not in {"read-only", "local"} for c in found.commands)
+        return ""
+    found = verify.plan(command, cwd=Path(cwd), deadline=time.monotonic() + 10)
+    kinds = []
+    for c in found.commands:
+        if c["tool"] in _TOOLS and c["class"] in {"runs-code", "changes-state", "destructive"}:
+            verb = next((w for w in str(c["command"]).split() if w in _VERBS), "")
+            kinds.append(f"{c['tool']} {verb}".strip())
+    return ", ".join(dict.fromkeys(kinds))[:200]
 
 
 def _foreseen(service: str, others: list[Obj]) -> bool:
@@ -135,15 +160,11 @@ def _foreseen(service: str, others: list[Obj]) -> bool:
     return any(f"Service {service}" in (o["touches"].get("effects") or []) for o in others)
 
 
-def _told_lately(entries: list[Obj], cluster: str) -> set[str]:
-    """What another watcher of this cluster has said already: one outage is one message."""
-    since = dt.datetime.now(dt.UTC) - proof.MOVING
-    return {
-        x
-        for e in entries
-        if e["cluster"] == cluster and dt.datetime.fromisoformat(e["at"]) >= since
-        for x in e["touches"].get("told") or []
-    }
+def _told_since(entries: list[Obj], promise: Obj) -> set[str]:
+    """What another watcher of this cluster has said since this promise was made: one outage is one message. A Service
+    that was told before that answered again by then, or this promise would not expect it to."""
+    at = next((i for i, e in enumerate(entries) if e["promise"] == promise["id"]), 0)
+    return {x for e in entries[at:] if e["cluster"] == promise["cluster"] for x in e["touches"].get("told") or []}
 
 
 def _message(entry: Obj, down: list[str], more: list[str], beside: list[str]) -> str:
@@ -153,9 +174,11 @@ def _message(entry: Obj, down: list[str], more: list[str], beside: list[str]) ->
     head = [
         "kube-noob: this change did not do what was predicted."
         if wrong
-        else "kube-noob: a Service stopped answering while this change was watched, and no prediction foresaw it.",
+        else "kube-noob: something happened while this change was watched that no prediction foresaw.",
         f"command: {sanitize.one_line(entry['command'])}",
-        *[f"also run at about the same time, and not predicted: {sanitize.one_line(x)}" for x in beside[:3]],
+        *[f"also run at about the same time, and not predicted: {sanitize.one_line(x)}" for x in dict.fromkeys(beside)][
+            :3
+        ],
         "the cluster shows (the names are the cluster's own):",
     ]
     tail = "Something else may have caused it. Look at the cluster before changing anything more, and tell the user."
@@ -163,6 +186,10 @@ def _message(entry: Obj, down: list[str], more: list[str], beside: list[str]) ->
 
 
 # -- which promise belongs to which call --------------------------------------------------------------------------
+
+
+#: Not an id: the promise of this call was taken by another copy of this hook.
+_TAKEN = "taken"
 
 
 def _waiting(book: proof.Book, ident: str) -> Path:
@@ -188,21 +215,23 @@ def _claim(book: proof.Book, mark: Obj) -> str | None:
     found = found or [x for x in held if x[1]["line"] == mark["line"]]
     for path, doc in found:
         try:
-            path.unlink()  # only one of two that race succeeds
+            path.rename(book.dir / f"taken-{doc['id']}.json")  # only one of two that race succeeds
         except OSError:
             continue
         return str(doc["id"])
-    return None
+    taken = [d for p in book.dir.glob("taken-*.json") if (d := _read(p)) is not None]
+    mine = found or any(d["line"] == mark["line"] or (mark["call"] and d["call"] == mark["call"]) for d in taken)
+    return _TAKEN if mine else None
 
 
 def _forget(book: proof.Book, line: str) -> None:
     """Calls that were blocked, or whose end was never seen: those of this very line, and those that lapsed. The record
     keeps their promises."""
     now = dt.datetime.now(dt.UTC)
-    for path in book.dir.glob("waiting-*.json"):
+    for path in [*book.dir.glob("waiting-*.json"), *book.dir.glob("taken-*.json")]:
         doc = _read(path)
         if doc is None or doc["line"] == line or now - dt.datetime.fromisoformat(doc["made"]) > proof.LAPSE:
             with contextlib.suppress(OSError):
                 path.unlink()
-                if doc is not None:
+                if doc is not None and path.name.startswith("waiting-"):
                     (book.dir / f"{doc['id']}.json").unlink()

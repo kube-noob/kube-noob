@@ -1570,7 +1570,10 @@ What they do not do:
 - When two changes overlap, an effect that the other one was predicted to have is not held against the first, once the
   other one ran on the same cluster. What neither foresaw is still a miss.
 - A change `plan` does not model, such as `kubectl apply -f` or a helm upgrade, may have done anything. If one ran in the
-  meantime, a Service that went dark is still told, with that command beside it, and it is recorded as not settled.
+  meantime, what happened is still told, with "kubectl apply" beside it, and it is recorded as not settled. Only the tool
+  and the verb of such a command are written down, since the line may hold a password.
+- A script (`./deploy.sh`, `make deploy`) is not seen to change a cluster, and a second change that is still running when
+  the first is judged has not said yet that it ran. Either can make a correct prediction look like a miss.
 - A line with more than one command, one that sets a variable in front of kubectl, and a PowerShell command are not
   predicted.
 - A session that ends takes its background check with it. The record counts that prediction as never checked, with those
