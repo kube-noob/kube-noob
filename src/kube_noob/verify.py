@@ -1913,6 +1913,11 @@ def _day2(
         objects = [p for p in pos if "=" not in p and not p.endswith("-")]
         keys = [p.split("=", 1)[0].rstrip("-") for p in pos if "=" in p or p.endswith("-")]
         kind = objects[0].split("/", 1)[0].lower() if objects else ""
+        printed = verify_scope.secret_read("kubectl", sub, "", cmd.words[2 + idx :])
+        if printed:
+            if not probe:
+                out.undetermined.append(f"{shown}: {printed}")
+            return not probe
         escalation = _escalation(keys)
         if escalation:
             if not probe:

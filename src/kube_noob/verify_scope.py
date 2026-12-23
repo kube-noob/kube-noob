@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 from kube_noob.debug import shell
 from kube_noob.debug.steps import takes_value
@@ -36,6 +37,9 @@ _SAFE_JSONPATH = re.compile(
 )
 _SAFE_COLUMN = re.compile(r"[^:,{}]*:\s*\{?\s*\.?" + _FIELD + r"\s*\}?")
 _SECRET_PATH = re.compile(r"/secrets(?:/|\?|\Z)")
+#: What a path segment may hold that is not its literal text: a shell expansion, or curl's own `{a,b}` and `[a-z]`.
+_EXPANSION = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\$\w+|\{[^}]*\}|\[[^\]]*\]")
+_FALSE = frozenset({"false", "f", "0"})
 
 
 @dataclass
@@ -46,6 +50,7 @@ class _Get:
     output: str | None = None
     output_word: shell.Word | None = None
     raw: str | None = None
+    from_files: bool = False
 
 
 def _read_get(words: list[shell.Word]) -> _Get:
@@ -75,6 +80,8 @@ def _read_get(words: list[shell.Word]) -> _Get:
                 out.output, out.output_word = "go-template=" + given, source
             elif name == "--raw":
                 out.raw = given
+            elif name in {"--filename", "--kustomize"}:
+                out.from_files = True
             i += 1 if eq or not takes_value(t) else 2
             continue
         used_next = False
@@ -86,6 +93,7 @@ def _read_get(words: list[shell.Word]) -> _Get:
             if letter == "o":
                 out.output = rest if attached else (following.text if following else "")
                 out.output_word = w if attached else following
+            out.from_files = out.from_files or letter in "fk"
             used_next = not attached
             break
         i += 2 if used_next else 1
@@ -117,40 +125,64 @@ def secret_read(name: str, sub: str, nxt: str, words: list[shell.Word]) -> str |
     """Why a kubectl or oc read prints a credential: the words are those after the subcommand."""
     texts = [w.text for w in words]
     if sub == "config" and nxt == "view":
-        if any(t == "--raw" or (t.startswith("--raw=") and t[6:].lower() not in {"false", "f", "0"}) for t in texts):
-            return "prints the credentials in your kubeconfig (--raw)"
-        return None
+        # kubectl config/view.go redacts only in the branch that neither --raw nor --flatten takes.
+        shown = next((f for f in ("--raw", "--flatten") if _is_on(texts, f)), None)
+        return f"prints the credentials in your kubeconfig ({shown})" if shown else None
     if name == "oc" and sub == "whoami":
-        shows = any(
-            t in {"-t", "--show-token"} or (t.startswith("--show-token=") and t[13:].lower() not in {"false", "f", "0"})
-            for t in texts
-        )
+        # -t may sit in a group (`-ct`); the letters after -n, -s and -v are that flag's value.
+        shows = _is_on(texts, "--show-token") or any(re.match(r"-[^-nsv]*t", t) for t in texts)
         return "prints the token you are logged in with" if shows else None
-    if sub not in {"get", "describe"}:
+    if sub not in {"get", "describe", "wait", "label", "annotate"}:
         return None
     got = _read_get(words)
     if got.raw is not None:
-        return "prints Secret values (--raw reads the API path)" if _SECRET_PATH.search(got.raw) else None
+        return "prints Secret values (--raw reads the API path)" if http_secret_read(got.raw) else None
     named = any(_names_secret(k) for k in got.kinds)
     unread = next((k for k in got.kinds if k.dynamic and "/" not in k.text.split("$", 1)[0]), None)
     if sub == "describe":
         if named:
             return "`describe` prints the token of a service-account-token Secret (`get` without -o lists names only)"
-        return None
-    if got.output is None or not (named or unread):
+        return "describes the objects a file names, which may be Secrets" if got.from_files else None
+    if sub == "annotate" and named and _is_on(texts, "--list"):
+        return "lists a Secret's annotations, and `last-applied-configuration` holds its values"
+    if got.output is None or not (named or unread or got.from_files):
         return None
     run_time = got.output_word is not None and got.output_word.dynamic
     if not run_time and not _prints_values(got.output):
         return None
     if named:
         return "prints the values of a Secret, which then sit in this session's output (`-o name` lists names only)"
-    shown = unread.raw[:40] if unread is not None else ""
+    if unread is None:
+        return "prints the whole objects a file names, which may be Secrets (`-o name` lists names only)"
+    shown = unread.raw[:40]
     return f"prints whole objects of a kind only known when the line runs ({shown!r}), which may be Secrets"
 
 
 def http_secret_read(url: str) -> bool:
-    """Whether an API server URL reads Secrets."""
-    return bool(_SECRET_PATH.search(url.split("#", 1)[0]))
+    """Whether an API server URL or path reads Secrets, or a kind its text does not settle. The server decodes a
+    path before it routes it, and no client sends the fragment."""
+    text = unquote(url.split("#", 1)[0])
+    if _SECRET_PATH.search(text):
+        return True
+    path = text.split("?", 1)[0]
+    if any("/" in e.group(0) for e in _EXPANSION.finditer(path)):
+        return True
+    path = _EXPANSION.sub("\0", path)
+    if path.startswith("\0") and "/api" not in path:
+        return True
+    _, core, rest = path.partition("/api/v1/")
+    if not core:
+        return False  # only the core group holds Secrets
+    parts = [p for p in rest.split("/") if p]
+    if parts[:1] == ["watch"]:
+        parts = parts[1:]
+    kind = parts[2:3] if parts[:1] == ["namespaces"] else parts[:1]
+    return bool(kind) and "\0" in kind[0]
+
+
+def _is_on(texts: list[str], flag: str) -> bool:
+    """Whether a bool flag is given and not turned off."""
+    return any(t == flag or (t.startswith(flag + "=") and t[len(flag) + 1 :].lower() not in _FALSE) for t in texts)
 
 
 # -- which cluster ------------------------------------------------------------------------------------------------
@@ -181,6 +213,8 @@ def context_switch(tool: str, words: list[shell.Word]) -> str | None:
 #: The operations of the cloud CLIs that destroy something, by their first word. `aws` joins the verb and the noun
 #: (`delete-db-instance`); the others put the verb last (`gcloud sql instances delete NAME`).
 _DESTROYS = re.compile(r"(?:delete|terminate|destroy|purge|remove|deregister|wipe)(?:-[a-z0-9-]+)?\Z")
+#: Operations that destroy nothing. Once one is reached the words after it are names: `describe delete-me`.
+_KEEPS = re.compile(r"(?:describe|list|show|get|ls|create|update|tail|cat|cp|ssh|scp|wait)(?:-[a-z0-9-]+)?\Z")
 _CLOUD_CLIS = frozenset({"aws", "gcloud", "az", "doctl", "gsutil", "bq", "ibmcloud", "oci", "linode-cli", "hcloud"})
 #: `rm` and `rb` are destroying verbs only where the CLI has them as operations.
 _REMOVES = {"aws": {"rm", "rb"}, "gsutil": {"rm", "rb"}, "gcloud": {"rm"}, "bq": {"rm"}, "doctl": {"rm", "d"}}
@@ -201,14 +235,23 @@ _SQL_LOSS = re.compile(
     re.IGNORECASE,
 )
 _MONGO_LOSS = re.compile(r"\b(?:dropDatabase|drop|deleteMany|remove)\s*\(")
-_SQL_TOOLS = frozenset({"dropdb", "dropuser", "mysqladmin"})
+#: etcdctl's global flags that take no value (etcdctl/ctlv3/ctl.go); every other one takes the next word.
+_ETCD_BOOLS = frozenset(
+    {"--debug", "--hex", "--insecure-discovery", "--insecure-skip-tls-verify", "--insecure-transport"}
+)
 
 
 def data_loss(tool: str, words: list[shell.Word]) -> str | None:
     """Why this command destroys data or infrastructure Kubernetes does not hold. A known list, not a judgement of
     every program: what is not on it is `unchecked`, never a pass."""
     texts = [w.text for w in words]
-    if any(t in {"--help", "-h", "help"} for t in texts[-1:]) or "--dry-run" in texts or "--dryrun" in texts:
+    last = texts[-1] if texts else ""
+    if last == "--help":
+        return None
+    # Only the cloud CLIs read these so: `-h` is a host to psql, and `dropdb help` drops a database named help.
+    if tool in _CLOUD_CLIS and (
+        last == "-h" or (tool == "aws" and last == "help") or "--dry-run" in texts or "--dryrun" in texts
+    ):
         return None
     plain = [t for t in texts if not t.startswith("-")]
     if tool in _CLOUD_CLIS:
@@ -217,13 +260,22 @@ def data_loss(tool: str, words: list[shell.Word]) -> str | None:
         for t in plain[:6]:
             if _DESTROYS.match(t) or t in removes:
                 return f"`{tool} ... {t}` destroys what it names, and verify reads no cloud account"
+            if _KEEPS.match(t):
+                break
         if (tool == "aws" and "sync" in plain and "--delete" in texts) or (
             tool == "gsutil" and "rsync" in plain and "-d" in texts
         ):
             return "deletes every object at the destination that the source does not have"
         return None
     if tool == "etcdctl":
-        if "del" in plain[:1] or plain[:2] == ["user", "delete"] or plain[:2] == ["snapshot", "restore"]:
+        after_values = [
+            t
+            for i, t in enumerate(texts)
+            if not t.startswith("-")
+            and not (i and texts[i - 1].startswith("-") and "=" not in texts[i - 1] and texts[i - 1] not in _ETCD_BOOLS)
+        ]
+        verbs = (["del"], ["user", "delete"], ["role", "delete"], ["snapshot", "restore"])
+        if any(words_[: len(v)] == v for words_ in (plain, after_values) for v in verbs):
             return "changes etcd directly, which holds every object of the cluster"
         return None
     if tool in {"dropdb", "dropuser"} or (tool == "mysqladmin" and "drop" in plain):
