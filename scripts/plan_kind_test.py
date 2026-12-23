@@ -270,8 +270,8 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
             problems.append(f"prove says {proved['outcome']} (exit {code}): {proved['why']}")
         # What it says it looked up must be what this script counted for itself.
         counted = {
-            "stops": len(stops), "dark": len(dark), "keeps": len(left), "lost": lost, "replaced": len(old) or int(name in BACK),
-            "back": int(name in BACK), "sized": int(name in SIZED),
+            "stops": len(stops), "dark": len(dark), "keeps": len(left), "lost": lost,
+            "replaced": len(old) or int(name in BACK), "back": int(name in BACK), "sized": int(name in SIZED),
         }  # fmt: skip
         looked = {k: proved["held"].get(k, 0) for k in counted}
         if looked != counted:
