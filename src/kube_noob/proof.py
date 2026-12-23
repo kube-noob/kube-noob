@@ -17,10 +17,10 @@ What it does so that the score is worth something:
 - That no other Service of those namespaces stops answering is a claim too. One that does is a miss, even when
   something else may have caused it.
 - What could not be read is not settled. Neither is a cluster that is still moving: only what stays otherwise than
-  promised, with nothing it depends on changing for a minute, is a miss. A quarter of an hour after the promise, a pod
-  that is still starting or stopping no longer counts as moving.
-- Nothing drops out of sight. A promise goes into the record when it is made, and so does each look that settled nothing
-  after the command ran, so a miss that was never settled is still there to see.
+  promised, with nothing it depends on changing for a minute, is a miss. A quarter of an hour after the first look at
+  which the command had run, a pod that is still starting or stopping no longer counts as moving.
+- Nothing drops out of sight. A promise goes into the record when it is made, and so does each look that settled
+  nothing, so harm that somebody undid before looking is still there to see.
 - Each entry carries the digest of the one before, and the last digest is kept beside the record, so taking an entry out
   shows. That does not stop someone from writing a whole new record, or from putting an older copy of both files back.
 
@@ -63,7 +63,8 @@ STILL = 60.0
 LAPSE = dt.timedelta(hours=2)
 #: How long two readings that agree must be apart.
 AGREE = 10.0
-#: How long after the promise something on its way is waited for before what is not as promised may be a miss.
+#: How long after the command is first seen to have run something on its way is waited for before what is not as
+#: promised may be a miss.
 MOVING = dt.timedelta(minutes=15)
 CLAIMS = ("stops", "replaced", "back", "sized", "dark", "keeps", "lost", "kept")
 
@@ -113,7 +114,12 @@ def answering(world: World, namespace: str) -> set[str] | None:
     if services is None:
         return None
     # Without a selector the endpoints are written by hand, and say nothing about whether anything answers.
-    return out & {impact._name(s) for s in services if impact._sub(s, "spec", "selector")}
+    # One that is being deleted may be held for a while by its load balancer; it counts as gone.
+    return out & {
+        impact._name(s)
+        for s in services
+        if impact._sub(s, "spec", "selector") and not impact._meta(s).get("deletionTimestamp")
+    }
 
 
 # -- the promise ----------------------------------------------------------------------------------------------------
@@ -177,7 +183,13 @@ def promise(result: Obj, model: impact._Model | None) -> Obj:
         "stops": [_at(p) for p in model.stopped.values()],
         "replaced": [_at(p) for p in pods.values()],
         "back": [{"namespace": k[0], "kind": k[1], "name": k[2], "want": n} for k, n in sorted(back.items()) if n],
-        "sized": [{**_at(o), "resource": r, "kind": k, "want": want} for r, k, o, want in model.sized],
+        "sized": [
+            {**_at(o), "resource": r, "kind": k, "want": want}
+            for r, k, o, want in model.sized
+            # In the middle of a rollout there are more pods than asked for, and how many stay is not predicted.
+            if sum(map(impact._active, model.pods_of(k, o)))
+            == (1 if (n := impact._sub(o, "spec", "replicas")) is None else n)
+        ],
         "dark": [{"namespace": ns, "name": n} for ns, n in sorted(dark)],
         "keeps": [{"namespace": ns, "name": n} for ns, n in keeps],
         "gaps": [{"namespace": ns, "name": n} for ns, n in sorted(gaps)],
@@ -250,6 +262,7 @@ class _Look:
         self.unread: list[str] = []
         self.held: dict[str, int] = {}
         self.state: set[str] = set()  # what may still move: the pods of the namespaces, and whether each is ready
+        self.restarts = False  # a pod a claim is about has restarted at least once
         self.moving = False  # something a claim is about is on its way
         self.seen: dict[tuple[str, str | None], dict[str, Obj] | None] = {}
 
@@ -303,6 +316,9 @@ class _Look:
         for w in c["sized"]:
             self.sized(w)
         for b in c["back"]:
+            # An autoscaler or a person may ask for fewer by now, and those are all it owes.
+            asked = self.asked(b)
+            want = b["want"] if asked is None else min(b["want"], asked)
             n = sum(
                 1
                 for p in (self.by_uid("pods", b["namespace"]) or {}).values()
@@ -310,8 +326,8 @@ class _Look:
                 and impact._ready(p)
                 and _top_owner(self.w, p) == (b["namespace"], b["kind"], b["name"])
             )
-            says = f"{b['kind']} {_path(b)} was to have {b['want']} ready pods again and has {n}"
-            self.expect("back", n >= b["want"], says)
+            says = f"{b['kind']} {_path(b)} was to have {want} ready pods again and has {n}"
+            self.expect("back", n >= want, says)
         self.motion()
         for ns in sorted({s["namespace"] for k in ("dark", "keeps") for s in c[k]}):
             up = answering(self.w, ns)
@@ -333,6 +349,14 @@ class _Look:
                     self.expect("lost", v["uid"] not in volumes, f"volume {v['name']} was to be deleted and is there")
                 for v in c["kept"]:
                     self.expect("kept", v["uid"] in volumes, f"volume {v['name']} was to be kept and is gone")
+
+    def asked(self, b: Obj) -> int | None:
+        resource = {"Deployment": "deployments", "StatefulSet": "statefulsets", "ReplicaSet": "replicasets"}.get(
+            b["kind"]
+        )
+        found = self.w.items(resource, b["namespace"]) if resource else None
+        n = next((impact._sub(o, "spec", "replicas") for o in found or [] if impact._name(o) == b["name"]), None)
+        return n if isinstance(n, int) else None
 
     def sized(self, w: Obj) -> None:
         """How many pods a workload is left with, by who owns them: a rollout on the way changes which, not how many."""
@@ -369,6 +393,7 @@ class _Look:
                 self.state.add(f"{uid} {ready} {impact._active(p)} {again} {leaving}")
                 # One that keeps restarting is not on its way.
                 failing = any(again)
+                self.restarts |= failing
                 self.moving |= leaving or (impact._active(p) and ready is False and not failing)
         for e in self.doc["ran"]:
             if e["how"] in {"replicas", "restarted"}:
@@ -388,20 +413,22 @@ def settle(
     wait: float,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    seen_running: str | None = None,
 ) -> Obj:
     """Read until every claim is answered or ``wait`` seconds are over. Held needs two readings that agree, so a state
-    that is passing does not settle it; a miss needs ``STILL`` seconds in which nothing changed and no pod was starting.
-    """
+    that is passing does not settle it; a miss needs ``STILL`` seconds in which nothing changed and no pod was
+    starting. ``seen_running`` is when an earlier look first saw that the command had run."""
     made = dt.datetime.fromisoformat(doc["made"])
     began = dt.datetime.now(dt.UTC)
     if not dt.timedelta(minutes=-5) <= began - made <= LAPSE:
         why = f"the promise was made {doc['made']}, and since then the cluster may have changed for other reasons"
-        return _outcome(doc, "not-settled", None, [why], lapsed=True)
+        return _outcome(doc, "not-settled", None, [why])
     start = clock()
     end = start + wait
     held_since: float | None = None
     before: Any = None
     since = start
+    ran_at = dt.datetime.fromisoformat(seen_running) if seen_running else None
     while True:
         world = open_world()
         look = _Look(doc, world)
@@ -413,18 +440,22 @@ def settle(
         if missing is None:
             look.check()
         now = clock()
-        moving = look.moving and began + dt.timedelta(seconds=now - start) - made < MOVING
+        today = began + dt.timedelta(seconds=now - start)
+        if missing is None and ran_at is None:
+            ran_at = today
+        moving = look.moving and ran_at is not None and today - ran_at < MOVING
         state = (missing, sorted(look.other), sorted(look.state))
         if state != before or moving:
             before, since = state, now
         if look.held and missing is None and not look.unread and not look.other:
             held_since = now if held_since is None else held_since
-            if now - held_since >= AGREE:
-                return _outcome(doc, "held", look, [])
+            # One that restarted may be up for a moment between two crashes.
+            if now - held_since >= (STILL if look.restarts else AGREE):
+                return _outcome(doc, "held", look, [], ran_at)
         else:
             held_since = None
             if look.other and missing is None and not look.unread and now - since >= STILL:
-                return _outcome(doc, "wrong", look, look.other)
+                return _outcome(doc, "wrong", look, look.other, ran_at)
             if now >= end:
                 if missing is not None:
                     why_not = [f"the command does not look to have run, or not to its end: {missing}"]
@@ -432,13 +463,11 @@ def settle(
                     why_not = look.unread
                 else:
                     why_not = [f"not as promised yet: {x}" for x in look.other]
-                return _outcome(doc, "not-settled", None, why_not, ran=missing is None)
+                return _outcome(doc, "not-settled", None, why_not, ran_at)
         sleep(2.0)
 
 
-def _outcome(
-    doc: Obj, outcome: str, look: _Look | None, why: list[str], *, ran: bool = False, lapsed: bool = False
-) -> Obj:
+def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at: dt.datetime | None = None) -> Obj:
     gaps = [_path(s) for s in doc["claims"]["gaps"]]
     return {
         "promise": doc["id"],
@@ -449,8 +478,7 @@ def _outcome(
         "scored": bool(doc["scored"]),
         "held": dict(sorted(look.held.items())) if look is not None else {},
         "why": [sanitize.visible(w) for w in dict.fromkeys(why)],
-        # A look that settled nothing is recorded all the same, unless the command has simply not run.
-        "recorded": outcome in {"held", "wrong"} or ran or lapsed,
+        "ran": ran_at.isoformat() if ran_at is not None else "",
         # A Service that is back answers now: that it was dark in between is not something a later reading shows.
         "notSeen": [sanitize.visible(f"whether Service {g} was dark for a while, as plan said") for g in gaps],
     }
@@ -459,8 +487,9 @@ def _outcome(
 # -- the record -----------------------------------------------------------------------------------------------------
 
 
+_TEXTS = ("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome", "ran")
 _ENTRY: dict[str, type] = {
-    **dict.fromkeys(("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome"), str),
+    **dict.fromkeys(_TEXTS, str),
     "scored": bool, "held": dict, "why": list,
 }  # fmt: skip
 
@@ -482,8 +511,12 @@ class Book:
         self._open()
         if doc is not None:
             write_text(self.dir / f"{doc['id']}.json", json_document(doc, sort_keys=True) + "\n")
-            self.add(doc, {**{k: doc[k] for k in ("command", "verdict", "scored")}, "promise": doc["id"],
-                           "outcome": MADE, "held": {}, "why": []})  # fmt: skip
+            made = {**{k: doc[k] for k in ("command", "verdict", "scored")}, "promise": doc["id"], "outcome": MADE}
+            try:
+                self.add(doc, {**made, "held": {}, "why": [], "ran": ""})
+            except ProofError:
+                (self.dir / f"{doc['id']}.json").unlink()
+                raise
         write_text(self.dir / LAST, json_document({"id": doc["id"] if doc else None}) + "\n")
 
     def last(self) -> str:
@@ -559,6 +592,10 @@ class Book:
     def settled(self, ident: str) -> Obj | None:
         return next((e for e in self.entries()[0] if e["promise"] == ident and e["outcome"] in SETTLED), None)
 
+    def first_ran(self, ident: str) -> str | None:
+        """When a look first saw that the command had run."""
+        return next((e["ran"] for e in self.entries()[0] if e["promise"] == ident and e["ran"]), None)
+
     def add(self, doc: Obj, outcome: Obj) -> Obj:
         """Write an entry down, and nothing more about a promise that is settled. One that held is then forgotten; a
         miss is kept for its case."""
@@ -576,7 +613,7 @@ class Book:
                 "at": _now(),
                 "cluster": doc["cluster"],
                 "kubeNoob": doc["kubeNoob"],
-                **{k: outcome[k] for k in ("promise", "command", "verdict", "scored", "outcome", "held", "why")},
+                **{k: outcome[k] for k in ("promise", "command", "verdict", "scored", "outcome", "held", "why", "ran")},
             }
             entry = {**body, "digest": digest_of(body)}
             fd = os.open(self.dir / RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -610,13 +647,13 @@ def _windows_lock(fd: int) -> None:
 
 
 def track(entries: list[Obj], broken: str | None) -> Obj:
-    """The score. Only what a later reading can show counts. What was looked at and not settled is listed like a miss,
-    and what was never looked at, or never ran, is counted."""
+    """The score. Only what a later reading can show counts. A promise that is not settled is listed like a miss, with
+    what the last look at it said, or that nobody has looked."""
     promises: dict[str, list[Obj]] = {}
     for e in entries:
         promises.setdefault(e["promise"], []).append(e)
     clusters: dict[str, Obj] = {}
-    misses, open_, waiting = [], [], 0
+    misses, open_, later = [], [], 0
     keys = ("promise", "at", "cluster", "kubeNoob", "command", "verdict", "why")
     for all_ in promises.values():
         e = all_[-1]
@@ -624,8 +661,9 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
         row = clusters.setdefault(e["cluster"], {"cluster": e["cluster"], "scored": 0, "held": 0, "notScored": 0})
         said = {**{k: e[k] for k in keys}, "looksThatSettledNothing": looks}
         if e["outcome"] == MADE:
-            waiting += 1
-        elif e["outcome"] not in SETTLED:
+            said["why"] = ["nobody has looked at it since it was made"]
+        later += e["outcome"] == "held" and any(x["ran"] and x["outcome"] not in SETTLED for x in all_)
+        if e["outcome"] not in SETTLED:
             open_.append(said)
         elif e["scored"] or e["outcome"] == "wrong":  # a miss counts whatever plan's answer rested on
             row["scored"] += 1
@@ -640,7 +678,7 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
         "clusters": sorted(clusters.values(), key=lambda r: str(r["cluster"])),
         "misses": misses,
         "notSettled": open_,
-        "neverRunOrLooked": waiting,
+        "heldOnlyLater": later,
         "broken": broken,
     }
 
@@ -896,8 +934,7 @@ def text(outcome: Obj) -> str:
         lines.append(f"  to report it with every name replaced: kube-noob prove {outcome['promise']} --case FILE")
     if outcome["outcome"] == "not-settled":
         lines.append("  the promise is still open: run it again once the change is over")
-        if outcome["recorded"]:
-            lines.append("  that this look settled nothing is in the record")
+        lines.append("  that this look settled nothing is in the record")
     lines += [f"  not seen: {n}" for n in outcome["notSeen"]]
     return "\n".join(lines)
 
@@ -908,8 +945,8 @@ def track_text(t: Obj) -> str:
     for r in t["clusters"]:
         more = f", and {r['notScored']} that no later reading can score" if r["notScored"] else ""
         lines.append(f"  cluster {say(r['cluster'])}: {r['held']} of {r['scored']}{more}")
-    if t["neverRunOrLooked"]:
-        lines.append(f"  promises whose command did not run, or that nobody looked at: {t['neverRunOrLooked']}")
+    if t["heldOnlyLater"]:
+        lines.append(f"  held only after a look that settled nothing: {t['heldOnlyLater']}")
     for title, rows in (("MISS", t["misses"]), ("NOT SETTLED", t["notSettled"])):
         for m in rows:
             head = f"{title} {say(m['promise'])} {say(m['at'])} {say(m['command'])}"

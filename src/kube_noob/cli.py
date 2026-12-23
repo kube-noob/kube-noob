@@ -6613,14 +6613,14 @@ def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     ident = a.promise or book.last()
     earlier = book.settled(ident)
     if earlier is not None:
-        outcome = {**earlier, "made": f"settled {earlier['at']}", "notSeen": [], "recorded": True}
+        outcome = {**earlier, "made": f"settled {earlier['at']}", "notSeen": []}
     else:
         if not s.cluster.enabled:
             raise ConfigError("prove reads the cluster again (read-only): pass --cluster-enabled")
         doc = book.load(ident)
-        outcome = proof.settle(doc, lambda: _live_world(s, doc["context"])[0], a.wait)
-        if outcome["recorded"]:
-            outcome = {**outcome, **{k: v for k, v in book.add(doc, outcome).items() if k in outcome}}
+        ran = book.first_ran(ident)
+        outcome = proof.settle(doc, lambda: _live_world(s, doc["context"])[0], a.wait, seen_running=ran)
+        outcome = {**outcome, **{k: v for k, v in book.add(doc, outcome).items() if k in outcome}}
     if a.format == "text":
         _tprint(proof.text(outcome))
     else:

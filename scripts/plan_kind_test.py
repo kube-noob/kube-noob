@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -345,6 +346,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--only", action="append", default=[])
     a = parser.parse_args()
+    # A record of its own, so that what it reads back at the end is what this run wrote.
+    os.environ["KUBE_NOOB_DATA_DIR"] = tempfile.mkdtemp(prefix="plan-kind-")
     version = json.loads(kubectl("version", "-o", "json"))["serverVersion"]["gitVersion"]
     rows = []
     for name, template, verdict in CASES:

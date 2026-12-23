@@ -173,7 +173,7 @@ def test_a_real_miss_is_settled_even_when_a_pod_never_gets_ready() -> None:
     for n in ("db-0", "db-1"):
         world.one("Pod", n)["status"]["conditions"][0]["status"] = "False"
     soon = settle(doc, world, 120)
-    assert soon["outcome"] == "not-settled" and soon["recorded"], "it is put off, and that is written down"
+    assert soon["outcome"] == "not-settled" and soon["ran"], "it is put off, and that is written down"
     assert settle(doc, world, 2000)["outcome"] == "wrong"
 
 
@@ -229,6 +229,62 @@ def test_what_is_slow_and_ends_well_is_no_miss() -> None:
 def test_whether_a_rollout_is_over(status: Any, rolling: bool) -> None:
     o = {"kind": "Deployment", "metadata": {"generation": 2}, "spec": {"replicas": 3}, "status": status}
     assert proof._rolling(o) is rolling
+
+
+def test_the_wait_counts_from_the_command_and_not_from_the_promise() -> None:
+    """The third review: a promise made well before the command turned a slow rollout into a miss."""
+    now = proof.dt.datetime.now(proof.dt.UTC)
+    earlier = (now - proof.dt.timedelta(minutes=40)).isoformat()
+
+    def restarted(made: str) -> tuple[Obj, Live]:
+        world = Live()
+        doc = {**promise(world, "kubectl rollout restart deploy/web"), "made": made}
+        _restarted(world)
+        _renew(world, *WEB, ready=False)
+        world.steps = [lambda w: None] * 45 + [lambda w: _renew(w, *WEB)]
+        return doc, world
+
+    out = settle(*restarted(earlier))
+    assert out["outcome"] == "held"
+    first = (now - proof.dt.timedelta(minutes=20)).isoformat()
+    doc, world = restarted(earlier)
+    late = proof.settle(
+        doc, lambda: impact.LiveWorld(world), 200, iter(range(0, 9000, 5)).__next__, lambda _: None, first
+    )
+    assert late["outcome"] == "wrong" and late["ran"] == first, "an earlier look saw it run twenty minutes ago"
+
+
+def test_a_workload_owes_no_more_pods_than_it_is_asked_for_now() -> None:
+    world = Live()
+    doc = promise(world, "kubectl delete pod web-1-a")
+    _renew(world, "web-1-a")
+    world.one("Deployment", "web")["spec"]["replicas"] = 2
+    world.drop("Pod", "web-1-c")
+    assert settle(doc, world)["outcome"] == "held", "an autoscaler took one away"
+
+
+def test_no_number_is_claimed_in_the_middle_of_a_rollout() -> None:
+    world = Live()
+    world.objects.append(_pod("web-2-x", world.one("ReplicaSet", "web-1"), {"app": "web"}, ready=False))
+    assert not promise(world, "kubectl scale deploy/web --replicas=2")["claims"]["sized"]
+
+
+def test_a_service_held_by_its_load_balancer_counts_as_gone() -> None:
+    world = Live()
+    doc = promise(world, "kubectl delete svc web")
+    world.one("Service", "web")["metadata"]["deletionTimestamp"] = "2026-12-23T00:00:00Z"
+    assert settle(doc, world)["outcome"] == "held"
+
+
+def test_a_pod_that_is_up_between_two_crashes_is_no_proof() -> None:
+    world = Live()
+    world.drop("Pod", "db-1")
+    doc = promise(world, TO_ZERO)
+    scaled(world)
+    db = world.one("Pod", "db-0")
+    db["status"]["containerStatuses"] = [{"restartCount": 3}]
+    world.steps = [lambda w: None] * 7 + [lambda w: db["status"]["conditions"][0].update(status="False")]
+    assert settle(doc, world)["outcome"] == "wrong"
 
 
 def test_a_pod_that_nothing_put_back_is_a_miss() -> None:
@@ -331,7 +387,7 @@ def test_a_command_that_did_not_run_is_not_scored() -> None:
     world = Live()
     out = settle(promise(world, TO_ZERO), world)
     assert (out["outcome"], proof.exit_code(out)) == ("not-settled", 5)
-    assert "does not ask for 0 pods" in out["why"][0] and not out["recorded"]
+    assert "does not ask for 0 pods" in out["why"][0] and not out["ran"]
 
 
 def test_another_cluster_settles_nothing() -> None:
@@ -459,7 +515,7 @@ def test_a_promise_lapses() -> None:
     scaled(world)
     for made in ("2020-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"):
         out = settle({**doc, "made": made}, world)
-        assert "other reasons" in out["why"][0] and out["recorded"]
+        assert "other reasons" in out["why"][0] and out["outcome"] == "not-settled"
 
 
 def test_a_drain_is_told_by_its_node() -> None:
@@ -511,7 +567,7 @@ def _entry(book: proof.Book, name: str, outcome: str = "held", scored: bool = Tr
     doc = {"id": proof.digest_of(doc)[:12], **doc}
     book.keep(doc)
     out = {"promise": doc["id"], "command": name, "verdict": "deny", "outcome": outcome, "held": {}, "why": ["w"]}
-    out["scored"] = scored
+    out |= {"scored": scored, "ran": "2026-12-23T00:00:00+00:00"}
     return book.add(doc, out)
 
 
@@ -523,7 +579,8 @@ def test_the_score_counts_misses_and_not_what_plan_had_not_determined(tmp_path: 
     book.keep(doc)
     (book.dir / f"{doc['id']}.json").unlink()
     score = proof.track(*book.entries())
-    assert score["neverRunOrLooked"] == 1 and "did not run, or that nobody looked at: 1" in proof.track_text(score)
+    assert score["notSettled"][0]["why"] == ["nobody has looked at it since it was made"]
+    assert f"NOT SETTLED {doc['id']}" in proof.track_text(score), "its file is gone, and it is still there to see"
     assert (score["held"], score["scored"], score["broken"]) == (1, 2, None)
     assert score["clusters"][0]["notScored"] == 1
     assert [m["command"] for m in score["misses"]] == ["b"]
@@ -595,8 +652,23 @@ def test_a_promise_counts_once_and_one_that_held_is_forgotten(tmp_path: Path) ->
     assert not (book.dir / f"{first['promise']}.json").exists()
     miss = _entry(book, "b", "wrong")
     doc = book.load(miss["promise"])
-    again = {**{k: miss[k] for k in ("promise", "command", "verdict", "scored", "why")}, "outcome": "held", "held": {}}
+    again = {
+        **{k: miss[k] for k in ("promise", "command", "verdict", "scored", "why", "ran")},
+        "outcome": "held",
+        "held": {},
+    }
     assert book.add(doc, again)["outcome"] == "wrong" and len(book.entries()[0]) == 4
+
+
+def test_harm_that_was_undone_before_looking_stays_in_sight(tmp_path: Path) -> None:
+    """The third review: whoever sees the harm puts it back first, and then the command looks not to have run."""
+    book, world = proof.Book(tmp_path), Live()
+    doc = promise(world, TO_ZERO)
+    book.keep(doc)
+    book.add(doc, settle(doc, world, 5))
+    (row,) = proof.track(*book.entries())["notSettled"]
+    assert row["command"] == TO_ZERO and "does not ask for 0 pods" in row["why"][0]
+    assert row["looksThatSettledNothing"] == 1 and book.first_ran(doc["id"]) is None
 
 
 def test_a_look_that_settled_nothing_stays_in_sight(tmp_path: Path) -> None:
@@ -607,7 +679,8 @@ def test_a_look_that_settled_nothing_stays_in_sight(tmp_path: Path) -> None:
     assert "NOT SETTLED" in proof.track_text(score)
     book.add(book.load(miss["promise"]), {**miss, "outcome": "held"})
     score = proof.track(*book.entries())
-    assert (score["held"], score["notSettled"]) == (1, [])
+    assert (score["held"], score["heldOnlyLater"], score["notSettled"]) == (1, 1, [])
+    assert "held only after a look that settled nothing: 1" in proof.track_text(score)
 
 
 def test_a_promise_that_was_edited_proves_nothing(tmp_path: Path) -> None:
@@ -733,7 +806,7 @@ def test_plan_prove_and_the_record(
     assert _run(capsys, "--cluster-enabled", "prove", "--wait", "0")[0] == 5, "a miss needs a minute of quiet"
     now = iter(range(0, 10_000, 5))
     monkeypatch.setattr(proof.time, "monotonic", lambda: next(now))
-    monkeypatch.setattr(proof.settle, "__defaults__", (lambda: next(now), lambda _: None))
+    monkeypatch.setattr(proof.settle, "__defaults__", (lambda: next(now), lambda _: None, None))
     assert _run(capsys, "--cluster-enabled", "prove")[0] == 1
     code, score, _ = _run(capsys, "prove", "--record")
     assert (code, score["held"], score["scored"], len(score["misses"])) == (0, 1, 2, 1)
@@ -756,6 +829,7 @@ def test_a_broken_record_takes_no_new_promise(live: Live, tmp_path: Path, capsys
     (tmp_path / "data" / "promises" / proof.RECORD).write_text("{}\n")
     code, out, err = _run(capsys, "--cluster-enabled", "plan", "--promise", TO_ZERO)
     assert code == 1 and out["promise"] is None and "Nothing was added" in err
+    assert {p.name for p in (tmp_path / "data" / "promises").glob("[0-9a-f]*.json")} <= {proof.HEAD}
 
 
 def test_a_bare_prove_never_settles_an_older_promise(live: Live, capsys: pytest.CaptureFixture[str]) -> None:

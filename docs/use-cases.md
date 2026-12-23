@@ -1530,7 +1530,7 @@ kube-noob prove --record
 ```
 
 shows how often `plan` was right on each cluster and every miss. A promise is written down when it is made, and so is a
-look that settled nothing after the command ran, so what was never settled is there to see too. Each entry carries the
+look that settled nothing, so harm that was undone before anyone looked is there to see too. Each entry carries the
 digest of the one before it, and the last digest is kept beside the record, so taking a miss out shows; that does not stop
 someone from writing a new record or putting an older copy back. The record and the open promises stay in kube-noob's data directory, and nothing
 is sent anywhere.
@@ -1540,7 +1540,8 @@ budget that was broken; a "no" that rests only on those is checked and not score
 those namespaces in between, that counts as a miss: `prove` cannot tell whose change it was. And a deleted pod that a
 rollout replaced looks the same as one the command replaced.
 
-A pod that is still starting or stopping is waited for, up to a quarter of an hour after the promise. Until then the
+A pod that is still starting or stopping is waited for, up to a quarter of an hour after the first look that
+saw the command had run. Until then the
 answer is "not settled" and not a miss.
 
 If a prediction was wrong, `kube-noob prove ID --case miss.yaml` writes the objects it was made from, reduced to the
