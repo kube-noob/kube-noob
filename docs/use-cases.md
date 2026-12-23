@@ -1925,12 +1925,12 @@ table and fails when the code's verdict is not the one written here, so the tabl
 | `create namespace`, `configmap`, `secret generic`, `secret tls` or `serviceaccount` from literals or files inside the tree, with no credential literal | `kubectl create namespace shop` | allow |
 | `oc new-project NAME` without `--admin` or an empty `--node-selector` | `oc new-project shop` | allow |
 | `expose` a workload as a ClusterIP Service | `kubectl expose deploy web --port=80` | allow |
-| `scale` or `autoscale` one named workload | `kubectl scale deploy/web --replicas=3` | allow |
+| `scale` one named workload to one or more replicas, or `autoscale` it | `kubectl scale deploy/web --replicas=3` | allow |
 | `rollout restart`, `pause` or `resume` of one workload | `kubectl rollout restart deploy/web` | allow |
 | `label` or `annotate` one object that is not a node or namespace, with a key that is not a security, scheduling or cloud-identity setting | `kubectl label deploy web tier=web` | allow |
 | `set env` without a credential, a URL with a password, a code-loading variable (`LD_PRELOAD`, `NODE_OPTIONS` ...) or a trust or egress variable (`PATH`, `HTTP(S)_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` ...) | `kubectl set env deploy/web LOG_LEVEL=debug` | allow |
 | `delete pod NAME...` without `--force`, `--now`, `--grace-period=0`, `--raw`, `-f` or a second kind | `kubectl delete pod web-abc` | allow |
-| `patch TYPE NAME` touching only replicas, `paused`, timings, or labels and annotations without a security key, in any patch type | `kubectl patch deploy web -p '{"spec":{"replicas":3}}'` | allow |
+| `patch TYPE NAME` touching only replicas (one or more), `paused`, timings, or labels and annotations without a security key, in any patch type | `kubectl patch deploy web -p '{"spec":{"replicas":3}}'` | allow |
 | A dry run (`--dry-run=client` or `=server`) on any verb that defines the flag, read with pflag's arity rule; a `note` says when a real run would be denied | `kubectl delete deploy web --dry-run=server` | allow |
 | `kubectl diff` (with `KUBECTL_EXTERNAL_DIFF` unset or a known diff program) | `kubectl diff -f bad/deploy.yaml` | allow |
 | `port-forward` or `proxy` on loopback (the default) with the proxy's filters as they are, class `connects` | `kubectl port-forward web 8080:80` | allow |
@@ -1949,7 +1949,8 @@ table and fails when the code's verdict is not the one written here, so the tabl
 | A dry run whose `--dry-run` is the value of the bare flag before it (`-n --dry-run=client` runs for real), or followed by a word only known at run time | `kubectl delete ns prod -n --dry-run=client` | ask |
 | `rollout undo` | `kubectl rollout undo deploy/web` | ask |
 | `label` or `annotate` of a node or namespace, of more than one object, of the objects in a file (`-f`), or of a security, scheduling or cloud-identity key | `kubectl label ns shop pod-security.kubernetes.io/enforce=privileged` | ask |
-| A day-2 word only known when the line runs (`$POD`, `$KEY=v`, `$FLAGS`, a glob), except a replica count | `kubectl delete pod $POD` | ask |
+| `scale` or `patch` to 0 replicas, which stops every pod of the workload, or to a count only known when the line runs | `kubectl scale deploy/web --replicas=0` | ask |
+| A day-2 word only known when the line runs (`$POD`, `$KEY=v`, `$FLAGS`, a glob) | `kubectl delete pod $POD` | ask |
 | A scale, restart, pod delete, label, patch or `set env` in `kube-system`, `kube-public`, `kube-node-lease` or an `openshift-*` namespace, or of `etcd`, `kube-apiserver` or `cluster-version-operator` | `kubectl scale deploy/coredns --replicas=0 -n kube-system` | ask |
 | `--as`, `--as-group`, `--as-uid`, `--token`, `--username`, `--password`, `--server`/`-s`, `--user`, `--client-certificate`, `--client-key`, `--certificate-authority`, `--insecure-skip-tls-verify`, `--tls-server-name` on any command that changes something | `kubectl --as=system:admin scale deploy/web --replicas=3` | ask |
 | `create secret docker-registry` (registry credentials on the line or at a prompt), a `kubernetes.io/service-account-token` Secret | `kubectl create secret docker-registry s --docker-server=x --docker-username=u` | ask |
