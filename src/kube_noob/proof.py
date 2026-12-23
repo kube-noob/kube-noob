@@ -311,6 +311,12 @@ class _Look:
                         return f"{what} still runs {_path(p)}, so the drain is not over"
         return None
 
+    def unforeseen(self) -> list[str]:
+        """The Services that answered before and do not now, whether or not the command went as it should."""
+        c = self.doc["claims"]["keeps"]
+        up = {ns: answering(self.w, ns) for ns in {s["namespace"] for s in c}}
+        return [_path(s) for s in c if (now := up[s["namespace"]]) is not None and s["name"] not in now]
+
     def check(self) -> None:
         c = self.doc["claims"]
         for kind, says in (("stops", "was to stop and runs"), ("replaced", "was to be replaced and is the same one")):
@@ -469,13 +475,14 @@ def settle(
                     why_not = look.unread
                 else:
                     why_not = [f"not as promised yet: {x}" for x in look.other]
-                return _outcome(doc, "not-settled", None, why_not, ran_at)
+                return _outcome(doc, "not-settled", look, why_not, ran_at)
         # A long watch reads less often once the first minute is over.
         sleep(10.0 if wait > 300 and now - start > 60 else 2.0)
 
 
 def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at: dt.datetime | None = None) -> Obj:
     gaps = [_path(s) for s in doc["claims"]["gaps"]]
+    down = look.unforeseen() if look is not None and outcome != "held" else []
     return {
         "promise": doc["id"],
         "command": doc["command"],
@@ -483,9 +490,10 @@ def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at:
         "made": doc["made"],
         "outcome": outcome,
         "scored": bool(doc["scored"]),
-        "held": dict(sorted(look.held.items())) if look is not None else {},
+        "held": dict(sorted(look.held.items())) if look is not None and outcome != "not-settled" else {},
         "why": [sanitize.visible(w) for w in dict.fromkeys(why)],
         "ran": ran_at.isoformat() if ran_at is not None else "",
+        "unforeseen": [sanitize.visible(x) for x in down],
         # A Service that is back answers now: that it was dark in between is not something a later reading shows.
         "notSeen": [sanitize.visible(f"whether Service {g} was dark for a while, as plan said") for g in gaps],
     }
@@ -494,11 +502,39 @@ def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at:
 # -- the record -----------------------------------------------------------------------------------------------------
 
 
-_TEXTS = ("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome", "ran", "by")
+_TEXTS = ("after", "digest", "at", "cluster", "kubeNoob", "promise", "command", "verdict", "outcome", "ran")
 _ENTRY: dict[str, type] = {
     **dict.fromkeys(_TEXTS, str),
     "scored": bool, "held": dict, "why": list,
 }  # fmt: skip
+
+
+def _touches(doc: Obj) -> Obj:
+    """Where a promise expects a change, for telling its effects from those of another one."""
+    c = doc["claims"]
+    spaces = {x["namespace"] for k in CLAIMS for x in c[k]} | {x["namespace"] for x in doc["ran"]}
+    # Deleting a namespace is an object of its own, without a namespace.
+    spaces |= {x["name"] for x in doc["ran"] if x["resource"] == "namespaces"}
+    return {"namespaces": sorted(spaces - {""}), "dark": sorted(_path(s) for k in ("dark", "gaps") for s in c[k])}
+
+
+def overlapping(entries: list[Obj], ident: str) -> list[Obj]:
+    """The other promises about the same namespaces that were open while this one was: made after it, or made before it
+    and not settled by then. The harm one of them foresaw is no miss of the other."""
+    at = next((i for i, e in enumerate(entries) if e["promise"] == ident and e["outcome"] == MADE), None)
+    if at is None:
+        return []
+    mine = set(entries[at]["touches"].get("namespaces") or [])
+    done = {e["promise"] for e in entries[:at] if e["outcome"] in SETTLED}
+    recent = dt.datetime.fromisoformat(entries[at]["at"]) - MOVING
+    return [
+        e
+        for i, e in enumerate(entries)
+        if e["outcome"] == MADE
+        and e["promise"] != ident
+        and mine & set(e["touches"].get("namespaces") or [])
+        and (i > at or (e["promise"] not in done and dt.datetime.fromisoformat(e["at"]) >= recent))
+    ]
 
 
 class Book:
@@ -519,7 +555,12 @@ class Book:
         self._open()
         if doc is not None:
             write_text(self.dir / f"{doc['id']}.json", json_document(doc, sort_keys=True) + "\n")
-            made = {**{k: doc[k] for k in ("command", "verdict", "scored")}, "promise": doc["id"], "outcome": MADE}
+            made = {
+                **{k: doc[k] for k in ("command", "verdict", "scored")},
+                "promise": doc["id"],
+                "outcome": MADE,
+                "touches": _touches(doc),
+            }
             try:
                 self.add(doc, {**made, "held": {}, "why": [], "ran": ""})
             except ProofError:
@@ -582,6 +623,8 @@ class Book:
             if not isinstance(e, dict) or any(not isinstance(e.get(k), t) for k, t in _ENTRY.items()):
                 return out, f"line {i} is not an entry"
             body = {k: v for k, v in e.items() if k != "digest"}
+            e.setdefault("by", PERSON)  # not in the first records
+            e.setdefault("touches", {})
             if e["after"] != (out[-1]["digest"] if out else "") or digest_of(body) != e["digest"]:
                 return out, f"line {i} does not follow from the one before: the record was edited"
             out.append(e)
@@ -617,13 +660,21 @@ class Book:
             if earlier is not None:
                 # Another process settled it first, and what is in the record is the answer.
                 return earlier
+            others = overlapping(entries, doc["id"])
+            if outcome["outcome"] == "wrong" and others:
+                said = [
+                    f"changed at about the same time by {o['command']!r}, so whose doing it is cannot be told"
+                    for o in others
+                ]
+                outcome = {**outcome, "outcome": "not-settled", "held": {}, "why": [*said[:3], *outcome["why"]]}
             body = {
                 "after": entries[-1]["digest"] if entries else "",
                 "at": _now(),
                 "cluster": doc["cluster"],
                 "kubeNoob": doc["kubeNoob"],
-                "by": doc["by"],
+                "by": doc.get("by", PERSON),
                 **{k: outcome[k] for k in ("promise", "command", "verdict", "scored", "outcome", "held", "why", "ran")},
+                "touches": outcome.get("touches", {}),
             }
             entry = {**body, "digest": digest_of(body)}
             fd = os.open(self.dir / RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)

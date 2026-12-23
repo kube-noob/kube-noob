@@ -37,6 +37,8 @@ AFTER = ("PostToolUse", "PostToolUseFailure")
 MAX_INPUT = 4_000_000  # a PostToolUse call carries the command's output too
 #: Long enough for a slow change to end and for what is still wrong then to be called a miss.
 WATCH = proof.MOVING.total_seconds() + 2 * proof.STILL
+#: A command that failed changed nothing, or something at once.
+WATCH_FAILED = 2 * proof.STILL
 MAX_SAID = 4_000
 
 
@@ -67,19 +69,22 @@ def before(raw: bytes, book: proof.Book, open_world: impact.OpenWorld) -> str | 
     if call is None:
         return None
     doc, command = call
+    # An earlier call with this command was blocked, or it would have been taken: it must not stand in for this one.
+    _forget(book, _mark(doc, command)["line"])
     result, model = impact.study(command, open_world)
-    try:
-        made = proof.promise(result, model, by=proof.HOOK)
-        book.keep(made, last=False)
-    except proof.ProofError:
+    if model is None:
         return None
-    _forget_old(book)
+    made = proof.promise(result, model, by=proof.HOOK)
+    book.keep(made, last=False)
     write_text(_waiting(book, made["id"]), json.dumps({"id": made["id"], "made": made["made"], **_mark(doc, command)}))
     return str(made["id"])
 
 
-def after(raw: bytes, book: proof.Book, open_world: Callable[[str | None], impact.World], wait: float = WATCH) -> str:
-    """Look until the promise of this command is settled. What to print: nothing, unless it was wrong."""
+def after(
+    raw: bytes, book: proof.Book, open_world: Callable[[str | None], impact.World], wait: float | None = None
+) -> str:
+    """Look until the promise of this command is settled. What to print: nothing, unless a Service went dark that no
+    promise foresaw or the prediction was wrong otherwise."""
     call = _call(raw, AFTER)
     if call is None:
         return ""
@@ -88,11 +93,18 @@ def after(raw: bytes, book: proof.Book, open_world: Callable[[str | None], impac
     if ident is None:
         return ""
     promise = book.load(ident)
+    if wait is None:
+        wait = WATCH_FAILED if doc["hook_event_name"] == "PostToolUseFailure" else WATCH
     out = proof.settle(promise, lambda: open_world(promise["context"]), wait)
     entry = book.add(promise, out)
-    if entry["outcome"] != "wrong":
+    if entry["outcome"] != "wrong":  # a miss is kept for its case
+        with contextlib.suppress(OSError):
+            (book.dir / f"{ident}.json").unlink()
+    foreseen = {x for o in proof.overlapping(book.entries()[0], ident) for x in o["touches"].get("dark") or []}
+    down = [x for x in out["unforeseen"] if x not in foreseen]
+    if entry["outcome"] != "wrong" and not down:
         return ""
-    said = _message(entry)
+    said = _message(entry, down)
     told = {
         "systemMessage": said,
         "hookSpecificOutput": {"hookEventName": doc["hook_event_name"], "additionalContext": said},
@@ -100,12 +112,14 @@ def after(raw: bytes, book: proof.Book, open_world: Callable[[str | None], impac
     return json.dumps(told) + "\n"
 
 
-def _message(entry: Obj) -> str:
-    rows = [f"- {sanitize.one_line(str(w))}" for w in entry["why"]]
+def _message(entry: Obj, down: list[str]) -> str:
+    rows = [f"- Service {sanitize.one_line(x)} answered before and does not now" for x in down]
+    if entry["outcome"] == "wrong":
+        rows += [f"- {w}" for w in (sanitize.one_line(str(x)) for x in entry["why"]) if "and does not now" not in w]
     head = [
         "kube-noob: this change did not do what was predicted.",
         f"command: {sanitize.one_line(entry['command'])}",
-        "the cluster shows:",
+        "the cluster shows (the names are the cluster's own):",
     ]
     tail = "Something else may have caused it. Look at the cluster before changing anything more, and tell the user."
     return "\n".join([*head, *rows])[:MAX_SAID] + f"\n{tail}"
@@ -121,7 +135,8 @@ def _waiting(book: proof.Book, ident: str) -> Path:
 def _read(path: Path) -> Obj | None:
     try:
         doc = sanitize.loads_bounded(path.read_text(encoding="utf-8"), 8)
-        dt.datetime.fromisoformat(doc["made"])
+        if dt.datetime.fromisoformat(doc["made"]).tzinfo is None or not proof.is_id(doc["id"]):
+            return None
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return doc if all(isinstance(doc.get(k), str) for k in ("id", "call", "line")) else None
@@ -143,13 +158,14 @@ def _claim(book: proof.Book, mark: Obj) -> str | None:
     return None
 
 
-def _forget_old(book: proof.Book) -> None:
-    """Calls that were blocked, or whose end was never seen. The record keeps their promises."""
+def _forget(book: proof.Book, line: str) -> None:
+    """Calls that were blocked, or whose end was never seen: those of this very line, and those that lapsed. The record
+    keeps their promises."""
     now = dt.datetime.now(dt.UTC)
     for path in book.dir.glob("waiting-*.json"):
         doc = _read(path)
-        if doc is None or now - dt.datetime.fromisoformat(doc["made"]) > proof.LAPSE:
+        if doc is None or doc["line"] == line or now - dt.datetime.fromisoformat(doc["made"]) > proof.LAPSE:
             with contextlib.suppress(OSError):
                 path.unlink()
-                if doc is not None and proof.is_id(doc["id"]):
+                if doc is not None:
                     (book.dir / f"{doc['id']}.json").unlink()

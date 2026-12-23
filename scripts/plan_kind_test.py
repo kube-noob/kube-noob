@@ -373,11 +373,20 @@ def run_hooks() -> list[str]:
             problems.append(f"after harm nobody predicted, the agent is told {said[:300]!r}")
         if not harm and said:
             problems.append(f"after {line!r} went as predicted, it says {said[:300]}")
+    # Two changes at once: neither is the other's miss, and each effect was foreseen by one of them.
+    pair = {"c": f"kubectl -n {ns} scale deploy/web --replicas=0", "d": f"kubectl -n {ns} scale sts/db --replicas=0"}
+    for use, line in pair.items():
+        hooked("before", "PreToolUse", line, use)
+        kubectl(*line.split()[1:])
+    for use, line in pair.items():
+        if said := hooked("after", "PostToolUse", line, use):
+            problems.append(f"two changes at once, and after {line!r} the agent is told {said[:300]}")
     out = subprocess.run(
         [KUBE_NOOB, "--format", "json", "prove", "--record"], capture_output=True, text=True, check=True
     )
     score = json.loads(out.stdout)
-    if (score["held"], score["scored"], score["agentCommandsNeverChecked"]) != (1, 2, 0):
+    got = (score["held"], score["scored"], len(score["notSettled"]), score["agentCommandsNeverChecked"])
+    if got != (2, 3, 1, 0):
         problems.append(f"the record of the hooks says {score}")
     kubectl("delete", "ns", ns, "--wait=false", check=False)
     return problems

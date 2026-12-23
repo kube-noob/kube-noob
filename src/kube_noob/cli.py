@@ -4532,7 +4532,13 @@ def _unexpected(exc: BaseException) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    a = parser.parse_args(argv)  # before the boundary: help and usage are kube-noob's own text, colour and all
+    given = sys.argv[1:] if argv is None else argv
+    try:
+        a = parser.parse_args(argv)  # before the boundary: help and usage are kube-noob's own text, colour and all
+    except SystemExit:
+        if given[:2] in (["hook", "before"], ["hook", "after"]):
+            return 0  # an agent takes argparse's 2 for "block this command", which these two never do
+        raise
     if a.cmd == "hook" and getattr(a, "hook_cmd", None) in {"claude-code", "codex"}:
         # Before the configuration is read and outside the error handling below: the hook answers in the agent's
         # protocol, where 2 blocks and every other non-zero code lets the command through. A configuration error

@@ -201,38 +201,41 @@ def whole_snippet(options: Options) -> dict[str, Any]:
     return out
 
 
-def _is_proof_hook(command: str) -> bool:
+def _proof_hook(command: str) -> str:
+    """ "stock" for an entry an install wrote, under any path to kube-noob; "own" for one somebody wrote or changed that
+    runs the same thing, such as with ``--config`` or through ``uvx``; "" for anything else."""
     import shlex
 
+    if not re.search(r"kube[-_]noob\b.*\bhook\s+(before|after)\b", command):
+        return ""
     try:
         words = shlex.split(command)
     except ValueError:
-        return False
-    return (
-        len(words) >= 3 and Path(words[0]).name == "kube-noob" and words[1:3] in (["hook", "before"], ["hook", "after"])
+        return "own"
+    stock = Path(words[0]).name == "kube-noob" and words[1:] in (
+        ["hook", "before", "--cluster-enabled"],
+        ["hook", "after", "--cluster-enabled"],
     )
+    return "stock" if stock else "own"
 
 
 def _merge_proof(out: dict[str, Any], options: Options) -> bool:
-    """Add what ``--prove`` installs to ``out``; whether anything changed. An entry of an earlier install, with another
-    path or timeout, is replaced: nothing here decides about a command, so there is no choice of the user to keep."""
+    """Add what ``--prove`` installs to ``out``; whether anything changed. An entry of an earlier install is brought up
+    to date where it stands; one the user wrote or changed is theirs, and nothing is added beside it."""
     before = copy.deepcopy(out)
     for event, wanted in proof_snippet(options).items():
         groups = out["hooks"].setdefault(event, [])
         if not isinstance(groups, list):
             raise InstallError(f"the settings file's `hooks.{event}` is not a list; fix it by hand first")
-        for g in list(groups):
-            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
-                continue
-            kept = [
-                h for h in g["hooks"] if not (isinstance(h, dict) and _is_proof_hook(str(h.get("command", "")).strip()))
-            ]
-            if len(kept) != len(g["hooks"]):
-                if kept:
-                    g["hooks"] = kept
-                else:
-                    groups.remove(g)
-        groups.extend(copy.deepcopy(wanted))
+        there = False
+        for g in groups:
+            for i, h in enumerate(g["hooks"] if isinstance(g, dict) and isinstance(g.get("hooks"), list) else []):
+                kind = _proof_hook(str(h.get("command", ""))) if isinstance(h, dict) else ""
+                if kind == "stock":
+                    g["hooks"][i] = copy.deepcopy(wanted[0]["hooks"][0])
+                there = there or bool(kind)
+        if not there:
+            groups.extend(copy.deepcopy(wanted))
     return out != before
 
 

@@ -1557,16 +1557,28 @@ kube-noob hook install --prove --write
 
 This adds two more hooks beside the check that runs before a command, for Claude Code and Codex. When the agent runs a
 change `plan` models, the first keeps the prediction. The second watches the cluster in the background until the
-prediction is settled, for up to 17 minutes. If it held, nothing is said. If a Service went dark that nobody predicted, the
+prediction is settled: for up to 17 minutes, or two when the command failed. If it held, nothing is said. If a Service of
+the namespaces it touched stopped answering and no prediction foresaw it, or the prediction was wrong in another way, the
 agent and you are told what the cluster shows. `kube-noob prove --record` has the score.
 
 They read the cluster with your kubeconfig, read-only, which is why they are installed only with `--prove`. They cannot
 block a command or let one through, and if the cluster cannot be reached they do nothing. `KUBE_NOOB_DEBUG=1` in the
 agent's environment makes them say why. `KUBE_NOOB_HOOK=off` turns them off with the check.
 
-A line with more than one command, or one that sets a variable in front of kubectl, is not predicted. A session that ends
-takes its background check with it; the record then counts the prediction as never checked. The tests hold the hooks to the
-two agents' documentation and CI runs them around real commands, but no test runs Claude Code or Codex itself.
+What they do not do:
+
+- When two changes to the same namespace overlap, whose doing something was cannot be told. Such a promise is recorded as
+  not settled and never as a miss, and you still hear of harm that neither foresaw.
+- A line with more than one command, one that sets a variable in front of kubectl, and a PowerShell command are not
+  predicted.
+- A session that ends takes its background check with it. The record counts that prediction as never checked, with those
+  of commands that were stopped.
+- The tests hold the hooks to the two agents' documentation and CI runs them around real commands. No test runs Claude
+  Code or Codex itself, and whether your version of Codex runs background hooks shows only in the record.
+
+To remove them, delete the entries that run `kube-noob hook before` and `kube-noob hook after` from the settings file. Do
+that before you go back to an older kube-noob: one that does not know these commands ends with exit code 2, which an agent
+takes as a block.
 
 ### What happens when the guardrail itself goes down?
 
