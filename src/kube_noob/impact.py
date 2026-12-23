@@ -264,7 +264,9 @@ def _active(pod: Obj) -> bool:
 def _ready(pod: Obj) -> bool | None:
     conditions = _sub(pod, "status", "conditions")
     if not isinstance(conditions, list):
-        return None  # a manifest, or a pod with no status yet: not known to be ready, nor known not to be
+        # The API server makes every pod Pending, and one that has not started is not ready. With no phase either it
+        # is a manifest: not known to be ready, nor known not to be.
+        return False if _sub(pod, "status", "phase") == "Pending" else None
     for c in conditions:
         if isinstance(c, dict) and c.get("type") == "Ready":
             return c.get("status") == "True"
