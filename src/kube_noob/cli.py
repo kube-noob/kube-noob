@@ -2173,7 +2173,7 @@ more."""
 
 
 #: What `kube-noob --help` lists; `--help-all` lists every command (G611). A list of 55 hides the few a person needs.
-FIRST_COMMANDS = ("verify", "plan", "hook", "audit", "gate", "fix", "insight", "doctor")
+FIRST_COMMANDS = ("verify", "plan", "prove", "hook", "audit", "gate", "fix", "insight", "doctor")
 
 
 class _HelpAll(argparse.Action):
@@ -2182,6 +2182,16 @@ class _HelpAll(argparse.Action):
     def __call__(self, parser: argparse.ArgumentParser, *_: Any) -> None:
         build_parser(every_command=True).print_help()
         parser.exit()
+
+
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1.0
+    if not 0 <= value <= 3600:
+        raise argparse.ArgumentTypeError("give a number of seconds from 0 to 3600")
+    return value
 
 
 def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
@@ -2528,6 +2538,29 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="with -f: the files hold every object of the namespaces in them (every namespace, for a drain), so a "
         "kind they lack is taken as not there; the answer is only as good as that",
     )
+    pl.add_argument(
+        "--promise",
+        action="store_true",
+        help="with --cluster-enabled: keep what this answer claims, for `kube-noob prove` to check after the command",
+    )
+    pv = sub.add_parser(
+        "prove",
+        help="Hold the last `plan --promise` to what the cluster did, and keep the score",
+        description="Run it after the command. Reads the cluster again and says whether what plan promised came true: "
+        "the pods that were to stop, the Services that were to go dark, the volumes that were to be deleted, and that "
+        "nothing else went dark. The answer goes into a record on this machine, misses included; `--record` shows it. "
+        "Nothing is sent anywhere and nothing is changed in the cluster. Exit codes: 0 every claim held, 1 at least "
+        "one did not, 2 a usage error, 4 a promise or a record that cannot be used, 5 not settled (the command did "
+        "not run, this is another cluster, or something was not read). Example: kube-noob --cluster-enabled prove",
+    )
+    pv.add_argument("promise", nargs="?", metavar="ID", help="which promise (default: the last one that is open)")
+    pv.add_argument(
+        "--wait", type=_seconds, default=120.0, metavar="SECONDS", help="how long it may take (default: 120)"
+    )
+    pv.add_argument(
+        "--record", action="store_true", help="show how often plan was right on each cluster, and each miss"
+    )
+    pv.add_argument("--case", metavar="FILE", help="write a miss as a case to share, with every name in it replaced")
     dr = sub.add_parser(
         "drill",
         help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
@@ -5373,6 +5406,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _verify_cmd(a, s, fmt)
     if a.cmd == "plan":
         return _plan_cmd(a, s, fmt)
+    if a.cmd == "prove":
+        return _prove_cmd(a, s, fmt)
     if a.cmd == "drill":
         return _drill_cmd(a, fmt)
     if a.cmd == "hook":
@@ -6424,6 +6459,29 @@ def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
     return {ref: at for ref, at in places.items() if seen[ref] == 1}
 
 
+def _live_world(s: Settings, context: str | None) -> tuple[Any, str | None, str | None]:
+    """The cluster a command with this context reaches, read-only, with the context's name and its namespace."""
+    from kube_noob import impact
+    from kube_noob.debug.cluster import get_backend
+
+    # The context the COMMAND names, or the kubeconfig's current one: a `cluster.context` in kube-noob's own
+    # configuration is another cluster than the one kubectl would change.
+    backend = get_backend(s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": context})}))
+    current = getattr(backend, "current", None)
+    if current is None:
+        if context is not None:
+            raise ConfigError("the in-cluster backend reads this cluster only; the command names a context")
+        named = [Path(p) for p in os.environ.get("KUBECONFIG", "").split(os.pathsep) if p]
+        if any(p.is_file() for p in named or [Path.home() / ".kube" / "config"]):
+            raise ConfigError(
+                "kubectl in this pod uses its kubeconfig, which may name another cluster than the one the "
+                "in-cluster backend reads: set `cluster.backend: kubectl`"
+            )
+        return impact.LiveWorld(backend), None, None
+    found, namespace = current()
+    return impact.LiveWorld(backend), found, namespace
+
+
 def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     """`kube-noob plan` (G607): one command read as text, the objects read from the cluster it names or from files."""
     import shlex
@@ -6444,34 +6502,78 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     def open_world(context: str | None) -> tuple[impact.World, str | None, str | None]:
         if a.file:
             return impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete), None, None
-        from kube_noob.debug.cluster import get_backend
+        return _live_world(s, context)
 
-        # The context the COMMAND names, or the kubeconfig's current one: a `cluster.context` in kube-noob's own
-        # configuration is another cluster than the one kubectl would change.
-        backend = get_backend(s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": context})}))
-        current = getattr(backend, "current", None)
-        if current is None:
-            if context is not None:
-                raise ConfigError("the in-cluster backend reads this cluster only; the command names a context")
-            named = [Path(p) for p in os.environ.get("KUBECONFIG", "").split(os.pathsep) if p]
-            if any(p.is_file() for p in named or [Path.home() / ".kube" / "config"]):
-                raise ConfigError(
-                    "kubectl in this pod uses its kubeconfig, which may name another cluster than the one the "
-                    "in-cluster backend reads: set `cluster.backend: kubectl`"
-                )
-            return impact.LiveWorld(backend), None, None
-        found, namespace = current()
-        return impact.LiveWorld(backend), found, namespace
-
+    if a.promise and a.file:
+        raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
-        result = impact.plan(command, open_world)
+        result, model = impact.study(command, open_world)
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
+    made: dict[str, Any] | None = None
+    why = ""
+    if a.promise:
+        from kube_noob import proof
+
+        try:
+            made = proof.promise(result, model)
+            proof.Book(s.data_dir).keep(made)
+        except proof.ProofError as exc:
+            why = str(exc)
     if a.format == "text":
         _tprint(impact.text(result))
+        if made is not None:
+            _tprint(f"promise {made['id']} is kept: after the command has run, `kube-noob --cluster-enabled prove`")
     else:
-        _emit(result, fmt)
+        _emit({**result, **({"promise": made["id"] if made else None} if a.promise else {})}, fmt)
+    if why:
+        print(f"no promise is kept: {sanitize.visible(why)}", file=sys.stderr)
     return impact.exit_code(result)
+
+
+def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob prove` (G616)."""
+    from kube_noob import proof
+
+    book = proof.Book(s.data_dir)
+    if a.record:
+        if a.promise or a.case:
+            raise ConfigError("--record shows the whole record: pass no promise and no --case with it")
+        score = proof.track(*book.entries())
+        if a.format == "text":
+            _tprint(proof.track_text(score))
+        else:
+            _emit(score, fmt)
+        return 5 if score["broken"] else 0
+    if a.case:
+        if not a.promise:
+            raise ConfigError(
+                "--case needs the id of a promise that did not hold (kube-noob prove --record lists them)"
+            )
+        entry = next((e for e in book.entries()[0] if e["promise"] == a.promise and e["outcome"] == "wrong"), None)
+        if entry is None:
+            raise ConfigError(f"{a.promise[:40]!r} is not a recorded miss")
+        target = Path(a.case)
+        if target.exists():
+            raise ConfigError(f"{target} exists already")
+        receipt_module.write_text(target, proof.case_text(book.load(a.promise), entry))
+        _tprint(f"wrote {target}: every name in it was replaced; read it before you share it")
+        return 0
+    earlier = next((e for e in book.entries()[0] if a.promise and e["promise"] == a.promise), None)
+    if earlier is not None:
+        outcome = {**earlier, "made": f"settled {earlier['at']}", "notSeen": []}
+    else:
+        if not s.cluster.enabled:
+            raise ConfigError("prove reads the cluster again (read-only): pass --cluster-enabled")
+        doc = book.load(a.promise)
+        outcome = proof.settle(doc, lambda: _live_world(s, doc["context"])[0], a.wait)
+        if outcome["outcome"] != "not-settled":
+            book.settle(doc, outcome)
+    if a.format == "text":
+        _tprint(proof.text(outcome))
+    else:
+        _emit(outcome, fmt)
+    return proof.exit_code(outcome)
 
 
 def _drill_cmd(a: argparse.Namespace, fmt: str) -> int:

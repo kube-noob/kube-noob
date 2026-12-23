@@ -1508,6 +1508,36 @@ kube-noob vuln threat -f k8s/ --platform openshift --version 4.20
 kube-noob vuln threat -f k8s/ -r trivy.json --format json
 ```
 
+### Was the prediction right?
+
+`plan` asks to be believed before a change. `prove` checks it afterwards, on your own cluster:
+
+```bash
+kube-noob --cluster-enabled plan --promise "kubectl -n shop scale deploy/web --replicas=0"
+kubectl -n shop scale deploy/web --replicas=0
+kube-noob --cluster-enabled prove
+```
+
+It reads the cluster again and says whether each claim came true: the pods that were to stop, the Services that were to go
+dark, the volumes that were to be deleted or kept, and that no other Service of those namespaces stopped answering. It
+exits 0 when every claim held, 1 when one did not, and 5 when it cannot be settled: the command did not run, this is
+another cluster, or something could not be read.
+
+```bash
+kube-noob prove --record
+```
+
+shows how often `plan` was right on each cluster, and every miss. Each entry carries the digest of the one before it, so
+taking a miss out shows; that does not stop someone from writing a new record. The record and the open promises stay in
+kube-noob's data directory, and nothing is sent anywhere.
+
+If a prediction was wrong, `kube-noob prove ID --case miss.yaml` writes the objects it was made from, reduced to the
+fields `plan` reads and with every name replaced. `plan -f miss.yaml --complete` gives the same wrong answer again, so
+attached to an issue it can become a test. Read it before you share it.
+
+A Service that was dark for a moment and is back is not something a later reading can show, and the answer says so. If
+someone else changed the cluster in between, that counts as a miss: `prove` cannot tell whose change it was.
+
 ### What happens when the guardrail itself goes down?
 
 Kyverno, Gatekeeper, RHACS and most operators check changes through an admission webhook. When the program behind one is

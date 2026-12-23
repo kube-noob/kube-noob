@@ -518,6 +518,12 @@ class _Model:
         self.dark: dict[Key, bool] = {}  # Services left with nothing: for good, or until pods are replaced
         self.started: list[Obj] = []  # pods like the new ones a scale-up or a rolling restart needs
         self.rolling: list[tuple[list[Obj], int]] = []  # a workload's pods, how many ready ones are down at once
+        # What `kube-noob prove` looks at afterwards (kube_noob.proof, G616):
+        self.effects: list[tuple[str, str, Obj, Any]] = []  # what shows it ran: how, resource, object, wanted value
+        self.turned: list[Obj] = []  # pods a rolling restart replaces one after another
+        self.touched: set[str] = set()  # the namespaces it reads the Services of
+        self.lost: list[Obj] = []  # volumes that are deleted
+        self.kept: list[Obj] = []  # volumes released and kept
 
     # reading
 
@@ -621,6 +627,9 @@ class _Model:
         above = _controller(o)
         if above is not None:
             self.miss(f"{who} is owned by {above.get('kind')} {above.get('name')}, which sets its count back")
+        if want != have:
+            self.effects.append(("replicas", next(p for p, k, _ in _KINDS.values() if k == kind), o, want))
+        self.touched.add(_ns(o))
         pods = [p for p in self.pods_of(kind, o) if _active(p)]
         if want >= have:
             if want > have:
@@ -655,6 +664,8 @@ class _Model:
     def _delete_one(self, kind: str, o: Obj) -> None:
         who = f"{kind} {_ns(o)}/{_name(o)}"
         self.managed(o, who)
+        self.effects.append(("absent", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
+        self.touched.add(_ns(o))
         above = _controller(o)
         if kind == "Pod":
             if not _active(o):
@@ -712,6 +723,8 @@ class _Model:
             self.out.blocks.append(f"the API server refuses to delete namespace {name}")
             return
         self.out.deletes.append(f"namespace {name} and everything in it")
+        self.effects.append(("absent", "namespaces", ns, None))
+        self.touched.add(name)
         self.managed(ns, f"namespace {name}")
         workloads = 0
         for plural in _IN_NAMESPACE:
@@ -758,6 +771,9 @@ class _Model:
             self.out.notes.append(f"{who} has partition {held}: pods below that ordinal keep running as they are")
             if not pods:
                 return
+        self.effects.append(("restarted", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
+        self.touched.add(_ns(o))
+        self.turned += pods
         n = len(pods)
         down: int | None
         if named == "Recreate":
@@ -824,6 +840,8 @@ class _Model:
         elif bare:
             self.stop(bare)
             self.out.ends.append(f"{_names(bare)} have no controller, so nothing recreates them")
+        self.effects.append(("cordoned", "nodes", {"metadata": {"name": node}}, None))
+        self.touched |= {_ns(p) for p in evicted}
         self.replace([p for p in evicted if _controller(p) is not None])
         if not _on(self.args, "--disable-eviction"):
             self._budgets_block(evicted)
@@ -955,6 +973,8 @@ class _Model:
                 continue
             size = _sub(volume, "spec", "capacity", "storage") or "unknown size"
             policy = _sub(volume, "spec", "persistentVolumeReclaimPolicy")
+            if policy in {"Delete", "Retain"}:
+                (self.lost if policy == "Delete" else self.kept).append(volume)
             if policy == "Delete":
                 self.out.destroys.append(f"the volume of claim {ns}/{name} ({size}): its reclaim policy is Delete")
             elif policy == "Retain":
@@ -1206,9 +1226,17 @@ def _shown(command: str) -> str:
     return " ; ".join(_redact(c) for c in line.commands)[:400]
 
 
-def plan(command: str, open_world: Callable[[str | None], tuple[World, str | None, str | None]]) -> dict[str, Any]:
+OpenWorld = Callable[[str | None], tuple[World, str | None, str | None]]
+
+
+def plan(command: str, open_world: OpenWorld) -> dict[str, Any]:
     """The answer for one command line. ``open_world`` takes the context the command names (None for the current
     one) and returns the objects, the context they came from and its default namespace."""
+    return study(command, open_world)[0]
+
+
+def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model | None]:
+    """``plan`` with the model behind the answer, or None when the command could not be modelled at all."""
     from kube_noob.sanitize import visible
 
     out = Impact()
@@ -1216,6 +1244,7 @@ def plan(command: str, open_world: Callable[[str | None], tuple[World, str | Non
     namespace: str | None = None
     source = "nothing was read"
     unread: dict[str, str] = {}
+    model: _Model | None = None
     try:
         cmd = read_command(command)
         world, context, default = open_world(cmd.context)
@@ -1231,13 +1260,14 @@ def plan(command: str, open_world: Callable[[str | None], tuple[World, str | Non
         model.follow()
     except _NotRead as exc:
         out.missing.insert(0, f"this command is not planned: {exc}")
+        model = None
     harm = bool(out.ends or out.breaks or out.interrupts or out.destroys or out.blocks)
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
 
     def clean(values: list[str]) -> list[str]:
         return [visible(v) for v in dict.fromkeys(values)]
 
-    return {
+    result = {
         "verdict": verdict,
         "command": _shown(command),
         "source": source,
@@ -1262,6 +1292,7 @@ def plan(command: str, open_world: Callable[[str | None], tuple[World, str | Non
         "notRead": [{"what": visible(k), "why": visible(v)} for k, v in sorted(unread.items())],
         "limits": LIMITS,
     }
+    return result, model
 
 
 LIMITS = [

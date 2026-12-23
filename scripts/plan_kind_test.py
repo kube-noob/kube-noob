@@ -6,6 +6,9 @@ same command with kubectl and then reads which pods are gone, which Services ans
 exists. The prediction and the outcome are written side by side to a JSON file, so every run on every Kubernetes
 version adds rows to one record of what commands really do. A wrong prediction fails the run; none is dropped.
 
+Each prediction is also made as a promise and held to the cluster by `kube-noob prove` (G616), which must agree with the
+count made here. One more run does harm the promise did not name, and `prove` must call that a miss.
+
 Usage: python scripts/plan_kind_test.py --out consequences.json   (needs kubectl on a disposable cluster)
 """
 
@@ -16,6 +19,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -166,11 +170,21 @@ def settle(ns: str, done: Any, seconds: int = 180) -> dict[str, Any]:
 
 def predict(command: str) -> tuple[int, dict[str, Any]]:
     p = subprocess.run(
-        [KUBE_NOOB, "--cluster-enabled", "--format", "json", "plan", command],
+        [KUBE_NOOB, "--cluster-enabled", "--format", "json", "plan", "--promise", command],
         capture_output=True, text=True, timeout=120, check=False,
     )  # fmt: skip
     if p.returncode not in {0, 1, 5}:
         raise RuntimeError(f"kube-noob plan exited {p.returncode}: {p.stderr.strip()}")
+    return p.returncode, json.loads(p.stdout)
+
+
+def prove(promise: str, seconds: int) -> tuple[int, dict[str, Any]]:
+    p = subprocess.run(
+        [KUBE_NOOB, "--cluster-enabled", "--format", "json", "prove", promise, "--wait", str(seconds)],
+        capture_output=True, text=True, timeout=seconds + 120, check=False,
+    )  # fmt: skip
+    if p.returncode not in {0, 1, 5}:
+        raise RuntimeError(f"kube-noob prove exited {p.returncode}: {p.stderr.strip()}")
     return p.returncode, json.loads(p.stdout)
 
 
@@ -233,12 +247,53 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
         problems.append(f"dark at some moment: {sorted(seen_dark)}; predicted: {sorted({*dark, *gaps})}")
     if len(after["volumes"]) != VOLUMES - lost:
         problems.append(f"{len(after['volumes'])} volumes are left and {VOLUMES - lost} were predicted")
+    if not predicted["promise"]:
+        problems.append("no promise was made")
+    else:
+        code, proved = prove(predicted["promise"], 90)
+        if (code, proved["outcome"]) != (0, "held"):
+            problems.append(f"prove says {proved['outcome']} (exit {code}): {proved['why']}")
     if verdict != "deny" or name != "delete-namespace":
         kubectl("delete", "ns", ns, "--wait=false", check=False)
     return {
         "case": name, "command": command, "before": before, "after": after, "correct": not problems,
         "problems": problems, "predicted": {k: predicted[k] for k in ("verdict", "stops", "breaks", "destroys")},
     }  # fmt: skip
+
+
+def run_miss() -> list[str]:
+    """Harm that was not promised, and a command that did not run yet: what `prove` must not call held."""
+    ns = "plan-prove-miss"
+    subprocess.run([KUBECTL, "apply", "-f", "-"], input=APP.format(ns=ns, image=IMAGE), text=True, check=True)
+    before = settle(ns, lambda s: len(s["pods"]) == s["ready"] == PODS and s["answering"] == SERVICES)
+    if before["answering"] != SERVICES:
+        return [f"the application never became ready: {before}"]
+    _, promised = predict(f"kubectl -n {ns} scale deploy/web --replicas=1")
+    problems = []
+    code, early = prove(promised["promise"], 3)
+    if (code, early["outcome"]) != (5, "not-settled"):
+        problems.append(f"before the command ran, prove says {early['outcome']} (exit {code})")
+    kubectl("-n", ns, "scale", "deploy/web", "--replicas=1")
+    kubectl("-n", ns, "scale", "deploy/one", "--replicas=0")
+    settle(ns, lambda s: "one" not in s["answering"])
+    code, late = prove(promised["promise"], 20)
+    if (code, late["outcome"]) != (1, "wrong") or len(late["why"]) != 1 or f"Service {ns}/one " not in late["why"][0]:
+        problems.append(f"after harm it had not promised, prove says {late['outcome']} (exit {code}): {late['why']}")
+    with tempfile.TemporaryDirectory() as tmp:
+        case = Path(tmp) / "case.yaml"
+        subprocess.run([KUBE_NOOB, "prove", promised["promise"], "--case", str(case)], check=True, timeout=60)
+        text = case.read_text(encoding="utf-8")
+        if ns in text or "agnhost" in text:
+            problems.append("the case holds a name of the cluster it came from")
+        line = text.split("--complete '", 1)[1].split("'", 1)[0]
+        again = subprocess.run(
+            [KUBE_NOOB, "--format", "json", "plan", "-f", str(case), "--complete", line],
+            capture_output=True, text=True, timeout=60, check=False,
+        )  # fmt: skip
+        if json.loads(again.stdout)["verdict"] != promised["verdict"]:
+            problems.append(f"the case gives another answer than the promise: {again.stdout[:400]}")
+    kubectl("delete", "ns", ns, "--wait=false", check=False)
+    return problems
 
 
 def main() -> int:
@@ -259,10 +314,19 @@ def main() -> int:
         print(f"{'ok  ' if row['correct'] else 'FAIL'} {name}: {'; '.join(row['problems']) or 'as predicted'}")
         for p in row["problems"]:
             print(f"::error title=plan {name} on {version}::{p}")
+    missed: list[str] = []
+    if not a.only:
+        try:
+            missed = run_miss()
+        except (RuntimeError, subprocess.SubprocessError, ValueError, LookupError) as exc:
+            missed = [f"it did not run: {exc}"]
+        print(f"prove on harm that was not promised: {'; '.join(missed) or 'a miss, as it should be'}")
+        for p in missed:
+            print(f"::error title=prove on {version}::{p}")
     right = sum(r["correct"] for r in rows)
     a.out.write_text(json.dumps({"kubernetes": version, "cases": len(rows), "correct": right, "rows": rows}, indent=2))
     print(f"::notice title=plan accuracy on {version}::{right} of {len(rows)} predictions matched the cluster")
-    return 0 if rows and right == len(rows) else 1
+    return 0 if rows and right == len(rows) and not missed else 1
 
 
 if __name__ == "__main__":

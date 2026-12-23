@@ -301,6 +301,22 @@ def _run_outage(b: RecordingBackend, _: Path) -> Any:
     return webhooks.outage(impact.LiveWorld(b))
 
 
+def _run_prove(b: RecordingBackend, _: Path) -> Any:
+    from kube_noob import impact, proof
+
+    b.fixture.objects.append(_obj("namespaces", "kube-system", None))
+    out: list[Any] = []
+    for line in (f"kubectl -n {NS} scale deploy web --replicas=0", f"kubectl delete ns {NS}", "kubectl drain n1"):
+        result, model = impact.study(line, lambda _: (impact.LiveWorld(b), "here", NS))
+        try:
+            doc = proof.promise(result, model)
+        except proof.ProofError as exc:  # the fixture has no node to drain; that nodes are read is recorded
+            out.append(str(exc))
+        else:
+            out.append(proof.settle(doc, lambda: impact.LiveWorld(b), 0))
+    return out
+
+
 def _run_check_namespace(b: RecordingBackend, data_dir: Path) -> Any:
     from kube_noob.watch import Watcher
 
@@ -374,6 +390,11 @@ RUNNERS: list[tuple[str, str, Any]] = [
         "`policy outage`",
         "the admission webhooks, the namespaces' labels, and the Service and pods behind each webhook",
         _run_outage,
+    ),
+    (
+        "`plan --promise`, `prove`",
+        "what `plan` reads, the uid of kube-system, and the Endpoints of the namespaces the command touches",
+        _run_prove,
     ),
     (
         "`watch`, `incidents` / `cluster_check_namespace`",
