@@ -159,6 +159,149 @@ def test_a_change_that_is_not_over_is_not_a_miss() -> None:
     assert settle(doc, world, 0)["outcome"] == "not-settled"
 
 
+def _leaving(world: Live, *names: str) -> None:
+    for n in names:
+        world.one("Pod", n)["metadata"]["deletionTimestamp"] = "2026-12-23T00:00:00Z"
+        world.one("Pod", n)["status"]["conditions"][0]["status"] = "False"
+
+
+def test_a_real_miss_is_settled_even_when_a_pod_never_gets_ready() -> None:
+    """The second review: a pod that was not ready and never restarted put a miss off for ever."""
+    world = Live()
+    doc = promise(world, TO_ZERO)
+    scaled(world)
+    for n in ("db-0", "db-1"):
+        world.one("Pod", n)["status"]["conditions"][0]["status"] = "False"
+    soon = settle(doc, world, 120)
+    assert soon["outcome"] == "not-settled" and soon["recorded"], "it is put off, and that is written down"
+    assert settle(doc, world, 2000)["outcome"] == "wrong"
+
+
+def test_an_unrelated_pod_puts_nothing_off() -> None:
+    world = Live()
+    doc = promise(world, TO_ZERO)
+    scaled(world)
+    world.drop("Pod", "db-0", "db-1")
+    world.objects.append(_pod("pulling", None, {"app": "other"}, ready=False))
+
+    def cron(n: int) -> Step:
+        return lambda w: w.objects.append(_pod(f"cron-{n}", None, {"app": "cron"}))
+
+    world.steps = [cron(n) for n in range(80)]
+    assert settle(doc, world, 120)["outcome"] == "wrong"
+
+
+def test_what_is_slow_and_ends_well_is_no_miss() -> None:
+    line = "kubectl scale sts db --replicas=1"
+    world = Live()
+    doc = promise(world, line)
+    world.one("StatefulSet", "db")["spec"]["replicas"] = 1
+    _leaving(world, "db-1")
+    world.steps = [lambda w: None] * 45 + [lambda w: w.drop("Pod", "db-1")]
+    assert settle(doc, world, 200)["outcome"] == "held"
+
+    world = Live()
+    doc = promise(world, "kubectl rollout restart deploy/web")
+    _restarted(world)
+    web = world.one("Deployment", "web")
+    web["status"] = {"replicas": 4, "updatedReplicas": 1}
+    _renew(world, "web-1-a")
+    world.steps = [lambda w: None] * 45 + [lambda w: _renew(w, "web-1-b", "web-1-c")]
+    assert settle(doc, world, 200)["outcome"] == "held", "minReadySeconds makes a rollout pause"
+    web["status"]["conditions"] = [{"type": "Progressing", "status": "False"}]
+    assert not proof._rolling(web), "its controller gave up"
+
+
+@pytest.mark.parametrize(
+    ("status", "rolling"),
+    [
+        ({"replicas": 3, "updatedReplicas": 3}, False),
+        ({"replicas": 3, "updatedReplicas": 2}, True),
+        ({"replicas": 3, "updatedReplicas": 3, "observedGeneration": 1}, True),
+        ({"updateRevision": "a", "currentRevision": "b"}, True),
+        ({"updateRevision": "a", "currentRevision": "a"}, False),
+        ({"desiredNumberScheduled": 3, "updatedNumberScheduled": 1}, True),
+        ({"desiredNumberScheduled": 3, "updatedNumberScheduled": 3}, False),
+        ({}, False),
+        ("x", False),
+    ],
+)
+def test_whether_a_rollout_is_over(status: Any, rolling: bool) -> None:
+    o = {"kind": "Deployment", "metadata": {"generation": 2}, "spec": {"replicas": 3}, "status": status}
+    assert proof._rolling(o) is rolling
+
+
+def test_a_pod_that_nothing_put_back_is_a_miss() -> None:
+    for line, gone in (("kubectl delete pod web-1-a", "web-1-a"), ("kubectl rollout restart deploy/web", "web-1-b")):
+        world = Live()
+        doc = promise(world, line)
+        _restarted(world)
+        _renew(world, *WEB)
+        world.drop("Pod", gone)
+        out = settle(doc, world)
+        assert out["why"] == ["Deployment shop/web was to have 3 ready pods again and has 2"], line
+
+
+def test_a_bare_pod_made_again_is_another_change() -> None:
+    world = Live()
+    doc = promise(world, "kubectl delete pod debug")
+    _renew(world, "debug")
+    assert "made again since" in settle(doc, world)["why"][0]
+
+
+def test_a_statefulset_that_stops_its_pods_one_by_one_is_waited_for() -> None:
+    world = Live()
+    db = world.one("StatefulSet", "db")
+    db["spec"]["replicas"] = 3
+    world.objects.append(_pod("db-2", db, {"app": "db"}))
+    doc = promise(world, "kubectl scale sts db --replicas=1")
+    db["spec"]["replicas"] = 1
+    _leaving(world, "db-2")
+    world.steps = [lambda w: None] * 45 + [lambda w: w.drop("Pod", "db-2", "db-1")]
+    assert settle(doc, world, 200)["outcome"] == "held"
+
+
+def test_only_ready_pods_are_asked_back_and_a_job_owes_none() -> None:
+    world = Live()
+    world.one("Pod", "web-1-b")["status"]["conditions"][0]["status"] = "False"
+    doc = promise(world, "kubectl rollout restart deploy/web")
+    assert [b["want"] for b in doc["claims"]["back"]] == [2]
+    job = _o("Job", "once", api="batch/v1", spec={})
+    world.objects += [job, _pod("once-x", job, {"app": "once"})]
+    assert not promise(world, "kubectl delete pod once-x")["claims"]["back"]
+
+
+def test_good_looks_with_a_bad_one_between_them_do_not_add_up() -> None:
+    world = Live()
+    doc = promise(world, TO_ZERO)
+    scaled(world)
+    kept = [world.one("Pod", n) for n in ("db-0", "db-1")]
+
+    def away(w: Live) -> None:
+        w.drop("Pod", "db-0", "db-1")
+
+    world.steps = [away, *[lambda w: None] * 4, lambda w: w.objects.extend(kept), away]
+    assert settle(doc, world, 300)["outcome"] == "wrong"
+
+
+def test_a_linked_directory_keeps_the_mode_of_what_it_points_at(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o755)
+    elsewhere.chmod(0o755)
+    (tmp_path / "promises").symlink_to(elsewhere)
+    proof.Book(tmp_path).keep(None)
+    assert elsewhere.stat().st_mode & 0o777 == 0o755
+
+
+def test_scaling_up_claims_no_number() -> None:
+    assert not promise(Live(), "kubectl scale deploy/web --replicas=5")["claims"]["sized"]
+
+
+def test_a_deny_that_rests_on_a_broken_budget_is_not_scored() -> None:
+    doc = promise(Live(), "kubectl scale sts db --replicas=1")
+    assert doc["verdict"] == "deny" and doc["claims"]["stops"] and not doc["scored"]
+
+
 def test_plan_that_foresaw_a_refused_replacement_is_not_scored_for_it() -> None:
     """It was scored the wrong way round: held when the replacement came up, a miss when plan was right."""
     hook = _o(
@@ -188,7 +331,7 @@ def test_a_command_that_did_not_run_is_not_scored() -> None:
     world = Live()
     out = settle(promise(world, TO_ZERO), world)
     assert (out["outcome"], proof.exit_code(out)) == ("not-settled", 5)
-    assert "does not ask for 0 pods" in out["why"][0]
+    assert "does not ask for 0 pods" in out["why"][0] and not out["recorded"]
 
 
 def test_another_cluster_settles_nothing() -> None:
@@ -274,7 +417,8 @@ def test_volumes_that_go_and_stay() -> None:
     deleted(world)
     assert settle(doc, world)["outcome"] == "held"
     world.objects.append(gone)
-    assert settle(doc, world)["why"] == ["volume pv-0 was to be deleted and is there"]
+    assert settle(doc, world)["outcome"] == "not-settled", "a driver may take its time"
+    assert settle(doc, world, 2000)["why"] == ["volume pv-0 was to be deleted and is there"]
     world.drop("PersistentVolume", "pv-0")
     world.drop("PersistentVolume", "pv-1")
     assert settle(doc, world)["why"] == ["volume pv-1 was to be kept and is gone"]
@@ -314,7 +458,8 @@ def test_a_promise_lapses() -> None:
     doc = promise(world, TO_ZERO)
     scaled(world)
     for made in ("2020-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"):
-        assert "other reasons" in settle({**doc, "made": made}, world)["why"][0]
+        out = settle({**doc, "made": made}, world)
+        assert "other reasons" in out["why"][0] and out["recorded"]
 
 
 def test_a_drain_is_told_by_its_node() -> None:
@@ -367,17 +512,18 @@ def _entry(book: proof.Book, name: str, outcome: str = "held", scored: bool = Tr
     book.keep(doc)
     out = {"promise": doc["id"], "command": name, "verdict": "deny", "outcome": outcome, "held": {}, "why": ["w"]}
     out["scored"] = scored
-    return book.settle(doc, out)
+    return book.add(doc, out)
 
 
 def test_the_score_counts_misses_and_not_what_plan_had_not_determined(tmp_path: Path) -> None:
     book = proof.Book(tmp_path)
     for name, outcome, scored in (("a", "held", True), ("b", "wrong", False), ("c", "held", False)):
         _entry(book, name, outcome, scored)
-    book.keep(promise(Live(), TO_ZERO))
-    entries, broken = book.entries()
-    score = proof.track(entries, broken, book.open_ones(entries))
-    assert score["neverSettled"] == 1 and "never settled: 1" in proof.track_text(score)
+    doc = promise(Live(), TO_ZERO)
+    book.keep(doc)
+    (book.dir / f"{doc['id']}.json").unlink()
+    score = proof.track(*book.entries())
+    assert score["neverRunOrLooked"] == 1 and "did not run, or that nobody looked at: 1" in proof.track_text(score)
     assert (score["held"], score["scored"], score["broken"]) == (1, 2, None)
     assert score["clusters"][0]["notScored"] == 1
     assert [m["command"] for m in score["misses"]] == ["b"]
@@ -404,23 +550,23 @@ def test_a_record_that_was_edited_says_so(tmp_path: Path, edit: str) -> None:
     path = book.dir / proof.RECORD
     lines = path.read_text().splitlines()
     if edit == "drop":
-        lines.pop(1)
+        lines.pop(3)
     elif edit == "tail":
         lines.pop()
     elif edit == "all":
         lines = []
     elif edit == "types":
-        body = {k: v for k, v in json.loads(lines[2]).items() if k not in {"digest", "cluster"}}
-        lines[2] = json.dumps({**body, "digest": proof.digest_of(body)})
+        body = {k: v for k, v in json.loads(lines[5]).items() if k not in {"digest", "cluster"}}
+        lines[5] = json.dumps({**body, "digest": proof.digest_of(body)})
     elif edit == "change":
-        lines[1] = lines[1].replace('"wrong"', '"held"')
+        lines[3] = lines[3].replace('"wrong"', '"held"')
     elif edit == "cut":
-        lines[2] = lines[2][:40]
+        lines[5] = lines[5][:40]
     else:
         lines[0], lines[1] = lines[1], lines[0]
     path.write_text("".join(f"{x}\n" for x in lines))
     entries, broken = book.entries()
-    assert broken and len(entries) < 3
+    assert broken and len(entries) < 6
     with pytest.raises(proof.ProofError, match="Nothing was added"):
         _entry(book, "d")
 
@@ -429,13 +575,14 @@ def test_a_run_that_was_stopped_between_two_writes_breaks_nothing(tmp_path: Path
     book = proof.Book(tmp_path)
     _entry(book, "a")
     head = (book.dir / proof.HEAD).read_text()
-    _entry(book, "b")
+    doc = promise(Live(), TO_ZERO)
+    book.keep(doc)
     (book.dir / proof.HEAD).write_text(head)
     assert book.entries()[1] is None
     _entry(book, "c")
-    assert len(book.entries()[0]) == 3 and book.entries()[1] is None
+    assert len(book.entries()[0]) == 5 and book.entries()[1] is None
     (book.dir / proof.HEAD).write_text(head)
-    assert book.entries()[1], "two entries more than it knows is not one run that was stopped"
+    assert book.entries()[1], "more entries than one that was stopped"
     empty = proof.Book(tmp_path / "x")
     empty.keep(None)
     (empty.dir / proof.RECORD).write_text("")
@@ -445,13 +592,22 @@ def test_a_run_that_was_stopped_between_two_writes_breaks_nothing(tmp_path: Path
 def test_a_promise_counts_once_and_one_that_held_is_forgotten(tmp_path: Path) -> None:
     book = proof.Book(tmp_path)
     first = _entry(book, "a")
-    assert book.open_ones([]) == 0
-    assert _entry(book, "b", "wrong")["after"] == first["digest"]
-    assert book.open_ones([]) == 1
-    doc = book.load(book.entries()[0][1]["promise"])
-    again = {"promise": doc["id"], "command": "b", "verdict": "deny", "outcome": "held", "held": {}, "why": []}
-    again["scored"] = True
-    assert book.settle(doc, again)["outcome"] == "wrong" and len(book.entries()[0]) == 2
+    assert not (book.dir / f"{first['promise']}.json").exists()
+    miss = _entry(book, "b", "wrong")
+    doc = book.load(miss["promise"])
+    again = {**{k: miss[k] for k in ("promise", "command", "verdict", "scored", "why")}, "outcome": "held", "held": {}}
+    assert book.add(doc, again)["outcome"] == "wrong" and len(book.entries()[0]) == 4
+
+
+def test_a_look_that_settled_nothing_stays_in_sight(tmp_path: Path) -> None:
+    book = proof.Book(tmp_path)
+    miss = _entry(book, "b", "not-settled")
+    score = proof.track(*book.entries())
+    assert score["scored"] == 0 and score["notSettled"][0]["looksThatSettledNothing"] == 1
+    assert "NOT SETTLED" in proof.track_text(score)
+    book.add(book.load(miss["promise"]), {**miss, "outcome": "held"})
+    score = proof.track(*book.entries())
+    assert (score["held"], score["notSettled"]) == (1, [])
 
 
 def test_a_promise_that_was_edited_proves_nothing(tmp_path: Path) -> None:
@@ -464,6 +620,12 @@ def test_a_promise_that_was_edited_proves_nothing(tmp_path: Path) -> None:
     path.write_text(path.read_text().replace('"db"', '"xx"', 1))
     with pytest.raises(proof.ProofError, match="changed after it was made"):
         book.load(doc["id"])
+    for made in ("2026-12-23", 7):
+        body = {**{k: v for k, v in doc.items() if k != "id"}, "made": made}
+        ident = proof.digest_of(body)[:12]
+        (book.dir / f"{ident}.json").write_text(json.dumps({"id": ident, **body}))
+        with pytest.raises(proof.ProofError, match="when it was made"):
+            book.load(ident)
 
 
 # -- a miss as a case -----------------------------------------------------------------------------------------------
@@ -587,6 +749,13 @@ def test_plan_prove_and_the_record(
 def test_no_promise_is_said_and_the_answer_stands(live: Live, capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _run(capsys, "--cluster-enabled", "plan", "--promise", "kubectl delete ns kube-system")
     assert code == 1 and out["promise"] is None and "no promise is kept" in err
+
+
+def test_a_broken_record_takes_no_new_promise(live: Live, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "data" / "promises").mkdir(parents=True)
+    (tmp_path / "data" / "promises" / proof.RECORD).write_text("{}\n")
+    code, out, err = _run(capsys, "--cluster-enabled", "plan", "--promise", TO_ZERO)
+    assert code == 1 and out["promise"] is None and "Nothing was added" in err
 
 
 def test_a_bare_prove_never_settles_an_older_promise(live: Live, capsys: pytest.CaptureFixture[str]) -> None:

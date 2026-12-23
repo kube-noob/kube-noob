@@ -304,7 +304,11 @@ def _run_outage(b: RecordingBackend, _: Path) -> Any:
 def _run_prove(b: RecordingBackend, _: Path) -> Any:
     from kube_noob import impact, proof
 
-    b.fixture.objects.append(_obj("namespaces", "kube-system", None))
+    b.fixture.objects += [
+        _obj("namespaces", "kube-system", None),
+        _obj("persistentvolumeclaims", "data", NS, spec={"volumeName": "pv-data"}),
+        _obj("persistentvolumes", "pv-data", None, spec={"persistentVolumeReclaimPolicy": "Delete"}),
+    ]
     out: list[Any] = []
     for line in (f"kubectl -n {NS} scale deploy web --replicas=0", f"kubectl delete ns {NS}", "kubectl drain n1"):
         result, model = impact.study(line, lambda _: (impact.LiveWorld(b), "here", NS))
@@ -428,7 +432,6 @@ RUNNERS: list[tuple[str, str, Any]] = [
 CLUSTER_GET_ONLY: frozenset[Grant] = frozenset(
     {
         ("", "limitranges"),
-        ("", "persistentvolumes"),
         ("", "resourcequotas"),
         ("config.openshift.io", "apiservers"),
         ("config.openshift.io", "clusteroperators"),

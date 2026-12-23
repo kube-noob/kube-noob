@@ -634,7 +634,8 @@ class _Model:
         if want != have:
             plural = next(p for p, k, _ in _KINDS.values() if k == kind)
             self.effects.append(("replicas", plural, o, want))
-            self.sized.append((plural, kind, o, want))
+            if want < have:  # whether the cluster has room for more is not judged, so it is not claimed
+                self.sized.append((plural, kind, o, want))
         self.touched.add(_ns(o))
         pods = [p for p in self.pods_of(kind, o) if _active(p)]
         if want >= have:

@@ -6517,11 +6517,13 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.promise:
         from kube_noob import proof
 
+        book = proof.Book(s.data_dir)
+        book.keep(None)
         try:
             made = proof.promise(result, model)
+            book.keep(made)
         except proof.ProofError as exc:
-            why = str(exc)
-        proof.Book(s.data_dir).keep(made)
+            made, why = None, str(exc)
     if a.format == "text":
         _tprint(impact.text(result))
         if made is not None:
@@ -6541,8 +6543,7 @@ def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.record:
         if a.promise or a.case:
             raise ConfigError("--record shows the whole record: pass no promise and no --case with it")
-        entries, broken = book.entries()
-        score = proof.track(entries, broken, book.open_ones(entries))
+        score = proof.track(*book.entries())
         if a.format == "text":
             _tprint(proof.track_text(score))
         else:
@@ -6563,16 +6564,16 @@ def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         _tprint(f"wrote {target}: its names were replaced; read it before you share it")
         return 0
     ident = a.promise or book.last()
-    earlier = next((e for e in book.entries()[0] if e["promise"] == ident), None)
+    earlier = book.settled(ident)
     if earlier is not None:
-        outcome = {**earlier, "made": f"settled {earlier['at']}", "notSeen": []}
+        outcome = {**earlier, "made": f"settled {earlier['at']}", "notSeen": [], "recorded": True}
     else:
         if not s.cluster.enabled:
             raise ConfigError("prove reads the cluster again (read-only): pass --cluster-enabled")
         doc = book.load(ident)
         outcome = proof.settle(doc, lambda: _live_world(s, doc["context"])[0], a.wait)
-        if outcome["outcome"] != "not-settled":
-            outcome = {**outcome, **{k: v for k, v in book.settle(doc, outcome).items() if k in outcome}}
+        if outcome["recorded"]:
+            outcome = {**outcome, **{k: v for k, v in book.add(doc, outcome).items() if k in outcome}}
     if a.format == "text":
         _tprint(proof.text(outcome))
     else:
