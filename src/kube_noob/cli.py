@@ -1557,37 +1557,69 @@ def _verify_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
 def _hook_install(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import hook
 
-    scope = a.scope or "project"
-    path = hook.settings_path(scope, Path.cwd(), Path.home())
-    options = hook.Options(
-        platform=a.platform, version=a.pversion, fail_on=a.fail_on, executable=hook.current_executable()
-    )
+    named = [n for n, on in (("claude-code", a.claude_code), ("codex", a.codex)) if on]
     try:
-        flags = options.args()
+        agents = named or hook.installed_agents(Path.home(), os.environ)
     except hook.InstallError as exc:
         raise ConfigError(str(exc)) from exc
-    if not a.write:
-        out = {
-            "file": str(path),
-            "merge": hook.settings_snippet(options),
-            "write": f"kube-noob hook install --claude-code --{scope}{flags} --write",
-        }
+    if not agents:
+        raise ConfigError("no Claude Code or Codex folder in your home folder: name one with --claude-code or --codex")
+    scope = a.scope or ("project" if named else "user")
+    results: list[dict[str, Any]] = []
+    failed: list[str] = []
+    for agent in agents:
+        try:
+            results.append(_hook_install_one(a, agent, scope))
+        except hook.InstallError as exc:
+            failed.append(f"{hook.AGENTS[agent]}: {exc}" if len(agents) > 1 else str(exc))
+    for r in results:
         if a.format == "text":
-            _tprint(f"Merge this into {path} (keep any hooks already there), or let kube-noob merge it:")
-            _tprint(f"  {out['write']}")
-            sys.stdout.flush()
-            _emit(out["merge"], "json")  # a document: past the text boundary, so it pastes into settings as it is
-            _tprint("Needs Claude Code v2.1.295 or later for onFailure; the hook itself blocks with exit 2 on error.")
-        else:
-            _emit(out, fmt)
-        return 0
-    try:
-        changed = hook.write_settings(path, options)
-    except hook.InstallError as exc:
-        raise ConfigError(str(exc)) from exc
-    msg = f"added the kube-noob PreToolUse hook to {path}" if changed else f"{path} already has the hook; unchanged"
-    _tprint(msg) if a.format == "text" else _emit({"file": str(path), "changed": changed}, fmt)
+            _hook_install_text(r)
+    if a.format != "text" and results:
+        docs = [{k: v for k, v in r.items() if len(agents) > 1 or k != "agent"} for r in results]
+        _emit(docs[0] if len(agents) == 1 else {"agents": docs}, fmt)
+    if failed:
+        # One agent's broken file does not stop the other's install, and is never read as done.
+        raise ConfigError("not installed for " + "; ".join(failed) if len(agents) > 1 else failed[0])
     return 0
+
+
+def _hook_install_one(a: argparse.Namespace, agent: str, scope: str) -> dict[str, Any]:
+    from kube_noob import hook
+
+    path = hook.settings_path(scope, Path.cwd(), Path.home(), agent, os.environ)
+    options = hook.Options(
+        platform=a.platform,
+        version=a.pversion,
+        fail_on=a.fail_on,
+        executable=hook.current_executable(),
+        agent=agent,
+    )
+    flags = options.args()
+    if a.write:
+        return {"agent": agent, "file": str(path), "changed": hook.write_settings(path, options)}
+    return {
+        "agent": agent,
+        "file": str(path),
+        "merge": hook.settings_snippet(options),
+        "write": f"kube-noob hook install --{agent} --{scope}{flags} --write",
+    }
+
+
+def _hook_install_text(r: dict[str, Any]) -> None:
+    codex = r["agent"] == "codex"
+    if "changed" in r:
+        done = f"added the kube-noob PreToolUse hook to {r['file']}"
+        _tprint(done if r["changed"] else f"{r['file']} already has the hook; unchanged")
+    else:
+        _tprint(f"Merge this into {r['file']} (keep any hooks already there), or let kube-noob merge it:")
+        _tprint(f"  {r['write']}")
+        sys.stdout.flush()
+        _emit(r["merge"], "json")  # a document: past the text boundary, so it pastes into settings as it is
+    if codex:
+        _tprint("Codex skips a new hook until you trust it: run /hooks in Codex. Until then nothing is checked.")
+    elif "merge" in r:
+        _tprint("Needs Claude Code v2.1.295 or later for onFailure; the hook itself blocks with exit 2 on error.")
 
 
 def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
@@ -2494,26 +2526,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Make a coding agent pass `kube-noob verify` before a command that changes a cluster",
         description="`hook claude-code` is a Claude Code PreToolUse hook: it reads the hook JSON on stdin, passes "
         "commands that start no cluster change, and blocks (exit 2) a kubectl, oc or helm change that verify does "
-        "not allow -- including not-determined, and its own errors. `hook install --claude-code` prints the "
-        "settings to add; with --write it merges them into the settings file. A client-side hook can be bypassed "
+        "not allow, its own errors included; what verify cannot decide it asks you about. `hook codex` is the same for "
+        "OpenAI Codex, which cannot ask, so there it blocks. `hook install` prints the "
+        "settings to add for the agents it finds; with --write it merges them in. A client-side hook can be bypassed "
         "by an agent with shell access; the admission webhook is the server-side control (SECURITY.md).",
     )
     hk_sub = hk.add_subparsers(dest="hook_cmd", required=True)
     _patch(hk_sub, common)
     hc = hk_sub.add_parser("claude-code", help="Answer one Claude Code PreToolUse call (hook JSON on stdin)")
-    hi = hk_sub.add_parser("install", help="Print (or with --write, merge) the settings that enable the hook")
-    for p_ in (hc, hi):
+    hx = hk_sub.add_parser("codex", help="Answer one Codex PreToolUse call (hook JSON on stdin)")
+    hi = hk_sub.add_parser(
+        "install",
+        help="Print (or with --write, merge) the settings that enable the hook",
+        description="With --claude-code or --codex, for that agent; with neither, for every one of the two that has a "
+        "settings folder in your home folder. Example: kube-noob hook install --write",
+    )
+    for p_ in (hc, hx, hi):
         p_.add_argument("--platform", choices=PLATFORMS, default="kubernetes")
         p_.add_argument("--version", dest="pversion", help="OpenShift (4.20) or Kubernetes (1.33) version")
         p_.add_argument("--fail-on", default="high", choices=["info", "low", "medium", "high", "critical", "never"])
-    hi.add_argument("--claude-code", action="store_true", required=True, help="the harness: Claude Code")
+    hi.add_argument("--claude-code", action="store_true", help="install for Claude Code")
+    hi.add_argument("--codex", action="store_true", help="install for OpenAI Codex, which blocks where Claude asks")
     scope = hi.add_mutually_exclusive_group()
-    scope.add_argument("--user", dest="scope", action="store_const", const="user", help="~/.claude/settings.json")
     scope.add_argument(
-        "--project", dest="scope", action="store_const", const="project", help=".claude/settings.json (default)"
+        "--user",
+        dest="scope",
+        action="store_const",
+        const="user",
+        help="your home folder (default when no agent is named)",
     )
     scope.add_argument(
-        "--local", dest="scope", action="store_const", const="local", help=".claude/settings.local.json (not committed)"
+        "--project",
+        dest="scope",
+        action="store_const",
+        const="project",
+        help="this project (default when an agent is named)",
+    )
+    scope.add_argument(
+        "--local",
+        dest="scope",
+        action="store_const",
+        const="local",
+        help="Claude Code only: .claude/settings.local.json, not committed",
     )
     hi.add_argument(
         "--write",
@@ -4305,14 +4359,15 @@ def _unexpected(exc: BaseException) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     a = parser.parse_args(argv)  # before the boundary: help and usage are kube-noob's own text, colour and all
-    if a.cmd == "hook" and getattr(a, "hook_cmd", None) == "claude-code":
-        # Before the configuration is read and outside the error handling below: the hook answers in Claude Code's
+    if a.cmd == "hook" and getattr(a, "hook_cmd", None) in {"claude-code", "codex"}:
+        # Before the configuration is read and outside the error handling below: the hook answers in the agent's
         # protocol, where 2 blocks and every other non-zero code lets the command through. A configuration error
         # mapped to 4 here would have been a pass.
         try:
             from kube_noob import hook
 
-            return hook.main(options=hook.Options(platform=a.platform, version=a.pversion, fail_on=a.fail_on))
+            options = hook.Options(platform=a.platform, version=a.pversion, fail_on=a.fail_on, agent=a.hook_cmd)
+            return hook.main(options=options)
         except BaseException:  # noqa: BLE001 - any failure here is a blocked command, never exit 1 (a pass)
             with contextlib.suppress(OSError, ValueError):
                 sys.stderr.write("kube-noob hook failed; the command is blocked.\n")

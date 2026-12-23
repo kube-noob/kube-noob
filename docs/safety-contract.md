@@ -118,7 +118,7 @@ No MCP tool. Classified with the local-state writers above: it writes this machi
 
 | Command | Writes |
 |---|---|
-| `kube-noob hook install --claude-code --write` | the Claude Code settings file named by --user, --project or --local: the PreToolUse hook merged in, existing hooks kept, written atomically, refused through a symbolic link; without --write it prints the JSON only |
+| `kube-noob hook install --write` | the hook file of Claude Code (settings.json, or settings.local.json with --local) or Codex (hooks.json), in the home folder with --user or the project with --project: the PreToolUse hook merged in, existing hooks kept, written atomically, refused through a symbolic link; without --write it prints the JSON only |
 
 ## Live cluster access (tier R)
 

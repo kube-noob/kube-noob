@@ -1895,7 +1895,22 @@ kube-noob hook install --claude-code --project --platform openshift --version 4.
 kube-noob hook install --claude-code --project --platform openshift --version 4.20 --write
 ```
 
-The first prints the settings to merge into `.claude/settings.json`; the second merges them (existing hooks kept,
+To cover every agent on your machine at once, run `kube-noob hook install --write`: it adds the hook, in your home
+folder, for each of Claude Code and Codex that has a settings folder there.
+
+OpenAI Codex reads the same hook as `kube-noob hook codex` (`hook install --codex`, in `~/.codex/hooks.json` or the
+project's `.codex/hooks.json`). Four things differ, all from its hooks page:
+
+- Codex cannot ask you. Given an "ask" it runs the command, so what verify could not decide is blocked there, with the
+  reasons, for you to run yourself.
+- Codex skips a new hook until you trust it. Run `/hooks` in Codex after installing; until then nothing is checked.
+- Codex has no setting that blocks when a hook cannot start, so if kube-noob is moved or removed the command runs.
+- Text typed into a shell session that is already open is not checked again.
+
+The tests hold the hook's answers to that page. They do not run Codex. Cursor is not supported yet: its users report
+versions where a hook's `ask`, and in one report its `deny`, did not stop the command.
+
+In the Claude Code commands above, the first prints the settings to merge into `.claude/settings.json`; the second merges them (existing hooks kept,
 atomic, never through a link). Both set `"onFailure": "block"`, so a hook that cannot start or runs out of time blocks
 rather than passes; that needs Claude Code v2.1.295 or later, and an older version lets the command through (the
 hooks reference says so; the tests hold the entry's fields, not Claude Code's reading of them). The

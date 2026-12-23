@@ -26,6 +26,17 @@ a ``helm`` from an absolute PATH entry outside that tree.
 The human's escape hatch is ``KUBE_NOOB_HOOK=off`` in the environment Claude Code itself was started with. The
 hook reads its own process environment, which a command the agent writes cannot change: ``KUBE_NOOB_HOOK=off
 kubectl apply ...`` sets the variable for kubectl, not for the hook, and the line is checked like any other.
+
+``kube-noob hook codex`` is the same check for OpenAI Codex (https://learn.chatgpt.com/docs/hooks.md, reached from
+https://developers.openai.com/codex/hooks, read 2026-12-23), whose PreToolUse takes the same input and differs in what
+it does with the answer (G610):
+
+- exit 2 blocks with the reason on stderr, as above; ``permissionDecision: "ask"`` is "parsed but not supported yet":
+  Codex reports an error and "continues the tool call". So a ``not-determined`` is blocked there, never asked;
+- there is no fail-closed setting, and an error or a timeout can let the tool run. This hook answers inside its own
+  budget, but a hook Codex cannot start does not block;
+- a new or changed hook is skipped until the user trusts it (``/hooks`` in the CLI);
+- input written to a shell session that is already open is not sent through PreToolUse again.
 """
 
 from __future__ import annotations
@@ -58,7 +69,6 @@ OFF_ENV = "KUBE_NOOB_HOOK"
 PLUGIN_OPTION_ENV = "CLAUDE_PLUGIN_OPTION_VERIFY_CLUSTER_COMMANDS"
 PLUGIN_PLATFORM_ENV = "CLAUDE_PLUGIN_OPTION_VERIFY_PLATFORM"
 PLUGIN_VERSION_ENV = "CLAUDE_PLUGIN_OPTION_VERIFY_VERSION"
-HOOK_COMMAND = "kube-noob hook claude-code"
 #: Bash and the PowerShell tool, whose `tool_input` also carries `command` (hooks reference, "The matcher
 #: `Bash|PowerShell` covers the PowerShell tool as well as Bash").
 MATCHER = "Bash|PowerShell"
@@ -67,8 +77,9 @@ MAX_REASON = 9_000
 #: The one local file this module writes, and only with `hook install --claude-code --write`. Listed in the safety
 #: contract next to the MCP tools that write this machine's own state.
 SETTINGS_WRITE = (
-    "kube-noob hook install --claude-code --write",
-    "the Claude Code settings file named by --user, --project or --local: the PreToolUse hook merged in, existing "
+    "kube-noob hook install --write",
+    "the hook file of Claude Code (settings.json, or settings.local.json with --local) or Codex (hooks.json), in the "
+    "home folder with --user or the project with --project: the PreToolUse hook merged in, existing "
     "hooks kept, written atomically, refused through a symbolic link; without --write it prints the JSON only",
 )
 
@@ -86,6 +97,8 @@ class Options:
     #: The program the settings entry runs. `hook install` writes the absolute path of the kube-noob that ran it, so
     #: a `kube-noob` earlier on the agent's PATH (a file in the repository, a virtualenv) is not the one that runs.
     executable: str = "kube-noob"
+    #: The agent that reads the answer, a key of AGENTS.
+    agent: str = "claude-code"
 
     def args(self) -> str:
         """The flags for the settings snippet; every value is from a closed set or a version pattern, so the
@@ -106,6 +119,8 @@ class Options:
         return out
 
 
+#: The agents this answers and installs into, by the name of the `hook` subcommand, and what to call them.
+AGENTS = {"claude-code": "Claude Code", "codex": "Codex"}
 _FAIL_ON = ("info", "low", "medium", "high", "critical", "never")
 
 
@@ -124,14 +139,14 @@ def current_executable() -> str:
 
 
 def _is_kube_noob_hook(command: str) -> bool:
-    """`kube-noob hook claude-code ...`, under any path to kube-noob (bare, absolute, quoted)."""
+    """`kube-noob hook claude-code ...` or `hook codex ...`, under any path to kube-noob (bare, absolute, quoted)."""
     import shlex
 
     try:
         words = shlex.split(command)
     except ValueError:
         return False
-    return len(words) >= 3 and Path(words[0]).name == "kube-noob" and words[1:3] == ["hook", "claude-code"]
+    return len(words) >= 3 and Path(words[0]).name == "kube-noob" and words[1] == "hook" and words[2] in AGENTS
 
 
 def settings_snippet(options: Options | None = None) -> dict[str, Any]:
@@ -140,7 +155,13 @@ def settings_snippet(options: Options | None = None) -> dict[str, Any]:
     o = options or Options()
     if not o.executable.isprintable() or not (o.executable == "kube-noob" or o.executable.startswith("/")):
         raise InstallError("the kube-noob path for the settings entry is not an absolute, printable path")
-    command = shlex.quote(o.executable) + HOOK_COMMAND[len("kube-noob") :] + o.args()
+    if o.agent not in AGENTS:
+        raise InstallError("unknown agent")
+    command = f"{shlex.quote(o.executable)} hook {o.agent}{o.args()}"
+    if o.agent == "codex":
+        # Codex calls every shell tool Bash, and has no field that makes a hook which cannot run block.
+        entry = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT, "statusMessage": "kube-noob verify"}
+        return {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [entry]}]}}
     return {
         "hooks": {
             "PreToolUse": [
@@ -179,13 +200,30 @@ def run(
 ) -> tuple[int, str, str]:
     """(exit code, stdout, stderr) for one hook call. Never raises: an error blocks."""
     start = time.monotonic()
+    o = options or Options()
     try:
-        return _run(raw, env, start + budget, options or Options(), budget)
+        code, out, err = _run(raw, env, start + budget, o, budget)
+        return (code, out, err) if o.agent == "claude-code" or not out else _refuse_to_guess(out)
     except Exception as exc:  # noqa: BLE001 - a crashed check is not a pass
         return _block(
             f"kube-noob hook could not check this command ({type(exc).__name__}), so it is blocked. Ask the user "
             "to review it."
         )
+
+
+#: The last line of `verify.hook_message` for a question, which only a person at a prompt can act on.
+_APPROVE = "\nApprove only if you have read the command and know what it changes."
+
+
+def _refuse_to_guess(asked: str) -> tuple[int, str, str]:
+    """An `ask` for an agent that cannot ask: Codex would run the command, so it is blocked with the same reasons."""
+    reason = str(json.loads(asked)["hookSpecificOutput"]["permissionDecisionReason"])
+    for only_for_a_prompt in (", so it asks you before it runs", _APPROVE):
+        reason = "".join(reason.split(only_for_a_prompt))
+    return _block(
+        "This command is blocked, not judged unsafe: this agent's hooks cannot ask the user. Show the user the command "
+        f"and the reasons below, and let them run it.\n{reason}"
+    )
 
 
 def _run(
@@ -199,7 +237,7 @@ def _run(
     try:
         doc = sanitize.loads_bounded(data)
     except Exception:  # noqa: BLE001
-        return _block("kube-noob hook: the hook input is not the JSON Claude Code sends; blocked.")
+        return _block("kube-noob hook: the hook input is not the JSON the agent sends; blocked.")
     if not isinstance(doc, dict):
         return _block("kube-noob hook: the hook input is not a JSON object; blocked.")
     event = doc.get("hook_event_name")
@@ -483,8 +521,23 @@ class InstallError(ValueError):
     pass
 
 
-def settings_path(scope: str, project_dir: Path, home: Path) -> Path:
-    """Where Claude Code reads settings (hooks reference, "Hook locations")."""
+def installed_agents(home: Path, env: Mapping[str, str]) -> list[str]:
+    """The agents that have a settings folder in the home folder, in AGENTS' order."""
+    return [a for a in AGENTS if settings_path("user", home, home, a, env).parent.is_dir()]
+
+
+def settings_path(
+    scope: str, project_dir: Path, home: Path, agent: str = "claude-code", env: Mapping[str, str] | None = None
+) -> Path:
+    """Where the agent reads its hooks (Claude Code: hooks reference, "Hook locations"; Codex: `$CODEX_HOME` or
+    `~/.codex`, and `.codex` in a project the user trusts)."""
+    if agent == "codex":
+        if scope == "local":
+            raise InstallError("Codex has no local settings file; use --user or --project")
+        named = (env or {}).get("CODEX_HOME", "")
+        if scope == "user" and named and not named.startswith("/"):
+            raise InstallError("CODEX_HOME is not an absolute path")
+        return (Path(named or home / ".codex") if scope == "user" else project_dir / ".codex") / "hooks.json"
     if scope == "user":
         return home / ".claude" / "settings.json"
     if scope == "local":
@@ -510,7 +563,11 @@ def merged(existing: dict[str, Any], options: Options | None = None) -> tuple[di
                 command = str(h.get("command", "")).strip() if isinstance(h, dict) else ""
                 if not _is_kube_noob_hook(command):
                     continue
-                if command == want_cmd and _covers(g.get("matcher")) and h.get("onFailure") == "block":
+                if (
+                    command == want_cmd
+                    and _covers(g.get("matcher"), wanted["matcher"])
+                    and (h.get("onFailure"), h.get("async")) == (wanted["hooks"][0].get("onFailure"), None)
+                ):
                     return out, False  # this exact hook is installed
                 # A kube-noob entry that would not do what this install promises: on another matcher (it never
                 # runs on Bash), with other flags (`--fail-on never` allows everything), without onFailure.
@@ -523,15 +580,15 @@ def merged(existing: dict[str, Any], options: Options | None = None) -> tuple[di
     return out, True
 
 
-def _covers(matcher: Any) -> bool:
-    """Whether a matcher sends both Bash and PowerShell calls to the hook (hooks reference: `*`, empty or omitted
-    match every tool; letters and `|` are an exact list)."""
+def _covers(matcher: Any, wanted: str = MATCHER) -> bool:
+    """Whether a matcher sends every tool of ``wanted`` to the hook (hooks reference: `*`, empty or omitted match
+    every tool; letters and `|` are an exact list)."""
     if matcher in (None, "", "*"):
         return True
     if not isinstance(matcher, str) or not re.fullmatch(r"[A-Za-z0-9_|, -]+", matcher):
         return False
     names = {m.strip() for m in re.split(r"[|,]", matcher)}
-    return {"Bash", "PowerShell"} <= names
+    return set(wanted.split("|")) <= names
 
 
 def write_settings(path: Path, options: Options | None = None) -> bool:
