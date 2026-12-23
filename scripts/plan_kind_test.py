@@ -341,16 +341,30 @@ def run_miss() -> list[str]:
     return problems
 
 
-def hooked(which: str, event: str, command: str, use: str) -> str:
-    """What `kube-noob hook before|after` prints for one agent call, given the JSON the agent sends."""
+def hooking(which: str, event: str, command: str, use: str) -> subprocess.Popen[str]:
+    """`kube-noob hook before|after` for one agent call, given the JSON the agent sends."""
     call = {"hook_event_name": event, "tool_name": "Bash", "session_id": "ci", "tool_use_id": use, "cwd": "/"}
-    p = subprocess.run(
-        [KUBE_NOOB, "hook", which, "--cluster-enabled"], input=json.dumps({**call, "tool_input": {"command": command}}),
-        capture_output=True, text=True, timeout=1200, check=False, env={**os.environ, "KUBE_NOOB_DEBUG": "1"},
+    p = subprocess.Popen(
+        [KUBE_NOOB, "hook", which, "--cluster-enabled"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env={**os.environ, "KUBE_NOOB_DEBUG": "1"},
     )  # fmt: skip
-    if p.returncode != 0 or p.stderr.strip():
-        raise RuntimeError(f"hook {which} exited {p.returncode}: {p.stderr.strip()}")
-    return p.stdout
+    if p.stdin is not None:
+        p.stdin.write(json.dumps({**call, "tool_input": {"command": command}}))
+        p.stdin.close()
+        p.stdin = None  # so that communicate() does not flush it again
+    return p
+
+
+def answer(p: subprocess.Popen[str]) -> str:
+    out, err = p.communicate(timeout=600)
+    if p.returncode != 0 or err.strip():
+        raise RuntimeError(f"a hook exited {p.returncode}: {err.strip()}")
+    return out
+
+
+def before(line: str, use: str) -> list[str]:
+    said = answer(hooking("before", "PreToolUse", line, use))
+    return [f"before {line!r} it says {said[:200]}"] if said else []
 
 
 def run_hooks() -> list[str]:
@@ -359,34 +373,39 @@ def run_hooks() -> list[str]:
     os.environ["KUBE_NOOB_DATA_DIR"] = tempfile.mkdtemp(prefix="plan-hooks-")
     subprocess.run([KUBECTL, "apply", "-f", "-"], input=APP.format(ns=ns, image=IMAGE), text=True, check=True)
     settle(ns, lambda s: len(s["pods"]) == s["ready"] == PODS and s["answering"] == SERVICES)
-    for use, line, harm in (
-        ("a", f"kubectl -n {ns} rollout restart deploy/web", None),
-        ("b", f"kubectl -n {ns} scale deploy/web --replicas=1", ("scale", "deploy/one", "--replicas=0")),
-    ):
-        if said := hooked("before", "PreToolUse", line, use):
-            problems.append(f"before {line!r} it says {said[:200]}")
-        kubectl(*line.split()[1:])
-        if harm:
-            kubectl("-n", ns, *harm)
-        said = hooked("after", "PostToolUse", line, use)
-        if harm and f"Service {ns}/one answered before" not in said:
-            problems.append(f"after harm nobody predicted, the agent is told {said[:300]!r}")
-        if not harm and said:
-            problems.append(f"after {line!r} went as predicted, it says {said[:300]}")
-    # Two changes at once: neither is the other's miss, and each effect was foreseen by one of them.
+    restart = f"kubectl -n {ns} rollout restart deploy/web"
+    problems += before(restart, "a")
+    kubectl(*restart.split()[1:])
+    if said := answer(hooking("after", "PostToolUse", restart, "a")):
+        problems.append(f"after a restart that went as predicted, it says {said[:300]}")
+
+    # Harm nobody predicted, beside a command that would have done it and was stopped: that one explains nothing.
+    shrink, stopped = f"kubectl -n {ns} scale deploy/web --replicas=1", f"kubectl -n {ns} scale deploy/one --replicas=0"
+    problems += before(shrink, "b") + before(stopped, "never")
+    kubectl(*shrink.split()[1:])
+    kubectl(*stopped.split()[1:])
+    said = answer(hooking("after", "PostToolUse", shrink, "b"))
+    if f"Service {ns}/one answered before" not in said:
+        problems.append(f"after harm nobody predicted, the agent is told {said[:300]!r}")
+
+    # Two changes at once, each watched while the other is: each effect was foreseen by one of them.
     pair = {"c": f"kubectl -n {ns} scale deploy/web --replicas=0", "d": f"kubectl -n {ns} scale sts/db --replicas=0"}
+    watching = []
     for use, line in pair.items():
-        hooked("before", "PreToolUse", line, use)
+        problems += before(line, use)
         kubectl(*line.split()[1:])
-    for use, line in pair.items():
-        if said := hooked("after", "PostToolUse", line, use):
+        watching.append((line, hooking("after", "PostToolUse", line, use)))
+        settle(ns, lambda s, n={"c": "web", "d": "db"}[use]: n not in s["answering"])
+    for line, p in watching:
+        if said := answer(p):
             problems.append(f"two changes at once, and after {line!r} the agent is told {said[:300]}")
     out = subprocess.run(
         [KUBE_NOOB, "--format", "json", "prove", "--record"], capture_output=True, text=True, check=True
     )
     score = json.loads(out.stdout)
-    got = (score["held"], score["scored"], len(score["notSettled"]), score["agentCommandsNeverChecked"])
-    if got != (2, 3, 1, 0):
+    # The restart and the last change held, the harm is a miss, and the first of the two is held or not settled.
+    got = (len(score["misses"]), score["agentCommandsNeverChecked"], score["held"] + len(score["notSettled"]))
+    if got != (1, 1, 3) or score["held"] < 2:
         problems.append(f"the record of the hooks says {score}")
     kubectl("delete", "ns", ns, "--wait=false", check=False)
     return problems

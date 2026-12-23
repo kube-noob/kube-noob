@@ -987,7 +987,7 @@ jobs:
     # One leg per supported OpenShift minor (by its Kubernetes version) plus the newest Kubernetes kind ships.
     name: e2e-kind (OpenShift ${{ matrix.ocp }}, Kubernetes ${{ matrix.k8s }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     needs: [test]
     strategy:
       fail-fast: false

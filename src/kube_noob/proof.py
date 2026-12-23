@@ -50,6 +50,8 @@ World = impact.World
 
 SCHEMA = "kube-noob.promise/1"
 MADE = "made"
+#: An agent said that the command of a promise ran; and one of its commands that changes a cluster and has no promise.
+RAN, OTHER = "ran", "other-change"
 PERSON, HOOK = "person", "hook"
 SETTLED = frozenset({"held", "wrong"})
 RECORD = "record.jsonl"
@@ -265,8 +267,10 @@ class _Look:
     def __init__(self, doc: Obj, world: World) -> None:
         self.doc, self.w = doc, world
         self.other: list[str] = []  # not as promised, or not yet
+        self.about: dict[str, str] = {}  # what each of those is about, as `_touches` names it
         self.unread: list[str] = []
         self.held: dict[str, int] = {}
+        self.down: list[str] = []  # Services that stopped answering, unforeseen, and stayed so
         self.state: set[str] = set()  # what may still move: the pods of the namespaces, and whether each is ready
         self.restarts = False  # a pod a claim is about has restarted at least once
         self.moving = False  # something a claim is about is on its way
@@ -339,7 +343,7 @@ class _Look:
                 and _top_owner(self.w, p) == (b["namespace"], b["kind"], b["name"])
             )
             says = f"{b['kind']} {_path(b)} was to have {want} ready pods again and has {n}"
-            self.expect("back", n >= want, says)
+            self.expect("back", n >= want, says, f"{b['kind']} {_path(b)}")
         self.motion()
         for ns in sorted({s["namespace"] for k in ("dark", "keeps") for s in c[k]}):
             up = answering(self.w, ns)
@@ -352,7 +356,7 @@ class _Look:
             for s in c["keeps"]:
                 if s["namespace"] == ns:
                     why = f"Service {_path(s)} answered before and does not now, unforeseen"
-                    self.expect("keeps", s["name"] in up, why)
+                    self.expect("keeps", s["name"] in up, why, f"Service {_path(s)}")
         if c["lost"] or c["kept"]:
             volumes = self.by_uid("persistentvolumes", None)
             if volumes is not None:
@@ -360,7 +364,7 @@ class _Look:
                 for v in c["lost"]:
                     self.expect("lost", v["uid"] not in volumes, f"volume {v['name']} was to be deleted and is there")
                 for v in c["kept"]:
-                    self.expect("kept", v["uid"] in volumes, f"volume {v['name']} was to be kept and is gone")
+                    self.expect("kept", v["uid"] in volumes, f"volume {v['name']} was to be kept and is gone", v["uid"])
 
     def asked(self, b: Obj) -> int | None:
         resource = {"Deployment": "deployments", "StatefulSet": "statefulsets", "ReplicaSet": "replicasets"}.get(
@@ -412,11 +416,13 @@ class _Look:
                 o = (self.by_uid(e["resource"], e["namespace"]) or {}).get(e["uid"]) or {}
                 self.moving |= _rolling(o)
 
-    def expect(self, claim: str, held: bool, otherwise: str) -> None:
+    def expect(self, claim: str, held: bool, otherwise: str, about: str = "") -> None:
+        """``about`` names what another change may have done; without it, nothing excuses this."""
         if held:
             self.held[claim] = self.held.get(claim, 0) + 1
         else:
             self.other.append(otherwise)
+            self.about[sanitize.visible(otherwise)] = about
 
 
 def settle(
@@ -441,6 +447,7 @@ def settle(
     before: Any = None
     since = start
     ran_at = dt.datetime.fromisoformat(seen_running) if seen_running else None
+    dark_since: dict[str, float] = {}
     while True:
         world = open_world()
         look = _Look(doc, world)
@@ -452,6 +459,8 @@ def settle(
         if missing is None:
             look.check()
         now = clock()
+        dark_since = {x: dark_since.get(x, now) for x in look.unforeseen()}
+        look.down = [x for x, first in dark_since.items() if now - first >= AGREE]
         today = began + dt.timedelta(seconds=now - start)
         if missing is None and ran_at is None:
             ran_at = today
@@ -482,7 +491,7 @@ def settle(
 
 def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at: dt.datetime | None = None) -> Obj:
     gaps = [_path(s) for s in doc["claims"]["gaps"]]
-    down = look.unforeseen() if look is not None and outcome != "held" else []
+    down = look.down if look is not None and outcome != "held" else []
     return {
         "promise": doc["id"],
         "command": doc["command"],
@@ -494,6 +503,7 @@ def _outcome(doc: Obj, outcome: str, look: _Look | None, why: list[str], ran_at:
         "why": [sanitize.visible(w) for w in dict.fromkeys(why)],
         "ran": ran_at.isoformat() if ran_at is not None else "",
         "unforeseen": [sanitize.visible(x) for x in down],
+        "about": dict(look.about) if look is not None else {},
         # A Service that is back answers now: that it was dark in between is not something a later reading shows.
         "notSeen": [sanitize.visible(f"whether Service {g} was dark for a while, as plan said") for g in gaps],
     }
@@ -510,31 +520,55 @@ _ENTRY: dict[str, type] = {
 
 
 def _touches(doc: Obj) -> Obj:
-    """Where a promise expects a change, for telling its effects from those of another one."""
+    """What a promise expects to change, for telling its effects from those of another one: the Services that go
+    dark, for good or for a while, the workloads and the volumes."""
     c = doc["claims"]
-    spaces = {x["namespace"] for k in CLAIMS for x in c[k]} | {x["namespace"] for x in doc["ran"]}
-    # Deleting a namespace is an object of its own, without a namespace.
-    spaces |= {x["name"] for x in doc["ran"] if x["resource"] == "namespaces"}
-    return {"namespaces": sorted(spaces - {""}), "dark": sorted(_path(s) for k in ("dark", "gaps") for s in c[k])}
+    effects = {f"Service {_path(s)}" for k in ("dark", "gaps") for s in c[k]} | {v["uid"] for v in c["lost"]}
+    effects |= {f"{impact._KIND_OF[x['resource']]} {_path(x)}" for x in doc["ran"] if x["resource"] in impact._KIND_OF}
+    effects |= {f"{x['kind']} {_path(x)}" for k in ("back", "sized") for x in c[k]}
+    return {"effects": sorted(effects)}
 
 
 def overlapping(entries: list[Obj], ident: str) -> list[Obj]:
-    """The other promises about the same namespaces that were open while this one was: made after it, or made before it
-    and not settled by then. The harm one of them foresaw is no miss of the other."""
+    """The other changes to the same cluster that ran while this promise was open, each with what it was expected to do.
+    One that was only predicted, and stopped, explains nothing. A change that has no promise, because plan does not
+    model it, may have been made to any cluster and may have done anything."""
     at = next((i for i, e in enumerate(entries) if e["promise"] == ident and e["outcome"] == MADE), None)
     if at is None:
         return []
-    mine = set(entries[at]["touches"].get("namespaces") or [])
     done = {e["promise"] for e in entries[:at] if e["outcome"] in SETTLED}
+    ran = {e["promise"] for e in entries if e["outcome"] == RAN or e["ran"]}
     recent = dt.datetime.fromisoformat(entries[at]["at"]) - MOVING
+
+    def open_then(i: int, e: Obj) -> bool:
+        return i > at or (e["promise"] not in done and dt.datetime.fromisoformat(e["at"]) >= recent)
+
     return [
         e
         for i, e in enumerate(entries)
-        if e["outcome"] == MADE
-        and e["promise"] != ident
-        and mine & set(e["touches"].get("namespaces") or [])
-        and (i > at or (e["promise"] not in done and dt.datetime.fromisoformat(e["at"]) >= recent))
+        if open_then(i, e)
+        and (
+            (i > at and e["outcome"] == OTHER)
+            or (e["outcome"] == MADE and e["promise"] in ran - {ident} and e["cluster"] == entries[at]["cluster"])
+        )
     ]
+
+
+def explained(about: str, others: list[Obj]) -> Obj | None:
+    """The other change that may have done this."""
+    if not about:
+        return None
+    return next((o for o in others if o["outcome"] == OTHER or about in (o["touches"].get("effects") or [])), None)
+
+
+def _excused(outcome: Obj, others: list[Obj]) -> Obj:
+    """A miss without what another change explains; with nothing left of it, it is not settled."""
+    by = {w: explained(outcome.get("about", {}).get(w, ""), others) for w in outcome["why"]}
+    left = [w for w, o in by.items() if o is None]
+    if left or not by:
+        return {**outcome, "why": left}
+    said = [f"{w}, and {o['command']!r} ran at about the same time" for w, o in by.items() if o is not None]
+    return {**outcome, "outcome": "not-settled", "held": {}, "why": said}
 
 
 class Book:
@@ -644,6 +678,13 @@ class Book:
     def settled(self, ident: str) -> Obj | None:
         return next((e for e in self.entries()[0] if e["promise"] == ident and e["outcome"] in SETTLED), None)
 
+    def note(self, what: str, command: str, doc: Obj | None = None) -> None:
+        """That an agent's command ran: the one of a promise, or one that has none."""
+        self._open()
+        about = doc or {"id": "", "cluster": "", "kubeNoob": __version__, "by": HOOK, "verdict": "", "scored": False}
+        said = {"promise": about["id"], "command": command, "outcome": what, "held": {}, "why": [], "ran": ""}
+        self.add(about, {**said, "verdict": about["verdict"], "scored": about["scored"]})
+
     def first_ran(self, ident: str) -> str | None:
         """When a look first saw that the command had run."""
         return next((e["ran"] for e in self.entries()[0] if e["promise"] == ident and e["ran"]), None)
@@ -660,13 +701,8 @@ class Book:
             if earlier is not None:
                 # Another process settled it first, and what is in the record is the answer.
                 return earlier
-            others = overlapping(entries, doc["id"])
-            if outcome["outcome"] == "wrong" and others:
-                said = [
-                    f"changed at about the same time by {o['command']!r}, so whose doing it is cannot be told"
-                    for o in others
-                ]
-                outcome = {**outcome, "outcome": "not-settled", "held": {}, "why": [*said[:3], *outcome["why"]]}
+            if outcome["outcome"] == "wrong":
+                outcome = _excused(outcome, overlapping(entries, doc["id"]))
             body = {
                 "after": entries[-1]["digest"] if entries else "",
                 "at": _now(),
@@ -674,7 +710,7 @@ class Book:
                 "kubeNoob": doc["kubeNoob"],
                 "by": doc.get("by", PERSON),
                 **{k: outcome[k] for k in ("promise", "command", "verdict", "scored", "outcome", "held", "why", "ran")},
-                "touches": outcome.get("touches", {}),
+                "touches": outcome.get("touches") or {},
             }
             entry = {**body, "digest": digest_of(body)}
             fd = os.open(self.dir / RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -712,7 +748,9 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
     what the last look at it said, or that nobody has looked."""
     promises: dict[str, list[Obj]] = {}
     for e in entries:
-        promises.setdefault(e["promise"], []).append(e)
+        if e["outcome"] not in {RAN, OTHER}:
+            promises.setdefault(e["promise"], []).append(e)
+    started = {e["promise"] for e in entries if e["outcome"] == RAN}
     clusters: dict[str, Obj] = {}
     misses, open_, later, unseen = [], [], 0, 0
     keys = ("promise", "at", "cluster", "kubeNoob", "command", "verdict", "why")
@@ -721,12 +759,14 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
         looks = sum(1 for x in all_ if x["outcome"] not in SETTLED | {MADE})
         row = clusters.setdefault(e["cluster"], {"cluster": e["cluster"], "scored": 0, "held": 0, "notScored": 0})
         said = {**{k: e[k] for k in keys}, "looksThatSettledNothing": looks}
-        if e["outcome"] == MADE and e["by"] == HOOK:
-            # Made before the agent's command was allowed to run, so most of these are commands that were stopped.
+        if e["outcome"] == MADE and e["by"] == HOOK and e["promise"] not in started:
+            # Made before the agent's command was allowed to run, and nothing said that it did.
             unseen += 1
             continue
         if e["outcome"] == MADE:
             said["why"] = ["nobody has looked at it since it was made"]
+            if e["promise"] in started:
+                said["why"] = ["its command ran, and the session ended before the check did"]
         later += e["outcome"] == "held" and any(x["ran"] and x["outcome"] not in SETTLED for x in all_)
         if e["outcome"] not in SETTLED:
             open_.append(said)
@@ -1015,7 +1055,7 @@ def track_text(t: Obj) -> str:
         lines.append(f"  held only after a look that settled nothing: {t['heldOnlyLater']}")
     if t["agentCommandsNeverChecked"]:
         n = t["agentCommandsNeverChecked"]
-        lines.append(f"  agent commands that were stopped, or whose session ended before the check: {n}")
+        lines.append(f"  agent commands that were predicted and not seen to run: {n}")
     for title, rows in (("MISS", t["misses"]), ("NOT SETTLED", t["notSettled"])):
         for m in rows:
             head = f"{title} {say(m['promise'])} {say(m['at'])} {say(m['command'])}"

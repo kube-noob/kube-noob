@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -35,8 +36,8 @@ Obj = dict[str, Any]
 BEFORE = "PreToolUse"
 AFTER = ("PostToolUse", "PostToolUseFailure")
 MAX_INPUT = 4_000_000  # a PostToolUse call carries the command's output too
-#: Long enough for a slow change to end and for what is still wrong then to be called a miss.
-WATCH = proof.MOVING.total_seconds() + 2 * proof.STILL
+#: Long enough for a change that is slow to start and slow to end, and for what is still wrong then to be a miss.
+WATCH = 2 * proof.MOVING.total_seconds()
 #: A command that failed changed nothing, or something at once.
 WATCH_FAILED = 2 * proof.STILL
 MAX_SAID = 4_000
@@ -91,20 +92,27 @@ def after(
     doc, command = call
     ident = _claim(book, _mark(doc, command))
     if ident is None:
+        if _changes_a_cluster(command, doc.get("cwd")):
+            book.note(proof.OTHER, impact._shown(command))
         return ""
     promise = book.load(ident)
+    book.note(proof.RAN, promise["command"], promise)
     if wait is None:
         wait = WATCH_FAILED if doc["hook_event_name"] == "PostToolUseFailure" else WATCH
     out = proof.settle(promise, lambda: open_world(promise["context"]), wait)
-    entry = book.add(promise, out)
+    entries = book.entries()[0]
+    others = proof.overlapping(entries, ident)
+    already = _told_lately(entries, promise["cluster"])
+    down = [x for x in out["unforeseen"] if x not in already and not _foreseen(x, others)]
+    entry = book.add(promise, {**out, "touches": {"told": down}})
     if entry["outcome"] != "wrong":  # a miss is kept for its case
         with contextlib.suppress(OSError):
             (book.dir / f"{ident}.json").unlink()
-    foreseen = {x for o in proof.overlapping(book.entries()[0], ident) for x in o["touches"].get("dark") or []}
-    down = [x for x in out["unforeseen"] if x not in foreseen]
-    if entry["outcome"] != "wrong" and not down:
+    more = [str(w) for w in entry["why"] if not out["about"].get(w, "").startswith("Service ")]
+    more = more if entry["outcome"] == "wrong" else []
+    if not down and not more:
         return ""
-    said = _message(entry, down)
+    said = _message(entry, down, more, [o["command"] for o in others if o["outcome"] == proof.OTHER])
     told = {
         "systemMessage": said,
         "hookSpecificOutput": {"hookEventName": doc["hook_event_name"], "additionalContext": said},
@@ -112,13 +120,42 @@ def after(
     return json.dumps(told) + "\n"
 
 
-def _message(entry: Obj, down: list[str]) -> str:
+def _changes_a_cluster(command: str, cwd: Any) -> bool:
+    """Whether a command without a promise is one that changes a cluster, as `verify` classes it."""
+    from kube_noob import verify
+
+    if not isinstance(cwd, str) or not Path(cwd).is_dir():
+        return False
+    found = verify.plan(command, cwd=Path(cwd), deadline=time.monotonic() + 10, platform="kubernetes", version=None)
+    return any(c["class"] not in {"read-only", "local"} for c in found.commands)
+
+
+def _foreseen(service: str, others: list[Obj]) -> bool:
+    """Whether another change that ran was predicted to stop this Service. One without a promise foresaw nothing."""
+    return any(f"Service {service}" in (o["touches"].get("effects") or []) for o in others)
+
+
+def _told_lately(entries: list[Obj], cluster: str) -> set[str]:
+    """What another watcher of this cluster has said already: one outage is one message."""
+    since = dt.datetime.now(dt.UTC) - proof.MOVING
+    return {
+        x
+        for e in entries
+        if e["cluster"] == cluster and dt.datetime.fromisoformat(e["at"]) >= since
+        for x in e["touches"].get("told") or []
+    }
+
+
+def _message(entry: Obj, down: list[str], more: list[str], beside: list[str]) -> str:
     rows = [f"- Service {sanitize.one_line(x)} answered before and does not now" for x in down]
-    if entry["outcome"] == "wrong":
-        rows += [f"- {w}" for w in (sanitize.one_line(str(x)) for x in entry["why"]) if "and does not now" not in w]
+    rows += [f"- {sanitize.one_line(x)}" for x in more]
+    wrong = entry["outcome"] == "wrong"
     head = [
-        "kube-noob: this change did not do what was predicted.",
+        "kube-noob: this change did not do what was predicted."
+        if wrong
+        else "kube-noob: a Service stopped answering while this change was watched, and no prediction foresaw it.",
         f"command: {sanitize.one_line(entry['command'])}",
+        *[f"also run at about the same time, and not predicted: {sanitize.one_line(x)}" for x in beside[:3]],
         "the cluster shows (the names are the cluster's own):",
     ]
     tail = "Something else may have caused it. Look at the cluster before changing anything more, and tell the user."

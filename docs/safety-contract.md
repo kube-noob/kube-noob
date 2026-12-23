@@ -389,6 +389,7 @@ Where it is applied (found in the code):
 - `kube_noob/proof.py` `Book._read` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book.entries` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book.last` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `_Look.expect` calls `sanitize.visible`
 - `kube_noob/proof.py` `_outcome` calls `sanitize.visible`
 - `kube_noob/proof.py` `text` calls `sanitize.one_line`
 - `kube_noob/receipt.py` `load` calls `sanitize.loads_bounded`

@@ -184,7 +184,7 @@ def proof_snippet(options: Options) -> dict[str, Any]:
 
     exe = shlex.quote(options.executable)
     keep = {"type": "command", "command": f"{exe} hook before --cluster-enabled", "timeout": 30}
-    look = {"type": "command", "command": f"{exe} hook after --cluster-enabled", "async": True, "timeout": 1200}
+    look = {"type": "command", "command": f"{exe} hook after --cluster-enabled", "async": True, "timeout": 2400}
     out: dict[str, Any] = {"PreToolUse": [{"matcher": "Bash", "hooks": [keep]}]}
     # Codex sends PostToolUse for a command that failed, too; Claude Code has an event of its own for that.
     for event in ("PostToolUse", *(["PostToolUseFailure"] if options.agent == "claude-code" else [])):
@@ -201,22 +201,29 @@ def whole_snippet(options: Options) -> dict[str, Any]:
     return out
 
 
-def _proof_hook(command: str) -> str:
-    """ "stock" for an entry an install wrote, under any path to kube-noob; "own" for one somebody wrote or changed that
-    runs the same thing, such as with ``--config`` or through ``uvx``; "" for anything else."""
+def _proof_hook(command: str) -> tuple[str, bool]:
+    """Which of the two an entry runs ("before", "after" or ""), and whether it is as an install wrote it, under any
+    path to kube-noob. One with other flags, or through ``uvx`` or ``env``, is the user's own."""
     import shlex
 
-    if not re.search(r"kube[-_]noob\b.*\bhook\s+(before|after)\b", command):
-        return ""
     try:
         words = shlex.split(command)
     except ValueError:
-        return "own"
-    stock = Path(words[0]).name == "kube-noob" and words[1:] in (
-        ["hook", "before", "--cluster-enabled"],
-        ["hook", "after", "--cluster-enabled"],
-    )
-    return "stock" if stock else "own"
+        return "", False
+    at = next((i for i, w in enumerate(words) if Path(w).name in {"kube-noob", "kube_noob"}), None)
+    rest = words[at + 1 :] if at is not None else []
+    i = next((i for i in range(len(rest) - 1) if rest[i] == "hook" and rest[i + 1] in {"before", "after"}), None)
+    if i is None:
+        return "", False
+    return rest[i + 1], at == 0 and Path(words[0]).name == "kube-noob" and rest == [
+        "hook",
+        rest[i + 1],
+        "--cluster-enabled",
+    ]
+
+
+def _sends_bash(matcher: Any) -> bool:
+    return _covers(matcher, "Bash") or (isinstance(matcher, str) and "Bash" in re.split(r"\s*[|,]\s*", matcher))
 
 
 def _merge_proof(out: dict[str, Any], options: Options) -> bool:
@@ -227,13 +234,17 @@ def _merge_proof(out: dict[str, Any], options: Options) -> bool:
         groups = out["hooks"].setdefault(event, [])
         if not isinstance(groups, list):
             raise InstallError(f"the settings file's `hooks.{event}` is not a list; fix it by hand first")
+        which = "before" if event == "PreToolUse" else "after"
         there = False
         for g in groups:
-            for i, h in enumerate(g["hooks"] if isinstance(g, dict) and isinstance(g.get("hooks"), list) else []):
-                kind = _proof_hook(str(h.get("command", ""))) if isinstance(h, dict) else ""
-                if kind == "stock":
+            # An entry that is not sent shell commands does nothing, so it is not in the place of one that is.
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list) or not _sends_bash(g.get("matcher")):
+                continue
+            for i, h in enumerate(g["hooks"]):
+                runs, stock = _proof_hook(str(h.get("command", ""))) if isinstance(h, dict) else ("", False)
+                if runs == which and stock:
                     g["hooks"][i] = copy.deepcopy(wanted[0]["hooks"][0])
-                there = there or bool(kind)
+                there = there or runs == which
         if not there:
             groups.extend(copy.deepcopy(wanted))
     return out != before

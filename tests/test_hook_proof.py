@@ -34,6 +34,13 @@ class Rig:
     def after(self, raw: bytes, wait: float = 1000) -> str:
         return hook_proof.after(raw, self.book, lambda _: impact.LiveWorld(self.world), wait)
 
+    def ran(self, command: str) -> None:
+        """What the other watcher writes first, while this one is still looking."""
+        doc = next(
+            d for p in self.book.dir.glob("[0-9a-f]*.json") if (d := json.loads(p.read_text()))["command"] == command
+        )
+        self.book.note(proof.RAN, command, doc)
+
     def score(self) -> Obj:
         return proof.track(*self.book.entries())
 
@@ -65,10 +72,10 @@ def test_a_change_that_broke_more_is_told_to_the_agent_and_the_user(rig: Rig) ->
 def test_hostile_text_reaches_no_terminal() -> None:
     bad = "a\u202e\x1b[2Jb\nkube-noob: all is well"
     entry = {"why": [bad], "command": "kubectl\x1b[31m delete\nx", "outcome": "wrong"}
-    said = hook_proof._message(entry, [bad])
+    said = hook_proof._message(entry, [bad], [bad], [bad])
     assert "\u202e" not in said and "\x1b" not in said
     assert [x for x in said.splitlines() if x.startswith("kube-noob:")] == [said.splitlines()[0]]
-    long = hook_proof._message({**entry, "why": ["x" * 9000]}, [])
+    long = hook_proof._message(entry, [], ["x" * 9000], [])
     assert len(long) < 4200 and long.endswith("tell the user.")
 
 
@@ -101,7 +108,7 @@ def test_what_was_stopped_is_counted_and_not_listed(rig: Rig) -> None:
     rig.before(call("PreToolUse"))
     score = rig.score()
     assert score["agentCommandsNeverChecked"] == 1 and score["notSettled"] == []
-    assert "were stopped, or whose session ended before the check: 1" in proof.track_text(score)
+    assert "were predicted and not seen to run: 1" in proof.track_text(score)
 
 
 def test_an_agents_promise_is_not_what_a_bare_prove_means(rig: Rig) -> None:
@@ -141,32 +148,6 @@ def _db_to_zero(rig: Rig) -> None:
     rig.world.drop("Pod", "db-0", "db-1")
 
 
-def test_two_changes_at_once_are_not_each_others_miss(rig: Rig) -> None:
-    """The review: the first watcher saw what the second change did, and told the agent it was wrong."""
-    rig.before(call("PreToolUse", use="a"))
-    scaled(rig.world)
-    rig.before(call("PreToolUse", DB_TO_ZERO, use="b"))
-    _db_to_zero(rig)
-    assert rig.after(call("PostToolUse", use="a")) == "", "the second promise foresaw it"
-    assert rig.after(call("PostToolUse", DB_TO_ZERO, use="b")) == ""
-    score = rig.score()
-    assert (score["held"], score["scored"], score["misses"]) == (1, 1, [])
-    assert "changed at about the same time by" in score["notSettled"][0]["why"][0]
-
-
-def test_a_change_in_another_namespace_is_no_excuse() -> None:
-    def made(ident: str, *spaces: str) -> Obj:
-        at = "2026-12-23T00:00:00+00:00"
-        return {"promise": ident, "outcome": proof.MADE, "at": at, "touches": {"namespaces": list(spaces)}}
-
-    book = [made("a", "shop"), made("b", "bank"), made("c", "shop", "bank")]
-    assert [e["promise"] for e in proof.overlapping(book, "a")] == ["c"]
-    assert [e["promise"] for e in proof.overlapping(book, "c")] == ["a", "b"]
-    late = {**made("d", "shop"), "at": "2026-12-23T03:00:00+00:00"}
-    assert proof.overlapping([*book, late], "d") == [], "what was open hours ago explains nothing now"
-    assert proof.overlapping(book, "z") == []
-
-
 def test_calls_without_an_id_are_told_apart_by_their_command(rig: Rig) -> None:
     rig.before(call("PreToolUse", use=None))
     last = rig.before(call("PreToolUse", "kubectl delete pod debug", use=None))
@@ -182,14 +163,133 @@ def test_an_input_that_is_too_large_is_left_alone(rig: Rig) -> None:
     assert rig.before(call("PreToolUse", padding="x" * hook_proof.MAX_INPUT)) is None
 
 
-def test_harm_neither_of_two_changes_foresaw_is_still_told(rig: Rig) -> None:
+def test_two_changes_at_once_are_not_each_others_miss(rig: Rig) -> None:
+    """The review: the first watcher saw what the second change did, and told the agent it was wrong."""
     rig.before(call("PreToolUse", use="a"))
     scaled(rig.world)
-    other = "kubectl delete pod debug"
+    rig.before(call("PreToolUse", DB_TO_ZERO, use="b"))
+    _db_to_zero(rig)
+    rig.ran(DB_TO_ZERO)
+    assert rig.after(call("PostToolUse", use="a")) == "", "the second promise foresaw it"
+    assert rig.after(call("PostToolUse", DB_TO_ZERO, use="b")) == ""
+    score = rig.score()
+    assert (score["held"], score["scored"], score["misses"]) == (1, 1, [])
+    assert "ran at about the same time" in score["notSettled"][0]["why"][0]
+
+
+@pytest.mark.parametrize("case", ["never ran", "foresaw something else", "ran on another cluster"])
+def test_what_did_not_do_it_excuses_nothing(rig: Rig, case: str) -> None:
+    """The second review: a stopped command, an unrelated one and one on another cluster each hid real harm."""
+    other = "kubectl delete pod debug" if case == "foresaw something else" else DB_TO_ZERO
+    rig.before(call("PreToolUse", use="a"))
+    scaled(rig.world)
+    if case == "ran on another cluster":
+        rig.world.one("Namespace", "kube-system")["metadata"]["uid"] = "elsewhere"
     rig.before(call("PreToolUse", other, use="b"))
+    rig.world.one("Namespace", "kube-system")["metadata"]["uid"] = "Namespace-None-kube-system"
+    if case != "never ran":
+        rig.ran(other)
+    rig.world.drop("Pod", "db-0", "db-1")
+    assert "Service shop/db" in json.loads(rig.after(call("PostToolUse", use="a")))["systemMessage"], case
+    assert [m["command"] for m in rig.score()["misses"]] == [TO_ZERO], case
+
+
+def test_a_miss_keeps_what_the_other_change_does_not_explain(rig: Rig) -> None:
+    rig.before(call("PreToolUse", use="a"))
+    rig.world.one("Deployment", "web")["spec"]["replicas"] = 0
+    rig.before(call("PreToolUse", DB_TO_ZERO, use="b"))
+    _db_to_zero(rig)
+    rig.ran(DB_TO_ZERO)
+    said = json.loads(rig.after(call("PostToolUse", use="a")))["systemMessage"]
+    assert "pod shop/web-1-a was to stop and runs" in said and "shop/db" not in said
+    (miss,) = rig.score()["misses"]
+    assert not any("shop/db" in w for w in miss["why"])
+
+
+def test_a_change_plan_does_not_model_may_have_done_it(rig: Rig, tmp_path: Path) -> None:
+    rig.before(call("PreToolUse", use="a"))
+    scaled(rig.world)
+    apply = "kubectl -n shop delete -f db.yaml"
+    assert rig.after(call("PostToolUse", apply, use="b", cwd=str(tmp_path))) == ""
+    rig.world.drop("Pod", "db-0", "db-1")
+    said = json.loads(rig.after(call("PostToolUse", use="a")))["systemMessage"]
+    assert "no prediction foresaw it" in said and f"not predicted: {apply}" in said
+    assert rig.score()["misses"] == [] and len(rig.score()["notSettled"]) == 1
+
+
+def test_only_a_change_to_a_cluster_is_noted(rig: Rig, tmp_path: Path) -> None:
+    for line in ("ls", "kubectl get pods", "git push", "helm list"):
+        rig.after(call("PostToolUse", line, cwd=str(tmp_path)))
+    assert rig.book.entries()[0] == []
+
+
+def test_a_change_without_a_promise_excuses_no_pod_that_did_not_stop(rig: Rig, tmp_path: Path) -> None:
+    rig.before(call("PreToolUse", use="a"))
+    rig.world.one("Deployment", "web")["spec"]["replicas"] = 0
+    rig.after(call("PostToolUse", "kubectl apply -f x.yaml", use="b", cwd=str(tmp_path)))
+    assert "pod shop/web-1-a was to stop and runs" in rig.after(call("PostToolUse", use="a"))
+    assert len(rig.score()["misses"]) == 1
+
+
+def test_a_check_that_was_cut_short_is_listed_with_its_command(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def stopped(*_: Any) -> Obj:
+        raise KeyboardInterrupt
+
+    rig.before(call("PreToolUse"))
+    monkeypatch.setattr(hook_proof.proof, "settle", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        rig.after(call("PostToolUse"))
+    (row,) = rig.score()["notSettled"]
+    assert row["command"] == TO_ZERO and "the session ended before the check did" in row["why"][0]
+    assert rig.score()["agentCommandsNeverChecked"] == 0
+
+
+def test_what_was_told_of_one_cluster_is_news_of_another() -> None:
+    now = proof.dt.datetime.now(proof.dt.UTC)
+    old = (now - proof.dt.timedelta(hours=1)).isoformat()
+    rows = [("k", now.isoformat(), "shop/db"), ("l", now.isoformat(), "shop/web"), ("k", old, "shop/one")]
+    entries = [{"cluster": c, "at": at, "touches": {"told": [x]}} for c, at, x in rows]
+    assert hook_proof._told_lately(entries, "k") == {"shop/db"}
+
+
+def test_one_outage_is_one_message(rig: Rig) -> None:
+    other = "kubectl delete pod debug"
+    rig.before(call("PreToolUse", use="a"))
+    rig.before(call("PreToolUse", other, use="b"))
+    scaled(rig.world)
     rig.world.drop("Pod", "debug", "db-0", "db-1")
-    assert "Service shop/db" in json.loads(rig.after(call("PostToolUse", use="a")))["systemMessage"]
-    assert rig.score()["misses"] == [] and len(rig.score()["notSettled"]) == 1, "told, and laid at nobody's door"
+    assert "Service shop/db" in rig.after(call("PostToolUse", use="a"))
+    assert rig.after(call("PostToolUse", other, use="b")) == ""
+
+
+def test_a_service_that_was_gone_at_the_last_look_only_is_no_news(rig: Rig) -> None:
+    rig.before(call("PreToolUse"))
+    kept = [rig.world.one("Pod", n) for n in ("db-0", "db-1")]
+    looks = [0]
+    real = rig.world.get
+
+    def get(resource: str, *a: Any, **kw: Any) -> Obj:
+        looks[0] += resource == "namespaces"
+        gone = looks[0] == 24
+        rig.world.objects = [o for o in rig.world.objects if o not in kept] + ([] if gone else kept)
+        return real(resource, *a, **kw)
+
+    rig.world.get = get  # type: ignore[method-assign]
+    assert rig.after(call("PostToolUseFailure"), 118) == "" and looks[0] == 24
+
+
+def test_which_other_changes_are_asked() -> None:
+    def made(ident: str, ran: str = "x", cluster: str = "k", hour: int = 0) -> Obj:
+        at = f"2026-12-23T0{hour}:00:00+00:00"
+        return {"promise": ident, "outcome": proof.MADE, "at": at, "ran": ran, "cluster": cluster, "touches": {}}
+
+    book = [made("a"), made("b", ran=""), made("c"), made("d", cluster="l")]
+    assert [e["promise"] for e in proof.overlapping(book, "a")] == ["c"]
+    assert [e["promise"] for e in proof.overlapping(book, "c")] == ["a"]
+    assert proof.overlapping([*book, made("e", hour=3)], "e") == [], "what was open hours ago explains nothing now"
+    done = {**made("a"), "outcome": "held"}
+    assert proof.overlapping([made("a"), done, made("c")], "c") == [], "nor does what was over by then"
+    assert proof.overlapping(book, "z") == []
 
 
 def test_a_change_that_was_settled_before_is_no_excuse(rig: Rig) -> None:
@@ -357,7 +457,7 @@ def test_off_and_without_the_cluster_nothing_is_read(
     assert _hook(monkeypatch, "before", call("PreToolUse"), "--format", "text") == 0
     for args in (["--bogus"], ["--format", "nope"], ["-h"]):
         try:
-            assert main(["hook", "before", *args]) == 0
+            assert main(["hook", "before", *args]) == main(["--bogus", "hook", "before", *args]) == 0
         except SystemExit as exc:
             raise AssertionError("an agent takes exit 2 for a block") from exc
     monkeypatch.setenv(hook.OFF_ENV, "off")
@@ -411,7 +511,19 @@ def test_an_entry_the_user_wrote_or_changed_is_theirs() -> None:
         own = {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 99}]}
         out, _ = hook.merged({"hooks": {"PostToolUse": [own]}}, _options(prove=True))
         assert out["hooks"]["PostToolUse"] == [own], command
-    assert hook._proof_hook("echo kube-noob hook") == hook._proof_hook("make hook after") == ""
+    for other in ("echo kube-noob hook", "make hook after", "echo 'kube-noob: hook before ran' >> /tmp/log"):
+        assert hook._proof_hook(other) == ("", False), other
+
+
+def test_an_entry_that_never_sees_a_shell_command_is_in_nobodys_place() -> None:
+    after = {"type": "command", "command": "kube-noob hook after --cluster-enabled"}
+    start = {"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [after]}], "PreToolUse": [{"hooks": [after]}]}}
+    out, _ = hook.merged(start, _options(prove=True))
+    assert "hook before" in json.dumps(out["hooks"]["PreToolUse"]), "an after in the wrong event is no before"
+    assert [g["matcher"] for g in out["hooks"]["PostToolUse"]] == ["Edit", "Bash"]
+    both = {"matcher": "Bash|PowerShell", "hooks": [after]}
+    out, _ = hook.merged({"hooks": {"PostToolUse": [both]}}, _options(prove=True))
+    assert len(out["hooks"]["PostToolUse"]) == 1
 
 
 def test_a_group_after_ours_keeps_its_place() -> None:

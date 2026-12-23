@@ -2654,8 +2654,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "after",
         help="Hold that prediction to the cluster (PostToolUse JSON on stdin); speaks only when it was wrong",
         description="Installed by `hook install --prove`, to run in the background. Watches the cluster until the "
-        "prediction is settled, for up to 17 minutes, and records the outcome. When the prediction was wrong it tells "
-        "the agent and you what the cluster shows. It always exits 0.",
+        "prediction is settled, for up to half an hour, and records the outcome. When the prediction was wrong it "
+        "tells the agent and you what the cluster shows. It always exits 0.",
     )
     for p_ in (hc, hx, hi):
         p_.add_argument("--platform", choices=PLATFORMS, default="kubernetes")
@@ -4536,7 +4536,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         a = parser.parse_args(argv)  # before the boundary: help and usage are kube-noob's own text, colour and all
     except SystemExit:
-        if given[:2] in (["hook", "before"], ["hook", "after"]):
+        if any(given[i : i + 2] in (["hook", "before"], ["hook", "after"]) for i in range(len(given))):
             return 0  # an agent takes argparse's 2 for "block this command", which these two never do
         raise
     if a.cmd == "hook" and getattr(a, "hook_cmd", None) in {"claude-code", "codex"}:
