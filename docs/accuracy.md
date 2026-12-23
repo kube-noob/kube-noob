@@ -4,7 +4,7 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**23 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 92 of 92 hold today. The record covers 11 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**27 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 108 of 108 hold today. The record covers 12 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
 ## `kube-noob plan`: what a command does
 
@@ -14,10 +14,10 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 | Scale a Deployment from 3 to 1 | right | right | right | right |
 | Scale a StatefulSet from 2 to 1 | right | right | right | right |
 | Delete one pod of three | right | right | right | right |
-| Delete the only pod behind a Service: it is down until the new one is ready | not run | not run | not run | not run |
-| Scale a Deployment from 3 to 5 | not run | not run | not run | not run |
-| Restart a Deployment: its Service answers throughout | not run | not run | not run | not run |
-| Restart a StatefulSet of 2: its Service answers throughout | not run | not run | not run | not run |
+| Delete the only pod behind a Service: it is down until the new one is ready | right | right | right | right |
+| Scale a Deployment from 3 to 5 | right | right | right | right |
+| Restart a Deployment: its Service answers throughout | right | right | right | right |
+| Restart a StatefulSet of 2: its Service answers throughout | right | right | right | right |
 | Delete a Deployment | right | right | right | right |
 | Delete a StatefulSet with volumes | right | right | right | right |
 | Delete a Service | right | right | right | right |
