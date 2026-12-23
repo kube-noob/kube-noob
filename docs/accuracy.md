@@ -4,7 +4,7 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**8 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 32 of 32 hold today. CI has made them 9 times. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**21 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 84 of 84 hold today. The record covers 10 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
 ## `kube-noob plan`: what a command does
 
@@ -19,6 +19,26 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 | Delete a Service | right | right | right | right |
 | Delete a namespace | right | right | right | right |
 
+## `kube-noob policy outage`: what a webhook that is down does
+
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
+|---|---|---|---|---|
+| A webhook limited by a namespace label | right | right | right | right |
+| A webhook limited by a namespace name | right | right | right | right |
+| A webhook limited by an object label | right | right | right | right |
+| A webhook for every resource | right | right | right | right |
+| A rule for `pods/*`, which covers pods too | not run | not run | not run | not run |
+| A rule for one subresource | not run | not run | not run | not run |
+| A webhook for another operation | right | right | right | right |
+| A cluster-scoped object, whatever the namespace selector | right | right | right | right |
+| A rule whose scope leaves cluster-scoped objects out | right | right | right | right |
+| A Namespace, matched on its own labels | right | right | right | right |
+| A webhook that fails open | right | right | right | right |
+| A deleted pod comes back when no webhook is down | right | right | right | right |
+| It does not when creating pods is refused | right | right | right | right |
+| It does not when binding pods to nodes is refused | right | right | right | right |
+| It does not when reporting pods ready is refused | right | right | right | right |
+
 ## Every miss
 
 | When | Kubernetes | Prediction | What was wrong | Run |
@@ -27,6 +47,10 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 | 2026-12-23 | 1.37 | Delete a StatefulSet with volumes | answering now: ['web']; predicted dark: [] | [51282816112](https://github.com/kube-noob/kube-noob/actions/runs/51282816112) |
 | 2026-12-23 | 1.35 | Scale a StatefulSet from 2 to 1 | verdict not-determined, expected allow: ['whether the pods behind Service plan-scale-statefulset/db are ready is not recorded'] | [51282816112](https://github.com/kube-noob/kube-noob/actions/runs/51282816112) |
 | 2026-12-23 | 1.35 | Delete a namespace | answering now: []; predicted dark: ['web'] | [51282816112](https://github.com/kube-noob/kube-noob/actions/runs/51282816112) |
+| 2026-12-23 | 1.37 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
+| 2026-12-23 | 1.33 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
+| 2026-12-23 | 1.35 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
+| 2026-12-23 | 1.34 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
 
 ## What this does not show
 

@@ -47,7 +47,8 @@ WEBHOOK = {
     "namespace-name": "A webhook limited by a namespace name",
     "object-label": "A webhook limited by an object label",
     "every-resource": "A webhook for every resource",
-    "subresources-only": "A webhook for subresources only",
+    "subresources-and-all": "A rule for `pods/*`, which covers pods too",
+    "one-subresource": "A rule for one subresource",
     "other-operation": "A webhook for another operation",
     "cluster-scoped": "A cluster-scoped object, whatever the namespace selector",
     "cluster-scope-off": "A rule whose scope leaves cluster-scoped objects out",
@@ -58,6 +59,9 @@ WEBHOOK = {
     "start-binding": "It does not when binding pods to nodes is refused",
     "start-status": "It does not when reporting pods ready is refused",
 }
+#: Cases that were run once and are asked another way now. Their misses stay on the page.
+RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
+WORDS = {**PLAN, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
@@ -72,7 +76,7 @@ def results(log: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for line in log.splitlines():
         m = _LINE.match(line)
-        if m and (m.group(2) in PLAN or m.group(2) in WEBHOOK):
+        if m and m.group(2) in WORDS:
             out[m.group(2)] = "" if m.group(1) == "ok  " else m.group(3)[:400]
     return out
 
@@ -109,6 +113,8 @@ def page(record: list[dict[str, Any]]) -> str:
     latest: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
     for r in rows:
         for case, wrong in r["results"].items():
+            if case in RETIRED:
+                continue
             latest[(case, r["kubernetes"])] = (wrong, r)
     held = sum(1 for wrong, _ in latest.values() if not wrong)
     runs = len({r["run"] for r in rows})
@@ -122,7 +128,7 @@ def page(record: list[dict[str, Any]]) -> str:
         "stays on this page after it is fixed.",
         "",
         f"**{len({c for c, _ in latest})} different predictions**, each on Kubernetes {', '.join(versions)}: "
-        f"{held} of {len(latest)} hold today. CI has made them {runs} times. Making the same prediction again guards "
+        f"{held} of {len(latest)} hold today. The record covers {runs} CI runs. Making the same prediction again guards "
         "against a regression; it is not evidence that other commands are predicted right.",
         "",
     ]
@@ -142,7 +148,7 @@ def page(record: list[dict[str, Any]]) -> str:
     if misses:
         lines += ["| When | Kubernetes | Prediction | What was wrong | Run |", "|---|---|---|---|---|"]
         for r, case, wrong in misses:
-            words = {**PLAN, **WEBHOOK}[case]
+            words = WORDS[case]
             said = wrong.replace("|", "\\|")
             url = f"https://github.com/{REPO}/actions/runs/{r['run']}"
             lines.append(f"| {r['when'][:10]} | {r['kubernetes']} | {words} | {said} | [{r['run']}]({url}) |")

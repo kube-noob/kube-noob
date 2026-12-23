@@ -67,7 +67,7 @@ def test_a_miss_stays_after_it_is_fixed_and_is_not_counted_as_holding_while_it_i
 def test_running_a_prediction_again_does_not_make_the_count_larger() -> None:
     runs = [_run(n, f"2026-01-0{n}T00:00:00Z", "1.33", scale_to_zero="") for n in (1, 2, 3)]
     page = acc.page(runs)
-    assert "**1 different predictions**" in page and "1 of 1 hold today" in page and "3 times" in page
+    assert "**1 different predictions**" in page and "1 of 1 hold today" in page and "3 CI runs" in page
 
 
 def test_a_version_a_prediction_was_not_made_on_says_so() -> None:
@@ -85,6 +85,11 @@ def test_the_committed_record_holds_the_first_runs_misses() -> None:
         ("1.35", "scale-statefulset"), ("1.35", "delete-namespace"),
         ("1.37", "scale-statefulset"), ("1.37", "delete-statefulset"),
     }  # fmt: skip
+
+
+def test_a_case_that_is_asked_another_way_now_keeps_its_miss_and_leaves_the_count() -> None:
+    page = acc.page([_run(1, "2026-01-01T00:00:00Z", "1.33", scale_to_zero="", subresources_only="it was refused")])
+    assert "1 of 1 hold today" in page and "it was refused" in page
 
 
 def test_only_a_run_id_is_put_in_a_request() -> None:
