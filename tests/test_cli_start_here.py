@@ -87,10 +87,10 @@ def test_a_command_the_short_help_leaves_out_still_works(capsys: pytest.CaptureF
 
 
 def test_the_readme_opens_with_the_check_before_a_change() -> None:
-    """The first block a reader copies: every line parses, and it holds nothing the last release lacks (G612)."""
+    """The first block a reader copies: every line parses (G612)."""
     text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     first = text.split("```bash\n", 1)[1].split("```", 1)[0].splitlines()
-    assert first[0] == "kube-noob hook install --claude-code --user --write"
+    assert first[0] == "kube-noob hook install --write"
     parser = cli.build_parser()
     assert [parser.parse_args(shlex.split(line)[1:]).cmd for line in first] == ["hook", "verify"]
     lead = " ".join(text.split("```bash\n", 1)[0].split())

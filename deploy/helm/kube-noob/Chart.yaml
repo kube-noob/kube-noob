@@ -2,8 +2,8 @@ apiVersion: v2
 name: kube-noob
 description: Kubernetes, OpenShift and ROSA audit, debugging and learning tools as an MCP server. No AI inside; offline by default.
 type: application
-version: 0.16.0
-appVersion: "0.16.0"
+version: 0.17.0
+appVersion: "0.17.0"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/kube-noob/kube-noob
 sources:
@@ -22,60 +22,22 @@ annotations:
     - name: website
       url: https://kube-noob.com
   artifacthub.io/changes: |
-    - "Explaining a long one-line Kyverno denial cost seconds of CPU (G600)."
-    - "The directory plugin's icon is where the directory reads it."
-    - "A Pod that ran `spc_t`, unconfined AppArmor or an unsafe sysctl passed the gate (G599)."
-    - "`doctor` names Ed25519 among the primitives it calls (G591)."
-    - "`kexec` of a kernel read contained (G597)."
-    - "A path under `/proc/1/root` read contained (G596)."
-    - "`sysctl -w` of a kernel control, or a write to that `/proc` file, read contained (G595)."
-    - "`setpriv` or `capsh` that keeps privilege read contained (G594)."
-    - "`pivot_root` of a path read contained (G593)."
-    - "A quiet sensor had no learning cut, so silence could be read as enforcement (G592)."
-    - "An Ed25519 signature can be checked offline, and the private key is not in the package (G591)."
-    - "`chmod` that sets the setuid or setgid bit read contained (G590)."
-    - "`iptables -F` or `nft flush ruleset` read contained (G589)."
-    - "`unshare` of a namespace, or `chroot` of a path, read contained (G588)."
-    - "`kube-noob doctor` names the code and the known-issues corpus it is running (G587)."
-    - "A redirect onto a host startup file read as a script (G586)."
-    - "`dd if=` of a host disk or `/dev/mem` read contained (G585)."
-    - "`modprobe` or `insmod` read contained (G584)."
-    - "`mount` of proc, sysfs, cgroup or a host disk read contained (G583)."
-    - "`xxd -r` or `openssl enc -d` piped into a shell read as a script (G582)."
-    - "`curl | sh` and `wget | bash` read as a script (G581)."
-    - "`base64 -d` piped into a shell read as a script (G580)."
-    - "A command line that names the ServiceAccount token read contained (G579)."
-    - "`kubectl` or `oc` inside the pod, talking to the API, read contained (G578)."
-    - "A shell piped to `nc` through `mkfifo` read contained (G577)."
-    - "`ssh -R` from the pod read contained (G576)."
-    - "`nsenter` into another namespace read contained (G575)."
-    - "`python -c` that calls a shell read contained (G574)."
-    - "`busybox nc -e /bin/sh` read contained (G573)."
-    - "A process in an init container after it had exited read as that init container (G572)."
-    - "`nc -e /bin/sh` in an image that has a shell read contained (G571)."
-    - "A network redirect under another name read contained (G570)."
-    - "`curl -X DELETE https://kubernetes.default.svc/api/v1/namespaces/prod` was allowed (G561)."
-    - "A time a second on the wrong side of another clock decided (G560)."
-    - "`crictl exec` on the node into a reviewed container was dropped as a host process (G559)."
-    - "A pod's token used from its node read as the pod's own, even where the pod's traffic was not masqueraded (G558)."
-    - "An audit ended without saying what to do next (G555)."
-    - "A pod's address was taken as its own before the pod existed (G557)."
-    - "No lesson followed a change after it was stored (G554)."
-    - "Deleting a stretch of the audit log but another node's Lease renewals hid it (G556)."
-    - "A containment receipt binds the code that decided, not only its version (G553)."
-    - "An `--audit-policy` that was not the cluster's was believed (G552)."
-    - "Falco's terminal-shell rule copied under another name was only a note (G551)."
-    - "A quiet cluster's audit log could lose three minutes unnoticed (G550)."
-    - "A reviewed workload's service account token that names no pod was never compared (G549)."
-    - "A write dated just before `--collected-at` was taken to be in the input, whether or not it was (G548)."
-    - "A shell in a container the pod spec does not name was listed and the workload read contained (G547)."
-    - "A sensor proven at one moment read as proven for the whole review (G546)."
-    - "`kube-noob --help` listed 53 commands and said nothing about where to start (G545)."
-    - "Blinding the sensor before acting read contained, exit 0 (G544)."
+    - "The README opens with the check before an agent changes a cluster (G612)."
+    - "`kube-noob --help` lists eight commands instead of all of them (G611)."
+    - "`verify` and the hook printed two kinds of credential back (G610)."
+    - "The check before a cluster change works in OpenAI Codex, and one command installs it (G610)."
+    - "`kube-noob plan` says what a command would break before it runs (G607)."
+    - "`verify` allowed `kubectl scale deploy/web --replicas=0`, and an agent's hook let it through in silence (G601)."
+    - "An agent could read every Secret in the cluster and `verify` called it an allow (G602)."
+    - "`kubectx prod` was allowed and `kubectl config use-context prod`, which it is, asked (G603)."
+    - "A line `verify` had nothing to say about was called an allow (G604)."
+    - "Commands that destroy data outside Kubernetes ask (G605)."
+    - "Removing a pod's label was allowed although it takes the pod out of its Service (G606)."
+    - "Other spellings of a Secret read ask too (G608)."
   artifacthub.io/containsSecurityUpdates: "false"
   artifacthub.io/images: |
     - name: kube-noob
-      image: ghcr.io/kube-noob/kube-noob:0.16.0
+      image: ghcr.io/kube-noob/kube-noob:0.17.0
   charts.openshift.io/name: kube-noob
   charts.openshift.io/provider: kube-noob
   charts.openshift.io/supportURL: https://github.com/kube-noob/kube-noob/issues
