@@ -207,7 +207,9 @@ def test_the_default_cluster_verbs_are_a_subset_of_get_list_watch(access: Any) -
     assert access.verbs and "get" in access.verbs, "the verbs must be derived, not empty"
     assert set(access.verbs) <= READ, access.verbs
     assert set(access.http_methods) == {"GET"}
-    assert set(access.kubectl_subcommands) <= {"get", "logs", "version"}, access.kubectl_subcommands
+    # The two `config` reads print the local kubeconfig's context and namespace; neither sends a request.
+    local = {"config current-context", "config view"}
+    assert set(access.kubectl_subcommands) <= {"get", "logs", "version"} | local, access.kubectl_subcommands
 
 
 def test_the_backend_never_asks_to_watch(access: Any) -> None:

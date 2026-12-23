@@ -2014,6 +2014,10 @@ kube-noob plan -f shop.yaml -f volumes.yaml 'kubectl -n shop delete deploy web'
 | 1 | deny | Something breaks, is destroyed, or blocks the command |
 | 5 | not determined | Something was not read, or it does not model the command |
 
+A file can only show what it holds. When an export has no disruption budget in a namespace, `plan` cannot tell "none"
+from "not exported", so it answers not determined and never allow. To judge a drain from files, export the pods of every
+namespace (`kubectl get pods -A -o yaml`). Reading the cluster with `--cluster-enabled` settles both.
+
 What it does not see: clients that reach pods without a Service, whether the cluster has room for a replacement, custom
 resources in a namespace, and anything that changes between the reading and the command.
 

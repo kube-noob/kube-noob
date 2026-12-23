@@ -52,6 +52,10 @@ _KINDS: dict[str, tuple[str, str, str]] = {
     for spelling in spellings.split()
 }
 
+_KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
+    "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
+    "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
+}  # fmt: skip
 _WORKLOADS = ("deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs")
 #: What a namespace holds that this reads. Everything else in it is deleted too, and is named as not read.
 _IN_NAMESPACE = (*_WORKLOADS, "pods", "services", "ingresses", "persistentvolumeclaims")
@@ -108,21 +112,17 @@ class LiveWorld:
 
 
 class FileWorld:
-    """Objects exported to files. A file cannot say that a kind it holds none of does not exist, so an absent kind is
-    not read; one that is there is taken as the whole of it, which the output says."""
+    """Objects exported to files. A file cannot say that a kind it holds none of does not exist, nor that a namespace
+    it holds none of that kind in has none, so both are not read; what is there is taken as the whole of it, which the
+    output says."""
 
     def __init__(self, text: str) -> None:
         from kube_noob.yamlio import load_documents
 
-        self.source = "the files given (taken as the whole cluster for each kind they hold)"
+        self.source = "the files given (taken as the whole of each kind in each namespace they hold)"
         self.unread: dict[str, str] = {}
         self._by: dict[str, list[Obj]] = {}
-        plurals = {kind: plural for plural, kind, _ in _KINDS.values()}
-        plurals |= {
-            "PersistentVolume": "persistentvolumes", "PodDisruptionBudget": "poddisruptionbudgets",
-            "HorizontalPodAutoscaler": "horizontalpodautoscalers", "Route": "routes", "HTTPRoute": "httproutes",
-            "Node": "nodes",
-        }  # fmt: skip
+        plurals = {kind: plural for plural, kind in _KIND_OF.items()}
         for doc in load_documents(text):
             data = doc.data
             if not isinstance(data, dict):
@@ -138,11 +138,12 @@ class FileWorld:
             )
 
     def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
-        found = self._by.get(resource)
-        if found is None:
-            self.unread[resource] = "the files hold none, which does not mean the cluster has none"
+        found = [o for o in self._by.get(resource, []) if namespace is None or _ns(o) == namespace]
+        if not found:
+            where = f"{resource} in {namespace}" if namespace else resource
+            self.unread[where] = "the files hold none, which does not mean the cluster has none"
             return None
-        return [o for o in found if namespace is None or _ns(o) == namespace]
+        return found
 
 
 def _meta(o: Obj) -> Obj:
@@ -162,6 +163,67 @@ def _sub(o: Any, *path: str) -> Any:
     for p in path:
         o = o.get(p) if isinstance(o, dict) else None
     return o
+
+
+#: The fields read of each kind and the type each must have, `[]` for each item of a list. An object that breaks one
+#: is not read: `null` or a string where a list belongs would otherwise count as nothing there.
+_SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
+    "": {"metadata.name": str, "metadata.namespace": str, "metadata.labels": dict, "metadata.annotations": dict,
+         "metadata.ownerReferences": list, "metadata.ownerReferences[]": dict},
+    "Pod": {"status.phase": str, "status.conditions": list, "status.conditions[]": dict, "spec.nodeName": str,
+            "spec.volumes": list, "spec.volumes[]": dict, "spec.volumes[].persistentVolumeClaim": dict},
+    "Deployment": {"spec": dict, "spec.replicas": int, "spec.strategy": dict, "spec.strategy.type": str,
+                   "spec.strategy.rollingUpdate": dict, "spec.paused": bool},
+    "StatefulSet": {"spec": dict, "spec.replicas": int, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
+                    "spec.updateStrategy.rollingUpdate": dict, "spec.updateStrategy.rollingUpdate.partition": int,
+                    "spec.volumeClaimTemplates": list, "spec.volumeClaimTemplates[]": dict,
+                    "spec.persistentVolumeClaimRetentionPolicy": dict},
+    "DaemonSet": {"spec": dict, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
+                  "spec.updateStrategy.rollingUpdate": dict},
+    "ReplicaSet": {"spec": dict, "spec.replicas": int},
+    "CronJob": {"spec": dict, "spec.suspend": bool},
+    "Service": {"spec": dict, "spec.selector": dict, "spec.type": str, "spec.publishNotReadyAddresses": bool},
+    "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
+    "PersistentVolume": {"spec": dict, "spec.persistentVolumeReclaimPolicy": str, "spec.capacity": dict},
+    "HorizontalPodAutoscaler": {"spec": dict, "spec.scaleTargetRef": dict},
+    "PodDisruptionBudget": {"spec": dict, "spec.selector": dict, "spec.selector.matchLabels": dict,
+                            "spec.selector.matchExpressions": list, "spec.selector.matchExpressions[]": dict,
+                            "spec.selector.matchExpressions[].values": list,
+                            "spec.selector.matchExpressions[].values[]": str, "status": dict},
+    "Ingress": {"spec": dict, "spec.defaultBackend": dict, "spec.defaultBackend.service": dict,
+                "spec.defaultBackend.service.name": str, "spec.rules": list, "spec.rules[]": dict,
+                "spec.rules[].host": str, "spec.rules[].http": dict, "spec.rules[].http.paths": list,
+                "spec.rules[].http.paths[]": dict, "spec.rules[].http.paths[].backend": dict,
+                "spec.rules[].http.paths[].backend.service": dict,
+                "spec.rules[].http.paths[].backend.service.name": str},
+    "Route": {"spec": dict, "spec.host": str, "spec.to": dict, "spec.to.name": str, "spec.alternateBackends": list,
+              "spec.alternateBackends[]": dict, "spec.alternateBackends[].name": str},
+    "HTTPRoute": {"spec": dict, "spec.hostnames": list, "spec.hostnames[]": str, "spec.rules": list,
+                  "spec.rules[]": dict, "spec.rules[].backendRefs": list, "spec.rules[].backendRefs[]": dict,
+                  "spec.rules[].backendRefs[].name": str, "spec.rules[].backendRefs[].namespace": str},
+}  # fmt: skip
+
+
+def _malformed(o: Obj, kind: str) -> str | None:
+    """The first field of the object this cannot read, by the API's own types, or None. The API server refuses all of
+    these, so it is a file that was edited or cut short. Only `spec` must be there; any other field may be absent."""
+
+    def values(path: str) -> list[Any]:
+        found: list[Any] = [o]
+        for step in path.split("."):
+            name, each = step.removesuffix("[]"), step.endswith("[]")
+            found = [v[name] for v in found if isinstance(v, dict) and v.get(name) is not None]
+            if each:
+                found = [x for v in found if isinstance(v, list) for x in v]
+        return found
+
+    for path, wanted in {**_SHAPE[""], **_SHAPE.get(kind, {})}.items():
+        found = values(path)
+        if path == "spec" and not found:
+            return path
+        if any(not isinstance(v, wanted) or (wanted is int and isinstance(v, bool)) for v in found):
+            return path
+    return None
 
 
 def _strings(v: Any) -> dict[str, str]:
@@ -282,7 +344,7 @@ def _parse(verb: str, words: list[str]) -> _Args:
         if t.startswith("--"):
             name, eq, value = t.partition("=")
         else:
-            name, eq, value = _SHORT.get(t[1], t), "=" if len(t) > 2 else "", t[2:].removeprefix("=")
+            name, eq, value = _SHORT.get(t[1], t[:2]), "=" if len(t) > 2 else "", t[2:].removeprefix("=")
         if name not in known:
             raise _NotRead(f"it carries {name[:40]}, a flag this does not model for {verb}")
         if known[name] and not eq:
@@ -324,7 +386,10 @@ def read_command(text: str) -> _Command:
         raise _NotRead("it takes input this does not see")
     run_time = next((w for w in cmd.words if w.dynamic or w.glob), None)
     if run_time is not None:
-        raise _NotRead(f"{run_time.raw[:40]!r} is only known when the line runs")
+        raw = run_time.raw
+        # A flag is named and not shown: what follows it may be a credential.
+        shown = raw if not raw.startswith("-") else raw.split("=", 1)[0] if raw.startswith("--") else raw[:2]
+        raise _NotRead(f"{shown[:40]!r} is only known when the line runs")
     words = [w.text for w in cmd.words[1:]]
     if tool == "helm":
         at = next((i for i, w in enumerate(words) if w in {"uninstall", "delete", "un", "del"}), -1)
@@ -414,16 +479,31 @@ class _Model:
         self.replaced: dict[Key, Obj] = {}
         self.gone: list[tuple[str, Obj]] = []  # (kind, object) deleted by the command
         self.less: list[tuple[list[Obj], int, bool]] = []  # a workload's pods, how many stop, not-ready first
+        self.rolling: list[tuple[list[Obj], int]] = []  # a workload's pods, how many ready ones are down at once
 
     # reading
 
     def need(self, resource: str, namespace: str | None, why: str) -> list[Obj]:
-        found = self.w.items(resource, namespace)
+        found = self.items(resource, namespace)
         if found is None:
             where = f" in {namespace}" if namespace else ""
             self.miss(f"{resource}{where} could not be read, so {why}")
             return []
         return found
+
+    def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
+        """What the world holds, without the objects that cannot be read, each of which is said."""
+        found = self.w.items(resource, namespace)
+        if found is None:
+            return None
+        kept = []
+        for o in found:
+            bad = _malformed(o, _KIND_OF[resource])
+            if bad is None:
+                kept.append(o)
+            else:
+                self.miss(f"{_KIND_OF[resource]} {_ns(o)}/{_name(o)} has a {bad} that is missing or not of its type")
+        return kept
 
     def miss(self, why: str) -> None:
         if why not in self.out.missing:
@@ -468,7 +548,7 @@ class _Model:
         found = self.need(plural, ns, f"whether {kind.lower()} {name or 'objects'} exists is not known")
         if name:
             found = [o for o in found if _name(o) == name]
-            if not found and self.w.items(plural, ns) is not None:
+            if not found and self.items(plural, ns) is not None:
                 where = "" if kind == "Namespace" else f" in namespace {self.ns}"
                 self.miss(
                     f"no {kind} named {name}{where} was found, so the command would fail or meets another cluster"
@@ -550,6 +630,15 @@ class _Model:
             return
         self.out.deletes.append(who)
         self.gone.append((kind, o))
+        if kind == "Ingress" and _ingress_backends(o):
+            self.out.breaks.append(f"{who} is deleted, so nothing routes {_ingress_host(o)} to its Services")
+        if kind == "CronJob" and above is None:
+            if _sub(o, "spec", "suspend") is True:
+                self.out.notes.append(f"{who} is suspended, so no run was due")
+            else:
+                self.out.ends.append(f"{who} is deleted, so its schedule never runs again")
+        if kind == "PersistentVolumeClaim":
+            self._in_use(o)
         if kind in {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"}:
             pods = self.pods_of(kind, o)
             if above is not None:
@@ -561,6 +650,22 @@ class _Model:
                     self.out.ends.append(f"{who} is deleted with {_count(n, 'running pod')}")
             if kind == "StatefulSet":
                 self.retention(o, "whenDeleted", [p for p in pods if _active(p)])
+
+    def _in_use(self, claim: Obj) -> None:
+        """The pvc-protection finalizer holds a deleted claim until no pod mounts it, and it is gone after that."""
+        users = [
+            p
+            for p in self.pods(_ns(claim))
+            if _active(p)
+            and any(
+                _sub(v, "persistentVolumeClaim", "claimName") == _name(claim) for v in _sub(p, "spec", "volumes") or []
+            )
+        ]
+        if users:
+            self.out.breaks.append(
+                f"the claim {_ns(claim)}/{_name(claim)} is mounted by {_names(users)}: it is removed as soon as that "
+                "stops, and the replacement does not get this volume"
+            )
 
     def _namespace(self, ns: Obj) -> None:
         name = _name(ns)
@@ -607,22 +712,36 @@ class _Model:
             return
         if not pods:
             return
-        if (
-            named == "Recreate"
-            or (kind == "StatefulSet" and len(pods) == 1)
-            or (kind == "DaemonSet" and len(pods) == 1)
-        ):
+        rolling = _sub(how, "rollingUpdate") or {}
+        if kind == "StatefulSet" and rolling.get("partition"):
+            held = rolling["partition"]
+            pods = [p for p in pods if _ordinal(p) >= held]
+            self.out.notes.append(f"{who} has partition {held}: pods below that ordinal keep running as they are")
+            if not pods:
+                return
+        n = len(pods)
+        down: int | None
+        if named == "Recreate":
+            down = n
+        elif kind == "Deployment":
+            down = _unavailable(rolling, _sub(o, "spec", "replicas"))
+        elif kind == "DaemonSet":
+            down = _daemons_down(rolling, n)
+        else:
+            down = _share(rolling.get("maxUnavailable"), "1", n, up=True)
+            down = max(1, down) if down is not None else None
+        if down is None:
+            self.miss(f"{who} has a rolling update setting this cannot read")
+            return
+        if down >= n:
             self.replace(pods)
             return
-        if kind == "Deployment":
-            down = _unavailable(_sub(how, "rollingUpdate") or {}, _sub(o, "spec", "replicas"))
-            if down is None:
-                self.miss(f"{who} has a rolling update setting this cannot read")
-                return
-            if down >= len(pods):
-                self.replace(pods)
-                return
-        self.out.replaces.append(f"{who}: {_count(len(pods), 'pod')}, a few at a time")
+        if kind != "StatefulSet":
+            # These two take the pods that are not ready first, and count them as down.
+            down = max(0, down - sum(1 for p in pods if _ready(p) is False))
+        if down:
+            self.rolling.append((pods, down))
+        self.out.replaces.append(f"{who}: {_count(n, 'pod')}, {down or 'none'} of the ready ones down at a time")
 
     def drain(self) -> None:
         if len(self.args.positional) != 1:
@@ -630,7 +749,10 @@ class _Model:
         node = self.args.positional[0].removeprefix("node/").removeprefix("nodes/")
         everywhere = self.need("pods", None, "which pods the node runs is not known")
         here = [p for p in everywhere if _sub(p, "spec", "nodeName") == node and _active(p)]
-        if not here and self.w.items("pods") is not None:
+        if isinstance(self.w, FileWorld) and not any(_ns(p) == "kube-system" for p in everywhere):
+            # Every cluster runs pods there, so an export without one is not of every namespace.
+            self.miss(f"the files hold no pod of kube-system, so they are not all the pods {node} may run")
+        if not here and self.items("pods") is not None:
             self.miss(f"no pod runs on a node named {node}, so either it is empty or the name is wrong")
         evicted: list[Obj] = []
         empties, bare, daemons = [], [], 0
@@ -669,12 +791,17 @@ class _Model:
         self.out.notes.append("whether the other nodes have room for the evicted pods is not judged")
 
     def _budgets_block(self, evicted: list[Obj]) -> None:
+        # The eviction API asks no budget about a pod that has not started.
+        evicted = [p for p in evicted if _sub(p, "status", "phase") != "Pending"]
+        budgets: dict[Key, int] = {}
         for ns in sorted({_ns(p) for p in evicted}):
             mine = [p for p in evicted if _ns(p) == ns]
             for b in self.need("poddisruptionbudgets", ns, "whether a disruption budget blocks the drain is not known"):
                 hit = [p for p in mine if self._selected(b, p)]
                 if not hit:
                     continue
+                for p in hit:
+                    budgets[(_ns(p), _name(p))] = budgets.get((_ns(p), _name(p)), 0) + 1
                 left = _sub(b, "status", "disruptionsAllowed")
                 if not isinstance(left, int):
                     self.miss(f"PodDisruptionBudget {ns}/{_name(b)} does not say how many disruptions it allows now")
@@ -687,6 +814,12 @@ class _Model:
                     self.out.notes.append(
                         f"PodDisruptionBudget {ns}/{_name(b)} allows {left} at a time, so {_names(hit)} leave in turn"
                     )
+
+        for key in sorted(k for k, n in budgets.items() if n > 1):
+            self.out.blocks.append(
+                f"pod {key[0]}/{key[1]} is under {budgets[key]} PodDisruptionBudgets, and the eviction API refuses a "
+                "pod with more than one"
+            )
 
     def _selected(self, budget: Obj, pod: Obj) -> bool:
         got = selects(_sub(budget, "spec", "selector"), _strings(_meta(pod).get("labels")))
@@ -729,7 +862,7 @@ class _Model:
             self.out.notes.append(f"{who} is managed by Flux, which may put it back")
 
     def autoscaled(self, kind: str, o: Obj, want: int) -> None:
-        for h in self.w.items("horizontalpodautoscalers", _ns(o)) or []:
+        for h in self.items("horizontalpodautoscalers", _ns(o)) or []:
             ref = _sub(h, "spec", "scaleTargetRef") or {}
             if isinstance(ref, dict) and ref.get("kind") == kind and ref.get("name") == _name(o):
                 does = "stops working while the count is 0" if want == 0 else "sets the count again"
@@ -768,7 +901,7 @@ class _Model:
             return
         volumes_read = self.need("persistentvolumes", None, "whether the data is deleted or kept is not known")
         by_name = {_name(v): v for v in volumes_read}
-        readable = self.w.items("persistentvolumes") is not None
+        readable = self.items("persistentvolumes") is not None
         for (ns, name), c in sorted(claims.items()):
             bound = _sub(c, "spec", "volumeName")
             if not bound:
@@ -794,7 +927,9 @@ class _Model:
     def _services(self) -> None:
         deleted = {(_ns(o), _name(o)) for kind, o in self.gone if kind == "Service"}
         touched = {k[0] for k in self.stopped} | {k[0] for k in self.replaced} | {k[0] for k in deleted}
-        touched |= {_ns(p) for pods, _, _ in self.less for p in pods}
+        touched |= {_ns(p) for pods, _, _ in self.less for p in pods} | {
+            _ns(p) for pods, _ in self.rolling for p in pods
+        }
         dark: dict[Key, bool] = {}
         for ns in sorted(touched):
             pods = [p for p in self.pods(ns) if _active(p)]
@@ -825,7 +960,12 @@ class _Model:
         states = {(_ns(p), _name(p)): True if any_state else _ready(p) for p in behind}
         leaving = [k for k in states if k in self.stopped or k in self.replaced]
         shrinking = [x for x in self.less if any((_ns(p), _name(p)) in states for p in x[0])]
-        if not deleted and not leaving and not shrinking:
+        rolling = [
+            (sum(1 for p in x[0] if states.get((_ns(p), _name(p)))), x[1])
+            for x in self.rolling
+            if any((_ns(p), _name(p)) in states for p in x[0])
+        ]
+        if not deleted and not leaving and not shrinking and not rolling:
             return None
         if any(v is None for v in states.values()):
             self.miss(f"whether the pods behind {who} are ready is not recorded")
@@ -847,7 +987,8 @@ class _Model:
             self.out.breaks.append(f"{who} loses its last ready endpoint ({before} now)")
             return True
         steady = sum(1 for k, v in states.items() if v and k not in self.stopped and k not in self.replaced)
-        if not steady and self.replaced:
+        steady -= sum(min(ready, down) for ready, down in rolling)
+        if steady <= 0 and (self.replaced or rolling):
             self.out.interrupts.append(f"{who} has no ready endpoint until a replacement pod is ready")
             return False
         if after < before:
@@ -856,7 +997,7 @@ class _Model:
 
     def _fronts(self, ns: str, dark: dict[str, bool]) -> None:
         for resource, kind, backends, host in _FRONTS:
-            for f in self.w.items(resource, ns) or []:
+            for f in self.items(resource, ns) or []:
                 hit = sorted(n for n in backends(f) if n in dark)
                 if hit:
                     says = f"{kind} {ns}/{_name(f)} ({host(f)}) sends traffic to {', '.join(hit)}"
@@ -867,7 +1008,7 @@ class _Model:
         if any(kind == "Namespace" for _, kind, _ in _safe_targets(self.args)):
             return  # the budgets go with the namespace
         for ns in sorted({k[0] for k in self.stopped} | {_ns(p) for pods, _, _ in self.less for p in pods}):
-            for b in self.w.items("poddisruptionbudgets", ns) or []:
+            for b in self.need("poddisruptionbudgets", ns, "whether a disruption budget is broken is not known"):
                 floor, healthy = _sub(b, "status", "desiredHealthy"), _sub(b, "status", "currentHealthy")
                 if not isinstance(floor, int) or not isinstance(healthy, int) or floor <= 0:
                     continue
@@ -913,20 +1054,35 @@ def _unavailable(rolling: Any, replicas: Any) -> int | None:
     if not isinstance(rolling, dict) or not isinstance(total, int):
         return None
 
-    def of(value: Any, default: str, up: bool) -> int | None:
-        value = default if value is None else value
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        m = re.match(r"(\d{1,3})%\Z", str(value))
-        if m is None:
-            return None
-        share = int(m.group(1)) * total / 100
-        return math.ceil(share) if up else math.floor(share)
-
-    down, surge = of(rolling.get("maxUnavailable"), "25%", False), of(rolling.get("maxSurge"), "25%", True)
+    down = _share(rolling.get("maxUnavailable"), "25%", total, up=False)
+    surge = _share(rolling.get("maxSurge"), "25%", total, up=True)
     if down is None or surge is None:
         return None
     return 1 if down == 0 and surge == 0 else down
+
+
+def _share(value: Any, default: str, total: int, *, up: bool) -> int | None:
+    """An IntOrString: a count, or a percentage of ``total``."""
+    value = default if value is None else value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    m = re.match(r"(\d{1,3})(%?)\Z", str(value))
+    if m is None:
+        return None
+    if not m.group(2):
+        return int(m.group(1)) if value == default else None  # the API takes "2" for no count
+    share = int(m.group(1)) * total / 100
+    return math.ceil(share) if up else math.floor(share)
+
+
+def _daemons_down(rolling: Obj, nodes: int) -> int | None:
+    """How many pods of a DaemonSet a rolling update takes down at once: both values round up, 1 by default, and with
+    a surge the old pod stays until the new one is ready (daemon util UnavailableCount and SurgeCount)."""
+    surge = _share(rolling.get("maxSurge"), "0", nodes, up=True)
+    down = _share(rolling.get("maxUnavailable"), "1", nodes, up=True)
+    if surge is None or down is None:
+        return None
+    return 0 if surge else max(1, down)
 
 
 def _ingress_backends(o: Obj) -> set[str]:

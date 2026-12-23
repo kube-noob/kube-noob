@@ -6300,6 +6300,12 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         if current is None:
             if context is not None:
                 raise ConfigError("the in-cluster backend reads this cluster only; the command names a context")
+            named = [Path(p) for p in os.environ.get("KUBECONFIG", "").split(os.pathsep) if p]
+            if any(p.is_file() for p in named or [Path.home() / ".kube" / "config"]):
+                raise ConfigError(
+                    "kubectl in this pod uses its kubeconfig, which may name another cluster than the one the "
+                    "in-cluster backend reads: set `cluster.backend: kubectl`"
+                )
             return impact.LiveWorld(backend), None, None
         found, namespace = current()
         return impact.LiveWorld(backend), found, namespace
