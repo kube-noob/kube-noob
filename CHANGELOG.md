@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.17.0 - 2026-12-23
+
 - **The README opens with the check before an agent changes a cluster (G612).**
 - **`kube-noob --help` lists eight commands instead of all of them (G611).** They are the ones to know first, starting with the check before a change. `kube-noob --help-all` lists every command, and none was removed.
 - **`verify` and the hook printed two kinds of credential back (G610).** `helm registry login -p` and `docker login -p` passwords, and the body of a `kubectl patch` of a Secret, are now shown as `...`.
