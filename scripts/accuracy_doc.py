@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""The accuracy record: what kube-noob predicted on real clusters, and what happened (G614).
+
+CI predicts what a command or a broken webhook will do, does it on a disposable cluster of every supported Kubernetes
+version, and compares (scripts/plan_kind_test.py, scripts/webhook_kind_test.py). ``--add RUN`` reads the logs of one CI
+run and appends its results to docs/accuracy-record.json; without it the page docs/accuracy.md is written from that
+file, and ``--check`` fails when the two differ.
+
+A miss is never taken out. Repeating the same commands is not new evidence, so the page leads with how many different
+predictions there are, and not with how often they were run.
+
+Usage: python scripts/accuracy_doc.py [--check | --add RUN_ID ...]   (--add needs gh and the repository)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+RECORD = ROOT / "docs" / "accuracy-record.json"
+PAGE = ROOT / "docs" / "accuracy.md"
+REPO = "kube-noob/kube-noob"
+_JOB = re.compile(r"e2e-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
+_LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
+
+#: Every prediction there is, by its case in the two scripts, and what it asks in words.
+#: tests/test_accuracy_doc.py fails when a script gains a case that is not here.
+PLAN = {
+    "scale-to-zero": "Scale a Deployment to 0",
+    "scale-down": "Scale a Deployment from 3 to 1",
+    "scale-statefulset": "Scale a StatefulSet from 2 to 1",
+    "delete-one-pod": "Delete one pod of three",
+    "delete-last-pod": "Delete the only pod behind a Service: it is down until the new one is ready",
+    "scale-up": "Scale a Deployment from 3 to 5",
+    "restart-deployment": "Restart a Deployment: its Service answers throughout",
+    "restart-statefulset": "Restart a StatefulSet of 2: its Service answers throughout",
+    "delete-deployment": "Delete a Deployment",
+    "delete-statefulset": "Delete a StatefulSet with volumes",
+    "delete-service": "Delete a Service",
+    "delete-namespace": "Delete a namespace",
+}
+WEBHOOK = {
+    "namespace-label": "A webhook limited by a namespace label",
+    "namespace-name": "A webhook limited by a namespace name",
+    "object-label": "A webhook limited by an object label",
+    "every-resource": "A webhook for every resource",
+    "subresources-and-all": "A rule for `pods/*`, which covers pods too",
+    "one-subresource": "A rule for one subresource",
+    "other-operation": "A webhook for another operation",
+    "cluster-scoped": "A cluster-scoped object, whatever the namespace selector",
+    "cluster-scope-off": "A rule whose scope leaves cluster-scoped objects out",
+    "namespace-object": "A Namespace, matched on its own labels",
+    "fails-open": "A webhook that fails open",
+    "start-control": "A deleted pod comes back when no webhook is down",
+    "start-create": "It does not when creating pods is refused",
+    "start-binding": "It does not when binding pods to nodes is refused",
+    "start-status": "It does not when reporting pods ready is refused",
+}
+#: Cases that were run once and are asked another way now. Their misses stay on the page.
+RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
+WORDS = {**PLAN, **WEBHOOK, **RETIRED}
+KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
+         ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
+
+
+def _gh(path: str) -> str:
+    gh = shutil.which("gh") or "/usr/bin/gh"
+    return subprocess.run([gh, "api", path], capture_output=True, text=True, timeout=120, check=True).stdout
+
+
+def results(log: str) -> dict[str, str]:
+    """case -> "" for a match, or what was wrong, from one job's log."""
+    out: dict[str, str] = {}
+    for line in log.splitlines():
+        m = _LINE.match(line)
+        if m and m.group(2) in WORDS:
+            out[m.group(2)] = "" if m.group(1) == "ok  " else m.group(3)[:400]
+    return out
+
+
+def add(run: str, record: list[dict[str, Any]]) -> int:
+    """Append the cluster jobs of one CI run that are not in the record yet. A job that printed no result is said."""
+    if not run.isdigit():
+        raise SystemExit(f"{run!r} is not a run id")
+    info = json.loads(_gh(f"repos/{REPO}/actions/runs/{run}"))
+    jobs = json.loads(_gh(f"repos/{REPO}/actions/runs/{run}/jobs?per_page=100"))["jobs"]
+    known = {(r["run"], r["kubernetes"]) for r in record}
+    new = 0
+    for job in jobs:
+        m = _JOB.search(job["name"])
+        if m is None or (int(run), m.group(1)) in known:
+            continue
+        found = results(_gh(f"repos/{REPO}/actions/jobs/{job['id']}/logs"))
+        if not found:
+            print(f"run {run}, Kubernetes {m.group(1)}: no prediction in its log ({job['conclusion']})")
+            continue
+        record.append({"run": int(run), "commit": info["head_sha"], "when": job["completed_at"],
+                       "kubernetes": m.group(1), "results": found})  # fmt: skip
+        new += 1
+    return new
+
+
+def _version(v: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in v.split("."))
+
+
+def page(record: list[dict[str, Any]]) -> str:
+    rows = sorted(record, key=lambda r: (r["when"], _version(r["kubernetes"])))
+    versions = sorted({r["kubernetes"] for r in rows}, key=_version)
+    latest: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    for r in rows:
+        for case, wrong in r["results"].items():
+            if case in RETIRED:
+                continue
+            latest[(case, r["kubernetes"])] = (wrong, r)
+    held = sum(1 for wrong, _ in latest.values() if not wrong)
+    runs = len({r["run"] for r in rows})
+    lines = [
+        "# How accurate is it? Predictions against real clusters",
+        "",
+        "<!-- Generated by scripts/accuracy_doc.py from accuracy-record.json; `--check` holds it in CI. -->",
+        "",
+        "kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, "
+        "does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and "
+        "stays on this page after it is fixed.",
+        "",
+        f"**{len({c for c, _ in latest})} different predictions**, each on Kubernetes {', '.join(versions)}: "
+        f"{held} of {len(latest)} hold today. The record covers {runs} CI runs. Making the same prediction again "
+        "guards against a regression; it is not evidence that other commands are predicted right.",
+        "",
+    ]
+    for _, title, cases in KINDS:
+        if not any(c in cases for c, _ in latest):
+            continue
+        lines += [f"## {title}", "", "| Prediction | " + " | ".join(versions) + " |", "|---|" + "---|" * len(versions)]
+        for case, words in cases.items():
+            cells = []
+            for v in versions:
+                got = latest.get((case, v))
+                cells.append("not run" if got is None else "right" if not got[0] else "**wrong**")
+            lines.append(f"| {words} | " + " | ".join(cells) + " |")
+        lines.append("")
+    misses = [(r, case, wrong) for r in rows for case, wrong in r["results"].items() if wrong]
+    lines += ["## Every miss", ""]
+    if misses:
+        lines += ["| When | Kubernetes | Prediction | What was wrong | Run |", "|---|---|---|---|---|"]
+        for r, case, wrong in misses:
+            words = WORDS[case]
+            said = wrong.replace("|", "\\|")
+            url = f"https://github.com/{REPO}/actions/runs/{r['run']}"
+            lines.append(f"| {r['when'][:10]} | {r['kubernetes']} | {words} | {said} | [{r['run']}]({url}) |")
+    else:
+        lines.append("None so far.")
+    lines += [
+        "",
+        "## What this does not show",
+        "",
+        "- Each prediction is one small case: a Deployment, a StatefulSet with volumes, two Services, or one webhook. "
+        "Your cluster is not that small.",
+        "- `drain` and `helm uninstall` are modelled and tested, and not run on a real cluster yet.",
+        "- Clients that reach pods without a Service, and whether there is room for new pods, are not predicted.",
+        "",
+        "Got one that is wrong? Open an issue with the command and what happened: it becomes a case here.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true")
+    group.add_argument("--add", nargs="+", metavar="RUN_ID")
+    a = parser.parse_args()
+    record: list[dict[str, Any]] = json.loads(RECORD.read_text(encoding="utf-8")) if RECORD.exists() else []
+    if a.add:
+        added = sum(add(run, record) for run in a.add)
+        record.sort(key=lambda r: (r["when"], _version(r["kubernetes"])))
+        RECORD.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+        print(f"added {added} cluster runs; {len(record)} in the record")
+    text = page(record)
+    if a.check:
+        if not PAGE.exists() or PAGE.read_text(encoding="utf-8") != text:
+            print("docs/accuracy.md is stale: run python scripts/accuracy_doc.py", file=sys.stderr)
+            return 1
+        print("docs/accuracy.md matches the record")
+        return 0
+    PAGE.write_text(text, encoding="utf-8")
+    print(f"wrote {PAGE.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

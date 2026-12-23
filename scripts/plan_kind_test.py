@@ -24,7 +24,7 @@ IMAGE = "registry.k8s.io/pause:3.10"
 KUBECTL = shutil.which("kubectl") or "/usr/local/bin/kubectl"
 KUBE_NOOB = shutil.which("kube-noob") or "/usr/local/bin/kube-noob"
 #: What APP runs when it is ready.
-PODS, VOLUMES = 5, 2
+PODS, VOLUMES, SERVICES = 6, 2, ["db", "one", "web"]
 #: What a scale of `web` from 3 to 1 takes away.
 SCALED_AWAY = 2
 
@@ -62,6 +62,27 @@ spec:
   - metadata: {{name: data}}
     spec: {{accessModes: [ReadWriteOnce], resources: {{requests: {{storage: 16Mi}}}}}}
 ---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {{name: one, namespace: {ns}}}
+spec:
+  replicas: 1
+  selector: {{matchLabels: {{app: one}}}}
+  template:
+    metadata: {{labels: {{app: one}}}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: c
+        image: "registry.k8s.io/e2e-test-images/agnhost:2.53"
+        args: [netexec, --http-port=8080]
+        readinessProbe: {{httpGet: {{path: /healthz, port: 8080}}, initialDelaySeconds: 8}}
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: one, namespace: {ns}}}
+spec: {{selector: {{app: one}}, ports: [{{port: 8080}}]}}
+---
 apiVersion: v1
 kind: Service
 metadata: {{name: web, namespace: {ns}}}
@@ -78,11 +99,20 @@ CASES = [
     ("scale-down", "kubectl -n {ns} scale deploy/web --replicas=1", "allow"),
     ("scale-statefulset", "kubectl -n {ns} scale sts/db --replicas=1", "allow"),
     ("delete-one-pod", "kubectl -n {ns} delete pod {web_pod}", "allow"),
+    ("delete-last-pod", "kubectl -n {ns} delete pod {one_pod}", "deny"),
+    ("scale-up", "kubectl -n {ns} scale deploy/web --replicas=5", "allow"),
+    ("restart-deployment", "kubectl -n {ns} rollout restart deploy/web", "allow"),
+    ("restart-statefulset", "kubectl -n {ns} rollout restart sts/db", "allow"),
     ("delete-deployment", "kubectl -n {ns} delete deploy web", "deny"),
     ("delete-statefulset", "kubectl -n {ns} delete sts db", "deny"),
     ("delete-service", "kubectl -n {ns} delete svc web", "deny"),
     ("delete-namespace", "kubectl delete ns {ns}", "deny"),
 ]
+
+
+#: Commands after which every pod with this prefix is a new one, and how many pods a command adds.
+TURNOVER = {"delete-last-pod": "one-", "restart-deployment": "web-", "restart-statefulset": "db-"}
+ADDED = {"scale-up": 2}
 
 
 def kubectl(*args: str, check: bool = True) -> str:
@@ -114,7 +144,14 @@ def state(ns: str) -> dict[str, Any]:
         if name in services and any((e.get("conditions") or {}).get("ready") for e in s.get("endpoints") or []):
             answering.add(name)
     volumes = [v["metadata"]["name"] for v in items("pv") if (v["spec"].get("claimRef") or {}).get("namespace") == ns]
-    return {"pods": sorted(pods), "ready": len(ready), "answering": sorted(answering), "volumes": sorted(volumes)}
+    uids = {p["metadata"]["name"]: p["metadata"]["uid"] for p in live}
+    return {
+        "pods": sorted(pods),
+        "uids": uids,
+        "ready": len(ready),
+        "answering": sorted(answering),
+        "volumes": sorted(volumes),
+    }
 
 
 def settle(ns: str, done: Any, seconds: int = 180) -> dict[str, Any]:
@@ -137,9 +174,10 @@ def predict(command: str) -> tuple[int, dict[str, Any]]:
     return p.returncode, json.loads(p.stdout)
 
 
-def broken(result: dict[str, Any], ns: str) -> list[str]:
+def broken(result: dict[str, Any], ns: str, how: str = "breaks") -> list[str]:
+    """The Services the prediction says end up dark (``breaks``) or are dark for a while (``interrupts``)."""
     head = f"Service {ns}/"
-    return sorted({r[len(head) :].split(" ", 1)[0] for r in result["breaks"] if r.startswith(head)})
+    return sorted({r[len(head) :].split(" ", 1)[0] for r in result[how] if r.startswith(head)})
 
 
 def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
@@ -148,28 +186,36 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
 
     def running(s: dict[str, Any]) -> bool:
         # Every pod ready, and not only created: a Service answers as soon as its first pod does.
-        return len(s["pods"]) == s["ready"] == PODS and s["answering"] == ["db", "web"] and len(s["volumes"]) == VOLUMES
+        return len(s["pods"]) == s["ready"] == PODS and s["answering"] == SERVICES and len(s["volumes"]) == VOLUMES
 
     before = settle(ns, running)
     if not running(before):
         raise RuntimeError(f"{name}: the application never became ready: {before}")
-    command = template.format(ns=ns, web_pod=next(p for p in before["pods"] if p.startswith("web-")))
+    pod = {k: next(p for p in before["pods"] if p.startswith(k + "-")) for k in ("web", "one")}
+    command = template.format(ns=ns, web_pod=pod["web"], one_pod=pod["one"])
     code, predicted = predict(command)
 
-    subprocess.run([KUBECTL, *command.split()[1:]], check=True, timeout=300)
+    dark, gaps = broken(predicted, ns), broken(predicted, ns, "interrupts")
+    left = sorted(set(SERVICES) - set(dark))
     stops = {s.split("/", 1)[1] for s in predicted["stops"]}
-    dark = broken(predicted, ns)
     lost = len(predicted["destroys"])
     gone_group = next((r for r in predicted["reduces"] if r.startswith("Deployment")), None)
-    want_pods = PODS - len(stops) - (SCALED_AWAY if gone_group else 0)
-    after = settle(
-        ns,
-        lambda s: (
+    want_pods = PODS - len(stops) - (SCALED_AWAY if gone_group else 0) + ADDED.get(name, 0)
+    old = {uid for pod_name, uid in before["uids"].items() if pod_name.startswith(TURNOVER.get(name, "/"))}
+    seen_dark: set[str] = set()
+
+    def done(s: dict[str, Any]) -> bool:
+        seen_dark.update(set(SERVICES) - set(s["answering"]))
+        return (
             len(s["pods"]) == want_pods
-            and s["answering"] == sorted({"db", "web"} - set(dark))
+            and s["answering"] == left
             and len(s["volumes"]) == VOLUMES - lost
-        ),
-    )
+            and not old & set(s["uids"].values())
+            and (not left or s["ready"] == want_pods)
+        )
+
+    subprocess.run([KUBECTL, *command.split()[1:]], check=True, timeout=300)
+    after = settle(ns, done)
     problems = []
     if predicted["verdict"] != verdict:
         problems.append(f"verdict {predicted['verdict']}, expected {verdict}: {predicted['notDetermined']}")
@@ -179,8 +225,12 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
         problems.append(f"{len(after['pods'])} pods are left and {want_pods} were predicted")
     if stops & set(after["pods"]):
         problems.append(f"predicted to stop and still there: {sorted(stops & set(after['pods']))}")
-    if after["answering"] != sorted({"db", "web"} - set(dark)):
+    if old & set(after["uids"].values()):
+        problems.append("a pod that should have been replaced is still the old one")
+    if after["answering"] != left:
         problems.append(f"answering now: {after['answering']}; predicted dark: {dark}")
+    if seen_dark != {*dark, *gaps}:
+        problems.append(f"dark at some moment: {sorted(seen_dark)}; predicted: {sorted({*dark, *gaps})}")
     if len(after["volumes"]) != VOLUMES - lost:
         problems.append(f"{len(after['volumes'])} volumes are left and {VOLUMES - lost} were predicted")
     if verdict != "deny" or name != "delete-namespace":

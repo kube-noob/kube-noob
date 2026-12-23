@@ -1,0 +1,822 @@
+[
+ {
+  "run": 51282816112,
+  "commit": "75105649c98d16ca6dccceb4ce4cac3a59c3b4b0",
+  "when": "2026-12-23T08:32:28Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51282816112,
+  "commit": "75105649c98d16ca6dccceb4ce4cac3a59c3b4b0",
+  "when": "2026-12-23T08:32:35Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "verdict not-determined, expected allow: ['whether the pods behind Service plan-scale-statefulset/db are ready is not recorded']",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "answering now: ['web']; predicted dark: []",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51282816112,
+  "commit": "75105649c98d16ca6dccceb4ce4cac3a59c3b4b0",
+  "when": "2026-12-23T08:32:55Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "verdict not-determined, expected allow: ['whether the pods behind Service plan-scale-statefulset/db are ready is not recorded']",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "answering now: []; predicted dark: ['web']"
+  }
+ },
+ {
+  "run": 51282816112,
+  "commit": "75105649c98d16ca6dccceb4ce4cac3a59c3b4b0",
+  "when": "2026-12-23T08:33:05Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51288799766,
+  "commit": "3385afe573a6c044316d72957756d4226ffa48a7",
+  "when": "2026-12-23T09:20:05Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51288799766,
+  "commit": "3385afe573a6c044316d72957756d4226ffa48a7",
+  "when": "2026-12-23T09:20:09Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51288799766,
+  "commit": "3385afe573a6c044316d72957756d4226ffa48a7",
+  "when": "2026-12-23T09:20:25Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51288799766,
+  "commit": "3385afe573a6c044316d72957756d4226ffa48a7",
+  "when": "2026-12-23T09:20:36Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51297252843,
+  "commit": "b8ea3373a107b85a6d8d46ce264f95558224359f",
+  "when": "2026-12-23T10:04:55Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51297252843,
+  "commit": "b8ea3373a107b85a6d8d46ce264f95558224359f",
+  "when": "2026-12-23T10:05:07Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51297252843,
+  "commit": "b8ea3373a107b85a6d8d46ce264f95558224359f",
+  "when": "2026-12-23T10:05:13Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51297252843,
+  "commit": "b8ea3373a107b85a6d8d46ce264f95558224359f",
+  "when": "2026-12-23T10:05:26Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51303106774,
+  "commit": "97d132f5bf35d6f873e8a8aaad1b57a64fb2004a",
+  "when": "2026-12-23T10:24:26Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51303106774,
+  "commit": "97d132f5bf35d6f873e8a8aaad1b57a64fb2004a",
+  "when": "2026-12-23T10:24:30Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51303106774,
+  "commit": "97d132f5bf35d6f873e8a8aaad1b57a64fb2004a",
+  "when": "2026-12-23T10:24:31Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51303106774,
+  "commit": "97d132f5bf35d6f873e8a8aaad1b57a64fb2004a",
+  "when": "2026-12-23T10:24:48Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51308981344,
+  "commit": "e2b3e24e684980087ec2391855560aeb461b1173",
+  "when": "2026-12-23T10:55:15Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51308981344,
+  "commit": "e2b3e24e684980087ec2391855560aeb461b1173",
+  "when": "2026-12-23T10:55:19Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51308981344,
+  "commit": "e2b3e24e684980087ec2391855560aeb461b1173",
+  "when": "2026-12-23T10:55:24Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51308981344,
+  "commit": "e2b3e24e684980087ec2391855560aeb461b1173",
+  "when": "2026-12-23T10:55:39Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51309084620,
+  "commit": "f91f40806a52bf4477f3f8a82c9d0073a53285b0",
+  "when": "2026-12-23T11:07:03Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51309084620,
+  "commit": "f91f40806a52bf4477f3f8a82c9d0073a53285b0",
+  "when": "2026-12-23T11:07:21Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51309084620,
+  "commit": "f91f40806a52bf4477f3f8a82c9d0073a53285b0",
+  "when": "2026-12-23T11:07:25Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51309084620,
+  "commit": "f91f40806a52bf4477f3f8a82c9d0073a53285b0",
+  "when": "2026-12-23T11:08:06Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317341136,
+  "commit": "5d62fc0cfd66b38aba297bc9edbf00e3dc8b119f",
+  "when": "2026-12-23T11:33:33Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317341136,
+  "commit": "5d62fc0cfd66b38aba297bc9edbf00e3dc8b119f",
+  "when": "2026-12-23T11:33:38Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317341136,
+  "commit": "5d62fc0cfd66b38aba297bc9edbf00e3dc8b119f",
+  "when": "2026-12-23T11:34:28Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317341136,
+  "commit": "5d62fc0cfd66b38aba297bc9edbf00e3dc8b119f",
+  "when": "2026-12-23T11:34:57Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317548624,
+  "commit": "b242100b6e44cbd73bacef8692501a855b840d6a",
+  "when": "2026-12-23T11:43:00Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317548624,
+  "commit": "b242100b6e44cbd73bacef8692501a855b840d6a",
+  "when": "2026-12-23T11:43:15Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317548624,
+  "commit": "b242100b6e44cbd73bacef8692501a855b840d6a",
+  "when": "2026-12-23T11:43:29Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51317548624,
+  "commit": "b242100b6e44cbd73bacef8692501a855b840d6a",
+  "when": "2026-12-23T11:43:43Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51323984871,
+  "commit": "b3e3e74bd7f90fa56b010066c262b10aeefb4fba",
+  "when": "2026-12-23T12:11:12Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51323984871,
+  "commit": "b3e3e74bd7f90fa56b010066c262b10aeefb4fba",
+  "when": "2026-12-23T12:11:26Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51323984871,
+  "commit": "b3e3e74bd7f90fa56b010066c262b10aeefb4fba",
+  "when": "2026-12-23T12:11:45Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51323984871,
+  "commit": "b3e3e74bd7f90fa56b010066c262b10aeefb4fba",
+  "when": "2026-12-23T12:11:58Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": ""
+  }
+ },
+ {
+  "run": 51336803009,
+  "commit": "e0a1904022c70e01e4a133bf0608804dd5cd34cd",
+  "when": "2026-12-23T13:23:50Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-only": "Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating \"STDIN\": Internal error occurred: failed calling webhook \"subresources-only.outage.example.com\": failed to call webhook: Post \"https://guard.outa",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51336803009,
+  "commit": "e0a1904022c70e01e4a133bf0608804dd5cd34cd",
+  "when": "2026-12-23T13:23:58Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-only": "Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating \"STDIN\": Internal error occurred: failed calling webhook \"subresources-only.outage.example.com\": failed to call webhook: Post \"https://guard.outa",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51336803009,
+  "commit": "e0a1904022c70e01e4a133bf0608804dd5cd34cd",
+  "when": "2026-12-23T13:24:06Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-only": "Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating \"STDIN\": Internal error occurred: failed calling webhook \"subresources-only.outage.example.com\": failed to call webhook: Post \"https://guard.outa",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51336803009,
+  "commit": "e0a1904022c70e01e4a133bf0608804dd5cd34cd",
+  "when": "2026-12-23T13:24:16Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-only": "Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating \"STDIN\": Internal error occurred: failed calling webhook \"subresources-only.outage.example.com\": failed to call webhook: Post \"https://guard.outa",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51343330558,
+  "commit": "bba5e1ac6486b2f5993b6dbc849097ec80bc9462",
+  "when": "2026-12-23T13:55:30Z",
+  "kubernetes": "1.37",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-and-all": "",
+   "one-subresource": "",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51343330558,
+  "commit": "bba5e1ac6486b2f5993b6dbc849097ec80bc9462",
+  "when": "2026-12-23T13:55:32Z",
+  "kubernetes": "1.34",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-and-all": "",
+   "one-subresource": "",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51343330558,
+  "commit": "bba5e1ac6486b2f5993b6dbc849097ec80bc9462",
+  "when": "2026-12-23T13:56:01Z",
+  "kubernetes": "1.33",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-and-all": "",
+   "one-subresource": "",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ },
+ {
+  "run": 51343330558,
+  "commit": "bba5e1ac6486b2f5993b6dbc849097ec80bc9462",
+  "when": "2026-12-23T13:56:15Z",
+  "kubernetes": "1.35",
+  "results": {
+   "scale-to-zero": "",
+   "scale-down": "",
+   "scale-statefulset": "",
+   "delete-one-pod": "",
+   "delete-deployment": "",
+   "delete-statefulset": "",
+   "delete-service": "",
+   "delete-namespace": "",
+   "namespace-label": "",
+   "namespace-name": "",
+   "object-label": "",
+   "every-resource": "",
+   "subresources-and-all": "",
+   "one-subresource": "",
+   "other-operation": "",
+   "cluster-scoped": "",
+   "cluster-scope-off": "",
+   "namespace-object": "",
+   "fails-open": "",
+   "start-control": "",
+   "start-create": "",
+   "start-binding": "",
+   "start-status": ""
+  }
+ }
+]
