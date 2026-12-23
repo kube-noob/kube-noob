@@ -21,11 +21,11 @@ kube-noob verify --command 'kubectl delete ns shop'
 
 The first line installs it for Claude Code and Codex. It blocks a deny; when it can't tell, Claude Code asks you and
 Codex, which can't ask, is blocked. `kube-noob --cluster-enabled plan 'kubectl delete ns shop'` lists the pods, Services,
-routes and volumes you would lose. With `plan --promise`, `kube-noob prove` checks afterwards whether that came true and
-keeps the score, misses included; `hook install --prove` does it for every change your agent makes. An agent with a shell can get round a hook, so enforce on the server as well
+routes and volumes you would lose. `hook install --prove` scores each prediction
+afterwards. An agent with a shell can get round a hook, so enforce on the server too
 ([SECURITY.md](https://github.com/kube-noob/kube-noob/blob/main/SECURITY.md)).
 
-It is also a Helm, ROSA HCP and RHACS/StackRox expert in a box, as CLI or MCP tools. Two more questions it answers:
+Also a Helm, ROSA HCP and RHACS/StackRox expert in a box, as CLI or MCP tools. Two more questions:
 
 ```bash
 kube-noob examples copy examples

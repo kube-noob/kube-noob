@@ -246,7 +246,7 @@ def _merge_proof(out: dict[str, Any], options: Options) -> bool:
             raise InstallError(f"the settings file's `hooks.{event}` is not a list; fix it by hand first")
         which = "before" if event == "PreToolUse" else "after"
         there = False
-        emptied: list[Any] = []
+        emptied: set[int] = set()
         for g in groups:
             # An entry that is not sent shell commands does nothing, so it is not in the place of one that is.
             if not isinstance(g, dict) or not isinstance(g.get("hooks"), list) or not _sends_bash(g.get("matcher")):
@@ -259,9 +259,9 @@ def _merge_proof(out: dict[str, Any], options: Options) -> bool:
                 kept.append(copy.deepcopy(wanted[0]["hooks"][0]) if runs == which and stock else h)
                 there = there or runs == which
             if g["hooks"] and not kept:
-                emptied.append(g)
+                emptied.add(id(g))
             g["hooks"] = kept
-        groups[:] = [g for g in groups if not any(g is e for e in emptied)]  # a group the user left empty stays
+        groups[:] = [g for g in groups if id(g) not in emptied]  # a group the user left empty stays
         if not there:
             groups.extend(copy.deepcopy(wanted))
     return out != before
