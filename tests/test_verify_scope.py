@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from kube_noob import verify_scope
 from kube_noob.cli import main
 
 SECRETS = [
@@ -310,3 +311,9 @@ def test_a_file_that_was_read_and_holds_no_secret_does_not_ask(
                  "-f https://example.com/x.yaml", "-f $FILE", "-f *.yaml", "-f -", "-f ../x.yaml"):  # fmt: skip
         assert _verify(f"kubectl get {what} -o yaml", capsys)[0] == 5, what
     assert _verify("cp both.yaml deploy.yaml && kubectl get -f deploy.yaml -o yaml", capsys)[0] == 5
+
+
+@pytest.mark.parametrize("output", ["jsonpath=", "jsonpath", "jsonpath=abc", "custom-columns=", "custom-columns", ""])
+def test_an_output_format_with_nothing_in_it_is_not_one_that_prints_no_data(output: str) -> None:
+    """Both formats are judged by whether every field is a safe one, and no field at all is not that."""
+    assert verify_scope._prints_values(output)
