@@ -1527,7 +1527,9 @@ for no such risk, 1 for at least one and 5 when something could not be read or s
 `kube-noob plan` uses the same reading. Stopping a guardrail names what the cluster then refuses, and a command that
 needs new pods is a deny while a webhook that is down would refuse them.
 
-It does not evaluate `matchConditions`, and it cannot see what answers a webhook called by URL; both are said. CI holds
+It does not evaluate `matchConditions`, and it cannot see what answers a webhook called by URL; both are said. Managed
+platforms call some of their own webhooks by URL, so on those the answer is not determined until you name them:
+`--accept NAME` shows what such a webhook would refuse and does not count it. Its being down still counts. CI holds
 it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
 every Kubernetes version kube-noob supports.
 

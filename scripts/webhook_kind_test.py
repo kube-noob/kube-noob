@@ -57,6 +57,8 @@ def pod(namespace: str, labels: dict[str, str] | None = None) -> dict[str, Any]:
 
 PRIORITY = {"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass", "metadata": {"name": "outage-probe"},
             "value": 1}  # fmt: skip
+CHECKED = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "outage-probe", "labels": LABEL}}
+UNCHECKED = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "outage-probe"}}
 CONFIGMAP = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "probe", "namespace": ON}}
 BY_LABEL = {"namespaceSelector": {"matchLabels": LABEL}}
 
@@ -74,6 +76,8 @@ CASES: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = [
     ("cluster-scoped", {"rules": [rule(["priorityclasses"], "scheduling.k8s.io")], **BY_LABEL}, [PRIORITY]),
     ("cluster-scope-off", {"rules": [rule(["priorityclasses"], "scheduling.k8s.io", scope="Namespaced")], **BY_LABEL},
      [PRIORITY]),
+    # A Namespace is matched on its own labels.
+    ("namespace-object", {"rules": [rule(["namespaces"])], **BY_LABEL}, [CHECKED, UNCHECKED]),
     ("fails-open", {"rules": [rule(["pods"])], "failurePolicy": "Ignore", **BY_LABEL}, [pod(ON)]),
 ]  # fmt: skip
 
@@ -86,93 +90,146 @@ def apply(*objects: dict[str, Any], dry: bool = False) -> tuple[bool, str]:
     return p.returncode == 0, p.stderr.strip()
 
 
-def settled(name: str, present: bool) -> None:
-    """The API server reads webhook objects from a cache: wait until a canary in ON shows the change arrived."""
-    time.sleep(3)
-    found = [w["metadata"]["name"] for w in items("validatingwebhookconfigurations")]
-    if (name in found) is not present:
-        raise RuntimeError(f"{name} is {'not ' if present else 'still '}there")
+def until(check: Any, seconds: int = 30) -> bool:
+    """Ask again until ``check()`` is true: the API server reads webhook objects from a cache that follows them."""
+    deadline = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(1)
+    return True
+
+
+def refused(o: dict[str, Any]) -> tuple[bool, str]:
+    admitted, err = apply(o, dry=True)
+    if not admitted and REFUSED not in err:
+        raise RuntimeError(f"refused for another reason: {err[:300]}")
+    return not admitted, err
+
+
+def remove(name: str, canary: dict[str, Any] | None) -> None:
+    """Delete the webhook and wait until the API server has stopped asking it, so the next case starts clean."""
+    kubectl("delete", "validatingwebhookconfiguration", f"outage-{name}", "--ignore-not-found")
+    if canary is None:
+        time.sleep(3)
+    elif not until(lambda: not refused(canary)[0]):
+        raise RuntimeError(f"outage-{name} is deleted and still asked")
 
 
 def asked(hook: webhooks.Hook, o: dict[str, Any], labels: dict[str, dict[str, str]]) -> bool | None:
     group, _, _ = o["apiVersion"].rpartition("/")
     namespace = o["metadata"].get("namespace")
-    plural = {"Pod": "pods", "ConfigMap": "configmaps", "PriorityClass": "priorityclasses"}[o["kind"]]
+    plural = {"Pod": "pods", "ConfigMap": "configmaps", "PriorityClass": "priorityclasses", "Namespace": "namespaces"}[
+        o["kind"]
+    ]
     return webhooks.matches(hook, "CREATE", group, plural, namespace=namespace,
                             namespace_labels=labels.get(namespace) if namespace else None,
                             labels=o["metadata"].get("labels") or {})  # fmt: skip
 
 
+def report_of(name: str) -> tuple[int, dict[str, Any]]:
+    p = subprocess.run([KUBE_NOOB, "--cluster-enabled", "--format", "json", "policy", "outage"],
+                       capture_output=True, text=True, timeout=120, check=False)  # fmt: skip
+    return p.returncode, next(r for r in json.loads(p.stdout)["webhooks"] if r["webhook"].startswith(name + "."))
+
+
 def run_case(name: str, fields: dict[str, Any], objects: list[dict[str, Any]]) -> dict[str, Any]:
-    made = config(name, **fields)
     labels = {n["metadata"]["name"]: n["metadata"].get("labels") or {} for n in items("namespaces")}
+    problems: list[str] = []
+    rows: list[dict[str, Any]] = []
+    canary = None
+    made = config(name, **fields)
     ok, err = apply(made)
     if not ok:
         raise RuntimeError(f"{name}: {err}")
-    problems, rows = [], []
     try:
-        settled(made["metadata"]["name"], True)
         live = next(w for w in items("validatingwebhookconfigurations") if w["metadata"]["name"] == f"outage-{name}")
         (hook,), missing = webhooks.read_hooks([("ValidatingWebhookConfiguration", live)])
         problems += missing
-        for o in objects:
+        predictions = [asked(hook, o, labels) for o in objects]
+        if None in predictions:
+            problems.append("a prediction was not determined, and every case here can be settled")
+        canary = next((o for o, p in zip(objects, predictions, strict=True) if p and hook.closed), None)
+        if canary is None:
+            time.sleep(5)  # nothing should change, so there is nothing to wait for
+        elif not until(lambda: refused(canary)[0]):
+            problems.append("the API server never refused what was predicted to be refused")
+        for o, p in zip(objects, predictions, strict=True):
             who = f"{o['kind']} {o['metadata'].get('namespace', '')} {o['metadata'].get('labels') or ''}".strip()
-            predicted = hook.closed and asked(hook, o, labels) is True
-            admitted, err = apply(o, dry=True)
-            refused = not admitted and REFUSED in err
-            rows.append({"object": who, "predictedRefused": predicted, "refused": refused})
-            if not admitted and not refused:
-                problems.append(f"{who}: refused for another reason: {err[:200]}")
-            elif refused is not predicted:
+            predicted, (was, err) = bool(p) and hook.closed, refused(o)
+            rows.append({"object": who, "predictedRefused": predicted, "refused": was})
+            if was is not predicted:
                 problems.append(
                     f"{who}: predicted {'refused' if predicted else 'admitted'}, and it was not: {err[:200]}"
                 )
-        p = subprocess.run([KUBE_NOOB, "--cluster-enabled", "--format", "json", "policy", "outage"],
-                           capture_output=True, text=True, timeout=120, check=False)  # fmt: skip
-        report = next(r for r in json.loads(p.stdout)["webhooks"] if r["webhook"].startswith(name + "."))
+        code, report = report_of(name)
         want = "refuses" if hook.closed else "stops checking"
-        if (p.returncode, report["state"], report["whenDown"]) != (1, "down", want):
-            problems.append(f"policy outage: exit {p.returncode}, {report['state']}, {report['whenDown']}")
+        if (code, report["state"], report["whenDown"]) != (1, "down", want):
+            problems.append(f"policy outage: exit {code}, {report['state']}, {report['whenDown']}")
     finally:
-        kubectl("delete", "validatingwebhookconfiguration", f"outage-{name}", "--ignore-not-found")
-        settled(f"outage-{name}", False)
+        remove(name, canary)
     return {"case": name, "correct": not problems, "problems": problems, "requests": rows}
 
 
-def not_replaced() -> dict[str, Any]:
-    """A pod is deleted while a webhook that fails closed is down, once predicted and once without the webhook."""
-    spec = {"replicas": 2, "selector": {"matchLabels": {"app": "web"}}, "template": {
-        "metadata": {"labels": {"app": "web"}},
+def running(name: str) -> int:
+    """Pods of this Deployment that a Service would send to, and that are not on their way out."""
+    return sum(
+        1
+        for p in items("pods", ON)
+        if (p["metadata"].get("labels") or {}).get("app") == name
+        and not p["metadata"].get("deletionTimestamp")
+        and any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions") or [])
+    )
+
+
+def workload(name: str) -> dict[str, Any]:
+    spec = {"replicas": 2, "selector": {"matchLabels": {"app": name}}, "template": {
+        "metadata": {"labels": {"app": name}},
         "spec": {"terminationGracePeriodSeconds": 0, "containers": [{"name": "c", "image": IMAGE}]}}}  # fmt: skip
-    ok, err = apply({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": ON},
-                     "spec": spec})  # fmt: skip
+    return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": ON}, "spec": spec}
+
+
+def not_replaced(name: str, what: dict[str, Any] | None) -> dict[str, Any]:
+    """A pod is deleted while a webhook that matches ``what`` is down (None: while no webhook is). `kube-noob plan`
+    must have said whether the workload gets its pod back; a refused binding or status is as good as no pod."""
+    problems: list[str] = []
+    ok, err = apply(workload(name))
     if not ok:
         raise RuntimeError(err)
-    kubectl("-n", ON, "rollout", "status", "deploy/web", "--timeout=120s")
-    problems, rows = [], []
-    for down in (False, True):
-        if down:
-            apply(config("not-replaced", rules=[rule(["pods"])], **BY_LABEL))
-            settled("outage-not-replaced", True)
-        name = next(p["metadata"]["name"] for p in items("pods", ON) if not p["metadata"].get("deletionTimestamp"))
-        line = f"kubectl -n {ON} delete pod {name}"
+    if not until(lambda: running(name) == 2, 120):
+        raise RuntimeError(f"{name} never had its two pods ready")
+    try:
+        if what is not None:
+            ok, err = apply(config(name, rules=[what], **BY_LABEL))
+            if not ok:
+                raise RuntimeError(err)
+            time.sleep(8)  # a refused binding or status has no dry run to ask, so the cache is given its time
+        pods = [p["metadata"]["name"] for p in items("pods", ON) if p["metadata"]["labels"].get("app") == name]
+        line = f"kubectl -n {ON} delete pod {pods[0]}"
         p = subprocess.run([KUBE_NOOB, "--cluster-enabled", "--format", "json", "plan", line], capture_output=True,
                            text=True, timeout=120, check=False)  # fmt: skip
         predicted = json.loads(p.stdout)
-        said = any("refuses new pods" in b for b in predicted["breaks"])
+        said = any("refuses new pods" in b for b in predicted.get("breaks", []))
         kubectl(*line.split()[1:])
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            left = [x for x in items("pods", ON) if x["metadata"]["name"] != name]
-            if len(left) == spec["replicas"]:
-                break
-            time.sleep(2)
-        replaced = len(left) == spec["replicas"]
-        rows.append({"webhookDown": down, "verdict": predicted["verdict"], "predicted": not said, "replaced": replaced})
-        if replaced is said or predicted["verdict"] != ("deny" if down else "allow"):
-            problems.append(f"webhook down {down}: plan said {predicted['verdict']}, and the pod came back: {replaced}")
-    kubectl("delete", "validatingwebhookconfiguration", "outage-not-replaced", "--ignore-not-found")
-    return {"case": "pod-not-replaced", "correct": not problems, "problems": problems, "requests": rows}
+        until(lambda: running(name) == 1, 20)
+        back = until(lambda: running(name) == 2, 45)
+        verdict = predicted.get("verdict")
+        if back is said or verdict != ("allow" if what is None else "deny"):
+            problems.append(f"plan said {verdict}, refused new pods: {said}; the pod came back: {back}")
+        row = {"verdict": verdict, "predictedBack": not said, "back": back}
+    finally:
+        remove(name, None)
+        kubectl("-n", ON, "delete", "deploy", name, "--ignore-not-found", "--wait=false", check=False)
+    return {"case": name, "correct": not problems, "problems": problems, "requests": [row]}
+
+
+#: Each request that starting a pod needs, and none at all as the control.
+STARTS: list[tuple[str, dict[str, Any] | None]] = [
+    ("start-control", None),
+    ("start-create", rule(["pods"])),
+    ("start-binding", rule(["pods/binding"])),
+    ("start-status", rule(["pods/status"], operations=["UPDATE"])),
+]
 
 
 def main() -> int:
@@ -193,11 +250,12 @@ def main() -> int:
                 break
             time.sleep(1)
     rows = []
-    for run in (*(lambda c=c: run_case(*c) for c in CASES), not_replaced):
+    runs = [(c[0], lambda c=c: run_case(*c)) for c in CASES] + [(c[0], lambda c=c: not_replaced(*c)) for c in STARTS]
+    for name, run in runs:
         try:
             rows.append(run())
-        except (RuntimeError, subprocess.SubprocessError, ValueError, StopIteration) as exc:
-            rows.append({"case": "a case did not run", "correct": False, "problems": [repr(exc)], "requests": []})
+        except Exception as exc:  # noqa: BLE001 - a case that did not run is a failure of that case, and is recorded
+            rows.append({"case": name, "correct": False, "problems": [f"did not run: {exc!r}"], "requests": []})
     for row in rows:
         print(f"{'ok  ' if row['correct'] else 'FAIL'} {row['case']}: {'; '.join(row['problems']) or 'as predicted'}")
         for p in row["problems"]:

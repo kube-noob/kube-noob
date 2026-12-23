@@ -3077,6 +3077,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--complete", action="store_true", help="with -f: the files hold every object of the namespaces in them"
     )
     pou.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
+    pou.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="a webhook object you know about, such as one "
+        "your platform calls by URL: what it would refuse is shown and not counted; its being down still is",
+    )
     pex = psub.add_parser(
         "explain",
         help="Explain an admission denial, policy by policy",
@@ -5624,7 +5632,7 @@ def _policy_outage(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         if a.context:
             s = s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": a.context})})
         world = impact.LiveWorld(get_backend(s))
-    report = webhooks.outage(world)
+    report = webhooks.outage(world, a.accept)
     if a.format == "text":
         _tprint(webhooks.text(report))
     else:

@@ -84,10 +84,10 @@ def test_a_webhook_for_an_operators_own_objects_is_no_risk() -> None:
 
 def test_what_a_cluster_needs_to_live_is_named_and_the_fix_fits_the_object() -> None:
     r = _row(_outage(*_guard(), _hook(rule=ALL)))
-    for words in ("kube-system", "heartbeats", "leader election", "registering a node", "certificates of the kubelets"):
+    for words in ("kube-system", "heartbeats", "leader election", "registering a node", "kubelets"):
         assert _says(r["refuses"], words), words
     assert r["excludeNamespaces"] == ["guard", "kube-node-lease", "kube-system"]
-    assert r["removeFromRules"] == ["registering a node", "certificates of the kubelets"]
+    assert r["removeFromRules"] == ["registering a node", "certificates of the kubelets"], "* is no nodes/status"
 
 
 def test_no_namespace_selector_keeps_a_webhook_from_a_cluster_scoped_object() -> None:
@@ -127,7 +127,7 @@ def test_two_webhooks_that_refuse_each_others_pods_cannot_restart() -> None:
     two = _hook("two", namespaceSelector=_not_in("kube-system", "two"))
     report = _outage(*_guard("one"), *_guard("two"), one, two)
     assert report["loops"] == [["one/one", "two/two"]] and report["verdict"] == "at-risk"
-    assert "neither can start" in webhooks.text(report)
+    assert "none of them can start" in webhooks.text(report)
     two["webhooks"][0]["failurePolicy"] = "Ignore"
     assert _outage(*_guard("one"), *_guard("two"), one, two)["loops"] == [], "one that lets them in breaks the loop"
 
@@ -200,8 +200,10 @@ def test_the_resource_patterns_are_the_api_servers(resources: list[str], asked: 
 
 def test_exact_matching_asks_only_for_the_version_the_rule_names() -> None:
     rule = {**ALL, "apiVersions": ["v1beta1"], "resources": ["nodes"]}
-    assert _row(_outage(*_guard(), _hook(rule=rule)))["locks"], "Equivalent, the default, matches any version"
-    assert not _row(_outage(*_guard(), _hook(rule=rule, matchPolicy="Exact")))["locks"]
+    served = _outage(*_guard(), _hook(rule=rule))
+    assert served["verdict"] == "not-determined", "Equivalent matches if the cluster serves v1beta1, which is not read"
+    assert _outage(*_guard(), _hook(rule=rule, matchPolicy="Exact"))["verdict"] == "ok"
+    assert _row(_outage(*_guard(), _hook(rule={**rule, "apiVersions": ["v1beta1", "v1"]})))["locks"]
 
 
 # -- plan ----------------------------------------------------------------------------------------------------------
@@ -287,3 +289,133 @@ def test_no_name_of_a_webhook_reaches_the_terminal_as_a_control_character(
         assert main(["--format", fmt, "policy", "outage", "-f", str(path)]) == 1
         out = capsys.readouterr().out
         assert "uard" in out and not any(c in out for c in ("\x1b", "\u202e", "\\u001b", "\\u202e")), ascii(out)[:300]
+
+
+# -- what an independent review broke -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("verb", "resource"), [("CREATE", "pods/binding"), ("UPDATE", "pods/status")])
+def test_binding_a_pod_and_reporting_it_ready_are_part_of_starting_it(verb: str, resource: str) -> None:
+    rule = {**PODS, "operations": [verb], "resources": [resource]}
+    assert _says(_row(_outage(*_guard(), _hook(rule=rule)))["refuses"], "its own pods")
+    down = [*shop(), *_guard(ready=False), _hook(rule=rule)]
+    assert _ns("kubectl delete pod web-1-a", down, "shop")["verdict"] == "deny"
+    # A Binding carries no label, so an object selector that asks for one lets it through.
+    labelled = _hook(rule=rule, objectSelector={"matchLabels": {"app": "guard"}})
+    assert _row(_outage(*_guard(), labelled))["locks"] is (resource == "pods/status")
+
+
+def test_node_status_is_what_makes_a_new_node_ready() -> None:
+    rule = {**ALL, "operations": ["UPDATE"], "resources": ["nodes/status"]}
+    r = _row(_outage(*_guard(), _hook(rule=rule)))
+    assert _says(r["refuses"], "never becomes Ready") and r["removeFromRules"]
+
+
+def test_a_scale_up_from_nothing_is_judged_on_the_template() -> None:
+    template = {"metadata": {"labels": {"app": "new"}}}
+    idle = _o("Deployment", "idle", api="apps/v1", spec={"replicas": 0, "template": template})
+    down = [*shop(), idle, *_guard(ready=False), _hook(objectSelector={"matchLabels": {"app": "new"}})]
+    assert _ns("kubectl scale deploy idle --replicas=2", down, "shop")["verdict"] == "deny"
+    assert _ns("kubectl scale deploy web --replicas=5", down, "shop")["verdict"] == "allow", "another label"
+
+
+CONDITION = {"matchConditions": [{"name": "x", "expression": "true"}]}
+
+
+def test_a_condition_this_does_not_run_is_said_wherever_it_decides() -> None:
+    down = [*shop(), *_guard(ready=False), _hook(**CONDITION)]
+    r = _ns("kubectl delete pod web-1-a", down, "shop")
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "is down", "not settled")
+    one = _hook("one", namespaceSelector=_not_in("kube-system", "one"), **CONDITION)
+    two = _hook("two", namespaceSelector=_not_in("kube-system", "two"), **CONDITION)
+    report = _outage(*_guard("one"), *_guard("two"), one, two)
+    assert report["verdict"] == "not-determined" and _says(report["notDetermined"], "one/one and two/two")
+    alone = _ns("kubectl scale deploy guard --replicas=0", [*_guard(nodes="a"), _hook(**CONDITION)])
+    assert _says(alone["notDetermined"], "starting its own pods")
+
+
+def test_a_backend_that_cannot_be_read_is_named_in_plan() -> None:
+    selected = [o for o in _guard() if o["kind"] != "Service"] + [_o("Service", "guard", "guard", spec={"ports": []})]
+    r = _ns("kubectl delete pod web-1-a", [*shop(), *selected, _hook()], "shop")
+    assert r["verdict"] == "allow" and _says(r["notes"], "not known", "is up")
+
+
+def test_every_object_that_locks_the_cluster_gets_its_command_and_no_other_name_does() -> None:
+    mutate = _hook("guard", kind="MutatingWebhookConfiguration")
+    text = webhooks.text(_outage(*_guard(), _hook(), mutate))
+    assert "kubectl delete validatingwebhookconfiguration guard" in text
+    assert "kubectl delete mutatingwebhookconfiguration guard" in text
+    odd = _hook()
+    odd["metadata"]["name"] = "cfg --all"
+    assert "kubectl delete" not in webhooks.text(_outage(*_guard(), odd))
+    names = ("one", "two", "three")
+    ring = [_hook(n, namespaceSelector=_not_in("kube-system", n)) for n in names]
+    text = webhooks.text(_outage(*(o for n in names for o in _guard(n)), *ring))
+    assert "one/one, three/three, two/two refuse each other's pods" in text
+    assert all(f"kubectl delete validatingwebhookconfiguration {n}" in text for n in names)
+
+
+def test_a_port_the_service_does_not_have_is_an_outage_now() -> None:
+    def service(*ports: int) -> list[Obj]:
+        spec = {"selector": {"app": "guard"}, "ports": [{"port": p} for p in ports]}
+        return [*(o for o in _guard() if o["kind"] != "Service"), _o("Service", "guard", "guard", spec=spec)]
+
+    selector = _not_in("kube-system", "guard")
+    r = _row(_outage(*service(8443), _hook(namespaceSelector=selector)))
+    assert r["state"] == "down" and "no port 443" in r["why"]
+    assert _row(_outage(*service(80, 443), _hook(namespaceSelector=selector)))["state"] == "up"
+    other = _hook(namespaceSelector=selector)
+    other["webhooks"][0]["clientConfig"]["service"]["port"] = 8443
+    assert _row(_outage(*service(8443), other))["state"] == "up"
+
+
+def test_a_service_that_sends_to_pods_that_are_not_ready_is_not_called_down() -> None:
+    objects = _guard(ready=False)
+    next(o for o in objects if o["kind"] == "Service")["spec"]["publishNotReadyAddresses"] = True
+    r = _row(_outage(*objects, _hook(namespaceSelector=_not_in("kube-system", "guard"))))
+    assert r["state"] == "unknown" and "not" in r["why"]
+
+
+def test_a_webhook_the_platform_calls_by_url_can_be_accepted() -> None:
+    hook = _hook(rule={**ALL, "operations": ["UPDATE"], "resources": ["nodes/status"]})
+    hook["webhooks"][0]["clientConfig"] = {"url": "https://localhost:9743/node"}
+    world = [*_system(), *_guard(), hook]
+    report = webhooks.outage(impact.LiveWorld(Cluster(world)))
+    assert report["verdict"] == "not-determined" and _says(report["notDetermined"], "node status")
+    report = webhooks.outage(impact.LiveWorld(Cluster(world)), ["guard"])
+    assert report["verdict"] == "ok" and "accepted" in webhooks.text(report)
+    locking = webhooks.outage(impact.LiveWorld(Cluster([*_system(), *_guard(), _hook()])), ["guard"])
+    assert locking["verdict"] == "ok" and _row(locking)["locks"], "shown, and not counted"
+    typo = webhooks.outage(impact.LiveWorld(Cluster(world)), ["guard", "gaurd"])
+    assert typo["verdict"] == "not-determined" and _says(typo["notDetermined"], "gaurd")
+    down = webhooks.outage(impact.LiveWorld(Cluster([*_system(), *_guard(ready=False), _hook()])), ["guard"])
+    assert down["verdict"] == "at-risk", "accepting a webhook does not accept that it is down"
+
+
+@pytest.mark.parametrize("rule", [{**PODS, "operations": ["create"]}, {**PODS, "scope": "cluster"}])
+def test_a_value_the_api_server_does_not_know_is_not_read_as_no_match(rule: Obj) -> None:
+    assert _outage(*_guard(), _hook(rule=rule))["verdict"] == "not-determined"
+
+
+def test_a_namespace_is_matched_on_its_own_labels() -> None:
+    rule = {**PODS, "resources": ["namespaces"]}
+    hook = _hook(rule=rule, namespaceSelector={"matchLabels": {"checked": "yes"}})
+    (read,), _ = webhooks.read_hooks([("ValidatingWebhookConfiguration", hook)])
+    for labels, want in (({"checked": "yes"}, True), ({}, False), (None, None)):
+        got = webhooks.matches(read, "CREATE", "", "namespaces", namespace=None, namespace_labels=None, labels=labels)
+        assert got is want, labels
+
+
+def test_accepting_one_webhook_of_a_loop_leaves_no_loop_to_report() -> None:
+    hooks = [_hook(n, namespaceSelector=_not_in("kube-system", n)) for n in ("one", "two")]
+    world = impact.LiveWorld(Cluster([*_system(), *_guard("one"), *_guard("two"), *hooks]))
+    report = webhooks.outage(world)
+    assert report["loops"] and not _says(report["notDetermined"], "each other"), "certain, so not also unsettled"
+    assert webhooks.outage(world, ["one"])["loops"] == []
+
+
+def test_accept_on_the_command_line(tmp_path: Path) -> None:
+    path = tmp_path / "all.yaml"
+    path.write_text(yaml.safe_dump_all([*_system(), *_guard(), _hook()]))
+    line = ["policy", "outage", "-f", str(path), "--complete"]
+    assert main(line) == 1 and main([*line, "--accept", "guard"]) == 0

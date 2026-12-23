@@ -13,6 +13,10 @@ reference, read 2026-12-23):
   or missing selector matches everything.
 - ``resources``: ``*`` is every resource and no subresource, ``*/*`` is both, ``pods/*`` every subresource of pods.
 - ``failurePolicy`` absent is Fail under v1 and Ignore under v1beta1; a call that times out counts as a failure.
+- starting a pod is three requests: the controller creates it, the scheduler creates its ``pods/binding``, and the
+  kubelet updates its ``pods/status``, without which no Service sends to it. Refusing any one is enough.
+- ``matchPolicy: Equivalent``, the default, also matches a version the rule does not name, if the cluster serves the one
+  it does. Which versions are served is not read, so a rule without ``v1`` or ``*`` is not settled.
 - ``matchConditions`` are CEL, which this does not run: a match that depends on one is not determined.
 
 What must not be refused is from "Admission Webhook Good Practices" (kubernetes.io) and "Optimize your webhooks"
@@ -21,6 +25,7 @@ What must not be refused is from "Admission Webhook Good Practices" (kubernetes.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -54,10 +59,17 @@ _SYSTEM_PODS = "starting pods in kube-system, where DNS and networking usually r
 _ITSELF = "starting its own pods, so it cannot come back by itself"
 #: What nothing may refuse, as one request each: operation, group, resource, namespace (None: cluster-scoped), whether
 #: the object is known to carry no label, and what stops when it is refused.
+_START = (("CREATE", "pods", False), ("CREATE", "pods/binding", True), ("UPDATE", "pods/status", False))
+"""The requests that start a pod: operation, resource, and whether the object sent carries no label (a Binding)."""
+_OPERATIONS = frozenset({"*", "CREATE", "UPDATE", "DELETE", "CONNECT"})
+_SCOPES = frozenset({None, "*", "Cluster", "Namespaced"})
+#: A name that can stand in a shell command as it is. The API server allows no other; a file may hold anything.
+_PLAIN_NAME = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\Z")
 _VITAL: tuple[tuple[str, str, str, str | None, bool, str], ...] = (
     ("UPDATE", "coordination.k8s.io", "leases", "kube-node-lease", True, "node heartbeats, so nodes can go NotReady"),
     ("UPDATE", "coordination.k8s.io", "leases", "kube-system", True, "leader election of the control plane"),
     ("CREATE", "", "nodes", None, False, "registering a node"),
+    ("UPDATE", "", "nodes/status", None, False, "node status, so a new node never becomes Ready"),
     ("CREATE", "certificates.k8s.io", "certificatesigningrequests", None, True, "certificates of the kubelets"),
 )
 
@@ -71,6 +83,7 @@ class Hook:
     name: str
     closed: bool
     service: Key | None  # None: it is called by URL, and what answers there is not in the cluster
+    port: int
     rules: tuple[Obj, ...]
     namespaces: Any
     objects: Any
@@ -101,7 +114,9 @@ def read_hooks(configs: Iterable[tuple[str, Obj]]) -> tuple[list[Hook], list[str
                 policy = "Ignore" if str(o.get("apiVersion")).endswith("/v1beta1") else "Fail"
             service = _sub(h, "clientConfig", "service")
             url = _sub(h, "clientConfig", "url")
-            if policy not in {"Fail", "Ignore"} or not (service or url):
+            rules = tuple(h.get("rules") or ())
+            known = all(set(r.get("operations") or ()) <= _OPERATIONS and r.get("scope") in _SCOPES for r in rules)
+            if policy not in {"Fail", "Ignore"} or not (service or url) or not known:
                 missing.append(f"{who}: webhook {name} is not one the API server accepts")
                 continue
             backend = (str(service.get("namespace")), str(service.get("name"))) if service else None
@@ -112,7 +127,8 @@ def read_hooks(configs: Iterable[tuple[str, Obj]]) -> tuple[list[Hook], list[str
                     name,
                     policy == "Fail",
                     backend,
-                    tuple(h.get("rules") or ()),
+                    _sub(h, "clientConfig", "service", "port") or 443,
+                    rules,
                     h.get("namespaceSelector"),
                     h.get("objectSelector"),
                     bool(h.get("matchConditions")),
@@ -123,7 +139,7 @@ def read_hooks(configs: Iterable[tuple[str, Obj]]) -> tuple[list[Hook], list[str
     return out, missing
 
 
-def _rule_matches(rule: Obj, verb: str, group: str, resource: str, namespaced: bool, exact: bool) -> bool:
+def _rule_matches(rule: Obj, verb: str, group: str, resource: str, namespaced: bool, exact: bool) -> bool | None:
     def has(key: str, *wanted: str) -> bool:
         values = rule.get(key)
         return isinstance(values, list) and any(w in values for w in wanted)
@@ -131,14 +147,16 @@ def _rule_matches(rule: Obj, verb: str, group: str, resource: str, namespaced: b
     plural, _, sub = resource.partition("/")
     named = (resource, f"{plural}/*", f"*/{sub}", "*/*") if sub else (resource, "*", "*/*")
     scope = rule.get("scope") or "*"
-    return (
+    if not (
         has("operations", verb, "*")
         and has("apiGroups", group, "*")
         and has("resources", *named)
         and scope in {"*", "Namespaced" if namespaced else "Cluster"}
-        # With matchPolicy Equivalent, the default, another version of the same resource matches too.
-        and (not exact or has("apiVersions", "v1", "*"))
-    )
+    ):
+        return False
+    if has("apiVersions", "v1", "*"):  # every request this asks about is a v1 one
+        return True
+    return False if exact else None
 
 
 def _selector(selector: Any, labels: dict[str, str] | None, known: dict[str, str]) -> bool | None:
@@ -164,8 +182,8 @@ def matches(
     labels: dict[str, str] | None,
 ) -> bool | None:
     """Whether the API server sends this request to the webhook; None when the text does not settle it."""
-    asked = [r for r in hook.rules if _rule_matches(r, verb, group, resource, namespace is not None, hook.exact)]
-    if not asked:
+    asked = [_rule_matches(r, verb, group, resource, namespace is not None, hook.exact) for r in hook.rules]
+    if True not in asked and None not in asked:
         return False
     by_namespace: bool | None = True  # "another cluster scoped resource ... never skips the webhook"
     if namespace is not None:
@@ -173,10 +191,13 @@ def matches(
         by_namespace = _selector(
             hook.namespaces, None if namespace_labels is None else {**namespace_labels, **known}, known
         )
+    elif not group and resource == "namespaces":
+        by_namespace = _selector(hook.namespaces, labels, {})  # a Namespace is matched on its own labels
     by_object = _selector(hook.objects, labels, {})
     if by_namespace is False or by_object is False:
         return False
-    return None if by_namespace is None or by_object is None or hook.conditional else True
+    settled = True in asked and by_namespace and by_object and not hook.conditional
+    return True if settled else None
 
 
 @dataclass
@@ -195,10 +216,16 @@ class Backend:
             return "unknown"
         if self.ready == 0:
             return "down"
-        return "fragile" if self.ready == 1 or len(self.nodes) == 1 else "up"
+        return "fragile" if self.why else "up"
 
 
-def backend_of(world: World, key: Key | None) -> Backend:
+def _any(answers: Iterable[bool | None]) -> bool | None:
+    """True when one is, None when none is and one is not known."""
+    seen = list(answers)
+    return True if True in seen else None if None in seen else False
+
+
+def backend_of(world: World, key: Key | None, port: int = 443) -> Backend:
     if key is None:
         return Backend(None, why="it is called by URL, so what answers is outside what this reads")
     out = Backend(key)
@@ -213,6 +240,10 @@ def backend_of(world: World, key: Key | None) -> Backend:
     if _malformed(service, "Service") or any(_malformed(p, "Pod") for p in pods):
         out.why = f"an object in {key[0]} has a field that is not of its type"
         return out
+    ports = _sub(service, "spec", "ports")
+    if isinstance(ports, list) and ports and port not in [_sub(p, "port") for p in ports]:
+        out.ready, out.why = 0, f"its Service has no port {port}, which is the one the webhook calls"
+        return out
     selector = _strings(_sub(service, "spec", "selector"))
     if not selector or _sub(service, "spec", "type") == "ExternalName":
         out.why = "its Service has no selector, so its endpoints are set by hand"
@@ -224,12 +255,14 @@ def backend_of(world: World, key: Key | None) -> Backend:
         return out
     up = [p for p, s in zip(out.pods, states, strict=True) if s]
     out.ready = len(up)
-    out.nodes = {str(_sub(p, "spec", "nodeName")) for p in up}
-    if out.ready == 0:
+    out.nodes = {str(_sub(p, "spec", "nodeName") or "") for p in up}
+    if out.ready == 0 and out.pods and _sub(service, "spec", "publishNotReadyAddresses") is True:
+        out.ready, out.why = None, "no pod is ready, and its Service sends to pods that are not"
+    elif out.ready == 0:
         out.why = "no pod behind it is ready" if out.pods else "no pod is behind its Service"
     elif out.ready == 1:
         out.why = "one pod answers, so its restart or its node is enough"
-    elif len(out.nodes) == 1:
+    elif len(out.nodes) == 1 and "" not in out.nodes:
         out.why = f"all {out.ready} pods are on node {next(iter(out.nodes))}, so that node is enough"
     return out
 
@@ -254,7 +287,7 @@ class Cluster:
         if found is None:
             self.missing.append("the namespaces could not be read, so which of them a webhook covers is not known")
         self.labels = {_name(n): _strings(_meta(n).get("labels")) for n in found or []}
-        self.backends: dict[Key | None, Backend] = {}
+        self.backends: dict[tuple[Key | None, int], Backend] = {}
 
     def hooks(self) -> list[Hook] | None:
         """Every webhook that could be read; None when neither kind could. What was not read is in ``missing``."""
@@ -272,29 +305,33 @@ class Cluster:
         return out if read else None
 
     def backend(self, hook: Hook) -> Backend:
-        if hook.service not in self.backends:
-            self.backends[hook.service] = backend_of(self.world, hook.service)
-        return self.backends[hook.service]
+        key = (hook.service, hook.port)
+        if key not in self.backends:
+            self.backends[key] = backend_of(self.world, *key)
+        return self.backends[key]
 
     def starts(self, hook: Hook, namespace: str, labels: dict[str, str] | None) -> bool | None:
-        """Whether starting a pod with these labels in this namespace goes through the webhook."""
-        return matches(
-            hook, "CREATE", "", "pods", namespace=namespace, namespace_labels=self.labels.get(namespace), labels=labels
+        """Whether starting a pod with these labels in this namespace needs the webhook's answer."""
+        of = self.labels.get(namespace)
+        return _any(
+            matches(hook, verb, "", what, namespace=namespace, namespace_labels=of, labels={} if bare else labels)
+            for verb, what, bare in _START
         )
+
+    def starts_any(self, hook: Hook, namespace: str, pods: list[Obj]) -> bool | None:
+        """The same for any of these pods; with none to read the labels of, for a pod with labels not known."""
+        labels: list[dict[str, str] | None] = [_strings(_meta(p).get("labels")) for p in pods]
+        return _any(self.starts(hook, namespace, found) for found in labels or [None])
 
     def refuses(self, hook: Hook) -> Refusals:
         out = Refusals()
         own = self.backend(hook)
         if own.key is not None:
-            asked = [self.starts(hook, own.key[0], _strings(_meta(p).get("labels"))) for p in own.pods]
-            asked = asked or [self.starts(hook, own.key[0], None)]
-            out.itself = True if True in asked else None if None in asked else False
+            out.itself = self.starts_any(hook, own.key[0], own.pods)
         # First without the pods: most webhooks leave the namespace out, or have no object selector to ask about.
         verdict = self.starts(hook, "kube-system", None)
         if verdict is None:
-            system = self.world.items("pods", "kube-system")
-            seen = [self.starts(hook, "kube-system", _strings(_meta(p).get("labels"))) for p in system or []]
-            verdict = True if True in seen else None if None in seen or not seen else False
+            verdict = self.starts_any(hook, "kube-system", self.world.items("pods", "kube-system") or [])
         self._add(out, verdict, _SYSTEM_PODS)
         for verb, group, resource, namespace, bare, what in _VITAL:
             got = matches(
@@ -318,16 +355,7 @@ class Cluster:
             out.unsure.append(what)
 
 
-def _loops(cluster: Cluster, hooks: list[Hook]) -> list[list[Key]]:
-    """Groups of webhooks that each refuse the pods of the next: after a full restart none of them can start."""
-    closed = [(h, h.service) for h in hooks if h.closed and h.service is not None]
-    programs = {service: cluster.backends[service].pods for _, service in closed if service in cluster.backends}
-    edges: dict[Key, set[Key]] = {}
-    for h, service in closed:
-        for other, pods in programs.items():
-            if other != service and any(cluster.starts(h, other[0], _strings(_meta(p).get("labels"))) for p in pods):
-                edges.setdefault(service, set()).add(other)
-
+def _cycles(edges: dict[Key, set[Key]]) -> list[list[Key]]:
     def reach(start: Key) -> set[Key]:
         seen: set[Key] = set()
         todo = list(edges.get(start, ()))
@@ -346,19 +374,49 @@ def _loops(cluster: Cluster, hooks: list[Hook]) -> list[list[Key]]:
     return groups
 
 
+def _loops(cluster: Cluster, hooks: list[Hook]) -> tuple[list[list[Key]], list[list[Key]]]:
+    """Groups of webhooks that each refuse the pods of the next, so after a full restart none of them can start: the
+    certain ones, and the ones that hang on a match the text does not settle."""
+    closed = [(h, h.service) for h in hooks if h.closed and h.service is not None]
+    programs = {service: cluster.backend(h).pods for h, service in closed}
+    certain: dict[Key, set[Key]] = {}
+    possible: dict[Key, set[Key]] = {}
+    for h, service in closed:
+        for other, pods in programs.items():
+            if other == service:
+                continue
+            got = cluster.starts_any(h, other[0], pods)
+            if got is not False:
+                possible.setdefault(service, set()).add(other)
+            if got:
+                certain.setdefault(service, set()).add(other)
+    sure = _cycles(certain)
+    return sure, [g for g in _cycles(possible) if g not in sure]
+
+
 def _where(names: list[str], total: int) -> str:
     return f"starting pods in {len(names)} of {_count(total, 'namespace')}"
 
 
-def outage(world: World) -> dict[str, Any]:
-    """The report: every webhook, what is behind it and what its outage does."""
+def outage(world: World, accepted: Iterable[str] = ()) -> dict[str, Any]:
+    """The report: every webhook, what is behind it and what its outage does. ``accepted`` names webhook objects the
+    user knows about, such as one the platform calls by URL: what they would refuse is shown and not held against the
+    cluster. One that is down is still a risk."""
     from kube_noob.sanitize import visible
 
     cluster = Cluster(world)
     hooks = cluster.hooks()
+    known = set(accepted)
+    absent = sorted(known - {h.config for h in hooks or []})
+    if absent and hooks is not None:
+        cluster.missing.append(f"no webhook object is named {', '.join(absent)}, so accepting it says nothing")
     rows: list[dict[str, Any]] = []
     for h in hooks or []:
         b, r = cluster.backend(h), cluster.refuses(h) if h.closed else Refusals()
+        ok = h.config in known
+        if h.service is None:
+            # What a URL reaches may run beside the API server and not depend on the cluster at all.
+            r.unsure, r.vital = r.vital + r.unsure, []
         locks = []
         if h.closed:
             if r.itself:
@@ -366,7 +424,7 @@ def outage(world: World) -> dict[str, Any]:
             locks += r.vital
             if r.itself is None:
                 r.unsure.insert(0, "starting its own pods")
-        risk = b.state == "down" or bool(locks)
+        risk = b.state == "down" or (bool(locks) and not ok)
         # A namespaceSelector leaves out what is in a namespace, and never a cluster-scoped object.
         excluded = sorted(
             {ns for _, _, _, ns, _, what in _VITAL if ns and what in locks}
@@ -386,14 +444,18 @@ def outage(world: World) -> dict[str, Any]:
                 "locks": bool(locks),
                 "atRisk": risk,
                 "notSure": r.unsure if h.closed else [],
+                "accepted": ok,
                 "excludeNamespaces": excluded,
                 "removeFromRules": unscoped,
                 "managedByKyverno": h.kyverno,
             }
         )
-    loops = [["/".join(k) for k in g] for g in _loops(cluster, hooks or [])]
-    unsure = [f"{r['object']}: whether it would refuse {', '.join(r['notSure'])}" for r in rows if r["notSure"]]
-    unsure += [f"{r['object']}: whether it is up ({r['why']})" for r in rows if r["state"] == "unknown"]
+    sure, possible = _loops(cluster, [h for h in hooks or [] if h.config not in known])
+    loops = [["/".join(k) for k in g] for g in sure]
+    asked = [r for r in rows if not r["accepted"]]
+    unsure = [f"{r['object']}: whether it would refuse {', '.join(r['notSure'])}" for r in asked if r["notSure"]]
+    unsure += [f"{r['object']}: whether it is up ({r['why']})" for r in asked if r["state"] == "unknown"]
+    unsure += [f"whether {' and '.join('/'.join(k) for k in g)} refuse each other's pods" for g in possible]
     missing = list(dict.fromkeys(cluster.missing + unsure))
     risk = bool(loops) or any(r["atRisk"] for r in rows)
 
@@ -437,27 +499,50 @@ def consequences(world: World, dark: dict[Key, bool]) -> tuple[list[tuple[bool, 
         # A pod it cannot start again turns an interruption into an outage.
         if r.itself and not dark[h.service]:
             out.append((True, f"{h.label} refuses the pods that would replace {h.service[0]}/{h.service[1]}"))
-        cluster.missing += [f"whether {h.label} would refuse {x}" for x in r.unsure]
+        own = ["starting its own pods"] if r.itself is None else []
+        cluster.missing += [f"whether {h.label} would refuse {x}" for x in own + r.unsure]
     return out, cluster.missing
 
 
-def refused_now(world: World, pods: Iterable[Obj]) -> tuple[list[str], bool]:
-    """For `kube-noob plan`: webhooks that are down already, fail closed and match the pods a command makes their
-    controllers start again; and whether the webhooks could be read."""
+@dataclass
+class Now:
+    """What admission does today to the pods a command makes its controllers start."""
+
+    refuses: list[str] = field(default_factory=list)
+    may_refuse: list[str] = field(default_factory=list)  # it is down, and whether it matches is not settled
+    not_read: list[str] = field(default_factory=list)  # whether it is down is not known
+
+
+def refused_now(world: World, pods: Iterable[Obj]) -> Now:
     wanted = {(_ns(p), tuple(sorted(_strings(_meta(p).get("labels")).items()))) for p in pods}
-    cluster = Cluster(world)
+    cluster, out = Cluster(world), Now()
     hooks = cluster.hooks()
-    out = []
     for h in hooks or []:
-        if not h.closed or cluster.backend(h).state != "down":
+        got = {ns: cluster.starts(h, ns, dict(labels)) for ns, labels in wanted} if h.closed else {}
+        b = cluster.backend(h) if _any(got.values()) is not False else None
+        if b is None or b.state in {"up", "fragile"}:
             continue
-        hit = sorted({ns for ns, labels in wanted if cluster.starts(h, ns, dict(labels)) is True})
-        if hit:
-            out.append(
-                f"{h.label} is down ({cluster.backend(h).why}) and refuses new pods in {', '.join(hit)}, so none "
-                "that this command needs can start"
+        if b.state == "unknown":
+            out.not_read.append(f"whether {h.label} is up, which new pods need ({b.why})")
+            continue
+        sure = sorted(ns for ns, v in got.items() if v)
+        if sure:
+            out.refuses.append(
+                f"{h.label} is down ({b.why}) and refuses new pods in {', '.join(sure)}, so none that this command "
+                "needs can start"
             )
-    return out, hooks is not None and not cluster.missing
+        else:
+            out.may_refuse.append(f"{h.label} is down ({b.why}), and whether it refuses the new pods is not settled")
+    if hooks is None or cluster.missing:
+        out.not_read.append("whether an admission webhook that is down would refuse the new pods")
+    return out
+
+
+def exit_command(objects: Iterable[str]) -> list[str]:
+    """`kubectl delete` for each webhook object: what lets the API server admit again. A name that is not one the API
+    server allows is left out, since the line is meant to be pasted."""
+    pairs = [o.partition(" ") for o in objects]
+    return [f"kubectl delete {kind.lower()} {name}" for kind, _, name in pairs if _PLAIN_NAME.match(name)]
 
 
 _LIMITS = [
@@ -471,6 +556,11 @@ def exit_code(report: dict[str, Any]) -> int:
     return {"ok": 0, "at-risk": 1}.get(str(report["verdict"]), 5)
 
 
+def _objects_of(report: dict[str, Any], backends: list[str]) -> list[str]:
+    found = [r["object"] for r in report["webhooks"] if r["backend"] in backends and r["whenDown"] == "refuses"]
+    return list(dict.fromkeys(found))
+
+
 def text(report: dict[str, Any]) -> str:
     lines = [f"kube-noob policy outage: {report['verdict']}", f"  read from: {report['source']}"]
     if not report["webhooks"] and report["verdict"] == "ok":
@@ -478,11 +568,12 @@ def text(report: dict[str, Any]) -> str:
     # Rows that say the same thing about the same program are one entry: Kyverno alone writes several.
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for r in sorted(report["webhooks"], key=lambda r: (not r["atRisk"], r["state"] != "down", r["backend"])):
-        key = (r["backend"], r["state"], r["whenDown"], tuple(r["refuses"]), tuple(r["notSure"]))
+        key = (r["backend"], r["state"], r["whenDown"], tuple(r["refuses"]), tuple(r["notSure"]), r["accepted"])
         groups.setdefault(key, []).append(r)
     for rows in groups.values():
         r = rows[0]
-        mark = "RISK" if r["atRisk"] else "ok  " if not r["notSure"] and r["state"] != "unknown" else "?   "
+        settled = r["accepted"] or not (r["notSure"] or r["state"] == "unknown")
+        mark = "RISK" if r["atRisk"] else "ok  " if settled else "?   "
         lines.append(f"{mark} {r['backend']}: {r['state']}" + (f" ({r['why']})" if r["why"] else ""))
         objects = list(dict.fromkeys(x["object"] for x in rows))
         lines.append(
@@ -492,7 +583,8 @@ def text(report: dict[str, Any]) -> str:
         if r["whenDown"] == "refuses":
             lines.append(f"  {'NOW the' if now else 'if it is down, the'} API server refuses everything it matches:")
             lines.extend(f"    - {x}" for x in r["refuses"])
-            if not r["refuses"]:
+            lines.extend(f"    - not settled: {x}" for x in r["notSure"])
+            if not r["refuses"] and not r["notSure"]:
                 lines.append("    - none of it is what the cluster needs to recover")
         else:
             lines.append(
@@ -510,11 +602,14 @@ def text(report: dict[str, Any]) -> str:
         if r["removeFromRules"]:
             what = "; ".join(r["removeFromRules"])
             lines.append(f"  fix: take out of its rules, since no namespaceSelector covers them: {what}")
-        if r["locks"]:
-            kind, _, name = r["object"].partition(" ")
-            lines.append(f"  if you are locked out now: kubectl delete {kind.lower()} {name}")
+        if r["accepted"]:
+            lines.append("  accepted with --accept: only its being down counts")
+        elif r["locks"]:
+            lines += [f"  if you are locked out now: {c}" for c in exit_command(objects)]
     for g in report["loops"]:
-        lines.append(f"RISK {' and '.join(g)} each refuse the other's pods: after a full restart neither can start")
+        lines.append(f"RISK {', '.join(g)} refuse each other's pods: after a full restart none of them can start")
+        lines.append(f"  fix: leave out with each one's namespaceSelector: {', '.join(k.split('/')[0] for k in g)}")
+        lines += [f"  if you are locked out now: {c}" for c in exit_command(_objects_of(report, g))]
     for title, rows_ in (("not determined", report["notDetermined"]), ("limits", report["limits"])):
         if rows_:
             lines.append(f"{title}:")

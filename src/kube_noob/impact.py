@@ -218,6 +218,7 @@ _WEBHOOK_SHAPE: dict[str, type | tuple[type, ...]] = {
     "webhooks": list, "webhooks[]": dict, "webhooks[].name": str, "webhooks[].failurePolicy": str,
     "webhooks[].matchPolicy": str, "webhooks[].matchConditions": list, "webhooks[].clientConfig": dict,
     "webhooks[].clientConfig.url": str, "webhooks[].clientConfig.service": dict,
+    "webhooks[].clientConfig.service.port": int,
     "webhooks[].clientConfig.service.name": str, "webhooks[].clientConfig.service.namespace": str,
     "webhooks[].rules": list, "webhooks[].rules[]": dict, "webhooks[].rules[].scope": str,
     **{f"webhooks[].rules[].{k}": list for k in ("operations", "apiGroups", "apiVersions", "resources")},
@@ -277,6 +278,12 @@ def _controller(o: Obj) -> Obj | None:
 def _active(pod: Obj) -> bool:
     """Running, or on its way to it: not finished, and not already being deleted."""
     return _sub(pod, "status", "phase") not in {"Succeeded", "Failed"} and not _meta(pod).get("deletionTimestamp")
+
+
+def _from_template(workload: Obj) -> Obj:
+    """The pod a workload would make, as far as admission selects on it."""
+    labels = _sub(workload, "spec", "template", "metadata", "labels")
+    return {"metadata": {"name": _name(workload), "namespace": _ns(workload), "labels": _strings(labels)}}
 
 
 def _ready(pod: Obj) -> bool | None:
@@ -617,7 +624,7 @@ class _Model:
         pods = [p for p in self.pods_of(kind, o) if _active(p)]
         if want >= have:
             if want > have:
-                self.started += pods[:1]
+                self.started += pods[:1] or [_from_template(o)]
                 self.out.notes.append(f"{who} goes from {have} to {want}; whether the cluster has room is not judged")
             return
         if want == 0:
@@ -1049,12 +1056,12 @@ class _Model:
                 self.miss(m)
         again = [*self.replaced.values(), *self.started]
         if again:
-            refused, read = webhooks.refused_now(self.w, again)
-            self.out.breaks += refused
-            if not read:
-                self.out.notes.append(
-                    "whether an admission webhook that is down would refuse the new pods is not known"
-                )
+            now = webhooks.refused_now(self.w, again)
+            self.out.breaks += now.refuses
+            for m in now.may_refuse:
+                self.miss(m)
+            # Many may not list webhooks, or read the namespace of one: said, and no reason to withhold the rest.
+            self.out.notes += [f"not known: {m}" for m in now.not_read]
 
     def _floors(self) -> None:
         """A deletion or a scale-down is not held back by a disruption budget, so going under one is said here."""
