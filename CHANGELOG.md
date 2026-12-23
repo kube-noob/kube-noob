@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The README opens with the check before an agent changes a cluster (G612).**
 - **`kube-noob --help` lists eight commands instead of all of them (G611).** They are the ones to know first, starting with the check before a change. `kube-noob --help-all` lists every command, and none was removed.
 - **`verify` and the hook printed two kinds of credential back (G610).** `helm registry login -p` and `docker login -p` passwords, and the body of a `kubectl patch` of a Secret, are now shown as `...`.
 - **The check before a cluster change works in OpenAI Codex, and one command installs it (G610).** `kube-noob hook install --write` adds the hook for each of Claude Code and Codex found in your home folder. Codex cannot ask you, so a change verify cannot decide is blocked there. Codex also skips a new hook until you trust it with `/hooks`. The tests hold the answers to Codex's hooks page and do not run Codex.

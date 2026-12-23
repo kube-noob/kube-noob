@@ -13,6 +13,7 @@ import io
 import re
 import shlex
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import pytest
 
@@ -83,3 +84,15 @@ def test_a_command_the_short_help_leaves_out_still_works(capsys: pytest.CaptureF
     with pytest.raises(SystemExit) as done:
         cli.main(["must-gather", "--help"])
     assert done.value.code == 0 and "must-gather" in capsys.readouterr().out
+
+
+def test_the_readme_opens_with_the_check_before_a_change() -> None:
+    """The first block a reader copies: every line parses, and it holds nothing the last release lacks (G612)."""
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    first = text.split("```bash\n", 1)[1].split("```", 1)[0].splitlines()
+    assert first[0] == "kube-noob hook install --claude-code --user --write"
+    parser = cli.build_parser()
+    assert [parser.parse_args(shlex.split(line)[1:]).cmd for line in first] == ["hook", "verify"]
+    lead = " ".join(text.split("```bash\n", 1)[0].split())
+    assert 'allow, deny or "I can\'t tell"' in lead
+    assert "can get round a hook" in " ".join(text.split())
