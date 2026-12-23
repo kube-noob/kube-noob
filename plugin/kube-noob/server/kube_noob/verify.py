@@ -1575,6 +1575,13 @@ def _kube_command(
         if why:
             out.undetermined.append(f"{shown}: {why}")
         return
+    if name in KUBE_CLIS and not help_only:
+        _, nxt, at = kube_subcommand(args)
+        why = verify_scope.secret_read(
+            name, sub, nxt, cmd.words[2 + at :], lambda f: not written and _holds_no_secret(f, tree, base)
+        )
+        if why:
+            out.undetermined.append(f"{shown}: {why}")
     if dry:
         # Judged as a real run would be, into a scratch result: what it would deny becomes the note, what it
         # would not determine is dropped (nothing persists, so there is nothing to ask about), and a program
@@ -1587,15 +1594,30 @@ def _kube_command(
         out.dry_deny.extend(scratch.deny)
         return
     if cls in {"read-only", "local"}:
-        if name in KUBE_CLIS and not help_only:
-            _, nxt, at = kube_subcommand(args)
-            why = verify_scope.secret_read(name, sub, nxt, cmd.words[2 + at :])
-            if why:
-                out.undetermined.append(f"{shown}: {why}")
         return
     _kube_effect(
         cmd, line, tool, name, sub, args, cls, shown, out, tree, base, stdin, inline, written, platform, version
     )
+
+
+def _holds_no_secret(raw: str, tree: _Tree, base: Path | None) -> bool:
+    """Whether a file was read whole and every object in it says it is another kind than a Secret. A directory, a
+    URL, a link, a file outside the working directory and one that does not parse are all a no."""
+    where, _ = tree.locate(raw, base) if base is not None else (None, "")
+    if where is None:
+        return False
+    text, _ = tree.read(where)
+    if text is None:
+        return False
+    from kube_noob.errors import KubeNoobError
+    from kube_noob.yamlio import load_documents
+
+    try:
+        objects = [d.data for d in load_documents(text)]  # a List comes back as its items
+    except (KubeNoobError, ValueError):
+        return False
+    kinds = [o.get("kind") if isinstance(o, dict) else None for o in objects]
+    return bool(kinds) and all(isinstance(k, str) and not k.lower().startswith("secret") for k in kinds)
 
 
 def _kube_effect(
@@ -1913,11 +1935,6 @@ def _day2(
         objects = [p for p in pos if "=" not in p and not p.endswith("-")]
         keys = [p.split("=", 1)[0].rstrip("-") for p in pos if "=" in p or p.endswith("-")]
         kind = objects[0].split("/", 1)[0].lower() if objects else ""
-        printed = verify_scope.secret_read("kubectl", sub, "", cmd.words[2 + idx :])
-        if printed:
-            if not probe:
-                out.undetermined.append(f"{shown}: {printed}")
-            return not probe
         escalation = _escalation(keys)
         if escalation:
             if not probe:

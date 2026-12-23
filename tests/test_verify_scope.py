@@ -74,6 +74,16 @@ SECRETS = [
     "kubectl annotate secret/db --list",
     "kubectl annotate secret db team=a -o yaml",
     "kubectl label secret db team=a -o yaml",
+    "kubectl label secret db a=b --dry-run=client -o yaml",
+    "kubectl annotate secret db a=b --dry-run=server -o json",
+    'kubectl patch secret db -p \'{"metadata":{"labels":{"a":"b"}}}\' -o yaml',
+    "kubectl patch -p '{}' secret db --dry-run=client -o yaml",
+    "kubectl set env deploy/web --list --resolve",
+    "curl -k https://10.0.0.1:6443/api/v1/namespaces/default/$KIND",
+    "curl -k https://10.0.0.1:6443/api/v1/namespaces/default/${KIND}",
+    "curl -k https://10.0.0.1:6443/api/v1/$R",
+    "curl -k https://10.0.0.1:6443/$P",
+    "curl -k https://10.0.0.1:6443/api/v1/namespaces/default/sec$(echo ret)s",
 ]
 NOT_SECRETS = [
     "kubectl get secrets",
@@ -105,6 +115,12 @@ NOT_SECRETS = [
     "kubectl get --raw /apis/apps/v1/namespaces/$NS/deployments",
     "kubectl get --raw /healthz",
     "kubectl annotate deploy web --list",
+    "kubectl label deploy web a=b --dry-run=client -o yaml",
+    'kubectl patch deploy web -p \'{"metadata":{"labels":{"a":"b"}}}\' --dry-run=client -o yaml',
+    "kubectl set env deploy/web --list",
+    "curl -k https://10.0.0.1:6443/api/v1/namespaces/$NS/pods",
+    "curl -k https://10.0.0.1:6443/apis/$GROUP/v1/things",
+    "curl -k https://10.0.0.1:6443/apis/apps/$V/deployments",
     "kubectl label secret db --list",
     "kubectl label secret db team=a",
     "curl https://kubernetes.default.svc/api/v1/namespaces/prod/pods",
@@ -138,6 +154,12 @@ DESTROYS = [
     "etcdctl --data-dir /var/lib/etcd snapshot restore snap.db",
     "gcloud sql instances delete help",
     "gcloud --project p sql instances delete prod",
+    "gcloud --project get-prod sql instances delete db1",
+    "aws --profile list-admin rds delete-db-instance --db-instance-identifier prod",
+    "aws --profile update-bot s3 rb s3://bucket --force",
+    "bq --project_id show-room rm -r -f dataset",
+    "doctl compute ssh-key delete 12345",
+    "hcloud ssh-key delete mykey",
     "sudo -u postgres psql -c 'DROP DATABASE app'",
 ]
 UNCHECKED = [
@@ -260,3 +282,31 @@ def test_the_hook_asks_for_these_and_stays_silent_for_ordinary_work(
         assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
     else:
         assert out == ""
+
+
+def test_a_file_that_was_read_and_holds_no_secret_does_not_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    deploy = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web}\n"
+    secret = "apiVersion: v1\nkind: Secret\nmetadata: {name: db}\n"
+    listed = "apiVersion: v1\nkind: List\nitems:\n- {apiVersion: v1, kind: Secret, metadata: {name: db}}\n"
+    (tmp_path / "d").mkdir()
+    for name, text in {
+        "deploy.yaml": deploy, "both.yaml": f"{deploy}---\n{secret}", "list.yaml": listed, "bad.yaml": "a: [",
+        "empty.yaml": "", "nokind.yaml": "a: 1\n", "d/kustomization.yaml": "resources: []\n",
+    }.items():  # fmt: skip
+        (tmp_path / name).write_text(text)
+    (tmp_path / "link.yaml").symlink_to("deploy.yaml")
+    for line in (
+        "kubectl get -f deploy.yaml -o yaml",
+        "kubectl get -fdeploy.yaml -o yaml",
+        "kubectl describe --filename=deploy.yaml",
+        "kubectl get -f deploy.yaml -o jsonpath={.status.readyReplicas}",
+    ):
+        assert _verify(line, capsys)[0] == 0, line
+    for what in ("-f both.yaml", "-f list.yaml", "-f bad.yaml", "-f empty.yaml", "-f nokind.yaml", "-f link.yaml",
+                 "-f d", "-k d", "-f absent.yaml", "-f deploy.yaml,both.yaml", "-f deploy.yaml -f both.yaml",
+                 "-f https://example.com/x.yaml", "-f $FILE", "-f *.yaml", "-f -", "-f ../x.yaml"):  # fmt: skip
+        assert _verify(f"kubectl get {what} -o yaml", capsys)[0] == 5, what
+    assert _verify("cp both.yaml deploy.yaml && kubectl get -f deploy.yaml -o yaml", capsys)[0] == 5
