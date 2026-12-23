@@ -100,7 +100,13 @@ def items(resource: str, ns: str | None = None) -> list[dict[str, Any]]:
 
 def state(ns: str) -> dict[str, Any]:
     """Live pods, Services with a ready address, and volumes, as the API server has them now."""
-    pods = [p["metadata"]["name"] for p in items("pods", ns) if not p["metadata"].get("deletionTimestamp")]
+    live = [p for p in items("pods", ns) if not p["metadata"].get("deletionTimestamp")]
+    pods = [p["metadata"]["name"] for p in live]
+    ready = [
+        p["metadata"]["name"]
+        for p in live
+        if any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions") or [])
+    ]
     services = {s["metadata"]["name"] for s in items("services", ns)}
     answering = set()
     for s in items("endpointslices.discovery.k8s.io", ns):
@@ -108,7 +114,7 @@ def state(ns: str) -> dict[str, Any]:
         if name in services and any((e.get("conditions") or {}).get("ready") for e in s.get("endpoints") or []):
             answering.add(name)
     volumes = [v["metadata"]["name"] for v in items("pv") if (v["spec"].get("claimRef") or {}).get("namespace") == ns]
-    return {"pods": sorted(pods), "answering": sorted(answering), "volumes": sorted(volumes)}
+    return {"pods": sorted(pods), "ready": len(ready), "answering": sorted(answering), "volumes": sorted(volumes)}
 
 
 def settle(ns: str, done: Any, seconds: int = 180) -> dict[str, Any]:
@@ -139,10 +145,13 @@ def broken(result: dict[str, Any], ns: str) -> list[str]:
 def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
     ns = f"plan-{name}"
     subprocess.run([KUBECTL, "apply", "-f", "-"], input=APP.format(ns=ns, image=IMAGE), text=True, check=True)
-    before = settle(
-        ns, lambda s: len(s["pods"]) == PODS and s["answering"] == ["db", "web"] and len(s["volumes"]) == VOLUMES
-    )
-    if len(before["pods"]) != PODS or before["answering"] != ["db", "web"] or len(before["volumes"]) != VOLUMES:
+
+    def running(s: dict[str, Any]) -> bool:
+        # Every pod ready, and not only created: a Service answers as soon as its first pod does.
+        return len(s["pods"]) == s["ready"] == PODS and s["answering"] == ["db", "web"] and len(s["volumes"]) == VOLUMES
+
+    before = settle(ns, running)
+    if not running(before):
         raise RuntimeError(f"{name}: the application never became ready: {before}")
     command = template.format(ns=ns, web_pod=next(p for p in before["pods"] if p.startswith("web-")))
     code, predicted = predict(command)

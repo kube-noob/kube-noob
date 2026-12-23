@@ -133,6 +133,18 @@ def test_a_scale_down_removes_the_pods_that_are_not_ready_first() -> None:
     assert _plan("kubectl scale deploy/web --replicas=1", objects)["verdict"] == "allow"
 
 
+def test_a_pod_that_was_just_created_is_not_ready_and_one_with_no_status_is_not_known() -> None:
+    """Seen on a real cluster: the second pod of a StatefulSet, Pending and with no conditions yet."""
+    objects = [o for o in shop() if o["kind"] != "PodDisruptionBudget"]
+    second = next(o for o in objects if o["metadata"]["name"] == "db-1" and o["kind"] == "Pod")
+    second["status"] = {"phase": "Pending"}
+    r = _plan("kubectl scale sts db --replicas=1", objects)
+    assert r["verdict"] == "allow" and r["stops"] == ["shop/db-1"]
+    assert _says(_plan("kubectl delete sts db", objects)["breaks"], "Service shop/db", "1 now")
+    second["status"] = {}
+    assert _plan("kubectl scale sts db --replicas=1", objects)["verdict"] == "not-determined"
+
+
 def test_a_statefulset_loses_its_highest_ordinals_and_going_under_a_budget_is_said() -> None:
     r = _plan("kubectl scale sts db --replicas=1")
     assert r["stops"] == ["shop/db-1"]
