@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`kube-noob posture nodes` says which nodes run a kubelet or container runtime without a published fix (G618).** It reads exported Node objects and compares the kubelet, containerd and CRI-O with 14 published fixes, holes that lead from a pod to the node among them, and with upstream's support dates. It names the version that has every listed fix. A vendor's build below the upstream fix is not determined, because the vendor may have patched it. With `--kubelet-config` it also says whether the kubelet lets anybody in. It says what a Node object cannot show: runc's version is not in it.
+
 ## 0.18.0 - 2026-12-23
 
 - **`kube-noob hook install --prove` checks what an agent's changes did, by itself (G617).** Around each change Claude Code or Codex makes that `plan` models, one hook keeps a prediction and another, in the background, watches the cluster until it is settled. It says nothing when the prediction held. When a Service of the namespaces it touched stopped answering and no prediction foresaw it, the agent and you are told. The outcomes go into the record of `kube-noob prove --record`. Neither hook can block a command or let one through, and they are installed only when you ask, since they read the cluster.

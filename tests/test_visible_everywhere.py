@@ -701,6 +701,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy outage": [["-f", "M", "--complete"]],
     # Hostile exemption names are in tests/test_exemptions.py; the shared manifests hold none.
     "policy exemptions": [["-f", "M"]],
+    # Hostile node names and versions are in tests/test_nodes.py; the shared manifests hold no Node.
+    "posture nodes": [["-f", "M"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
