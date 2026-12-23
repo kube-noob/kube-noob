@@ -301,6 +301,27 @@ def _run_outage(b: RecordingBackend, _: Path) -> Any:
     return webhooks.outage(impact.LiveWorld(b))
 
 
+def _run_prove(b: RecordingBackend, _: Path) -> Any:
+    from kube_noob import impact, proof
+
+    b.fixture.objects += [
+        _obj("namespaces", "kube-system", None),
+        _obj("persistentvolumeclaims", "data", NS, spec={"volumeName": "pv-data"}),
+        _obj("persistentvolumes", "pv-data", None, spec={"persistentVolumeReclaimPolicy": "Delete"}),
+    ]
+    out: list[Any] = []
+    for line in (f"kubectl -n {NS} scale deploy web --replicas=0", f"kubectl delete ns {NS}", "kubectl drain n1"):
+        result, model = impact.study(line, lambda _: (impact.LiveWorld(b), "here", NS))
+        out.append(result)
+        try:
+            doc = proof.promise(result, model)
+        except proof.ProofError as exc:  # the fixture has no node to drain; that nodes are read is recorded
+            out.append(str(exc))
+        else:
+            out.append(proof.settle(doc, lambda: impact.LiveWorld(b), 0))
+    return out
+
+
 def _run_check_namespace(b: RecordingBackend, data_dir: Path) -> Any:
     from kube_noob.watch import Watcher
 
@@ -376,6 +397,11 @@ RUNNERS: list[tuple[str, str, Any]] = [
         _run_outage,
     ),
     (
+        "`plan --promise`, `prove`",
+        "what `plan` reads, the uid of kube-system, and the Endpoints of the namespaces the command touches",
+        _run_prove,
+    ),
+    (
         "`watch`, `incidents` / `cluster_check_namespace`",
         "a namespace's pods, events and owners, and the previous log of a container that keeps crashing",
         _run_check_namespace,
@@ -405,10 +431,7 @@ RUNNERS: list[tuple[str, str, Any]] = [
 #: a capability that starts reading one of these, or one that stops reading something else (G293, review).
 CLUSTER_GET_ONLY: frozenset[Grant] = frozenset(
     {
-        ("", "endpoints"),
         ("", "limitranges"),
-        ("", "nodes"),
-        ("", "persistentvolumes"),
         ("", "resourcequotas"),
         ("config.openshift.io", "apiservers"),
         ("config.openshift.io", "clusteroperators"),

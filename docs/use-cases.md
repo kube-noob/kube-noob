@@ -1508,6 +1508,47 @@ kube-noob vuln threat -f k8s/ --platform openshift --version 4.20
 kube-noob vuln threat -f k8s/ -r trivy.json --format json
 ```
 
+### Was the prediction right?
+
+`plan` asks to be believed before a change. `prove` checks it afterwards, on your own cluster:
+
+```bash
+kube-noob --cluster-enabled plan --promise "kubectl -n shop scale deploy/web --replicas=0"
+kubectl -n shop scale deploy/web --replicas=0
+kube-noob --cluster-enabled prove
+```
+
+It reads the cluster again and says whether each claim came true: the pods that were to stop, the pods
+that were to be replaced and are back, the size a workload was to be left at, the Services that were to go dark, the volumes that were to be deleted or kept, and that no
+other Service of those namespaces stopped answering. It exits 0 when every claim held and 1 when one did not and nothing
+had changed for a minute. It exits 5 when that cannot be settled: the command did not run or is not over, this is another
+cluster, the promise is more than two hours old, or something could not be read. Run it
+again then.
+
+```bash
+kube-noob prove --record
+```
+
+shows how often `plan` was right on each cluster and every miss. A promise is written down when it is made, and so is a
+look that settled nothing, so harm that was undone before anyone looked is there to see too. Each entry carries the
+digest of the one before it, and the last digest is kept beside the record, so taking a miss out shows; that does not stop
+someone from writing a new record or putting an older copy back. The record and the open promises stay in kube-noob's data directory, and nothing
+is sent anywhere.
+
+Three limits. Some of what `plan` warns of leaves no mark, such as a Service that was dark for a moment or a disruption
+budget that was broken; a "no" that rests only on those is checked and not scored. If someone else broke a Service of
+those namespaces in between, that counts as a miss: `prove` cannot tell whose change it was. And a deleted pod that a
+rollout replaced looks the same as one the command replaced.
+
+A pod that is still starting or stopping is waited for, up to a quarter of an hour after the first look that
+saw the command had run. Until then the
+answer is "not settled" and not a miss.
+
+If a prediction was wrong, `kube-noob prove ID --case miss.yaml` writes the objects it was made from, reduced to the
+fields `plan` reads and with their names replaced. `plan -f miss.yaml --complete` gives the same answer again, so attached
+to an issue it can become a test. Counts, the number at the end of a name and the words of the Kubernetes API are kept, so
+read it before you share it.
+
 ### What happens when the guardrail itself goes down?
 
 Kyverno, Gatekeeper, RHACS and most operators check changes through an admission webhook. When the program behind one is

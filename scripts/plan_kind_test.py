@@ -6,6 +6,9 @@ same command with kubectl and then reads which pods are gone, which Services ans
 exists. The prediction and the outcome are written side by side to a JSON file, so every run on every Kubernetes
 version adds rows to one record of what commands really do. A wrong prediction fails the run; none is dropped.
 
+Each prediction is also made as a promise and held to the cluster by `kube-noob prove` (G616), which must agree with the
+count made here. One more run does harm the promise did not name, and `prove` must call that a miss.
+
 Usage: python scripts/plan_kind_test.py --out consequences.json   (needs kubectl on a disposable cluster)
 """
 
@@ -13,9 +16,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -113,6 +119,10 @@ CASES = [
 #: Commands after which every pod with this prefix is a new one, and how many pods a command adds.
 TURNOVER = {"delete-last-pod": "one-", "restart-deployment": "web-", "restart-statefulset": "db-"}
 ADDED = {"scale-up": 2}
+#: Commands after which a workload is back to its ready pods, and after which one is left with a smaller number.
+BACK = {"delete-one-pod", *TURNOVER}
+UNSCORED = {"delete-last-pod"}
+SIZED = {"scale-to-zero", "scale-down", "scale-statefulset"}
 
 
 def kubectl(*args: str, check: bool = True) -> str:
@@ -166,12 +176,30 @@ def settle(ns: str, done: Any, seconds: int = 180) -> dict[str, Any]:
 
 def predict(command: str) -> tuple[int, dict[str, Any]]:
     p = subprocess.run(
-        [KUBE_NOOB, "--cluster-enabled", "--format", "json", "plan", command],
+        [KUBE_NOOB, "--cluster-enabled", "--format", "json", "plan", "--promise", command],
         capture_output=True, text=True, timeout=120, check=False,
     )  # fmt: skip
     if p.returncode not in {0, 1, 5}:
         raise RuntimeError(f"kube-noob plan exited {p.returncode}: {p.stderr.strip()}")
     return p.returncode, json.loads(p.stdout)
+
+
+def proving(promise: str, seconds: int) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [KUBE_NOOB, "--cluster-enabled", "--format", "json", "prove", promise, "--wait", str(seconds)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+
+
+def proved_by(p: subprocess.Popen[str], seconds: int) -> tuple[int, dict[str, Any]]:
+    out, err = p.communicate(timeout=seconds + 120)
+    if p.returncode not in {0, 1, 5}:
+        raise RuntimeError(f"kube-noob prove exited {p.returncode}: {err.strip()}")
+    return p.returncode, json.loads(out)
+
+
+def prove(promise: str, seconds: int) -> tuple[int, dict[str, Any]]:
+    return proved_by(proving(promise, seconds), seconds)
 
 
 def broken(result: dict[str, Any], ns: str, how: str = "breaks") -> list[str]:
@@ -215,6 +243,8 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
         )
 
     subprocess.run([KUBECTL, *command.split()[1:]], check=True, timeout=300)
+    # Started while the change is under way, as a person would: it must wait, and not call that a miss.
+    watching = proving(predicted["promise"], 240) if predicted["promise"] else None
     after = settle(ns, done)
     problems = []
     if predicted["verdict"] != verdict:
@@ -233,6 +263,20 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
         problems.append(f"dark at some moment: {sorted(seen_dark)}; predicted: {sorted({*dark, *gaps})}")
     if len(after["volumes"]) != VOLUMES - lost:
         problems.append(f"{len(after['volumes'])} volumes are left and {VOLUMES - lost} were predicted")
+    if watching is None:
+        problems.append("no promise was made")
+    else:
+        code, proved = proved_by(watching, 240)
+        if (code, proved["outcome"]) != (0, "held"):
+            problems.append(f"prove says {proved['outcome']} (exit {code}): {proved['why']}")
+        # What it says it looked up must be what this script counted for itself.
+        counted = {
+            "stops": len(stops), "dark": len(dark), "keeps": len(left), "lost": lost,
+            "replaced": len(old) or int(name in BACK), "back": int(name in BACK), "sized": int(name in SIZED),
+        }  # fmt: skip
+        looked = {k: proved["held"].get(k, 0) for k in counted}
+        if looked != counted:
+            problems.append(f"prove looked up {looked}, and there is {counted} to look up")
     if verdict != "deny" or name != "delete-namespace":
         kubectl("delete", "ns", ns, "--wait=false", check=False)
     return {
@@ -241,11 +285,69 @@ def run_case(name: str, template: str, verdict: str) -> dict[str, Any]:
     }  # fmt: skip
 
 
+def run_miss() -> list[str]:
+    """What `prove` must not call held: a command that did not run yet, harm that was not promised, and promised harm
+    that did not come."""
+    problems = []
+    ns = "plan-prove-miss"
+    subprocess.run([KUBECTL, "apply", "-f", "-"], input=APP.format(ns=ns, image=IMAGE), text=True, check=True)
+    before = settle(ns, lambda s: len(s["pods"]) == s["ready"] == PODS and s["answering"] == SERVICES)
+    if before["answering"] != SERVICES:
+        return [f"the application never became ready: {before}"]
+    _, promised = predict(f"kubectl -n {ns} scale deploy/web --replicas=1")
+    code, early = prove(promised["promise"], 3)
+    if (code, early["outcome"]) != (5, "not-settled") or "does not ask for 1 pods" not in early["why"][0]:
+        problems.append(f"before the command ran, prove says {early['outcome']} (exit {code}): {early['why']}")
+    kubectl("-n", ns, "scale", "deploy/web", "--replicas=1")
+    kubectl("-n", ns, "scale", "deploy/one", "--replicas=0")
+    code, late = prove(promised["promise"], 180)
+    if (code, late["outcome"]) != (1, "wrong") or len(late["why"]) != 1 or f"Service {ns}/one " not in late["why"][0]:
+        problems.append(f"after harm it had not promised, prove says {late['outcome']} (exit {code}): {late['why']}")
+
+    # The Service is given another pod to send to, so it does not go dark as promised.
+    _, dark = predict(f"kubectl -n {ns} scale deploy/web --replicas=0")
+    kubectl("-n", ns, "scale", "deploy/web", "--replicas=0")
+    kubectl("-n", ns, "patch", "service", "web", "-p", '{"spec":{"selector":{"app":"db"}}}')
+    code, kept = prove(dark["promise"], 180)
+    if (code, kept["outcome"]) != (1, "wrong") or not any("was to go dark and answers" in w for w in kept["why"]):
+        problems.append(f"after promised harm that did not come, prove says {kept['outcome']} (exit {code})")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        case = Path(tmp) / "case.yaml"
+        subprocess.run([KUBE_NOOB, "prove", promised["promise"], "--case", str(case)], check=True, timeout=60)
+        text = case.read_text(encoding="utf-8")
+        node = items("nodes")[0]["metadata"]["name"]
+        held = (ns, node, "web", "one", "db", "app", "data")
+        if leaks := [n for n in held if re.search(rf"(?<![A-Za-z]){re.escape(n)}(?![A-Za-z])", text)]:
+            problems.append(f"the case holds names of the cluster it came from: {leaks}")
+        line = text.split("--complete '", 1)[1].split("'", 1)[0]
+        again = subprocess.run(
+            [KUBE_NOOB, "--format", "json", "plan", "-f", str(case), "--complete", line],
+            capture_output=True, text=True, timeout=60, check=False,
+        )  # fmt: skip
+        replayed = json.loads(again.stdout)
+        if any(len(replayed[k]) != len(promised[k]) for k in ("stops", "breaks", "reduces", "destroys")):
+            problems.append(f"the case gives another answer than the promise: {again.stdout[:400]}")
+    p = subprocess.run(
+        [KUBE_NOOB, "--format", "json", "prove", "--record"], capture_output=True, text=True, check=False
+    )
+    score = json.loads(p.stdout)
+    # Every case above was scored, unless plan's answer rests on a gap, which no later reading shows.
+    want = {"held": len(CASES) - len(UNSCORED), "scored": len(CASES) - len(UNSCORED) + 2, "notSettled": 0}
+    got = {"held": score["held"], "scored": score["scored"], "notSettled": len(score["notSettled"])}
+    if p.returncode != 0 or got != want or len(score["misses"]) != 2:
+        problems.append(f"the record says {got} with {len(score['misses'])} misses, expected {want} with 2")
+    kubectl("delete", "ns", ns, "--wait=false", check=False)
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--only", action="append", default=[])
     a = parser.parse_args()
+    # A record of its own, so that what it reads back at the end is what this run wrote.
+    os.environ["KUBE_NOOB_DATA_DIR"] = tempfile.mkdtemp(prefix="plan-kind-")
     version = json.loads(kubectl("version", "-o", "json"))["serverVersion"]["gitVersion"]
     rows = []
     for name, template, verdict in CASES:
@@ -259,10 +361,19 @@ def main() -> int:
         print(f"{'ok  ' if row['correct'] else 'FAIL'} {name}: {'; '.join(row['problems']) or 'as predicted'}")
         for p in row["problems"]:
             print(f"::error title=plan {name} on {version}::{p}")
+    missed: list[str] = []
+    if not a.only:
+        try:
+            missed = run_miss()
+        except (RuntimeError, subprocess.SubprocessError, ValueError, LookupError) as exc:
+            missed = [f"it did not run: {exc}"]
+        print(f"prove on harm that was not promised: {'; '.join(missed) or 'a miss, as it should be'}")
+        for p in missed:
+            print(f"::error title=prove on {version}::{p}")
     right = sum(r["correct"] for r in rows)
     a.out.write_text(json.dumps({"kubernetes": version, "cases": len(rows), "correct": right, "rows": rows}, indent=2))
     print(f"::notice title=plan accuracy on {version}::{right} of {len(rows)} predictions matched the cluster")
-    return 0 if rows and right == len(rows) else 1
+    return 0 if rows and right == len(rows) and not missed else 1
 
 
 if __name__ == "__main__":

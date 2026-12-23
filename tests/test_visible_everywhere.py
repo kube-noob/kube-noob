@@ -721,6 +721,8 @@ NOT_DRIVEN: dict[str, str] = {
         "tests/test_verify_hook.py"
     ),
     "hook install": "prints or writes a settings JSON built from closed-set options; it echoes no manifest text",
+    "prove": "reads a live cluster and a promise made on one; hostile text in its record is driven in "
+    "tests/test_prove.py::test_hostile_text_in_the_record_reaches_no_terminal",
     "drill": "exits 5 on the shared fixture, which holds no audit log or sensor events to stage a drill on; it "
     "prints posture contain's own workload references and reasons through _tprint and _emit, and is driven with "
     "evidence in tests/test_drill.py::test_the_command_prints_each_drill_and_exits_with_its_code",

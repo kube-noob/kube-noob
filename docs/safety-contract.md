@@ -318,6 +318,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_dispatch` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_error_line` calls `sanitize.clean`
 - `kube_noob/cli.py` `_memory` calls `sanitize.defuse_workflow_commands`
+- `kube_noob/cli.py` `_plan_cmd` calls `sanitize.visible`
 - `kube_noob/cli.py` `_posture_drift` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_vuln_cmd` calls `sanitize.one_line`
@@ -381,6 +382,12 @@ Where it is applied (found in the code):
 - `kube_noob/mustgather/report.py` `case_draft` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/report.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/operators.py` `_package_property` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `Book._head` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `Book._read` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `Book.entries` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `Book.last` calls `sanitize.loads_bounded`
+- `kube_noob/proof.py` `_outcome` calls `sanitize.visible`
+- `kube_noob/proof.py` `text` calls `sanitize.one_line`
 - `kube_noob/receipt.py` `load` calls `sanitize.loads_bounded`
 - `kube_noob/report_html.py` `_esc` calls `sanitize.visible_lines`
 - `kube_noob/rhacs.py` `load` calls `sanitize.loads_bounded`
