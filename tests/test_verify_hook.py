@@ -491,6 +491,7 @@ def test_install_writes_the_absolute_path_of_the_kube_noob_that_ran_it(
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
     monkeypatch.setattr(sys, "argv", ["pytest"])
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
     monkeypatch.setenv("PATH", str(exe.parent))
     assert hook.current_executable() == str(exe.resolve())
     options = hook.Options("openshift", "4.20", executable=hook.current_executable())
@@ -830,3 +831,285 @@ def test_the_hooks_ask_reason_never_carries_a_credential_value(ws: Path, cmd: st
     code, out, err = _hook(_input(cmd, ws), {})
     assert code == 0 and err == ""
     assert secret not in _asked(out), cmd
+
+
+# -- Codex (G610) -------------------------------------------------------------------------------------------------
+#
+# https://learn.chatgpt.com/docs/hooks.md (reached from https://developers.openai.com/codex/hooks, read 2026-12-23):
+# the same input fields; exit 2 blocks with the reason on stderr; `ask` is "parsed but not supported yet" and Codex
+# "continues the tool call"; `timeout` is in seconds. Codex itself is not run here.
+
+CODEX = hook.Options(platform="openshift", version="4.20", agent="codex")
+
+
+def test_codex_blocks_what_claude_code_would_ask_about(ws: Path) -> None:
+    raw = _input("kubectl scale deploy/web --replicas=0 -n shop", ws, permission_mode="default", turn_id="t")
+    code, out, err = hook.run(raw, {}, options=OPTS)
+    assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask" and err == ""
+    code, out, err = hook.run(raw, {}, options=CODEX)
+    assert (code, out) == (2, ""), "any answer on stdout would let Codex run the command"
+    assert "let them run it" in err and "every pod" in err
+    assert "Approve" not in err and "asks you" not in err and hook.OFF_ENV not in err
+
+
+def test_codex_gets_the_same_answer_for_everything_else(ws: Path) -> None:
+    for line, want in (
+        ("kubectl get pods", 0),
+        ("npm test", 0),
+        ("kubectl apply -f k8s/good.yaml -n shop", 0),
+        ("kubectl apply -f k8s/bad.yaml -n shop", 2),
+    ):
+        assert hook.run(_input(line, ws), {}, options=CODEX) == hook.run(_input(line, ws), {}, options=OPTS), line
+        assert hook.run(_input(line, ws), {}, options=CODEX)[0] == want, line
+    assert hook.run("not json", {}, options=CODEX)[0] == 2
+
+
+@pytest.mark.parametrize("mode", ["fork", "spawn", "thread"])
+def test_codex_is_never_answered_with_an_ask_in_any_mode(
+    ws: Path, mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    raw = io.BytesIO(_input("kubectl delete ns shop", ws).encode())
+    assert hook.main(raw, {}, CODEX, isolate=mode) == 2
+    got = capsys.readouterr()
+    assert got.out == "" and "kube-noob verify" in got.err
+
+
+def test_the_codex_entry_uses_only_documented_fields_and_the_codex_file(tmp_path: Path) -> None:
+    (group,) = hook.settings_snippet(CODEX)["hooks"]["PreToolUse"]
+    (h,) = group["hooks"]
+    assert group["matcher"] == "Bash" and set(h) == {"type", "command", "timeout", "statusMessage"}
+    assert h["command"] == "kube-noob hook codex --platform openshift --version 4.20"
+    assert h["timeout"] > hook.BUDGET_SECONDS * 2
+    home, project = tmp_path / "h", tmp_path / "p"
+    assert hook.settings_path("user", project, home, "codex", {}) == home / ".codex" / "hooks.json"
+    assert hook.settings_path("project", project, home, "codex", {"CODEX_HOME": "/x"}) == project / ".codex/hooks.json"
+    assert hook.settings_path("user", project, home, "codex", {"CODEX_HOME": "/x"}) == Path("/x/hooks.json")
+    for scope, env in (("local", {}), ("user", {"CODEX_HOME": "x"})):
+        with pytest.raises(hook.InstallError):
+            hook.settings_path(scope, project, home, "codex", env)
+
+
+def test_a_codex_hook_that_would_not_block_is_not_taken_for_an_installed_one(tmp_path: Path) -> None:
+    path = tmp_path / ".codex" / "hooks.json"
+    assert hook.write_settings(path, CODEX) and not hook.write_settings(path, CODEX)
+    doc = json.loads(path.read_text())
+    for change in ({"async": True}, {"command": "kube-noob hook claude-code --platform openshift --version 4.20"}):
+        entry = {**doc["hooks"]["PreToolUse"][0]["hooks"][0], **change}
+        path.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [entry]}]}}))
+        with pytest.raises(hook.InstallError, match="different kube-noob hook"):
+            hook.write_settings(path, CODEX)
+
+
+def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *folders: str) -> Path:
+    home = tmp_path / "home"
+    for f in folders:
+        (home / f).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    return home
+
+
+def test_one_command_installs_for_every_agent_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kube_noob.cli import main
+
+    home = _home(tmp_path, monkeypatch, ".claude", ".codex")
+    claude, codex = home / ".claude" / "settings.json", home / ".codex" / "hooks.json"
+    assert main(["hook", "install", "--format", "text"]) == 0
+    assert "hook codex" in capsys.readouterr().out and not claude.exists() and not codex.exists()
+    assert main(["hook", "install", "--write", "--format", "text"]) == 0
+    out = capsys.readouterr().out
+    assert str(claude) in out and str(codex) in out and "until you trust it" in out
+    assert " hook claude-code" in claude.read_text() and " hook codex" in codex.read_text()
+    assert main(["hook", "install", "--write", "--format", "json"]) == 0
+    assert [(r["agent"], r["changed"]) for r in json.loads(capsys.readouterr().out)["agents"]] == [
+        ("claude-code", False), ("codex", False),
+    ]  # fmt: skip
+    assert list((tmp_path / "work").iterdir()) == [], "the project is left alone"
+
+
+def test_only_the_agent_found_is_installed_and_none_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kube_noob.cli import main
+
+    home = _home(tmp_path, monkeypatch, ".codex")
+    assert main(["hook", "install", "--write"]) == 0
+    assert (home / ".codex" / "hooks.json").exists() and not (home / ".claude").exists()
+    (home / ".codex" / "hooks.json").unlink()
+    (home / ".codex").rmdir()
+    capsys.readouterr()
+    assert main(["hook", "install", "--write"]) == 2
+    assert "--codex" in capsys.readouterr().err
+
+
+def test_one_agents_broken_file_does_not_stop_the_other_and_is_not_a_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kube_noob.cli import main
+
+    home = _home(tmp_path, monkeypatch, ".claude", ".codex")
+    (home / ".claude" / "settings.json").write_text("{")
+    assert main(["hook", "install", "--write", "--format", "text"]) == 2
+    got = capsys.readouterr()
+    assert "not installed for Claude Code" in got.err and (home / ".codex" / "hooks.json").exists()
+    assert (home / ".claude" / "settings.json").read_text() == "{"
+
+
+def test_the_codex_round_trip_over_stdin(ws: Path) -> None:
+    p = subprocess.run(
+        [sys.executable, "-m", "kube_noob", "hook", "codex", *CLI_OPTS],
+        input=_input("kubectl delete ns shop", ws), capture_output=True, text=True, timeout=60, check=False,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    )  # fmt: skip
+    assert (p.returncode, p.stdout) == (2, "") and "let them run it" in p.stderr
+
+
+def _cli(args: str, **kw: object) -> subprocess.CompletedProcess[bytes]:
+    """Through a shell, for what only a real process has: closed descriptors and a pipe nobody closes."""
+    return subprocess.run(  # type: ignore[call-overload, no-any-return]
+        ["/bin/sh", "-c", f"exec {sys.executable} -m kube_noob hook codex {args}"], timeout=60, check=False,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, **kw,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("closed", ["2>&-", ">&- 2>&-", ">&-"])
+@pytest.mark.parametrize("line", ["kubectl delete ns shop", "kubectl apply -f k8s/bad.yaml -n shop"])
+def test_a_block_is_exit_2_with_the_streams_closed(ws: Path, closed: str, line: str) -> None:
+    assert _cli(closed, input=_input(line, ws).encode()).returncode == 2
+
+
+def test_a_stream_closed_at_the_start_is_a_failed_write_and_not_a_crash() -> None:
+    assert hook._write(None, "x") is False
+
+
+def test_an_input_that_never_ends_is_blocked_inside_the_budget(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rfd, wfd = os.pipe()
+    os.write(wfd, _input("kubectl get pods", ws).encode())  # whole, and the sender never closes
+    with (
+        os.fdopen(rfd, "rb") as stream,
+        bounds.within_deadline(
+            deadline_seconds=HOOK_BUDGET_SECONDS,
+            source="the budget passed here",
+            ignored_would_take=60.0,
+            guards="a sender that never closes stdin holds the hook past the agent's own timeout",
+        ),
+    ):
+        assert hook.main(stream, {}, CODEX, budget=HOOK_BUDGET_SECONDS) == 2
+        os.close(wfd)
+    assert "blocked" in capsys.readouterr().err
+
+
+def test_a_powershell_question_is_not_leave_to_approve() -> None:
+    raw = json.dumps({"tool_name": "PowerShell", "tool_input": {"command": "kubectl get pods"}, "cwd": "/"})
+    code, out, err = hook.run(raw, {}, options=CODEX)
+    assert (code, out) == (2, "") and "Approve" not in err and "names kubectl" in err
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"timeout": 1}, {"timeout": 0}, {"timeout": "60"}, {"type": "prompt"}, {"type": None}, {"if": "Bash(git *)"},
+        {"once": True}, {"shell": "powershell"}, {"async": True},
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("options", [CODEX, OPTS], ids=["codex", "claude-code"])
+def test_an_entry_that_may_not_block_is_never_read_as_installed(
+    tmp_path: Path, change: dict[str, object], options: hook.Options
+) -> None:
+    doc = hook.settings_snippet(options)
+    doc["hooks"]["PreToolUse"][0]["hooks"][0].update(change)
+    with pytest.raises(hook.InstallError, match=f"differs in {next(iter(change))}"):
+        hook.merged(doc, options)
+
+
+def test_an_entry_that_does_the_same_is_read_as_installed() -> None:
+    for options, change in ((OPTS, {"async": False}), (OPTS, {"statusMessage": "x"}), (CODEX, {"timeout": 600})):
+        doc = hook.settings_snippet(options)
+        doc["hooks"]["PreToolUse"][0]["hooks"][0].update(change)
+        assert hook.merged(doc, options)[1] is False, change
+    for matcher, same in (("^Bash$", True), ("*", True), ("Bash, X", False), (" Bash | PowerShell ", False)):
+        doc = hook.settings_snippet(CODEX)
+        doc["hooks"]["PreToolUse"][0]["matcher"] = matcher
+        if same:
+            assert hook.merged(doc, CODEX)[1] is False
+        else:
+            with pytest.raises(hook.InstallError, match="differs in matcher"):
+                hook.merged(doc, CODEX)
+
+
+def test_a_file_that_turns_hooks_off_is_not_installed_into() -> None:
+    with pytest.raises(hook.InstallError, match="disableAllHooks"):
+        hook.merged({"disableAllHooks": True}, OPTS)
+
+
+def test_a_file_that_is_not_text_does_not_stop_the_other_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kube_noob.cli import main
+
+    home = _home(tmp_path, monkeypatch, ".claude", ".codex")
+    (home / ".claude" / "settings.json").write_bytes(b'{"a":"\xff"}')
+    assert main(["hook", "install", "--write"]) == 2
+    assert "not installed for Claude Code" in capsys.readouterr().err
+    assert (home / ".codex" / "hooks.json").exists()
+
+
+def test_the_codex_entry_never_names_a_program_path_would_find(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kube_noob.cli import main
+
+    home = _home(tmp_path, monkeypatch, ".codex")
+    monkeypatch.setattr(hook, "current_executable", lambda: "kube-noob")
+    assert main(["hook", "install", "--codex", "--user", "--write"]) == 2
+    assert not (home / ".codex" / "hooks.json").exists()
+    inside = tmp_path / "work" / "kube-noob"
+    monkeypatch.setattr(hook, "current_executable", lambda: str(inside))
+    capsys.readouterr()
+    assert main(["hook", "install", "--codex", "--user", "--write"]) == 0
+    assert "inside this project" in capsys.readouterr().err
+
+
+def test_python_dash_m_installs_the_kube_noob_beside_that_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for folder in ("own", "path"):
+        (tmp_path / folder).mkdir()
+        exe = tmp_path / folder / "kube-noob"
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+    monkeypatch.setattr(sys, "argv", ["/x/__main__.py"])
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "own" / "python"))
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+    assert hook.current_executable() == str((tmp_path / "own" / "kube-noob").resolve())
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "helm registry login -u u -p ZZSECRET r.io && helm upgrade r oci://r.io/c",
+        "docker login -pZZSECRET r.io && kubectl delete ns x",
+        "docker --debug login -u u -p ZZSECRET r.io && kubectl delete ns x",
+        """kubectl patch secret s -p '{"stringData":{"p":"ZZSECRET"}}'""",
+        """kubectl patch secret/s --patch='{"data":{"p":"ZZSECRET"}}'""",
+        """kubectl patch -p'{"data":{"p":"ZZSECRET"}}' secret s""",
+        """kubectl patch $KIND s -p '{"stringData":{"p":"ZZSECRET"}}'""",
+    ],
+)
+@pytest.mark.parametrize("options", [CODEX, OPTS], ids=["codex", "claude-code"])
+def test_no_answer_prints_a_login_or_the_patch_of_a_secret(ws: Path, line: str, options: hook.Options) -> None:
+    _, out, err = hook.run(_input(line, ws), {}, options=options)
+    said = out + err
+    assert said
+    assert "ZZSECRET" not in said
+
+
+def test_the_patch_of_another_object_is_still_shown(ws: Path) -> None:
+    line = """kubectl patch deploy web -p '{"spec":{"replicas":0}}'"""
+    assert "replicas" in hook.run(_input(line, ws), {}, options=CODEX)[2]
