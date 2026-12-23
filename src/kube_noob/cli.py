@@ -5675,6 +5675,8 @@ def _policy_exemptions(a: argparse.Namespace, fmt: str) -> int:
 
     files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
     refuse_if_no_objects([d for _, docs in files for d in docs])
+    if odd := [n for n in a.platform_namespace if not exemptions.names_a_namespace(n)]:
+        raise ConfigError(f"--platform-namespace {odd[0]!r} names no namespace: give a name, or a pattern of one")
     report = exemptions.report(files, a.accept, a.platform_namespace)
     if a.format == "text":
         _tprint(exemptions.text(report))

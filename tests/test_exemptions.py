@@ -117,8 +117,10 @@ def test_what_names_no_workload_is_too_wide(o: dict[str, Any]) -> None:
         old({"any": [pods(namespaces=["kube-system"])]}),
         config(excludedNamespaces=["kube-system", "gatekeeper-system"], processes=["*"]),
         old({"any": [pods(names=["db*"])]}),
-        old({"any": [pods(selector={"matchExpressions": [{"key": "a", "operator": "Exists"}]})]}),
+        old({"any": [pods(selector={"matchExpressions": [{"key": "a", "operator": "In", "values": ["b"]}]})]}),
         old({"any": [{**pods(), "subjects": [{"kind": "User", "name": "ann"}]}]}),
+        new(images=["nginx:1.27"]),
+        new(images=["registry.example.com:5000/shop/web@sha256:0"]),
     ],
 )
 def test_what_names_one_or_is_the_platform_is_not(o: dict[str, Any]) -> None:
@@ -134,6 +136,20 @@ def test_what_names_one_or_is_the_platform_is_not(o: dict[str, Any]) -> None:
         cel("(object.metadata.name == 'web' || true)"),
         cel("object.metadata.name == 'web' && true ? true : true"),
         new(images=["nginx*"]),
+        new(images=["docker.io/library/*"]),
+        new(images=["*io/li*"]),
+        new(images=["ghcr.io/*"]),
+        new(images=["ghcr.io/shop*"]),
+        new(images=["gh*r.io/shop/web"]),
+        old({"any": [pods(selector={"matchExpressions": [{"key": "a", "operator": "In"}]})]}),
+        new(images=["ghcr.io/shop/*", "*"]),
+        old({"any": [pods(selector={"matchExpressions": [{"key": "a", "operator": "Exists"}]})]}),
+        old({"any": [pods(selector={"matchExpressions": [{"key": "a", "operator": ["In"]}]})]}),
+        old({"any": [pods(selector={"matchExpressions": [{"operator": "In", "values": ["b"]}]})]}),
+        old({"any": [pods(selector={"matchLabels": {"app": "*"}})]}),
+        old({"any": [{**pods(), "subjects": [{"kind": "ServiceAccount", "namespace": "*", "name": "default"}]}]}),
+        old({"any": [{**pods(), "subjects": [{"kind": ["Group"], "name": "ci"}]}]}),
+        cel("object.metadata.namein['ab']"),
         old({"any": [{**pods(), "subjects": [{"kind": "User", "name": "system:kube-scheduler"}]}]}),
         cel("object.metadata.name != 'web'"),
         cel("!(object.metadata.name == 'web')"),
@@ -179,6 +195,16 @@ def test_what_names_one_or_is_the_platform_is_not(o: dict[str, Any]) -> None:
         {**new(), "apiVersion": "Policies.Kyverno.io/v1"},
         {**new(), "kind": "policyexception"},
         {**new(), "kind": "{{ .Values.kind }}"},
+        {**new(), "kind": "${KIND}"},
+        {**new(), "kind": "PolicyExceptions"},
+        {**new(), "kind": 5},
+        {**config(excludedNamespaces=["*"], processes=["*"]), "kind": "config"},
+        {**config(excludedNamespaces=["*"], processes=["*"]), "apiVersion": "Config.Gatekeeper.sh/v1alpha1"},
+        {
+            "apiVersion": "core/v1",
+            "kind": "Namespace",
+            "metadata": {"name": "a", "labels": {exemptions.IGNORE_LABEL: ""}},
+        },
         {"apiVersion": "constraints.gatekeeper.sh/v1beta1", "metadata": {"name": "own"}, "spec": {}},
         new(validations=[{"expression": "true"}]),
         old({"any": [pods(namespaces=["shop"])]}, conditions={"any": [{"key": "a"}]}),
@@ -268,10 +294,29 @@ def test_accept_shows_it_and_does_not_count_it() -> None:
 
 
 def test_accepting_one_entry_of_a_config_accepts_no_other_and_not_what_it_grows_into() -> None:
-    name = "Config gatekeeper-system/config shop"
+    name = "Config.config.gatekeeper.sh gatekeeper-system/config shop (*)"
     assert report(config(excludedNamespaces=["shop"], processes=["*"]), accept=(name,))["verdict"] == "ok"
     grown = config(excludedNamespaces=["shop", "pay"], processes=["*"])
     assert report(grown, accept=(name,))["verdict"] == "too-wide"
+    audit = config(excludedNamespaces=["shop"], processes=["audit"])
+    assert report(audit, accept=(name,))["verdict"] == "too-wide"
+
+
+def test_a_name_two_exemptions_share_accepts_neither() -> None:
+    r = report(new(), new(), accept=("PolicyException.policies.kyverno.io ops/e",))
+    assert r["verdict"] == "too-wide" and "does not say which" in r["notDetermined"][0]
+    hidden = report(new(name="e\u200b"), accept=("PolicyException.policies.kyverno.io ops/e",))
+    assert hidden["verdict"] == "too-wide"
+
+
+def test_a_pattern_too_loose_to_name_anything_is_shown_as_it_is() -> None:
+    assert one(old({"any": [pods(names=["a*"], namespaces=["shop"])]}))["exempts"] == "every a* in shop"
+
+
+def test_a_kustomize_patch_beside_an_exemption_hides_nothing() -> None:
+    fine = cel("object.metadata.name == 'web'")
+    assert report(fine, [{"op": "replace", "path": "/a"}])["verdict"] == "ok"  # type: ignore[arg-type]
+    assert report(fine, [new()])["verdict"] == "not-determined"  # type: ignore[arg-type]
 
 
 def test_the_user_says_which_other_namespaces_are_the_platform() -> None:
@@ -298,6 +343,8 @@ def test_covers_is_true_false_or_not_settled() -> None:
     assert covers(old({"any": [{"resources": {"kinds": ["Deployment"], "names": ["web-1"]}}]})) is None
     assert covers(cel("object.kind == 'Deployment'")) is None
     assert covers(new(images=["*"])) is None
+    assert covers(cel("object.metadata.name == '[a-z][a-z]'"), "ab") is False
+    assert covers(cel("request.operation == 'Pod'")) is None
     assert covers(config(name="other", excludedNamespaces=["*"], processes=["*"])) is False
 
 
@@ -320,6 +367,9 @@ def test_who_may_grant_one() -> None:
     every = report(kyverno("--enablePolicyException=true", "--exceptionNamespace=*"))["whoMayGrant"]
     assert "every namespace" in every[0]
     assert report(kyverno("--enablePolicyException=true", "--exceptionNamespace", "*"))["whoMayGrant"] == every
+    assert report(kyverno("--enablePolicyException", "--exceptionNamespace=*"))["whoMayGrant"] == every
+    assert report(kyverno("--enablePolicyException=True", "--exceptionNamespace=*"))["whoMayGrant"] == every
+    assert report(kyverno("--enablePolicyException", "false"))["whoMayGrant"] == []
     assert report(kyverno("--enablePolicyException=true", "--exceptionNamespace=ops"))["whoMayGrant"] == []
     assert report(kyverno())["whoMayGrant"] == []
     assert "no effect" in report(kyverno("--enablePolicyException=false"))["whoMayGrant"][0]
@@ -352,6 +402,13 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     assert json.loads(out)["verdict"] == "too-wide" and "\u202e" not in json.loads(out)["exemptions"][0]["object"]
 
 
+@pytest.mark.parametrize("name", ["*", "a*", "[a-z]*", ""])
+def test_a_platform_namespace_must_name_one(tmp_path: Path, name: str) -> None:
+    f = tmp_path / "e.yaml"
+    f.write_text(json.dumps(new()))
+    assert main(["policy", "exemptions", "-f", str(f), "--platform-namespace", name]) == 2
+
+
 @pytest.mark.parametrize("text", ["", "# nothing\n", "a: 1\n", "- apiVersion: v1\n"])
 def test_a_file_that_holds_no_object_is_refused(tmp_path: Path, text: str) -> None:
     f = tmp_path / "e.yaml"
@@ -367,10 +424,7 @@ def test_the_real_cluster_cases_are_all_settled_and_cover_both_answers() -> None
     seen = set()
     for title, _, exception in ekt.CASES:
         wanted, broad = ekt.predict(exception)
-        assert None not in wanted.values(), title
-        assert (True in wanted.values()) is not title.endswith("-elsewhere"), title
-        if title.endswith("-elsewhere"):
-            continue
+        assert None not in wanted.values() and True in wanted.values(), title
         # Wide exactly when, in some namespace, both the named and the unnamed Pod get in.
         assert broad is any(all(wanted[n, ns] for n in ekt.NAMES) for ns in ekt.SPACES), title
         seen.add(broad)

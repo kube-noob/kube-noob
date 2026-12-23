@@ -77,13 +77,29 @@ class Exemption:
 
 
 def _hit(patterns: Iterable[str], value: str) -> bool:
-    return any(fnmatch.fnmatchcase(value, p) for p in patterns)
+    # fnmatch also reads [ ] as a set; Kyverno and Gatekeeper have * and ? only.
+    return any(fnmatch.fnmatchcase(value, p.replace("[", "[[]")) for p in patterns)
 
 
 def _names(pattern: str) -> bool:
     """Whether a pattern names something: no wildcard, or two letters or digits in a row. `*`, `*-*-*`, `*-?????` and
     `a*` do not: each is, or with 36 of its kind becomes, every name there is."""
     return not set(pattern) & set("*?") or _WORD.search(pattern) is not None
+
+
+def names_a_namespace(pattern: str) -> bool:
+    return _PATTERN.match(pattern) is not None and _names(pattern)
+
+
+def _whose(image: str) -> bool:
+    """Whether an image pattern says whose image it is: a whole name, or a registry and an owner before a wildcard.
+    docker.io/library is everybody's."""
+    path = re.split(r"[:@]", image)[0] if "/" not in image else re.sub(r"[:@][^/]*\Z", "", image)
+    if not set(path) & set("*?"):
+        return _WORD.search(path) is not None
+    start = path.split("/")[:2]
+    owned = len(path.split("/")) > 2 and not set("".join(start)) & set("*?") and all(map(_WORD.search, start))
+    return owned and start != ["docker.io", "library"]
 
 
 def _patterns(v: Any, path: str) -> tuple[str, ...]:
@@ -124,7 +140,8 @@ def wide(e: Exemption, platform: Sequence[str] = ()) -> tuple[bool | None, str]:
             found.append((False, f"everything in {', '.join(spaces)}, where the platform itself runs"))
             continue
         where = f"in {', '.join(rest)}" if spaces and all(map(_names, spaces)) else "in every namespace"
-        named = [t for t in terms if t.kind == "name" and all(map(_names, t.values))]
+        names = [t for t in terms if t.kind == "name"]
+        named = [t for t in names if all(map(_names, t.values))]
         by = [t.text for t in terms if t.kind in {"label", "requester"}]
         unread = [t.text for t in terms if t.kind == "unread"]
         if named:
@@ -134,7 +151,8 @@ def wide(e: Exemption, platform: Sequence[str] = ()) -> tuple[bool | None, str]:
         elif unread:
             found.append((None, f"everything {where}, unless this narrows it: {'; '.join(unread)}"))
         else:
-            found.append((True, f"everything {where}"))
+            loose = [p for t in names for p in t.values if set(p) - set("*?")]
+            found.append((True, f"{'every ' + ', '.join(loose[:4]) if loose else 'everything'} {where}"))
     verdicts = [v for v, _ in found]
     worst = True if True in verdicts else None if None in verdicts else False
     return worst, "; ".join(dict.fromkeys(t for v, t in found if v is worst))
@@ -181,14 +199,14 @@ _CEL_FIELD = {
 _CEL_ATOM = re.compile(
     rf"\s*(?P<field>{'|'.join(re.escape(f) for f in _CEL_FIELD)})\s*(?:"
     rf"==\s*(?P<is>{_CEL_TEXT})|\.startsWith\(\s*(?P<starts>{_CEL_TEXT})\s*\)|"
-    rf"in\s*\[\s*(?P<in>{_CEL_TEXT}(?:\s*,\s*{_CEL_TEXT})*)\s*\])\s*\Z"
+    rf"(?<=\s)in\s*\[\s*(?P<in>{_CEL_TEXT}(?:\s*,\s*{_CEL_TEXT})*)\s*\])\s*\Z"
 )
 
 
 #: Tests that say what is asked for and not whose it is, so they narrow nothing.
 _CEL_ASIDE = re.compile(
     rf"\s*(?:true|(?P<kind>object\.kind|request\.kind\.kind|request\.operation)\s*(?:==\s*{_CEL_TEXT}|"
-    rf"in\s*\[\s*{_CEL_TEXT}(?:\s*,\s*{_CEL_TEXT})*\s*\]))\s*\Z"
+    rf"(?<=\s)in\s*\[\s*{_CEL_TEXT}(?:\s*,\s*{_CEL_TEXT})*\s*\]))\s*\Z"
 )
 #: What makes CEL end a string or an expression where this would not: a comment, a triple quote, an escape. Nothing in
 #: an expression that holds one is read, so no part of it can pass for the part that narrows.
@@ -234,7 +252,8 @@ def _cel(expression: str, depth: int = 0) -> list[Term]:
             continue
         aside = _CEL_ASIDE.match(part)
         if aside:
-            if aside["kind"] and not {"'Pod'", '"Pod"', "'CREATE'", '"CREATE"'} & set(re.findall(_CEL_TEXT, part)):
+            usual = "CREATE" if aside["kind"] == "request.operation" else "Pod"
+            if aside["kind"] and usual not in {t[1:-1] for t in re.findall(_CEL_TEXT, part)}:
                 out.append(Term("aside", text=" ".join(part.split())))
             continue
         m = _CEL_ATOM.match(part)
@@ -265,7 +284,7 @@ def _new_exception(spec: Obj, e: Exemption) -> None:
         what = [f"images {', '.join(images)}"] * bool(images) + [f"values {', '.join(values)}"] * bool(values)
         e.notes.append(f"it allows {' and '.join(what)}, and only where the policy's own CEL asks for them")
         # A registry and a name say whose image it is. What a value lifts, and for whom, is in the policy.
-        mine = images and not values and all("/" in i and all(map(_WORD.search, i.split("/")[:2])) for i in images)
+        mine = images and not values and all(map(_whose, images))
         terms.append(Term("label" if mine else "unread", text=f"what uses {' or '.join(what)}"))
     if _list(spec.get("validations"), "spec.validations"):
         ignored = [f"{r['kind']} {r['name']}" for r in refs if r["kind"] not in _VALIDATING]
@@ -288,10 +307,12 @@ def _selector(v: Any, path: str) -> list[Term]:
     asks = [_map(x, f"{path}.matchExpressions[]") for x in _list(selector.get("matchExpressions"), path)]
     if set(selector) - {"matchLabels", "matchExpressions"}:
         raise _Unreadable(f"{path} holds something other than matchLabels and matchExpressions")
-    keys = [str(k) for k in labels] + [str(x.get("key")) for x in asks if x.get("operator") in {"In", "Exists"}]
-    if any(not set(k) & set("*?") for k in keys):
+    # A label with any value, such as `app`, may be on every workload there is.
+    keys: list[Any] = [k for k, v in labels.items() if not set(str(v)) <= set("*?")]
+    keys += [x.get("key") for x in asks if x.get("operator") == "In" and x.get("values")]
+    if any(isinstance(k, str) and k and not set(k) & set("*?") for k in keys):
         return [Term("label", text="whatever carries the label it selects")]
-    return [Term("unread", text=f"{path}, which asks for no label by name")] if labels or asks else []
+    return [Term("unread", text=f"{path}, which asks for no label and value")] if labels or asks else []
 
 
 def _requesters(f: Obj) -> list[Term]:
@@ -299,13 +320,17 @@ def _requesters(f: Obj) -> list[Term]:
     people = [_map(s, "subjects[]") for s in _list(f.get("subjects"), "subjects")]
     if any(not isinstance(p.get("name"), str) or not p["name"] for p in people):
         raise _Unreadable("a subject has no name")
+    if any(not isinstance(p.get(k, ""), str) for p in people for k in ("kind", "namespace")):
+        raise _Unreadable("a subject's kind or namespace is not a string")
     if people and not any(p.get("kind") == "Group" and p["name"] in _EVERYBODY for p in people):
         said = ", ".join(p["name"] for p in people)
         # A controller in kube-system makes the pods of every Deployment, so naming it names nobody.
         wide_ = [
             p
             for p in people
-            if set(p["name"]) & set("*?") or p["name"].startswith("system:") or p.get("namespace") == "kube-system"
+            if set(p["name"] + p.get("namespace", "")) & set("*?")
+            or p["name"].startswith("system:")
+            or p.get("namespace") == "kube-system"
         ]
         out.append(Term("unread" if wide_ else "requester", text=f"whatever {said} creates"))
     roles = [*_texts(f.get("roles"), "roles"), *_texts(f.get("clusterRoles"), "clusterRoles")]
@@ -380,8 +405,9 @@ def _config(o: Obj, spec: Obj, base: Exemption) -> list[Exemption]:
         admission, audit = bool(does & {"*", "webhook"}), bool(does & {"*", "audit"})
         if not spaces or not (admission or audit):
             continue
-        # The namespaces are part of the name, so accepting this entry accepts no other, and not this one once it grows.
-        name = f"{base.object} {','.join(spaces)}"
+        # The namespaces are part of the name, and so are the processes: accepting this entry accepts no
+        # other, and not this one once it grows.
+        name = f"{base.object} {','.join(spaces)} ({','.join(sorted(does))})"
         e = Exemption(base.engine, name, f"{base.where} (spec.match[{i}])", "", created=base.created)
         e.lifts = f"every constraint, {'at admission' if admission else 'in the audit only'}"
         e.audited = "no" if audit else "yes"
@@ -425,6 +451,16 @@ def _namespace(o: Obj, base: Exemption) -> list[Exemption]:
     return [base]
 
 
+def _looks_like_one(o: Obj, kind: str, version: str) -> bool:
+    """Whether an object this does not read may be an exemption, written so that this cannot tell."""
+    lower, group = kind.lower(), version.lower().partition("/")[0]
+    if any(t in kind + version for t in ("{{", "$")) or ("kind" in o and not isinstance(o["kind"], str)):
+        return True
+    if lower.startswith("policyexception") or group == "config.gatekeeper.sh":
+        return True
+    return lower == "namespace" and IGNORE_LABEL in str(o.get("metadata"))
+
+
 def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[list[Exemption], list[str], list[str]]:
     """Every exemption in the files, what could not be read, and what the flags of Kyverno say about who may grant."""
     out: list[Exemption] = []
@@ -434,7 +470,9 @@ def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[list[Exemptio
         for doc in docs:
             o, where = doc.data, f"{path}:{doc.start_line}"
             if not isinstance(o, dict):
-                missing.append(f"{where}: a document that is not an object")
+                # A Kustomize JSON patch is a list too, and holds no object.
+                if not isinstance(o, list) or any(isinstance(x, dict) and "kind" in x for x in o):
+                    missing.append(f"{where}: a document that is not an object")
                 continue
             kind, version = str(o.get("kind")), str(o.get("apiVersion"))
             group = version.partition("/")[0]
@@ -445,7 +483,7 @@ def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[list[Exemptio
             if kind == "Deployment":
                 grants += _flags(o)
             if not (exception or config or constraint or space):
-                if kind.lower() == "policyexception" or "{{" in kind + version:
+                if _looks_like_one(o, kind, version):
                     missing.append(f"{where}: a {kind} of {version}, which this does not read")
                 continue
             meta = o.get("metadata")
@@ -457,10 +495,11 @@ def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[list[Exemptio
                 missing.append(f"{where}: a {kind} of {version} without a kind or a name")
                 continue
             full = f"{meta['namespace']}/{meta['name']}" if isinstance(meta.get("namespace"), str) else meta["name"]
+            named = f"{kind} {full}" if space else f"{kind}.{group} {full}"
             made = meta.get("creationTimestamp")
             e = Exemption(
                 "Kyverno" if exception else "Gatekeeper",
-                f"{kind}.{group} {full}" if exception else f"{kind} {full}",
+                named,
                 where,
                 "",
                 created=str(made)[:10] if made else None,
@@ -477,7 +516,7 @@ def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[list[Exemptio
                 else:
                     out += _constraint(o, spec, e) if constraint else _namespace(o, e)
             except _Unreadable as exc:
-                missing.append(f"{where}: {kind} {full}: {exc}")
+                missing.append(f"{where}: {named}: {exc}")
     return out, missing, list(dict.fromkeys(grants))
 
 
@@ -488,17 +527,18 @@ def _flags(o: Obj) -> list[str]:
         args = [a for c in _list(pod.get("containers"), "") for a in _texts(_map(c, "").get("args"), "")]
     except _Unreadable:
         return []
-    # Go's flags are read as --flag=value and as --flag value.
-    flags = {
-        k.lstrip("-"): v or nxt
-        for (k, _, v), nxt in zip([a.partition("=") for a in args], [*args, ""][1:], strict=True)
-    }
-    if flags.get("enablePolicyException") == "true" and flags.get("exceptionNamespace") == "*":
+    # Go's flags: --flag=value and --flag value, but a boolean on its own is true and takes nothing after it.
+    flags: dict[str, str] = {}
+    for a, after in zip(args, [*args, ""][1:], strict=True):
+        key, given, value = a.partition("=")
+        flags[key.lstrip("-")] = value if given else "true" if key.endswith("enablePolicyException") else after
+    enabled = flags.get("enablePolicyException", "").lower()
+    if enabled in {"true", "t", "1"} and flags.get("exceptionNamespace") == "*":
         return [
             "Kyverno accepts exceptions from every namespace (--exceptionNamespace=*), and an exception may exempt "
             "another namespace than its own: whoever can create one anywhere can exempt anything. Name one namespace."
         ]
-    if flags.get("enablePolicyException") == "false":
+    if enabled in {"false", "f", "0"}:
         return ["Kyverno runs with --enablePolicyException=false: its exceptions have no effect until that changes"]
     return []
 
@@ -521,8 +561,12 @@ def report(
 
     found, missing, grants = read(files)
     known = set(accepted)
-    names = {visible(e.object) for e in found}
-    missing += [f"no exemption is named {a}, so accepting it says nothing" for a in sorted(known - names)]
+    names = [e.object for e in found]
+    for a in sorted(known):
+        if names.count(a) > 1:
+            missing.append(f"{names.count(a)} exemptions are named {a}, so accepting it does not say which")
+            known.discard(a)
+    missing += [f"no exemption is named {a}, so accepting it says nothing" for a in sorted(known - set(names))]
     rows = []
     for e in found:
         verdict, who = wide(e, platform)
@@ -536,7 +580,7 @@ def report(
                 "wide": verdict,
                 "stillAudited": e.audited,
                 "since": e.created,
-                "accepted": visible(e.object) in known,
+                "accepted": e.object in known,
                 "notes": e.notes,
                 "fix": e.fix if verdict is not False else "",
             }

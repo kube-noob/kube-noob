@@ -2,11 +2,12 @@
 
 Usage (in CI, on a kind cluster with Kyverno installed): python scripts/exemption_kind_test.py
 
-A policy refuses every Pod with one label. For each exemption the script asks `exemptions.covers` about four Pods, two
-names in two namespaces, then creates the exemption and sends the four with a server-side dry-run. The prediction holds
-when exactly the Pods it called exempt are admitted, and the policy refuses all four again once the exemption is gone.
-A prediction that nothing is exempt would hold before Kyverno has read the object, so that one is only judged after a
-wait. The results are printed as GitHub annotations.
+A policy refuses every Pod with one label. For each exemption the script asks `exemptions.covers` about six Pods, two
+names in three namespaces, then creates the exemption and sends the six with a server-side dry-run. The prediction
+holds when exactly the Pods it called exempt are admitted, and the policy refuses all six again once the exemption is
+gone. Every case exempts at least one of them, so none can hold before Kyverno has read the object. An exemption the
+report calls wide must have let in both names in one namespace, and one it calls narrow must not have. The results are
+printed as GitHub annotations.
 """
 
 from __future__ import annotations
@@ -22,11 +23,10 @@ from kube_noob import exemptions
 from kube_noob.yamlio import documents_from_objects
 
 KUBECTL = shutil.which("kubectl") or "kubectl"
-SPACES = ("exm-a", "exm-b")
+SPACES = ("exm-a", "exm-b", "exm-c")
 GRANTS = "exm-grants"
 NAMES = ("web-1", "other")
 PROBES = [(n, ns) for ns in SPACES for n in NAMES]
-SETTLE = 20
 
 NEW_POLICY: dict[str, Any] = {
     "apiVersion": "policies.kyverno.io/v1",
@@ -189,15 +189,14 @@ def main() -> int:
             return 1
         wanted, broad = predict(exception)
         must("create", "-f", "-", stdin=exception)
-        if True not in wanted.values():
-            time.sleep(SETTLE)
         seen = until(name, wanted, 60)
         time.sleep(3)
         again = observe(name)
-        # Without the exemption the same policy refuses all four again, so it was the exemption that let them in.
+        # Without the exemption the same policy refuses all six again, so it was the exemption that let them in.
         must("delete", "-f", "-", "--wait=true", stdin=exception)
         after = until(name, refused, 120)
-        ok = seen == wanted == again and after == refused
+        spread = any(all(again[n, ns] is True for n in NAMES) for ns in SPACES)
+        ok = seen == wanted == again and after == refused and broad is spread
         bad += not ok
         said = ", ".join(f"{ns}/{n}={v}" for (n, ns), v in wanted.items())
         got = ", ".join(f"{ns}/{n}={v}" for (n, ns), v in again.items())
