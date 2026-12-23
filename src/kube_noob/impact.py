@@ -114,12 +114,18 @@ class LiveWorld:
 class FileWorld:
     """Objects exported to files. A file cannot say that a kind it holds none of does not exist, nor that a namespace
     it holds none of that kind in has none, so both are not read; what is there is taken as the whole of it, which the
-    output says."""
+    output says. ``complete`` is the user's word that the export holds every object of the namespaces in it; a
+    namespace it holds nothing of is still not read."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, complete: bool = False) -> None:
         from kube_noob.yamlio import load_documents
 
-        self.source = "the files given (taken as the whole of each kind in each namespace they hold)"
+        self.complete = complete
+        self.source = (
+            "the files given (complete, on your word: what they do not hold is taken as not there)"
+            if complete
+            else "the files given (taken as the whole of each kind in each namespace they hold)"
+        )
         self.unread: dict[str, str] = {}
         self._by: dict[str, list[Obj]] = {}
         plurals = {kind: plural for plural, kind in _KIND_OF.items()}
@@ -140,6 +146,9 @@ class FileWorld:
     def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
         found = [o for o in self._by.get(resource, []) if namespace is None or _ns(o) == namespace]
         if not found:
+            known = namespace is None or any(_ns(o) == namespace for held in self._by.values() for o in held)
+            if self.complete and known:
+                return []
             where = f"{resource} in {namespace}" if namespace else resource
             self.unread[where] = "the files hold none, which does not mean the cluster has none"
             return None
@@ -749,9 +758,8 @@ class _Model:
         node = self.args.positional[0].removeprefix("node/").removeprefix("nodes/")
         everywhere = self.need("pods", None, "which pods the node runs is not known")
         here = [p for p in everywhere if _sub(p, "spec", "nodeName") == node and _active(p)]
-        if isinstance(self.w, FileWorld) and not any(_ns(p) == "kube-system" for p in everywhere):
-            # Every cluster runs pods there, so an export without one is not of every namespace.
-            self.miss(f"the files hold no pod of kube-system, so they are not all the pods {node} may run")
+        if isinstance(self.w, FileWorld) and not self.w.complete:
+            self.miss(f"files cannot show that {node} runs no other pod (--complete says they hold every pod)")
         if not here and self.items("pods") is not None:
             self.miss(f"no pod runs on a node named {node}, so either it is empty or the name is wrong")
         evicted: list[Obj] = []

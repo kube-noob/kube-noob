@@ -422,9 +422,9 @@ def _budget(name: str, app: str, **status: Any) -> Obj:
               status=status)  # fmt: skip
 
 
-def _file(objects: list[Obj], command: str) -> Obj:
+def _file(objects: list[Obj], command: str, complete: bool = False) -> Obj:
     text = yaml.safe_dump_all(objects)
-    return impact.plan(command, lambda context: (impact.FileWorld(text), None, None))
+    return impact.plan(command, lambda context: (impact.FileWorld(text, complete), None, None))
 
 
 def test_a_budget_that_could_not_be_read_is_not_a_budget_that_holds() -> None:
@@ -449,13 +449,32 @@ def test_pods_exported_from_another_namespace_are_not_the_pods_of_this_one() -> 
         assert _file(objects, line)["verdict"] == "not-determined", line
 
 
-def test_a_drain_is_not_judged_from_an_export_of_one_namespace() -> None:
-    objects = [o for o in shop() if o["metadata"]["name"] != "debug"]
-    assert _says(_file(objects, "kubectl drain n1")["notDetermined"], "kube-system")
-    whole = [*objects, _pod("dns", None, {}, node="n9")]
-    whole[-1]["metadata"]["namespace"] = "kube-system"
-    assert not _says(_file(whole, "kubectl drain n1")["notDetermined"], "kube-system")
-    assert not _says(_plan("kubectl drain n1", objects)["notDetermined"], "kube-system"), "a live read is the whole"
+def test_a_drain_is_not_judged_from_files_unless_the_user_says_they_are_complete() -> None:
+    # n1 runs only the worker, which no Service selects.
+    objects = [o for o in shop() if o["metadata"]["name"] not in {"debug", "web-1-a", "web-1-b", "web-1-c"}]
+    r = _file(objects, "kubectl drain n1")
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "--complete")
+    assert _file(objects, "kubectl drain n1", complete=True)["verdict"] == "allow"
+    assert _plan("kubectl drain n1", objects)["verdict"] == "allow"
+    assert _file(objects, "kubectl drain n2")["verdict"] == "deny", "what the files do show still counts"
+
+
+def test_a_complete_export_can_say_none_and_only_for_the_namespaces_it_holds() -> None:
+    objects = [o for o in shop() if o["kind"] != "PodDisruptionBudget"]
+    line = "kubectl scale deploy web --replicas=2 -n "
+    assert _file(objects, line + "shop")["verdict"] == "not-determined"
+    r = _file(objects, line + "shop", complete=True)
+    assert r["verdict"] == "allow" and "on your word" in r["source"]
+    assert _file(objects, "kubectl delete deploy --all -n prod", complete=True)["verdict"] == "not-determined"
+
+
+def test_complete_is_about_files(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    assert main(["--cluster-enabled", "plan", "--complete", "kubectl delete ns shop"]) == 2
+    assert "--complete" in capsys.readouterr().err
+    export = _export(tmp_path, [o for o in shop() if o["kind"] != "PodDisruptionBudget"])
+    line = "kubectl -n shop delete pod web-1-a"
+    assert main(["plan", "-f", export, "--complete", line]) == 0
+    assert main(["plan", "-f", _export(tmp_path, [o for o in shop() if o["kind"] != "Service"]), line]) == 5
 
 
 def _daemons(rolling: Obj | None, ready: str = "TT") -> list[Obj]:

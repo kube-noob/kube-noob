@@ -2458,6 +2458,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pl.add_argument("change", nargs="+", metavar="COMMAND", help="the command, quoted, or after `--`")
     pl.add_argument("-f", "--file", action="append", default=[], help="exported objects instead of the live cluster")
+    pl.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the namespaces in them (every namespace, for a drain), so a "
+        "kind they lack is taken as not there; the answer is only as good as that",
+    )
     dr = sub.add_parser(
         "drill",
         help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
@@ -6282,6 +6288,8 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     command = a.change[0] if len(a.change) == 1 else shlex.join(a.change)
     if a.file and a.cluster_enabled:
         raise ConfigError("pass -f files or --cluster-enabled, not both")
+    if a.complete and not a.file:
+        raise ConfigError("--complete says something about -f files; the cluster is read as it is")
     if not a.file and not s.cluster.enabled:
         raise ConfigError(
             "plan compares the command with what is running: pass --cluster-enabled to read the cluster (read-only), "
@@ -6290,7 +6298,7 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
 
     def open_world(context: str | None) -> tuple[impact.World, str | None, str | None]:
         if a.file:
-            return impact.FileWorld("\n---\n".join(_read(f) for f in a.file)), None, None
+            return impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete), None, None
         from kube_noob.debug.cluster import get_backend
 
         # The context the COMMAND names, or the kubeconfig's current one: a `cluster.context` in kube-noob's own
