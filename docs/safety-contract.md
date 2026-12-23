@@ -402,6 +402,7 @@ Where it is applied (found in the code):
 - `kube_noob/verify.py` `_patch` calls `sanitize.loads_bounded`
 - `kube_noob/verify.py` `_patch` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/verify.py` `_patch_keys` calls `sanitize.loads_bounded`
+- `kube_noob/verify.py` `_patch_replicas` calls `sanitize.loads_bounded`
 - `kube_noob/verify.py` `_safe_patch` calls `sanitize.loads_bounded`
 - `kube_noob/verify.py` `_transform` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/verify.py` `hook_message` calls `sanitize.clean`

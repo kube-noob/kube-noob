@@ -1804,6 +1804,51 @@ def _safe_patch(args: list[str]) -> bool:
     return True
 
 
+def _patch_replicas(args: list[str]) -> list[Any]:
+    """Every value a patch `_safe_patch` accepted gives `spec.replicas`: None for a null or a JSON patch `remove`."""
+    patch = sanitize.loads_bounded(_patch_value(args) or "null")
+    if isinstance(patch, list):
+        return [op.get("value") for op in patch if op.get("path") == "/spec/replicas"]
+    spec = patch.get("spec") if isinstance(patch, dict) else None
+    return [spec["replicas"]] if isinstance(spec, dict) and "replicas" in spec else []
+
+
+def _stops_workload(sub: str, cmd: shell.Command, args: list[str]) -> str | None:
+    """Why a `scale` or an otherwise safe `patch` may stop the workload: its replica count is zero, or is only known
+    when the line runs. Neither adds a finding to a manifest, and `--replicas=0` stops every pod (G601). A literal
+    that is not a count (`-1`, `x`) is an error kubectl reports, so it changes nothing."""
+    if sub == "patch":
+        for count in _patch_replicas(args):
+            if isinstance(count, bool) or not isinstance(count, int):
+                return f"sets the replica count to {frame(str(count), 40)}, which verify cannot read as one or more"
+            if count == 0:
+                return _STOPS
+        return None
+    if sub != "scale":
+        return None
+    count_word: shell.Word | None = None
+    value = ""
+    words = list(cmd.words)
+    for i, w in enumerate(words):
+        name, eq, after = w.text.partition("=")
+        if w.text == "--":
+            break
+        if name == "--replicas":  # pflag sets the flag each time it is seen, so the last one is the count
+            count_word = w if eq else (words[i + 1] if i + 1 < len(words) else None)
+            value = after if eq else (count_word.text if count_word else "")
+    if count_word is None:
+        return None
+    if count_word.dynamic or count_word.glob:
+        return f"takes its replica count from {frame(value, 40)}, which is only known when the line runs and may be 0"
+    try:
+        return _STOPS if int(value, 0) == 0 else None  # base 0, as Go reads a pflag int: `0x0` is zero
+    except ValueError:
+        return None  # not a count: kubectl refuses it
+
+
+_STOPS = "sets the replica count to 0, which stops every pod of the workload"
+
+
 def _day2(
     cmd: shell.Command,
     name: str,
@@ -1817,11 +1862,11 @@ def _day2(
 ) -> bool:
     """A change that cannot add a finding: allowed, with its class shown. Returns whether this command is one.
 
-    Decided per subcommand: restart, pause, resume, scale and autoscale one workload; label or annotate one object
-    that is not a namespace or node with a key that is not a security setting; delete pods by name; create a
-    namespace, project, configmap, secret or service account; expose a workload as a ClusterIP Service; set env
-    without a literal credential; `oc adm must-gather`. Everything wider (selectors, --all, other kinds) stays not
-    determined."""
+    Decided per subcommand: restart, pause, resume or autoscale one workload, or scale it to one or more; label or
+    annotate one object that is not a namespace or node with a key that is not a security setting; delete pods by
+    name; create a namespace, project, configmap, secret or service account; expose a workload as a ClusterIP Service;
+    set env without a literal credential; `oc adm must-gather`. Everything wider (selectors, --all, other kinds) stays
+    not determined."""
     _, _, idx = kube_subcommand(args)
     pos, flags = _targets(args, idx)
     nxt = pos[0] if pos else ""
@@ -1976,6 +2021,11 @@ def _day2(
         if system:
             if not probe:
                 out.undetermined.append(f"{shown}: {system}")
+            return not probe
+        stops = _stops_workload(sub, cmd, args)
+        if stops:
+            if not probe:
+                out.undetermined.append(f"{shown}: {stops}")
             return not probe
     if ok and not probe and cls not in {"read-only"}:
         out.not_evaluated.append(

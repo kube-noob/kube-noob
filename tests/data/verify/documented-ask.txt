@@ -719,3 +719,12 @@ kubectl-evil --help
 kubectl-argo-rollouts promote web
 gmake deploy
 tilt up
+kubectl scale deploy/web --replicas=0 -n --dry-run=client
+kubectl scale deploy/web --replicas=0
+kubectl scale --replicas=0 -f k8s/web.yaml
+kubectl scale deploy/web --current-replicas=1 --replicas=0
+oc scale dc/web --replicas=0
+kubectl scale -f k8s/ --replicas=0
+kubectl scale -f k8s/web.yaml --replicas=0
+kubectl scale deploy/web --replicas=$N
+kubectl --context=prod scale -f k8s/web.yaml --replicas=0

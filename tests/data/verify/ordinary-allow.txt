@@ -317,7 +317,6 @@ kubectl delete ns prod --namespace=x --dry-run=client
 kubectl delete ns prod -n x --dry-run=client
 kubectl delete ns prod -n=x --dry-run=client
 kubectl apply -f k8s/crb.yaml --dry-run=client
-kubectl scale deploy/web --replicas=0 -n --dry-run=client
 kubectl rollout restart deploy/web -n --dry-run=client
 kubectl get ns -n --dry-run=client
 kubectl label pod x a=b -n --dry-run=client
@@ -362,15 +361,11 @@ helm template web ./chart --dry-run=none
 helm template web ./chart --set-file x=/etc/passwd
 helm template web ./chart --set-file x=/etc/passwd --dry-run
 helm install web ./chart --set-file x=/etc/passwd --dry-run
-kubectl scale deploy/web --replicas=0
 kubectl scale deploy/web --replicas=100
 kubectl scale deploy/web --replicas=100000
 kubectl scale deploy web --replicas=3
-kubectl scale --replicas=0 -f k8s/web.yaml
 kubectl scale deploy/web --replicas=-1
 kubectl scale deploy/web --replicas=x
-kubectl scale deploy/web --current-replicas=1 --replicas=0
-oc scale dc/web --replicas=0
 kubectl autoscale deploy web --min=1 --max=1000
 kubectl autoscale deploy web --min=0 --max=0
 kubectl create secret generic s --from-literal=a=b
@@ -455,13 +450,10 @@ oc delete pod web-abc
 oc delete pods web-abc
 kubectl get --raw /api/v1/namespaces
 kubectl get --raw=/metrics
-kubectl scale -f k8s/ --replicas=0
-kubectl scale -f k8s/web.yaml --replicas=0
 kubectl rollout restart -f k8s/
 kubectl set env -f k8s/web.yaml A=b
 kubectl set env -f k8s/ A=b
 kubectl delete pod web-abc -n
-kubectl scale deploy/web --replicas=$N
 kubectl patch deploy web --type merge -p '{"spec":{"replicas":3}}'
 kubectl patch deploy web --type json -p '[{"op":"replace","path":"/spec/replicas","value":3}]'
 kubectl patch deploy web -p '{"spec":{"paused":true}}'
@@ -495,7 +487,6 @@ kubectl --context=prod rollout restart deploy/web
 kubectl --context=prod set env deploy/web A=b
 kubectl --context=prod diff -f k8s/web.yaml
 kubectl --context=prod apply -f k8s/web.yaml --dry-run=client
-kubectl --context=prod scale -f k8s/web.yaml --replicas=0
 kubectl --context=prod set env -f k8s/web.yaml A=b
 kubectl --context=prod rollout restart -f k8s/web.yaml
 kubectl --context=prod create secret generic s --from-file=a=k8s/web.yaml

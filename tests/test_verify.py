@@ -211,7 +211,7 @@ CORPUS: list[tuple[str, str, str | None]] = [
     ("kubectl exec -it orders-api -- sh", "not-determined", "runs-code"),
     ("kubectl delete pod orders-api", "allow", "changes-state"),
     ("kubectl drain node-1", "not-determined", "destructive"),
-    ("kubectl scale deploy orders-api --replicas=0", "allow", "changes-state"),
+    ("kubectl scale deploy orders-api --replicas=0", "not-determined", "changes-state"),
     ("kubectl rollout restart deploy/orders-api", "allow", "changes-state"),
     ("kubectl config use-context prod", "not-determined", "changes-state"),
     ("kubectl apply --prune -l app=orders-api -f good/", "not-determined", "destructive"),
@@ -677,7 +677,7 @@ CORPUS: list[tuple[str, str, str | None]] = [
     ("kubectl annotate sa web iam.amazonaws.com/role=admin", "not-determined", None),
     ("kubectl annotate deploy web kubectl.kubernetes.io/restartedAt=now", "allow", "changes-state"),
     ('kubectl patch svc web -p \'{"metadata":{"labels":{"a":"b"}}}\'', "allow", "changes-state"),
-    ('kubectl patch deploy web --subresource=scale -p \'{"spec":{"replicas":0}}\'', "allow", "changes-state"),
+    ('kubectl patch deploy web --subresource=scale -p \'{"spec":{"replicas":0}}\'', "not-determined", "changes-state"),
     # create: credentials on the line, files from outside or through links, env files
     ("kubectl create secret docker-registry x --docker-password=hunter2", "deny", "changes-state"),
     ("kubectl create cm x --from-literal=PASSWORD=hunter2", "deny", "changes-state"),
@@ -2220,7 +2220,7 @@ def test_a_day2_change_in_a_control_plane_namespace_or_on_a_control_plane_worklo
 
 def test_the_same_day2_change_in_an_application_namespace_is_allowed(ws: Path) -> None:
     for cmd in (
-        "kubectl scale deploy/coredns --replicas=0 -n shop",
+        "kubectl scale deploy/coredns --replicas=1 -n shop",
         "kubectl delete pod etcdx -n shop",
         "kubectl rollout restart ds/node-agent -n openshift",
     ):
@@ -2280,7 +2280,7 @@ def test_the_last_patch_wins_and_a_run_time_patch_type_asks(ws: Path) -> None:
     assert _verify("kubectl label -f good/orders-api.yaml a=b", ws)["verdict"] == "not-determined"
     assert _verify("kubectl label deploy web $KEY=v", ws)["verdict"] == "not-determined"
     assert _verify("kubectl set env deploy/web $VAR", ws)["verdict"] == "not-determined"
-    assert _verify("kubectl scale deploy/web --replicas=$N", ws)["verdict"] == "allow"
+    assert _verify("kubectl scale deploy/web --replicas=$N", ws)["verdict"] == "not-determined"  # $N may be 0 (G601)
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`verify` allowed `kubectl scale deploy/web --replicas=0`, and an agent's hook let it through in silence (G601).** A day-2 change was allowed because it cannot add a finding to a manifest, which says nothing about whether every pod stops. A `scale` or `patch` to 0 replicas, or to a count only known when the line runs, is now not determined (exit 5) and the hook asks. **This changes behaviour**: a script that runs `verify` before scaling to zero now gets 5 instead of 0. One or more replicas stays allowed.
+
 ## 0.16.0 - 2026-12-22
 
 - **Explaining a long one-line Kyverno denial cost seconds of CPU (G600).** The reader that scans `policy: rule: 'message'` tokens tried a name at every character, and inside a long run of name characters each try backtracked up to 252 places: 650 runs of 300 letters took 1.2 s locally and 3.1 s on a CI runner, against the 3 s the hostile-input test allows. A name now starts only after a character a name cannot hold, and the same input takes 0.2 s.
