@@ -3085,6 +3085,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="a webhook object you know about, such as one "
         "your platform calls by URL: what it would refuse is shown and not counted; its being down still is",
     )
+    pxm = psub.add_parser(
+        "exemptions",
+        help="Which Kyverno and Gatekeeper exemptions let through more than anybody named",
+        description="Reads the policy exemptions in your files: Kyverno PolicyException, Gatekeeper Config, constraint "
+        "and namespace label. Says who each lets through, from which policies and whether the audit still shows it. "
+        "One that names no workload is too wide, by Kyverno's own advice; a whole namespace the platform runs in is "
+        "shown and not counted. Offline: it reads files only. Exit codes: 0 none of those read is too wide, 1 at least "
+        "one, 2 a usage error, 5 not determined. Example: kube-noob policy exemptions -f policies/",
+    )
+    pxm.add_argument(
+        "-f", "--file", action="append", required=True, help="YAML file, directory or '-'; repeat for several"
+    )
+    pxm.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="an exemption that is wide on purpose, exactly as the report names it: shown and not counted",
+    )
+    pxm.add_argument(
+        "--platform-namespace",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="a namespace your platform runs in, such as cert-manager or 'openshift-*': leaving it out whole is not "
+        "counted. kube-system, kube-public, kube-node-lease and gatekeeper-system are known",
+    )
     pex = psub.add_parser(
         "explain",
         help="Explain an admission denial, policy by policy",
@@ -5640,6 +5667,22 @@ def _policy_outage(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return webhooks.exit_code(report)
 
 
+def _policy_exemptions(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob policy exemptions` (G615)."""
+    from kube_noob import exemptions
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    report = exemptions.report(files, a.accept, a.platform_namespace)
+    if a.format == "text":
+        _tprint(exemptions.text(report))
+    else:
+        _emit(report, fmt)
+    return exemptions.exit_code(report)
+
+
 def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
     from kube_noob import toolkit as tk
 
@@ -5647,6 +5690,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_generate(a, s, fmt)
     if a.policy_cmd == "outage":
         return _policy_outage(a, s, fmt)
+    if a.policy_cmd == "exemptions":
+        return _policy_exemptions(a, fmt)
     if a.policy_cmd == "migrate-check":
         return _policy_migrate(a, fmt)
     if a.policy_cmd == "explain":
