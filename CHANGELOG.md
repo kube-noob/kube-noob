@@ -8,6 +8,7 @@
 - **A line `verify` had nothing to say about was called an allow (G604).** `psql -c 'DROP DATABASE app'` printed `allow`, because no Kubernetes command was on it. Such a line is now `not-checked`: still exit 0, so a wrapper that runs the check before every command does not stop `npm test`. **A script that compares the verdict to `allow` sees a new word.** Beside a Kubernetes command, the new `notChecked` field names the programs nothing judged.
 - **Commands that destroy data outside Kubernetes ask (G605).** `delete`, `terminate` and `rm` operations of the cloud CLIs, `DROP` and `TRUNCATE` given to a SQL client, `etcdctl del` and `redis-cli FLUSHALL`. It is a list of known commands, not a judgement of every program: what is not on it is `not-checked`.
 - **Removing a pod's label was allowed although it takes the pod out of its Service (G606).** `kubectl label pod web-1 app-`, the same with `--overwrite`, and a changed `kubernetes.io/ingress.class` now ask. Adding a label stays allowed.
+- **Other spellings of a Secret read ask too (G608).** `kubectl get -f secret.yaml -o yaml`, `kubectl config view --flatten`, `kubectl get secret db --server-print -o json`, `oc whoami -ct`, an encoded or globbed API path, and `kubectl annotate secret db --list`. `etcdctl` is read past its global flags, and a cloud resource whose name starts with `delete-` no longer sets off the check.
 
 ## 0.16.0 - 2026-12-22
 
