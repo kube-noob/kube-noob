@@ -115,10 +115,16 @@ def kubectl(*args: str, stdin: Any = None) -> tuple[int, str]:
 
 
 def must(*args: str, stdin: Any = None) -> str:
-    code, said = kubectl(*args, stdin=stdin)
-    if code:
-        raise SystemExit(f"::error title=exemptions setup::kubectl {' '.join(args)[:200]}: {said[:800]}")
-    return said
+    # Kyverno checks its own objects through a webhook, and right after its restart that call can time out. Only that is
+    # tried again: a policy or an exception Kyverno refuses is a failure at once.
+    end = time.monotonic() + 180
+    while True:
+        code, said = kubectl(*args, stdin=stdin)
+        if not code:
+            return said
+        if "failed calling webhook" not in said or time.monotonic() > end:
+            raise SystemExit(f"::error title=exemptions setup::kubectl {' '.join(args)[:200]}: {said[:800]}")
+        time.sleep(3)
 
 
 def admitted(policy: str, name: str, namespace: str) -> bool | str:
