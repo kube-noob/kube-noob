@@ -11,11 +11,20 @@
 [![PyPI](https://img.shields.io/pypi/v/kube-noob)](https://pypi.org/project/kube-noob/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/kube-noob/kube-noob/blob/main/LICENSE)
 
-**No AI inside. Works with yours.** kube-noob is a Kubernetes, OpenShift, ROSA HCP, Helm and RHACS/StackRox expert
-in a box: audit rules, read-only-first playbooks, cited docs and graded exercises. Claude, OpenShift Lightspeed or any
-MCP client calls it as tools; the CLI runs it with no AI at all.
+**No AI inside. Works with yours.** Before your coding agent changes a Kubernetes or OpenShift cluster, kube-noob
+answers allow, deny or "I can't tell". It decides by rules, offline, and never runs the command.
 
-Two questions other tools leave unanswered, offline, from files you already have:
+```bash
+kube-noob hook install --claude-code --user --write
+kube-noob verify --command 'kubectl delete ns shop'
+```
+
+The hook blocks a deny and asks you when it can't tell. From 0.17.0 it covers Codex too, `kube-noob hook install
+--write` installs both, and `kube-noob --cluster-enabled plan 'kubectl delete ns shop'` lists the pods, Services, routes
+and volumes you would lose. An agent with a shell can get round a hook, so enforce on the server as well
+([SECURITY.md](https://github.com/kube-noob/kube-noob/blob/main/SECURITY.md)).
+
+It is also a Helm, ROSA HCP and RHACS/StackRox expert in a box, as CLI or MCP tools. Two more questions it answers:
 
 ```bash
 kube-noob examples copy examples
@@ -29,19 +38,14 @@ Before `examples copy` (0.9.3):
 curl --create-dirs -fsSL -o examples/netpol-admin-tiers.yaml https://raw.githubusercontent.com/kube-noob/kube-noob/main/examples/netpol-admin-tiers.yaml -o examples/denial-multi.txt https://raw.githubusercontent.com/kube-noob/kube-noob/main/examples/denial-multi.txt
 ```
 
-**Which policy governs this traffic?** `AdminNetworkPolicy` → `NetworkPolicy` → `BaselineAdminNetworkPolicy`, in
-cluster order, naming the tier, policy and rule that decided. A checker reading NetworkPolicy alone gives a
-**wrong** answer wherever a platform team set cluster-wide guardrails, not a narrower one.
-**Which system denied this pod?** One pass across Pod Security, SCC, Kyverno, Gatekeeper, VAP and RHACS, with the
-smallest fix. `reach` exits 1 when denied; both say what they could not determine.
+**Which policy governs this traffic?** `AdminNetworkPolicy` → `NetworkPolicy` → `BaselineAdminNetworkPolicy`, naming
+the tier and rule that decided.
+**Which system denied this pod?** Pod Security, SCC, Kyverno, Gatekeeper, VAP or RHACS, with the smallest fix.
+`reach` exits 1 when denied; both say what they could not determine.
 
 Also: 107 rules with strict schemas and 9 red-team scenarios; 67 offline playbooks, read-only steps first;
-must-gathers triaged into a case draft that says what could not be read; OpenShift bugs with fix versions; hardened
-manifests and admission policies; 6 tracks, 26 lessons. `kube-noob gate` puts any of it in CI with SARIF and one
-exception list, and a design request runs the 7-step protocol. All of it: [use-cases.md](docs/use-cases.md).
-
-**Contained?** `posture contain` reads audit and sensor logs; silence is no pass
-([runtime guide](docs/runtime-security.md)).
+must-gather triage; hardened manifests and admission policies; 6 tracks, 26 lessons; a CI gate with SARIF; a 7-step
+protocol for designs; [runtime containment](docs/runtime-security.md). All of it: [use-cases.md](docs/use-cases.md).
 
 ## Who does the thinking
 
@@ -58,8 +62,7 @@ brew tap kube-noob/kube-noob https://github.com/kube-noob/kube-noob
 brew trust --formula kube-noob/kube-noob/kube-noob
 brew install kube-noob
 kube-noob demo --list
-kube-noob audit -f your-manifests/ --platform openshift --version 4.22
-kube-noob insight 'paste anything'
+kube-noob audit -f your-manifests/
 kube-noob doctor
 ```
 
