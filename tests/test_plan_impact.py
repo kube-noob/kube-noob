@@ -387,7 +387,8 @@ def test_the_command_reads_an_export_and_exits_with_the_verdict(
     export = _export(tmp_path, shop())
     assert main(["plan", "-f", export, "kubectl delete ns shop"]) == 1
     out = capsys.readouterr().out
-    assert out.startswith("kube-noob plan: deny\n") and "shop.example.com" in out and "data-db-0" in out
+    assert out.startswith("kube-noob plan: deny\n") and "data-db-0" in out
+    assert "  - Ingress shop/shop (shop.example.com) sends traffic to web" in out.splitlines()
     assert (
         main(["--format", "json", "plan", "-f", export, "--", "kubectl", "-n", "shop", "delete", "pod", "debug"]) == 1
     )
