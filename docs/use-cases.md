@@ -2059,6 +2059,9 @@ from "not exported", so it answers not determined and never allow. If you know t
 namespaces, say so with `--complete`; for a drain that means every namespace (`kubectl get pods -A -o yaml`). The answer is
 then only as good as that. Reading the cluster with `--cluster-enabled` needs no such promise.
 
+How often it is right, and every time it was not, is in [accuracy.md](accuracy.md): CI makes each prediction, does the
+thing on a real cluster and compares.
+
 What it does not see: clients that reach pods without a Service, whether the cluster has room for a replacement, custom
 resources in a namespace, and anything that changes between the reading and the command.
 
