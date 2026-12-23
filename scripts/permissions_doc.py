@@ -426,9 +426,7 @@ RUNNERS: list[tuple[str, str, Any]] = [
 #: a capability that starts reading one of these, or one that stops reading something else (G293, review).
 CLUSTER_GET_ONLY: frozenset[Grant] = frozenset(
     {
-        ("", "endpoints"),
         ("", "limitranges"),
-        ("", "nodes"),
         ("", "persistentvolumes"),
         ("", "resourcequotas"),
         ("config.openshift.io", "apiservers"),
