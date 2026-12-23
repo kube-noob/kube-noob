@@ -1533,6 +1533,31 @@ platforms call some of their own webhooks by URL, so on those the answer is not 
 it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
 every Kubernetes version kube-noob supports.
 
+### Which policy exemptions let through more than anybody meant?
+
+An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be
+stopped before a wide one is merged:
+
+```bash
+kube-noob policy exemptions -f policies/
+```
+
+It reads Kyverno's PolicyException (the CEL one and the legacy one), and Gatekeeper's Config, constraints and
+`admission.gatekeeper.sh/ignore` label. For each it says who is let through, from which policies, since when if the file
+holds it, and whether the audit still reports them. Kyverno's advice is "to only allow very narrow exceptions", and its
+sample policy refuses one that names no resource; that is what counts as too wide here. It also says when a safeguard is
+ignored: `validations` in an exception count only for ValidatingPolicy and NamespacedValidatingPolicy.
+
+It exits 0 when none of those it read is too wide, 1 for at least one and 5 when one was not settled. CEL is not run:
+only an exact name, prefix or namespace is read, and an exception that turns on anything else is not determined. A whole
+namespace counts as wide unless the platform runs in it: kube-system, kube-public, kube-node-lease and gatekeeper-system
+are known, and you name the others, such as `--platform-namespace cert-manager` or `--platform-namespace 'openshift-*'`.
+`--accept` takes one that is wide on purpose, exactly as the report names it.
+
+Other ways to leave something out are not read: `exclude` in a Kyverno policy, Kyverno's ConfigMap, a webhook's selectors
+and RHACS exclusions. CI compares what it says about Kyverno exceptions with a real Kyverno; what it says about
+Gatekeeper rests on Gatekeeper's documentation.
+
 ### Move off legacy Kyverno policies before 1.20
 
 Kyverno 1.19 deprecated ClusterPolicy, Policy, the cleanup

@@ -699,6 +699,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "verify": [["-f", "M"], ["--format", "yaml", "-f", "M"]],
     # The shared manifests hold no webhook; hostile webhook names are in tests/test_webhook_outage.py.
     "policy outage": [["-f", "M", "--complete"]],
+    # Hostile exemption names are in tests/test_exemptions.py; the shared manifests hold none.
+    "policy exemptions": [["-f", "M"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
