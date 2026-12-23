@@ -218,7 +218,7 @@ _FOR_A_PROMPT = re.compile(r", so it asks you before it runs|\s*Approve (?:it )?
 
 def _refuse_to_guess(asked: str) -> tuple[int, str, str]:
     """An `ask` for an agent that cannot ask: Codex would run the command, so it is blocked with the same reasons."""
-    reason = str(json.loads(asked)["hookSpecificOutput"]["permissionDecisionReason"])
+    reason = str(sanitize.loads_bounded(asked)["hookSpecificOutput"]["permissionDecisionReason"])
     reason = "".join(_FOR_A_PROMPT.split(reason))
     return _block(
         "This command is blocked, not judged unsafe: this agent's hooks cannot ask the user. Show the user the command "
@@ -385,8 +385,10 @@ def _read_input(stream: Any, limit: float) -> bytes | None:
             size += len(chunk)
         done.set()
 
-    threading.Thread(target=pump, daemon=True).start()
-    return b"".join(chunks) if done.wait(limit) else None
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    reader.join(limit)  # ended, not only finished reading: the check forks next, and a fork copies no thread
+    return b"".join(chunks) if done.is_set() and not reader.is_alive() else None
 
 
 def _bounded(
