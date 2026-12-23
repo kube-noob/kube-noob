@@ -137,17 +137,19 @@ def test_a_trickling_alert_post_is_dropped_with_408_and_holds_no_report_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KUBE_NOOB_HTTP_TOKEN", TOKEN)
-    monkeypatch.setattr(admission, "READ_SECONDS", 1.0)
+    # The stalled posts end on this timer and the real one when its work is done, so the timer must be far longer than
+    # that work: at 1.0 s a busy runner took 1.26 s to answer a post that had waited for nobody.
+    monkeypatch.setattr(admission, "READ_SECONDS", 6.0)
     app = http_app(_server(tmp_path))
+    first = _request(app, "/v1/alert-reports", SAMPLE.encode())  # loads what the first report of a process loads
+    _together(first[0])
     slow = [_request(app, "/v1/alert-reports", SAMPLE.encode(), stall_after=1) for _ in range(3)]
     real = _request(app, "/v1/alert-reports", SAMPLE.encode())
     started = time.monotonic()
     _together(*(r for r, _ in slow), real[0])
     assert real[1].status == 200, real[1].body[:200]
-    # Was `done_at - started < 0.9`, a latency budget against a 1.0 s read deadline -- a tenth of a second of room
-    # on a shared runner. The claim is an ORDER, and an order is immune to a stall because a stall moves both
-    # sides: the real post answers while the slow ones are still being waited on, so it finishes FIRST. If it had
-    # queued behind them it could only finish after they were given up on at READ_SECONDS.
+    # The claim is an order: the real post answers while the slow ones are still being waited on, so it finishes
+    # first. If it had queued behind them it could only finish after they were given up on at READ_SECONDS.
     stalled_done = [ex.done_at for _, ex in slow]
     assert real[1].done_at is not None and all(d is not None for d in stalled_done)
     assert real[1].done_at < min(d for d in stalled_done if d is not None), (
