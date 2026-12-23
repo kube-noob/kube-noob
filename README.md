@@ -21,10 +21,11 @@ kube-noob verify --command 'kubectl delete ns shop'
 
 The first line installs it for Claude Code and Codex. It blocks a deny; when it can't tell, Claude Code asks you and
 Codex, which can't ask, is blocked. `kube-noob --cluster-enabled plan 'kubectl delete ns shop'` lists the pods, Services,
-routes and volumes you would lose. An agent with a shell can get round a hook, so enforce on the server as well
+routes and volumes you would lose. `hook install --prove` scores each prediction
+afterwards. An agent with a shell can get round a hook, so enforce on the server too
 ([SECURITY.md](https://github.com/kube-noob/kube-noob/blob/main/SECURITY.md)).
 
-It is also a Helm, ROSA HCP and RHACS/StackRox expert in a box, as CLI or MCP tools. Two more questions it answers:
+Also a Helm, ROSA HCP and RHACS/StackRox expert in a box, as CLI or MCP tools. Two more questions:
 
 ```bash
 kube-noob examples copy examples
@@ -80,7 +81,7 @@ Claude plugin, in Claude Code (needs [uv](https://docs.astral.sh/uv/)):
 Desktop, claude.ai, the plugin directory, Agent Skill: [install.md](https://github.com/kube-noob/kube-noob/blob/main/docs/install.md). Any MCP client:
 
 ```json
-{"mcpServers": {"kube-noob": {"command": "uvx", "args": ["--from", "kube-noob==0.17.0", "kube-noob", "mcp"]}}}
+{"mcpServers": {"kube-noob": {"command": "uvx", "args": ["--from", "kube-noob==0.18.0", "kube-noob", "mcp"]}}}
 ```
 
 ## Run on OpenShift

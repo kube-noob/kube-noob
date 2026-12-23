@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.18.0 - 2026-12-23
+
 - **`kube-noob hook install --prove` checks what an agent's changes did, by itself (G617).** Around each change Claude Code or Codex makes that `plan` models, one hook keeps a prediction and another, in the background, watches the cluster until it is settled. It says nothing when the prediction held. When a Service of the namespaces it touched stopped answering and no prediction foresaw it, the agent and you are told. The outcomes go into the record of `kube-noob prove --record`. Neither hook can block a command or let one through, and they are installed only when you ask, since they read the cluster.
 - **`kube-noob prove` holds a prediction to what the cluster then did, and keeps the score (G616).** `plan --promise` keeps what it claims; after the command has run, `prove` reads the cluster again and says whether each pod, Service and volume did as promised and whether another Service of those namespaces stopped answering. Misses are recorded with the rest, in a record that shows it when an entry is taken out, and `prove --case` writes one to share with the names in it replaced. Nothing leaves the machine.
 - **`kube-noob policy exemptions` says which policy exemptions let through more than anybody named (G615).** It reads Kyverno's PolicyException, legacy and CEL, and Gatekeeper's Config, constraints and ignore label from files, so a wide one can be stopped in its pull request. For each it says who is let through, from which policies, since when, and whether the audit still reports it. It names a safeguard Kyverno ignores, and an exception it cannot settle is exit 5.
