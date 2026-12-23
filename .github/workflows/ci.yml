@@ -1038,6 +1038,10 @@ jobs:
             || { sed 's/^/::error title=migrated dry-run::/' /tmp/migrated.out; exit 1; }
       - name: kube-noob plan predicts, the command runs, and what is left is counted (G607)
         run: python scripts/plan_kind_test.py --out plan-consequences.json
+      - name: A node is drained, and the pods no other node takes are the ones that were predicted (G618)
+        run: python scripts/drain_kind_test.py --image "$NODE_IMAGE" --out plan-drains.json
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1046,6 +1050,7 @@ jobs:
           name: plan-consequences-k8s-${{ matrix.k8s }}
           path: |
             plan-consequences.json
+            plan-drains.json
             webhook-outage.json
           if-no-files-found: ignore
       - name: Build image and load into kind

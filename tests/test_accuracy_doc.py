@@ -47,6 +47,7 @@ def test_the_page_is_written_from_the_record(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_every_case_ci_runs_is_one_the_page_can_name() -> None:
     assert _cases("plan_kind_test.py", "CASES") == set(acc.PLAN)
+    assert _cases("drain_kind_test.py", "CASES") == set(acc.DRAIN)
     assert _cases("webhook_kind_test.py", "CASES", "STARTS") == set(acc.WEBHOOK)
 
 

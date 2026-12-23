@@ -59,7 +59,7 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 ## What this does not show
 
 - Each prediction is one small case: a Deployment, a StatefulSet with volumes, two Services, or one webhook. Your cluster is not that small.
-- `drain` and `helm uninstall` are modelled and tested, and not run on a real cluster yet.
-- Clients that reach pods without a Service, and whether there is room for new pods, are not predicted.
+- `helm uninstall` is modelled and tested, and not run on a real cluster yet.
+- Clients that reach pods without a Service are not seen. Whether another node takes a pod is predicted for a drain only, by the rules of the default scheduler; how many volumes a node may attach is not read.
 
 Got one that is wrong? Open an issue with the command and what happened: it becomes a case here.

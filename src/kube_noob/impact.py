@@ -2,7 +2,7 @@
 
 ``kubectl diff`` and a server-side dry run say which object changes. This says what the change does to what is
 running: the pods that stop, the Services left with no ready endpoint, the routes that then go nowhere, the volumes
-whose data is deleted, and the disruption budgets that would block a drain.
+whose data is deleted, the disruption budgets that would block a drain, and the pods it evicts that no other node takes.
 
 The command is read as text and never run. The objects come from a live cluster through the read-only backend (the
 cluster the command itself names, never another), or from files the user exported. Secrets are never read.
@@ -55,6 +55,7 @@ _KINDS: dict[str, tuple[str, str, str]] = {
 _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
     "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
+    "nodes": "Node",
     "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
     "mutatingwebhookconfigurations": "MutatingWebhookConfiguration",
 }  # fmt: skip
@@ -196,6 +197,8 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "Service": {"spec": dict, "spec.selector": dict, "spec.type": str, "spec.publishNotReadyAddresses": bool},
     "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
     "PersistentVolume": {"spec": dict, "spec.persistentVolumeReclaimPolicy": str, "spec.capacity": dict},
+    "Node": {"spec": dict, "spec.unschedulable": bool, "spec.taints": list, "spec.taints[]": dict, "status": dict,
+             "status.allocatable": dict},
     "HorizontalPodAutoscaler": {"spec": dict, "spec.scaleTargetRef": dict},
     "PodDisruptionBudget": {"spec": dict, "spec.selector": dict, "spec.selector.matchLabels": dict,
                             "spec.selector.matchExpressions": list, "spec.selector.matchExpressions[]": dict,
@@ -497,6 +500,7 @@ class Impact:
     ends: list[str] = field(default_factory=list)  # workloads left with no pod
     breaks: list[str] = field(default_factory=list)  # Services and routes that lose their last ready endpoint
     interrupts: list[str] = field(default_factory=list)  # the same, until the replacement is ready
+    strands: list[str] = field(default_factory=list)  # evicted pods whose replacement no node takes
     destroys: list[str] = field(default_factory=list)  # volumes whose data is deleted
     blocks: list[str] = field(default_factory=list)  # what makes the command itself fail or hang
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
@@ -526,6 +530,8 @@ class _Model:
         self.kept: list[Obj] = []  # volumes released and kept
         self.sized: list[tuple[str, str, Obj, int]] = []  # resource, kind, workload and the pods it is left with
         self.evicted: list[Obj] = []  # pods a drain moves off its node
+        self.stuck: dict[Key, Obj] = {}  # evicted pods whose replacement stays Pending
+        self.crowded = False  # some of the evicted pods stay Pending, and which is not known
         self.held: set[Key] = set()  # claims a pod still mounts, which are removed only when it stops
         self.refused = False  # admission would refuse the pods this needs
 
@@ -851,10 +857,70 @@ class _Model:
         self.effects.append(("cordoned", "nodes", {"metadata": {"name": node}}, None))
         self.touched |= {_ns(p) for p in evicted}
         self.evicted = evicted
-        self.replace([p for p in evicted if _controller(p) is not None])
+        moved = [p for p in evicted if _controller(p) is not None]
+        self.replace(moved)
+        self._room(node, everywhere, moved, evicted)
         if not _on(self.args, "--disable-eviction"):
             self._budgets_block(evicted)
-        self.out.notes.append("whether the other nodes have room for the evicted pods is not judged")
+
+    def _room(self, node: str, everywhere: list[Obj], moved: list[Obj], evicted: list[Obj]) -> None:
+        """Whether another node takes what the drain evicts, by the scheduler's own filters (kube_noob.room, G618)."""
+        from kube_noob import room
+
+        # A Job may be done by then, and its controller decides whether to try again.
+        moved = [p for p in moved if (_controller(p) or {}).get("kind") != "Job"]
+        if not moved:
+            return
+        nodes = self.need("nodes", None, "whether another node takes the evicted pods is not known")
+        if self.items("nodes") is None:
+            return
+        if not any(_name(n) == node for n in nodes):
+            self.miss(f"node {node} is not among the nodes that were read, so where its pods go is not known")
+            return
+
+        def volumes(pod: Obj) -> list[Obj]:
+            held = _sub(pod, "spec", "volumes")
+            found = []
+            for v in held if isinstance(held, list) else []:
+                claim = _sub(v, "persistentVolumeClaim", "claimName")
+                if claim is None:
+                    continue  # an ephemeral volume's claim goes with the pod, and the new one is made where it lands
+                claims = self.items("persistentvolumeclaims", _ns(pod))
+                mine = next((c for c in claims or [] if _name(c) == claim), None)
+                bound = _sub(mine, "spec", "volumeName")
+                if mine is None:
+                    raise room.Unknown(f"its claim {claim} could not be read")
+                if not bound:
+                    continue
+                volume = next((x for x in self.items("persistentvolumes") or [] if _name(x) == bound), None)
+                if volume is None:
+                    raise room.Unknown(f"the volume of its claim {claim} could not be read")
+                found.append(volume)
+            return found
+
+        leaving = {(_ns(p), _name(p)) for p in evicted}
+        others = [p for p in everywhere if (_ns(p), _name(p)) not in leaving]
+        try:
+            said = room.Room(nodes, others, node, moved, volumes).judge()
+        except room.Unknown as exc:
+            self.miss(f"whether another node takes the evicted pods is not known: {exc}")
+            return
+        for pod, why in said.stuck:
+            self.stuck[(_ns(pod), _name(pod))] = pod
+            self.out.strands.append(f"{_ns(pod)}/{_name(pod)}: {why}")
+        self.crowded = bool(said.crowded)
+        self.out.strands += said.crowded
+        for x in said.unknown:
+            self.miss(x)
+        if said.preempts:
+            self.out.notes.append(
+                f"{', '.join(said.preempts[:MAX_NAMES])} fit only where the scheduler evicts pods of a lower priority"
+            )
+        if said.fits and not said.crowded:
+            self.out.notes.append(
+                f"{_count(said.fits, 'evicted pod')} {'has' if said.fits == 1 else 'have'} another node to go to, each "
+                "taken on its own; how many volumes a node may attach is not read"
+            )
 
     def _budgets_block(self, evicted: list[Obj]) -> None:
         # The eviction API asks no budget about a pod that has not started.
@@ -875,6 +941,12 @@ class _Model:
                     self.out.blocks.append(
                         f"PodDisruptionBudget {ns}/{_name(b)} allows no disruption now, so the drain hangs on "
                         f"{_names(hit)}"
+                    )
+                elif left < len(never := [p for p in hit if (_ns(p), _name(p)) in self.stuck and _ready(p)]):
+                    # Each of these takes one disruption and never gives it back.
+                    self.out.blocks.append(
+                        f"PodDisruptionBudget {ns}/{_name(b)} allows {left} at a time, and the replacements of "
+                        f"{_names(never)} stay Pending, so the drain hangs after the first {left}"
                     )
                 elif left < len(hit):
                     self.out.notes.append(
@@ -1048,7 +1120,7 @@ class _Model:
             return None
         if not before:
             return None  # it answered nobody before
-        after = sum(1 for k, v in states.items() if v and k not in self.stopped)
+        after = sum(1 for k, v in states.items() if v and k not in self.stopped and k not in self.stuck)
         for group, gone, unready_first in shrinking:
             mine = [(_ns(p), _name(p)) for p in group]
             ready = sum(1 for k in mine if states.get(k))
@@ -1271,7 +1343,7 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
     except _NotRead as exc:
         out.missing.insert(0, f"this command is not planned: {exc}")
         model = None
-    harm = bool(out.ends or out.breaks or out.interrupts or out.destroys or out.blocks)
+    harm = bool(out.ends or out.breaks or out.interrupts or out.strands or out.destroys or out.blocks)
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
 
     def clean(values: list[str]) -> list[str]:
@@ -1292,6 +1364,7 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
                 "replaces",
                 "breaks",
                 "interrupts",
+                "strands",
                 "destroys",
                 "blocks",
                 "reduces",
@@ -1321,6 +1394,7 @@ _SECTIONS = (
     ("destroys", "destroys data"),
     ("breaks", "breaks"),
     ("interrupts", "interrupts"),
+    ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
     ("ends", "stops"),
     ("reduces", "reduces"),
     ("deletes", "deletes"),
