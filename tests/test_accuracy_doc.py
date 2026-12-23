@@ -32,15 +32,11 @@ def _cases(script: str, *names: str) -> set[str]:
     tree = ast.parse((ROOT / "scripts" / script).read_text(encoding="utf-8"))
     found = set()
     for node in ast.walk(tree):
-        target = (
-            node.targets[0]
-            if isinstance(node, ast.Assign)
-            else node.target
-            if isinstance(node, ast.AnnAssign)
-            else None
-        )
-        if isinstance(target, ast.Name) and target.id in names and isinstance(node.value, ast.List):  # type: ignore[union-attr]
-            found |= {ast.literal_eval(t.elts[0]) for t in node.value.elts if isinstance(t, ast.Tuple)}  # type: ignore[union-attr]
+        if not isinstance(node, ast.Assign | ast.AnnAssign) or not isinstance(node.value, ast.List):
+            continue
+        target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+        if isinstance(target, ast.Name) and target.id in names:
+            found |= {ast.literal_eval(t.elts[0]) for t in node.value.elts if isinstance(t, ast.Tuple)}
     return found
 
 
