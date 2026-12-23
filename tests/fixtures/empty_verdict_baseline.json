@@ -12,5 +12,6 @@
   "learn/mechanism_html.py": 1,
   "memory/model.py": 1,
   "sources/corpus.py": 1,
-  "sources/jira.py": 1
+  "sources/jira.py": 1,
+  "verify_scope.py": 2
 }
