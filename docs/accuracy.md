@@ -4,7 +4,7 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**21 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 84 of 84 hold today. The record covers 10 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**23 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 92 of 92 hold today. The record covers 11 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
 ## `kube-noob plan`: what a command does
 
@@ -31,8 +31,8 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 | A webhook limited by a namespace name | right | right | right | right |
 | A webhook limited by an object label | right | right | right | right |
 | A webhook for every resource | right | right | right | right |
-| A rule for `pods/*`, which covers pods too | not run | not run | not run | not run |
-| A rule for one subresource | not run | not run | not run | not run |
+| A rule for `pods/*`, which covers pods too | right | right | right | right |
+| A rule for one subresource | right | right | right | right |
 | A webhook for another operation | right | right | right | right |
 | A cluster-scoped object, whatever the namespace selector | right | right | right | right |
 | A rule whose scope leaves cluster-scoped objects out | right | right | right | right |
