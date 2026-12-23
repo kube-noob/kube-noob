@@ -355,6 +355,7 @@ Where it is applied (found in the code):
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.visible`
 - `kube_noob/hook.py` `_decode` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `_only_ask` calls `sanitize.loads_bounded`
+- `kube_noob/hook.py` `_refuse_to_guess` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `_run` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `write_settings` calls `sanitize.json_nesting_ok`
 - `kube_noob/hook.py` `write_settings` calls `sanitize.loads_bounded`
