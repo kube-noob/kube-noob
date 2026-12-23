@@ -170,6 +170,8 @@ def test_a_change_in_another_namespace_is_no_excuse() -> None:
 def test_calls_without_an_id_are_told_apart_by_their_command(rig: Rig) -> None:
     rig.before(call("PreToolUse", use=None))
     last = rig.before(call("PreToolUse", "kubectl delete pod debug", use=None))
+    path = rig.book.dir / f"waiting-{last}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "made": "2999-01-01T00:00:00+00:00"}))
     scaled(rig.world)
     rig.after(call("PostToolUse", use=None), 200)
     looked = {e["promise"] for e in rig.book.entries()[0] if e["outcome"] != proof.MADE}
