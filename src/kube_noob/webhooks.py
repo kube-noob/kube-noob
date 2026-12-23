@@ -11,7 +11,9 @@ reference, read 2026-12-23):
 - ``namespaceSelector`` is matched on the labels of the object's namespace; for a Namespace, on its own labels; any
   other cluster-scoped object "never skips the webhook". ``objectSelector`` is matched on the object's labels. An empty
   or missing selector matches everything.
-- ``resources``: ``*`` is every resource and no subresource, ``*/*`` is both, ``pods/*`` every subresource of pods.
+- ``resources``: ``*`` is every resource and no subresource, ``*/*`` is both, ``*/status`` that subresource only. The
+  documentation calls ``pods/*`` "all subresources of pods"; the API server also sends pods themselves to it, as
+  measured on Kubernetes 1.33, 1.34, 1.35 and 1.37 (CI run 51336803009).
 - ``failurePolicy`` absent is Fail under v1 and Ignore under v1beta1; a call that times out counts as a failure.
 - starting a pod is three requests: the controller creates it, the scheduler creates its ``pods/binding``, and the
   kubelet updates its ``pods/status``, without which no Service sends to it. Refusing any one is enough.
@@ -145,7 +147,7 @@ def _rule_matches(rule: Obj, verb: str, group: str, resource: str, namespaced: b
         return isinstance(values, list) and any(w in values for w in wanted)
 
     plural, _, sub = resource.partition("/")
-    named = (resource, f"{plural}/*", f"*/{sub}", "*/*") if sub else (resource, "*", "*/*")
+    named = (resource, f"{plural}/*", "*/*", f"*/{sub}" if sub else "*")
     scope = rule.get("scope") or "*"
     if not (
         has("operations", verb, "*")
