@@ -128,8 +128,8 @@ def page(record: list[dict[str, Any]]) -> str:
         "stays on this page after it is fixed.",
         "",
         f"**{len({c for c, _ in latest})} different predictions**, each on Kubernetes {', '.join(versions)}: "
-        f"{held} of {len(latest)} hold today. The record covers {runs} CI runs. Making the same prediction again guards "
-        "against a regression; it is not evidence that other commands are predicted right.",
+        f"{held} of {len(latest)} hold today. The record covers {runs} CI runs. Making the same prediction again "
+        "guards against a regression; it is not evidence that other commands are predicted right.",
         "",
     ]
     for _, title, cases in KINDS:
