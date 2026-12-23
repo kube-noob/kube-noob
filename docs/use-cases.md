@@ -1508,6 +1508,31 @@ kube-noob vuln threat -f k8s/ --platform openshift --version 4.20
 kube-noob vuln threat -f k8s/ -r trivy.json --format json
 ```
 
+### What happens when the guardrail itself goes down?
+
+Kyverno, Gatekeeper, RHACS and most operators check changes through an admission webhook. When the program behind one is
+down, one of two things happens, and neither shows until that day. With `failurePolicy: Fail` the API server refuses
+everything the webhook matches. If that includes the webhook's own pods, or DNS and networking in kube-system, the
+cluster cannot start what would repair it. With `Ignore` nothing is checked and nothing says so.
+
+```bash
+kube-noob --cluster-enabled policy outage
+```
+
+For each webhook it says whether it is down now, how close it is (one pod, or every pod on one node), what the API
+server would refuse, and which namespaces to leave out. It also finds webhooks that refuse each other's pods, which
+cannot start after a full restart. If you are locked out, it prints the object to delete. It is read-only, and exits 0
+for no such risk, 1 for at least one and 5 when something could not be read or settled.
+
+`kube-noob plan` uses the same reading. Stopping a guardrail names what the cluster then refuses, and a command that
+needs new pods is a deny while a webhook that is down would refuse them.
+
+It does not evaluate `matchConditions`, and it cannot see what answers a webhook called by URL; both are said. Managed
+platforms call some of their own webhooks by URL, so on those the answer is not determined until you name them:
+`--accept NAME` shows what such a webhook would refuse and does not count it. Its being down still counts. CI holds
+it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
+every Kubernetes version kube-noob supports.
+
 ### Move off legacy Kyverno policies before 1.20
 
 Kyverno 1.19 deprecated ClusterPolicy, Policy, the cleanup

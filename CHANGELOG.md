@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`kube-noob policy outage` says what the cluster does when a guardrail is down (G613).** A webhook that fails closed can refuse its own pods, or kube-system's, so the cluster cannot start what would repair it; one that fails open stops checking and nothing says so. The report names which webhooks are down now, which hang on one pod or one node, which would lock the cluster, which refuse each other's pods, and the namespaces to leave out. `plan` reads the same: stopping a guardrail names what the cluster then refuses, and a restart or a deleted pod is a deny while a webhook that is down would refuse the replacement. The chart's read-only ClusterRole gains `get` and `list` on webhook configurations.
 ## 0.17.0 - 2026-12-23
 
 - **The README opens with the check before an agent changes a cluster (G612).**

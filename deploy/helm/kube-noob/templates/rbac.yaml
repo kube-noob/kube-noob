@@ -83,6 +83,11 @@ rules:
   - apiGroups: [crd.projectcalico.org]
     resources: [globalnetworkpolicies, clusterinformations]
     verbs: [get, list]
+  # Which program the API server asks before it admits an object, and what it does when that program is down, for
+  # `policy outage` and `plan`. Cluster-scoped, read-only; addresses, selectors and a public CA, no credential.
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations, mutatingwebhookconfigurations]
+    verbs: [get, list]
   - apiGroups: [storage.k8s.io]
     resources: [storageclasses]
     verbs: [get, list]

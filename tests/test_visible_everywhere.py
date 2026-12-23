@@ -697,6 +697,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "ksi": [["-f", "M"]],
     "build diagnose": [["-f", "EV"]],
     "verify": [["-f", "M"], ["--format", "yaml", "-f", "M"]],
+    # The shared manifests hold no webhook; hostile webhook names are in tests/test_webhook_outage.py.
+    "policy outage": [["-f", "M", "--complete"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],

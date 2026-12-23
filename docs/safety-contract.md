@@ -130,7 +130,7 @@ Off until `cluster.enabled` is true. The backends are `KubectlBackend` (runs `ku
 - Flags it can pass: `--all-namespaces`, `--container`, `--context`, `--field-selector`, `--minify`, `--namespace`, `--output`, `--previous`, `--request-timeout`, `--selector`, `--tail`
 - API paths it builds: `/api/v1`, `/api/v1/namespaces/`, `/api/v1/namespaces/{namespace}/pods/{pod}/log`, `/apis/`, `/apis/{rdef.group_version}`, `/apis/{self.group_version}`, `/version`
 - Names, namespaces, selectors and containers taken from a caller must match strict patterns (`_NAME`, `_SELECTOR`, `_FIELD_SELECTOR`, `_CONTAINER` in `debug/cluster.py`), none of which admits `/`, `?`, `#` or a newline, so a name cannot add a path segment such as `/exec` or `/proxy`.
-- `resolve_resource` refuses `secrets` by name and any resource outside the allowlist below (51 resources, 64 short names); subresources such as `pods/exec` are not in it.
+- `resolve_resource` refuses `secrets` by name and any resource outside the allowlist below (53 resources, 64 short names); subresources such as `pods/exec` are not in it.
 - Output is redacted before it leaves the backend: 15 credential patterns for logs and text (markers `***JWT***`, `***PRIVATE KEY (cut)***`, `***PRIVATE KEY***`, `***api-key***`, `***aws-key-id***`, `***github-token***`, `***slack-token***`, `***vault-token***` and `***` for values), ConfigMap `data` and `binaryData` replaced by byte counts, sensitive `env` values, `last-applied-configuration` and sensitive annotations masked, `managedFields` dropped.
 
 Resources the backend can read (all `get` and `list`; `pods/log` through `logs`):
@@ -139,6 +139,7 @@ Resources the backend can read (all `get` and `list`; `pods/log` through `logs`)
 |---|---|---|
 | core (v1) | `configmaps`, `endpoints`, `events`, `limitranges`, `persistentvolumeclaims`, `pods`, `resourcequotas`, `serviceaccounts`, `services` | namespaced |
 | core (v1) | `namespaces`, `nodes`, `persistentvolumes` | cluster |
+| admissionregistration.k8s.io/v1 | `mutatingwebhookconfigurations`, `validatingwebhookconfigurations` | cluster |
 | apps.openshift.io/v1 | `deploymentconfigs` | namespaced |
 | apps/v1 | `daemonsets`, `deployments`, `replicasets`, `statefulsets` | namespaced |
 | autoscaling/v2 | `horizontalpodautoscalers` | namespaced |
@@ -179,6 +180,7 @@ Read statically from `deploy/helm/kube-noob/templates/rbac.yaml`, `rbac-tiers.ya
 | `rbac-tiers.yaml` | `Role <fullname>-probe` | `core` | `pods/ephemeralcontainers` | `patch` | `probe.enabled` | no |
 | `rbac-tiers.yaml` | `Role <fullname>-probe` | `batch` | `jobs` | `create`, `delete` | `probe.enabled` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `core` | `pods`, `pods/log`, `services`, `endpoints`, `events`, `configmaps`, `persistentvolumeclaims`, `resourcequotas`, `limitranges`, `serviceaccounts`, `persistentvolumes`, `nodes`, `namespaces` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
+| `rbac.yaml` | `ClusterRole <fullname>-read` | `admissionregistration.k8s.io` | `validatingwebhookconfigurations`, `mutatingwebhookconfigurations` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `apps` | `deployments`, `replicasets`, `statefulsets`, `daemonsets` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `apps.openshift.io` | `deploymentconfigs` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `autoscaling` | `horizontalpodautoscalers` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |

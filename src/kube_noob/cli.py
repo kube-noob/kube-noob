@@ -3063,6 +3063,28 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     psub = pol.add_subparsers(dest="policy_cmd", required=True)
     _patch(psub, common)
+    pou = psub.add_parser(
+        "outage",
+        help="What the cluster refuses, or stops checking, when the program behind an admission webhook is down",
+        description="Reads the admission webhooks (Kyverno, Gatekeeper, RHACS, cert-manager or your own), the pods "
+        "behind each and what it matches. Says which are down now, which would keep themselves or kube-system from "
+        "starting again, and which would stop checking in silence. Read-only: pass --cluster-enabled, or -f with "
+        "exported objects. Exit codes: 0 no such risk, 1 at least one, 2 a usage error, 5 not determined. Example: "
+        "kube-noob --cluster-enabled policy outage",
+    )
+    pou.add_argument("-f", "--file", action="append", default=[], help="exported objects instead of the live cluster")
+    pou.add_argument(
+        "--complete", action="store_true", help="with -f: the files hold every object of the namespaces in them"
+    )
+    pou.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
+    pou.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="a webhook object you know about, such as one "
+        "your platform calls by URL: what it would refuse is shown and not counted; its being down still is",
+    )
     pex = psub.add_parser(
         "explain",
         help="Explain an admission denial, policy by policy",
@@ -5588,11 +5610,43 @@ def _print_reach(out: dict[str, Any]) -> None:
     _tprint("\n  not evaluated: " + "; ".join(out.get("notEvaluated", [])))
 
 
+def _policy_outage(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy outage` (G613)."""
+    from kube_noob import impact, webhooks
+
+    if a.file and (a.cluster_enabled or a.context):
+        raise ConfigError("pass -f files, or --cluster-enabled with or without --context, not both")
+    if a.complete and not a.file:
+        raise ConfigError("--complete says something about -f files; the cluster is read as it is")
+    world: impact.World
+    if a.file:
+        try:
+            world = impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete)
+        except impact.PlanError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        if not s.cluster.enabled:
+            raise ConfigError("pass --cluster-enabled to read the cluster (read-only), or -f with exported objects")
+        from kube_noob.debug.cluster import get_backend
+
+        if a.context:
+            s = s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": a.context})})
+        world = impact.LiveWorld(get_backend(s))
+    report = webhooks.outage(world, a.accept)
+    if a.format == "text":
+        _tprint(webhooks.text(report))
+    else:
+        _emit(report, fmt)
+    return webhooks.exit_code(report)
+
+
 def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
     from kube_noob import toolkit as tk
 
     if a.policy_cmd == "generate":
         return _policy_generate(a, s, fmt)
+    if a.policy_cmd == "outage":
+        return _policy_outage(a, s, fmt)
     if a.policy_cmd == "migrate-check":
         return _policy_migrate(a, fmt)
     if a.policy_cmd == "explain":
