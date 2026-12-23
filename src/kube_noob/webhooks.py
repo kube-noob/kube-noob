@@ -13,7 +13,7 @@ reference, read 2026-12-23):
   or missing selector matches everything.
 - ``resources``: ``*`` is every resource and no subresource, ``*/*`` is both, ``*/status`` that subresource only. The
   documentation calls ``pods/*`` "all subresources of pods"; the API server also sends pods themselves to it, as
-  measured on Kubernetes 1.33, 1.35 and 1.37 (CI run 51336803009).
+  measured on Kubernetes 1.33, 1.34, 1.35 and 1.37 (CI run 51336803009).
 - ``failurePolicy`` absent is Fail under v1 and Ignore under v1beta1; a call that times out counts as a failure.
 - starting a pod is three requests: the controller creates it, the scheduler creates its ``pods/binding``, and the
   kubelet updates its ``pods/status``, without which no Service sends to it. Refusing any one is enough.

@@ -188,7 +188,8 @@ def test_a_malformed_webhook_is_named_and_never_a_crash_or_an_ok(webhook: Obj) -
     ("resources", "asked", "want"),
     [
         (["*"], "pods", True), (["*"], "nodes/status", False), (["*/*"], "nodes/status", True),
-        (["nodes/*"], "nodes/status", True), (["nodes/*"], "nodes", True), (["*/status"], "nodes", False), (["*/status"], "nodes/status", True),
+        (["nodes/*"], "nodes/status", True), (["nodes/*"], "nodes", True),
+        (["*/status"], "nodes", False), (["*/status"], "nodes/status", True),
         (["nodes"], "nodes/status", False), (["*/scale"], "nodes/status", False),
     ],
 )  # fmt: skip
