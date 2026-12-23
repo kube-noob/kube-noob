@@ -721,6 +721,11 @@ NOT_DRIVEN: dict[str, str] = {
         "tests/test_verify_hook.py"
     ),
     "hook install": "prints or writes a settings JSON built from closed-set options; it echoes no manifest text",
+    **dict.fromkeys(
+        ["hook before", "hook after"],
+        "answer in the agent's hook protocol, before the boundary is in place: nothing, or one JSON document whose "
+        "text went through sanitize.one_line and which is ASCII; held in tests/test_hook_proof.py",
+    ),
     "prove": "reads a live cluster and a promise made on one; hostile text in its record is driven in "
     "tests/test_prove.py::test_hostile_text_in_the_record_reaches_no_terminal",
     "drill": "exits 5 on the shared fixture, which holds no audit log or sensor events to stage a drill on; it "

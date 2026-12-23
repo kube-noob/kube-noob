@@ -683,6 +683,22 @@ def test_a_look_that_settled_nothing_stays_in_sight(tmp_path: Path) -> None:
     assert "held only after a look that settled nothing: 1" in proof.track_text(score)
 
 
+def test_a_record_from_before_a_promise_said_who_made_it_is_read(tmp_path: Path) -> None:
+    book = proof.Book(tmp_path)
+    _entry(book, "a")
+    path, last, lines = book.dir / proof.RECORD, "", []
+    for line in path.read_text().splitlines():
+        body = {k: v for k, v in json.loads(line).items() if k not in {"digest", "by", "touches"}} | {"after": last}
+        last = proof.digest_of(body)
+        lines.append(json.dumps({**body, "digest": last}))
+    path.write_text("".join(f"{x}\n" for x in lines))
+    (book.dir / proof.HEAD).write_text(json.dumps({"digest": last}))
+    entries, broken = book.entries()
+    assert broken is None and {e["by"] for e in entries} == {"person"}
+    _entry(book, "b")
+    assert proof.track(*book.entries())["held"] == 2
+
+
 def test_a_promise_that_was_edited_proves_nothing(tmp_path: Path) -> None:
     book = proof.Book(tmp_path)
     doc = promise(Live(), TO_ZERO)

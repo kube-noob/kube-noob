@@ -1549,6 +1549,42 @@ fields `plan` reads and with their names replaced. `plan -f miss.yaml --complete
 to an issue it can become a test. Counts, the number at the end of a name and the words of the Kubernetes API are kept, so
 read it before you share it.
 
+### Can it check my agent's changes by itself?
+
+```bash
+kube-noob hook install --prove --write
+```
+
+This adds two more hooks beside the check that runs before a command, for Claude Code and Codex. When the agent runs a
+change `plan` models, the first keeps the prediction. The second watches the cluster in the background until the
+prediction is settled: for up to half an hour, or two minutes when the command failed. If it held, nothing is said. If a Service of
+the namespaces it touched stopped answering and no prediction foresaw it, or the prediction was wrong in another way, the
+agent and you are told what the cluster shows. `kube-noob prove --record` has the score.
+
+They read the cluster with your kubeconfig, read-only, which is why they are installed only with `--prove`. They cannot
+block a command or let one through, and if the cluster cannot be reached they do nothing. `KUBE_NOOB_DEBUG=1` in the
+agent's environment makes them say why. `KUBE_NOOB_HOOK=off` turns them off with the check.
+
+What they do not do:
+
+- When two changes overlap, an effect that the other one was predicted to have is not held against the first, once the
+  other one ran on the same cluster. What neither foresaw is still a miss.
+- A change `plan` does not model, such as `kubectl apply -f` or a helm upgrade, may have done anything. If one ran in the
+  meantime, what happened is still told, with "kubectl apply" beside it, and it is recorded as not settled. Only the tool
+  and the verb of such a command are written down, since the line may hold a password.
+- A script (`./deploy.sh`, `make deploy`) is not seen to change a cluster, and a second change that is still running when
+  the first is judged has not said yet that it ran. Either can make a correct prediction look like a miss.
+- A line with more than one command, one that sets a variable in front of kubectl, and a PowerShell command are not
+  predicted.
+- A session that ends takes its background check with it. The record counts that prediction as never checked, with those
+  of commands that were stopped.
+- The tests hold the hooks to the two agents' documentation and CI runs them around real commands. No test runs Claude
+  Code or Codex itself, and whether your version of Codex runs background hooks shows only in the record.
+
+An entry you wrote or changed yourself is left as it is. To remove them, delete the entries that run `kube-noob hook before` and `kube-noob hook after` from the settings file. Do
+that before you go back to an older kube-noob: one that does not know these commands ends with exit code 2, which an agent
+takes as a block.
+
 ### What happens when the guardrail itself goes down?
 
 Kyverno, Gatekeeper, RHACS and most operators check changes through an admission webhook. When the program behind one is

@@ -1554,6 +1554,34 @@ def _verify_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return verify.exit_code(result, a.allow_undetermined)
 
 
+def _hook_proof(a: argparse.Namespace) -> int:
+    """`kube-noob hook before` and `hook after` (G617). Exit 0 whatever happens, and words only for a wrong prediction:
+    an error is shown with KUBE_NOOB_DEBUG set, since an agent would take it for an answer."""
+    said = ""
+    try:
+        from kube_noob import hook, hook_proof, proof
+
+        if os.environ.get(hook.OFF_ENV, "").strip().lower() != "off":
+            _global_defaults(a)
+            raw = sys.stdin.buffer.read(hook_proof.MAX_INPUT + 1)
+            s = _settings(a)
+            if not s.cluster.enabled:
+                raise ConfigError("it reads the cluster (read-only): pass --cluster-enabled")
+            book = proof.Book(s.data_dir)
+            if a.hook_cmd == "before":
+                hook_proof.before(raw, book, lambda context: _live_world(s, context))
+            else:
+                said = hook_proof.after(raw, book, lambda context: _live_world(s, context)[0])
+    except Exception as exc:  # noqa: BLE001 - it keeps a record and must not disturb the agent's command
+        if _debug():
+            with contextlib.suppress(Exception):
+                print(f"kube-noob hook {a.hook_cmd}: {_error_line(f'{type(exc).__name__}: {exc}')}", file=sys.stderr)
+    with contextlib.suppress(Exception):
+        sys.stdout.write(said)  # one JSON document of kube-noob's own making; every name in it went through one_line
+        sys.stdout.flush()
+    return 0
+
+
 def _hook_install(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import hook
 
@@ -1594,8 +1622,10 @@ def _hook_install_one(a: argparse.Namespace, agent: str, scope: str) -> dict[str
         fail_on=a.fail_on,
         executable=hook.current_executable(),
         agent=agent,
+        prove=a.prove,
     )
-    flags = options.args()
+    flags = options.args() + (" --prove" if a.prove else "")
+    proves = {"prove": True} if a.prove else {}
     exe = Path(options.executable)
     if a.write and agent == "codex" and not exe.is_absolute():
         # Codex runs the command when a hook cannot start, or when PATH finds another program of that name.
@@ -1607,12 +1637,13 @@ def _hook_install_one(a: argparse.Namespace, agent: str, scope: str) -> dict[str
             file=sys.stderr,
         )
     if a.write:
-        return {"agent": agent, "file": str(path), "changed": hook.write_settings(path, options)}
+        return {"agent": agent, "file": str(path), "changed": hook.write_settings(path, options), **proves}
     return {
         "agent": agent,
         "file": str(path),
-        "merge": hook.settings_snippet(options),
+        "merge": hook.whole_snippet(options),
         "write": f"kube-noob hook install --{agent} --{scope}{flags} --write",
+        **proves,
     }
 
 
@@ -1626,6 +1657,11 @@ def _hook_install_text(r: dict[str, Any]) -> None:
         _tprint(f"  {r['write']}")
         sys.stdout.flush()
         _emit(r["merge"], "json")  # a document: past the text boundary, so it pastes into settings as it is
+    if r.get("prove"):
+        _tprint(
+            "Each change plan models is also predicted and checked: this reads the cluster (read-only) and keeps a "
+            "record on this machine. See it with kube-noob prove --record."
+        )
     if codex:
         _tprint("Codex skips a new hook until you trust it: run /hooks in Codex. Until then nothing is checked.")
     elif "merge" in r:
@@ -2608,6 +2644,19 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="With --claude-code or --codex, for that agent; with neither, for every one of the two that has a "
         "settings folder in your home folder. Example: kube-noob hook install --write",
     )
+    hk_sub.add_parser(
+        "before",
+        help="Keep a prediction of the agent's command (PreToolUse JSON on stdin); never blocks",
+        description="Installed by `hook install --prove`. Reads the cluster (read-only), keeps what `plan` predicts "
+        "for the command and prints nothing. It always exits 0: the other hook decides whether a command runs.",
+    )
+    hk_sub.add_parser(
+        "after",
+        help="Hold that prediction to the cluster (PostToolUse JSON on stdin); speaks only when it was wrong",
+        description="Installed by `hook install --prove`, to run in the background. Watches the cluster until the "
+        "prediction is settled, for up to half an hour, and records the outcome. When the prediction was wrong it "
+        "tells the agent and you what the cluster shows. It always exits 0.",
+    )
     for p_ in (hc, hx, hi):
         p_.add_argument("--platform", choices=PLATFORMS, default="kubernetes")
         p_.add_argument("--version", dest="pversion", help="OpenShift (4.20) or Kubernetes (1.33) version")
@@ -2635,6 +2684,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_const",
         const="local",
         help="Claude Code only: .claude/settings.local.json, not committed",
+    )
+    hi.add_argument(
+        "--prove",
+        action="store_true",
+        help="also predict each change the agent makes and check the cluster afterwards (reads the cluster, read-only)",
     )
     hi.add_argument(
         "--write",
@@ -4478,7 +4532,13 @@ def _unexpected(exc: BaseException) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    a = parser.parse_args(argv)  # before the boundary: help and usage are kube-noob's own text, colour and all
+    given = sys.argv[1:] if argv is None else argv
+    try:
+        a = parser.parse_args(argv)  # before the boundary: help and usage are kube-noob's own text, colour and all
+    except SystemExit:
+        if any(given[i : i + 2] in (["hook", "before"], ["hook", "after"]) for i in range(len(given))):
+            return 0  # an agent takes argparse's 2 for "block this command", which these two never do
+        raise
     if a.cmd == "hook" and getattr(a, "hook_cmd", None) in {"claude-code", "codex"}:
         # Before the configuration is read and outside the error handling below: the hook answers in the agent's
         # protocol, where 2 blocks and every other non-zero code lets the command through. A configuration error
@@ -4492,6 +4552,8 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(Exception):  # stderr may be closed, which makes it None
                 sys.stderr.write("kube-noob hook failed; the command is blocked.\n")
             return 2
+    if a.cmd == "hook" and getattr(a, "hook_cmd", None) in {"before", "after"}:
+        return _hook_proof(a)
     if _is_server(a):
         try:
             return _main(a)
@@ -4521,10 +4583,14 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout, sys.stderr = out, err
 
 
-def _main(a: argparse.Namespace) -> int:
+def _global_defaults(a: argparse.Namespace) -> None:
     for key, value in GLOBAL_DEFAULTS.items():
         if not hasattr(a, key):
             setattr(a, key, value)
+
+
+def _main(a: argparse.Namespace) -> int:
+    _global_defaults(a)
     if (
         a.format == "sarif"
         and a.cmd != "audit"
