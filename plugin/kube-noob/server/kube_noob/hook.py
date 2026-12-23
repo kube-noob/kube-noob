@@ -125,11 +125,12 @@ _FAIL_ON = ("info", "low", "medium", "high", "critical", "never")
 
 
 def current_executable() -> str:
-    """The absolute path of the kube-noob being run, for the settings entry; "kube-noob" when it cannot be found."""
+    """The absolute path of the kube-noob being run, for the settings entry; "kube-noob" when it cannot be found.
+    `python -m kube_noob` is the one beside that Python, before any that PATH finds."""
     import shutil
 
     candidates = [sys.argv[0] if sys.argv and Path(sys.argv[0]).name.startswith("kube-noob") else None]
-    candidates.append(shutil.which("kube-noob"))
+    candidates += [str(Path(sys.executable).parent / "kube-noob"), shutil.which("kube-noob")]
     for c in candidates:
         if c and Path(c).is_file() and os.access(c, os.X_OK):
             path = str(Path(c).resolve())
@@ -211,15 +212,14 @@ def run(
         )
 
 
-#: The last line of `verify.hook_message` for a question, which only a person at a prompt can act on.
-_APPROVE = "\nApprove only if you have read the command and know what it changes."
+#: What `verify.hook_message` and `_powershell` say to a person at a prompt, which an agent must not read as leave.
+_FOR_A_PROMPT = re.compile(r", so it asks you before it runs|\s*Approve (?:it )?only if you [^\n.]*\.")
 
 
 def _refuse_to_guess(asked: str) -> tuple[int, str, str]:
     """An `ask` for an agent that cannot ask: Codex would run the command, so it is blocked with the same reasons."""
     reason = str(json.loads(asked)["hookSpecificOutput"]["permissionDecisionReason"])
-    for only_for_a_prompt in (", so it asks you before it runs", _APPROVE):
-        reason = "".join(reason.split(only_for_a_prompt))
+    reason = "".join(_FOR_A_PROMPT.split(reason))
     return _block(
         "This command is blocked, not judged unsafe: this agent's hooks cannot ask the user. Show the user the command "
         f"and the reasons below, and let them run it.\n{reason}"
@@ -347,9 +347,11 @@ def main(
     limit = BUDGET_SECONDS + 1.0 if budget is None else budget
     try:
         tolerant_streams()  # the deny's stderr and the ask's reason carry « »; an ASCII terminal still gets them
-        raw = (stdin or sys.stdin.buffer).read(MAX_INPUT + 1)
+        started = time.monotonic()
+        raw = _read_input(stdin or sys.stdin.buffer, limit)
         mode = isolate or ("fork" if hasattr(os, "fork") else "spawn")
-        got = _bounded(raw, dict(os.environ if env is None else env), options, limit, mode)
+        left = limit - (time.monotonic() - started)
+        got = None if raw is None else _bounded(raw, dict(os.environ if env is None else env), options, left, mode)
         if got is None:
             _write(sys.stderr, _timeout_message(limit) + "\n")
             return 2
@@ -363,6 +365,28 @@ def main(
     except BaseException:  # noqa: BLE001 - a crashed hook is not a pass
         _write(sys.stderr, "kube-noob hook failed while answering; the command is blocked.\n")
         return 2
+
+
+def _read_input(stream: Any, limit: float) -> bytes | None:
+    """The hook input, or None when the sender did not finish it in time: a read that never returned would outlast
+    the agent's own timeout, after which the command runs. The descriptor is read directly, in a thread, because a
+    buffered read holds a lock that the interpreter needs to exit."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return bytes(stream.read(MAX_INPUT + 1))
+    chunks: list[bytes] = []
+    done = threading.Event()
+
+    def pump() -> None:
+        size = 0
+        while size <= MAX_INPUT and (chunk := os.read(fd, 65536)):
+            chunks.append(chunk)
+            size += len(chunk)
+        done.set()
+
+    threading.Thread(target=pump, daemon=True).start()
+    return b"".join(chunks) if done.wait(limit) else None
 
 
 def _bounded(
@@ -480,7 +504,7 @@ def _write(stream: Any, text: str) -> bool:
         stream.write(text)
         stream.flush()
         return True
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):  # Python sets a stream that was closed at the start to None
         return False  # a closed stream: the exit code still answers
 
 
@@ -549,6 +573,8 @@ def merged(existing: dict[str, Any], options: Options | None = None) -> tuple[di
     """``existing`` with this hook added to PreToolUse, and whether anything changed. Every other key, event and
     hook is kept as it was; a second install adds nothing."""
     out = copy.deepcopy(existing)
+    if out.get("disableAllHooks"):
+        raise InstallError("the settings file turns every hook off (`disableAllHooks`); remove that first")
     hooks = out.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise InstallError("the settings file's `hooks` is not an object; fix it by hand first")
@@ -556,28 +582,40 @@ def merged(existing: dict[str, Any], options: Options | None = None) -> tuple[di
     if not isinstance(groups, list):
         raise InstallError("the settings file's `hooks.PreToolUse` is not a list; fix it by hand first")
     wanted = settings_snippet(options)["hooks"]["PreToolUse"][0]
-    want_cmd = wanted["hooks"][0]["command"]
     for g in groups:
         if isinstance(g, dict) and isinstance(g.get("hooks"), list):
             for h in g["hooks"]:
                 command = str(h.get("command", "")).strip() if isinstance(h, dict) else ""
                 if not _is_kube_noob_hook(command):
                     continue
-                if (
-                    command == want_cmd
-                    and _covers(g.get("matcher"), wanted["matcher"])
-                    and (h.get("onFailure"), h.get("async")) == (wanted["hooks"][0].get("onFailure"), None)
-                ):
+                differs = _differs({**h, "command": command}, wanted["hooks"][0])
+                if not _covers(g.get("matcher"), wanted["matcher"]):
+                    differs.append("matcher")
+                differs += sorted(str(k)[:20] for k in set(g) - {"matcher", "hooks"})
+                if not differs:
                     return out, False  # this exact hook is installed
                 # A kube-noob entry that would not do what this install promises: on another matcher (it never
-                # runs on Bash), with other flags (`--fail-on never` allows everything), without onFailure.
+                # runs on Bash), with other flags (`--fail-on never` allows everything), without onFailure, in the
+                # background, or cut off before it answers.
                 raise InstallError(
                     f"a different kube-noob hook is already there (matcher {str(g.get('matcher'))[:40]!r}, command "
-                    f"{command[:120]!r}, onFailure {str(h.get('onFailure'))[:20]!r}); edit or remove it, then run "
-                    "this again"
+                    f"{command[:120]!r}, onFailure {str(h.get('onFailure'))[:20]!r}; differs in "
+                    f"{', '.join(differs)}); edit or remove it, then run this again"
                 )
     groups.append(wanted)
     return out, True
+
+
+def _differs(h: dict[str, Any], wanted: dict[str, Any]) -> list[str]:
+    """The fields that keep an entry from doing what ``wanted`` does. A field this does not know may be a filter."""
+    timeout = h.get("timeout")
+    enough = timeout is None or (
+        isinstance(timeout, int | float) and not isinstance(timeout, bool) and timeout > BUDGET_SECONDS + 1
+    )
+    out = [k for k in ("type", "command", "onFailure") if h.get(k) != wanted.get(k)]
+    out += [] if enough else ["timeout"]
+    out += ["async"] if h.get("async") else []
+    return out + sorted(str(k)[:20] for k in set(h) - {*wanted, "timeout", "async", "statusMessage", "onFailure"})
 
 
 def _covers(matcher: Any, wanted: str = MATCHER) -> bool:
@@ -585,6 +623,8 @@ def _covers(matcher: Any, wanted: str = MATCHER) -> bool:
     every tool; letters and `|` are an exact list)."""
     if matcher in (None, "", "*"):
         return True
+    if wanted == "Bash":
+        return matcher in ("Bash", "^Bash$")  # Codex reads a matcher as one pattern, not as a list
     if not isinstance(matcher, str) or not re.fullmatch(r"[A-Za-z0-9_|, -]+", matcher):
         return False
     names = {m.strip() for m in re.split(r"[|,]", matcher)}

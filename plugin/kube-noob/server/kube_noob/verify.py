@@ -804,7 +804,9 @@ def _redact(cmd: shell.Command) -> str:
     out: list[str] = []
     words = cmd.words[:24]
     http_masks = _http_masks(cmd)
-    login = cmd.tool in {"oc", "kubectl"} and any(w.text in {"login", "registry"} for w in cmd.words[1:3])
+    login = any(w.text in {"login", "registry"} for w in cmd.words[1:4])  # oc, helm registry, docker, podman, argocd
+    patch = cmd.tool in KUBE_CLIS | {"k", "kubecolor"} and any(w.text == "patch" for w in cmd.words)
+    secret = patch and any(verify_scope.names_secret(w) for w in cmd.words)
     skip_next = False
     pending: str | None = None  # what to show instead of the next word
     for i, w in enumerate(words):
@@ -818,7 +820,17 @@ def _redact(cmd: shell.Command) -> str:
         if i in http_masks:
             out.append(show(http_masks[i], 120))
             continue
-        if name in _CREDENTIAL_FLAGS or (login and name == "-p"):
+        payload = value if eq else (words[i + 1].text if i + 1 < len(words) else "")
+        attached = plain.startswith("-p") and len(plain) > 2
+        if (
+            patch
+            and (name in {"-p", "--patch"} or attached)
+            and (secret or "stringData" in (plain if attached else payload))
+        ):
+            # A patch of a Secret is the credential itself, whatever its keys are called.
+            text = "-p..." if attached else name + ("=..." if eq else "")
+            skip_next = not eq and not attached and i + 1 < len(words)
+        elif name in _CREDENTIAL_FLAGS or (login and name == "-p"):
             if eq:
                 text = name + "=..."
             else:

@@ -111,7 +111,7 @@ def _read_get(words: list[shell.Word]) -> _Get:
     return out
 
 
-def _names_secret(word: shell.Word) -> bool:
+def names_secret(word: shell.Word) -> bool:
     kinds = word.text.split("/", 1)[0].lower().split(",")
     return any(k.strip().split(".", 1)[0] in _SECRET_KINDS for k in kinds)
 
@@ -156,7 +156,7 @@ def secret_read(
     from_files = any(f is None or not no_secret(f) for f in got.files)
     if got.raw is not None:
         return "prints Secret values (--raw reads the API path)" if http_secret_read(got.raw) else None
-    named = any(_names_secret(k) for k in got.kinds)
+    named = any(names_secret(k) for k in got.kinds)
     unread = next((k for k in got.kinds if k.dynamic and "/" not in k.text.split("$", 1)[0]), None)
     if sub == "describe":
         if named:

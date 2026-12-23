@@ -1570,7 +1570,7 @@ def _hook_install(a: argparse.Namespace, fmt: str) -> int:
     for agent in agents:
         try:
             results.append(_hook_install_one(a, agent, scope))
-        except hook.InstallError as exc:
+        except (hook.InstallError, OSError, UnicodeError) as exc:
             failed.append(f"{hook.AGENTS[agent]}: {exc}" if len(agents) > 1 else str(exc))
     for r in results:
         if a.format == "text":
@@ -1596,6 +1596,16 @@ def _hook_install_one(a: argparse.Namespace, agent: str, scope: str) -> dict[str
         agent=agent,
     )
     flags = options.args()
+    exe = Path(options.executable)
+    if a.write and agent == "codex" and not exe.is_absolute():
+        # Codex runs the command when a hook cannot start, or when PATH finds another program of that name.
+        raise hook.InstallError("the path of this kube-noob was not found; run the installed `kube-noob` command")
+    if exe.is_absolute() and Path.cwd().resolve() in exe.parents:
+        print(
+            f"note: {exe} is inside this project, so an agent working here can change it; install kube-noob outside "
+            "it (pipx install kube-noob) and run this again",
+            file=sys.stderr,
+        )
     if a.write:
         return {"agent": agent, "file": str(path), "changed": hook.write_settings(path, options)}
     return {
@@ -4369,7 +4379,7 @@ def main(argv: list[str] | None = None) -> int:
             options = hook.Options(platform=a.platform, version=a.pversion, fail_on=a.fail_on, agent=a.hook_cmd)
             return hook.main(options=options)
         except BaseException:  # noqa: BLE001 - any failure here is a blocked command, never exit 1 (a pass)
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(Exception):  # stderr may be closed, which makes it None
                 sys.stderr.write("kube-noob hook failed; the command is blocked.\n")
             return 2
     if _is_server(a):
