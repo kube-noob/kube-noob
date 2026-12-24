@@ -7,8 +7,9 @@ room as things are, and where the rest can go only if others make way.
 
 It uses the filters of the scheduler (kube_noob.room, G622) and its rule for whom it may evict: pods of a lower priority
 (pkg/scheduler/framework/preemption, v1.35.0). What it claims is that somebody is pushed out, and from among whom; which
-ones is the scheduler's choice. It is a claim only when more pods are asked for than the free room can hold however they
-are placed. Pods that fit nowhere stay Pending, which hurts nobody who runs, so that is said and is no deny.
+ones is the scheduler's choice. The new pods are placed one after another until no node takes the next, and where that
+number depends on the order nothing is claimed. Pods that fit nowhere stay Pending, which hurts nobody who runs, so that
+is said and is no deny.
 """
 
 from __future__ import annotations
@@ -115,18 +116,12 @@ def _one(m: _Model, a: quota.Ask, like: Obj, r: room.Room) -> None:
     if _sub(a.workload, "spec", "volumeClaimTemplates") or _claims(like):
         raise room.Unknown("where its volumes can be reached is not worked out")
     pods = _count(a.count, "new pod")
-    free = [n for n in r.nodes if r.refuses(n, like, yielding=False) is None]
-    has = r.holds(like, free, yielding=False)
-    most = r.fit(like, free, has)
+    most, makes = _Fill(r, like).upto(a.count)
     if a.count <= most:
         find = "find" if a.count > 1 else "finds"
         m.out.notes.append(f"{a.who}: the {pods} {find} room on the nodes as they are, taken on its own")
         return
     mine = room._priority(like)
-    never = _sub(like, "spec", "preemptionPolicy") == "Never"
-    open_ = [] if never else [n for n in r.nodes if r.refuses(n, like, yielding=True) is None]
-    could = r.holds(like, open_, yielding=True)
-    makes = [n for n in open_ if could[_name(n)] > has.get(_name(n), 0)]
     if not makes:
         why = f"{pods} and room for {most}" if most else f"no node takes {'them' if a.count > 1 else 'it'} now"
         m.out.notes.append(f"{a.who}: {why}, so some stay Pending until a node has room or one more is there")
@@ -140,6 +135,96 @@ def _one(m: _Model, a: quota.Ask, like: Obj, r: room.Room) -> None:
         f"pods of a lower priority to make more, from among those of {named}"
     )
     _again(m, lower, mine)
+
+
+class _Fill:
+    """Pods that are all alike, put on the nodes one after another as the scheduler may put them.
+
+    Where one goes changes where the next may go: a place that has one is closed by anti-affinity, and a place the
+    topology spread closes opens when the others have caught up. With one such rule the number that finds room is the
+    same in whatever order they go, so it is counted here. With two it depends on the order, and is not claimed.
+    """
+
+    def __init__(self, r: room.Room, like: Obj) -> None:
+        self.r, self.like = r, like
+        self.bare = {**like, "spec": {k: v for k, v in like["spec"].items() if k != "topologySpreadConstraints"}}
+        if any(room._term_matches(t, like, p) for t in room._pod_terms(like, "podAffinity") for p in r.evicted):
+            raise room.Unknown("its pod affinity follows the new pods themselves, wherever the first one goes")
+        away = {str(t.get("topologyKey")) for t in room._pod_terms(like, "podAntiAffinity")
+                if room._term_matches(t, like, like)}  # fmt: skip
+        self.spread = r._spreads(like, yielding=False)
+        rules = [c for c in _sub(like, "spec", "topologySpreadConstraints") or []
+                 if c.get("whenUnsatisfiable") == "DoNotSchedule"]  # fmt: skip
+        # An empty selector counts the pod that is placed and none that is there, so nothing moves with it.
+        self.step = [itself if c.get("labelSelector") or c.get("matchLabelKeys") else 0
+                     for c, (_, _, _, _, itself, _) in zip(rules, self.spread, strict=True)]  # fmt: skip
+        moving = [key for (key, *_), step in zip(self.spread, self.step, strict=True) if step]
+        if len(away) > 1 or len(moving) > 1 or (moving and any(map(self._shared, away))):
+            raise room.Unknown("two rules on how its pods are kept apart depend on where each one goes")
+        self.away = next(iter(away), "")
+        self.few = []  # with fewer places than minDomains the emptiest one counts as having none, however many go there
+        for c, (_, _, here, fewest, _, _) in zip(rules, self.spread, strict=True):
+            self.few.append(len(here) < (c.get("minDomains") or 1))
+            if fewest > min(here.values(), default=0):
+                raise room.Unknown("its topology spread counts other new pods as well")
+
+    def _shared(self, key: str) -> bool:
+        """Whether two nodes have one value of this label."""
+        have = [room._labels(n).get(key) for n in self.r.nodes]
+        return len(set(have)) < len(have)
+
+    def _closed(self, node: Obj) -> bool:
+        have = room._labels(node)
+        if self.away and (have.get(self.away) in self.taken):
+            return True
+        for (key, most, here, _, itself, _), few in zip(self.spread, self.few, strict=True):
+            fewest = 0 if few else min(here.values(), default=0)
+            if key not in have or here.get(have[key], 0) + itself - fewest > most:
+                return True
+        return False
+
+    def upto(self, count: int) -> tuple[int, list[Obj]]:
+        """How many of so many find room, and the nodes on which others would have to go for one more."""
+        r, name = self.r, impact._name
+        self.taken: set[Any] = set()
+        free = [n for n in r.nodes if r.refuses(n, self.bare, yielding=False) is None]
+        left = r.holds(self.bare, free, yielding=False)
+        if not self.spread and not self.away:
+            placed = min(count, sum(left.values()))
+        else:
+            placed = 0
+            while placed < count:
+                node = next((n for n in free if left[name(n)] and not self._closed(n)), None)
+                if node is None:
+                    break
+                have = room._labels(node)
+                left[name(node)] -= 1
+                placed += 1
+                if self.away in have:
+                    self.taken.add(have[self.away])
+                for (key, _, here, *_), step in zip(self.spread, self.step, strict=True):
+                    here[have[key]] = here.get(have[key], 0) + step
+        if placed == count or _sub(self.like, "spec", "preemptionPolicy") == "Never":
+            return placed, []
+        spared = [here for _, _, here, _, _, _ in r._spreads(self.like, yielding=True)]
+        if spared != [here for _, _, here, _, _, _ in r._spreads(self.like, yielding=False)]:
+            raise room.Unknown("its topology spread counts pods that it could push out")
+        had = r.holds(self.bare, r.nodes, yielding=False)
+        open_ = [n for n in r.nodes if not self._closed(n) and r.refuses(n, self.bare, yielding=True) is None]
+        could = r.holds(self.bare, open_, yielding=True)
+        taking = {name(n) for n in free}
+        more = [n for n in open_ if could[name(n)] > (had[name(n)] if name(n) in taking else 0)]
+        return placed, [n for n in more if self._alone(n)]
+
+    def _alone(self, node: Obj) -> bool:
+        """Whether pushing out the lower pods of this one node is enough. The scheduler evicts from no second node for a
+        pod, so one it must be kept apart from in the same zone stays where it is. And one it has to follow may be among
+        those that go."""
+        r, mine = self.r, room._priority(self.like)
+        if r._apart(node, self.bare, yielding=False) is None and not room._pod_terms(self.like, "podAffinity"):
+            return True
+        stay = [p for n in r.nodes for p in r.on[impact._name(n)] if n is not node or room._priority(p) >= mine]
+        return room.Room(r.nodes, stay, "", [self.bare], lambda pod: []).refuses(node, self.bare, False) is None
 
 
 def _claims(pod: Obj) -> bool:

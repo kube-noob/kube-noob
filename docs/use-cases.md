@@ -1833,11 +1833,18 @@ kube-noob posture applied --script > node-evidence.sh
 ```
 
 Read it: it is about a hundred lines of shell that read `/proc` and `/sys`, print, and write nothing. It leaves out command
-lines and environments, since those hold passwords. Then run it on a node as root. Where you have no shell there, a debug
-pod does (it stays behind until you delete it):
+lines and environments, since those hold passwords. Then run it on a node as root, with `sh node-evidence.sh > NODE.txt`.
+Where you have no shell there, a debug pod does. The first command prints the pod's name, which goes where `POD` is:
 
 ```bash
-kubectl debug node/NODE -i --quiet --profile=sysadmin --image=busybox:1.36 -- chroot /host sh < node-evidence.sh > NODE.txt
+kubectl debug node/NODE --profile=sysadmin --image=busybox:1.36 -- chroot /host sh -c "$(cat node-evidence.sh)"
+kubectl logs POD > NODE.txt
+kubectl delete pod POD
+```
+
+Take it from the pod's log. In our own checks what `kubectl debug -i` printed did not arrive whole. Then:
+
+```bash
 kubectl get pods -A -o yaml > pods.yaml
 kube-noob posture applied NODE.txt -f pods.yaml
 ```

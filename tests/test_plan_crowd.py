@@ -155,3 +155,82 @@ def test_what_is_not_read_is_said_and_claims_nothing() -> None:
 def test_the_lowest_of_two_defaults_counts() -> None:
     there = [*_grafana(), _class("other", 0, default=True)]
     assert not _apply(_work("a", "3", 1, ns="new"), *there)["pushes"]
+
+
+def _apart(name: str) -> Obj:
+    term = {"labelSelector": {"matchLabels": {"app": name}}, "topologyKey": "kubernetes.io/hostname"}
+    return {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [term]}}
+
+
+def _spread(name: str, key: str = "zone", **rest: Any) -> Obj:
+    rule = {"maxSkew": 1, "topologyKey": key, "whenUnsatisfiable": "DoNotSchedule"}
+    return {**rule, "labelSelector": {"matchLabels": {"app": name}}, **rest}
+
+
+def _zoned(name: str, zone: str, cpu: str = "4") -> Obj:
+    node = _node(name, cpu)
+    node["metadata"]["labels"]["zone"] = zone
+    return node
+
+
+def test_pods_that_must_be_apart_push_nobody_from_a_node_that_has_one() -> None:
+    """Room for one is on each node. A third has no node to go to, and evicting somebody would not give it one."""
+    low = _work("batch", "2", 2)
+    there = [_node("n1"), _node("n2"), _class("high", 1000), low, *_pods(low, "n1", "n2")]
+    new = _work("db", "1", 3, ns="new", priorityClassName="high", affinity=_apart("db"))
+    r = _apply(new, *there)
+    assert r["verdict"] == "allow" and not r["pushes"]
+    assert any("3 new pods and room for 2, so some stay Pending" in n for n in r["notes"])
+    r = _apply(new, *there[:-1], _node("n3", "0"))
+    assert not r["pushes"], "a node too small for one is no help"
+
+
+def test_a_place_the_spread_closes_now_opens_when_the_others_have_theirs() -> None:
+    web = _work("web", "1", 1, topologySpreadConstraints=[_spread("web")])
+    more = [_zoned("a", "a"), _zoned("b", "b", "2"), _class("other", 1), web, *_pods(web, "a", priority=5)]
+    low = _work("batch", "1", 1)
+    there = [*more, low, *_pods(low, "a")]
+    world = impact.FileWorld(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": [*SPACES, *there]}), complete=True
+    )
+
+    def scale(n: int) -> Obj:
+        return impact.plan(f"kubectl scale deploy/web --replicas={n}", lambda context: (world, context, "shop"))
+
+    assert any("the 3 new pods find room" in n for n in scale(4)["notes"]), "b, a, b, though a is closed at first"
+
+
+def test_only_what_leaves_the_same_node_makes_room() -> None:
+    """The scheduler evicts from one node for one pod. What keeps the new one away runs on another in the same zone."""
+    low = _work("batch", "2", 1, ns="new")
+    rule = _apart("batch")
+    rule["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["topologyKey"] = "zone"
+    new = _work("db", "3", 1, ns="new", priorityClassName="high", affinity=rule)
+    big = _work("cache", "2", 1, ns="new")
+    there = [_zoned("n1", "a", "2"), _zoned("n2", "a"), _class("high", 1000)]
+    r = _apply(new, *there, low, *_pods(low, "n1"), big, *_pods(big, "n2"))
+    assert not r["pushes"], "n1 is too small, and on n2 the pod of n1 is still in the way"
+    r = _apply(new, *there, low, *_pods(low, "n2"))
+    assert "from among those of new/batch" in r["pushes"][0]
+
+
+def test_the_pod_it_has_to_follow_does_not_make_way_for_it() -> None:
+    low = _work("app", "4", 1, ns="new")
+    near = {"podAffinity": _apart("app")["podAntiAffinity"]}
+    new = _work("sidekick", "1", 1, ns="new", priorityClassName="high", affinity=near)
+    r = _apply(new, _node("n1"), _class("high", 1000), low, *_pods(low, "n1"))
+    assert not r["pushes"] and any("Pending" in n for n in r["notes"])
+
+
+def test_two_rules_that_move_with_each_pod_are_not_counted() -> None:
+    both = [_spread("db"), _spread("db", "kubernetes.io/hostname")]
+    r = _apply(_work("db", "1", 3, ns="new", topologySpreadConstraints=both), _zoned("n1", "a"), _class("c", 1))
+    assert not r["pushes"] and any("depend on where each one goes" in n for n in r["notes"])
+
+
+def test_with_fewer_places_than_min_domains_the_spread_never_opens() -> None:
+    rule = _spread("db", "kubernetes.io/hostname", minDomains=4)
+    r = _apply(
+        _work("db", "1", 5, ns="new", topologySpreadConstraints=[rule]), _node("n1"), _node("n2"), _class("c", 1)
+    )
+    assert not r["pushes"] and any("5 new pods and room for 2" in n for n in r["notes"]), "one on each, and no more"
