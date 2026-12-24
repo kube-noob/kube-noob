@@ -1,4 +1,4 @@
-"""`kube-noob posture one-node` (G622): what somebody who takes one node gets, and by which rights."""
+"""`kube-noob posture one-node` (G623): what somebody who takes one node gets, and by which rights."""
 
 from __future__ import annotations
 

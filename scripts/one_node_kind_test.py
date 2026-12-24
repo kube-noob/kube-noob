@@ -1,4 +1,4 @@
-"""What `kube-noob posture one-node` says an account can do, tried with that account's own token (G622).
+"""What `kube-noob posture one-node` says an account can do, tried with that account's own token (G623).
 
 Usage (in CI, on a kind cluster with one control-plane node and two workers): python scripts/one_node_kind_test.py
 

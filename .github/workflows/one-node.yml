@@ -1,6 +1,6 @@
 name: one-node
 
-# What `posture one-node` says an account can do, tried with that account's own token (G622). Its own workflow, because
+# What `posture one-node` says an account can do, tried with that account's own token (G623). Its own workflow, because
 # it needs a cluster with worker nodes, which no job of ci has, and only a change to how RBAC is read can break it.
 on:
   push:
@@ -58,5 +58,5 @@ jobs:
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
       - run: python scripts/one_node_kind_test.py
-      - name: Who can switch the security tools off, tried with their tokens (G623)
+      - name: Who can switch the security tools off, tried with their tokens (G624)
         run: python scripts/off_switch_kind_test.py

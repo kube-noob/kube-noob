@@ -7551,7 +7551,7 @@ def _kubelet_files(values: list[str]) -> list[tuple[str, str]]:
 
 
 def _whole_cluster(owner: str) -> contextlib.AbstractContextManager[Any]:
-    """Room for a whole cluster's export: the parser's own cap is 1,000 objects, and a cluster has more pods (G622)."""
+    """Room for a whole cluster's export: the parser's own cap is 1,000 objects, and a cluster has more pods (G623)."""
     from kube_noob.containment import budget
 
     fewer = "export only the kinds this command reads, or fewer namespaces, and run it once for each"
@@ -7596,7 +7596,7 @@ def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
 
 
 def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
-    """`kube-noob posture one-node` (G622)."""
+    """`kube-noob posture one-node` (G623)."""
     from kube_noob import onenode
     from kube_noob.attack_paths import refuse_if_no_objects
     from kube_noob.yamlio import load_documents
@@ -7612,7 +7612,7 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
 
 
 def _posture_off_switch(a: argparse.Namespace, fmt: str) -> int:
-    """`kube-noob posture off-switch` (G623)."""
+    """`kube-noob posture off-switch` (G624)."""
     from kube_noob import offswitch
     from kube_noob.attack_paths import refuse_if_no_objects
     from kube_noob.yamlio import load_documents

@@ -1,4 +1,4 @@
-"""`kube-noob posture off-switch` (G623): who can switch the security tools off, and by which right."""
+"""`kube-noob posture off-switch` (G624): who can switch the security tools off, and by which right."""
 
 from __future__ import annotations
 

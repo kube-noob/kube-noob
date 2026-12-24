@@ -1,4 +1,4 @@
-"""What `kube-noob posture off-switch` says an account can switch off, tried with that account's own token (G623).
+"""What `kube-noob posture off-switch` says an account can switch off, tried with that account's own token (G624).
 
 Usage (in CI, on a kind cluster): python scripts/off_switch_kind_test.py
 

@@ -1,4 +1,4 @@
-"""``kube-noob posture off-switch``: who can switch your security tools off (G623).
+"""``kube-noob posture off-switch``: who can switch your security tools off (G624).
 
 Whoever gets into a cluster turns the cameras off first. That takes one request: delete the sensor's DaemonSet, empty
 the ConfigMap that holds its rules, delete the policy, delete the webhook the policies are asked through, or take the
