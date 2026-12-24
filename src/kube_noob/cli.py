@@ -1715,6 +1715,15 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
         else:
             _emit(out, fmt)
         return 0
+    if a.build_cmd == "contents":
+        from kube_noob.build import contents
+
+        try:
+            held = contents.report(Path(a.image_layout), a.image_platform, a.accept)
+        except oci.LayoutError as exc:
+            raise ConfigError(str(exc)) from exc
+        _tprint(contents.text(held)) if a.format == "text" else _emit(held, fmt)
+        return contents.exit_code(held)
     if a.build_cmd == "analytics":
         from kube_noob.build import analytics
 
@@ -2723,6 +2732,24 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     bda.add_argument("--image-platform", default=None, help="os/arch to read from a multi-arch layout (linux/amd64)")
     bda.add_argument("--manifests", help="the workload YAML that runs the image: its probes satisfy KN-B007")
     bda.add_argument("--fail-on", default="high", choices=["info", "low", "medium", "high", "critical", "never"])
+    bco = bd_sub.add_parser(
+        "contents",
+        help="What is in an image on disk, and whether a scanner that calls it clean had anything to read",
+        description="Reads the final filesystem of a built image: whether its package records are there, whether its "
+        "operating system still gets security updates, which setuid programs no package owns, and which programs "
+        "anybody in the container may rewrite. It names no CVE and runs nothing of the image. Get the layout with "
+        "skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 nothing found, 1 at "
+        "least one finding, 2 a usage error, 5 not determined. Example: kube-noob build contents --image-layout img/",
+    )
+    bco.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")
+    bco.add_argument("--image-platform", default=None, help="os/arch to read; without it every platform is read")
+    bco.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
     ban = bd_sub.add_parser(
         "analytics",
         help="Flaky tests, slow steps and their trend, failure classes over time, from a CI history folder",

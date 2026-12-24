@@ -1459,6 +1459,31 @@ kube-noob posture scan -f serving/     # per-component attack paths
 kube-noob --cluster-enabled posture scan --live -n model-serving
 ```
 
+### The scan is clean. Was there anything to scan?
+
+Removing the package database makes an image smaller and its scan empty, with every library still inside. A scanner looks
+up the packages an image says it has, and a clean report does not say that there were none:
+
+```bash
+mkdir img && docker save registry.example.com/web:1.4 | tar -x -C img
+kube-noob build contents --image-layout img/
+```
+
+`skopeo copy docker://IMAGE oci:img` works as well. It reads the image from disk, runs nothing of it, and finds:
+
+- **No package records**, or packages whose files are there and whose names were taken out of the records.
+- **An operating system that gets no more security updates.** The date is the image's own `SUPPORT_END`, else from a
+  table with a source for each family. Debian's LTS counts; support you pay for is told and does not.
+- **A setuid or setgid program no package owns**, for dpkg and apk images. An rpm database does not tell it here, so the
+  programs of rpm images are listed and not judged.
+- **A program, or a directory on PATH, that anybody in the container may rewrite.**
+
+It also tells what is ready for whoever gets in: a shell, an interpreter, a download tool. It exits 0 when nothing was
+found, 1 for a finding and 5 when something was not settled. An image that names no operating system and keeps no records,
+such as one built `FROM scratch`, is not settled: nothing in it says what it is made of. `--accept` takes the text the
+report prints under a finding. It names no CVE; run a scanner for those. CI compares what it reads with what containers of
+Debian, Alpine and UBI images say of themselves.
+
 ### Which vulnerabilities matter here? Scanner output, VEX and reachability
 
 `vuln report` reads what your scanner already wrote: Trivy or Grype JSON, a CycloneDX or SPDX SBOM, or an RHACS

@@ -383,6 +383,12 @@ jobs:
           for m in others[:10]:
               print('::warning title=image audit other finding::' + m[:300])
           " "$work/report.json"
+      - name: What is in a real image, and what is said when its package records are gone (G620)
+        run: |
+          images="public.ecr.aws/docker/library/debian:13-slim public.ecr.aws/docker/library/alpine:3.24"
+          images="$images registry.access.redhat.com/ubi9/ubi-minimal:latest"
+          bash scripts/ci_pull_base.sh $images
+          python scripts/image_contents_test.py $images
       - name: Chart guards (fail-closed NetworkPolicy, fsGroup only off-OpenShift, web flag wired to env)
         run: |
           set -euo pipefail
