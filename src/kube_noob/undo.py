@@ -20,6 +20,7 @@ change of one is said and not put back. Data is not kept either: a deleted volum
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as dt
 import json
 import re
@@ -60,7 +61,6 @@ _FIRST = ("ServiceAccount", "Role", "ClusterRole", "RoleBinding", "ClusterRoleBi
 _SERVER_SET = ("uid", "resourceVersion", "generation", "creationTimestamp", "managedFields", "selfLink", "finalizers",
                "ownerReferences", "deletionTimestamp", "deletionGracePeriodSeconds")  # fmt: skip
 #: Written by kubectl and by a controller, for themselves.
-_THEIR_NOTES = {change.LAST, "deployment.kubernetes.io/revision"}
 _JOB_LABELS = ("controller-uid", "job-name", "batch.kubernetes.io/controller-uid", "batch.kubernetes.io/job-name")
 _MISSING = object()
 
@@ -138,7 +138,7 @@ def _body(kind: str, o: Obj) -> Obj:
     """What of an object a command can change here."""
     out = {k: o[k] for k in ("spec", *_BODY.get(kind, ())) if o.get(k) is not None}
     meta = impact._meta(o)
-    notes = {k: v for k, v in (meta.get("annotations") or {}).items() if k not in _THEIR_NOTES}
+    notes = {k: v for k, v in (meta.get("annotations") or {}).items() if k not in change.THEIR_NOTES}
     out["metadata"] = {"labels": dict(meta.get("labels") or {}), "annotations": notes}
     # The API server writes the group of RBAC into a subject that names none.
     if isinstance(out.get("subjects"), list):
@@ -349,6 +349,7 @@ def _together(docs: Sequence[Obj]) -> list[_Whole]:
 
 def _joined(a: list[Obj], b: list[Obj]) -> list[Obj] | None:
     out = {json.dumps(p["at"]): p for p in a}
+    turn = 1 + max((p.get("turn", 0) for p in a), default=0)  # what went last comes back first
     for p in b:
         key = json.dumps(p["at"])
         if key in out:
@@ -365,7 +366,7 @@ def _joined(a: list[Obj], b: list[Obj]) -> list[Obj] | None:
         elif any(p["at"][: len(q["at"])] == q["at"] or q["at"][: len(p["at"])] == p["at"] for q in out.values()):
             return None
         else:
-            out[key] = p
+            out[key] = {**p, "turn": turn}
     return list(out.values())
 
 
@@ -473,7 +474,7 @@ def _shown(at: Sequence[Any]) -> str:
 
 def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Answer) -> None:
     body = _body(row["kind"], live)
-    ops: list[tuple[int, int, Obj]] = []
+    todo: list[tuple[int, int, int, Obj]] = []
     tests: list[Obj] = []
     put: list[str] = []
     theirs: list[str] = []
@@ -496,12 +497,8 @@ def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Ans
         if not (alone and at[0] == "spec") and not _equal(value, became, name):
             theirs.append(f"{_shown(at)} is neither what the change set nor what was there before{_by(live, at)}")
             continue
-        if was is _MISSING:
-            ops.append((1, -_index(pointer), {"op": "remove", "path": pointer}))
-        elif value is _MISSING:
-            ops.append((2, p.get("place", 0), {"op": "add", "path": _into(pointer, p, body, at), "value": was}))
-        else:
-            ops.append((0, 0, {"op": "replace", "path": pointer, "value": was}))
+        when = 1 if was is _MISSING else 2 if value is _MISSING else 0  # what is there, what goes, what comes back
+        todo.append((when, -p.get("turn", 0), p.get("place", 0), p))
         if at[0] == "metadata" and value is not _MISSING:  # the generation does not tell of these
             tests.append({"op": "test", "path": pointer, "value": value})
         put.append(_shown(at))
@@ -509,11 +506,14 @@ def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Ans
         more = " and more" if len(theirs) > 4 else ""
         out.conflicts.append(f"{who}: {'; '.join(theirs[:4])}{more}. Nothing of it is put back")
         return
-    if not ops:
+    if not todo:
         if same and same == len(row["paths"]):  # each one was looked at, and none held a credential
             out.already.append(f"{who} is as it was")
         return
-    ops.sort(key=lambda x: x[:2])
+    ops = _steps(body, [x[-1] for x in sorted(todo, key=lambda x: x[:-1])])
+    if ops is None:
+        out.missing.append(f"{who}: the changes to it cannot be written as one patch that is sure to fit")
+        return
     meta = impact._meta(live)
     if row["kind"] == "Node":  # its status is written all the time, and so is its resourceVersion
         guard = {"op": "test", "path": "/spec/unschedulable", "value": True}
@@ -526,9 +526,7 @@ def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Ans
         return
     out.back.append(f"{who}: {', '.join(put[:6])}{f' and {len(put) - 6} more' if len(put) > 6 else ''}")
     _managed(live, who, out)
-    out.commands.append(
-        {**_place(row), "how": "patch", "body": [guard, *tests, *_whole_maps([op for _, _, op in ops], live)]}
-    )
+    out.commands.append({**_place(row), "how": "patch", "body": [guard, *tests, *_whole_maps(ops, live)]})
 
 
 def _whole_maps(ops: list[Obj], live: Obj) -> list[Obj]:
@@ -544,18 +542,40 @@ def _whole_maps(ops: list[Obj], live: Obj) -> list[Obj]:
     return out
 
 
-def _index(pointer: str) -> int:
-    last = pointer.rpartition("/")[2]
-    return int(last) if last.isdigit() else 0
+def _steps(body: Obj, paths: Sequence[Obj]) -> list[Obj] | None:
+    """The operations that put these fields back, in this order, or None where they do not end as they should.
 
-
-def _into(pointer: str, p: Obj, body: Obj, at: Sequence[Any]) -> str:
-    """Where an item that is missing goes: its old place, or the end of a list that is shorter now."""
-    if "place" not in p:
-        return pointer
-    held = _at(body, at[:-1])
-    many = len(held[1]) if held is not None and isinstance(held[1], list) else 0
-    return f"{pointer.rpartition('/')[0]}/{min(p['place'], many)}"
+    A patch finds an item of a list by its number, and each operation is carried out on what the one before it left. So
+    every number is worked out on a copy that has had the operations before it: with the numbers of the start, a removed
+    container would send what follows to its neighbour.
+    """
+    after, ops = copy.deepcopy(body), []
+    for p in paths:
+        now = _at(after, p["at"])
+        above = _at(after, p["at"][:-1])
+        if now is None or above is None:
+            return None
+        (pointer, value), holder = now, above[1]
+        key: Any = p["at"][-1]
+        if isinstance(holder, list):  # an item, by its number now, or its old place in a list that may be shorter
+            key = min(p.get("place", 0), len(holder)) if value is _MISSING else int(pointer.rpartition("/")[2])
+            pointer = f"{above[0]}/{key}"
+        if "was" not in p:
+            ops.append({"op": "remove", "path": pointer})
+            del holder[key]
+        elif value is _MISSING:
+            ops.append({"op": "add", "path": pointer, "value": p["was"]})
+            holder.insert(key, copy.deepcopy(p["was"])) if isinstance(holder, list) else holder.update({key: p["was"]})
+        else:
+            ops.append({"op": "replace", "path": pointer, "value": p["was"]})
+            holder[key] = copy.deepcopy(p["was"])
+    for p in paths:
+        now = _at(after, p["at"])
+        if now is None or now[1] != p.get("was", _MISSING):
+            return None
+        if p["at"][-2:-1] == ["containers"] and not _at(after, p["at"][:-1])[1]:  # type: ignore[index]
+            return None  # somebody took the others away since, and the API server refuses a pod without one
+    return ops
 
 
 def _equal(a: Any, b: Any, name: str) -> bool:
