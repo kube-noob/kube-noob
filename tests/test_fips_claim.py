@@ -102,6 +102,8 @@ EXPECTED = {
     "hashlib.sha256",
     "hashlib.pbkdf2_hmac",
     "hmac.compare_digest",
+    "hmac.new",
+    "hmac.new(sha256)",
     "uuid.uuid4",
     "uuid.uuid5",
     "secrets.token_bytes",
@@ -131,7 +133,7 @@ def test_the_code_uses_exactly_the_primitives_the_document_names() -> None:
     assert not any(".md5" in f or ".sha1" in f or "(md5)" in f or "(sha1)" in f for f in found)
     row = _sc13_row()
     algorithms = crypto_posture()["algorithms"]
-    words = ("SHA-256", "PBKDF2-HMAC-SHA256", "HMAC", "AES-256-GCM", "`cryptography`", "TLS")
+    words = ("SHA-256", "PBKDF2-HMAC-SHA256", "HMAC", "HMAC-SHA256 ", "AES-256-GCM", "`cryptography`", "TLS")
     words += ("UUIDv5", "SHA-1", "`secrets`")
     for word in words:
         assert word in row, word

@@ -552,15 +552,17 @@ def _sealed(value: Any, shown: str) -> str:
     key = _KEEP_APPLIED.get()
     if key is None or shown == value:
         return shown
-    return f"{shown}~{hmac.new(key, str(value).encode(), 'sha256').hexdigest()[:24]}"
+    return f"{shown}~{hmac.new(key, str(value).encode(), digestmod='sha256').hexdigest()[:24]}"
 
 
 def _applied(text: Any) -> str:
     """What was applied last, masked like the object itself."""
     if _KEEP_APPLIED.get() is None or not isinstance(text, str):
         return "<redacted>"
+    from kube_noob.sanitize import loads_bounded
+
     try:
-        found = json.loads(text)
+        found = loads_bounded(text)
     except (ValueError, RecursionError):
         return "<redacted>"
     return json.dumps(_redact_obj(found)) if isinstance(found, dict) else "<redacted>"

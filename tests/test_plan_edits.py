@@ -638,3 +638,9 @@ def test_only_a_planned_apply_sees_what_was_applied_last_and_masked() -> None:
     assert "hunter2" not in kept and [e["name"] for e in json.loads(kept)["spec"]["env"]] == ["TOKEN", "A"]
     assert "hunter2" not in str(broken)
     assert _redact_obj(live)["metadata"]["annotations"][change.LAST] == "<redacted>"
+
+
+@pytest.mark.parametrize("held", [5, ["x"], "{cut", "[]", "7", '{"a":' * 5000 + "1" + "}" * 5000])
+def test_an_annotation_of_the_last_apply_that_cannot_be_read_is_said(held: object) -> None:
+    with pytest.raises(change.NotMerged, match="cannot be read from its annotation"):
+        change._last({"metadata": {"annotations": {change.LAST: held}}})
