@@ -1533,7 +1533,8 @@ shows how often `plan` was right on each cluster and every miss. A promise is wr
 look that settled nothing, so harm that was undone before anyone looked is there to see too. Each entry carries the
 digest of the one before it, and the last digest is kept beside the record, so taking a miss out shows; that does not stop
 someone from writing a new record or putting an older copy back. The record and the open promises stay in kube-noob's data directory, and nothing
-is sent anywhere.
+is sent anywhere. The command is kept as you typed it; a line that carries a credential, or a flag `plan` does not know,
+is not predicted at all.
 
 Three limits. Some of what `plan` warns of leaves no mark, such as a Service that was dark for a moment or a disruption
 budget that was broken; a "no" that rests only on those is checked and not scored. If someone else broke a Service of
