@@ -317,6 +317,8 @@ def test_libseccomp_drops_the_family_for_socketcall() -> None:
 def test_crio_drops_what_is_not_for_the_container_before_it_looks_for_a_filter() -> None:
     o = {"syscalls": [rule("mount", includes={"caps": ["CAP_SYS_ADMIN"]})]}
     assert "off" in found(run(o, "CRI-O")) and "refused" in found(run(o, "containerd"))
+    for nameless in ({"action": ALLOW}, {"names": [], "action": ALLOW}):
+        assert "off" in found(run({"syscalls": [nameless]}, "CRI-O"))
 
 
 def test_an_accepted_finding_is_not_that_of_another_file_with_the_same_name() -> None:
@@ -337,6 +339,10 @@ def test_a_file_too_large_for_a_profile_is_open(tmp_path: Path) -> None:
     with (tmp_path / "huge").open("wb") as f:
         f.truncate(seccomp.MOST_BYTES + 1)
     assert main(["posture", "seccomp", "-f", str(tmp_path)]) == 5
+    r = seccomp.report([("huge", ValueError("it was not read"))])
+    assert r["profiles"][0]["notDetermined"][0]["acceptAs"] == "" and "--accept" not in seccomp.text(r)
+    for given in ("", "huge:unread@", "huge:unread@59ca23ea1e6f"):
+        assert seccomp.exit_code(seccomp.report([("huge", ValueError("it was not read"))], [given])) == 5
 
 
 def test_two_that_fit_with_different_answers_are_open() -> None:

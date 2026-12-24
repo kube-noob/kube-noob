@@ -421,7 +421,8 @@ def _read(o: Obj, runtime: str, arch: str) -> _Profile | None:
     entries = _is(o.get("syscalls"), list, "syscalls") or []
     default = _is(o.get("defaultAction"), str, "defaultAction") or ""
     if docker:  # it drops what is not for this container first, and what is left may be nothing
-        entries = [e for e in entries if _applies(_is(e, dict, "syscalls") or {}, arch)]
+        rules = [_is(e, dict, "syscalls") or {} for e in entries]
+        entries = [e for e in rules if (e.get("name") or e.get("names")) and _applies(e, arch)]
     if not default and not entries:
         return None
     _action(default, "defaultAction")
@@ -606,6 +607,10 @@ def _names(o: Obj) -> set[str]:
 # -- the report --------------------------------------------------------------------------------------------------------
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
 def _some(names: Iterable[str], most: int = 8) -> str:
     held = list(names)
     return ", ".join(held[:most]) + (f" and {len(held) - most} more" if len(held) > most else "")
@@ -618,7 +623,7 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
     notes: list[str] = []
 
     def find(id_: str, severity: str, title: str, detail: str, fix: str, *what: str) -> None:
-        digest = hashlib.sha256("\0".join([title, detail, *what]).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        digest = _digest("\0".join([title, detail, *what]))
         key = f"{file}:{id_}@{digest}"
         findings.append(
             {"id": id_, "severity": severity, "title": title, "detail": detail, "fix": fix, "acceptAs": key}
@@ -643,7 +648,8 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
         if got.off:
             find(
                 "off", "high", f"on {r} it turns the filter off",
-                "It names neither a default action nor a call, and a container that names it runs without a filter.",
+                "It takes neither a default action nor a call from the file, and a container that names it runs without "
+                "a filter.",
                 "Give it a defaultAction of SCMP_ACT_ERRNO and the calls the program needs, or use RuntimeDefault.",
             )  # fmt: skip
         if got.refused:
@@ -786,16 +792,16 @@ def report(files: Sequence[tuple[str, str | Exception]], accepted: Iterable[str]
         else:
             facts, found, unsettled, notes = _one(name, o, runtimes)
         # What is open is accepted for this very file: nothing says which part of it was looked into.
-        whole = given if isinstance(given, str) else str(given)
-        digest = hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()[:12]
-        opened = [{"what": why, "acceptAs": f"{name}:{key}@{digest}"} for key, why in unsettled]
-        keys |= {visible(x["acceptAs"]) for x in (*found, *opened)}
+        # A file that was not read has nothing to be known by, and cannot be accepted.
+        digest = "" if isinstance(given, Exception) else _digest(given)
+        opened = [{"what": why, "acceptAs": f"{name}:{key}@{digest}" if digest else ""} for key, why in unsettled]
+        keys |= {visible(x["acceptAs"]) for x in (*found, *opened) if x["acceptAs"]}
         rows.append((facts, found, opened, notes))
     counted, left = 0, 0
     out = []
     for facts, found, opened, notes in rows:
         for x in (*found, *opened):
-            x["accepted"] = visible(x["acceptAs"]) in asked
+            x["accepted"] = visible(x["acceptAs"]) in asked & keys
         counted += sum(not f["accepted"] for f in found)
         left += sum(not u["accepted"] for u in opened)
         found.sort(key=lambda f: (f["accepted"], _ORDER.index(f["severity"])))
@@ -840,7 +846,7 @@ def text(r: Obj) -> str:
                 lines += [f"    fix: {f['fix']}", f"    meant to be so? --accept {shlex.quote(f['acceptAs'])}"]
         for u in p["notDetermined"]:
             lines.append(f"  not determined{', accepted and not counted' if u['accepted'] else ''}: {u['what']}")
-            if not u["accepted"]:
+            if u["acceptAs"] and not u["accepted"]:
                 lines.append(f"    looked into and fine? --accept {shlex.quote(u['acceptAs'])}")
         lines += [f"  worth knowing: {n}" for n in p["notes"]]
         if not p["findings"] and not p["notDetermined"]:

@@ -7790,7 +7790,9 @@ def _posture_seccomp(a: argparse.Namespace, fmt: str) -> int:
                     continue
             try:
                 if given != "-" and p.stat().st_size > seccomp.MOST_BYTES:
-                    files.append((name, ValueError(f"it is larger than {seccomp.MOST_BYTES >> 20} MiB: no profile is")))
+                    files.append(
+                        (name, ValueError(f"it is larger than {seccomp.MOST_BYTES >> 20} MiB and was not read"))
+                    )
                     continue
                 files.append((name, _read(given if given == "-" else str(p))))
             except (OSError, UnicodeDecodeError) as exc:

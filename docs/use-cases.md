@@ -1974,7 +1974,8 @@ HIGH on containerd it lets through 40 call(s) that it is written to refuse: unsh
   is no system call: `unsahre` refuses nothing.
 - In a directory every file is read, whatever its name, because a pod can name any of them.
 - `--accept` keeps a finding that is meant to be so, until the calls behind it change. It holds for the file by
-  the path you gave. What is not determined is accepted for the file as it is, and any change to it asks again.
+  the path you gave. What is not determined is accepted for the file as it is, and any change to it asks again. A file that was not read, such
+  as one over 8 MiB, cannot be accepted.
 
 It exits 0 when it finds nothing, 1 for a finding and 5 when the file does not settle it: no JSON, a field written
 twice, a rule that hands the decision to a program on the node, or conditions that meet in a way whose result was not
