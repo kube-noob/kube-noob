@@ -371,7 +371,7 @@ def test_objects_of_one_command_are_judged_with_each_other() -> None:
     assert _apply([*web, FULL], _file(_app(2, name="new")[0]))["verdict"] == "deny"
     job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "j"},
            "spec": {"template": {"spec": {"containers": [_box()]}}}}  # fmt: skip
-    assert _says(_apply([*web, FULL], job)["refuses"], "Job shop/j asks for 1 pods and runs 0")
+    assert _says(_apply([*web, FULL], job)["refuses"], "Job shop/j asks for 1 pod and runs 0")
     assert _apply([*web, FULL], _file(_app(2, "DaemonSet", "ds")[0]))["verdict"] == "not-determined"
 
 

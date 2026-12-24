@@ -120,6 +120,18 @@ class LiveWorld:
         self._cache[key] = found
         return found
 
+    def one(self, resource: str, kind: str, name: str) -> list[Obj] | None:
+        """One object of the cluster by its name, for an account that may not list them. It is kept as the others."""
+        from kube_noob.debug.cluster import read_object
+
+        key = (resource, name)
+        if key not in self._cache:
+            try:
+                self._cache[key] = [read_object(self.backend, resource, kind, name)]
+            except (KubeNoobError, ValueError):
+                self._cache[key] = None
+        return self._cache[key]
+
 
 class FileWorld:
     """Objects exported to files. A file cannot say that a kind it holds none of does not exist, nor that a namespace
@@ -611,7 +623,6 @@ class _Model:
         self.returning: list[Obj] = []  # pods that go, and that their controllers make again
         self.asks: list[quota.Ask] = []  # the new pods this needs, by the workload that makes them
         self._found: dict[tuple[str, str | None], list[Obj] | None] = {}
-        self._spaces: dict[str, Obj | None] = {}  # namespaces read one by one
         self._alters: dict[tuple[str, frozenset[tuple[str, str]]], str] = {}
         self._floor = 0  # the oldest version the API server can be of, once it is asked for
         self._sets: dict[str, dict[str, Obj]] = {}  # the ReplicaSets of a namespace by name
@@ -1356,17 +1367,10 @@ class _Model:
 
     def _space(self, ns: str) -> Obj | None:
         """A namespace, or None when it was not read. An account of one namespace may be let to read just that one."""
-        from kube_noob.debug.cluster import read_object
-
         found = self.items("namespaces")
-        if found is not None or not isinstance(self.w, LiveWorld):
-            return next((n for n in found or [] if _name(n) == ns), None)
-        if ns not in self._spaces:
-            try:
-                self._spaces[ns] = read_object(self.w.backend, "namespaces", "Namespace", ns)
-            except (KubeNoobError, ValueError):
-                self._spaces[ns] = None
-        return self._spaces[ns]
+        if found is None and isinstance(self.w, LiveWorld):
+            found = self.w.one("namespaces", "Namespace", ns)
+        return next((n for n in found or [] if _name(n) == ns), None)
 
     def _enforced(self, ns: str) -> podsecurity.Policy | None:
         """The Pod Security level of a namespace as it will be, or None when its labels were not read."""
@@ -1376,11 +1380,9 @@ class _Model:
         return None if space is None else podsecurity.policy(_strings(_meta(space).get("labels")))[0]
 
     def _labels_not_read(self, ns: str) -> None:
-        says = f"the labels of namespace {ns} were not read, so whether Pod Security lets new pods in is not known"
-        if self.items("namespaces") is None:
-            self.miss(says)
-        elif says not in self.out.notes:
-            self.out.notes.append(says)  # the files hold everything, on the user's word, and no such namespace
+        how = f" (the files need `kubectl get namespace {ns} -o yaml` as well)" if isinstance(self.w, FileWorld) else ""
+        self.miss(f"the labels of namespace {ns} were not read{how}, so whether Pod Security lets new pods in is not "
+                  "known")  # fmt: skip
 
     def _secured(self, asks: list[quota.Ask]) -> list[quota.Ask]:
         """The asks Pod Security lets through. What it does to the others is what a full quota does."""
@@ -1394,7 +1396,11 @@ class _Model:
             if p is None or p.level == "privileged":
                 out += [] if again else [a]
                 continue
-            state, why = self.lets_in(p, a.kind, a.workload, a.template, a.pods, a.before, a.leaves)
+            if a.kind == "Deployment" and a.how == "more" and (
+                "Deployment", ns, _name(a.workload)) not in self.edited:  # fmt: skip
+                state, why = self.made_again(p, a.kind, a.workload, a.pods, every=True)
+            else:
+                state, why = self.lets_in(p, a.kind, a.workload, a.template, a.pods, a.before, a.leaves)
             if state == "refused":
                 refusing = quota.Refusing(f"Pod Security {p} does not allow them: {why}")
                 try:
@@ -1430,6 +1436,27 @@ class _Model:
         pod, made_so = self._evidence(kind, owner, template if before is None else before, pods)
         said.append(podsecurity.next_pod(p, template, pod, before, made_so=made_so,
                                          altered=self._altered(ns, template), oldest=self._oldest()))  # fmt: skip
+        return next((x for s in ("refused", "unknown") for x in said if x[0] == s), said[-1])
+
+    def made_again(
+        self, p: podsecurity.Policy, kind: str, owner: Obj, pods: list[Obj], every: bool = False
+    ) -> tuple[str, str]:
+        """The same for a pod that is lost now. A Deployment has its ReplicaSets make them, each from its own template,
+        also while it is paused. ``every`` asks for one answer that holds for all of them."""
+        if kind != "Deployment" or not pods:
+            return self.lets_in(p, kind, owner, template_of(owner), pods)
+        sets = {_name(r): r for r in self.items("replicasets", _ns(owner)) or []}
+        by: dict[str, list[Obj]] = {}
+        for pod in pods:
+            by.setdefault(str((_controller(pod) or {}).get("name")), []).append(pod)
+        said = []
+        for name, held in sorted(by.items()):
+            made = sets.get(name) or {"metadata": {"namespace": _ns(owner), "name": name}}
+            said.append(self.lets_in(p, "ReplicaSet", made, template_of(made), held))
+        if every:
+            said.append(self.lets_in(p, kind, owner, template_of(owner), pods))
+            if len({state for state, _ in said}) > 1:
+                return "unknown", "its ReplicaSets make pods of different templates, and some of them are refused"
         return next((x for s in ("refused", "unknown") for x in said if x[0] == s), said[-1])
 
     def _evidence(self, kind: str, owner: Obj, template: Any, pods: list[Obj]) -> tuple[Obj | None, bool | None]:
@@ -1696,7 +1723,9 @@ class _Model:
             whose = f"{kind} {ns}/{_name(owner)}"
             lost = [(p, 1) for p in pods[:1]]
             level = self._enforced(ns)
-            if level is not None and self.lets_in(level, kind, owner, template, pods)[0] == "refused":
+            if level is not None and self.made_again(level, kind, owner, pods)[0] == "refused":
+                if ns in self.before_that:
+                    continue  # it comes with this command, which says so (kube_noob.edits)
                 self.out.notes.append(f"{whose}: Pod Security {level} refuses its next pod, before this change as well")
                 continue
             try:

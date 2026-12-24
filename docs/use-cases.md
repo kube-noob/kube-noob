@@ -2365,8 +2365,8 @@ It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`
 
 ```bash
 kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,quota,limits -n shop -o yaml > shop.yaml
-kubectl get pv,nodes -o yaml > volumes.yaml
-kube-noob plan -f shop.yaml -f volumes.yaml 'kubectl -n shop delete deploy web'
+kubectl get ns,pv,nodes -o yaml > cluster.yaml
+kube-noob plan -f shop.yaml -f cluster.yaml 'kubectl -n shop delete deploy web'
 ```
 
 | Exit code | Verdict | Meaning |
@@ -2535,10 +2535,11 @@ own, from v1.0 to v1.37, and agree with all 4,241 pods in its tests.
   be read. Where the answer goes by it, it is not determined, also for a version the namespace names: an older API server
   takes its own.
 - A webhook may change a pod on its way in, and OpenShift fills in what a pod does not say. A pod that runs and was made
-  from the same template shows what was done. Where none does, or it is older, the answer is not determined.
-- The labels of the namespace have to be read. An account of one namespace needs `get` on `namespaces` for it, which the
-  chart's own Role does not give; without it the answer is not determined. With `--complete` files that hold no such
-  namespace, a note says so.
+  from the same template shows what was filled in, and the next one is taken to get the same as long as the template still
+  leaves it out. Where something may change pods and none shows how, the answer is not determined.
+- The labels of the namespace have to be read, and without them the answer is not determined for any command that needs new
+  pods. An account of one namespace needs `get` on `namespaces` for it, which the chart's own Role does not give. Files need
+  the namespace too, also with `--complete`: `kubectl get namespace shop -o yaml`.
 - An exemption or another default in the API server's own configuration is not seen. `audit` and `warn` refuse nothing.
 
 #### Can a pull request be stopped before it breaks what runs?

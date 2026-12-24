@@ -200,22 +200,40 @@ def _next_pods(m: _Model) -> None:
     level, and those of each workload that gets another template. What needs new pods at once is asked there."""
     asked = {(a.kind, _ns(a.workload), _name(a.workload)) for a in m.asks}
     for ns in sorted({*m.before_that, *(k[1] for k in m.edited)}):
-        own = {k: v for k, v in m.edited.items() if k[1] == ns and k not in asked}
+        own = {k: v for k, v in m.edited.items() if k[1] == ns}
         new = m._enforced(ns)
-        if new is None and own:
+        if new is None and own.keys() - asked:
             m._labels_not_read(ns)
         if new is None or new.level == "privileged":
             continue
         old = m.before_that.get(ns, new)
+        found: dict[tuple[str, str, str], tuple[Obj | None, Obj, list[Obj]]] = {}
         if ns in m.before_that:
             for kind, owner, _, pods in [*m._makers(ns), *_jobs(m, ns)]:
-                key = (kind, ns, _name(owner))
-                if key not in asked:
-                    before, after = own.pop(key, (owner, owner))
-                    _next_pod(m, old, new, kind, before, after, pods)
-        for (kind, _, name), (before, after) in own.items():
-            if before is None or impact.template_of(before) != impact.template_of(after):
-                _next_pod(m, old, new, kind, before, after, m._running(ns, m._top).get((kind, name), []))
+                found[(kind, ns, _name(owner))] = (owner, owner, pods)
+        for key, (before, after) in own.items():
+            if key in found or before is None or impact.template_of(before) != impact.template_of(after):
+                found[key] = (before, after, m._running(ns, m._top).get((key[0], key[2]), []))
+        for key, (before, after, pods) in found.items():
+            kept = _kept(before, after, pods)
+            if before is not None and kept:
+                _next_pod(m, old, new, key[0], before, before, kept)
+            if key not in asked and (
+                before is None or not kept or impact.template_of(before) != impact.template_of(after)
+            ):
+                _next_pod(m, old, new, key[0], before, after, pods)
+
+
+def _kept(before: Obj | None, after: Obj, pods: list[Obj]) -> list[Obj]:
+    """The pods that are made again from the template before, whatever the new one says."""
+    if before is None:
+        return []
+    if impact.template_of(before) == impact.template_of(after) or _sub(after, "spec", "paused") is True:
+        return pods
+    from kube_noob import ordered
+
+    held = _sub(after, "spec", "updateStrategy", "rollingUpdate", "partition") or 0
+    return [p for p in pods if held and impact._ordinal(p) < ordered.first_ordinal(after) + held]
 
 
 def _jobs(m: _Model, ns: str) -> Iterable[tuple[str, Obj, Any, list[Obj]]]:
@@ -230,7 +248,14 @@ def _next_pod(
 ) -> None:  # fmt: skip
     whose = f"{kind} {_ns(after)}/{_name(after)}"
     had, has = impact.template_of(before or {}), impact.template_of(after)
-    state, why = m.lets_in(new, kind, after, has, pods, had if had != has else None)
+    same = before is not None and had == has
+    state, why = m.made_again(new, kind, after, pods) if same else m.lets_in(
+        new, kind, after, has, pods, had if before is not None else None)  # fmt: skip
+    waits = False
+    if state == "fine" and same and kind == "Deployment":
+        # Its own template may be newer than those of its ReplicaSets, when it is paused or half way.
+        state, why = m.lets_in(new, kind, after, has, pods)
+        waits = state != "fine"
     if state == "fine":
         return
     says, held = "a pod that is lost is not made again", _sub(after, "spec", "updateStrategy", "rollingUpdate")
@@ -238,11 +263,13 @@ def _next_pod(
         says = "its next run is refused"
     elif before is None:
         says = "it is new, and none of its pods is let in"
-    elif not pods or (had != has and (_sub(after, "spec", "paused") is True or (held or {}).get("partition"))):
+    elif not pods or waits or (not same and (_sub(after, "spec", "paused") is True or (held or {}).get("partition"))):
         says = "no pod of its template is let in"
     if state == "unknown":
         m.miss(f"whether Pod Security {new} lets the next pod of {whose} in is not known: {why}")
-    elif before is not None and m.lets_in(old, kind, before, had, pods)[0] == "refused":
+    elif before is not None and "refused" in {
+        m.made_again(old, kind, before, pods)[0], m.lets_in(old, kind, before, had, pods)[0] if waits else ""
+    }:  # fmt: skip
         m.out.notes.append(f"{whose}: {says}, before this change as well")
     elif before is None and kind == "DaemonSet":
         m.out.refuses.append(f"{whose}: {says}: Pod Security {new} does not allow it: {why}")

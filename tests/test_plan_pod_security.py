@@ -389,3 +389,64 @@ def test_names_are_cut() -> None:
 def test_a_quota_is_not_blamed_for_what_pod_security_refuses() -> None:
     r = _plan("kubectl create quota q --hard=pods=1", _world(_spec(), _level("restricted")))
     assert r["later"] == [] and "Pod Security restricted:latest refuses its next pod" in str(r["notes"])
+
+
+def _without(field: str) -> Obj:
+    return _spec(**{k: v for k, v in STRICT.items() if k != field})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("allowPrivilegeEscalation", True), ("runAsNonRoot", False), ("seccompProfile", {"type": "Unconfined"}),
+        ("capabilities", {"drop": ["ALL"], "add": ["NET_RAW"]}),
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("kind", ["Deployment", "StatefulSet"])
+def test_what_fills_a_field_does_not_mend_a_wrong_one(field: str, value: Any, kind: str) -> None:
+    here = _world(_without(field), _level("restricted"), kind, running=_spec(**STRICT))
+    r = _plan("kubectl apply -f x", here, _as_file(here[1], _spec(**{**STRICT, field: value})))
+    assert r["verdict"] in {"not-determined", "deny"}
+
+
+def test_pods_that_are_still_made_from_the_template_before() -> None:
+    partition = {"updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 2}}}
+    for kind, more in (("Deployment", {"paused": True}), ("StatefulSet", partition)):
+        here = _world(_spec(), kind=kind)
+        here[1]["spec"].update(more)
+        space = {**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}
+        r = _plan("kubectl apply -f x", here, space, _as_file(here[1], _spec(**STRICT), **more))
+        assert r["verdict"] == "deny" and "a pod that is lost is not made again" in r["later"][0], kind
+
+
+def test_a_template_that_waits_in_a_paused_deployment() -> None:
+    here = _world(_spec(**STRICT))
+    here[1] = json.loads(json.dumps(here[1]))
+    here[1]["spec"].update({"paused": True, "template": {**here[1]["spec"]["template"], "spec": WORSE}})
+    r = _plan(LABEL, here)
+    assert r["verdict"] == "deny" and "no pod of its template is let in" in r["later"][0]
+    # The pods there are come from the ReplicaSet, and so do those that take their place.
+    held = [{**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}, *here[1:]]
+    assert _plan("kubectl delete pod web-0", held)["verdict"] == "allow"
+    r = _plan("kubectl scale deploy/web --replicas=6", held)
+    assert r["verdict"] == "not-determined" and "different templates" in str(r["notDetermined"])
+
+
+def test_what_is_mended_without_a_reason_that_is_seen_is_not_relied_on() -> None:
+    here = _world(WORSE, _level("restricted"), running=_spec(**STRICT))
+    r = _plan("kubectl rollout restart deploy/web", here)
+    assert r["verdict"] == "not-determined" and "nothing that was seen explains it" in str(r["notDetermined"])
+
+
+def test_a_level_and_a_quota_in_one_command() -> None:
+    here = _world(_spec())
+    space = {**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}
+    quota = {"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "q", "namespace": "shop"},
+             "spec": {"hard": {"pods": "9"}}}  # fmt: skip
+    r = _plan("kubectl apply -f x", here, space, quota)
+    assert len(r["later"]) == 1 and "before this change" not in str(r)
+
+
+def test_complete_files_without_the_namespace_say_what_to_add() -> None:
+    r = _plan("kubectl rollout restart deploy/web", _world(_spec())[1:])
+    assert r["verdict"] == "not-determined" and "kubectl get namespace shop -o yaml" in str(r["notDetermined"])

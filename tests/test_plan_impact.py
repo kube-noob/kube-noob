@@ -501,7 +501,7 @@ def _daemons(rolling: Obj | None, ready: str = "TT") -> list[Obj]:
         "DaemonSet", "ing", api="apps/v1", spec={"updateStrategy": {"rollingUpdate": rolling}} if rolling else {"a": 1}
     )
     pods = [_pod(f"ing-{i}", ds, {"app": "ing"}, ready=r == "T", node=f"n{i}") for i, r in enumerate(ready)]
-    return [ds, *pods, _o("Service", "ing", spec={"selector": {"app": "ing"}})]
+    return [_o("Namespace", "shop", None), ds, *pods, _o("Service", "ing", spec={"selector": {"app": "ing"}})]
 
 
 @pytest.mark.parametrize(

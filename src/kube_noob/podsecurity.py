@@ -100,22 +100,51 @@ def _broken(level: str, minor: int, metadata: Obj, spec: Obj) -> dict[str, str]:
     return out
 
 
-Broken = frozenset[tuple[str, str]]
-#: What a webhook, or the SecurityContextConstraints of OpenShift, fills in where a pod says nothing.
-_FILLED = {"allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "seccompProfile_restricted"}
+@dataclass(frozen=True)
+class _Breach:
+    """One rule that a pod breaks. ``by`` is the container, or "" for the pod itself, ``of`` what it says there, and
+    ``silent`` that it breaks the rule by saying nothing, which a webhook or OpenShift may fill in."""
+
+    rule: str
+    by: str
+    of: str
+    silent: bool
+
+    @property
+    def where(self) -> tuple[str, str]:
+        return self.rule, self.by
+
+
 FILLS, ANYTHING = "fills", "anything"
 
 
-def _each(level: str, minor: int, metadata: Obj, spec: Obj) -> Broken:
-    """The rules a pod breaks, each with the container that does, or "" for the pod itself."""
+def _each(level: str, minor: int, metadata: Obj, spec: Obj) -> list[_Breach]:
+    """The rules a pod breaks, each with the container that does."""
     bare = {k: v for k, v in spec.items() if k not in _BOXES}
     own = _broken(level, minor, metadata, bare)
-    out = {(rule, "") for rule in own}
+    out = [_breach(rule, "", bare, {}) for rule in own]
     for field in _BOXES:
         for box in spec.get(field) or []:
-            out |= {(rule, str(box.get("name"))) for rule in _broken(level, minor, metadata, {**bare, field: [box]})
-                    if rule not in own}  # fmt: skip
-    return frozenset(out)
+            held = _broken(level, minor, metadata, {**bare, field: [box]})
+            out += [_breach(rule, str(box.get("name")), bare, box) for rule in held if rule not in own]
+    return out
+
+
+def _breach(rule: str, by: str, bare: Obj, box: Obj) -> _Breach:
+    pod, own = _context(bare), _context(box)
+    if rule == "allowPrivilegeEscalation":
+        of: Any = own.get(rule)
+        silent = of is None
+    elif rule in {"runAsNonRoot", "seccompProfile_restricted"}:
+        of = [c.get(rule.partition("_")[0]) for c in (own, pod)]
+        silent = of == [None, None]
+    elif rule == "capabilities_restricted":
+        of = own.get("capabilities") or {}
+        silent = not {*(of.get("add") or [])} - {"NET_BIND_SERVICE"}
+    else:
+        of = [pod, own, *(box.get(k) for k in _BOX), *(bare.get(k) for k in _SHAPE["spec"])]
+        silent = False
+    return _Breach(rule, by, repr(of), silent)
 
 
 def next_pod(
@@ -158,34 +187,36 @@ def next_pod(
 
 
 def _settled(
-    now: Broken | None, then: Broken | None, old: Broken | None, made_so: bool | None, altered: str
-) -> tuple[str, str]:
+    now: list[_Breach] | None, then: list[_Breach] | None, old: list[_Breach] | None, made_so: bool | None,
+    altered: str,
+) -> tuple[str, str]:  # fmt: skip
     """`next_pod` for one version, from what the template, the pod that runs and the template before break."""
-    unseen = "a mutating webhook may change them, and none runs to show it"
     if now is None:
         return ("refused", "") if then else ("fine", "")
-    fills = {rule for rule, _ in now} <= _FILLED
     if then is None:
         if altered == ANYTHING:
-            return "unknown", unseen
-        if now and altered and fills:
+            return "unknown", "a mutating webhook may change them, and none runs to show it"
+        if now and altered and not [x for x in now if not x.silent]:
             return "unknown", "OpenShift fills in what a pod does not say, and none runs to show it"
         return ("refused", "") if now else ("fine", "")
-    if now & then:
+    shown = {x.where for x in then}
+    if [x for x in now if x.where in shown]:
         return "refused", ""
     # From here on the pod that runs breaks nothing its new template does.
-    fresh = now - old if old is not None else frozenset() if made_so else now
-    more = then - (now if old is None else old)
-    if fresh and ((old is not None and not {rule for rule, _ in fresh} <= _FILLED) or (
+    had = {x.where: x.of for x in now if made_so} if old is None else {x.where: x.of for x in old}
+    fresh = [x for x in now if x.where not in had]
+    if fresh and ((old is not None and [x for x in fresh if not x.silent]) or (
             not altered and (old is not None or made_so is False))):  # fmt: skip
         return "refused", ""
-    if fresh:
+    if fresh or [x for x in now if had[x.where] != x.of]:
         return "unknown", "the pod that runs meets it and its template does not, and what makes the difference " \
                           "for the next one is not known"  # fmt: skip
-    if more and (made_so is not False or altered):
+    if shown - {x.where for x in (now if old is None else old)} and (made_so is not False or altered):
         return "unknown", "the pod that runs has more than its template, so something changes its pods on their way in"
     if now and not made_so:
         return "unknown", "the pod that runs may be older than its template, so what changes the next one is not known"
+    if altered != ANYTHING and [x for x in now if not x.silent]:
+        return "unknown", "the pod that runs meets it and its template does not, and nothing that was seen explains it"
     return "fine", ""
 
 
