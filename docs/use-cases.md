@@ -1763,6 +1763,36 @@ It does not follow what admission decides: whoever may create a pod can try to p
 Neither does it follow rights over an operator's own objects, such as an Argo CD Application. CI makes about 40 accounts
 with one set of rights each, on Kubernetes 1.33 and 1.37, and tries the attacks with their tokens.
 
+### Who can switch your security tools off?
+
+Whoever gets into a cluster turns the cameras off first, and it takes one request: delete the sensor's DaemonSet, empty
+the ConfigMap with its rules, delete a policy or the webhook it is asked through, or take the Pod Security label off a
+namespace. Export the tools beside the pods and permissions of the section above:
+
+```bash
+kubectl get namespaces,configmaps -A -o yaml > export/more.yaml
+kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations -o yaml > export/webhooks.yaml
+kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings -o yaml > export/policies.yaml
+kube-noob posture off-switch -f export/
+```
+
+Add the policies of the tools you run, as for `posture guards`, and Gatekeeper's `constrainttemplates`. It finds Falco,
+Tetragon, KubeArmor, NeuVector, the Red Hat ACS collector, Kyverno, Gatekeeper, ValidatingAdmissionPolicy and Pod
+Security. For each it asks who may delete or change what the tool stops with: what it runs as, the ConfigMaps and
+Secrets it reads, its policies and their definitions, the webhook it is asked through and the Service behind that, its
+namespace, and the Pod Security label of a namespace.
+
+It names every account, user and group that may, by which right and binding, and through which other accounts. An account
+whose token is in a running pod comes first, because whoever gets into that pod has it. Somebody bound to everything in
+the whole cluster as a user or a group is named and not counted, and so are the control plane and a tool's own accounts,
+for that tool alone. It exits 0 when nobody else can, 1 when somebody can, 4 when the files hold more than 20,000
+objects, and 5 when they do not settle it, such as an engine whose policies or webhook are not in them. A deployer that
+is meant to is kept with `--accept`.
+
+It reads rights, not what was done with them. A tool stops in more ways than these: an exception to a policy, a setting
+in its console, a NetworkPolicy that cuts it off, an operator that installs it. Those are not followed. CI makes the
+objects of the tools on a real cluster and tries each switch with the token of every ServiceAccount in it.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be

@@ -45,21 +45,25 @@ _SENSORS: dict[str, str] = {
     **dict.fromkeys(FALCO_IMAGES, FALCO),
     **dict.fromkeys(TETRAGON_IMAGES, TETRAGON),
     "kubearmor": KUBEARMOR,
+    "kubearmor-ubi": KUBEARMOR,
     "enforcer": NEUVECTOR,
     "neuvector-enforcer": NEUVECTOR,
     "mirrored-neuvector-enforcer": NEUVECTOR,
     "collector": RHACS,
+    "collector-slim": RHACS,
     "collector-rhel8": RHACS,
+    "rhacs-collector-slim-rhel8": RHACS,
     "rhacs-collector-rhel8": RHACS,
     "rhacs-collector-rhel9": RHACS,
 }
 #: Two of those names are words anybody may use, so the image must also come from the tool's own path.
 _NEEDS_PATH = {
     "enforcer": re.compile(r"neuvector"),
-    "collector": re.compile(r"stackrox|rhacs|advanced-cluster-security"),
+    **dict.fromkeys(("collector", "collector-slim"), re.compile(r"stackrox|rhacs|advanced-cluster-security")),
 }
-_KYVERNO_IMAGE = re.compile(r"(?:^|/)kyverno(?:[:@]|\Z)")
-_GATEKEEPER_IMAGE = re.compile(r"(?:^|/)gatekeeper(?:[:@]|\Z)")
+_KYVERNO_IMAGE = re.compile(r"(?:^|/)(?:kyverno-)?kyverno(?:[:@]|\Z)")
+#: gogatekeeper is a login proxy that has nothing to do with it.
+_GATEKEEPER_IMAGE = re.compile(r"(?:^|(?<!gogatekeeper)/)gatekeeper(?:-rhel\d{1,3})?(?:[:@]|\Z)")
 _TAG = re.compile(r":v?(\d{1,4})\.(\d{1,4})")
 #: Falco settings that change where alerts go or which rules run, as `-o` takes them.
 _FALCO_OPTION = re.compile(r"(stdout|file|syslog|program|http|grpc)_output|rules|priority|config_files|^-c|--config")

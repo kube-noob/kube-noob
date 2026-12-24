@@ -36,6 +36,8 @@ GROUP, USER = "Group", "User"
 #: Every node's own identity is in this group, so what is bound to it is on every node.
 NODES: Account = (GROUP, "system:nodes")
 _MASTERS = "system:masters"  # the API server refuses this group nothing, binding or not
+#: Whoever sends no credential
+_NOBODY = {(USER, "system:anonymous"), (GROUP, "system:unauthenticated")}
 _CONTROL_PLANE = {"node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"}
 #: OpenShift still serves roles and bindings under its older group.
 _RBAC = (RBAC_GROUP, "authorization.openshift.io")
@@ -137,7 +139,7 @@ class _Rights:
                 continue
             held = [v for v in verbs if v in r.verbs or "*" in r.verbs]
             if r.names and "/" not in resource:
-                held = [v for v in held if v != "create"]
+                held = [v for v in held if v not in ("create", "deletecollection")]
             if not held:
                 continue
             if not r.names:
@@ -215,6 +217,8 @@ class _Cluster:
         if a[0] not in (GROUP, USER):
             named = [("ServiceAccount", *a), (USER, "", f"system:serviceaccount:{a[0]}:{a[1]}")]
         own = tuple(sorted({i for x in named for i in self.by_subject.get(x, ())}))
+        if a in _NOBODY:
+            return own, _MASTERS  # no group is bound beside these: they are not system:authenticated
         if a[0] in (GROUP, USER):
             return own, USER
         return own, a[0] if (GROUP, "", f"system:serviceaccounts:{a[0]}") in self.by_subject else ""
@@ -223,6 +227,8 @@ class _Cluster:
         """Each binding, with the group it is reached through."""
         yield from ((i, "") for i in own)
         seen = set(own)
+        if ns == _MASTERS:
+            return
         accounts = [] if ns == USER else ["system:serviceaccounts", *([f"system:serviceaccounts:{ns}"] if ns else [])]
         for g in ("system:authenticated", *accounts):
             for i in self.by_subject.get((GROUP, "", g), ()):
@@ -644,6 +650,8 @@ class _Reading:
             self.notes.append("Every node is a control-plane node, so all of them are counted")
         self.held: dict[Account, _Held] = defaultdict(_Held)
         self.running: dict[str, set[str]] = defaultdict(set)
+        #: account -> the workloads whose pods hold its token, on any node
+        self.holders: dict[Account, set[str]] = defaultdict(set)
         self.pods: dict[tuple[str, str], str] = {}
         self.sites = ap._sites(self.inv)
         self.live = [
@@ -672,6 +680,8 @@ class _Reading:
             tokens = _tokens(s, self.inv, off)
             own = [m for m in tokens if m.audience in _OWN_AUDIENCES]
             other_audience += len(tokens) - len(own)
+            for m in own:
+                self.holders[ns, m.service_account].add(owner)
             if alive or not self.live:
                 self.running[ns] |= {m.service_account for m in own}
             if alive and own:
@@ -730,10 +740,19 @@ class _Reading:
         every = {ns: names | {"default"} for ns, names in out.items()}
         return every, {ns: left for ns, names in named.items() if (left := names - every.get(ns, set()))}
 
-    def missing(self, unreadable: list[str]) -> None:
+    def cluster(self) -> _Cluster:
+        workloads = {(k, ap._ns(o), ap._name(o)) for _, _, k, _ in _TEMPLATES for o in self.inv.of(k)}
+        accounts, dangling = self.accounts()
+        book, running = ap._role_book(self.inv), dict(self.running)
+        return _Cluster(self.inv, book, accounts, running, self.pods, workloads, dangling, self.minors)
+
+    def missing(self, cluster: _Cluster) -> None:
         """What the files should hold and do not, and what could not be read. Asked last: following the rights reads
         more."""
         inv, say = self.inv, self.unsettled
+        unreadable = [
+            f"{ap._ref(b)}: a subject of it cannot be read, so whom it binds is not known" for b in cluster.any
+        ]
         for kind in ("ClusterRoleBinding", "RoleBinding"):
             if not inv.of(kind):
                 say.append((f"no-{kind}", f"no {kind} is in the files, and every cluster has some: export them"))
@@ -767,10 +786,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
     from kube_noob.sanitize import visible
 
     read = _Reading(files)
-    names = {(k, ap._ns(o), ap._name(o)) for _, _, k, _ in _TEMPLATES for o in read.inv.of(k)}
-    book = ap._role_book(read.inv)
-    accounts, dangling = read.accounts()
-    cluster = _Cluster(read.inv, book, accounts, dict(read.running), read.pods, names, dangling, read.minors)
+    cluster = read.cluster()
     for kind, _ns, name in list(cluster.by_subject):  # a node's own identity, and the group they are all in
         if (kind, name) == NODES:
             read.held[NODES].everywhere = True
@@ -803,7 +819,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
             read.unsettled.append((f"{who}:{g.role_ref}", f"what {who} can become: {g.reason} ({g.binding})"))
     for q, whose in sorted(asks.items()):
         read.unsettled.append((q, f"{_some(sorted(whose))} {_QUESTIONS[q]}"))
-    read.missing([f"{ap._ref(b)}: a subject of it cannot be read, so whom it binds is not known" for b in cluster.any])
+    read.missing(cluster)
     findings.sort(key=lambda f: (f["gives"] != "the cluster", not f["everyNode"], -len(f["nodes"]), f["account"]))
     return _answer(findings, read.unsettled, read.notes, read.workers, set(accepted), visible)
 
