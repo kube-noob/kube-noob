@@ -1673,6 +1673,42 @@ An entry you wrote or changed yourself is left as it is. To remove them, delete 
 that before you go back to an older kube-noob: one that does not know these commands ends with exit code 2, which an agent
 takes as a block.
 
+### Did my agent change something that no command of it explains?
+
+A hook sees the commands an agent runs. It does not see another terminal with the same credential, a process the agent
+left running, or an agent on a machine without the hook. The API server's audit log sees every request, and does not know
+which came from a command somebody could review. `hook unseen` joins the two:
+
+```bash
+kube-noob hook unseen --audit-log audit.log --account system:serviceaccount:agents:coder
+```
+
+`hook install --prove` writes down when each command ran and which objects it names. A change in the log belongs to a
+command only when that command names the object, asks that of it, once, with its own client, and is known to have ended.
+Listed are the changes made while no command ran, those made while only a script ran, and what was tried and refused.
+What fits a command only in part is counted and makes the answer not determined.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every change of the account is of a command that names it |
+| 1 | Some are of no command, or happened inside a script |
+| 5 | Not determined: the log and the record do not settle it, and the output says why |
+
+What to know before you rely on it:
+
+- The audit log names a credential, and not who used it. Give the agent an account of its own. Without `--account` the
+  one account whose requests fit the commands is taken, and it is an error when none or more than one does.
+- It needs an audit log with every write, at the `Metadata` level or above. What the policy leaves out is not found.
+- `kubectl label`, `helm upgrade` and other commands that `plan` does not model are written down by tool and verb only. A
+  change that fits one by its tool and time is not determined.
+- It finds what went past the hooks. It does not stop an agent that sets out to deceive it: the record is a plain file on
+  the agent's machine, and a client can name itself as it likes. A change made while a command that names the same object
+  ran, and itself asked for nothing, is taken for that command's.
+- Written down are object names, the tool, the verb, times, whether the command failed, the uid of the cluster's
+  kube-system, and digests that tell one call from another. The command line itself is not. The file is
+  `promises/commands.jsonl` in kube-noob's data folder, for its owner to read. Nothing is sent anywhere, and
+  `hook unseen` does not contact the cluster.
+
 ### What happens when the guardrail itself goes down?
 
 Kyverno, Gatekeeper, RHACS and most operators check changes through an admission webhook. When the program behind one is

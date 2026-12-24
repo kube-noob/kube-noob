@@ -477,13 +477,13 @@ def test_a_credential_that_changes_is_seen_and_not_shown() -> None:
     assert _masked(web, same)[0]["verdict"] == "allow"
     for change_it in (
         lambda t: t["spec"]["containers"][0]["env"][0].update(value="hunter2"),
-        lambda t: t["metadata"]["annotations"].update({"checksum/secret": "bbb"}),
+        lambda t: t["metadata"]["annotations"].update({"checksum/secret": "other-word"}),
     ):
         file = _file(web[0], revisionHistoryLimit=5)
         change_it(file["spec"]["template"])
         r, model = _masked(web, file)
         assert _says(r["interrupts"], "Service shop/web"), "it recreates its pods"
-        assert not any(x in f"{r} {model.effects if model else ''}" for x in ("hunter", "bbb"))
+        assert not any(x in f"{r} {model.effects if model else ''}" for x in ("hunter", "other-word"))
     assert cluster._KEEP_APPLIED.get() is None
 
 

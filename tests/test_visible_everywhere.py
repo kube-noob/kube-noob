@@ -754,6 +754,7 @@ NOT_DRIVEN: dict[str, str] = {
         ["admission serve", "serve", "mcp", "watch"], "a long-running server or loop; its output is the same streams"
     ),
     **dict.fromkeys(["debug", "bundle"], "needs a live cluster; the live text is covered in test_absent_vs_unread*"),
+    "hook unseen": "needs the record of the hooks; hostile names in an audit log are driven in tests/test_unseen.py",
     "hook codex": "the same function as `hook claude-code`, driven in tests/test_verify_hook.py",
     "hook claude-code": (
         "answers in Claude Code's hook protocol from JSON on stdin, before the boundary is in place: an `ask` as JSON "

@@ -574,6 +574,7 @@ class _Model:
         self.crowded = False  # some of the evicted pods stay Pending, and which is not known
         self.held: set[Key] = set()  # claims a pod still mounts, which are removed only when it stops
         self.refused = False  # admission would refuse the pods this needs
+        self.named: list[tuple[str, Obj]] = []  # the objects the command names or selects
         self.returning: list[Obj] = []  # pods that go, and that their controllers make again
         self.asks: list[quota.Ask] = []  # the new pods this needs, by the workload that makes them
         self._found: dict[tuple[str, str | None], list[Obj] | None] = {}
@@ -670,6 +671,11 @@ class _Model:
     # verbs
 
     def find(self, plural: str, kind: str, name: str) -> list[Obj]:
+        found = self._find(plural, kind, name)
+        self.named += [(plural, o) for o in found]
+        return found
+
+    def _find(self, plural: str, kind: str, name: str) -> list[Obj]:
         """The objects a target names, or [] with the reason recorded."""
         ns = None if kind == "Namespace" else self.ns
         found = self.need(plural, ns, f"whether {kind.lower()} {name or 'objects'} exists is not known")

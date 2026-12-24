@@ -28,7 +28,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from kube_noob import impact, proof, sanitize
+from kube_noob import impact, proof, sanitize, unseen
 from kube_noob.receipt import digest_of, write_text
 
 Obj = dict[str, Any]
@@ -78,9 +78,14 @@ def before(
     doc, command = call
     # An earlier call with this command was blocked, or it would have been taken: it must not stand in for this one.
     _forget(book, _mark(doc, command)["line"])
+    since = dt.datetime.now(dt.UTC).isoformat()
     cwd = doc.get("cwd")
     files = files_of(Path(cwd)) if files_of and isinstance(cwd, str) and Path(cwd).is_dir() else None
-    result, model = impact.study(command, open_world, files)
+    model = None
+    try:
+        result, model = impact.study(command, open_world, files)
+    finally:
+        _began(book, doc, command, since, model)
     if model is None:
         return None
     made = proof.promise(result, model, by=proof.HOOK)
@@ -99,6 +104,7 @@ def after(
         return ""
     doc, command = call
     failed = doc["hook_event_name"] == "PostToolUseFailure"
+    _ended(book, doc, command, failed)
     ident = _claim(book, _mark(doc, command))
     if ident is None:
         kind = "" if failed else _kind_of_change(command, doc.get("cwd"))
@@ -135,6 +141,92 @@ def after(
         "hookSpecificOutput": {"hookEventName": doc["hook_event_name"], "additionalContext": said},
     }
     return json.dumps(told) + "\n"
+
+
+# -- when a command ran, for `hook unseen` (G627) ------------------------------------------------------------------
+
+
+#: Programs that start no other and change no cluster. A line of nothing else is not written down. git, awk, sed, sort,
+#: rg and less can all be told to run something.
+_HARMLESS = frozenset({
+    "basename", "cat", "cd", "cut", "date", "diff", "dirname", "du", "echo", "egrep", "false", "fgrep", "file", "grep",
+    "head", "jq", "ls", "mkdir", "printf", "pwd", "sleep", "stat", "tail", "tee", "test", "touch", "tr", "tree", "true",
+    "uniq", "wc", "which", "yq",
+})  # fmt: skip
+#: What each verb `plan` reads asks of the API server for the objects it names: the subresource and the request.
+_ASKS = {
+    "scale": [["", "patch"], ["", "update"], ["scale", "patch"], ["scale", "update"]], "restart": [["", "patch"]],
+    "patch": [["", "patch"]], "set_image": [["", "patch"]], "delete": [["", "delete"]], "create": [["", "create"]],
+    "apply": [["", "create"], ["", "patch"]],
+}  # fmt: skip
+_WIDE = frozenset({
+    "namespaces", "nodes", "clusterroles", "clusterrolebindings", "customresourcedefinitions", "persistentvolumes",
+    "storageclasses", "priorityclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations",
+    "ingressclasses", "runtimeclasses",
+})  # fmt: skip
+
+
+def _began(book: proof.Book, doc: Obj, command: str, since: str, model: impact._Model | None) -> None:
+    kind = _runs(command, doc.get("cwd"))
+    if kind is None:
+        return
+    said: Obj = {"what": unseen.BEGAN, "at": since, "kind": kind, **_mark(doc, command), "names": [], "cluster": ""}
+    if model is not None:
+        said["names"] = _objects(model)
+        with contextlib.suppress(Exception):  # who the cluster is, when it can be read
+            said["cluster"] = proof.cluster_id(model.w) or ""
+    with contextlib.suppress(OSError):  # a full disk must not cost the prediction too
+        unseen.write_down(book.dir, said)
+
+
+def _ended(book: proof.Book, doc: Obj, command: str, failed: bool) -> None:
+    now = dt.datetime.now(dt.UTC).isoformat()
+    if _runs(command, doc.get("cwd")) is not None:
+        with contextlib.suppress(OSError):
+            unseen.write_down(book.dir, {"what": unseen.ENDED, "at": now, **_mark(doc, command), "failed": failed})
+
+
+def _runs(command: str, cwd: Any) -> str | None:
+    """The tool and verb of a line that changes a cluster, "" for one that might and does not say, None for one that
+    does not. Nothing else of the line is written down: it may hold a password."""
+    from kube_noob import verify
+    from kube_noob.debug import shell
+
+    here = Path(cwd) if isinstance(cwd, str) and Path(cwd).is_dir() else Path("/")
+    if kind := _kind_of_change(command, str(here)):
+        return kind
+    line = shell.parse(command)
+    found = verify.plan(command, cwd=here, deadline=time.monotonic() + 10)
+    if line.opaque or found.undetermined or any(c["class"] not in {"read-only", "local"} for c in found.commands):
+        return ""
+    return None if {c.tool for c in line.commands} <= _HARMLESS | shell.KUBE_TOOLS else ""
+
+
+def _objects(model: impact._Model) -> list[Obj]:
+    """The objects a command changes, each with what is asked of it. Names only, and only what can be one."""
+    verb, args = model.args.verb, model.args
+    groups = {plural: group for plural, _, group in impact._KINDS.values()}
+    asks = _ASKS.get(verb, [])
+    out: list[tuple[str, str, str, str, list[list[str]]]] = []
+    if verb == "apply":
+        for o in model.documents:
+            group = str(o.get("apiVersion") or "").rpartition("/")[0]
+            ns = str(impact._meta(o).get("namespace") or model.ns)
+            out.append((group, unseen.plural(str(o.get("kind"))), ns, impact._name(o), asks))
+    elif verb == "drain":
+        node = args.positional[0].rpartition("/")[2] if args.positional else ""
+        out = [("", "nodes", "", node, [["", "patch"]])]
+        gone = [["", "delete"], ["eviction", "create"]]
+        out += [("", "pods", impact._ns(p), impact._name(p), gone) for p in model.evicted]
+    elif verb == "create":
+        out = [("", "resourcequotas", model.ns, args.positional[-1], asks)]
+    else:
+        out = [(groups[p], p, impact._ns(o), impact._name(o), asks) for p, o in model.named]
+    return [
+        {"group": g, "resource": r, "namespace": "" if r in _WIDE else ns, "name": n, "asks": wants}
+        for g, r, ns, n, wants in out
+        if all(unseen.PLAIN.match(x) for x in (r, n, ns, g) if x)
+    ]
 
 
 #: The words a change without a promise is written down in. Nothing of the line itself is: it may hold a password.
