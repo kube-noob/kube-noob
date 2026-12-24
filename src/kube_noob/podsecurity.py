@@ -200,8 +200,12 @@ def _settled(
             return "unknown", "OpenShift fills in what a pod does not say, and none runs to show it"
         return ("refused", "") if now else ("fine", "")
     shown = {x.where for x in then}
-    if [x for x in now if x.where in shown]:
-        return "refused", ""
+    wrong = {x.where for x in then if not x.silent}
+    if both := [x for x in now if x.where in shown]:
+        if made_so or not altered or [x for x in both if not (x.silent and x.where in wrong)]:
+            return "refused", ""
+        # The pod is of another template, which said something wrong where this one leaves it to be filled in.
+        return "unknown", "the pod that runs may be older than its template, so what changes the next one is not known"
     # From here on the pod that runs breaks nothing its new template does.
     had = {x.where: x.of for x in now if made_so} if old is None else {x.where: x.of for x in old}
     fresh = [x for x in now if x.where not in had]

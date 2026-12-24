@@ -489,3 +489,14 @@ def test_a_level_and_a_workload_that_runs_no_pod(kind: str) -> None:
     here = [o for o in _world(_spec(), kind=kind) if o["kind"] in {"Namespace", kind}]
     here[1]["spec"]["replicas"] = 0
     assert "no pod of its template is let in" in str(_plan(LABEL, here)["later"])
+
+
+def test_a_pod_whose_own_template_was_wrong_does_not_show_what_openshift_fills_in() -> None:
+    strict = podsecurity.Policy("restricted")
+    now, then = (
+        {"spec": _without("allowPrivilegeEscalation")},
+        {"spec": _spec(**{**STRICT, "allowPrivilegeEscalation": True})},
+    )
+    for made_so, altered, state in ((False, "fills", "unknown"), (None, "fills", "unknown"), (False, "", "refused"),
+                                    (True, "fills", "refused")):  # fmt: skip
+        assert podsecurity.next_pod(strict, now, then, made_so=made_so, altered=altered)[0] == state
