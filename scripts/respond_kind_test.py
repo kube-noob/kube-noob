@@ -112,11 +112,11 @@ def quarantine(ns: str) -> list[str]:
     if any("enforces a NetworkPolicy" in x for x in report["notDetermined"]):
         problems.append("the cluster's network plugin is not known to it")
     lines = scripts["cut"].splitlines()
-    run("\n".join(x for x in lines if " patch networkpolicy " not in x))  # the usual advice, and no more
+    run("\n".join(x for x in lines if " patch networkpolicy/" not in x))  # the usual advice, and no more
     time.sleep(8)
     if cut_off(first):
         problems.append("the case is not what it says: a policy that denies everything was enough")
-    run("\n".join(x for x in lines if " patch networkpolicy " in x))
+    run("\n".join(x for x in lines if " patch networkpolicy/" in x))
     if not until(lambda: cut_off(first)):
         problems.append("the pod still connects after the whole script")
     if not connects(ns, client, well[1]):

@@ -7204,6 +7204,7 @@ def _respond_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         if len(docs) != 1 or not isinstance(docs[0], dict) or docs[0].get("kind") != "Pod":
             raise ConfigError(f"--pod-file takes the one Pod that `keep` saved: {a.pod_file}")
         saved = docs[0]
+    context: str | None = None
     with _whole_cluster("respond"):
         world: impact.World
         if a.file:
@@ -7212,8 +7213,8 @@ def _respond_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             except impact.PlanError as exc:
                 raise ConfigError(str(exc)) from exc
         else:
-            world = _live_world(s, a.context)[0]
-        result = respond.respond(world, a.namespace, a.pod.removeprefix("pod/"), log, since, refused, saved)
+            world, context, _ = _live_world(s, a.context)
+        result = respond.respond(world, a.namespace, a.pod.removeprefix("pod/"), log, since, refused, saved, context)
     if a.script:
         sys.stdout.write(respond.script(result, a.script))
         print(respond.text(result), file=sys.stderr)
