@@ -1,4 +1,4 @@
-"""``kube-noob posture one-node``: what somebody who takes one node gets (G622).
+"""``kube-noob posture one-node``: what somebody who takes one node gets (G623).
 
 Whoever escapes a container onto its node reads the token of every pod there. So the cost of one escape is not the pod
 it started in: it is every ServiceAccount with a pod on that node. A DaemonSet has a pod on all of them, and when its

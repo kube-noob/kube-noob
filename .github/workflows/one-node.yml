@@ -1,6 +1,6 @@
 name: one-node
 
-# What `posture one-node` says an account can do, tried with that account's own token (G622). Its own workflow, because
+# What `posture one-node` says an account can do, tried with that account's own token (G623). Its own workflow, because
 # it needs a cluster with worker nodes, which no job of ci has, and only a change to how RBAC is read can break it.
 on:
   push:
