@@ -130,7 +130,7 @@ Off until `cluster.enabled` is true. The backends are `KubectlBackend` (runs `ku
 - Flags it can pass: `--all-namespaces`, `--container`, `--context`, `--field-selector`, `--minify`, `--namespace`, `--output`, `--previous`, `--request-timeout`, `--selector`, `--show-managed-fields`, `--tail`
 - API paths it builds: `/api/v1`, `/api/v1/namespaces/`, `/api/v1/namespaces/{namespace}/pods/{pod}/log`, `/apis/`, `/apis/{rdef.group_version}`, `/apis/{self.group_version}`, `/version`
 - Names, namespaces, selectors and containers taken from a caller must match strict patterns (`_NAME`, `_SELECTOR`, `_FIELD_SELECTOR`, `_CONTAINER` in `debug/cluster.py`), none of which admits `/`, `?`, `#` or a newline, so a name cannot add a path segment such as `/exec` or `/proxy`.
-- `resolve_resource` refuses `secrets` by name and any resource outside the allowlist below (53 resources, 64 short names); subresources such as `pods/exec` are not in it.
+- `resolve_resource` refuses `secrets` by name and any resource outside the allowlist below (54 resources, 64 short names); subresources such as `pods/exec` are not in it.
 - Output is redacted before it leaves the backend: 15 credential patterns for logs and text (markers `***JWT***`, `***PRIVATE KEY (cut)***`, `***PRIVATE KEY***`, `***api-key***`, `***aws-key-id***`, `***github-token***`, `***slack-token***`, `***vault-token***` and `***` for values), ConfigMap `data` and `binaryData` replaced by byte counts, sensitive `env` values, `last-applied-configuration` and sensitive annotations masked, `managedFields` dropped.
 
 Resources the backend can read (all `get` and `list`; `pods/log` through `logs`):
@@ -160,6 +160,7 @@ Resources the backend can read (all `get` and `list`; `pods/log` through `logs`)
 | rbac.authorization.k8s.io/v1 | `rolebindings`, `roles` | namespaced |
 | rbac.authorization.k8s.io/v1 | `clusterrolebindings`, `clusterroles` | cluster |
 | route.openshift.io/v1 | `routes` | namespaced |
+| scheduling.k8s.io/v1 | `priorityclasses` | cluster |
 | security.openshift.io/v1 | `securitycontextconstraints` | cluster |
 | serving.kserve.io/v1beta1 | `inferenceservices` | namespaced |
 | storage.k8s.io/v1 | `storageclasses` | cluster |
