@@ -179,11 +179,10 @@ class _Cluster:
     dangling: dict[str, set[str]]
     #: The minor versions of the kubelets in the files
     minors: set[int]
-    #: The bindings of an account, each with how it is bound -> its ways to the cluster, its ways to others, its gaps.
-    #: Accounts bound alike share one, or a group bound in every namespace would cost each account all of them.
-    ways: dict[tuple[tuple[int, str], ...], tuple[list[Way], list[Way], list[ap.Gap]]] = field(default_factory=dict)
+    #: How an account is bound (`_key`) -> its ways to the cluster, its ways to others, its gaps. Accounts bound alike
+    #: share one, or a group bound in every namespace would cost each account all of them.
+    ways: dict[tuple[tuple[int, ...], str], tuple[list[Way], list[Way], list[ap.Gap]]] = field(default_factory=dict)
     bound: dict[tuple[int, str], tuple[list[_Rule], list[ap.Gap]]] = field(default_factory=dict)
-    known: dict[Account, tuple[tuple[int, str], ...]] = field(default_factory=dict)
     behind: dict[tuple[str, bool, frozenset[str]], list[ap.Gap] | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -212,19 +211,26 @@ class _Cluster:
         older = {m < minor for m in self.minors}
         return older.pop() if len(older) == 1 else None
 
-    def _bindings(self, a: Account) -> tuple[tuple[int, str], ...]:
-        if a not in self.known:
-            groups = ["system:authenticated"]
-            named = [(a[0], "", a[1])]
-            if a[0] not in (GROUP, USER):
-                named = [("ServiceAccount", *a), (USER, "", f"system:serviceaccount:{a[0]}:{a[1]}")]
-                groups += ["system:serviceaccounts", f"system:serviceaccounts:{a[0]}"]
-            how: dict[int, str] = {i: "" for x in named for i in self.by_subject.get(x, ())}
-            for g in groups:
-                for i in self.by_subject.get((GROUP, "", g), ()):
-                    how.setdefault(i, f" (group {g})")
-            self.known[a] = tuple(sorted(how.items()))
-        return self.known[a]
+    def _key(self, a: Account) -> tuple[tuple[int, ...], str]:
+        """The bindings that name the account itself, and the namespace whose group is bound beside them, if one is."""
+        named = [(a[0], "", a[1])]
+        if a[0] not in (GROUP, USER):
+            named = [("ServiceAccount", *a), (USER, "", f"system:serviceaccount:{a[0]}:{a[1]}")]
+        own = tuple(sorted({i for x in named for i in self.by_subject.get(x, ())}))
+        if a[0] in (GROUP, USER):
+            return own, USER
+        return own, a[0] if (GROUP, "", f"system:serviceaccounts:{a[0]}") in self.by_subject else ""
+
+    def _bindings(self, own: tuple[int, ...], ns: str) -> Iterator[tuple[int, str]]:
+        """Each binding, with the group it is reached through."""
+        yield from ((i, "") for i in own)
+        seen = set(own)
+        accounts = [] if ns == USER else ["system:serviceaccounts", *([f"system:serviceaccounts:{ns}"] if ns else [])]
+        for g in ("system:authenticated", *accounts):
+            for i in self.by_subject.get((GROUP, "", g), ()):
+                if i not in seen:
+                    seen.add(i)
+                    yield i, f" (group {g})"
 
     def _of_binding(self, i: int, how: str) -> tuple[list[_Rule], list[ap.Gap]]:
         if (i, how) not in self.bound:
@@ -258,10 +264,10 @@ class _Cluster:
         """The ways of an account to the cluster, its ways to other accounts, and the roles of it that are not known."""
         if a == (GROUP, _MASTERS):
             return [Way("may do anything in the cluster", f"the API server refuses {_MASTERS} nothing")], [], []
-        key = self._bindings(a)
+        key = self._key(a)
         if key not in self.ways:
             limits.check_time("following the rights of an account")
-            parts = [self._of_binding(*x) for x in key]
+            parts = [self._of_binding(*x) for x in self._bindings(*key)]
             r = _Rights((x for rules, _ in parts for x in rules), (g for _, gaps in parts for g in gaps))
             whole = sorted(self.cluster_ways(r), key=lambda w: w.secrets)
             done = bool(whole) and not whole[0].secrets
