@@ -411,6 +411,8 @@ Where it is applied (found in the code):
 - `kube_noob/tickets.py` `_ticket_shards` calls `sanitize.loads_bounded`
 - `kube_noob/tool_runner.py` `call` calls `sanitize.result`
 - `kube_noob/toolkit.py` `Toolkit.verify_receipt` calls `sanitize.loads_bounded`
+- `kube_noob/undo.py` `Shelf.last` calls `sanitize.loads_bounded`
+- `kube_noob/undo.py` `Shelf.load` calls `sanitize.loads_bounded`
 - `kube_noob/unseen.py` `_rows` calls `sanitize.visible`
 - `kube_noob/unseen.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/unseen.py` `read` calls `sanitize.loads_bounded`

@@ -2677,8 +2677,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="For a change that `plan --keep-undo` kept before it ran, or that an agent made while the hooks of "
         "`hook install --prove` were there. Compares what the change did with what is there now and says what can be "
         "put back, what somebody has changed since and is left alone, and what no command brings back. --script prints "
-        "the kubectl commands; each carries the state it was made for, so the API server refuses it when somebody comes in "
-        "between. kube-noob runs none of them. Values that look like a credential are not kept. Exit codes: 0 all of "
+        "the kubectl commands; each carries the state it was made for, so the API server refuses it when somebody comes "
+        "in between. kube-noob runs none of them. Values that look like a credential are not kept. Exit codes: 0 all of "
         "it can be put back or is already, 1 only part of it, 2 a usage error, 4 a kept change that cannot be used, 5 "
         "not determined. Example: kube-noob --cluster-enabled undo --script > undo.sh",
     )
