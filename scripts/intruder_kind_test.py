@@ -7,6 +7,9 @@ kube-noob says is worked out from the audit log the API server wrote of it. Then
 the same tokens are tried again: `respond --after` must see the one that still works, and the API server must refuse it
 once the account is made again.
 
+Before that, guards are taken down and put back, and `posture lowered` must know which one is not, and what got in
+meanwhile (G647).
+
 Usage: python scripts/intruder_kind_test.py --image kindest/node:...   (needs kind, kubectl and Docker), or
        python scripts/intruder_kind_test.py --audit-log FILE   (the current cluster, which writes its log to FILE)
 """
@@ -32,6 +35,16 @@ import unseen_kind_test as audited
 Obj = dict[str, Any]
 NS, DECOY = "shop", "deployer"
 MAY = "secrets,configmaps,serviceaccounts/token,cronjobs.batch"
+#: The content of a change is in the log only where the policy asks for it, as those of the managed clouds do.
+AUDIT = """apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: Request
+  verbs: [create, update, patch, delete]
+  resources: [{group: admissionregistration.k8s.io}, {group: "", resources: [namespaces]}]
+- level: Metadata
+"""
+ENFORCE = "pod-security.kubernetes.io/enforce"
 
 
 def noob(*args: str) -> tuple[int, str, str]:
@@ -179,6 +192,68 @@ def story(home: Path, log: Log) -> list[str]:
     return problems
 
 
+def lowered(log: Log) -> list[str]:
+    """Guards that are taken down and put back, and one that is not."""
+    problems: list[str] = []
+    ns, gate = "guarded", "kn-gate"
+
+    def must(right: bool, what: str) -> None:
+        print(f"{'ok  ' if right else 'FAIL'} {what}", flush=True)
+        if not right:
+            problems.append(what)
+
+    def ask(*more: str) -> Obj:
+        return dict(json.loads(noob("--format", "json", "posture", "lowered", "--audit-log", log.now(), *more)[1]))
+
+    api = "admissionregistration.k8s.io/v1"
+    rules = [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"]}]
+    policy = {"apiVersion": api, "kind": "ValidatingAdmissionPolicy", "metadata": {"name": gate},
+              "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": rules},
+                       "validations": [{"expression": "object.metadata.name != 'never'"}]}}  # fmt: skip
+    chosen = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": ns}}}
+    binding = {"apiVersion": api, "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": gate},
+               "spec": {"policyName": gate, "validationActions": ["Deny"], "matchResources": chosen}}  # fmt: skip
+    space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": {ENFORCE: "restricted"}}}
+    box = {"name": "c", "image": steps.IMAGE, "securityContext": {"privileged": True}}
+    pod = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "in", "namespace": ns},
+        "spec": {"containers": [box]},
+    }
+    kind.kubectl("create", "-f", "-", stdin=json.dumps(space))
+    kind.apply([policy, binding])
+    steps.until(lambda: any(o["metadata"]["name"] == "default" for o in kind.items("serviceaccounts", ns)))
+    mine = [g for g in ask()["guards"] if ns in g["guard"] or gate in g["guard"]]
+    must(not mine, "guards that were made and never touched are not in the answer")
+
+    made = subprocess.run([kind.KUBECTL, "create", "-f", "-"], input=json.dumps(pod), text=True, capture_output=True,
+                          timeout=60, check=False)  # fmt: skip
+    must(made.returncode != 0, "the case is what it says: the guard refuses a privileged pod")
+    kind.kubectl("label", "namespace", ns, f"{ENFORCE}-")
+    time.sleep(1)
+    kind.kubectl("create", "-f", "-", stdin=json.dumps(pod))
+    time.sleep(1)
+    kind.kubectl("label", "namespace", ns, f"{ENFORCE}=restricted")
+    which = f"validatingadmissionpolicybinding/{gate}"
+    kind.kubectl("patch", which, "--type=merge", "-p", '{"spec":{"validationActions":["Audit"]}}')
+    kind.kubectl("delete", "validatingadmissionpolicy", gate)
+    said = ask()
+    now = {g["guard"].split()[0].partition(".")[0]: g for g in said["guards"] if g["guard"].endswith((ns, gate))}
+    must(said["verdict"] == "lowered" and now["validatingadmissionpolicies"]["state"] == "down",
+         "the policy that was deleted is down")  # fmt: skip
+    must(now["validatingadmissionpolicybindings"]["state"] == "weak", "the binding that only reports is weak")
+    must(now["namespaces"]["state"] == "back" and [x["what"] for x in now["namespaces"]["letIn"]] == [f"pods {ns}/in"],
+         "the label is back, and the pod that got in meanwhile is named")  # fmt: skip
+    must(all(g["by"]["who"] and g["by"]["from"] for g in now.values()), "it says who it was, and from where")
+    kind.kubectl("patch", which, "--type=merge", "-p", '{"spec":{"validationActions":["Deny"]}}')
+    kind.kubectl("create", "-f", "-", stdin=json.dumps(policy))
+    said = ask()
+    states = {g["state"] for g in said["guards"] if g["guard"].endswith((ns, gate))}
+    must(states == {"back"}, "put back, every one of them is back")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     which = parser.add_mutually_exclusive_group(required=True)
@@ -189,15 +264,17 @@ def main() -> int:
     try:
         if a.image:
             os.environ["KUBECONFIG"] = str(home / "admin")
+            audited.POLICY = AUDIT
             audited.cluster(home, a.image)
-        problems = story(home, Log(home, a.audit_log))
+        log = Log(home, a.audit_log)
+        problems = [*lowered(log), *story(home, log)]
     except (OSError, RuntimeError, subprocess.SubprocessError, LookupError, ValueError) as exc:
         problems = [f"it did not run to the end: {exc}"]
     finally:
         if a.image:
             audited.run(audited.KIND, "delete", "cluster", "--name", audited.CLUSTER, check=False)
         else:
-            kind.kubectl("delete", "namespace", NS, "--wait=false", check=False)
+            kind.kubectl("delete", "namespace", NS, "guarded", "--wait=false", check=False)
     for p in problems:
         print(f"::error title=intruder::{p}")
     print(f"::notice title=intruder::{'as it says' if not problems else f'{len(problems)} not as it says'}")

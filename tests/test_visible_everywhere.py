@@ -715,7 +715,11 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
           "objectRef": {"resource": "secrets", "namespace": "shop", "name": "deployer-token"},
           "stageTimestamp": "2026-12-24T10:00:00Z", "requestReceivedTimestamp": "2026-12-24T10:00:00Z"}  # fmt: skip
     touched.write_text(json.dumps(by) + "\n", encoding="utf-8")
+    down = tmp_path / "down.log"
+    what = {"resource": "clusterpolicies", "apiGroup": "kyverno.io", "name": HOSTILE}
+    down.write_text(json.dumps({**by, "verb": "delete", "objectRef": what}) + "\n", encoding="utf-8")
     return {
+        "AW": str(down),
         "AL": str(touched),
         "NE": str(evidence),
         "AP": str(asked),
@@ -739,6 +743,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
 
 #: Commands driven with hostile input. Every value is an argv tail; M, EV, DEN, OUT and T are filled in.
 DRIVEN: dict[str, list[list[str]]] = {
+    "posture lowered": [["--audit-log", "AW"], ["--format", "json", "--audit-log", "AW"]],
     "decoy check": [["shop/deployer", "--audit-log", "AL"], ["--format", "json", "shop/deployer", "--audit-log", "AL"]],
     "audit": [["-f", "M"], ["-f", "M", "--compact"], ["--format", "yaml", "-f", "M"], ["--format", "sarif", "-f", "M"]],
     "validate": [["-f", "M"]],

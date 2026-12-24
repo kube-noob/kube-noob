@@ -1,11 +1,12 @@
 name: intruder
 
 # An intruder in a real cluster, held to its audit log: a decoy is found, a token outlives its pod, and `respond` closes
-# the doors one after another (G645, G646). Its own workflow, because the job needs a cluster that writes that log.
+# the doors one after another (G645, G646). Guards are taken down and put back as well (G647). Its own workflow, because the job needs a cluster that writes that log.
 on:
   push:
     paths:
       - "src/kube_noob/decoy.py"
+      - "src/kube_noob/lowered.py"
       - "src/kube_noob/respond.py"
       - "src/kube_noob/containment/runtime.py"
       - "scripts/intruder_kind_test.py"

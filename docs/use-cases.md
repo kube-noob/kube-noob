@@ -1967,6 +1967,25 @@ read, and is said not to be. It exits 0 when quiet, 1 when touched and 5 when it
 An intruder who lists all Secrets at once is not counted, because controllers do the same all day. The accounts that did
 are listed. Using the token gives them away.
 
+### Did anybody take a guard down, and what got in meanwhile?
+
+Somebody deletes a webhook to get a deployment through and means to put it back. An intruder does the same. Both are
+requests, so the audit log has them:
+
+```bash
+kube-noob posture lowered --audit-log audit.log -f export/
+```
+
+It covers admission webhooks and policies, Kyverno, Gatekeeper, NetworkPolicies, Tetragon's policies, OpenShift's
+SecurityContextConstraints and the Pod Security label of namespaces. For each one that was deleted, set to report only or
+set to let everything through, it says who did it, from which address, and whether it is back. For a guard at the door it
+lists the workloads that were created while it was down. Putting it back does not look at those again, so check them.
+
+The export is optional and shows how the objects are now. What was changed is in the log only where the audit policy
+writes request bodies. Where it does not, or where the change is one it does not understand, it says so and does not
+guess. It exits 0 when no guard was lowered or each one is back, 1 when one is not, and 5 when it could not be told. Who
+could do it tomorrow is what `posture off-switch` answers.
+
 ### If somebody takes one node, what else do they get?
 
 Whoever escapes a container onto its node can read the token of every pod there. So one escape costs every account that
