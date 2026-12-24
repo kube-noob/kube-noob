@@ -7,8 +7,9 @@ room as things are, and where the rest can go only if others make way.
 
 It uses the filters of the scheduler (kube_noob.room, G622) and its rule for whom it may evict: pods of a lower priority
 (pkg/scheduler/framework/preemption, v1.35.0). What it claims is that somebody is pushed out, and from among whom; which
-ones is the scheduler's choice. It is a claim only when more pods are asked for than the free room can hold however they
-are placed. Pods that fit nowhere stay Pending, which hurts nobody who runs, so that is said and is no deny.
+ones is the scheduler's choice. The new pods are placed one after another until no node takes the next, and where that
+number depends on the order nothing is claimed. Pods that fit nowhere stay Pending, which hurts nobody who runs, so that
+is said and is no deny.
 """
 
 from __future__ import annotations
