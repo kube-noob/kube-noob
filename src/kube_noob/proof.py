@@ -53,6 +53,9 @@ SCHEMA = "kube-noob.promise/1"
 MADE = "made"
 #: An agent said that the command of a promise ran; and that one ran which changes a cluster and has no promise.
 RAN, OTHER = "ran", "other-change"
+#: When a command of an agent began and ended, for telling its changes from others (kube_noob.unseen, G627). They say
+#: nothing about any prediction.
+BEGAN, ENDED = "began", "ended"
 PERSON, HOOK = "person", "hook"
 SETTLED = frozenset({"held", "wrong"})
 RECORD = "record.jsonl"
@@ -784,11 +787,12 @@ class Book:
     def settled(self, ident: str) -> Obj | None:
         return next((e for e in self.entries()[0] if e["promise"] == ident and e["outcome"] in SETTLED), None)
 
-    def note(self, what: str, command: str, doc: Obj | None = None) -> None:
-        """That an agent's command ran: the one of a promise, or one that has none."""
+    def note(self, what: str, command: str, doc: Obj | None = None, touches: Obj | None = None) -> None:
+        """That an agent's command ran: the one of a promise, or one that has none. Or when it began and ended."""
         self._open()
         about = doc or {"id": "", "cluster": "", "kubeNoob": __version__, "by": HOOK, "verdict": "", "scored": False}
-        said = {"promise": about["id"], "command": command, "outcome": what, "held": {}, "why": [], "ran": ""}
+        said = {"promise": about["id"], "command": command, "outcome": what, "held": {}, "why": [], "ran": "",
+                "touches": touches or {}}  # fmt: skip
         self.add(about, {**said, "verdict": about["verdict"], "scored": about["scored"]})
 
     def first_ran(self, ident: str) -> str | None:
@@ -854,7 +858,7 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
     what the last look at it said, or that nobody has looked."""
     promises: dict[str, list[Obj]] = {}
     for e in entries:
-        if e["outcome"] not in {RAN, OTHER}:
+        if e["outcome"] not in {RAN, OTHER, BEGAN, ENDED}:
             promises.setdefault(e["promise"], []).append(e)
     started = {e["promise"] for e in entries if e["outcome"] == RAN}
     clusters: dict[str, Obj] = {}

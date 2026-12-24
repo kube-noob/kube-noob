@@ -1554,6 +1554,33 @@ def _verify_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return verify.exit_code(result, a.allow_undetermined)
 
 
+def _seconds_apart(text: str) -> float:
+    try:
+        n = float(text)
+    except ValueError:
+        n = -1.0
+    if not 0 <= n <= 600:
+        raise argparse.ArgumentTypeError("a number of seconds from 0 to 600")
+    return n
+
+
+def _hook_unseen(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob hook unseen` (G627)."""
+    from kube_noob import proof, unseen
+
+    entries, broken = proof.Book(_settings(a).data_dir).entries()
+    if broken:
+        raise ConfigError(f"the record of the hooks cannot be trusted: {broken}")
+    lines = [line for f in a.audit_log for line in _read(f).splitlines()]
+    account = a.account or unseen.the_account(entries, lines, a.skew)
+    result = unseen.compare(entries, unseen.read(lines, account), account, a.skew)
+    if a.format == "text":
+        _tprint(unseen.text(result))
+    else:
+        _emit(result, fmt)
+    return unseen.exit_code(result)
+
+
 def _hook_proof(a: argparse.Namespace) -> int:
     """`kube-noob hook before` and `hook after` (G617). Exit 0 whatever happens, and words only for a wrong prediction:
     an error is shown with KUBE_NOOB_DEBUG set, since an agent would take it for an answer."""
@@ -2674,6 +2701,19 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "prediction is settled, for up to half an hour, and records the outcome. When the prediction was wrong it "
         "tells the agent and you what the cluster shows. It always exits 0.",
     )
+    hu = hk_sub.add_parser(
+        "unseen",
+        help="Changes the agent's account made that no command of the agent accounts for, from the audit log",
+        description="Joins what the hooks of `hook install --prove` wrote down (when each command of the agent ran and "
+        "which objects it names) with the API server's audit log. Lists the changes of that account that were made "
+        "while no command ran, or only a script. Reads files, and no cluster. Exit codes: 0 every change belongs to a "
+        "command that names it, 1 some belong to none, 5 not determined. Example: kube-noob hook unseen "
+        "--audit-log audit.log --account system:serviceaccount:agents:coder",
+    )
+    hu.add_argument("--audit-log", action="append", required=True, metavar="FILE", help="repeat for several files")
+    hu.add_argument("--account", help="the account the agent uses; without it the one whose changes fit is taken")
+    hu.add_argument("--skew", type=_seconds_apart, default=5.0, metavar="SECONDS",
+                    help="how far the clocks of this machine and the API server may be apart (default 5)")  # fmt: skip
     for p_ in (hc, hx, hi):
         p_.add_argument("--platform", choices=PLATFORMS, default="kubernetes")
         p_.add_argument("--version", dest="pversion", help="OpenShift (4.20) or Kubernetes (1.33) version")
@@ -5658,7 +5698,7 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
     if a.cmd == "drill":
         return _drill_cmd(a, fmt)
     if a.cmd == "hook":
-        return _hook_install(a, fmt)
+        return _hook_unseen(a, fmt) if a.hook_cmd == "unseen" else _hook_install(a, fmt)
     if a.cmd == "demo":
         from kube_noob import demo
 

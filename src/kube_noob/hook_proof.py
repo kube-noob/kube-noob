@@ -78,9 +78,14 @@ def before(
     doc, command = call
     # An earlier call with this command was blocked, or it would have been taken: it must not stand in for this one.
     _forget(book, _mark(doc, command)["line"])
+    since = dt.datetime.now(dt.UTC).isoformat()
     cwd = doc.get("cwd")
     files = files_of(Path(cwd)) if files_of and isinstance(cwd, str) and Path(cwd).is_dir() else None
-    result, model = impact.study(command, open_world, files)
+    model = None
+    try:
+        result, model = impact.study(command, open_world, files)
+    finally:
+        _began(book, doc, command, since, model)
     if model is None:
         return None
     made = proof.promise(result, model, by=proof.HOOK)
@@ -99,6 +104,7 @@ def after(
         return ""
     doc, command = call
     failed = doc["hook_event_name"] == "PostToolUseFailure"
+    _ended(book, doc, command, failed)
     ident = _claim(book, _mark(doc, command))
     if ident is None:
         kind = "" if failed else _kind_of_change(command, doc.get("cwd"))
@@ -135,6 +141,89 @@ def after(
         "hookSpecificOutput": {"hookEventName": doc["hook_event_name"], "additionalContext": said},
     }
     return json.dumps(told) + "\n"
+
+
+# -- when a command ran, for `hook unseen` (G627) ------------------------------------------------------------------
+
+
+#: Programs that change no cluster by themselves. A line of nothing else is not written down.
+_HARMLESS = frozenset({
+    "awk", "basename", "cat", "cd", "cut", "date", "diff", "dirname", "du", "echo", "egrep", "env", "false", "fgrep",
+    "file", "git", "grep", "head", "jq", "less", "ls", "mkdir", "more", "printf", "pwd", "rg", "sed", "sleep", "sort",
+    "stat", "tail", "tee", "test", "touch", "tr", "tree", "true", "uniq", "wc", "which", "yq",
+})  # fmt: skip
+#: What each verb `plan` reads does to the object it names, as the API server is asked for it.
+_ASKS = {
+    "scale": ("patch", "update"), "restart": ("patch",), "patch": ("patch",), "set_image": ("patch",),
+    "delete": ("delete", "deletecollection"), "drain": ("patch", "create", "delete"), "create": ("create",),
+    "apply": ("create", "patch"),
+}  # fmt: skip
+
+
+def _began(book: proof.Book, doc: Obj, command: str, since: str, model: impact._Model | None) -> None:
+    kind = _runs(command, doc.get("cwd"))
+    if kind is None:
+        return
+    names = _objects(model) if model is not None else []
+    book.note(proof.BEGAN, kind, touches={**_mark(doc, command), "since": since, "names": names})
+
+
+def _ended(book: proof.Book, doc: Obj, command: str, failed: bool) -> None:
+    mark = _mark(doc, command)
+    open_ = {proof.BEGAN: False, proof.ENDED: True}
+    for e in reversed(book.entries()[0]):
+        if e["outcome"] in open_ and (e["touches"].get("call") or e["touches"].get("line")) == (
+            mark["call"] or mark["line"]
+        ):
+            if not open_[e["outcome"]]:
+                book.note(proof.ENDED, e["command"], touches={**mark, "failed": failed})
+            return
+
+
+def _runs(command: str, cwd: Any) -> str | None:
+    """The tool and verb of a line that changes a cluster, "" for one that might and does not say, None for one that
+    does not. Nothing else of the line is written down: it may hold a password."""
+    from kube_noob import verify
+    from kube_noob.debug import shell
+
+    here = Path(cwd) if isinstance(cwd, str) and Path(cwd).is_dir() else Path("/")
+    if kind := _kind_of_change(command, str(here)):
+        return kind
+    line = shell.parse(command)
+    found = verify.plan(command, cwd=here, deadline=time.monotonic() + 10)
+    if line.opaque or found.undetermined or any(c["class"] not in {"read-only", "local"} for c in found.commands):
+        return ""
+    return None if {c.tool for c in line.commands} <= _HARMLESS | shell.KUBE_TOOLS else ""
+
+
+def _objects(model: impact._Model) -> list[Obj]:
+    from kube_noob.unseen import plural
+
+    verb, args = model.args.verb, model.args
+    if verb == "apply":
+        named = [
+            (plural(str(o.get("kind"))), impact._meta(o).get("namespace"), impact._name(o)) for o in model.documents
+        ]
+    elif verb == "drain":
+        named = [("nodes", "", args.positional[0].rpartition("/")[2])] if args.positional else []
+        named += [("pods", impact._ns(p), impact._name(p)) for p in model.evicted]
+    elif verb == "create":
+        named = [("resourcequotas", None, args.positional[-1])]
+    elif verb == "uninstall":
+        named = []
+    else:
+        try:
+            named = [(p, "" if k == "Namespace" else None, n or "*") for p, k, n in impact._targets(args)]
+        except impact._NotRead:
+            named = []
+    wide = {"namespaces", "nodes", "clusterroles", "clusterrolebindings", "customresourcedefinitions",
+            "persistentvolumes", "storageclasses", "priorityclasses", "validatingwebhookconfigurations",
+            "mutatingwebhookconfigurations", "ingressclasses", "runtimeclasses"}  # fmt: skip
+    return [
+        {"resource": r, "namespace": "" if r in wide else str(ns if ns is not None else model.ns), "name": n,
+         "verbs": list(_ASKS.get(verb, ()))}
+        for r, ns, n in named
+    ]  # fmt: skip
 
 
 #: The words a change without a promise is written down in. Nothing of the line itself is: it may hold a password.
