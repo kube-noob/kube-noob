@@ -11,7 +11,7 @@ import pytest
 
 from kube_noob import onenode
 from kube_noob.cli import main
-from kube_noob.yamlio import load_documents
+from kube_noob.yamlio import documents_from_objects, load_documents
 
 Obj = dict[str, Any]
 RBAC = "rbac.authorization.k8s.io"
@@ -84,7 +84,7 @@ AGGREGATOR = [
 
 
 def ask(*objects: Obj, accept: Any = ()) -> Obj:
-    docs = load_documents(json.dumps({"apiVersion": "v1", "kind": "List", "items": [*objects, *SOME]}))
+    docs = documents_from_objects([*objects, *SOME])
     return onenode.report([("x.yaml", docs)], accept)
 
 
@@ -107,12 +107,16 @@ CSR = "certificates.k8s.io"
         (ALL, "anything"),
         ([rule(RBAC, CR, "bind"), rule(RBAC, CRB, "create")], "cluster-admin"),
         ([rule(RBAC, CR, "bind"), rule(RBAC, CRB, "patch")], "cluster-admin"),
-        ([rule(RBAC, CR, "bind", names=["cluster-admin"]), rule(RBAC, CRB, "create")], "ClusterRole cluster-admin"),
+        ([rule(RBAC, CR, "bind", names=["cluster-admin"]), rule(RBAC, CRB, "create")], "ClusterRole/cluster-admin"),
         ([rule(RBAC, CR, "escalate", "update")], "any right to a ClusterRole"),
         ([rule("", "users", "impersonate")], "any user"),
         ([rule("", "groups", "impersonate"), rule("", "users", "impersonate", names=["x"])], "system:masters"),
         ([rule("", "nodes/proxy", "get")], "kubelets"),
-        ([rule("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "update")], "webhook"),
+        ([rule("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "update")], "rewrite every new pod"),
+        (
+            [rule("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "patch", names=["mine"])],
+            "MutatingWebhookConfiguration mine",
+        ),
         (
             [
                 rule(CSR, "certificatesigningrequests", "create"),
@@ -140,13 +144,12 @@ def test_a_right_that_takes_the_cluster(rules: Any, said: str) -> None:
     [
         [rule(RBAC, CR, "bind")],
         [rule(RBAC, CRB, "create")],
-        [rule(RBAC, CR, "bind", names=["view"]), rule(RBAC, CRB, "create")],
+        [rule(RBAC, CR, "bind", names=["r-other-"]), rule(RBAC, CRB, "create")],
         [rule(RBAC, CR, "escalate")],
         [rule(RBAC, CR, "update")],
         [rule("", "groups", "impersonate")],
         [rule("", "groups", "impersonate", names=["devs"]), rule("", "users", "impersonate", names=["x"])],
         [rule("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "get", "list")],
-        [rule("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "update", names=["mine"])],
         [rule(CSR, "certificatesigningrequests", "create")],
         [
             rule(CSR, "certificatesigningrequests", "create"),
@@ -155,7 +158,7 @@ def test_a_right_that_takes_the_cluster(rules: Any, said: str) -> None:
         ],
         [rule("metrics.k8s.io", "pods", "create"), rule("", "pods", "get", "list", "delete")],
         [rule("", "pods", "create", names=["mine"])],
-        [rule("", "secrets", "get", names=["mine"]), rule("", "nodes", "get", "patch")],
+        [rule("", "nodes", "get", "patch"), rule("", "configmaps", "*")],
         [{"nonResourceURLs": ["*"], "verbs": ["*"]}],
     ],
 )
@@ -264,7 +267,7 @@ def test_the_group_every_node_is_in() -> None:
         "subjects": [{"kind": "Group", "name": "system:nodes"}],
     }
     r = ask(account("a"), workload("Deployment", "w", "a"), grant)
-    assert gives(r) == {"system:nodes": "the cluster"} and r["findings"][0]["everyNode"]
+    assert gives(r) == {"group system:nodes": "the cluster"} and r["findings"][0]["everyNode"]
     assert "Delete the binding" in r["findings"][0]["fix"]
 
 
@@ -308,13 +311,212 @@ def test_an_account_somebody_accepts(tmp_path: Path, capsys: Any) -> None:
     export.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
     assert main(["posture", "one-node", "-f", str(export)]) == 1
     said = capsys.readouterr().out
-    assert "HIGH app/a gives the cluster" in said and "--accept 'app/a'" in said and "\x1b" not in said
+    assert "HIGH app/a gives the cluster" in said and "--accept app/a" in said and "\x1b" not in said
     assert main(["posture", "one-node", "-f", str(export), "--accept", "app/a"]) == 0
     assert "kept app/a" in capsys.readouterr().out
     assert main(["posture", "one-node", "-f", str(export), "--accept", "app/a", "--accept", "app/b"]) == 5
     capsys.readouterr()
     assert main(["posture", "one-node", "-f", str(export), "--format", "json"]) == 1
     assert json.loads(capsys.readouterr().out)["findings"][0]["account"] == "app/a"
+
+
+BOSS = [account("boss", "ops"), *bound("boss", ALL, of="ops")]
+SYSTEM = "kube-system"
+
+
+def on(rules: Any, ns: str = "", *more: Obj, version: str = "v1.34.1") -> Obj:
+    """What the account ``a`` of a running pod gives, on a cluster of one worker."""
+    here = node("n1")
+    here["status"] = {"nodeInfo": {"kubeletVersion": version}}
+    return ask(account("a"), here, pod("w", "a", "n1"), *bound("a", rules, ns), *AGGREGATOR, *more)
+
+
+def questions(r: Obj) -> list[str]:
+    return [x["acceptAs"] for x in r["notDetermined"]]
+
+
+@pytest.mark.parametrize(
+    ("rules", "ns", "said"),
+    [
+        # a role it may bind is followed like its own
+        ([rule(RBAC, CR, "bind", names=["maker"]), rule(RBAC, CRB, "create")], "", "ClusterRole/maker"),
+        ([rule(RBAC, CR, "bind", names=["maker"]), rule(RBAC, "rolebindings", "create")], SYSTEM, "ClusterRole/maker"),
+        ([rule(RBAC, "roles", "bind"), rule(RBAC, "rolebindings", "create")], "", "Role/kube-system/all"),
+        # writing one existing binding is enough
+        ([rule(RBAC, CR, "bind"), rule(RBAC, CRB, "patch", names=["r-boss-"])], "", "ClusterRole/r-boss-"),
+        # a name in a right over the cluster is that name in every namespace
+        ([rule("", "serviceaccounts/token", "create", names=["boss"])], "", "a token of ops/boss"),
+        ([rule("", "serviceaccounts", "impersonate", names=["boss"])], "", "act as ops/boss"),
+        ([rule("", "users", "impersonate", names=["root"])], "", "act as user root"),
+        (
+            [rule("", "groups", "impersonate", names=["admins"]), rule("", "users", "impersonate", names=["x"])],
+            "",
+            "act as group admins",
+        ),
+        (
+            [rule("", "groups", "impersonate", names=["system:masters"]), rule("", "serviceaccounts", "impersonate")],
+            "",
+            "",
+        ),
+        ([rule("", "secrets", "create", "get")], SYSTEM, "make a token Secret"),
+        ([rule("", "pods/exec", "create")], "ops", "run commands in running pods in ops"),
+        ([rule("", "pods/exec", "create", names=["b"])], "ops", "pod ops/b"),
+        ([rule("", "pods", "patch")], "ops", "change the image"),
+        ([rule("", "pods/exec", "get")], "ops", "get is enough before Kubernetes 1.35"),
+        ([rule("apps", "deployments", "patch", names=["d"])], SYSTEM, "Deployment kube-system/d"),
+        ([rule(RBAC, "roles", "escalate", "update")], SYSTEM, "add any right to Role/kube-system"),
+        (
+            [
+                rule(CSR, "certificatesigningrequests", "create"),
+                rule(CSR, "certificatesigningrequests/approval", "update"),
+                rule(CSR, "signers", "approve", names=["kubernetes.io/kube-apiserver-client-kubelet"]),
+            ],
+            "",
+            "certificate of any node",
+        ),
+    ],
+)
+def test_a_right_that_is_followed(rules: Any, ns: str, said: str) -> None:
+    maker = {"apiVersion": f"{RBAC}/v1", "kind": "ClusterRole", "metadata": {"name": "maker"}}
+    whole = {"apiVersion": f"{RBAC}/v1", "kind": "Role", "metadata": {"name": "all", "namespace": SYSTEM}}
+    outside = {
+        "apiVersion": f"{RBAC}/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": {"name": "people"},
+        "roleRef": {"apiGroup": RBAC, "kind": "ClusterRole", "name": "cluster-admin"},
+        "subjects": [{"kind": "User", "name": "root"}, {"kind": "Group", "name": "admins"}],
+    }
+    r = on(
+        rules,
+        ns,
+        *BOSS,
+        pod("b", "boss", "n1", "ops"),
+        {**maker, "rules": [rule("", "pods", "create")]},
+        {**whole, "rules": ALL},
+        outside,
+        workload("Deployment", "d", "default", SYSTEM),
+    )
+    f = next(f for f in r["findings"] if f["account"] == "app/a")
+    assert f["gives"] == "the cluster" and said in f["how"], f["how"]
+
+
+def test_a_role_it_may_bind_that_is_not_in_the_files() -> None:
+    for ns, kind in (("", CRB), (SYSTEM, "rolebindings")):
+        r = on([rule(RBAC, CR, "bind", names=["ghost"]), rule(RBAC, kind, "create")], ns)
+        assert onenode.exit_code(r) == 5 and questions(r) == ["app/a:ClusterRole/ghost"]
+
+
+def test_pods_that_do_not_run_or_hold_no_token_give_nothing() -> None:
+    execs = [rule("", "pods/exec", "create")]
+    done = pod("b", "boss", "n1", "ops")
+    done["status"]["phase"] = "Succeeded"
+    for there in (
+        workload("Deployment", "b", "boss", "ops", replicas=0),
+        done,
+        pod("b", "boss", "n1", "ops", token=False),
+    ):
+        assert "app/a" not in gives(on(execs, "ops", *BOSS, there))
+
+
+def test_a_shell_by_get_depends_on_the_version() -> None:
+    gets, there = [rule("", "pods/exec", "get")], [*BOSS, pod("b", "boss", "n1", "ops")]
+    assert "app/a" in gives(on(gets, "ops", *there, version="v1.34.0"))
+    assert "app/a" not in gives(on(gets, "ops", *there, version="v1.35.0"))
+    r = on(gets, "ops", *there, version="")
+    assert "app/a" not in gives(r) and "exec-by-get" in questions(r)
+
+
+def test_a_token_only_the_node_can_ask_for() -> None:
+    there = [*BOSS, pod("b", "boss", "n1", "ops", token=False)]
+    r = on([], "", *there, version="v1.32.9")
+    assert gives(r) == {"ops/boss": "the cluster"} and "its node can ask" in r["findings"][0]["where"]
+    assert on([], "", *there, version="v1.33.0")["verdict"] == "ok"
+    r = on([], "", *there, version="")
+    assert r["findings"] == [] and questions(r) == ["tokens-a-node-can-ask-for"]
+
+
+def test_a_secret_that_may_be_a_token() -> None:
+    reads = [rule("", "secrets", "get", "list")]
+    r = on(reads, SYSTEM)
+    assert onenode.exit_code(r) == 5 and questions(r) == ["token-secrets"] and "kubectl get secrets" in onenode.text(r)
+    assert on(reads, "app")["verdict"] == "ok", "no account of app takes anything"
+    plain = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": "s", "namespace": SYSTEM}}
+    assert on(reads, SYSTEM, plain)["verdict"] == "ok", "the Secrets are in the files and none is a token"
+
+
+def test_a_pod_whose_account_is_not_in_the_files() -> None:
+    boss = [account("default", "ops"), BOSS[1], BOSS[2], pod("b", "boss", "n1", "ops")]
+    assert "app/a" in gives(on([rule("", "pods", "create")], "ops", *boss))
+
+
+def test_a_token_no_container_mounts_is_on_the_node() -> None:
+    held = pod("p", "boss", "n1", "ops")
+    del held["spec"]["containers"][0]["volumeMounts"]
+    assert gives(on([], "", *BOSS, held)) == {"ops/boss": "the cluster"}
+    held["spec"]["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]["audience"] = (
+        "https://kubernetes.default.svc"
+    )
+    assert gives(on([], "", *BOSS, held)) == {"ops/boss": "the cluster"}
+
+
+def test_a_node_that_is_bound_by_name() -> None:
+    grant = bound("x", ALL)
+    grant[1]["subjects"] = [{"kind": "User", "name": "system:node:n1"}]
+    r = on([], "", *grant)
+    assert gives(r) == {"user system:node:n1": "the cluster"} and r["findings"][0]["nodes"] == ["n1"]
+
+
+def test_a_cluster_of_control_plane_nodes_only() -> None:
+    ds = workload(
+        "DaemonSet", "agent", "boss", "ops", pod={"nodeSelector": {"node-role.kubernetes.io/control-plane": ""}}
+    )
+    r = ask(node("c1", control=True), *BOSS, ds, pod("q", "default", "c1"))
+    assert "ops/boss" in gives(r) and "all of them are counted" in str(r["notes"])
+
+
+@pytest.mark.parametrize("text", ["[]", '[{"kind": "ClusterRole"}]', '{"items": []}', '"words"', '{"kind": 3}'])
+def test_a_document_that_is_no_object(text: str) -> None:
+    good = json.dumps({"apiVersion": "v1", "kind": "List", "items": [workload("Deployment", "w", "a"), *SOME]})
+    r = onenode.report([("good", load_documents(good)), ("bad", load_documents(text))])
+    if text == "[]":
+        assert onenode.exit_code(r) in (0, 5)
+    else:
+        assert onenode.exit_code(r) == 5 and questions(r)[0].startswith("unread:bad:")
+
+
+def test_each_object_that_cannot_be_read_is_accepted_by_itself() -> None:
+    bad = [{**bound(n, ALL)[1], "subjects": "x"} for n in "pq"]
+    r = on([], "", *bad)
+    assert questions(r) == ["unread:ClusterRoleBinding/r-p-", "unread:ClusterRoleBinding/r-q-"], questions(r)
+    assert onenode.exit_code(on([], "", *bad)) == 5
+    odd = pod("p", "a", "n1")
+    odd["status"]["phase"] = ["Running"]
+    assert onenode.exit_code(on([], "", odd)) == 0
+    held = {"apiVersion": "v1", "kind": "ReplicationController", "metadata": {"name": "rc", "namespace": "app"}}
+    spec = workload("Deployment", "w", "a")["spec"]
+    r = ask(account("a"), workload("Deployment", "v", "a"), {**held, "spec": spec})
+    assert questions(r) == ["unread:ReplicationController/app/rc"]
+
+
+def test_the_fix_and_the_count_fit_the_workload() -> None:
+    nodes = [node("n1"), node("n2")]
+    pods = [pod(f"p{n}", "boss", f"n{n}", "ops", owner=("ReplicaSet", "rs")) for n in (1, 2)]
+    [f] = ask(*BOSS, *nodes, *pods)["findings"]
+    assert f["everyNode"] and "own Deployment" not in f["fix"]
+    r = ask(*BOSS, workload("Deployment", "w", "boss", "ops"))
+    assert r["nodesThatGiveTheCluster"] is None and onenode.exit_code(r) == 1
+    r = ask(*BOSS, workload("Deployment", "w", "boss", "ops"), accept=["ops/boss"])
+    assert "that you did not accept" in onenode.text(r)
+
+
+def test_bindings_in_many_namespaces() -> None:
+    objects = []
+    for n in range(300):
+        role, binding = bound(f"g{n}", [rule("", "pods", "get")], f"ns{n}")
+        binding["subjects"] = [{"kind": "Group", "name": "system:serviceaccounts"}]
+        objects += [role, binding, pod("p", f"a{n}", "n1", f"ns{n}")]
+    start = time.monotonic()
+    assert ask(*objects)["verdict"] == "ok" and time.monotonic() - start < 20
 
 
 def test_a_whole_cluster_in_one_file(tmp_path: Path, capsys: Any) -> None:

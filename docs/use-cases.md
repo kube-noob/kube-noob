@@ -1751,13 +1751,17 @@ It names every account on a worker node that takes the whole cluster, or reads e
 - **Where:** on every node, or on how many of them. That is also how many nodes give the cluster to whoever takes one.
 - **What to change:** for a DaemonSet, move the part that needs the right into a Deployment with its own account.
 
-A right that gives nothing by itself is not listed: `bind` without the right to create a binding, or `escalate` without
+A right that gives nothing by itself is not listed: `bind` without the right to write a binding, or `escalate` without
 the right to change a role. A control-plane node is not counted, because it is the cluster already. It exits 0 when no
-account does, 1 when one does and 5 when the files do not settle it, such as a binding whose role is not in them.
-`--accept` keeps an account you decided about. CI tries what it says with real tokens on a real API server.
+account does, 1 when one does, 4 when the files hold more than 20,000 objects, and 5 when they do not settle it, such as
+a binding whose role is not in them. `--accept` keeps an account you decided about.
 
-It counts accounts and not Secrets: those that pods on the node mount are lost as well. It does not follow rights over an
-operator's own objects, such as an Argo CD Application.
+The export has no Secret in it, so an account that may read Secrets beside a powerful account is not determined until you
+have looked whether one of them is a token. The report prints the command that lists them.
+
+It does not follow what admission decides: whoever may create a pod can try to put a privileged one on another node.
+Neither does it follow rights over an operator's own objects, such as an Argo CD Application. For each right it reports,
+CI makes an account with only that right on Kubernetes 1.33 and 1.37 and tries the attack with its token.
 
 ### Which policy exemptions let through more than anybody meant?
 

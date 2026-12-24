@@ -3604,7 +3604,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="Whoever escapes onto a node reads the token of every pod there. Reads exported pods, workloads "
         "and RBAC, and says which ServiceAccounts on worker nodes take the cluster or read every Secret, by which "
         "right, through which other accounts, and on how many nodes they are. A DaemonSet's account is on all of "
-        "them. Offline: it reads files only. Exit codes: 0 none does, 1 at least one does, 2 a usage error, 5 not "
+        "them. Offline: it reads files only. Exit codes: 0 none does, 1 at least one does, 2 a usage error, 4 more "
+        "objects than it reads, 5 not "
         "determined. Example: kube-noob posture one-node -f export/",
     )
     pon.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
