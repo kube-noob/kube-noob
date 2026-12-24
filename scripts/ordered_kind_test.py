@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ def until(what: Any, seconds: int) -> bool:
     return True
 
 
-def run_case(name: str, policy: str, line: str, stay: list[int], verdict: str, minor: int) -> list[str]:
+def run_case(name: str, policy: str, line: str, stay: list[int], verdict: str, version: tuple[int, int]) -> list[str]:
     ns, problems = f"kn-{name}", []
     kind.kubectl("create", "namespace", ns)
     kind.apply(app(ns, policy, fixed=False))
@@ -95,8 +96,8 @@ def run_case(name: str, policy: str, line: str, stay: list[int], verdict: str, m
     time.sleep(60)
     after = pods(ns)
     same = sorted(n for n, uid in after.items() if before.get(n) == uid)
-    if policy == "Parallel":  # it waits in 1.35 and 1.36 and not in others, and plan says so instead of choosing
-        stay = [0, 1, 2] if minor in {35, 36} else []
+    if policy == "Parallel":  # it waits in 1.35.0 to 1.35.3 and not in others, and plan says so instead of choosing
+        stay = [0, 1, 2] if version[0] == 35 and version[1] < 4 else []
     if same != stay or (policy == "OrderedReady" and set(after) != set(stay)):
         problems.append(f"after a minute the pods {same} of {sorted(after)} are the same ones, expected {stay}")
     if said["verdict"] != verdict or code != {"allow": 0, "deny": 1}.get(said["verdict"], 5):
@@ -117,12 +118,13 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="where the results go, as JSON")
     a = parser.parse_args()
     version = json.loads(kind.kubectl("version", "-o", "json"))["serverVersion"]["gitVersion"]
-    minor = int(version.split(".")[1])
+    found = re.match(r"v1\.(\d+)\.(\d+)", version)
+    release = (int(found[1]), int(found[2])) if found else (0, 0)
     record: Obj = {"kubernetes": version, "cases": {}}
 
     def one(case: tuple[str, str, str, list[int], str]) -> list[str]:
         try:
-            return run_case(*case, minor)
+            return run_case(*case, release)
         except (RuntimeError, subprocess.SubprocessError, LookupError, ValueError) as exc:
             return [f"the case did not run: {exc}"]
         finally:
