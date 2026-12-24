@@ -477,6 +477,7 @@ def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Ans
     tests: list[Obj] = []
     put: list[str] = []
     theirs: list[str] = []
+    same = 0
     for p in row["paths"]:
         at, name = p["at"], next((str(s) for s in reversed(p["at"]) if isinstance(s, str)), "")
         if p.get("hidden"):
@@ -490,6 +491,7 @@ def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Ans
         pointer, value = now
         was, became = p.get("was", _MISSING), p.get("became", _MISSING)
         if _equal(value, was, name):
+            same += 1
             continue
         if not (alone and at[0] == "spec") and not _equal(value, became, name):
             theirs.append(f"{_shown(at)} is neither what the change set nor what was there before{_by(live, at)}")
@@ -508,7 +510,7 @@ def _changed(row: Obj, who: str, live: Obj, alone: bool, counted: bool, out: Ans
         out.conflicts.append(f"{who}: {'; '.join(theirs[:4])}{more}. Nothing of it is put back")
         return
     if not ops:
-        if not any(p.get("hidden") for p in row["paths"]):
+        if same and same == len(row["paths"]):  # each one was looked at, and none held a credential
             out.already.append(f"{who} is as it was")
         return
     ops.sort(key=lambda x: x[:2])
