@@ -164,7 +164,7 @@ def _box(who: str, name: str, image: str, raw: str, container: str, node: _Node 
     ran, want, bare = parse_ref(said), parse_ref(image), bool(_ID.match(said))
     if not want.repository or not (bare or (ran.digest and ran.repository)):
         return None
-    if engine != "containerd" and not bare and want.registry == "docker.io" and "docker.io" not in image:
+    if engine not in {"", "containerd"} and not bare and want.registry == "docker.io" and "docker.io" not in image:
         # Which registry a short name means is a setting of the node there, and the status says what came of it.
         want = replace(want, registry=ran.registry, repository=ran.repository)
     digest = said if bare else ran.digest
@@ -236,10 +236,10 @@ def _judge_tags(boxes: list[Box], out: _Report) -> list[dict[str, str]]:
     for tag, held in sorted(by.items()):
         common = frozenset.intersection(*(b.given for b in held))
         if common:  # each node was given this one, or has the image under it
-            note = "" if not [b for b in held if b.engine != "containerd"] else "check that the registry has it"
+            notes = ["check that the registry has it"] if [b for b in held if b.engine != "containerd"] else []
             if len(common) > 1:
-                note = f"one of {len(common)} digests it has there: take the one for all your processors"
-            pins.append({"asked": tag, "write": f"{tag.rpartition(':')[0]}@{min(common)}", "note": note})
+                notes.append(f"one of {len(common)} digests it has there: take the one for all your processors")
+            pins.append({"asked": tag, "write": f"{tag.rpartition(':')[0]}@{min(common)}", "note": "; ".join(notes)})
             continue
         key = _key("tag", tag, held)
         # Without the tag on any image the list is older than the pull, and its digests are not all there are.

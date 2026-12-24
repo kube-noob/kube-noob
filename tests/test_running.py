@@ -121,6 +121,17 @@ def test_a_pin_says_when_it_has_to_be_looked_at() -> None:
     assert "one of 2 digests" in both["pins"][0]["note"] and "(one of 2 digests" in running.text(both)
     made_up = _ask(_pod("a", "quay.io/shop/web:1", f"quay.io/shop/web@{A}", engine="cri-o"))
     assert made_up["pins"][0]["note"] == "check that the registry has it"
+    quay = "quay.io/shop/web"
+    node = _node([f"{quay}@{A}", f"{quay}@{B}", f"{quay}:1"])
+    note = _ask(node, _pod("a", f"{quay}:1", f"{quay}@{A}", engine="cri-o"))["pins"][0]["note"]
+    assert "registry has it" in note and "one of 2 digests" in note
+
+
+def test_a_runtime_that_is_not_named_is_no_reason_to_trust_another_name() -> None:
+    pod = _pod("a", "web:1", f"ghcr.io/x/y@{A}")
+    del pod["status"]["containerStatuses"][0]["containerID"]
+    r = _ask(_node([f"ghcr.io/x/y@{A}", f"{WEB}:1"]), pod)
+    assert (r["verdict"], r["pins"]) == ("not-determined", [])
 
 
 def test_a_short_name_on_cri_o_is_what_the_node_made_of_it() -> None:
