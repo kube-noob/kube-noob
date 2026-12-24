@@ -422,6 +422,12 @@ def _next_pod(
         m.out.later.append(f"{whose}: {says}: Pod Security {new} does not allow it: {why}")
 
 
+def _notes_of(o: Obj) -> tuple[Any, Obj]:
+    """The labels and annotations, without the two that kubectl and the Deployment controller write on every change."""
+    notes = _sub(o, "metadata", "annotations") or {}
+    return _labels_of(o), {k: v for k, v in notes.items() if k not in change.THEIR_NOTES}
+
+
 def _labels_of(o: Obj) -> dict[str, str]:
     return _strings(_sub(o, "metadata", "labels"))
 
@@ -530,7 +536,12 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
             else dict(change.differences(before.get("spec"), after.get("spec"), within="workload"))
         )
         if found == {}:
-            m.out.notes.append(f"{who} already is as this leaves it")
+            if before is None or _notes_of(before) == _notes_of(after):
+                m.out.notes.append(f"{who} already is as this leaves it")
+                continue
+            m.changes.append((kind, before, after))
+            m.out.notes.append(f"{who}: only its labels or annotations change. No pod restarts for that, and what a "
+                               "controller reads from them is not judged")  # fmt: skip
             continue
         if kind in {*_ROLLED, "ReplicaSet", "Job", "CronJob"}:
             m.edited[(kind, _ns(after), _name(after))] = (before, after)
