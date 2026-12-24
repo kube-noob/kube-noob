@@ -24,6 +24,7 @@ CNI-specific policies (Cilium, Calico), host-network pods, and firewalls outside
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -353,7 +354,9 @@ def _endpoint_from(kind: str, data: dict[str, Any], default_ns: str) -> Endpoint
     else:
         selector = labels
     ports: dict[str, tuple[int, str]] = {}
-    for c in tspec.get("containers") or []:
+    # A sidecar is an init container that is restarted, and its ports are the pod's as well.
+    aside = [c for c in tspec.get("initContainers") or [] if isinstance(c, dict) and c.get("restartPolicy") == "Always"]
+    for c in [*(tspec.get("containers") or []), *aside]:
         for p in (c or {}).get("ports") or []:
             if isinstance(p, dict) and p.get("name") and isinstance(p.get("containerPort"), int):
                 ports[str(p["name"])] = (p["containerPort"], str(p.get("protocol") or "TCP").upper())
@@ -732,12 +735,17 @@ def policy_types(spec: dict[str, Any]) -> set[str]:
     return out
 
 
+@functools.lru_cache(maxsize=20_000)
+def _range(cidr: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    return ipaddress.ip_network(cidr, strict=False)
+
+
 def _peer_matches(peer: dict[str, Any], policy_ns: str, other: Endpoint, inv: Inventory) -> tuple[bool, str]:
     if "ipBlock" in peer:
         block = peer.get("ipBlock") or {}
         try:
-            cidr = ipaddress.ip_network(str(block.get("cidr")), strict=False)
-            excepts = [ipaddress.ip_network(str(x), strict=False) for x in block.get("except") or []]
+            cidr = _range(str(block.get("cidr")))
+            excepts = [_range(str(x)) for x in block.get("except") or []]
         except ValueError:
             return False, f"ipBlock {shown_field(block.get('cidr'))} (not a valid CIDR)"
         label = f"ipBlock {cidr}" + (f" except {', '.join(str(x) for x in excepts)}" if excepts else "")

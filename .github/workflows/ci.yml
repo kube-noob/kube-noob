@@ -1033,6 +1033,8 @@ jobs:
         run: python scripts/quota_kind_test.py --out plan-quotas.json
       - name: Files are applied and objects patched, and what then runs is what was predicted (G626)
         run: python scripts/edits_kind_test.py --out plan-edits.json
+      - name: Network policies are changed, and which connections stop is what was predicted (G628)
+        run: python scripts/paths_kind_test.py --out plan-paths.json
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
@@ -1046,6 +1048,7 @@ jobs:
             plan-drains.json
             plan-quotas.json
             plan-edits.json
+            plan-paths.json
             webhook-outage.json
           if-no-files-found: ignore
 

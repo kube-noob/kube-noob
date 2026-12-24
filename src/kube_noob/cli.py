@@ -6833,7 +6833,8 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.promise and a.file:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
-        result, model = impact.study(command, open_world, _files_of(Path.cwd()))
+        with _whole_cluster("plan"):
+            result, model = impact.study(command, open_world, _files_of(Path.cwd()))
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None
