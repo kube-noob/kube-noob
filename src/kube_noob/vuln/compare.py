@@ -18,7 +18,7 @@ finding apart into one hole for each: two findings that share an advisory are no
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -78,7 +78,7 @@ class _Hole:
     shown: str  # the id as the report writes it
     severity: str = "unknown"
     fixes: set[str] = field(default_factory=set)
-    #: Every id, for a hole without a CVE: an advisory of a distribution has several names.
+    #: Its other ids. An advisory is another name of a CVE only when it covers no second one.
     names: set[str] = field(default_factory=set)
 
     @property
@@ -104,7 +104,7 @@ class _Side:
     name: str
     report: ScanReport
     holes: dict[tuple[Place, str], _Hole] = field(default_factory=dict)
-    #: (the package at its version, an id that is no CVE) -> the hole
+    #: (the package at its version, any name of a hole) -> the hole
     named: dict[tuple[Place, str], _Hole] = field(default_factory=dict)
     #: package -> the versions it read
     versions: dict[Key, set[str]] = field(default_factory=lambda: defaultdict(set))
@@ -118,7 +118,10 @@ class _Side:
     leaves_out_unfixed: bool = False
 
     def __post_init__(self) -> None:
-        ruled_out = {tuple(held["key"]) for held in self.report.own_vex}
+        # Two components can be one package at one version, and an analysis is of one component.
+        of_key = Counter(f.key for f in self.report.findings)
+        analysed = Counter(tuple(held["key"]) for held in self.report.own_vex)
+        ruled_out = {k for k, n in analysed.items() if n >= of_key[k]}
         for f in self.report.suppressed:
             place = _package(f.package)
             self.left_out |= {(place, i) for i in _holes(f)}
@@ -128,15 +131,17 @@ class _Side:
             if f.key in ruled_out:
                 self.left_out |= {(place, i) for i in _holes(f)}
                 continue
-            for i in _holes(f):
+            ids = _holes(f)
+            for i in ids:
                 h = self.holes.setdefault((place, i), _Hole(i, place, "", i if i != f.vuln_id.upper() else f.vuln_id))
                 h.source = h.source or f.package.source
                 h.severity = max(h.severity, f.severity, key=lambda s: SEVERITY_RANK[s])
                 h.fixes |= set(f.fix_versions)
-                h.names |= {i, *(x.upper() for x in f.aliases if x)}
+                h.names |= {i, *([f.vuln_id.upper()] if len(ids) == 1 else [])}
+                if not h.is_cve:
+                    h.names |= {x.upper() for x in f.aliases if x}
         for h in self.holes.values():
-            if not h.is_cve:
-                self.named |= {(h.place, n): h for n in h.names}
+            self.named.update({(h.place, n): h for n in h.names})
             at = (h.built_from, h.id)
             self.by_source[at] = self.by_source.get(at, False) or bool(h.source)
         for p in self.report.packages:
@@ -147,10 +152,13 @@ class _Side:
         self.leaves_out_unfixed = len(self.holes) >= 10 and all(h.fixes for h in self.holes.values())
 
     def same(self, h: _Hole) -> _Hole | None:
-        """The other side's hole, in this report."""
-        if h.is_cve:
-            return self.holes.get((h.place, h.id))
-        return next((self.named[h.place, n] for n in sorted(h.names) if (h.place, n) in self.named), None)
+        """The other side's hole, in this report: one of the two is called by the other's own id. An id that is only
+        beside both, such as the advisory that fixed them, does not make them one."""
+        if held := self.holes.get((h.place, h.id)):
+            return held
+        if held := self.named.get((h.place, h.id)):
+            return held
+        return next((self.holes[h.place, n] for n in sorted(h.names) if (h.place, n) in self.holes), None)
 
 
 def _same_image(a: ImageInfo, b: ImageInfo) -> str:

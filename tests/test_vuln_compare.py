@@ -274,7 +274,29 @@ def test_two_names_of_one_advisory_without_a_cve() -> None:
     first, second = trivy(("DSA-1", "libssl3", "3.0.1", "")), grype(("DLA-2", "libssl3", "3.0.1", ""))
     assert compare.exit_code(run(first, second)) == 1
     second["matches"][0]["relatedVulnerabilities"] = [{"id": "dsa-1"}]
-    assert run(first, second)["verdict"] == "ok"
+    assert run(first, second)["verdict"] == run(second, first)["verdict"] == "ok"
+    second["matches"][0]["relatedVulnerabilities"] = [{"id": "NSWG-1"}]
+    first["Results"][0]["Vulnerabilities"][0]["VendorIDs"] = ["NSWG-1"]
+    assert compare.exit_code(run(first, second)) == 1, "an id beside both does not make them one"
+
+
+def test_an_advisory_of_one_cve_is_that_cve() -> None:
+    first, second = trivy(("GHSA-1", "libssl3", "3.0.1", "")), grype(("GHSA-1", "libssl3", "3.0.1", ""))
+    second["matches"][0]["relatedVulnerabilities"] = [{"id": A}]
+    assert run(first, second)["verdict"] == run(second, first)["verdict"] == "ok"
+    second["matches"][0]["relatedVulnerabilities"] = [{"id": A}, {"id": B}]
+    assert compare.exit_code(run(first, second)) == compare.exit_code(run(second, first)) == 5
+
+
+def test_an_analysis_of_one_of_two_components() -> None:
+    held = cyclonedx([("maven", "org.x", "lib", "1.0")] * 2, (A, 0, "not_affected"), (A, 1, ""))
+    for n, c in enumerate(held["components"]):
+        c["bom-ref"] = f"r{n}"
+        held["vulnerabilities"][n]["affects"] = [{"ref": f"r{n}"}]
+    r = run(language("jar", listed=[("org.x:lib", "1.0")]), held)
+    assert why(r, "cyclonedx") == {A: "their data disagree"} and compare.exit_code(r) == 1
+    held["vulnerabilities"][1]["analysis"] = {"state": "not_affected"}
+    assert why(run(language("jar", (A, "org.x:lib", "1.0")), held), "trivy") == {A: "left out"}
 
 
 def test_another_version_only_of_a_report_that_lists_its_packages() -> None:
