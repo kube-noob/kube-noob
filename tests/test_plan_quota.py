@@ -504,7 +504,7 @@ def test_from_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = tmp_path / "shop.yaml"
     path.write_text(yaml.safe_dump_all([_o("Namespace", "shop", None), *_app(), FULL]), encoding="utf-8")
     assert main(["plan", "-f", str(path), "--complete", "kubectl -n shop rollout restart deploy web"]) == 1
-    assert "refused by a quota:" in capsys.readouterr().out
+    assert "new pods that are refused:" in capsys.readouterr().out
     assert main(["plan", "-f", str(path), "--complete", f"{_patch({'pods': '1'})} -n shop"]) == 1
     assert "cannot be made again once lost:" in capsys.readouterr().out
 
