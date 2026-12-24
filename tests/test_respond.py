@@ -158,7 +158,7 @@ def test_the_node_counts_as_theirs_where_the_pod_can_take_it() -> None:
     r = _ask(_world(_pod(box={"securityContext": {"privileged": True}}), beside, far))
     assert r["verdict"] == "way-open" and "take over the node n1" in r["waysOpen"][0]
     assert r["onNode"]["pods"] == ["bank/pay-1"] and r["onNode"]["accounts"] == ["ServiceAccount bank/web"]
-    assert {"secret": "bank/card", "why": "in another pod of the node n1"} in r["rotate"]
+    assert {"name": "bank/card", "why": "in another pod of the node n1"} in r["rotate"]
     assert "bank/other" not in json.dumps(r["rotate"]) and "kubectl cordon n1" in respond.script(r, "cut")
 
 
@@ -215,7 +215,7 @@ def test_what_its_token_did_is_told_from_what_others_did() -> None:
     )
     did, ways = r["did"], " ".join(r["waysOpen"])
     assert did["opened"] == ["shop/stripe"] and did["refused"] == 1
-    assert r["rotate"][0] == {"secret": "shop/stripe", "why": "read with the pod's token, by the audit log"}
+    assert r["rotate"][0] == {"name": "shop/stripe", "why": "read with the pod's token, by the audit log"}
     assert "it made cronjobs shop/backup" in ways and "gone-again" not in ways
     assert "it went into the pod shop/db-0" in ways and "a token for the account shop/ci" in ways
     assert did["elsewhere"][0]["from"] == "6.6.6.6" and "selfsubject" not in json.dumps(did["wrote"])
