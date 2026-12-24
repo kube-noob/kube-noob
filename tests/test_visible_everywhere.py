@@ -631,12 +631,17 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         encoding="utf-8",
     )
     assert json.loads(flows.read_text(encoding="utf-8").splitlines()[-1])["flow"]["drop_reason_desc"].startswith("full")
+    nodes = tmp_path / "nodes.json"
+    info = {"kubeletVersion": "v1.30.0", "containerRuntimeVersion": "containerd://2.1.4", "osImage": HOSTILE}
+    node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "status": {"nodeInfo": info}}
+    nodes.write_text(json.dumps(node))
     return {
         "M": str(manifest),
         "A": str(anchored),
         "NP": str(reviewed),
         "NF": str(flows),
         "CO": str(compliance),
+        "ND": str(nodes),
         "EV": str(events),
         "DEN": str(denial),
         "OUT": str(tmp_path / "out.json"),
@@ -701,8 +706,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy outage": [["-f", "M", "--complete"]],
     # Hostile exemption names are in tests/test_exemptions.py; the shared manifests hold none.
     "policy exemptions": [["-f", "M"]],
-    # Hostile node names and versions are in tests/test_nodes.py; the shared manifests hold no Node.
-    "posture nodes": [["-f", "M"]],
+    # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
+    "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],

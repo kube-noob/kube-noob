@@ -4,8 +4,9 @@ Usage (in CI, on a kind cluster): python scripts/nodes_kind_test.py
 
 It saves the Nodes and one kubelet's `/configz` as the documentation tells a user to, and reads them. Then it asks the
 kubelet itself, from inside the node and without a sign-in: may anybody list its pods on port 10250, and does the
-read-only port answer. It does so three times: as kind made the node, with the kubelet opened to everybody, and with
-the settings put back. What the report says must be what the kubelet did, each time. The versions the report read must
+read-only port answer. It asks again as an account with no rights. It does so as kind made the node, with the kubelet
+opened to everybody, with each half of that on its own, and with the settings put back. What the report says must be
+what the kubelet did, each time. The versions the report read must
 be the ones the node's own programs print.
 """
 
@@ -39,10 +40,11 @@ def on(node: str, *args: str, check: bool = True, stdin: str | None = None) -> s
     return run(DOCKER, "exec", *(["-i"] if stdin is not None else []), node, *args, check=check, stdin=stdin)
 
 
-def status(node: str, url: str) -> str:
-    """The HTTP status an unauthenticated request gets from inside the node; 000 when nothing answers."""
-    said = on(node, "curl", "-sk", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", url, check=False)
-    return said.strip()[-3:]
+def status(node: str, url: str, token: str = "") -> str:
+    """The HTTP status a request gets from inside the node; 000 when nothing answers. A token goes in on stdin."""
+    args = ["curl", "-sk", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-K", "-", url]
+    config = f'header = "Authorization: Bearer {token}"' if token else ""
+    return on(node, *args, check=False, stdin=config).strip()[-3:]
 
 
 def saved(node: str) -> str:
@@ -71,10 +73,17 @@ def main() -> int:
     node = names[0]
     original = on(node, "cat", CONFIG)
     before = load_documents(original)[0].data
-    opened = json.loads(json.dumps(before))
-    opened["authentication"]["anonymous"]["enabled"] = True
-    opened["authorization"]["mode"] = "AlwaysAllow"
-    opened["readOnlyPort"] = PORT
+
+    def changed(anonymous: bool, mode: str, port: int) -> str:
+        held = json.loads(json.dumps(before))
+        held["authentication"]["anonymous"]["enabled"] = anonymous
+        held["authorization"]["mode"] = mode
+        held["readOnlyPort"] = port
+        return json.dumps(held)
+
+    # `default` in `default` has no rights on a kind cluster.
+    token = run(KUBECTL, "-n", "default", "create", "token", "default", "--duration", "1h").strip()
+    print(f"::add-mask::{token}")
     failures = 0
 
     def expect(title: str, ok: bool, detail: str) -> None:
@@ -87,24 +96,41 @@ def main() -> int:
         report = nodes.report([("nodes.yaml", load_documents(held))], [(node, load_documents(raw))])
         found = {f["id"] for f in report["findings"] if f["id"].startswith("kubelet-")}
         pods = status(node, "https://127.0.0.1:10250/pods")
+        signed = status(node, "https://127.0.0.1:10250/pods", token)
         plain = status(node, f"http://127.0.0.1:{PORT}/pods")
-        said_open, said_port = "kubelet-open" in found, "kubelet-read-only-port" in found
+        # 401: who are you. 403: I took you for system:anonymous, and that may not. 200: here you are.
+        want = {"kubelet-read-only-port"} if plain == "200" else set()
+        if pods == "200":
+            want.add("kubelet-open")
+        elif signed == "200":
+            want.add("kubelet-allows-everyone-signed-in")
+        elif pods == "403":
+            want.add("kubelet-anonymous")
         got = json.loads(raw)["kubeletconfig"]
         keys = {k: got.get(k, "absent") for k in ("readOnlyPort", "seccompDefault", "podPidsLimit")}
         expect(
             title,
-            said_open == (pods == "200") and said_port == (plain == "200"),
-            f"said {sorted(found) or 'nothing'}; without a sign-in port 10250 answered {pods} and {PORT} {plain}; "
+            found == want and plain in {"200", "000"},
+            f"said {sorted(found) or 'nothing'}, the kubelet did {sorted(want) or 'nothing'}; without a sign-in port "
+            f"10250 answered {pods} and {PORT} {plain}, and {signed} to an account without rights; "
             f"configz {keys} anonymous={got['authentication']['anonymous']} mode={got['authorization'].get('mode')}",
         )
-        unsettled = [x["what"] for x in report["notDetermined"] if "kubelet settings" in x["what"]]
-        expect(f"{title}, settings read in full", not unsettled, f"not determined: {unsettled}")
+        alone = nodes.report([], [(node, load_documents(raw))])
+        expect(
+            f"{title}, settings read in full",
+            not alone["notDetermined"] and nodes.exit_code(alone) == (1 if want else 0),
+            f"{alone['verdict']}; not determined: {alone['notDetermined']}",
+        )
         return found
 
     try:
         expect("as kind made it is closed", not look("as kind made it"), "")
-        restart(node, json.dumps(opened))
-        expect("opened is found", {"kubelet-open", "kubelet-read-only-port"} <= look("opened on purpose"), "")
+        restart(node, changed(True, "AlwaysAllow", PORT))
+        expect("opened is found", look("opened on purpose") == {"kubelet-open", "kubelet-read-only-port"}, "")
+        restart(node, changed(False, "AlwaysAllow", 0))
+        expect("half open is found", look("signed in is enough") == {"kubelet-allows-everyone-signed-in"}, "")
+        restart(node, changed(True, "Webhook", 0))
+        expect("anonymous is found", look("no sign-in, no rights") == {"kubelet-anonymous"}, "")
     finally:
         restart(node, original)
     expect("closed again", not look("put back"), "")

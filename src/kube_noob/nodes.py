@@ -28,14 +28,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
-from kube_noob.node_fixes import CHECKED, FIXES, FRESH_DAYS, SUPPORT_SOURCE, SUPPORTED_UNTIL, Fix
+from kube_noob.node_fixes import CHECKED, FIXES, FRESH_DAYS, NEWEST, SUPPORT_SOURCE, SUPPORTED_UNTIL, Fix
 from kube_noob.yamlio import Document
 
 Obj = dict[str, Any]
 Version = tuple[int, int, int, int]
 
 _VERSION = re.compile(r"v?(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,5})([-+~].{0,100})?\Z", re.ASCII)
+#: A pre-release as upstream writes it, and anything that looks like one: 2.3.4-dev may or may not hold 2.3.4's fix.
 _PRE = re.compile(r"-(alpha|beta|rc)(\.?\d+)?\Z", re.ASCII)
+_PRE_LIKE = re.compile(r"(?i)(?<![a-z])(alpha|beta|rc|dev|pre|snapshot|nightly)(?![a-z])")
+_PLAIN = re.compile(r"[a-z0-9][a-z0-9.-]{0,40}\Z")
 #: What a node's operating system calls itself when a vendor builds the kubelet and the runtime for it.
 _VENDOR_OS = re.compile(r"(?i)red hat|coreos|bottlerocket|container-optimized|amazon linux|flatcar|talos|azure ?linux")
 _RUNTIMES = {"containerd": "containerd", "cri-o": "cri-o"}
@@ -48,7 +51,8 @@ _LIMITS = [
     "the node in 2025 and 2026. On the node, `runc --version` and `nvidia-ctk --version` say it.",
     "CVE-2025-1767 has no fix in any Kubernetes version: a pod with a gitRepo volume can read another pod's git "
     "repository on the same node. Refuse gitRepo volumes by policy.",
-    "The node's kernel and its other packages are not judged.",
+    f"The list holds {len(FIXES)} published fixes, not every one there is. The node's kernel and its other packages "
+    "are not judged.",
 ]
 
 
@@ -80,21 +84,23 @@ class Finding:
     detail: str
     fix: str
     source: str
+    #: What `--accept` takes for it: the id, and for a CVE the version that was looked up.
+    key: str = ""
     nodes: list[str] = field(default_factory=list)
-    accepted: bool = False
 
 
 @dataclass
 class _Report:
     findings: dict[tuple[str, ...], Finding] = field(default_factory=dict)
-    unsettled: dict[str, list[str]] = field(default_factory=dict)
+    #: (why, what `--accept` takes for it, or "" when nothing does) -> the nodes
+    unsettled: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     notes: dict[str, list[str]] = field(default_factory=dict)
 
     def find(self, key: tuple[str, ...], node: str, make: Finding) -> None:
         self.findings.setdefault(key, make).nodes.append(node)
 
-    def open(self, why: str, node: str) -> None:
-        self.unsettled.setdefault(why, []).append(node)
+    def open(self, why: str, node: str, key: str = "") -> None:
+        self.unsettled.setdefault((why, key), []).append(node)
 
     def note(self, what: str, node: str) -> None:
         self.notes.setdefault(what, []).append(node)
@@ -116,8 +122,8 @@ def read_version(raw: object) -> Read | None:
     m = _VERSION.match(raw) if isinstance(raw, str) else None
     if m is None:
         return None
-    pre = bool(m[4] and _PRE.match(m[4]))
-    return Read((int(m[1]), int(m[2]), int(m[3]), 0 if pre else 1), m[0], bool(m[4]) and not pre)
+    pre = bool(m[4] and _PRE_LIKE.search(m[4]))
+    return Read((int(m[1]), int(m[2]), int(m[3]), 0 if pre else 1), m[0], bool(m[4]) and not _PRE.match(m[4]))
 
 
 def _within(v: Version, spans: Iterable[tuple[str, str]]) -> str | None:
@@ -129,18 +135,25 @@ def _within(v: Version, spans: Iterable[tuple[str, str]]) -> str | None:
     return None
 
 
-def _clears(component: str, v: Version, windows: bool) -> str | None:
-    """The first version at or above ``v`` that every listed fix for this component is in, or None if none is known."""
+def _clears(component: str, v: Version, windows: bool) -> tuple[str, bool]:
+    """(the first version at or above ``v`` that no listed range holds, whether every fix is known to be in it)."""
     fixes = [f for f in FIXES if f.component == component and (windows or not f.windows_only)]
     at, shown = v, ""
-    for _ in range(len(fixes) * 6 + 1):
-        ends = [e for f in fixes if (e := _within(at, f.affected)) is not None]
-        if not ends:
-            silent = [f for f in fixes if _within(at, f.silent) is not None]
-            return None if silent or not shown else shown
-        shown = max(ends, key=_key)
+    while ends := [e for f in fixes if (e := _within(at, f.affected)) is not None]:
+        shown = max(ends, key=_key)  # past the version it was in, so this ends
         at = _key(shown)
-    return None
+    return shown, all(_within(at, f.silent) is None for f in fixes)
+
+
+def _upgrade(component: str, v: Version, windows: bool, today: date) -> str:
+    to, whole = _clears(component, v, windows)
+    said = f"Upgrade {component} to {to} or later" + (", which has every fix listed here." if whole else ".")
+    if not whole:
+        said += " For another fix in this list it is not settled whether that version has it."
+    until = SUPPORTED_UNTIL.get(_key(to)[1]) if component == "kubelet" else None
+    if until and today > until:
+        said += f" Upstream support for that line ended on {until}, so go on to a supported one."
+    return said
 
 
 # -- what a Node says -----------------------------------------------------------------------------------------------
@@ -155,11 +168,14 @@ def read_nodes(files: Sequence[tuple[str, Sequence[Document]]], out: _Report) ->
     for path, docs in files:
         for doc in docs:
             o = doc.data
-            if not isinstance(o, dict) or o.get("kind") != "Node" or o.get("apiVersion") != "v1":
+            if not isinstance(o, dict) or o.get("kind") != "Node":
                 continue
             where = f"{path}:{doc.start_line}"
             meta = o.get("metadata")
             name = _text(meta.get("name")) if isinstance(meta, dict) else ""
+            if o.get("apiVersion") != "v1":
+                out.open("a Node that is not apiVersion v1, so it was not read", name or where)
+                continue
             if not name:
                 out.open("a Node without a name", where)
                 continue
@@ -186,7 +202,14 @@ def _node(name: str, where: str, info: Obj, out: _Report) -> Node:
     kind, _, version = raw.partition("://")
     n.runtime = _RUNTIMES.get(kind, "")
     if not n.runtime:
-        out.open("the container runtime is missing or is one this has no list of fixes for", name)
+        other = kind if version and _PLAIN.match(kind) else ""
+        out.open(
+            f"no fixes are listed for the container runtime {other}"
+            if other
+            else "the container runtime is missing or cannot be read",
+            name,
+            f"runtime={other}" if other else "",
+        )
     else:
         n.runtime_version = read_version(version)
         if n.runtime_version is None:
@@ -203,7 +226,13 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
             continue
         for f in FIXES:
             if f.component == component:
-                _judge_fix(n, f, read, out)
+                _judge_fix(n, f, read, out, today)
+        if component in NEWEST and read.key[:2] > NEWEST[component]:
+            out.open(
+                f"{component} {_line(read)} is newer than the release lines the advisories were read for",
+                n.name,
+                f"{component}={read.shown}",
+            )
     if n.kubelet is None:
         return
     major, minor = n.kubelet.key[:2]
@@ -217,6 +246,7 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
                 f"upstream support for Kubernetes 1.{minor} ended {ended}; a vendor may support its own build for "
                 "longer, and this does not carry vendors' dates",
                 n.name,
+                f"unsupported-kubelet=1.{minor}",
             )
             return
         out.find(
@@ -229,21 +259,26 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
                 f"Upstream support ended {ended}: a hole found since then is not fixed in this version.",
                 "Upgrade to a supported minor version.",
                 SUPPORT_SOURCE,
+                f"unsupported-kubelet=1.{minor}",
             ),
         )
 
 
-def _judge_fix(n: Node, f: Fix, read: Read, out: _Report) -> None:
+def _judge_fix(n: Node, f: Fix, read: Read, out: _Report, today: date) -> None:
+    # A vendor's build and upstream's can print one number, and looking up one says nothing about the other.
+    key = f"{f.cve}={read.shown}" + (" (vendor build)" if n.vendor else "")
     if f.windows_only and n.system != "windows":
-        if not n.system:
-            out.open(f"{f.cve} is for Windows nodes, and the Node does not say its operating system", n.name)
+        if not n.system and _within(read.key, f.affected) is not None:
+            out.open(f"{f.cve} is for Windows nodes, and the Node does not say its operating system", n.name, key)
         return
     end = _within(read.key, f.affected)
     if end is None:
         if _within(read.key, f.silent) is not None:
             out.open(
-                f"{f.cve}: its advisory does not say whether {f.component} {_line(read)} is affected ({f.source})",
+                f"{f.cve} ({f.severity}): what was read does not settle whether {f.component} {read.shown} is affected "
+                f"({f.source}). {f.note}".rstrip(),
                 n.name,
+                key,
             )
         return
     if n.vendor:
@@ -252,22 +287,21 @@ def _judge_fix(n: Node, f: Fix, read: Read, out: _Report) -> None:
             "vendor's build, which may carry the fix under the older number. Look it up at the vendor "
             f"({f.source})",
             n.name,
+            key,
         )
         return
-    clear = _clears(f.component, read.key, n.system == "windows")
+    windows = n.system == "windows"
     out.find(
-        (f.cve, read.shown),
+        (f.cve, read.shown, n.system),
         n.name,
         Finding(
             f.cve,
             f.severity,
             f"{f.component} {read.shown}: {f.what}",
-            f"Fixed upstream in {end}. It takes {f.needs}. If your distribution patched this version itself, "
-            f"accept it with --accept {f.cve}.",
-            f"Upgrade {f.component} to {clear} or later, which has every fix listed here."
-            if clear
-            else f"Upgrade {f.component} to {end} or later.",
+            f"Fixed upstream in {end}. It takes {f.needs}. {f.note}".rstrip(),
+            _upgrade(f.component, read.key, windows, today),
             f.source,
+            key,
         ),
     )
 
@@ -292,6 +326,10 @@ def _settings(docs: Sequence[Document]) -> tuple[Obj, bool]:
         raise _Unreadable("a key is written twice in the kubelet settings, and which one counts depends on the reader")
     o = held[0].data
     if isinstance(o, dict) and isinstance(o.get("kubeletconfig"), dict):
+        if len(o) != 1:
+            raise _Unreadable(
+                "the kubelet settings file holds more than the answer of /configz, so what counts is unclear"
+            )
         return o["kubeletconfig"], True
     if isinstance(o, dict) and o.get("kind") == _KUBELET_KIND:
         if o.get("apiVersion") != "kubelet.config.k8s.io/v1beta1":
@@ -332,17 +370,14 @@ def judge_settings(o: Obj, live: bool) -> tuple[list[Finding], list[str], list[s
         unsettled.append("readOnlyPort is not a port number")
         port = 0
     found = []
-    if mode == "AlwaysAllow" and anonymous is not False:
+    if mode == "AlwaysAllow" and anonymous is True:
         found.append(
             Finding(
                 "kubelet-open",
-                "critical" if anonymous is True else "high",
-                "the kubelet lets anybody run commands in any pod of the node"
-                if anonymous is True
-                else "the kubelet allows every request it accepts",
-                "authorization.mode is AlwaysAllow"
-                + (" and authentication.anonymous.enabled is true" if anonymous is True else "")
-                + ": whoever reaches its port 10250 can read, run and stop what is on the node.",
+                "critical",
+                "the kubelet lets anybody run commands in any pod of the node",
+                "authorization.mode is AlwaysAllow and authentication.anonymous.enabled is true: whoever reaches its "
+                "port can read, run and stop what is on the node.",
                 "Set authentication.anonymous.enabled: false and authorization.mode: Webhook.",
                 _KUBELET_DOC,
             )
@@ -371,13 +406,14 @@ def judge_settings(o: Obj, live: bool) -> tuple[list[Finding], list[str], list[s
             )
         )
     if port:
+        inside = _at(o, "address") in ("127.0.0.1", "::1")
         found.append(
             Finding(
                 "kubelet-read-only-port",
-                "medium",
-                "the kubelet shows the node's pods to anybody, without a sign-in",
+                "low" if inside else "medium",
+                "the kubelet shows the node's pods without a sign-in",
                 f"readOnlyPort is {port}: the names, images and environment of the node's pods are readable by "
-                "whoever reaches the port, pods included.",
+                + ("anything on the node itself." if inside else "whoever reaches the port, pods included."),
                 "Set readOnlyPort: 0.",
                 _KUBELET_DOC,
             )
@@ -403,7 +439,8 @@ def report(
     today: date | None = None,
 ) -> dict[str, Any]:
     """``settings`` is (node name, the documents of its settings file). ``no_overrides``: the caller checked that no
-    flag and no drop-in file changes what those files say. ``accepted`` names findings, by id, to show and not count."""
+    flag and no drop-in file changes what those files say. ``accepted`` is what somebody looked into, as the report
+    prints it: a CVE only for the version it was looked up for, so that no other node goes with it."""
     from kube_noob.sanitize import visible
 
     today = today or datetime.now(UTC).date()
@@ -432,20 +469,18 @@ def report(
             "nothing against it",
             "-",
         )
-    known = {f.id for f in out.findings.values()} | {
-        f.cve for f in FIXES if [w for w in out.unsettled if w.startswith(f.cve)]
-    }
-    take = {str(a) for a in accepted}
-    for a in sorted(take - known):
-        out.open(f"nothing here is named {visible(a)}, so accepting it says nothing", "-")
-    take &= known
     for f in out.findings.values():
-        f.accepted = f.id in take
-    settled = {w: who for w, who in out.unsettled.items() if w.split(":")[0].split(" ")[0] not in take}
-    rows = sorted(out.findings.values(), key=lambda f: (f.accepted, _ORDER.index(f.severity), f.id, f.title))
-    counted = [f for f in rows if not f.accepted]
+        f.key = f.key or f.id
+    known = {f.key for f in out.findings.values()} | {key for _, key in out.unsettled if key}
+    asked = {str(a) for a in accepted}
+    for a in sorted(asked - known):
+        out.open(f"nothing here is accepted as {visible(a)}: give it exactly as the report prints it", "-")
+    take = asked & known
+    rows = sorted(out.findings.values(), key=lambda f: (f.key in take, _ORDER.index(f.severity), f.id, f.title))
+    counted = [f for f in rows if f.key not in take]
+    left = {k: who for k, who in out.unsettled.items() if k[1] not in take}
     return {
-        "verdict": "at-risk" if counted else "not-determined" if settled else "ok",
+        "verdict": "at-risk" if counted else "not-determined" if left else "ok",
         "nodes": len(nodes),
         "kubeletSettings": len(judged),
         "fixesChecked": CHECKED.isoformat(),
@@ -458,12 +493,14 @@ def report(
                 "fix": visible(f.fix),
                 "source": f.source,
                 "nodes": [visible(n) for n in sorted(set(f.nodes))],
-                "accepted": f.accepted,
+                "acceptAs": visible(f.key),
+                "accepted": f.key in take,
             }
             for f in rows
         ],
-        "notDetermined": _who(settled, visible),
-        "notes": _who(out.notes, visible),
+        "notDetermined": _who(left, visible),
+        "acceptedUndetermined": _who({k: who for k, who in out.unsettled.items() if k[1] in take}, visible),
+        "notes": _who({(what, ""): who for what, who in out.notes.items()}, visible),
         "limits": [
             *_LIMITS,
             *([] if settings else ["The kubelet's settings are not read: give them with --kubelet-config."]),
@@ -471,10 +508,14 @@ def report(
     }
 
 
-def _who(rows: dict[str, list[str]], visible: Any) -> list[dict[str, Any]]:
+def _who(rows: dict[tuple[str, str], list[str]], visible: Any) -> list[dict[str, Any]]:
     return [
-        {"what": visible(what), "nodes": [visible(n) for n in sorted(set(who)) if n != "-"]}
-        for what, who in rows.items()
+        {
+            "what": visible(what),
+            "nodes": [visible(n) for n in sorted(set(who)) if n != "-"],
+            **({"acceptAs": visible(key)} if key else {}),
+        }
+        for (what, key), who in rows.items()
     ]
 
 
@@ -516,12 +557,23 @@ def text(r: dict[str, Any]) -> str:
         lines.append(f"{mark} {f['id']}: {f['title']}")
         lines.append(f"  nodes: {_names(f['nodes'])}")
         lines.append(f"  {f['detail']}")
-        lines.append("  accepted with --accept: not counted" if f["accepted"] else f"  fix: {f['fix']}")
+        if f["accepted"]:
+            lines.append("  accepted with --accept: not counted")
+        else:
+            lines.append(f"  fix: {f['fix']}")
+            lines.append(f"  looked into and fine? --accept '{f['acceptAs']}'")
         lines.append(f"  source: {f['source']}")
-    for title, rows in (("not determined", r["notDetermined"]), ("worth knowing, not counted", r["notes"])):
+    for title, rows in (
+        ("not determined", r["notDetermined"]),
+        ("not determined, accepted with --accept and not counted", r["acceptedUndetermined"]),
+        ("worth knowing, not counted", r["notes"]),
+    ):
         if rows:
             lines.append(f"{title}:")
-            lines += [f"  - {x['what']}" + (f" [{_names(x['nodes'])}]" if x["nodes"] else "") for x in rows]
+        for x in rows:
+            lines.append(f"  - {x['what']}" + (f" [{_names(x['nodes'])}]" if x["nodes"] else ""))
+            if title == "not determined" and "acceptAs" in x:
+                lines.append(f"    looked into and fine? --accept '{x['acceptAs']}'")
     lines.append("limits:")
     lines += [f"  - {x}" for x in r["limits"]]
     return "\n".join(lines)

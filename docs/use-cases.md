@@ -264,13 +264,18 @@ It compares the kubelet, containerd and CRI-O of every node with the published f
 and names the version that has every fix it lists. Each finding links its advisory. It exits 0 when nothing was found,
 1 for at least one finding and 5 when something was not settled:
 
-- **A vendor's build** (OpenShift, EKS, GKE, k3s, a distribution's package) below the upstream fix is not determined.
-  Vendors put fixes into older version numbers. Look the CVE up at the vendor, then pass `--accept CVE-...` to show it
-  and not count it.
-- **An advisory that says nothing about your release line** is not an answer that it is safe.
-- **The list of fixes is dated.** 90 days after its last check, a node with nothing against it is not determined.
+- **A vendor's build** (OpenShift, EKS, GKE, k3s, or a version with a package suffix) below the upstream fix is not
+  determined. Vendors put fixes into older version numbers. A plain number, which some Debian and Ubuntu packages also
+  print, is read as upstream's and is a finding.
+- **A version the advisories leave open**, a release line newer than they were read for, or a pre-release of the fix.
+- **An old list.** 90 days after its last check, a node with nothing against it is not determined.
 
-A Node object does not carry the version of runc or of the NVIDIA toolkit, and the report says so each time.
+Looked one up and it is patched? Pass `--accept` with the text the report prints under it, such as
+`--accept 'CVE-2026-53488=1.7.27-k3s1 (vendor build)'`. It covers that CVE in that version only, and stays in the report.
+
+A Node object does not carry the version of runc or of the NVIDIA toolkit, and the report says so each time. The list
+holds the fixes that matter most for a node, not every one there is. With more than 1,000 nodes, export them in parts
+with a label selector and give each file with `-f`.
 
 To judge the kubelet's settings too, save what the running kubelet uses, one file per node:
 
@@ -280,6 +285,7 @@ kube-noob posture nodes -f nodes.yaml --kubelet-config settings/
 ```
 
 It finds a kubelet that allows every request, one that accepts requests without a sign-in, and an open read-only port.
+The file's name is the node's; `--kubelet-config worker-1=saved.txt` names it for any other file.
 kube-noob never makes that request itself: it takes the `nodes/proxy` permission, which also allows running commands in
 every pod of the node. Have an administrator save the file. A `KubeletConfiguration` file works as well, but a flag or
 a drop-in file wins over it, so the answer is not determined until you pass `--no-kubelet-overrides`. CI opens a real

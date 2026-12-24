@@ -78,10 +78,11 @@ def test_the_list_itself_is_sound() -> None:
         assert f.component in {"kubelet", "containerd", "cri-o"} and f.severity in nodes._ORDER and f.affected
         assert f.source.startswith("https://")
         spans = [(nodes._key(a), nodes._key(b)) for a, b in f.affected]
-        assert spans == sorted(spans) and all(a < b for a, b in spans)
+        assert spans == sorted(spans) and all(a <= b for a, b in spans)
         assert all(b <= c for (_, b), (c, _) in pairwise(spans)), f.cve
         for start, end in f.silent:
-            assert nodes._within((*nodes._key(start)[:3], 1), f.affected) is None, f.cve
+            at = (*nodes._key(start)[:3], 1)
+            assert nodes._within(at, f.affected) is None or start == "0", f.cve
             assert end == "" or nodes._key(start) < nodes._key(end)
     assert len({f.cve for f in node_fixes.FIXES}) == len(node_fixes.FIXES)
     minors = sorted(node_fixes.SUPPORTED_UNTIL)
@@ -92,8 +93,27 @@ def test_the_list_itself_is_sound() -> None:
 def test_a_release_line_the_advisory_does_not_mention_is_not_called_safe() -> None:
     r = run(node(runtime="containerd://2.0.10"))
     assert (r["verdict"], nodes.exit_code(r)) == ("not-determined", 5)
-    assert "CVE-2026-53492" in open_(r) and "2.0 is affected" in open_(r)
-    assert "CVE-2026-92574" in open_(run(node(runtime="cri-o://1.37.0")))
+    assert "CVE-2026-50195" in open_(r) and "does not settle whether containerd 2.0.10" in open_(r)
+    assert "CVE-2026-53492" not in open_(r), "its advisory prints its ranges, and 2.0 is in none"
+    for held in ("1.37.0", "1.36.6", "1.33.9"):
+        assert "CVE-2026-92574" in open_(run(node(runtime=f"cri-o://{held}")))
+
+
+@pytest.mark.parametrize(
+    "runtime", ["containerd://2.5.0", "containerd://2.5.0-rc.0", "containerd://9.9.9", "cri-o://1.38.0"]
+)
+def test_a_line_newer_than_the_advisories_is_not_called_safe(runtime: str) -> None:
+    r = run(node(runtime=runtime))
+    assert nodes.exit_code(r) == 5 and "newer than the release lines" in open_(r)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["-rc.1-12-gdeadbeef", "~rc1", "-RC.1", "-rc.1.dirty", "-dev", "-beta.0.5+abc", "-nightly.20261201", "-SNAPSHOT"],
+)
+def test_something_like_a_pre_release_of_the_fix_is_not_the_fix(suffix: str) -> None:
+    assert "CVE-2026-95837" in open_(run(node(runtime=f"containerd://2.3.4{suffix}"))), suffix
+    assert run(node(runtime="containerd://2.3.4-1.fc41.aarch64"))["verdict"] == "ok"
 
 
 @pytest.mark.parametrize(
@@ -147,22 +167,31 @@ def test_the_upgrade_named_really_clears_the_list() -> None:
     for component, start in (
         ("containerd", "2.1.4"),
         ("containerd", "2.3.0"),
-        ("cri-o", "1.35.1"),
         ("kubelet", "1.35.0"),
     ):
         read = nodes.read_version(start)
         assert read is not None
-        to = nodes._clears(component, read.key, windows=True)
-        assert to is not None
+        to, whole = nodes._clears(component, read.key, windows=True)
+        assert whole
         given = {"kubelet": f"v{to}"} if component == "kubelet" else {"runtime": f"{component}://{to}"}
         assert run(node(**given, operatingSystem="windows"))["verdict"] == "ok", (component, to)
 
 
-def test_no_upgrade_is_promised_when_an_advisory_is_silent_about_it() -> None:
-    r = run(node(runtime="containerd://2.0.1"))
-    assert {f["fix"] for f in r["findings"] if f["id"] == "CVE-2026-53488"} == {
-        "Upgrade containerd to 2.0.10 or later."
-    }
+@pytest.mark.parametrize("start", ["containerd://1.6.30", "containerd://2.0.5", "cri-o://1.28.0", "cri-o://1.35.1"])
+def test_no_upgrade_leads_into_another_listed_hole(start: str) -> None:
+    fixes = {f["fix"] for f in run(node(runtime=start))["findings"]}
+    assert len(fixes) == 1, "one version is named, whichever hole it is asked about"
+    said = fixes.pop()
+    to = said.partition(" to ")[2].partition(" or later")[0]
+    after = run(node(runtime=f"{start.partition('://')[0]}://{to}"))
+    assert not after["findings"]
+    settled = not [x for x in after["notDetermined"] if "does not settle" in x["what"]]
+    assert ("which has every fix" in said) is settled and ("it is not settled" in said) is not settled
+
+
+def test_an_upgrade_onto_an_ended_line_says_so() -> None:
+    said = {f["id"]: f["fix"] for f in run(node(kubelet="v1.30.0"))["findings"]}
+    assert "1.30.10 or later" in said["CVE-2024-10220"] and "ended on 2025-07-15" in said["CVE-2024-10220"]
 
 
 def test_a_windows_fix_is_asked_of_windows_nodes_only() -> None:
@@ -223,23 +252,53 @@ def test_a_key_written_twice_is_not_read() -> None:
 def test_accept_shows_and_does_not_count() -> None:
     held = node(kubelet="v1.35.8", runtime="containerd://2.3.4", operatingSystem="windows")
     assert ids(run(held)) == {"CVE-2026-76654"}
-    r = run(held, accept=["CVE-2026-76654"])
+    r = run(held, accept=["CVE-2026-76654=v1.35.8"])
     assert r["verdict"] == "ok" and r["findings"][0]["accepted"] and "kept CVE-2026-76654" in nodes.text(r)
-    r = run(held, accept=["CVE-2026-76654", "CVE-1999-0001"])
+    r = run(held, accept=["CVE-2026-76654=v1.35.8", "CVE-1999-0001"])
     assert nodes.exit_code(r) == 5 and "CVE-1999-0001" in open_(r)
 
 
 def test_accept_takes_an_id_and_not_the_first_word_of_a_reason() -> None:
     r = run(node("a"), node("b"), settings=[("a", configz())], accept=["no"])
-    assert "no kubelet settings are given" in open_(r) and "nothing here is named no" in open_(r)
+    assert "no kubelet settings are given" in open_(r) and "accepted as no" in open_(r)
 
 
 def test_accept_settles_a_vendors_build_for_that_cve_only() -> None:
     held = node(runtime="containerd://2.3.3-k3s1")
     assert "CVE-2026-95837" in open_(run(held))
-    assert run(held, accept=["CVE-2026-95837"])["verdict"] == "ok"
-    both = run(node(runtime="containerd://2.3.1-k3s1"), accept=["CVE-2026-95837"])
+    r = run(held, accept=["CVE-2026-95837=2.3.3-k3s1 (vendor build)"])
+    assert r["verdict"] == "ok" and "accepted with --accept and not counted" in nodes.text(r)
+    assert "CVE-2026-95837" in r["acceptedUndetermined"][0]["what"], "accepted is shown, never dropped"
+    both = run(node(runtime="containerd://2.3.1-k3s1"), accept=["CVE-2026-95837=2.3.1-k3s1 (vendor build)"])
     assert "CVE-2026-95837" not in open_(both) and "CVE-2026-53488" in open_(both)
+
+
+def test_looking_up_one_version_clears_no_other_node() -> None:
+    """A vendor's 2.3.3 that was looked up says nothing about upstream's 2.3.3 on the node beside it."""
+    vendor = node("eks", osImage="Amazon Linux 2023", runtime="containerd://2.3.3")
+    key = next(x["acceptAs"] for x in run(vendor)["notDetermined"] if "CVE-2026-95837" in x["what"])
+    r = run(vendor, node("own", runtime="containerd://2.3.3"), accept=[key])
+    assert nodes.exit_code(r) == 1 and r["findings"][0]["nodes"] == ["own"]
+
+
+def test_every_key_the_report_prints_is_one_it_takes() -> None:
+    held = [
+        node("a", runtime="containerd://2.0.1"),
+        node("b", kubelet="v1.31.0-eks-1", runtime="docker://27.1.0"),
+        node("c", kubelet="v1.30.0", runtime="cri-o://1.28.0"),
+        node("d", runtime="containerd://2.9.0"),
+    ]
+    given = [(n, configz(True, "AlwaysAllow", readOnlyPort=10255)) for n in "abcd"]
+    r = run(*held, settings=given)
+    keys = [x["acceptAs"] for x in (*r["findings"], *r["notDetermined"])]
+    assert len(keys) > 10 and all(k in nodes.text(r) for k in keys)
+    assert run(*held, settings=given, accept=keys)["verdict"] == "ok"
+
+
+def test_a_node_of_another_version_is_named_and_not_skipped() -> None:
+    for version in (None, "V1", "v2"):
+        r = run(node("good"), {**node("other", kubelet="v1.20.0"), "apiVersion": version})
+        assert nodes.exit_code(r) == 5 and r["notDetermined"][0]["nodes"] == ["other"]
 
 
 # -- the kubelet's settings -----------------------------------------------------------------------------------------
@@ -278,11 +337,18 @@ def test_what_the_running_kubelet_uses(held: Any, want: dict[str, str]) -> None:
         {"kind": "Status", "apiVersion": "v1", "status": "Failure", "code": 403},
         declared(apiVersion="kubelet.config.k8s.io/v1"),
         [],
+        {**declared(authorization={"mode": "AlwaysAllow"}), **configz()},
+        {**configz(), "extra": 1},
     ],
 )
 def test_settings_that_do_not_say_are_never_fine(held: Any) -> None:
     r = run(settings=[("n1", held)])
     assert nodes.exit_code(r) == 5 and not r["findings"], held
+
+
+def test_a_read_only_port_on_the_loopback_is_told_as_less() -> None:
+    r = run(settings=[("n1", configz(readOnlyPort=10255, address="127.0.0.1"))])
+    assert r["findings"][0]["severity"] == "low" and "on the node itself" in r["findings"][0]["detail"]
 
 
 def test_a_file_is_what_was_asked_for_until_somebody_checked_the_flags() -> None:
@@ -319,6 +385,7 @@ def _write(tmp_path: Path, **files: Any) -> Path:
 def test_the_command_reads_a_node_list_and_a_directory_of_settings(tmp_path: Path, capsys: Any) -> None:
     (tmp_path / "s").mkdir()
     _write(tmp_path / "s", a=configz(), b=configz(True, "AlwaysAllow"))
+    (tmp_path / "s" / ".DS_Store").write_bytes(b"\x00")
     held = {"apiVersion": "v1", "kind": "NodeList", "items": [node("a"), node("b")]}
     (tmp_path / "nodes.yaml").write_text(json.dumps(held))
     argv = ["posture", "nodes", "-f", str(tmp_path / "nodes.yaml"), "--kubelet-config", str(tmp_path / "s")]
@@ -342,6 +409,8 @@ def test_wrong_use_is_refused(tmp_path: Path, capsys: Any) -> None:
     (tmp_path / "s" / "notes.txt").write_text("x")
     assert main(["posture", "nodes", "--kubelet-config", str(tmp_path / "s")]) == 2
     assert main(["posture", "nodes", "--kubelet-config", f"a={tmp_path / 's'}"]) == 2
+    (tmp_path / "bin").write_bytes(b"\xff\xfe\x00")
+    assert main(["posture", "nodes", "--kubelet-config", f"a={tmp_path / 'bin'}"]) == 2
     capsys.readouterr()
 
 

@@ -1,8 +1,8 @@
 """Which upstream versions carry the fix, for what a Node object says it runs (G618).
 
-Every range is copied from the advisory named beside it, read on ``CHECKED``. An advisory that prints only the fixed
-versions is taken to mean every earlier version of those release lines. A line it does not mention is in ``silent``,
-and is not determined rather than not affected. Fixes the kubelet and the
+Every range is copied from the advisory named beside it, read on ``CHECKED``. A release line outside the ranges an
+advisory prints is not affected. Where an advisory prints no range for a line that existed, or two sources disagree,
+the line is in ``silent`` and is not determined. Fixes the kubelet and the
 runtime cannot show (runc, the NVIDIA toolkit) are not here, because a Node object does not carry their versions.
 """
 
@@ -14,6 +14,8 @@ from datetime import date
 CHECKED = date(2026, 12, 23)
 #: After this many days the list is old: a node with nothing against it is then not determined.
 FRESH_DAYS = 90
+#: The newest release line that existed when the advisories were read. They say nothing about a later one.
+NEWEST = {"containerd": (2, 4), "cri-o": (1, 37)}
 
 _OSS = "https://www.openwall.com/lists/oss-security/"
 _GITLAB = "https://advisories.gitlab.com/golang/github.com/cri-o/cri-o/"
@@ -28,12 +30,13 @@ class Fix:
     severity: str  # as the advisory prints it, or from its printed CVSS score
     what: str
     needs: str
-    #: (first affected, first fixed). "0" is every version before the fix.
+    #: (first affected, first fixed). "0" is every version before the fix; a span starts with its pre-releases.
     affected: tuple[tuple[str, str], ...]
     source: str
     #: Release lines the advisory says nothing about, as (from, before); "" is without end.
     silent: tuple[tuple[str, str], ...] = ()
     windows_only: bool = False
+    note: str = ""
 
 
 FIXES: tuple[Fix, ...] = (
@@ -72,8 +75,7 @@ FIXES: tuple[Fix, ...] = (
         "a checkpoint image can ask for host devices",
         "the right to create a pod, with device injection (CDI) in use on the node",
         (("2.1.0", "2.1.9"), ("2.2.0", "2.2.5"), ("2.3.0", "2.3.2")),
-        _OSS + "2026/06/19/2",
-        (("0", "2.1.0"),),
+        _CONTAINERD + "GHSA-33vj-92qq-66hc",
     ),
     Fix(
         "CVE-2026-53489",
@@ -82,8 +84,7 @@ FIXES: tuple[Fix, ...] = (
         "a checkpoint image can show a file of the node through the pod's logs",
         "a crafted checkpoint image",
         (("2.1.0", "2.1.9"), ("2.2.0", "2.2.5"), ("2.3.0", "2.3.2")),
-        _OSS + "2026/06/19/2",
-        (("0", "2.1.0"),),
+        _CONTAINERD + "GHSA-rgh6-rfwx-v388",
     ),
     Fix(
         "CVE-2024-25621",
@@ -91,7 +92,7 @@ FIXES: tuple[Fix, ...] = (
         "high",
         "containerd's directories can be read or changed by other users of the node",
         "an account on the node",
-        (("0", "1.7.29"), ("2.0.0", "2.0.7"), ("2.1.0", "2.1.5")),
+        (("0", "1.7.29"), ("2.0.0", "2.0.7"), ("2.1.0", "2.1.5"), ("2.2.0", "2.2.0")),
         "https://osv.dev/CVE-2024-25621",
     ),
     Fix(
@@ -101,8 +102,7 @@ FIXES: tuple[Fix, ...] = (
         "a crafted image can exhaust containerd's memory and stop it",
         "a crafted image",
         (("1.7.0", "1.7.33"), ("2.0.0", "2.0.10"), ("2.1.0", "2.1.9"), ("2.2.0", "2.2.5"), ("2.3.0", "2.3.2")),
-        _OSS + "2026/06/19/2",
-        (("0", "1.7.0"),),
+        _CONTAINERD + "GHSA-jpcc-p29g-p8mq",
     ),
     Fix(
         "CVE-2026-92574",
@@ -112,7 +112,11 @@ FIXES: tuple[Fix, ...] = (
         "the right to create a pod, and a crafted checkpoint image",
         (("1.34.0", "1.34.14"), ("1.35.0", "1.35.9"), ("1.36.0", "1.36.6")),
         "https://access.redhat.com/security/cve/CVE-2026-92574",
-        (("0", "1.34.0"), ("1.37.0", "")),
+        # Red Hat names these fixed versions and says they are not released; CRI-O's release page lists later ones and
+        # does not mention the CVE. OpenShift is affected from 4.17, which is CRI-O 1.30.
+        (("1.30.0", "1.34.0"), ("1.34.14", "1.35.0"), ("1.35.9", "1.36.0"), ("1.36.6", "")),
+        note="On the day this was read, Red Hat's page said the fixed versions were not released yet: check CRI-O's "
+        "release notes for this CVE.",
     ),
     Fix(
         "CVE-2024-8676",
@@ -155,10 +159,10 @@ FIXES: tuple[Fix, ...] = (
         "kubelet",
         "medium",
         "checkpoint requests can fill the node's disk",
-        "the kubelet's read-only port, which is off unless it is turned on",
-        (("1.29.0", "1.29.14"), ("1.30.0", "1.30.10"), ("1.31.0", "1.31.6"), ("1.32.0", "1.32.2")),
+        "the kubelet's read-only port, which is off unless it is turned on, and a runtime that can make checkpoints",
+        (("1.30.0", "1.30.10"), ("1.31.0", "1.31.6"), ("1.32.0", "1.32.2")),
         _K8S + "130016",
-        (("0", "1.29.0"),),
+        (("1.29.0", "1.29.14"),),
     ),
     Fix(
         "CVE-2026-76654",

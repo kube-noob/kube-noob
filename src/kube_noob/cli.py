@@ -3519,7 +3519,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ID",
-        help="a finding you looked into, such as a CVE your distribution patched: shown and not counted; repeat",
+        help="one you looked into, exactly as the report prints it, such as "
+        "'CVE-2026-53488=1.7.27-k3s1 (vendor build)' for a version "
+        "your vendor patched: shown and not counted; repeat",
     )
 
     posub.add_parser(
@@ -7417,9 +7419,17 @@ def _kubelet_files(values: list[str]) -> list[tuple[str, str]]:
         if p.is_dir() and not held:
             raise ConfigError(f"--kubelet-config {value!r}: the directory is empty")
         for f in held:
-            if f.is_dir() or f.suffix not in ends:
-                raise ConfigError(f"--kubelet-config: {str(f)!r} is not a .json or .yaml file named after its node")
-            out.append((node or f.stem, f.read_text(encoding="utf-8")))
+            if p.is_dir() and f.name.startswith("."):
+                continue
+            if not node and (f.is_dir() or f.suffix not in ends):
+                raise ConfigError(
+                    f"--kubelet-config: {str(f)!r} is not a .json or .yaml file named after its node; "
+                    "NODE=FILE takes any"
+                )
+            try:
+                out.append((node or f.stem, f.read_text(encoding="utf-8")))
+            except UnicodeDecodeError as exc:
+                raise ConfigError(f"--kubelet-config: {str(f)!r} is not UTF-8 text") from exc
     return out
 
 
