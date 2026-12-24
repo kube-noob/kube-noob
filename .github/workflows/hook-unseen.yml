@@ -1,13 +1,15 @@
 name: hook-unseen
 
-# `kube-noob hook unseen` against the audit log of a real API server (G627). Its own workflow, because no other job has
-# a cluster that writes one.
+# `kube-noob hook unseen` (G627) and `posture accounts` (G642) against the audit log of a real API server. Their own
+# workflow, because no other job has a cluster that writes one.
 on:
   push:
     paths:
       - "src/kube_noob/unseen.py"
       - "src/kube_noob/hook_proof.py"
+      - "src/kube_noob/accounts.py"
       - "scripts/unseen_kind_test.py"
+      - "scripts/accounts_kind_test.py"
       - ".github/workflows/hook-unseen.yml"
   schedule:
     - cron: "17 6 * * 3"
@@ -23,7 +25,7 @@ concurrency:
 jobs:
   audit-log:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -46,5 +48,10 @@ jobs:
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
       - run: python scripts/unseen_kind_test.py --image "$NODE_IMAGE"
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
+      - name: Tokens nobody used, and rights somebody takes (G642)
+        if: always()
+        run: python scripts/accounts_kind_test.py --image "$NODE_IMAGE"
         env:
           NODE_IMAGE: ${{ matrix.node }}

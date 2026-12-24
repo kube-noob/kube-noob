@@ -3629,6 +3629,38 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "your vendor patched: shown and not counted; repeat",
     )
 
+    pac = posub.add_parser(
+        "accounts",
+        help="Which rights wait for an account that does not exist, and which API tokens nobody uses",
+        description="Finds bindings that name a ServiceAccount, or a namespace, that does not exist: whoever may "
+        "create it gets the rights. With the API server's audit log it also finds workloads that hold a token of an "
+        "account with rights and sent no request with it, so the token can go. It needs a log of at least a day, and "
+        "one from every API server. Offline: it reads files only. Exit codes: 0 nothing found, 1 at least one finding, "
+        "2 a usage error, 5 not determined. Example: kubectl get serviceaccounts,namespaces,pods,clusterroles,roles,"
+        "clusterrolebindings,rolebindings -A -o yaml > export.yaml && kube-noob posture accounts -f export.yaml",
+    )
+    pac.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pac.add_argument(
+        "--audit-log",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the API server's audit log, one event a line; repeat for several",
+    )
+    pac.add_argument(
+        "--every-api-server",
+        action="store_true",
+        help="you checked that the logs hold the requests of every API server; each writes its own",
+    )
+    pac.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it, such as 'waiting=shop/deployer': shown and "
+        "not counted; repeat",
+    )
+
     pgd = posub.add_parser(
         "guards",
         help="Which security tools are installed and protect nothing: only reporting, missing on nodes, or mute",
@@ -7701,6 +7733,25 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     return onenode.exit_code(report)
 
 
+def _posture_accounts(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture accounts` (G642)."""
+    from kube_noob import accounts
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    if a.every_api_server and not a.audit_log:
+        raise ConfigError("--every-api-server is about the logs: give them with --audit-log")
+    log = accounts.read_log(line for f in a.audit_log for line in _read(f).split("\n")) if a.audit_log else None
+    report = accounts.report(files, log, a.accept, every_api_server=a.every_api_server)
+    if a.format == "text":
+        _tprint(accounts.text(report))
+    else:
+        _emit(report, fmt)
+    return accounts.exit_code(report)
+
+
 def _posture_images(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture images` (G635)."""
     from kube_noob import running
@@ -7752,6 +7803,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "one-node": _posture_one_node,
         "off-switch": _posture_off_switch,
         "images": _posture_images,
+        "accounts": _posture_accounts,
     }
     if run := whole.get(a.posture_cmd):
         with _whole_cluster(f"posture {a.posture_cmd}"):

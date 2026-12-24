@@ -1905,6 +1905,44 @@ seen and no others.
 
 CI moves a tag between two pods on a real cluster, loads an image by hand and checks that both are found.
 
+### Which rights wait for somebody to take them, and which tokens does nobody use?
+
+A binding may name an account that does not exist, and Kubernetes says nothing. A chart was removed and left its
+binding to `cluster-admin`: whoever may create an account in that namespace has the cluster, and the built-in roles
+`edit` and `admin` may.
+
+```bash
+kubectl get serviceaccounts,namespaces,nodes,pods,replicasets,deployments,roles,rolebindings,clusterroles,clusterrolebindings \
+  -A -o yaml > export.yaml
+kube-noob posture accounts -f export.yaml
+```
+
+```text
+HIGH shop/deployer does not exist, and 1 binding(s) give it rights (ClusterRole cluster-admin)
+  Whoever may create accounts in namespace shop gets it; the built-in roles edit and admin may. That account may do anything in the cluster.
+```
+
+With the API server's audit log it also finds the workloads that hold a token of an account with rights and sent no
+request with it. Such a token is only good for whoever gets into the pod:
+
+```bash
+kube-noob posture accounts -f export.yaml --audit-log audit-1.log --audit-log audit-2.log --every-api-server
+```
+
+- Each API server writes its own log. Without `--every-api-server`, which says that you gave all of them, no token is
+  called unused.
+- The log has to cover a day, hold reads of some account, and the start of at least one pod of the workload: many
+  programs ask once, when they start.
+- A request names the pod whose token it came with, so two workloads with one account are told apart. One that names no
+  pod, or a pod that is gone, counts for every workload of the account.
+- A pod can show its token to something else, such as Vault. The log then has a TokenReview by whoever asked, and the
+  report names them. Check that before you set `automountServiceAccountToken: false`.
+
+It exits 0 when it finds nothing, 1 for a finding and 5 when the files do not settle it, such as an export without a
+namespace's accounts. A binding that waits on purpose, for an operator still to be installed, is kept with `--accept`.
+CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
+to the log of a real API server.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be
