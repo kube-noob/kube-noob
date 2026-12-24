@@ -2570,7 +2570,6 @@ A new workload with a higher priority on a full cluster makes the scheduler evic
 nothing of it. With a default PriorityClass nobody even has to name one. `plan` says it for `apply` and `scale`:
 
 ```text
-kube-noob plan: deny
 pushes out pods of a lower priority:
   - Deployment new/ingester asks for 2 new pods of priority 500, and the nodes have room for 0: the scheduler evicts
     pods of a lower priority to make more, from among those of shop/ingester
