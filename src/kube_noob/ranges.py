@@ -195,25 +195,25 @@ def lost(before: list[Rule], after: list[Rule]) -> list[Stretch]:
 
 
 def words(stretches: list[Stretch], most: int = 3) -> str:
-    """Addresses and ports in one phrase: any address on TCP 1-442, 10.1.0.0/16 on every port."""
+    """Addresses and ports in one phrase: any address on TCP 1-442; 10.1.0.0/16 on every port."""
     by: dict[tuple[int, tuple[Span, ...]], dict[str, list[Span]]] = {}
     for s in stretches:
         by.setdefault((s.family, s.spans), {}).setdefault(s.protocol, []).append((s.first, s.last))
-    parts: list[str] = []
-    for (family, spans), held in by.items():
-        where = Stretch(family, "TCP", 1, 1, spans).where
-        alike = {tuple(v) for v in held.values()}
-        if len(alike) == 1 and set(held) == set(PROTOCOLS):
-            only = next(iter(alike))
-            ports = "every port" if only == (_PORTS,) else f"port {_numbers([*only])}"
-        else:
-            ports = ", ".join(f"{p} {_numbers(v)}" if v != [_PORTS] else f"every {p} port" for p, v in held.items())
-        parts.append(f"{where} on {ports}")
-    if "any address" in {p.partition(" on ")[0] for p in parts}:
-        said = {p.partition(" on ")[2] for p in parts if p.startswith("any address on ")}
-        parts = [p for p in parts if not (p.startswith("any IPv6 address on ") and p.partition(" on ")[2] in said)]
-    more = len(parts) - most
-    return "; ".join(parts[:most]) + (f"; and {more} more" if more > 0 else "")
+    # What closes for every address of both families is said once.
+    if by.get((6, tuple(_ALL[6]))) == by.get((4, tuple(_ALL[4])), ()):
+        del by[6, tuple(_ALL[6])]
+    parts = [f"{Stretch(family, 'TCP', 1, 1, spans).where} on {_of(held)}"
+             for (family, spans), held in itertools.islice(by.items(), most)]  # fmt: skip
+    more = len(by) - most
+    return "; ".join(parts) + (f"; and {more} more" if more > 0 else "")
+
+
+def _of(held: dict[str, list[Span]]) -> str:
+    alike = {tuple(v) for v in held.values()}
+    if len(alike) == 1 and set(held) == set(PROTOCOLS):
+        only = next(iter(alike))
+        return "every port" if only == (_PORTS,) else f"port {_numbers([*only])}"
+    return ", ".join(f"{p} {_numbers(v)}" if v != [_PORTS] else f"every {p} port" for p, v in held.items())
 
 
 def _numbers(ports: list[Span]) -> str:

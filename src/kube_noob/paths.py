@@ -117,6 +117,7 @@ class _Paths:
             if found is None:
                 m.miss(f"{resource} could not be read, and one of them can overrule a NetworkPolicy")
             tiers += [{**o, "kind": kind} for o in found or []]
+        self.above = bool(tiers)
         runs = [o for o in m.need("cronjobs", None, "whether the next run of one loses a connection is not known")
                 if _sub(o, "spec", "suspend") is not True]  # fmt: skip
         self.groups = [*self._grouped(pods, policies), *self._scheduled(runs)]
@@ -296,7 +297,8 @@ class _Paths:
                                 ("Egress", outward, "it may connect to anywhere")):  # fmt: skip
             for g in held:
                 if self._isolated(0, g, way) and not self._isolated(1, g, way):
-                    m.out.opens.append(f"no NetworkPolicy holds {g.who} for {way} any more: {says}")
+                    but = ", unless a cluster-wide policy refuses it" if self.above else ""
+                    m.out.opens.append(f"no NetworkPolicy holds {g.who} for {way} any more: {says}{but}")
 
     def _left_out(self, who: str, after: Obj | None) -> None:
         """Rules of a direction its policyTypes do not name do nothing, which an apply over an older policy leaves."""
@@ -325,7 +327,8 @@ class _Paths:
                         by.setdefault((number, str(p.get("protocol") or "TCP").upper()), []).append(g)
                 for port, groups in by.items():
                     named |= {(g.ref, port) for g in groups}
-                    yield Door(f"Service {ns}/{name}:{p.get('port')}", ns, name, port, tuple(groups))
+                    some = f" (its pods with port {port[0]})" if len(by) > 1 else ""
+                    yield Door(f"Service {ns}/{name}:{p.get('port')}{some}", ns, name, port, tuple(groups))
         for g in self.groups:
             for port in _declared(g.spec):
                 if (g.ref, port) not in named and "/pod/" in g.ref:
@@ -388,7 +391,7 @@ class _Paths:
         """DNS: the one thing nearly every pod uses, and that an egress policy forgets."""
         if g.spec.get("dnsPolicy") in {"None", "Default"} or not self._isolated(1, g, "Egress"):
             return
-        paths = {(s, d.port) for d in doors if d.ns in _DNS_SPACES and d.port[1] == "UDP" and d.who.endswith(":53")
+        paths = {(s, d.port) for d in doors if d.ns in _DNS_SPACES and d.port[1] == "UDP" and ":53" in d.who
                  for s in d.behind}  # fmt: skip
         k, v = _DNS_LABEL
         paths |= {(s, (53, "UDP")) for s in self.groups if s.ns in _DNS_SPACES and s.labels.get(k) == v and not paths}
@@ -424,12 +427,18 @@ class _Paths:
 
     def _away(self, g: Group) -> None:
         if shut := self._shut(g, "Egress"):
-            self.m.closed += [{"from": g.who, "to": "addresses", "ranges": s.cidrs(20), "protocol": s.protocol,
-                               "ports": [s.first, s.last], "sign": ""} for s in shut[:50]]  # fmt: skip
+            self.m.closed += [{**x, "sign": ""} for x in self._listed(g, shut)]
             api = ", and the API server has an address too" if any(s.everywhere for s in shut) else ""
             self.m.miss(f"{g.who} may no longer reach {ranges.words(shut)}; whether it does is not known{api}")
-        if (new := self._shut(g, "Egress", opened=True)) and self._isolated(1, g, "Egress"):
+        new = self._shut(g, "Egress", opened=True)
+        self.m.opened += self._listed(g, new)
+        if new and self._isolated(1, g, "Egress"):
             self.m.out.notes.append(f"{g.who} may reach {ranges.words(new)}, and could not before")
+
+    @staticmethod
+    def _listed(g: Group, found: list[ranges.Stretch]) -> list[Obj]:
+        return [{"from": g.who, "to": "addresses", "ranges": s.cidrs(20), "protocol": s.protocol,
+                 "ports": [s.first, s.last]} for s in found[:50]]  # fmt: skip
 
     # saying it
 
@@ -475,16 +484,18 @@ def _ips(pod: Obj) -> tuple[str, ...]:
 
 
 def _slim(policy: Obj) -> Obj:
-    """The policy with one ipBlock a rule: the evaluator lets none match a pod, and a list can hold thousands."""
+    """The policy without its ranges of addresses: the evaluator lets none match a pod, and there can be thousands.
+    A rule that has nothing else lets no pod through, and the directions stay those of the whole policy."""
     spec = dict(policy.get("spec") or {})
+    types = sorted(netpol.policy_types(spec))
     for way, side in (("ingress", "from"), ("egress", "to")):
-        if spec.get(way):
-            spec[way] = [{**r, side: _few(r[side])} if r.get(side) else r for r in spec[way]]
-    return {**policy, "spec": spec}
-
-
-def _few(peers: list[Obj]) -> list[Obj]:
-    return [*(x for x in peers if "ipBlock" not in x), *[x for x in peers if "ipBlock" in x][:1]]
+        kept = []
+        for r in spec.get(way) or []:
+            peers = [x for x in r.get(side) or [] if "ipBlock" not in x]
+            if peers or not r.get(side):
+                kept.append({**r, side: peers})
+        spec[way] = kept
+    return {**policy, "spec": {**spec, "policyTypes": types}}
 
 
 def _bad_range(before: Obj | None, after: Obj) -> str | None:

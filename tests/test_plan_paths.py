@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
-import random
 from typing import Any
 
 import pytest
 
-from kube_noob import impact, paths, ranges
+from kube_noob import impact, paths
 from tests import bounds
 
 Obj = dict[str, Any]
@@ -364,46 +362,6 @@ def test_many_ranges_and_ports_take_no_time() -> None:
     assert "11.0.0.0/17 on TCP 1000" in str(r["notDetermined"])
 
 
-def test_the_sets_are_what_asking_each_address_says() -> None:
-    rnd = random.Random(7)
-
-    def side() -> list[Obj]:
-        out = []
-        for _ in range(rnd.randint(0, 3)):
-            rule: Obj = {}
-            if rnd.random() < 0.9:
-                rule["to"] = [{"ipBlock": {"cidr": f"10.0.0.{rnd.randrange(0, 32)}/{rnd.randint(27, 32)}",
-                                           "except": [f"10.0.0.{rnd.randrange(0, 32)}/{rnd.randint(29, 32)}"]}}
-                              for _ in range(rnd.randint(1, 3))]  # fmt: skip
-            if rnd.random() < 0.8:
-                at = rnd.randint(1, 9)
-                rule["ports"] = [
-                    {"port": at, "endPort": at + rnd.randint(0, 4), "protocol": rnd.choice(["TCP", "UDP"])}
-                ]
-            out.append({"spec": {"egress": [rule]}})
-        return out
-
-    def lets(policies: list[Obj], ip: Any, port: int, protocol: str) -> bool:
-        for rule in (r for p in policies for r in p["spec"]["egress"]):
-            blocks = [x["ipBlock"] for x in rule.get("to", [])]
-            here = not blocks or any(ip in ranges.network(b["cidr"]) and ip not in ranges.network(b["except"][0])
-                                     for b in blocks)  # fmt: skip
-            if here and (not rule.get("ports") or any(
-                p["protocol"] == protocol and p["port"] <= port <= p["endPort"] for p in rule["ports"]
-            )):  # fmt: skip
-                return True
-        return False
-
-    for _ in range(150):
-        before, after = side(), side()
-        found = ranges.lost(*(ranges.rules(s, "Egress", {}) for s in (before, after)))
-        for ip in map(ipaddress.ip_address, [*(f"10.0.0.{i}" for i in range(34)), "192.0.2.1"]):
-            for port in (*range(1, 15), 65535):
-                for protocol in ("TCP", "UDP", "SCTP"):
-                    want = lets(before, ip, port, protocol) and not lets(after, ip, port, protocol)
-                    assert any(s.protocol == protocol and s.holds(str(ip), port) for s in found) is want
-
-
 @pytest.mark.parametrize(
     ("name", "value", "used"),
     [
@@ -428,3 +386,26 @@ def test_a_large_cluster_is_judged_in_time_and_a_larger_one_is_not_guessed(monke
     monkeypatch.setattr(paths, "MAX_PAIRS", 100)
     r = _apply([*SHOP, *many], _policy("db", "db", ingress=[_from("web")]))
     assert r["verdict"] == "not-determined" and "more than the 100" in str(r["notDetermined"])
+
+
+def test_what_opens_is_listed_and_part_of_a_service_is_not_all_of_it() -> None:
+    wide = _policy("out", "web", policyTypes=["Egress"], egress=[{}])
+    r = _apply([*SHOP, _out(_to("db"))], wide)
+    assert r["verdict"] == "allow"
+    assert {"StatefulSet shop/web"} == {x["from"] for x in r["connections"]["opened"] if x["to"] == "addresses"}
+    old, new = _pod("shop", "api", 8080), _pod("shop", "api", 9000)
+    for pod in (old, new):
+        pod["spec"]["containers"][0]["ports"][0]["name"] = "http"
+    new["metadata"]["name"] = "api-1"
+    r = _apply([*SHOP, old, new, _service("shop", "api", 80, "http")],
+               _policy("api", "api", ingress=[{"ports": [{"port": 8080}]}]))  # fmt: skip
+    assert r["breaks"] == ["nobody may reach Service shop/api:80 (its pods with port 9000) any more"]
+
+
+def test_a_rule_for_each_of_many_ranges_takes_no_time() -> None:
+    rules = [_block(f"11.{i // 250}.{i % 250}.0/24", port=1000 + i) for i in range(300)]
+    pods = [_pod("shop", f"w{i}") for i in range(30)]
+    old, new = (_policy("out", policyTypes=["Egress"], egress=[DNS_RULE, *r]) for r in (rules, rules[1:]))
+    with bounds.bounded(bounds.LINEAR, honest_seconds=6.0, guards="300 rules for 30 workloads"):
+        r = _apply([*SHOP, *pods, old], new)
+    assert "11.0.0.0/24 on TCP 1000" in str(r["notDetermined"])

@@ -65,7 +65,8 @@ CASES: list[tuple[str, Obj, Obj | str, str]] = [
     ("path-delete-the-only", {"db": ("db", {"ingress": [_in("web")]})}, "delete networkpolicy db", "deny"),
     ("path-one-more", {"db": ("db", {"ingress": [_in("web")]})}, {"db": ("db", {"ingress": [_in("web", "job")]})},
      "allow"),
-    ("path-other-namespace", {"db": ("db", {"ingress": [_in("web"), {"from": [{"namespaceSelector": {}}]}]})},
+    ("path-other-namespace", {"db": ("db", {"ingress": [_in("web"), {"from": [
+        {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kn-path-other-namespace-b"}}}]}]})},
      {"db": ("db", {"ingress": [_in("web")]})}, "not-determined"),
     ("path-types-left-out", {"db": ("db", {"ingress": [_in("web")]})},
      {"db": ("db", {"ingress": [_in("web")], "egress": [_out("web")]})}, "allow"),

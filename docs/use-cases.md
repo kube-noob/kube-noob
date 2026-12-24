@@ -2489,11 +2489,11 @@ The cluster does not record who uses a connection. So one that closes is said to
 sign that it is used: nobody at all may reach the Service any more, the pod's own variables, arguments or command name
 it, an ingress controller sends to it, or it is DNS. Any other connection that closes is named, and the answer is not
 determined. That is the usual answer for a first policy, since it closes addresses outside the cluster as well. Taking
-away the last policy that holds a pod is a deny. What a rule adds is named and stops nothing. `--format json` lists every
-connection under `connections`.
+away the last policy that holds a pod is a deny. What a rule adds is named and stops nothing. `--format json` lists the
+connections under `connections`, with up to 20 ranges of addresses for each stretch of ports.
 
 Pods are asked about one pair at a time. Addresses are compared as sets, so a range that gets smaller, an exception and
-a range of ports that ends earlier are seen whatever they hold.
+a range of ports that ends earlier are seen whatever they hold. IPv6 is left out when no pod has an IPv6 address.
 
 What to know:
 
