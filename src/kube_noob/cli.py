@@ -7797,7 +7797,7 @@ def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
             held = f.read(applied.MAX_BYTES + 1)
         if len(held) > applied.MAX_BYTES:
             raise ConfigError(f"{name} is larger than {applied.MAX_BYTES // 1024 // 1024} MiB")
-        texts.append((name, held.decode("utf-8", "replace")))
+        texts.append((name, held.decode("utf-8-sig", "replace")))
     files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
     refuse_if_no_objects([d for _, docs in files for d in docs])
     try:

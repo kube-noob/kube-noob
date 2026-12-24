@@ -132,7 +132,7 @@ def read(where: str, text: str) -> Evidence:
     """One node's evidence. What is cut short or damaged is said, and a process that ended half way is left out."""
     if len(text) > MAX_BYTES:
         raise NotEvidence(f"{where} is larger than {MAX_BYTES // 1024 // 1024} MiB")
-    lines = text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")
+    lines = text.replace("\r\n", "\n").split("\n")
     # `kubectl debug` and `oc debug` may say a line of their own first.
     start = next((i for i, line in enumerate(lines[:50]) if line == FORMAT), None)
     if start is None:
@@ -184,7 +184,7 @@ def _spaces(text: str) -> dict[str, str]:
 
 def _of_process(p: Process, kind: str, rest: str) -> None:
     if kind == "label":
-        p.label = rest.replace("\0", "").strip()
+        p.label = rest.partition(chr(0))[0].strip()  # SELinux ends its label with a zero byte
     elif kind == "started":
         p.started = int(rest) if _NUMBER.match(rest) else 0
     elif kind == "namespaces":
