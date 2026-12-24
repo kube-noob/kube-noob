@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from kube_noob.audit.quantity import parse_quantity
@@ -20,6 +21,8 @@ from kube_noob.sanitize import loads_bounded
 Obj = dict[str, Any]
 Path = tuple[str | int, ...]
 
+#: The manager of what `kubectl apply` sets without --server-side.
+APPLIES = "kubectl-client-side-apply"
 LAST = "kubectl.kubernetes.io/last-applied-configuration"
 #: The key by which the items of a list are told apart. `ports` has one in a container and another in a Service.
 _KEYS = {
@@ -189,6 +192,103 @@ def patched(live: Obj, patch: Any, how: str) -> Obj:
     body = {k: v for k, v in patch.items() if k != "status"}
     out = json_merge(live, body) if how == "merge" else merge({}, body, live, applied=False)
     return _kept(live, out)
+
+
+@dataclass(frozen=True)
+class Undone:
+    """A field that somebody changed after the last apply. ``meant`` is that the file has another value than it had
+    then, so its author changes the field too; without it the file only says again what it said before."""
+
+    path: Path
+    now: Any  # None where it was taken out
+    wants: Any
+    meant: bool
+
+
+def undone(live: Obj, file: Obj) -> tuple[list[Undone], list[Path]] | None:
+    """What `kubectl apply` of this file takes back of the changes others made since the last one, and what it takes out
+    because the file no longer names it. None when it is not known what was applied last: `apply` only compares the file
+    with what is there, and says "configured" either way (G632)."""
+    last = _last(live)
+    if not last or len({o.get("apiVersion") for o in (last, file, live) if o.get("apiVersion")}) > 1:
+        return None  # in another version a field can have another name
+
+    def told(o: Obj) -> Obj:
+        """Of the metadata only the labels and annotations are a file's to change."""
+        meta = {k: v for k, v in (o.get("metadata") or {}).items() if k in {"labels", "annotations"} and v}
+        return {"metadata": meta, "spec": o.get("spec")}
+
+    back: list[Undone] = []
+    out: list[Path] = []
+    _undone(told(last), told(file), told(live), "", "workload", (), back, out)
+    return back, out
+
+
+def _undone(
+    was: Obj, wants: Obj, now: Obj, name: str, within: str, path: Path, back: list[Undone], out: list[Path]
+) -> None:
+    within = "pod" if name == "spec" and "containers" in {*wants, *now} else within
+
+    def same(k: str, a: Any, b: Any) -> bool:
+        return bool(plain({k: a}, name, within) == plain({k: b}, name, within))
+
+    out += [(*path, k) for k in was if wants.get(k) is None and not same(k, now.get(k), None)]
+    for k, v in wants.items():
+        old, live = was.get(k), now.get(k)
+        if v is None or old is None or same(k, live, v) or (live is None and not v):
+            continue  # the file adds it, it is there, or the server leaves out what is off
+        inner, at = _WITHIN.get(k, ""), (*path, k)
+        if isinstance(v, dict) and isinstance(old, dict) and isinstance(live, dict):
+            _undone(old, v, live, k, inner, at, back, out)
+        elif isinstance(v, list) and isinstance(old, list) and isinstance(live, list) and (key := _key(k, v)):
+            olds, lives, news = _by(key, old, k), _by(key, live, k), _by(key, v, k)
+            out += [(*at, i) for i in olds if i in lives and i not in news]
+            for i, item in news.items():
+                if i in olds and i in lives:
+                    _undone(olds[i], item, lives[i], "", inner, (*at, i), back, out)
+                elif i in olds:
+                    back.append(Undone((*at, i), None, item, not same(k, [olds[i]], [item])))
+        elif not same(k, live, old):
+            back.append(Undone(at, live, v, not same(k, old, v)))
+
+
+def shown(path: Path) -> str:
+    """`spec.template.spec.containers[web].image`: what stands behind a keyed list is the key of the item."""
+    out, keyed = "", False
+    for step in path:
+        out += f"[{str(step)[:63]}]" if keyed else f".{str(step)[:80]}"
+        keyed = not keyed and (step in _KEYS or step == "ports")
+    return out.lstrip(".")
+
+
+def setter(live: Obj, path: Path) -> str:
+    """Who set a field last and when, by the managers the API server writes down, or "" when that is not there."""
+    found = []
+    for m in (live.get("metadata") or {}).get("managedFields") or []:
+        if not isinstance(m, dict) or m.get("subresource") == "status" or m.get("manager") == APPLIES:
+            continue
+        at, keyed = m.get("fieldsV1"), False
+        for step in path:
+            if not isinstance(at, dict):
+                break
+            at = next((v for k, v in at.items() if _is_step(str(k), step, keyed)), None)
+            keyed = not keyed and (step in _KEYS or step == "ports")
+        if isinstance(at, dict):
+            found.append((str(m.get("time") or ""), str(m.get("manager") or "")))
+    if not found:
+        return ""
+    when, who = max(found)
+    return f"{who[:80]} on {when[:10]}" if when else who[:80]
+
+
+def _is_step(field: str, step: str | int, keyed: bool) -> bool:
+    if not keyed:
+        return field == f"f:{step}"
+    try:
+        key = loads_bounded(field.removeprefix("k:")) if field.startswith("k:") else None
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(key, dict) and step in key.values()
 
 
 def _kept(live: Obj, out: Obj) -> Obj:

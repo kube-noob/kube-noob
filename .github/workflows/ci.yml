@@ -1039,6 +1039,8 @@ jobs:
         run: python scripts/ordered_kind_test.py --out plan-ordered.json
       - name: Pod Security refuses pods, and how many run is what was predicted (G631)
         run: python scripts/pod_security_kind_test.py --out plan-pod-security.json
+      - name: A file is applied again, and what it takes back is what was predicted (G632)
+        run: python scripts/takes_back_kind_test.py --out plan-takes-back.json
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
@@ -1055,6 +1057,7 @@ jobs:
             plan-paths.json
             plan-ordered.json
             plan-pod-security.json
+            plan-takes-back.json
             webhook-outage.json
           if-no-files-found: ignore
 

@@ -532,15 +532,36 @@ def _mask_header_values(v: Any) -> Any:
 #: then carries a seal made with a key that lives only as long as the reading, so that a changed credential is seen
 #: to be another one and cannot be read or guessed from it.
 _KEEP_APPLIED: ContextVar[bytes | None] = ContextVar("keep_applied", default=None)
+#: And who set which field (`managedFields`), which holds the names of fields and of list items and no values.
+_KEEP_MANAGERS: ContextVar[bool] = ContextVar("keep_managers", default=False)
+#: Not kept of these: nobody applies them, and there are many.
+_MANY = {"pods", "replicasets"}
 
 
 @contextmanager
-def keeping_applied() -> Iterator[None]:
-    token = _KEEP_APPLIED.set(secrets.token_bytes(32))
+def keeping_applied(managers: bool = False) -> Iterator[None]:
+    token, other = _KEEP_APPLIED.set(secrets.token_bytes(32)), _KEEP_MANAGERS.set(managers)
     try:
         yield
     finally:
         _KEEP_APPLIED.reset(token)
+        _KEEP_MANAGERS.reset(other)
+
+
+def wants_managers(plural: str) -> bool:
+    return _KEEP_MANAGERS.get() and plural not in _MANY
+
+
+def _managers(value: Any) -> list[dict[str, Any]]:
+    kept = ("manager", "operation", "time", "subresource", "fieldsV1")
+    return [{k: _names_only(m[k]) for k in kept if k in m} for m in value if isinstance(m, dict)]
+
+
+def _names_only(value: Any) -> Any:
+    """Field names. An item of a set stands there with its value (`v:...`), and is left out."""
+    if isinstance(value, dict):
+        return {redact_text(str(k)): _names_only(v) for k, v in value.items() if not str(k).startswith("v:")}
+    return redact_text(value) if isinstance(value, str) else None
 
 
 def masked(obj: dict[str, Any]) -> dict[str, Any]:
@@ -578,6 +599,8 @@ def _redact_obj(obj: Any, kind_hint: str | None = None) -> Any:
         kind = kind_hint if (kind_hint and own in (None, "", "List")) else (own if isinstance(own, str) else kind_hint)
         for k, v in obj.items():
             if k == "managedFields":
+                if _KEEP_MANAGERS.get() and isinstance(v, list):
+                    out[k] = _managers(v)
                 continue
             if kind == "ConfigMap" and k in {"data", "binaryData"} and isinstance(v, dict):
                 out[k] = {key: f"<redacted {len(str(val))} bytes>" for key, val in v.items()}

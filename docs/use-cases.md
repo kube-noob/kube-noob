@@ -2542,6 +2542,33 @@ own, from v1.0 to v1.37, and agree with all 4,241 pods in its tests.
   the namespace too, also with `--complete`: `kubectl get namespace shop -o yaml`.
 - An exemption or another default in the API server's own configuration is not seen. `audit` and `warn` refuse nothing.
 
+#### Does applying this file undo a fix somebody made in the cluster?
+
+Someone raises a memory limit during an incident and does not change the file. The next `kubectl apply`, for another
+reason, puts the old limit back and prints `configured`, as it does for any change.
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl -n shop apply -f web.yaml'
+```
+
+```text
+takes back what somebody changed since the last apply:
+  - Deployment shop/web: spec.template.spec.containers[web].resources.limits.memory goes back from 2Gi to 512Mi (set by kubectl-edit on 2026-12-20)
+```
+
+`plan` compares three things: the file, what was applied last (kept in an annotation of the object) and what is there. It
+is a deny when the file says what it said the last time and the cluster says something else.
+
+- When the file changes the field too, a note says that somebody else changed it as well.
+- What somebody added and the file never named stays, and is not listed. What the file no longer names is taken out, and a
+  note lists it.
+- Who and when comes from the managers the API server writes down. Exported files have them only with
+  `--show-managed-fields`. A person who used `kubectl` shows as `kubectl-edit` or `kubectl-set`, not by name.
+- Values are shown for numbers, images and resources. Of environment variables, annotations and arguments only the name is.
+- An autoscaler's number of replicas is not listed, since the autoscaler sets it again.
+- An object that was not made with `kubectl apply`, or was applied in another API version, has nothing to compare with, and
+  a note says so. ConfigMaps are not compared, and `--server-side` is not modelled.
+
 #### Can a pull request be stopped before it breaks what runs?
 
 [`examples/plan-gate`](../examples/plan-gate/README.md) has a GitHub workflow to copy, the read-only account it needs, and

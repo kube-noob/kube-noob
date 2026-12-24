@@ -138,6 +138,16 @@ POD_SECURITY = {
     "pss-partition": "Scale up a StatefulSet with a partition and a new template the level refuses: no pod is added",
     "pss-new-daemonset": "Apply a new DaemonSet the level refuses: it gets no pod",
 }
+TAKES_BACK = {
+    "back-memory": "Apply a file again after a memory limit was raised by hand: the limit goes back",
+    "back-image": "The same after `kubectl set image`",
+    "back-probe": "The same after a probe was taken out: it comes back",
+    "back-annotation": "The same after an annotation was changed",
+    "back-other-field": "Change one line of the file after a scale by hand: the number goes back as well",
+    "back-sidecar": "Apply a file again after a container was added: it stays",
+    "back-label": "The same after a label was added: it stays",
+    "back-nothing": "Apply a file again when nobody changed anything",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -157,7 +167,7 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
@@ -165,6 +175,7 @@ KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("path", "`kube-noob plan`: which connections a changed NetworkPolicy stops", PATHS),
          ("ordered", "`kube-noob plan`: a StatefulSet with a crashing pod", ORDERED),
          ("pss", "`kube-noob plan`: what Pod Security refuses", POD_SECURITY),
+         ("back", "`kube-noob plan`: what `kubectl apply` takes back", TAKES_BACK),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 

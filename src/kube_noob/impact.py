@@ -585,6 +585,7 @@ class Impact:
     blocks: list[str] = field(default_factory=list)  # what makes the command itself fail or hang
     refuses: list[str] = field(default_factory=list)  # new pods a ResourceQuota does not let in
     fights: list[str] = field(default_factory=list)  # what something else in the cluster sets back
+    undoes: list[str] = field(default_factory=list)  # what somebody changed since the last apply, and it takes back
     later: list[str] = field(default_factory=list)  # what runs now and could not be made again
     opens: list[str] = field(default_factory=list)  # pods no NetworkPolicy holds any more, and what gets in
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
@@ -2183,7 +2184,7 @@ def study(
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
         model = _Model(world, cmd.args, namespace or "default")
         out = model.out
-        with keeping_applied():
+        with keeping_applied(managers=cmd.args.verb == "apply"):
             if cmd.args.verb == "apply":
                 model.documents = [model.mask(o) for o in _documents(cmd, files)]
             getattr(model, cmd.args.verb)()
@@ -2202,6 +2203,7 @@ def study(
         or out.later
         or out.opens
         or out.fights
+        or out.undoes
     )
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
 
@@ -2230,6 +2232,7 @@ def study(
                 "later",
                 "opens",
                 "fights",
+                "undoes",
                 "reduces",
                 "notes",
             )
@@ -2267,6 +2270,7 @@ _SECTIONS = (
     ("later", "cannot be made again once lost"),
     ("opens", "takes away what holds"),
     ("fights", "does not last"),
+    ("undoes", "takes back what somebody changed since the last apply"),
     ("ends", "stops"),
     ("reduces", "reduces"),
     ("deletes", "deletes"),

@@ -107,12 +107,62 @@ def apply(m: _Model, documents: list[Obj]) -> None:
                 continue  # it is there and could not be read
             live = _typed(kind, live)
             after = o if live is None else _merged(who, functools.partial(change.applied, live, o))
+            if live is not None:
+                _takes_back(m, who, kind, live, o)
             judged.append((who, kind, live, after))
     _judge(m, judged, by_list=False)
     _next_pods(m)
     m.out.notes.append(
         "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
     )
+
+
+def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
+    """An apply of a file nobody edited still undoes what was changed in the cluster since."""
+    found = change.undone(live, wanted)
+    if found is None:
+        if change.plain(change.applied(live, wanted).get("spec")) != change.plain(live.get("spec")):
+            m.out.notes.append(f"{who} does not say what was applied last in this version, so whether this takes back "
+                               "what somebody set is not known")  # fmt: skip
+        return
+    back, out = found
+    # Containers are named where the rollout is judged, and the number of pods where it is scaled.
+    out = [
+        p for p in out if p != ("spec", "replicas") and (len(p) < 2 or p[-2] not in {"containers", "initContainers"})
+    ]
+    if out:
+        more = f" and {len(out) - 8} more" if len(out) > 8 else ""
+        gone = ", ".join(map(change.shown, out[:8]))
+        m.out.notes.append(f"{who}: the file no longer names {gone}{more}, which apply takes out")
+    sized = kind in _SCALED and any(
+        _sub(h, "spec", "scaleTargetRef", "kind") == kind and _sub(h, "spec", "scaleTargetRef", "name") == _name(live)
+        for h in m.items("horizontalpodautoscalers", _ns(live)) or [])  # fmt: skip
+    for x in back:
+        if sized and x.path == ("spec", "replicas"):
+            continue  # the autoscaler sets it again (`autoscaled`)
+        by, at = change.setter(live, x.path), change.shown(x.path)
+        by = f" (set by {by})" if by else ""
+        now, wants = _plainly(x.path, x.now), _plainly(x.path, x.wants)
+        if x.meant:
+            m.out.notes.append(
+                f"{who}: {at} was changed after the last apply as well{by}, and the file sets another value"
+            )
+        elif x.now is None:
+            m.out.undoes.append(f"{who}: {at} was taken out after the last apply, and comes back")
+        else:
+            m.out.undoes.append(f"{who}: {at} goes back{f' from {now} to {wants}' if now and wants else ''}{by}")
+
+
+#: Settings whose text tells nothing about anybody. Another text could be a password.
+_OPEN = {"image", "type", "imagePullPolicy", "serviceAccountName"}
+
+
+def _plainly(path: change.Path, value: Any) -> str:
+    if "env" in path or "annotations" in path:
+        return ""
+    if isinstance(value, bool | int) or path[-1] in _OPEN or (len(path) > 1 and path[-2] in {"limits", "requests"}):
+        return str(value).lower() if isinstance(value, bool) else str(value)[:120]
+    return ""
 
 
 def _typed(kind: str, live: Obj | None) -> Obj | None:
