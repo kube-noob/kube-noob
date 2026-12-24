@@ -47,6 +47,11 @@ def group(name: str) -> Obj:
 
 ALL: Obj = {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}
 READ: Obj = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}
+PULL: Obj = {
+    "apiGroups": ["", "image.openshift.io"],
+    "resources": ["imagestreams/layers"],
+    "verbs": ["get"],
+}
 #: A small whole cluster: every namespace with its default account, and a binding of each kind that waits for nobody.
 BASE = [
     *(obj("Namespace", n) for n in ("default", "kube-system", "shop")),
@@ -342,11 +347,14 @@ def test_a_token_that_gives_nothing_is_a_note() -> None:
     assert r["verdict"] == "ok" and "no rights of its own" in r["notes"][0]
     everybody = [
         binding("system:service-account-issuer-discovery", "reader", group("system:serviceaccounts")),
-        role("system:image-puller", READ),
+        role("system:image-puller", PULL),
         binding("system:image-pullers", "system:image-puller", group("system:serviceaccounts:shop"), ns="shop"),
         binding("system:discovery", "reader", group("system:authenticated")),
     ]
     assert run(*everybody, pod("web-1", "default"), log=DAYS, every_api_server=True)["verdict"] == "ok"
+    everybody[1] = role("system:image-puller", READ)  # the name of the role is not what it gives
+    (f,) = found(run(*everybody, pod("web-1", "default"), log=DAYS, every_api_server=True))
+    assert "system:image-puller" in f["detail"]
     of_shop = binding("all", "reader", group("system:serviceaccounts:shop"), ns="shop")
     (f,) = found(run(of_shop, pod("web-1", "default"), log=DAYS, every_api_server=True))
     assert f["severity"] == "medium" and "ClusterRole/reader" in f["detail"]

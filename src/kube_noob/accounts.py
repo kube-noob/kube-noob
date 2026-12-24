@@ -39,8 +39,8 @@ _LEAST = timedelta(days=1)
 _HOUR = timedelta(hours=1)
 #: Events are kept by the ten minutes, so that a log of any length takes little memory
 _STEP = 600
-#: What OpenShift gives every account of a namespace: to pull its images
-_PULLS = "ClusterRole/system:image-puller"
+#: What OpenShift gives every account of a namespace (system:image-puller): to pull its images, and nothing else
+_PULLS = "imagestreams/layers"
 _ORDER = ("high", "medium", "low")
 
 _LIMITS = [
@@ -229,6 +229,11 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
+def _only_pulls(rule: Any) -> bool:
+    """Judged by the rule, because whoever may write roles can give one of that name more."""
+    return isinstance(rule, dict) and rule.get("verbs") == ["get"] and rule.get("resources") == [_PULLS]
+
+
 def _rules(rules: Any) -> str:
     return json.dumps(rules, sort_keys=True, default=str)
 
@@ -311,7 +316,9 @@ def _rights(cluster: _Cluster, a: Account) -> tuple[str, str, str]:
     grants, _ = ap.grants_of(cluster.inv, *a)
     mine = f"subject Group {_GROUPS}{a[0]}"
     own = [
-        g for g in grants if not g.subject.startswith("subject Group ") or (g.subject == mine and g.role_ref != _PULLS)
+        g
+        for g in grants
+        if not g.subject.startswith("subject Group ") or (g.subject == mine and not _only_pulls(g.rule))
     ]
     digest = _digest(*sorted(f"{g.role_ref}={g.namespace}={_rules(g.rule)}" for g in own))
     if chain:
