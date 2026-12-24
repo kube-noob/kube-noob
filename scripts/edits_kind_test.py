@@ -66,7 +66,8 @@ def app(ns: str) -> list[Obj]:
 
 def scaler(ns: str, high: int) -> Obj:
     ref = {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}
-    return {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "web", "namespace": ns},
+    meta = {"name": "web", "namespace": ns}
+    return {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": meta,
             "spec": {"minReplicas": 1, "maxReplicas": high, "scaleTargetRef": ref}}  # fmt: skip
 
 
@@ -126,7 +127,7 @@ def run_case(name: str, line: str, old: int, new: int, answers: bool, verdict: s
             problems += same_as_the_server(ns, path, files)
         command = f"kubectl -n {ns} {words}"
         code, said = kind.noob("plan", "--promise", command)
-        ran = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=120, check=False)
+        ran = subprocess.run(["/bin/bash", "-c", command], capture_output=True, text=True, timeout=120, check=False)
         if ran.returncode != 0:
             problems.append(f"the command failed: {ran.stderr.strip()[-300:]}")
 
