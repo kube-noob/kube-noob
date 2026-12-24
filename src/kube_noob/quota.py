@@ -185,6 +185,11 @@ class _Quota:
     hard: Sizes
     used: Sizes
     raw: Obj
+    uncounted: frozenset[str] = frozenset()  # limits that are new, and what counts for them is not known
+
+    def knows(self, wanted: Iterable[str]) -> None:
+        if new := sorted(self.uncounted & set(wanted)):
+            raise Unknown(f"ResourceQuota {self.name} gets a limit on {new[0]}, and how much of it is used is not read")
 
     def counts(self, pod: Obj) -> bool:
         if any(k.startswith(_DEVICES[0]) or _DEVICES[1] in k for k in self.hard) and (
@@ -208,11 +213,12 @@ class _Quota:
 
 def edited(quota: Obj, hard: dict[str, Any], pods: list[Obj]) -> Obj:
     """The quota with other limits, once its controller has counted. ``pods`` are all those of the namespace: one that
-    is finished still counts as an object. A new limit on something else than pods is left out: what counts for it is
-    not here."""
+    is finished still counts as an object. What counts for a new limit on something else than pods is not
+    here: it is named, and whoever asks about it gets no answer."""
     status = _dict(quota.get("status"), "its status")
     counted = _dict(status.get("used"), "its status")
     limits = {k: v for k, v in hard.items() if _of_pods(k) or k in counted}
+    uncounted = sorted({*hard, *(quota.get("uncounted") or [])} - set(limits))
     used = {k: v for k, v in counted.items() if k in limits}
     if fresh := [k for k in limits if k not in used]:
         q = _Quota(_name(quota), _sizes(limits, "its limits"), {}, quota)
@@ -224,7 +230,7 @@ def edited(quota: Obj, hard: dict[str, Any], pods: list[Obj]) -> Obj:
                 total = {k: v + got.get(k, Decimal(0)) for k, v in total.items()}
         used |= _plain(total)
     return {**quota, "spec": {**_dict(quota.get("spec"), "its spec"), "hard": limits},
-            "status": {"hard": limits, "used": used}}  # fmt: skip
+            "status": {"hard": limits, "used": used}, "uncounted": uncounted}  # fmt: skip
 
 
 def read_quotas(found: list[Obj]) -> list[_Quota]:
@@ -238,7 +244,7 @@ def read_quotas(found: list[Obj]) -> list[_Quota]:
             raise Unknown(f"{who} was changed a moment ago or carries no status, so what it has left is not known")
         if behind := sorted(k for k in hard if k not in used):
             raise Unknown(f"{who} does not say how much {behind[0]} is used")
-        out.append(_Quota(_name(q), hard, used, q))
+        out.append(_Quota(_name(q), hard, used, q, frozenset(q.get("uncounted") or [])))
     return out
 
 
@@ -324,7 +330,9 @@ def _with_another(template: Any, before: Any, alive: Obj, ranges: list[Obj]) -> 
     bare = _from_template(before, [])
     if not _same(old, alive) and (bare is None or not _same(bare, alive)):
         raise Unknown("its pods do not ask for what their template gives, so what the next ones ask for is not known")
-    return [{**made, "spec": spec, "made": "pod"}]
+    # What a webhook puts into the pod is there before the LimitRanger looks at it again, and is filled as well.
+    whole = _from_template({"spec": spec}, ranges)
+    return [{**made, "spec": spec if whole is None else whole["spec"], "made": "pod"}]
 
 
 def shapes(template: Any, pods: list[Obj], ranges: Callable[[], list[Obj]], before: Any = None) -> list[Obj]:
@@ -474,6 +482,7 @@ class Quotas:
         k = f"count/{resource}"
         best = Fit(wanted)
         for q in self.quotas:
+            q.knows([k])
             if k in q.hard and not _scopes(q.raw):
                 best = min(best, self._least(q, {k: Decimal(1)}, {}, wanted), key=lambda f: f.n)
         return best
@@ -490,6 +499,7 @@ class Quotas:
             raise Unknown("a quota goes by storage class, and which one is the default was not read")
         best = Fit(wanted)
         for q in self.quotas:
+            q.knows(each)
             if not each or not any(k in q.hard for k in each):
                 continue
             if _scopes(q.raw):

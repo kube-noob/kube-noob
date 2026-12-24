@@ -375,6 +375,30 @@ def test_objects_of_one_command_are_judged_with_each_other() -> None:
     assert _apply([*web, FULL], _file(_app(2, "DaemonSet", "ds")[0]))["verdict"] == "not-determined"
 
 
+def test_a_new_limit_nobody_has_counted_yet_is_not_known() -> None:
+    web = _app(boxes=[_box(image="a")])
+    file = _file(web[0])
+    file["spec"]["template"]["spec"]["containers"][0]["image"] = "b"
+    sets = {"count/replicasets.apps": "1"}
+    new = {"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "sets"}, "spec": {"hard": sets}}
+    r = _apply(web, new, file)
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "gets a limit on count/replicasets.apps")
+    old = _quota({"pods": "3"}, {"pods": "9"}, "sets")
+    assert _apply([*web, old], {**new, "spec": {"hard": {"pods": "9", **sets}}}, file)["verdict"] == "not-determined"
+    assert _apply([*web, old], new)["verdict"] == "allow", "on its own it takes no pod away"
+
+
+def test_a_container_a_webhook_adds_gets_the_limit_range_too() -> None:
+    web = _app(boxes=[_box(image="a")])
+    for p in (o for o in web if o["kind"] == "Pod"):
+        p["spec"]["containers"].append(_box("proxy"))
+    given = _o("LimitRange", "d", spec={"limits": [{"type": "Container", "default": {"memory": "100Mi"}}]})
+    objects = [*web, given, _quota({"limits.memory": "0"}, {"limits.memory": "8Gi"})]
+    assert _plan("kubectl set image deploy/web c=b", objects)["refuses"] == []
+    objects[-1] = _quota({"limits.memory": "0"}, {"limits.memory": "150Mi"})
+    assert _says(_plan("kubectl set image deploy/web c=b", objects)["refuses"], "each pod adds 200Mi")
+
+
 def test_a_scale_down_in_the_middle_of_a_rollout() -> None:
     web = _app(2)
     second = copy.deepcopy(web[1])
