@@ -184,7 +184,7 @@ def _spaces(text: str) -> dict[str, str]:
 
 def _of_process(p: Process, kind: str, rest: str) -> None:
     if kind == "label":
-        p.label = rest.partition(chr(0))[0].strip()  # SELinux ends its label with a zero byte
+        p.label = rest.strip()
     elif kind == "started":
         p.started = int(rest) if _NUMBER.match(rest) else 0
     elif kind == "namespaces":
