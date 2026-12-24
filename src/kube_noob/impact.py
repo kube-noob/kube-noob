@@ -190,7 +190,11 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "": {"metadata.name": str, "metadata.namespace": str, "metadata.labels": dict, "metadata.annotations": dict,
          "metadata.ownerReferences": list, "metadata.ownerReferences[]": dict,
          "metadata.ownerReferences[].kind": str, "metadata.ownerReferences[].name": str},
-    "Pod": {"status.phase": str, "status.conditions": list, "status.conditions[]": dict, "spec.nodeName": str,
+    "Pod": {"spec.containers": list, "spec.containers[]": dict, "spec.containers[].ports": list,
+            "spec.containers[].ports[]": dict, "spec.containers[].env": list, "spec.containers[].env[]": dict,
+            "spec.initContainers": list, "spec.initContainers[]": dict, "spec.initContainers[].ports": list,
+            "spec.initContainers[].ports[]": dict, "spec.hostNetwork": bool, "status.podIP": str,
+            "status.phase": str, "status.conditions": list, "status.conditions[]": dict, "spec.nodeName": str,
             "spec.volumes": list, "spec.volumes[]": dict, "spec.volumes[].persistentVolumeClaim": dict},
     "Deployment": {"spec": dict, "spec.replicas": int, "spec.strategy": dict, "spec.strategy.type": str,
                    "spec.strategy.rollingUpdate": dict, "spec.paused": bool},
@@ -597,6 +601,9 @@ class _Model:
         self.gaps: set[Key] = set()  # Services that find none of the pods there are, until new ones are ready
         self.replaced_by: dict[tuple[str, str, str], Obj] = {}  # quotas and autoscalers as they will be
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
+        # Connections a NetworkPolicy closes or opens (kube_noob.paths, G628): from, to, and the sign of use if any.
+        self.closed: list[Obj] = []
+        self.opened: list[Obj] = []
 
     # reading
 
@@ -1896,6 +1903,11 @@ def study(
                 "notes",
             )
         },
+        **(
+            {"connections": {"closed": model.closed, "opened": model.opened}}
+            if model is not None and (model.closed or model.opened)
+            else {}
+        ),
         "notDetermined": clean(out.missing),
         "notRead": [{"what": visible(k), "why": visible(v)} for k, v in sorted(unread.items())],
         "limits": LIMITS,

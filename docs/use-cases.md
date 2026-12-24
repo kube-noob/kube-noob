@@ -2486,20 +2486,29 @@ breaks:
 ```
 
 The cluster does not record who uses a connection. So one that closes is said to break something only when there is a
-sign that it is used: nobody at all may reach the Service any more, the pod's own variables or arguments name it, an
-ingress controller sends to it, or it is DNS. Any other connection that closes is named, and the answer is not
-determined. A policy whose removal leaves pods open to anybody is a deny as well. Connections that a rule adds are named
-and stop nothing.
+sign that it is used: nobody at all may reach the Service any more, the pod's own variables, arguments or command name
+it, an ingress controller sends to it, or it is DNS. Any other connection that closes is named, and the answer is not
+determined. That is the usual answer for a first policy, since it closes addresses outside the cluster as well. Taking
+away the last policy that holds a pod is a deny. What a rule adds is named and stops nothing. `--format json` lists every
+connection under `connections`.
+
+Pods are asked about one pair at a time. Addresses are compared as sets, so a range that gets smaller, an exception and
+a range of ports that ends earlier are seen whatever they hold.
 
 What to know:
 
-- It holds where the network plugin enforces NetworkPolicy. Flannel alone, for example, does not, and then nothing changes.
-- Whether an `ipBlock` matches pods differs between plugins. Where the answer depends on it, it is not determined.
-- AdminNetworkPolicy, BaselineAdminNetworkPolicy and ClusterNetworkPolicy are read with it. Policies of Cilium and Calico
-  are not judged. The cluster-wide ones make the answer not determined; a CiliumNetworkPolicy in a namespace is not read.
-- It asks about pods that run and CronJobs that will. A port that neither a pod nor a Service names is not asked about,
-  and a pod on the host network counts as an address outside the pod network.
-- From exported files it needs every namespace: `kubectl get pods,svc,netpol,ns,cronjobs -A -o yaml`, and `--complete`.
+- It holds where the network plugin enforces NetworkPolicy. Flannel alone, for example, does not, and then nothing
+  changes.
+- Whether an `ipBlock` matches pods differs between plugins. Where a connection closes under one reading only, it is not
+  determined.
+- AdminNetworkPolicy, BaselineAdminNetworkPolicy and ClusterNetworkPolicy are read with it. The cluster-wide policies of
+  Cilium and Calico are not judged and make the answer not determined. A CiliumNetworkPolicy in a namespace is not read.
+- It asks about pods that run and about CronJobs. A port that neither a pod nor a Service names is not asked about, nor
+  whether the only pod of a workload may reach itself. Nodes and pods on the host network count as addresses.
+- When the same files change a Service, a workload or the labels of a namespace, the answer is not determined.
+- Up to 40,000 pairs are asked about; more is not determined.
+- From exported files it needs every namespace: `kubectl get pods,rs,svc,netpol,ns,cronjobs -A -o yaml`, and
+  `--complete`.
 
 ## Model builders
 

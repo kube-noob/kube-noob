@@ -35,7 +35,7 @@ _MOUNTED = "pods that mount it see the new content, and what they do with it is 
 #: Kinds that stop no pod, take no endpoint and delete no volume by being applied.
 _QUIET = {
     ("v1", "Secret"): f"{_MOUNTED}. Secrets are not read, so whether it is immutable and refused is not known",
-    ("v1", "ServiceAccount"): "", ("v1", "Namespace"): "its labels can decide which policies apply to new pods",
+    ("v1", "ServiceAccount"): "", ("v1", "Namespace"): "",
     ("policy/v1", "PodDisruptionBudget"): "whether it blocks a drain is not judged",
 }  # fmt: skip
 #: What of a Service can change without anything that answers now going away.
@@ -44,6 +44,8 @@ _HARMLESS = {"sessionAffinity", "sessionAffinityConfig", "clusterIP", "clusterIP
 #: What of a Job can still change.
 _JOB = {"parallelism", "suspend", "activeDeadlineSeconds", "backoffLimit", "ttlSecondsAfterFinished"}
 _CLUSTER_WIDE = {"Namespace"}
+#: What decides together with a NetworkPolicy who may connect to whom.
+_DECIDES = {*_ROLLED, "ReplicaSet", "Service", "CronJob", "Job"}
 #: What may be changed in the spec of a StatefulSet; the API server refuses the rest.
 _STATEFUL = {"replicas", "ordinals", "template", "updateStrategy", "revisionHistoryLimit", "minReadySeconds",
              "persistentVolumeClaimRetentionPolicy"}  # fmt: skip
@@ -84,6 +86,8 @@ def apply(m: _Model, documents: list[Obj]) -> None:
         if (version, kind) in _QUIET:
             if why := _QUIET[(version, kind)]:
                 m.out.notes.append(f"{who} is applied: {why}")
+            if kind == "Namespace":
+                _relabel(m, who, wanted)
         elif version not in _VERSIONS.get(kind, ()):
             m.miss(f"{who} is applied as {version[:60]}, and what that does is not modelled")
         elif kind == "ConfigMap":
@@ -97,12 +101,39 @@ def apply(m: _Model, documents: list[Obj]) -> None:
             o = {**wanted, "metadata": {**wanted["metadata"], "namespace": ns}}
             if live is None and any(who in x for x in m.out.missing):
                 continue  # it is there and could not be read
+            live = _typed(kind, live)
             after = o if live is None else _merged(who, functools.partial(change.applied, live, o))
             judged.append((who, kind, live, after))
     _judge(m, judged, by_list=False)
     m.out.notes.append(
         "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
     )
+
+
+def _typed(kind: str, live: Obj | None) -> Obj | None:
+    """A policy as the API server holds it: it writes down the directions when nobody named them, and an apply that
+    says nothing of them leaves them as they are."""
+    from kube_noob.debug.netpol import policy_types
+
+    spec = (live or {}).get("spec")
+    if kind != "NetworkPolicy" or live is None or not isinstance(spec, dict) or spec.get("policyTypes"):
+        return live
+    return {**live, "spec": {**spec, "policyTypes": sorted(policy_types(spec), reverse=True)}}
+
+
+def _relabel(m: _Model, who: str, wanted: Obj) -> None:
+    """The labels of a namespace decide at once which policies hold its pods and whom they let in."""
+    live = next((n for n in m.items("namespaces") or [] if _name(n) == _name(wanted)), None)
+    if live is None:
+        return
+    after = _merged(who, functools.partial(change.applied, live, wanted))
+    if _labels_of(after) != _labels_of(live):
+        m.miss(f"{who} gets other labels, which decide which policies hold its pods and which connections they allow: "
+               "that is not judged")  # fmt: skip
+
+
+def _labels_of(o: Obj) -> dict[str, str]:
+    return _strings(_sub(o, "metadata", "labels"))
 
 
 def _spaces(m: _Model, wanted: set[str]) -> None:
@@ -130,7 +161,8 @@ def patch(m: _Model) -> None:
     for plural, kind, name in impact._targets(m.args):
         if kind not in _VERSIONS or not name:
             raise impact._NotRead(f"patching a {kind} is not modelled, or it is not named in full")
-        for live in m.find(plural, kind, name):
+        for found in m.find(plural, kind, name):
+            live = _typed(kind, found) or found
             who = f"{kind} {_ns(live)}/{name}"
             judged.append((who, kind, live, _merged(who, functools.partial(change.patched, live, body, how))))
     _judge(m, judged, by_list=how == "merge")
@@ -235,8 +267,9 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         from kube_noob import paths
 
         paths.judge(m, policies)
-        if m.changed or m.coming:
-            m.miss("the connections are judged by the pods and Services as they are, and this changes some as well")
+        others = sorted({kind for _, kind, before, _, _ in changing if before is not None and kind in _DECIDES})
+        if others:
+            m.miss(f"the connections are judged by what runs now, and this changes a {' and a '.join(others)} as well")
 
 
 def _wanted(found: dict[change.Path, Any]) -> list[list[Any]]:

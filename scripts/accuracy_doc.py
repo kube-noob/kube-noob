@@ -108,6 +108,11 @@ PATHS = {
     "path-types-left-out": "Egress rules that the policyTypes of the live policy leave out: nothing changes",
     "path-wrong-port": "A rule with the port of the Service and not of the pod: nobody gets in",
     "path-patch": "A merge patch that replaces the rules",
+    "path-peers": "Pods of one workload may no longer reach each other",
+    "path-named-port": "A rule with the name of the pod's port: everybody gets in",
+    "path-port-range": "A range of ports that ends earlier",
+    "path-address": "The same for one address outside the cluster",
+    "path-except": "An exception in a range of addresses",
 }
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",

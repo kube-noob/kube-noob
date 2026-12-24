@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import random
 from typing import Any
 
 import pytest
 
-from kube_noob import impact, paths
+from kube_noob import impact, paths, ranges
 from tests import bounds
 
 Obj = dict[str, Any]
@@ -88,7 +90,7 @@ def test_an_egress_policy_that_forgets_dns() -> None:
     assert not any("shop/db" in x for x in r["breaks"])
     fine = _apply(SHOP, _policy("out", "web", policyTypes=["Egress"], egress=[_to("db"), DNS_RULE]))
     assert not fine["breaks"] and fine["verdict"] == "not-determined"
-    assert any("outside the cluster, its API server among them" in x for x in fine["notDetermined"])
+    assert any("any address on every port" in x and "API server" in x for x in fine["notDetermined"])
 
 
 def test_a_dns_cache_on_the_node_may_still_answer() -> None:
@@ -195,13 +197,222 @@ def test_a_policy_that_cannot_be_judged_is_no_allow() -> None:
     assert part["verdict"] == "not-determined"
 
 
+# -- found by the review: each was an allow, or a break that does not happen --------------------------------------
+
+
+def _out(*rules: Obj, name: str = "out", app: str = "web") -> Obj:
+    return _policy(name, app, policyTypes=["Egress"], egress=[DNS_RULE, *rules])
+
+
+def _block(cidr: str, *less: str, **ports: Any) -> Obj:
+    rule: Obj = {"to": [{"ipBlock": {"cidr": cidr, **({"except": list(less)} if less else {})}}]}
+    return {**rule, "ports": [{"port": ports["port"], **({"endPort": ports["end"]} if "end" in ports else {})}]} if (
+        ports) else rule  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "gone"),
+    [
+        (None, _out(_to("db"), {"ports": [{"port": 443}]}), "any address on TCP 1-442, 444-65535"),
+        (_out(_block("0.0.0.0/0", port=8000, end=9000)), _out(_block("0.0.0.0/0", port=8000, end=8500)),
+         "any address on TCP 8501-9000"),
+        (_out(_block("10.0.0.0/8", "10.1.0.0/16")), _out(_block("10.2.0.0/16")), "10.0.0.0/16, 10.3.0.0/16"),
+        (_out(_block("10.0.0.0/8")), _out(_block("10.0.0.0/8", "10.9.0.0/16")), "10.9.0.0/16 on every port"),
+        (None, _out(_block("0.0.0.0/0")), "any IPv6 address on every port"),
+    ],
+)  # fmt: skip
+def test_no_part_of_a_range_closes_unseen(before: Obj | None, after: Obj, gone: str) -> None:
+    r = _apply([*SHOP, *([before] if before else [])], after)
+    assert r["verdict"] == "not-determined" and any(gone in x for x in r["notDetermined"]), r["notDetermined"]
+
+
+def test_a_range_that_is_let_in_no_longer() -> None:
+    def policy(cidr: str) -> Obj:
+        return _policy("db", "db", ingress=[_from("web"), {"from": [{"ipBlock": {"cidr": cidr}}]}])
+
+    r = _apply([*SHOP, policy("10.0.0.0/12")], policy("10.0.0.0/13"))
+    assert r["verdict"] == "not-determined"
+    assert any("addresses in 10.8.0.0/13 may no longer reach Service shop/db:5432" in x for x in r["notDetermined"])
+    r = _apply([*SHOP, policy("10.0.0.0/13")], policy("10.0.0.0/12"))
+    assert r["verdict"] == "allow" and "addresses in 10.8.0.0/13 may reach Service shop/db:5432" in str(r["notes"])
+
+
+def test_pods_of_one_workload_that_talk_to_each_other() -> None:
+    peer = _pod("shop", "db", 5432)
+    peer["metadata"]["name"] = "db-1"
+    old, new = _policy("db", "db", ingress=[_from("web", "db")]), _policy("db", "db", ingress=[_from("web")])
+    r = _apply([*SHOP, peer, old], new)
+    assert r["verdict"] == "not-determined" and "StatefulSet shop/db may no longer" in str(r["notDetermined"])
+    alone = _apply([*SHOP, old], new)
+    assert alone["verdict"] == "allow" and "may reach itself" in str(alone["notes"])
+    only = _apply([*SHOP, peer], _policy("db", "db", ingress=[_from("db")]))
+    assert not any("nobody" in x for x in only["breaks"]), "they still reach each other"
+    lan = _apply(SHOP, _policy("db", "db", ingress=[{"from": [{"ipBlock": {"cidr": "192.168.0.0/16"}}]}]))
+    assert not any("nobody" in x for x in lan["breaks"]), "a range still may"
+
+
+def test_dns_servers_on_the_host_network_and_with_more_than_one_port() -> None:
+    on_host = [o for o in SHOP if o is not COREDNS]
+    host = _pod("kube-system", "coredns", 53, labels={"k8s-app": "kube-dns"}, hostNetwork=True)
+    new = _policy("out", "web", policyTypes=["Egress"], egress=[_to("db"), {"ports": [{"port": 443}]}])
+    for there, why in (([host], "on the host network"), ([], "no DNS server")):
+        r = _apply([*on_host, *there], new)
+        assert r["verdict"] == "not-determined" and why in str(r["notDetermined"])
+        rules = [_to("db"), {"ports": [{"port": 443}]}]
+        old = _policy("out", "web", policyTypes=["Egress"], egress=[*rules, DNS_RULE])
+        r = _apply([*on_host, *there, old], new)
+        assert r["verdict"] == "not-determined" and why in str(r["notDetermined"]), "only the rule for names is gone"
+    gke = _pod("kube-system", "coredns", 53, 10053, labels={"k8s-app": "kube-dns", "app": "kube-dns"})
+    front = _service("kube-system", "kube-dns", 53)
+    front["spec"]["ports"][0]["protocol"] = "UDP"
+    r = _apply([*on_host, gke, front], _out(_to("db")))
+    assert not r["breaks"], "a second port of the server is no part of a lookup"
+
+
+def test_what_is_applied_with_the_policy_and_decides_too() -> None:
+    policy = _policy("db", "db", ingress=[{"from": [{"namespaceSelector": {"matchLabels": {"team": "obs"}}}]}])
+    mon = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "mon", "labels": {"team": "obs"}}}
+    here = [o for o in SHOP if not (o["kind"] == "Namespace" and o["metadata"]["name"] == "mon")]
+    moved = {**mon, "metadata": {"name": "mon", "labels": {"team": "x"}}}
+    r = _apply([*here, mon, policy], moved)
+    assert r["verdict"] == "not-determined" and "gets other labels" in str(r["notDetermined"])
+    assert _apply([*here, mon, policy], mon)["verdict"] == "allow"
+    front = _service("shop", "db", 5432)
+    front["spec"]["ports"][0]["targetPort"] = 5433
+    r = _apply([*SHOP, policy], _policy("db", "db", ingress=[_from("web")]), front)
+    assert "this changes a Service as well" in str(r["notDetermined"])
+
+
+def test_cron_jobs_and_namespaces_that_were_not_read() -> None:
+    old, new = (
+        _policy("db", "db", ingress=[_from("web", "job")]),
+        _policy("db", "db", ingress=[_from("web", "job", "x")]),
+    )
+    assert _apply([*SHOP, old], new)["verdict"] == "allow"
+    r = _plan("kubectl apply -f p", [*SHOP, old], new, complete=False)
+    assert r["verdict"] == "not-determined" and "cronjobs could not be read" in str(r["notDetermined"])
+    other = _policy("db", "db", ingress=[{"from": [{"namespaceSelector": {"matchLabels": {"a": "b"}}}]}])
+    gone = [o for o in SHOP if not (o["kind"] == "Namespace" and o["metadata"]["name"] == "mon")]
+    r = _apply([*gone, old], other)
+    assert "StatefulSet mon/prom may reach" in str(r["notDetermined"]), "its labels are not known"
+
+
+def test_the_named_port_of_a_sidecar_and_pods_that_differ_in_ports() -> None:
+    side = {"name": "m", "image": "x", "restartPolicy": "Always", "ports": [{"name": "metrics", "containerPort": 9090}]}
+    api = _pod("shop", "api", 80, initContainers=[side])
+    r = _apply([*SHOP, api, _service("shop", "api", 9090, "metrics")],
+               _policy("api", "api", ingress=[{"ports": [{"port": "metrics"}]}]))  # fmt: skip
+    assert not any(":9090" in x for x in r["breaks"])
+    old, new = _pod("shop", "api", 8080), _pod("shop", "api", 9000)
+    for pod in (old, new):
+        pod["spec"]["containers"][0]["ports"][0]["name"] = "http"
+    new["metadata"]["name"] = "api-1"
+    r = _apply([*SHOP, old, new, _service("shop", "api", 80, "http")],
+               _policy("api", "api", ingress=[{"ports": [{"port": 8080}]}]))  # fmt: skip
+    assert r["verdict"] != "allow"
+
+
+def test_a_range_the_api_server_let_in_long_ago() -> None:
+    old = _policy("db", "db", ingress=[_from("web"), {"from": [{"ipBlock": {"cidr": "010.1.0.0/16"}}]}])
+    new = _policy("db", "db", ingress=[*old["spec"]["ingress"], _from("job")])
+    r = _apply([*SHOP, old], new)
+    assert (r["verdict"], r["blocks"]) == ("allow", [])
+    r = _plan("kubectl delete netpol db", [*SHOP, old])
+    assert r["verdict"] == "deny" and r["opens"]
+
+
+def test_the_directions_a_policy_was_made_with_stay() -> None:
+    old = _policy("out", "web", egress=[DNS_RULE])
+    r = _apply([*SHOP, old], _policy("out", "web"))
+    assert not any("Egress any more" in x for x in r["opens"])
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda o: o[4]["spec"].update(containers=5), lambda o: o[4]["spec"]["containers"][0].update(env=5),
+        lambda o: o[4]["status"].update(podIPs=5),
+        lambda o: o[4].update(spec="x"),
+        lambda o: o[8]["spec"].update(ports=5), lambda o: o[8]["spec"].update(selector=5),
+        lambda o: o[9]["spec"].update(podSelector={"matchLabels": "x"}), lambda o: o[9]["spec"].update(ingress=[5]),
+        lambda o: o[9]["spec"].update(ingress=[{"from": [5]}]),
+        lambda o: o[9]["spec"].update(ingress=[{"from": [{"ipBlock": {"cidr": "10.0.0.0/8", "except": 5}}]}]),
+        lambda o: o[9]["spec"].update(egress=[{"ports": [{"port": 1, "endPort": "x"}]}], policyTypes=["Egress"]),
+    ],
+)  # fmt: skip
+def test_an_odd_object_is_never_an_allow_or_a_crash(spoil: Any) -> None:
+    objects = json.loads(json.dumps([*SHOP[:7], SHOP[7], SHOP[8], _policy("old", "db", ingress=[_from("job")])]))
+    spoil(objects)
+    assert _apply(objects, _policy("db", "db", ingress=[_from("web")]))["verdict"] != "allow"
+
+
+@pytest.mark.parametrize("field", [{"args": 5}, {"command": "x"}, {"env": [{"value": 3}]}])
+def test_an_odd_client_is_never_an_allow_or_a_crash(field: Obj) -> None:
+    objects = json.loads(json.dumps(SHOP))
+    objects[5]["spec"]["containers"][0].update(field)
+    assert _apply(objects, _policy("db", "db", ingress=[_from("job")]))["verdict"] != "allow"
+
+
+def test_many_ranges_and_ports_take_no_time() -> None:
+    blocks = [{"ipBlock": {"cidr": f"{i // 250 + 11}.{i % 250}.0.0/17"}} for i in range(1000)]
+    rule = {"to": blocks, "ports": [{"port": 1000 + i} for i in range(20)]}
+    pods = [_pod("shop", f"w{i}") for i in range(60)]
+    old = _policy("out", policyTypes=["Egress"], egress=[DNS_RULE, rule])
+    new = _policy("out", policyTypes=["Egress"], egress=[DNS_RULE, {**rule, "to": blocks[1:]}])
+    with bounds.bounded(bounds.LINEAR, honest_seconds=3.0, guards="1,000 ranges with 20 ports for 60 workloads"):
+        r = _apply([*SHOP, *pods, old], new)
+    assert "11.0.0.0/17 on TCP 1000" in str(r["notDetermined"])
+
+
+def test_the_sets_are_what_asking_each_address_says() -> None:
+    rnd = random.Random(7)
+
+    def side() -> list[Obj]:
+        out = []
+        for _ in range(rnd.randint(0, 3)):
+            rule: Obj = {}
+            if rnd.random() < 0.9:
+                rule["to"] = [{"ipBlock": {"cidr": f"10.0.0.{rnd.randrange(0, 32)}/{rnd.randint(27, 32)}",
+                                           "except": [f"10.0.0.{rnd.randrange(0, 32)}/{rnd.randint(29, 32)}"]}}
+                              for _ in range(rnd.randint(1, 3))]  # fmt: skip
+            if rnd.random() < 0.8:
+                at = rnd.randint(1, 9)
+                rule["ports"] = [
+                    {"port": at, "endPort": at + rnd.randint(0, 4), "protocol": rnd.choice(["TCP", "UDP"])}
+                ]
+            out.append({"spec": {"egress": [rule]}})
+        return out
+
+    def lets(policies: list[Obj], ip: Any, port: int, protocol: str) -> bool:
+        for rule in (r for p in policies for r in p["spec"]["egress"]):
+            blocks = [x["ipBlock"] for x in rule.get("to", [])]
+            here = not blocks or any(ip in ranges.network(b["cidr"]) and ip not in ranges.network(b["except"][0])
+                                     for b in blocks)  # fmt: skip
+            if here and (not rule.get("ports") or any(
+                p["protocol"] == protocol and p["port"] <= port <= p["endPort"] for p in rule["ports"]
+            )):  # fmt: skip
+                return True
+        return False
+
+    for _ in range(150):
+        before, after = side(), side()
+        found = ranges.lost(*(ranges.rules(s, "Egress", {}) for s in (before, after)))
+        for ip in map(ipaddress.ip_address, [*(f"10.0.0.{i}" for i in range(34)), "192.0.2.1"]):
+            for port in (*range(1, 15), 65535):
+                for protocol in ("TCP", "UDP", "SCTP"):
+                    want = lets(before, ip, port, protocol) and not lets(after, ip, port, protocol)
+                    assert any(s.protocol == protocol and s.holds(str(ip), port) for s in found) is want
+
+
 @pytest.mark.parametrize(
     ("name", "value", "used"),
     [
         ("DB_HOST", "db", True), ("DATABASE_URL", "postgres://u:p@db:5432/x", True), ("X", "http://db/", True),
         ("X", "db.shop.svc.cluster.local", True), ("X", "db:5432", True), ("X", "http://db", True),
         ("DB_NAME", "db", False), ("X", "mydb:5432", False), ("X", "db.other:5432", False), ("X", "/var/db:1", False),
-        ("X", "db-replica:5432", False), ("X", "db.shopping", False),
+        ("X", "db-replica:5432", False), ("X", "db.shopping", False), ("X", "https://db.shop.example.com", False),
+        ("OTEL_SERVICE_NAME", "db", False), ("HOSTNAME", "db", False), ("X", "sqlite://db/file", False),
+        ("X", "db.shop.svc:5432", True), ("X", "db.shop.svc.corp.local.", True), ("MONGO_SERVER", "db", True),
     ],
 )  # fmt: skip
 def test_what_counts_as_naming_a_service(name: str, value: str, used: bool) -> None:

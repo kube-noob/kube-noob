@@ -353,7 +353,9 @@ def _endpoint_from(kind: str, data: dict[str, Any], default_ns: str) -> Endpoint
     else:
         selector = labels
     ports: dict[str, tuple[int, str]] = {}
-    for c in tspec.get("containers") or []:
+    # A sidecar is an init container that is restarted, and its ports are the pod's as well.
+    aside = [c for c in tspec.get("initContainers") or [] if isinstance(c, dict) and c.get("restartPolicy") == "Always"]
+    for c in [*(tspec.get("containers") or []), *aside]:
         for p in (c or {}).get("ports") or []:
             if isinstance(p, dict) and p.get("name") and isinstance(p.get("containerPort"), int):
                 ports[str(p["name"])] = (p["containerPort"], str(p.get("protocol") or "TCP").upper())
