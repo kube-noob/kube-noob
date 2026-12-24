@@ -11,7 +11,7 @@ Assessed 2026-10-27. Every row is backed by a command that was run, a CI job, or
 | CLI | 26 commands against the installed wheel | pass (`helm-audit` needs `helm`; CI covers it) |
 | MCP stdio | SDK client spawning `kube-noob mcp`: 22 tools, prompts, resources; misspelled arguments rejected | pass |
 | MCP HTTP | bearer auth, Host/Origin checks, 8 MB body limit, audit log, read-only cluster tools, Secrets refused | pass |
-| Kubernetes | CI `e2e-kind`: server-side dry runs, legacy API migration, Helm install, `helm test`, live crash-loop diagnosis | pass |
+| Kubernetes | CI `e2e-kind`: server-side dry runs, legacy API migration, Helm install, `helm test`, live crash-loop diagnosis; CI `predict-kind`: what `plan` and `policy outage` predict, against what the cluster does | pass |
 | Air-gapped | full workflow in a network namespace with no route, including a local model on loopback | pass |
 | Web opt-in | allowlisted live fetch; other hosts blocked; tool absent when disabled | pass |
 | Scale | 22,913-chunk corpus: index 1.9 s, 210 MB RSS, search p50 22 ms | fits chart limits |
