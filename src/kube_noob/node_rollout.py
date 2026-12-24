@@ -19,6 +19,7 @@ newest heartbeat in the files is the earliest the export can have been made, and
 
 from __future__ import annotations
 
+import shlex
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -288,7 +289,7 @@ def _judge_pool(p: _Pool, late: list[str], taken: datetime | None, out: Rollout)
             f"pool-paused={p.name}@{p.target}",
             f"The pool wants {p.target}, and nothing reaches its nodes until it is resumed. Their own annotations can "
             "say they are up to date. A fix in the node's system or kubelet comes this way.",
-            f'oc patch machineconfigpool {p.name} --type merge -p \'{{"spec":{{"paused":false}}}}\' once the nodes may '
+            f'oc patch machineconfigpool {shlex.quote(p.name)} --type merge -p \'{{"spec":{{"paused":false}}}}\' once the nodes may '
             "restart.",
             _POOL_DOC,
             "pool-paused",
@@ -299,7 +300,7 @@ def _judge_pool(p: _Pool, late: list[str], taken: datetime | None, out: Rollout)
             f"pool {p.name} is stuck ({bad}), and these nodes wait for its configuration",
             f"pool-stuck={p.name}@{p.target}",
             f"The pool wants {p.target}. The operator stops at a node or a build that fails, and the rest waits.",
-            f"oc describe machineconfigpool {p.name} says what failed.",
+            f"oc describe machineconfigpool {shlex.quote(p.name)} says what failed.",
             _POOL_DOC,
             "pool-stuck",
         )
@@ -321,7 +322,7 @@ def _judge_pool(p: _Pool, late: list[str], taken: datetime | None, out: Rollout)
                 f"pool-stuck={p.name}@{p.target}",
                 f"It has been updating since {since:%Y-%m-%d} and wants {p.target}. At an hour for each node it would "
                 "be done. A pod that cannot be evicted is a common reason.",
-                f"oc describe machineconfigpool {p.name}, and look for a node that stays SchedulingDisabled.",
+                f"oc describe machineconfigpool {shlex.quote(p.name)}, and look for a node that stays SchedulingDisabled.",
                 _POOL_DOC,
                 "pool-stuck",
             )
@@ -336,7 +337,7 @@ def _whole_pool(p: _Pool, waits: bool, out: Rollout) -> None:
             f"pool {p.name} cannot make its newest configuration, so what its nodes run is an old one",
             f"pool-cannot-render={p.name}@{p.target}",
             f"The pool reports RenderDegraded and stays at {p.target}. Its nodes look up to date and are not.",
-            f"oc describe machineconfigpool {p.name} says which MachineConfig is at fault.",
+            f"oc describe machineconfigpool {shlex.quote(p.name)} says which MachineConfig is at fault.",
             _POOL_DOC,
             "pool-cannot-render",
         )

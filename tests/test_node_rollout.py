@@ -207,6 +207,11 @@ def test_a_paused_pool_is_seen_though_every_node_says_it_is_up_to_date() -> None
     assert f["acceptAs"] == f"pool-paused=worker@{NEW}" and found(r)["pool-paused"]["accepted"]
 
 
+def test_a_pools_name_is_quoted_in_the_command_to_paste() -> None:
+    bad = pool("x; rm -rf ~", paused=True, label="node-role.kubernetes.io/worker")
+    assert "machineconfigpool 'x; rm -rf ~' " in found(run(worker(current=OLD), bad))["pool-paused"]["fix"]
+
+
 def test_a_paused_pool_with_nothing_waiting_is_a_note() -> None:
     r = run(worker(), pool(paused=True))
     assert not r["findings"] and "later fixes will not arrive" in str(r["notes"]) and "later fixes" not in open_(r)
