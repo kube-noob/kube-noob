@@ -1023,10 +1023,9 @@ class _Model:
         node = next((n for n in nodes or [] if _name(n) == name), None)
         if nodes is None or not name:
             return False
-        return node is None or not any(
-            isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"
-            for c in _sub(node, "status", "conditions") or []
-        )
+        said = _sub(node, "status", "conditions") or []
+        ready = [c for c in said if isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"]
+        return not ready
 
     def drain(self) -> None:
         if len(self.args.positional) != 1:
