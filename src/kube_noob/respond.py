@@ -142,7 +142,7 @@ class _Case:
         self.ours: Obj | None = None
         self.excepted: list[Obj] = []  # policies that leave quarantined pods out already
         for p in sorted(policies, key=_name):
-            if not str(p.get("apiVersion") or "networking.k8s.io/v1").startswith("networking.k8s.io/"):
+            if str(p.get("apiVersion") or "networking.k8s.io/v1").partition("/")[0] != "networking.k8s.io":
                 self.out.unknown.append(f"{p.get('apiVersion')} NetworkPolicy {_name(p)} may allow what the quarantine "
                                         "denies: that kind is not read here")  # fmt: skip
                 continue
