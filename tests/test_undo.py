@@ -242,6 +242,18 @@ def _boxes(held: list[Obj]) -> Obj:
     return {"spec": {"template": {"metadata": {}, "spec": {"containers": held}}}}
 
 
+def test_a_patch_that_scales_as_well_is_one_change() -> None:
+    """The API server writes defaults into it, and those are not somebody else's."""
+    c = Cluster(_web(replicas=0))
+    boxes = [{"name": "app", "image": "app:2"}, {"name": "log", "image": "log:1"}]
+    patch = {"spec": {"replicas": 2, **_boxes(boxes)["spec"]}}
+    kept = _kept(c, f"kubectl patch deploy web --type=merge -p '{json.dumps(patch)}'")
+    assert len(kept["changes"]) == 1
+    boxes[1]["resources"] = {}
+    c.edit("Deployment", "web", replicas=2, **_boxes(boxes)["spec"])
+    assert undo.undo([kept], c)["conflicts"] == []
+
+
 def test_a_change_of_labels_alone_is_kept_too() -> None:
     c = Cluster(_web())
     patch = json.dumps({"metadata": {"labels": {"team": "a"}, "annotations": {"example.com/n": "1"}}})

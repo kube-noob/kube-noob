@@ -130,6 +130,12 @@ def _row(at: tuple[Any, ...], was: Any, became: Any, place: int | None = None) -
     return row
 
 
+def _within(a: Obj, b: Obj) -> bool:
+    """Whether two rows are of one object, and the second says all that the first says."""
+    alike = all(a[k] == b[k] for k in ("kind", "namespace", "name", "how"))
+    return bool(alike and all(p in b.get("paths", ()) for p in a.get("paths", ())))
+
+
 def _same(a: Any, b: Any, name: str = "") -> bool:
     return bool(a == b or change.plain({name: a}) == change.plain({name: b}))
 
@@ -194,8 +200,10 @@ def keep(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
             row |= {"how": "deleted", "hidden": _hidden(again), "body": {} if _hidden(again) else again}
         else:
             row |= {"how": "changed", "paths": list(changes(_body(kind, before), _body(kind, after)))}
-            if not row["paths"]:
+            # A file that changes the replicas among other things is an edit to plan and a scale as well: one change.
+            if not row["paths"] or any(_within(row, r) for r in rows):
                 continue
+            rows = [r for r in rows if not _within(r, row)]
         rows.append(row)
     if not rows:
         raise UndoError("nothing to keep: every object already is as the command leaves it")
