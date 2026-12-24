@@ -270,7 +270,14 @@ def ports(template: Any) -> set[str]:
     spec = _sub(template, "spec") or {}
     boxes = [c for c in spec.get("containers") or [] if isinstance(c, dict)]
     boxes += [c for c in spec.get("initContainers") or [] if isinstance(c, dict) and c.get("restartPolicy") == "Always"]
-    return {str(p.get("name")) for c in boxes for p in c.get("ports") or [] if isinstance(p, dict) and p.get("name")}
+    found = [p for c in boxes for p in c.get("ports") or [] if isinstance(p, dict) and p.get("name")]
+    return {f"{p['name']}/{p.get('protocol') or 'TCP'}" for p in found}
+
+
+def _named(service: Obj) -> list[str]:
+    """The container ports a Service asks for by name, as `ports` gives them."""
+    held = [p for p in _sub(service, "spec", "ports") or [] if isinstance(p, dict)]
+    return [f"{p['targetPort']}/{p.get('protocol') or 'TCP'}" for p in held if isinstance(p.get("targetPort"), str)]
 
 
 def reaches(service: Obj, labels: dict[str, str], names: set[str]) -> bool:
@@ -278,14 +285,12 @@ def reaches(service: Obj, labels: dict[str, str], names: set[str]) -> bool:
     selector = _strings(_sub(service, "spec", "selector"))
     if not selector or not selector.items() <= labels.items():
         return False
-    targets = [p.get("targetPort") for p in _sub(service, "spec", "ports") or [] if isinstance(p, dict)]
-    return not targets or any(not isinstance(t, str) or t.isdigit() or t in names for t in targets)
+    held = _sub(service, "spec", "ports") or []
+    return not held or len(_named(service)) < len(held) or bool(set(_named(service)) & names)
 
 
 def _lost_ports(service: Obj, names: set[str]) -> list[str]:
-    return sorted({p["targetPort"] for p in _sub(service, "spec", "ports") or []
-                   if isinstance(p, dict) and isinstance(p.get("targetPort"), str) and not p["targetPort"].isdigit()
-                   and p["targetPort"] not in names})  # fmt: skip
+    return sorted({n.partition("/")[0] for n in _named(service) if n not in names})
 
 
 def reroute(m: _Model) -> None:
