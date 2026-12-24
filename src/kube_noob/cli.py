@@ -2689,6 +2689,34 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--script", action="store_true", help="print the kubectl commands as a script, the report on stderr"
     )
     ud.add_argument("--list", action="store_true", help="show what is kept, for 30 days at most")
+    rp = sub.add_parser(
+        "respond",
+        help="Somebody may be in a pod: how to cut it off, what to take away, keep and change, as scripts to read",
+        description="For a pod you suspect. Works out what a quarantine by NetworkPolicy leaves open, because policies "
+        "add up; who has the node if the pod can take it; what its account may do and who shares it; which tokens "
+        "outlive the pod; what its token did, by the audit log; and which Secrets to change, by name. --script prints "
+        "one step as shell commands that you read and run: cut, rights, keep, end, account, or restore after a false "
+        "alarm. kube-noob runs none of them and reads no Secret. With a newer audit log, --after TIME says whether "
+        "anybody still acts with what was taken away. Exit codes: 0 the steps close every way known here, 1 a way "
+        "stays open or somebody still acts, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob "
+        "--cluster-enabled respond web-7d9f -n shop --audit-log audit.log",
+    )
+    rp.add_argument("pod", metavar="POD", help="the name of the pod")
+    rp.add_argument("-n", "--namespace", required=True, help="its namespace")
+    rp.add_argument("--context", help="the kubeconfig context to read (default: the current one)")
+    rp.add_argument(
+        "-f", "--file", action="append", default=[], help="exported objects instead of a cluster, repeat for several"
+    )
+    rp.add_argument("--complete", action="store_true",
+                    help="your word that -f holds every object of the namespaces in it")  # fmt: skip
+    rp.add_argument("--audit-log", action="append", default=[], metavar="FILE",
+                    help="the API server's audit log (JSON lines); repeat for several files")  # fmt: skip
+    rp.add_argument("--pod-file", metavar="FILE",
+                    help="the pod.yaml that the step `keep` saved, for a pod that was ended since")  # fmt: skip
+    rp.add_argument("--after", metavar="TIME",
+                    help="when the steps were done (RFC 3339 with a zone): did anybody act since")  # fmt: skip
+    rp.add_argument("--script", choices=("cut", "rights", "keep", "end", "account", "restore"),
+                    help="print this step as a script, the report on stderr")  # fmt: skip
     dr = sub.add_parser(
         "drill",
         help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
@@ -5812,6 +5840,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _rehearse_cmd(a, s, fmt)
     if a.cmd == "undo":
         return _undo_cmd(a, s, fmt)
+    if a.cmd == "respond":
+        return _respond_cmd(a, s, fmt)
     if a.cmd == "prove":
         return _prove_cmd(a, s, fmt)
     if a.cmd == "drill":
@@ -7064,6 +7094,53 @@ def _undo_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     else:
         _emit(result, fmt)
     return undo.exit_code(result)
+
+
+def _respond_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob respond` (G645)."""
+    from kube_noob import impact, respond
+    from kube_noob.containment import runtime
+
+    if a.file and (a.cluster_enabled or a.context):
+        raise ConfigError("pass -f files or a cluster, not both")
+    if a.complete and not a.file:
+        raise ConfigError("--complete says something about -f files; the cluster is read as it is")
+    if not a.file and not s.cluster.enabled:
+        raise ConfigError("respond reads what runs: pass --cluster-enabled (read-only), or -f with exported objects")
+    if a.after and not a.audit_log:
+        raise ConfigError("--after reads what happened since: give a newer audit log with --audit-log")
+    since = runtime.parse_time(a.after) if a.after else None
+    log, refused = None, []
+    if a.audit_log:
+        files = [(f, _read(f).split("\n")) for f in a.audit_log]
+        log = runtime.read(files=files)
+        refused = respond.knocks(line for _, lines in files for line in lines) if since else []
+    saved = None
+    if a.pod_file:
+        from kube_noob.yamlio import load_documents
+
+        docs = [d.data for d in load_documents(_read(a.pod_file))]
+        if len(docs) != 1 or not isinstance(docs[0], dict) or docs[0].get("kind") != "Pod":
+            raise ConfigError(f"--pod-file takes the one Pod that `keep` saved: {a.pod_file}")
+        saved = docs[0]
+    with _whole_cluster("respond"):
+        world: impact.World
+        if a.file:
+            try:
+                world = impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete)
+            except impact.PlanError as exc:
+                raise ConfigError(str(exc)) from exc
+        else:
+            world = _live_world(s, a.context)[0]
+        result = respond.respond(world, a.namespace, a.pod.removeprefix("pod/"), log, since, refused, saved)
+    if a.script:
+        sys.stdout.write(respond.script(result, a.script))
+        print(respond.text(result), file=sys.stderr)
+    elif a.format == "text":
+        _tprint(respond.text(result))
+    else:
+        _emit(result, fmt)
+    return respond.exit_code(result)
 
 
 def _minutes(text: str) -> int:
