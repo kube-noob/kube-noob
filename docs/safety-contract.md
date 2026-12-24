@@ -199,6 +199,7 @@ Read statically from `deploy/helm/kube-noob/templates/rbac.yaml`, `rbac-tiers.ya
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `ray.io` | `rayclusters`, `rayservices`, `rayjobs` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `rbac.authorization.k8s.io` | `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `route.openshift.io` | `routes` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
+| `rbac.yaml` | `ClusterRole <fullname>-read` | `scheduling.k8s.io` | `priorityclasses` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `security.openshift.io` | `securitycontextconstraints` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `serving.kserve.io` | `inferenceservices` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |
 | `rbac.yaml` | `ClusterRole <fullname>-read` | `storage.k8s.io` | `storageclasses` | `get`, `list` | `config.clusterEnabled` and `rbac.scope = "cluster"` | no |

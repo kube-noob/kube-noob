@@ -647,7 +647,7 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
             m.started.append(impact._from_template(after))
             m._ask(kind, after, "more", [], n)
             m.autoscaled(kind, after, n, n)
-        m.out.notes.append(f"{who} is new; whether its pods find a node and become ready is not judged")
+        m.out.notes.append(f"{who} is new; whether its pods become ready is not judged")
         return
     if "selector" in changed:
         m.out.blocks.append(f"{who}: its selector cannot be changed, so the API server refuses it")

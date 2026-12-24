@@ -649,11 +649,11 @@ class Room:
         """How many copies of a pod these nodes hold at most, each of which takes one."""
         return self.fit(pod, nodes, self.holds(pod, nodes))
 
-    def holds(self, pod: Obj, nodes: list[Obj]) -> dict[str, int]:
+    def holds(self, pod: Obj, nodes: list[Obj], yielding: bool = True) -> dict[str, int]:
         asks = {**{k: v for k, v in self._asks(pod).items() if v > 0}, "pods": Decimal(1)}
         holds: dict[str, int] = {}
         for n in nodes:
-            free = self.left(n, pod, yielding=True)
+            free = self.left(n, pod, yielding)
             holds[_name(n)] = max(0, min(int(free[k] // v) for k, v in asks.items()))
             if _host_ports(pod):
                 holds[_name(n)] = min(1, holds[_name(n)])

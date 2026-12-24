@@ -160,6 +160,13 @@ RIGHTS = {
     "rights-power": "Bind an account to cluster-admin",
     "rights-account": "Delete a ServiceAccount: the token of its running pod ends",
 }
+CROWD = {
+    "crowd-has-room": "A new pod of a higher priority, and room for it: nobody goes",
+    "crowd-lower": "A new pod of a lower priority and no room: it waits",
+    "crowd-never": "A higher priority whose class never preempts: it waits",
+    "crowd-higher": "A higher priority and no room: pods of a lower one are evicted",
+    "crowd-default": "No class named, and a default one that is younger than what runs: the same",
+}
 REHEARSE = {
     "rehearse-passes": "Three copies with a budget: every node drains and the Service answers throughout",
     "rehearse-apart": "Three copies that must be apart, on three nodes: one waits while each node is away",
@@ -189,7 +196,7 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **RIGHTS, **REHEARSE,
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **RIGHTS, **CROWD, **REHEARSE,
          **WEBHOOK, **RETIRED}  # fmt: skip
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
@@ -200,6 +207,7 @@ KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("pss", "`kube-noob plan`: what Pod Security refuses", POD_SECURITY),
          ("back", "`kube-noob plan`: what `kubectl apply` takes back", TAKES_BACK),
          ("rights", "`kube-noob plan`: who loses and gains access by a change to RBAC", RIGHTS),
+         ("crowd", "`kube-noob plan`: whom new pods push out", CROWD),
          ("rehearse", "`kube-noob rehearse`: what an upgrade of every node does", REHEARSE),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 

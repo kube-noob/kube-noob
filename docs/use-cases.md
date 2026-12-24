@@ -2553,6 +2553,21 @@ Secret does to the pods that mount it, and most of what the API server's validat
 a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
 that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
 
+#### Whom do the new pods push out?
+
+A new workload with a higher priority on a full cluster makes the scheduler evict other pods, and `kubectl apply` says
+nothing of it. With a default PriorityClass nobody even has to name one. `plan` says it for `apply` and `scale`:
+
+```text
+kube-noob plan: deny
+pushes out pods of a lower priority:
+  - Deployment new/ingester asks for 2 new pods of priority 500, and the nodes have room for 0: the scheduler evicts
+    pods of a lower priority to make more, from among those of shop/ingester
+```
+
+It says that somebody goes and from among whom; which ones is the scheduler's choice. New pods that would only wait are a
+note and no deny, since they hurt nobody and your autoscaler may add a node. It needs the nodes, pods and PriorityClasses.
+
 #### Who loses access when this role or binding goes?
 
 `kubectl delete rolebinding` and an edited Role report success. What breaks shows later, as a 403 in the log of some

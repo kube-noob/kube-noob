@@ -1045,6 +1045,8 @@ jobs:
         run: python scripts/rights_kind_test.py --out plan-rights.json
       - name: Changes are put back, and what somebody else changed since is still there (G637)
         run: python scripts/undo_kind_test.py --out undo.json
+      - name: New pods push out others, and whether they do is what was predicted (G638)
+        run: python scripts/crowd_kind_test.py --out plan-crowd.json
       - name: Every node is drained in turn, and where it stops and what goes dark is what was predicted (G633)
         run: python scripts/rehearse_kind_test.py --image "$NODE_IMAGE" --out rehearse.json
         env:
@@ -1070,6 +1072,7 @@ jobs:
             plan-takes-back.json
             plan-rights.json
             undo.json
+            plan-crowd.json
             rehearse.json
             applied.json
             webhook-outage.json

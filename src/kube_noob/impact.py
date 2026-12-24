@@ -69,6 +69,7 @@ _KINDS: dict[str, tuple[str, str, str]] = {
 _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
     "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
+    "priorityclasses": "PriorityClass",
     "nodes": "Node", "limitranges": "LimitRange", "adminnetworkpolicies": "AdminNetworkPolicy",
     "baselineadminnetworkpolicies": "BaselineAdminNetworkPolicy", "clusternetworkpolicies": "ClusterNetworkPolicy",
     "ciliumclusterwidenetworkpolicies": "CiliumClusterwideNetworkPolicy",
@@ -176,6 +177,10 @@ class FileWorld:
             raise PlanError(
                 "the files hold no Kubernetes object this reads (export them with `kubectl get ... -o yaml`)"
             )
+
+    def holds(self, resource: str) -> bool:
+        """Whether there is one of these in the files, asked without noting it down as not read."""
+        return bool(self._by.get(resource))
 
     def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
         found = [o for o in self._by.get(resource, []) if namespace is None or _ns(o) == namespace]
@@ -598,6 +603,7 @@ class Impact:
     refuses: list[str] = field(default_factory=list)  # new pods a ResourceQuota does not let in
     fights: list[str] = field(default_factory=list)  # what something else in the cluster sets back
     undoes: list[str] = field(default_factory=list)  # what somebody changed since the last apply, and it takes back
+    pushes: list[str] = field(default_factory=list)  # new pods for which the scheduler evicts others
     later: list[str] = field(default_factory=list)  # what runs now and could not be made again
     loses: list[str] = field(default_factory=list)  # accounts that pods run as, and what they may no longer do
     grants: list[str] = field(default_factory=list)  # accounts that gain a right that leads to more
@@ -659,6 +665,7 @@ class _Model:
         # Each object the command changes, as it is and as it will be, and what is not here (kube_noob.undo, G637):
         self.changes: list[tuple[str, Obj | None, Obj | None]] = []
         self.unkept: list[str] = []
+        self.pushed: list[Obj] = []  # pods of a lower priority that new ones may push out (kube_noob.crowd, G638)
         self.unbound: list[Obj] = []  # accounts and the rights they lose (kube_noob.rights, G636)
         self.bound: list[Obj] = []  # and those they gain
         self.closed: list[Obj] = []
@@ -824,7 +831,7 @@ class _Model:
                 self.started += pods[:1] or [_from_template(o)]
                 if above is None:
                     self._ask(kind, o, "more", pods, max(0, want - len(pods)))
-                self.out.notes.append(f"{who} goes from {have} to {want}; whether the cluster has room is not judged")
+                self.out.notes.append(f"{who} goes from {have} to {want}")
             return
         if want == 0:
             if self.stop(pods):
@@ -1399,6 +1406,9 @@ class _Model:
         returning, self.returning = self.returning, []
         self._ask_back(returning)
         asks, self.asks = self._secured(self.asks), []
+        from kube_noob import crowd
+
+        crowd.judge(self, asks)
         for ns in sorted({_ns(a.workload) for a in asks}):
             found = self.need("resourcequotas", ns, "whether a quota refuses the new pods is not known")
             if found:
@@ -2288,6 +2298,7 @@ def study(
         or out.destroys
         or out.blocks
         or out.refuses
+        or out.pushes
         or out.later
         or out.loses
         or out.grants
@@ -2319,6 +2330,7 @@ def study(
                 "destroys",
                 "blocks",
                 "refuses",
+                "pushes",
                 "later",
                 "loses",
                 "grants",
@@ -2370,6 +2382,7 @@ _SECTIONS = (
     ("interrupts", "interrupts"),
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
     ("refuses", "new pods that are refused"),
+    ("pushes", "pushes out pods of a lower priority"),
     ("later", "cannot be made again once lost"),
     ("loses", "takes away access that something running has"),
     ("grants", "gives a right that leads to more"),
