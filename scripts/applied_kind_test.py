@@ -134,12 +134,14 @@ def checks(said: Obj) -> dict[str, set[str]]:
 
 def from_a_debug_pod(node: str, script: str) -> str:
     """The other way the documentation gives: no shell on the node, and a pod that may see it."""
-    args = [kind.KUBECTL, "debug", f"node/{node}", "-i", "--quiet", "--profile=sysadmin", f"--image={IMAGE}", "--",
-            "chroot", "/host", "sh"]  # fmt: skip
-    done = subprocess.run(args, input=script, capture_output=True, text=True, timeout=180, check=False)
-    if done.returncode:
-        raise RuntimeError(f"kubectl debug: {done.stderr[:300]}")
-    return done.stdout
+    args = [kind.KUBECTL, "debug", f"node/{node}", "--profile=sysadmin", f"--image={IMAGE}", "--",
+            "chroot", "/host", "sh", "-c", script]  # fmt: skip
+    done = subprocess.run(args, capture_output=True, text=True, timeout=180, check=False)
+    name = re.search(r"node-debugger-\S+", done.stdout + done.stderr)
+    if done.returncode or name is None:
+        raise RuntimeError(f"kubectl debug: {(done.stderr or done.stdout)[:300]}")
+    kind.kubectl("wait", "--for=jsonpath={.status.phase}=Succeeded", f"pod/{name.group()}", "--timeout=120s")
+    return kind.kubectl("logs", name.group())
 
 
 def run() -> dict[str, list[str]]:
