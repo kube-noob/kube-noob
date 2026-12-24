@@ -1864,6 +1864,12 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return out
 
     try:
+        if a.vuln_cmd == "compare":
+            from kube_noob.vuln import compare
+
+            told = compare.compare(zip(a.report, parse_reports(a.report), strict=True), a.same_image)
+            _tprint(compare.text(told)) if a.format == "text" else _emit(told, fmt)
+            return compare.exit_code(told)
         if a.vuln_cmd == "threat":
             text = "\n---\n".join(_read(f) for f in a.file)
             vulnerable = None
@@ -2867,6 +2873,28 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default="never",
         choices=["low", "medium", "high", "critical", "never"],
         help="exit 1 when a fixable or known-exploited finding is at or above this severity",
+    )
+    vc = vu_sub.add_parser(
+        "compare",
+        help="Why two scanners disagree about one image: not seen, another version, no fix, or their data",
+        description="Takes two scans of one image and gives every difference the reason the reports show: a package "
+        "one of them did not see or read at another version, a hole one left out by its own rules or because it has no "
+        "fix. What is left is where their data disagree. Offline. Exit codes: 0 they name the same, 1 they differ and "
+        "each difference has its reason, 2 a usage error, 5 one has none, or it is not known that both are of one "
+        "image. Example: kube-noob vuln compare -r trivy.json -r grype.cdx.json",
+    )
+    vc.add_argument(
+        "-r",
+        "--report",
+        action="append",
+        required=True,
+        help="a Trivy or Grype JSON report, a CycloneDX report with vulnerabilities, or an RHACS image; exactly two. "
+        "trivy --list-all-pkgs and grype -o cyclonedx-json also say which packages they read",
+    )
+    vc.add_argument(
+        "--same-image",
+        action="store_true",
+        help="You scanned one image twice, and the reports do not show it: they share no digest and no image id",
     )
     vt = vu_sub.add_parser(
         "threat",

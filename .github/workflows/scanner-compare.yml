@@ -1,0 +1,59 @@
+name: scanner-compare
+
+# Real scans by two scanners, for `vuln compare` (G621). It is its own workflow because it needs their vulnerability
+# databases from the internet, and only a change to how reports are read can break it. The weekly run is for a change of
+# theirs.
+on:
+  push:
+    paths:
+      - "src/kube_noob/vuln/**"
+      - "scripts/scanner_compare_test.py"
+      - ".github/workflows/scanner-compare.yml"
+  schedule:
+    - cron: "17 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scanner-compare-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scanner-compare:
+    # `vuln compare` against what the scanners really write (G621). Each release is pinned by the hash of its archive, or
+    # of its list of hashes: Trivy's v0.69.4 archives and images were replaced with malware in March 2026.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GRYPE: "0.121.0"
+      GRYPE_SHA256: 64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519
+      TRIVY: "0.76.1"
+      TRIVY_SUMS_SHA256: 885debc41b570179e81af560e5f393a66be29b9ff8c52915674f3eb2304c535d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Fetch both scanners, pinned
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/scanners && cd /tmp/scanners
+          g="https://github.com/anchore/grype/releases/download/v${GRYPE}"
+          t="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY}"
+          curl -fsSL --retry 3 -O "$g/grype_${GRYPE}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -O "$t/trivy_${TRIVY}_checksums.txt"
+          curl -fsSL --retry 3 -O "$t/trivy_${TRIVY}_Linux-64bit.tar.gz"
+          echo "${GRYPE_SHA256}  grype_${GRYPE}_linux_amd64.tar.gz" | sha256sum -c -
+          echo "${TRIVY_SUMS_SHA256}  trivy_${TRIVY}_checksums.txt" | sha256sum -c -
+          grep " trivy_${TRIVY}_Linux-64bit.tar.gz$" "trivy_${TRIVY}_checksums.txt" | sha256sum -c -
+          tar xzf "grype_${GRYPE}_linux_amd64.tar.gz" grype && tar xzf "trivy_${TRIVY}_Linux-64bit.tar.gz" trivy
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: What vuln compare says of two real scans of one image
+        run: |
+          python scripts/scanner_compare_test.py public.ecr.aws/docker/library/debian:12.5-slim \
+            public.ecr.aws/docker/library/node:20.10-alpine registry.access.redhat.com/ubi9/python-311:latest
