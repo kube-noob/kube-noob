@@ -36,16 +36,18 @@ def _app(
     top = _o(kind, name, api="apps/v1", spec={
         **({} if kind == "DaemonSet" else {"replicas": n}),
         "template": {"metadata": {"labels": labels}, "spec": pod_spec}, **spec})  # fmt: skip
+    if kind == "DaemonSet":
+        top["status"] = {"desiredNumberScheduled": n, "currentNumberScheduled": n if run is None else run}
     above, out = top, [top]
     if kind == "Deployment":
         body = {"replicas": n, "template": top["spec"]["template"]}
         above = _o("ReplicaSet", f"{name}-1", api="apps/v1", owner=top, spec=body)
         out.append(above)
-    status = {"phase": "Running", "conditions": [{"type": "Ready", "status": str(ready)}]}
+    runs = {"phase": "Running", "conditions": [{"type": "Ready", "status": str(ready)}]}
     for i in range(n if run is None else run):
         out.append(_o("Pod", f"{above['metadata']['name']}-{i}", owner=above, meta={"labels": labels},
                       spec={"nodeName": "n1", **copy.deepcopy(pod_spec)},
-                      status=copy.deepcopy(status)))  # fmt: skip
+                      status=copy.deepcopy(runs)))  # fmt: skip
     return [*out, _o("Service", name, spec={"selector": labels})]
 
 
@@ -255,8 +257,7 @@ def test_a_set_that_is_short_of_pods_never_starts_its_restart() -> None:
     two = _quota({"pods": "2"}, {"pods": "2"})
     r = _plan("kubectl rollout restart sts/db", [*_app(3, "StatefulSet", "db", run=2), two])
     assert _says(r["refuses"], "does not get through, and the old pods keep running") and r["stops"] == []
-    agent = _app(2, "DaemonSet", "agent")
-    agent[0]["status"] = {"desiredNumberScheduled": 3, "currentNumberScheduled": 2}
+    agent = _app(3, "DaemonSet", "agent", run=2)
     assert _says(_plan("kubectl rollout restart ds/agent", [*agent, two])["refuses"], "old pods keep running")
 
 
@@ -299,6 +300,35 @@ def test_pods_that_are_not_ready_in_a_restart() -> None:
     for o in agent[1:4]:
         o["status"]["conditions"][0]["status"] = "False"
     assert _says(_plan("kubectl rollout restart ds/agent", [*agent, over])["refuses"], "3 fewer than now")
+
+
+def test_a_partition_and_its_share_go_by_all_the_pods_of_the_set() -> None:
+    def how(**roll: Any) -> Obj:
+        return {"updateStrategy": {"rollingUpdate": roll}}
+
+    db = _app(4, "StatefulSet", "db", **how(partition=2))
+    over = _quota({"pods": "4"}, {"pods": "3"})
+    restart = "kubectl rollout restart sts/db"
+    assert _plan(restart, [*db, over])["stops"] == ["shop/db-3"]
+    db[1]["status"]["conditions"][0]["status"] = "False"  # below the partition, and waited for all the same
+    assert _says(_plan(restart, [*db, over])["notDetermined"], "may replace nothing until it is")
+    third = _app(3, "StatefulSet", "db", **how(maxUnavailable="50%"))
+    assert _plan(restart, [*third, _quota({"pods": "3"}, {"pods": "1"})])["stops"] == ["shop/db-2"], "rounded down"
+    half = _app(4, "StatefulSet", "db", **how(maxUnavailable="50%"))
+    r = _plan(restart, [*half, _quota({"pods": "4"}, {"pods": "2"})])
+    assert _says(r["notDetermined"], "Kubernetes before 1.35")
+
+
+def test_fields_no_api_server_writes_do_not_end_in_an_error() -> None:
+    web = _app()
+    web[1]["spec"]["replicas"] = None
+    assert _plan(RESTART, [*web, FULL])["verdict"] == "deny"
+    job = _o("Job", "load", api="batch/v1", spec={}, status={"conditions": [{"type": ["Complete"]}]})
+    assert _plan("kubectl delete pod web-1-0", [*_app(), job, FULL])["verdict"] == "not-determined"
+    agent = _app(2, "DaemonSet", "agent")
+    del agent[0]["status"]
+    r = _plan("kubectl rollout restart ds/agent", [*agent, FULL])
+    assert _says(r["notDetermined"], "does not say how many pods it wants")
 
 
 def test_a_rollout_that_is_under_way_already() -> None:

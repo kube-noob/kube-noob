@@ -506,8 +506,8 @@ class Ask:
     replicas: int = 0
     old_asked: int = 0  # what its ReplicaSets ask for now, which is more than run when some were refused before
     needs: str = ""  # an object it makes first, such as a ReplicaSet
-    missing: int = 0  # how many pods fewer than asked for run now, which are made before anything is replaced
-    in_order: bool = False  # it waits for every pod to be ready before it goes on
+    missing: int | None = 0  # how many pods fewer than asked for run now, which are made before one is replaced
+    unready: bool = False  # one of all its pods is not ready, those this leaves alone included
     rollouts: int = 1  # how many of its ReplicaSets ask for pods
 
     @property
@@ -545,6 +545,8 @@ def answer(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool | N
         n = len(ask.leaves)
         got = q.fit(like, [(p, 1) for p in ask.leaves], n)
         return Answer(got.n >= n, now - n + got.n, n - got.n, now - n, got.n, got.why)
+    if ask.missing is None:
+        raise Unknown("its status does not say how many pods it wants")
     if ask.missing and (first := q.fit(like, [], ask.missing)).n < ask.missing:
         # The controller makes the missing ones first, and does not get past the refusal.
         return Answer(False, now, 0, now, 0, first.why)
@@ -556,8 +558,10 @@ def answer(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool | N
         raise Unknown("its pods do not all count for the same, so what the first ones free is not known")
     down = [p for p in ask.pods if ready(p) is False]
     if ask.how == "step":
-        if everything.n < now and ask.kind == "StatefulSet" and down:
+        if everything.n < now and ask.kind == "StatefulSet" and ask.unready:
             raise Unknown("one of its pods is not ready, and a StatefulSet may replace nothing until it is")
+        if now - everything.n > 1 and ask.kind == "StatefulSet" and ask.down > 1:
+            raise Unknown("it sets maxUnavailable, which Kubernetes before 1.35 does not follow for a StatefulSet")
         # A DaemonSet replaces those that are not ready all at once.
         lost = min(now - everything.n, max(ask.down, len(down)))
         at_first = lost == 1 and ask.down == 1 and q.fit(like, [(ask.pods[0], 1)], 1).n < 1

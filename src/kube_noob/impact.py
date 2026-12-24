@@ -846,7 +846,8 @@ class _Model:
         elif kind == "DaemonSet":
             down = _daemons_down(rolling, n)
         else:
-            down = _share(rolling.get("maxUnavailable"), "1", n, up=True)
+            wants = _sub(o, "spec", "replicas")
+            down = _share(rolling.get("maxUnavailable"), "1", 1 if wants is None else wants, up=False)
             down = max(1, down) if down is not None else None
         if down is None:
             self.miss(f"{who} has a rolling update setting this cannot read")
@@ -1115,25 +1116,27 @@ class _Model:
 
     def _ask_rollout(self, kind: str, o: Obj, pods: list[Obj], named: Any, rolling: Obj, down: int) -> quota.Ask:
         n = len(pods)
+        missing: int | None = None
+        everyone = self._running(_ns(o), _controller).get((kind, _name(o)), pods)
         if kind == "StatefulSet":
             wants = _sub(o, "spec", "replicas")
-            missing = (1 if wants is None else wants) - len(
-                self._running(_ns(o), _controller).get((kind, _name(o)), pods)
-            )
+            missing = (1 if wants is None else wants) - len(everyone)
         elif kind == "DaemonSet":
             wants, has = _sub(o, "status", "desiredNumberScheduled"), _sub(o, "status", "currentNumberScheduled")
-            missing = wants - has if isinstance(wants, int) and isinstance(has, int) else 0
+            missing = wants - has if isinstance(wants, int) and isinstance(has, int) else None
+        unready = any(_ready(p) is False for p in everyone)
         if kind != "Deployment":
             beside = kind == "DaemonSet" and not down
             pods = sorted(pods, key=_ordinal, reverse=True)
             return self._ask(kind, o, "beside" if beside else "step", pods, n, down=down,
-                             missing=max(0, missing), needs="controllerrevisions.apps")  # fmt: skip
+                             missing=missing if missing is None else max(0, missing), unready=unready,
+                             needs="controllerrevisions.apps")  # fmt: skip
         if named == "Recreate":
             return self._ask(kind, o, "swap", pods, n, leaves=pods, needs="replicasets.apps")
         wants = _sub(o, "spec", "replicas")
         wants = 1 if wants is None else wants
         asked = [
-            r["spec"].get("replicas", 1)
+            1 if (has := _sub(r, "spec", "replicas")) is None else has
             for r in self.items("replicasets", _ns(o)) or []
             if _owned_by(r, "Deployment", o)
         ]
@@ -1658,7 +1661,7 @@ def _still_wanted(job: Obj) -> int | None:
     if _sub(job, "spec", "suspend") is True:
         return 0
     for c in _sub(job, "status", "conditions") or []:
-        if isinstance(c, dict) and c.get("type") in {"Complete", "Failed", "SuccessCriteriaMet", "FailureTarget"}:
+        if isinstance(c, dict) and str(c.get("type")) in {"Complete", "Failed", "SuccessCriteriaMet", "FailureTarget"}:
             return 0
     at_once, whole, done = _sub(job, "spec", "parallelism"), _sub(job, "spec", "completions"), _sub(
         job, "status", "succeeded")  # fmt: skip
