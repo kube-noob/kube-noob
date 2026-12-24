@@ -1,0 +1,58 @@
+name: one-node
+
+# What `posture one-node` says an account can do, tried with that account's own token (G623). Its own workflow, because
+# it needs a cluster with worker nodes, which no job of ci has, and only a change to how RBAC is read can break it.
+on:
+  push:
+    paths:
+      - "src/kube_noob/onenode.py"
+      - "src/kube_noob/attack_paths.py"
+      - "src/kube_noob/grants.py"
+      - "scripts/one_node_kind_test.py"
+      - ".github/workflows/one-node.yml"
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: one-node-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  attacks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: One control-plane node and two workers
+        run: |
+          cat > /tmp/kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes: [{role: control-plane}, {role: worker}, {role: worker}]
+          YAML
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          config: /tmp/kind.yaml
+          version: ${{ matrix.kind }}
+          node_image: ${{ matrix.node }}
+          kubectl_version: ${{ matrix.kubectl }}
+      - run: pip install -e .
+      - run: python scripts/one_node_kind_test.py
