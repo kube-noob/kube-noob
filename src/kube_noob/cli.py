@@ -1568,12 +1568,10 @@ def _hook_unseen(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob hook unseen` (G627)."""
     from kube_noob import proof, unseen
 
-    entries, broken = proof.Book(_settings(a).data_dir).entries()
-    if broken:
-        raise ConfigError(f"the record of the hooks cannot be trusted: {broken}")
-    lines = [line for f in a.audit_log for line in _read(f).splitlines()]
-    account = a.account or unseen.the_account(entries, lines, a.skew)
-    result = unseen.compare(entries, unseen.read(lines, account), account, a.skew)
+    ran = unseen.of_cluster(unseen.commands(proof.Book(_settings(a).data_dir).dir), a.cluster)
+    log = unseen.read(line for f in a.audit_log for line in _read(f).split("\n"))
+    account = a.account or unseen.the_account(ran, log, a.skew)
+    result = unseen.compare(ran, log, account, a.skew)
     if a.format == "text":
         _tprint(unseen.text(result))
     else:
@@ -2711,6 +2709,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--audit-log audit.log --account system:serviceaccount:agents:coder",
     )
     hu.add_argument("--audit-log", action="append", required=True, metavar="FILE", help="repeat for several files")
+    hu.add_argument("--cluster", metavar="ID", help="only commands to this cluster (the uid of its kube-system)")
     hu.add_argument("--account", help="the account the agent uses; without it the one whose changes fit is taken")
     hu.add_argument("--skew", type=_seconds_apart, default=5.0, metavar="SECONDS",
                     help="how far the clocks of this machine and the API server may be apart (default 5)")  # fmt: skip

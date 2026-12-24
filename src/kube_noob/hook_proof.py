@@ -28,7 +28,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from kube_noob import impact, proof, sanitize
+from kube_noob import impact, proof, sanitize, unseen
 from kube_noob.receipt import digest_of, write_text
 
 Obj = dict[str, Any]
@@ -146,38 +146,42 @@ def after(
 # -- when a command ran, for `hook unseen` (G627) ------------------------------------------------------------------
 
 
-#: Programs that change no cluster by themselves. A line of nothing else is not written down.
+#: Programs that start no other and change no cluster. A line of nothing else is not written down. git, awk, sed, sort,
+#: rg and less can all be told to run something.
 _HARMLESS = frozenset({
-    "awk", "basename", "cat", "cd", "cut", "date", "diff", "dirname", "du", "echo", "egrep", "env", "false", "fgrep",
-    "file", "git", "grep", "head", "jq", "less", "ls", "mkdir", "more", "printf", "pwd", "rg", "sed", "sleep", "sort",
-    "stat", "tail", "tee", "test", "touch", "tr", "tree", "true", "uniq", "wc", "which", "yq",
+    "basename", "cat", "cd", "cut", "date", "diff", "dirname", "du", "echo", "egrep", "false", "fgrep", "file", "grep",
+    "head", "jq", "ls", "mkdir", "printf", "pwd", "sleep", "stat", "tail", "tee", "test", "touch", "tr", "tree", "true",
+    "uniq", "wc", "which", "yq",
 })  # fmt: skip
-#: What each verb `plan` reads does to the object it names, as the API server is asked for it.
+#: What each verb `plan` reads asks of the API server for the objects it names: the subresource and the request.
 _ASKS = {
-    "scale": ("patch", "update"), "restart": ("patch",), "patch": ("patch",), "set_image": ("patch",),
-    "delete": ("delete", "deletecollection"), "drain": ("patch", "create", "delete"), "create": ("create",),
-    "apply": ("create", "patch"),
+    "scale": [["", "patch"], ["", "update"], ["scale", "patch"], ["scale", "update"]], "restart": [["", "patch"]],
+    "patch": [["", "patch"]], "set_image": [["", "patch"]], "delete": [["", "delete"]], "create": [["", "create"]],
+    "apply": [["", "create"], ["", "patch"]],
 }  # fmt: skip
+_WIDE = frozenset({
+    "namespaces", "nodes", "clusterroles", "clusterrolebindings", "customresourcedefinitions", "persistentvolumes",
+    "storageclasses", "priorityclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations",
+    "ingressclasses", "runtimeclasses",
+})  # fmt: skip
 
 
 def _began(book: proof.Book, doc: Obj, command: str, since: str, model: impact._Model | None) -> None:
     kind = _runs(command, doc.get("cwd"))
     if kind is None:
         return
-    names = _objects(model) if model is not None else []
-    book.note(proof.BEGAN, kind, touches={**_mark(doc, command), "since": since, "names": names})
+    said: Obj = {"what": unseen.BEGAN, "at": since, "kind": kind, **_mark(doc, command), "names": [], "cluster": ""}
+    if model is not None:
+        said["names"] = _objects(model)
+        with contextlib.suppress(Exception):  # who the cluster is, when it can be read
+            said["cluster"] = proof.cluster_id(model.w) or ""
+    unseen.write_down(book.dir, said)
 
 
 def _ended(book: proof.Book, doc: Obj, command: str, failed: bool) -> None:
-    mark = _mark(doc, command)
-    open_ = {proof.BEGAN: False, proof.ENDED: True}
-    for e in reversed(book.entries()[0]):
-        if e["outcome"] in open_ and (e["touches"].get("call") or e["touches"].get("line")) == (
-            mark["call"] or mark["line"]
-        ):
-            if not open_[e["outcome"]]:
-                book.note(proof.ENDED, e["command"], touches={**mark, "failed": failed})
-            return
+    now = dt.datetime.now(dt.UTC).isoformat()
+    if _runs(command, doc.get("cwd")) is not None:
+        unseen.write_down(book.dir, {"what": unseen.ENDED, "at": now, **_mark(doc, command), "failed": failed})
 
 
 def _runs(command: str, cwd: Any) -> str | None:
@@ -197,33 +201,30 @@ def _runs(command: str, cwd: Any) -> str | None:
 
 
 def _objects(model: impact._Model) -> list[Obj]:
-    from kube_noob.unseen import plural
-
+    """The objects a command changes, each with what is asked of it. Names only, and only what can be one."""
     verb, args = model.args.verb, model.args
+    groups = {plural: group for plural, _, group in impact._KINDS.values()}
+    asks = _ASKS.get(verb, [])
+    out: list[tuple[str, str, str, str, list[list[str]]]] = []
     if verb == "apply":
-        named = [
-            (plural(str(o.get("kind"))), impact._meta(o).get("namespace"), impact._name(o)) for o in model.documents
-        ]
+        for o in model.documents:
+            group = str(o.get("apiVersion") or "").rpartition("/")[0]
+            ns = str(impact._meta(o).get("namespace") or model.ns)
+            out.append((group, unseen.plural(str(o.get("kind"))), ns, impact._name(o), asks))
     elif verb == "drain":
-        named = [("nodes", "", args.positional[0].rpartition("/")[2])] if args.positional else []
-        named += [("pods", impact._ns(p), impact._name(p)) for p in model.evicted]
+        node = args.positional[0].rpartition("/")[2] if args.positional else ""
+        out = [("", "nodes", "", node, [["", "patch"]])]
+        gone = [["", "delete"], ["eviction", "create"]]
+        out += [("", "pods", impact._ns(p), impact._name(p), gone) for p in model.evicted]
     elif verb == "create":
-        named = [("resourcequotas", None, args.positional[-1])]
-    elif verb == "uninstall":
-        named = []
+        out = [("", "resourcequotas", model.ns, args.positional[-1], asks)]
     else:
-        try:
-            named = [(p, "" if k == "Namespace" else None, n or "*") for p, k, n in impact._targets(args)]
-        except impact._NotRead:
-            named = []
-    wide = {"namespaces", "nodes", "clusterroles", "clusterrolebindings", "customresourcedefinitions",
-            "persistentvolumes", "storageclasses", "priorityclasses", "validatingwebhookconfigurations",
-            "mutatingwebhookconfigurations", "ingressclasses", "runtimeclasses"}  # fmt: skip
+        out = [(groups[p], p, impact._ns(o), impact._name(o), asks) for p, o in model.named]
     return [
-        {"resource": r, "namespace": "" if r in wide else str(ns if ns is not None else model.ns), "name": n,
-         "verbs": list(_ASKS.get(verb, ()))}
-        for r, ns, n in named
-    ]  # fmt: skip
+        {"group": g, "resource": r, "namespace": "" if r in _WIDE else ns, "name": n, "asks": wants}
+        for g, r, ns, n, wants in out
+        if all(unseen.PLAIN.match(x) for x in (r, n, ns, g) if x)
+    ]
 
 
 #: The words a change without a promise is written down in. Nothing of the line itself is: it may hold a password.

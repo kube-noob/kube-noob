@@ -11,6 +11,8 @@ import pytest
 
 from kube_noob import hook_proof, impact, proof, unseen
 from kube_noob.cli import main
+from kube_noob.errors import ConfigError
+from tests import bounds
 from tests.test_hook_proof import call
 from tests.test_prove import TO_ZERO, Live
 
@@ -26,7 +28,9 @@ def _at(seconds: float) -> str:
 
 def _event(at: float, verb: str, resource: str, name: str = "", ns: str = "shop", **more: Any) -> str:
     resource, _, sub = resource.partition("/")
-    ref = {"resource": resource, "namespace": ns, "name": name, **({"subresource": sub} if sub else {})}
+    group = more.pop("group", "apps" if resource == "deployments" else "")
+    ref = {"apiGroup": group, "resource": resource, "namespace": ns, "name": name}
+    ref |= {"subresource": sub} if sub else {}
     doc = {
         "kind": "Event", "apiVersion": "audit.k8s.io/v1", "level": "Metadata", "stage": "ResponseComplete",
         "auditID": more.pop("id", f"{at}-{verb}-{resource}-{name}"), "verb": verb, "objectRef": ref,
@@ -37,24 +41,33 @@ def _event(at: float, verb: str, resource: str, name: str = "", ns: str = "shop"
     return json.dumps(doc)
 
 
-def _entry(outcome: str, at: float, kind: str = "kubectl scale", call_: str = "a", **touches: Any) -> Obj:
-    about = {"call": call_, "line": "", **touches}
-    return {"outcome": outcome, "at": _at(at), "command": kind, "touches": about, "promise": "", "cluster": ""}
+def _began(at: float, *names: Obj, kind: str = "kubectl scale", id_: str = "a", **more: Any) -> Obj:
+    return {"what": "began", "at": _at(at), "kind": kind, "call": id_, "line": "", "names": list(names), "cluster": "",
+            **more}  # fmt: skip
 
 
-def _ran(start: float, end: float, *names: Obj, kind: str = "kubectl scale", id_: str = "a") -> list[Obj]:
-    return [
-        _entry(proof.BEGAN, start, kind, id_, since=_at(start), names=list(names)),
-        _entry(proof.ENDED, end, kind, id_, failed=False),
-    ]
+def _ended(at: float, id_: str = "a", failed: bool = False) -> Obj:
+    return {"what": "ended", "at": _at(at), "call": id_, "line": "", "failed": failed}
 
 
-WEB: Obj = {"resource": "deployments", "namespace": "shop", "name": "web", "verbs": ["patch", "update"]}
+def _ran(start: float, end: float, *names: Obj, kind: str = "kubectl scale", id_: str = "a", **more: Any) -> list[Obj]:
+    return [_began(start, *names, kind=kind, id_=id_, **more), _ended(end, id_)]
+
+
+def _named(resource: str, name: str, *asks: tuple[str, str], group: str = "", ns: str = "shop") -> Obj:
+    return {"group": group, "resource": resource, "namespace": ns, "name": name, "asks": [list(a) for a in asks]}
+
+
+WEB = _named("deployments", "web", ("", "patch"), ("scale", "patch"), group="apps")
 SCALED = _event(1, "patch", "deployments/scale", "web")
 
 
+def _parsed(entries: list[Obj]) -> list[unseen.Command]:
+    return unseen.parse("".join(json.dumps(e) + "\n" for e in entries))
+
+
 def _compare(entries: list[Obj], *events: str, **more: Any) -> Obj:
-    return unseen.compare(entries, unseen.read(events, AGENT), AGENT, **more)
+    return unseen.compare(_parsed(entries), unseen.read(events), AGENT, **more)
 
 
 def test_a_change_of_a_command_that_names_it_is_seen() -> None:
@@ -106,7 +119,7 @@ def test_what_is_no_change_is_left_out() -> None:
         _event(500, "get", "secrets", "db"), _event(500, "create", "selfsubjectaccessreviews"),
         _event(500, "patch", "deployments", "web", uri="/apis?dryRun=All"),
         _event(500, "create", "events", "x"), _event(500, "patch", "deployments", "web", user="somebody"),
-        _event(500, "delete", "pods", "x", stage="RequestReceived"),
+        _event(1, "patch", "deployments/scale", "web", stage="RequestReceived"),
     ]  # fmt: skip
     r = _compare(_ran(0, 2, WEB), SCALED, *quiet)
     assert r["verdict"] == "all-seen" and r["log"]["writes"] == 1
@@ -129,7 +142,7 @@ def test_an_account_that_acts_as_another_is_still_the_account() -> None:
     [
         ([], [SCALED], "no command was written down"),
         (_ran(0, 2, WEB), [], "holds no event"),
-        (_ran(0, 2, WEB), [_event(1, "get", "pods", "x")], f"holds no write of {AGENT}"),
+        (_ran(0, 2, WEB), [_event(1, "get", "pods", "x")], f"holds no change of {AGENT}"),
         (_ran(0, 2, WEB), [SCALED, "{cut"], "could not be read"),
         (_ran(0, 2, WEB), [SCALED, _event(-900, "delete", "pods", "x")], "older than the first command"),
         (_ran(0, 2, WEB), [_event(60, "patch", "deployments", "web")], "58 seconds away"),
@@ -147,10 +160,84 @@ def test_the_clocks_may_be_given_more_room() -> None:
     assert _compare(_ran(0, 2, WEB), late, skew=120)["verdict"] == "all-seen"
 
 
-def test_a_command_whose_end_was_never_seen_does_not_run_for_ever() -> None:
-    began = _entry(proof.BEGAN, 0, since=_at(0), names=[WEB])
-    assert _compare([began], _event(3600, "patch", "deployments", "web"))["counts"]["seen"] == 1
-    assert _compare([began], _event(3600 * 9, "delete", "pods", "x"))["counts"]["unseen"] == 1
+def test_a_command_whose_end_was_never_seen_settles_nothing() -> None:
+    late = [_event(3600, "patch", "deployments", "web"), _event(3600 * 9, "delete", "pods", "x")]
+    r = _compare([_began(0, WEB)], late[0])
+    assert r["verdict"] == "not-determined" and r["counts"]["kind"] == 1, "it may have been blocked"
+    assert _compare([_began(0, WEB)], *late)["counts"]["unseen"] == 1, "and it does not run for ever"
+
+
+# -- found by the review -------------------------------------------------------------------------------------------
+
+
+def test_a_repeated_audit_id_hides_nothing() -> None:
+    twice = [_event(at, "delete", "secrets", "db", id="X", code=code) for at, code in ((3, 422), (9000, 200))]
+    assert _compare(_ran(0, 2, WEB), SCALED, *twice)["counts"]["unseen"] == 1
+
+
+def test_a_dry_run_is_believed_only_where_the_api_server_does() -> None:
+    dry = "/x?dryRun=All"
+    events = [_event(900, "delete", "secrets", "db", uri=dry), _event(900, "create", "pods/exec", "w", uri=dry),
+              _event(900, "create", "serviceaccounts/token", "admin", uri=dry),
+              _event(900, "create", "configmaps", "c", uri=dry)]  # fmt: skip
+    assert _compare(_ran(0, 2, WEB), SCALED, *events)["counts"]["unseen"] == 3
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _event(1.5, "patch", "deployments", "web", agent="curl/8"),
+        _event(1.5, "patch", "deployments", "web", group="serving.example.com"),
+        _event(1.5, "patch", "deployments/status", "web"),
+        _event(1.5, "patch", "deployments/scale", "web", id="again"),
+    ],
+)
+def test_a_command_accounts_for_what_it_does_itself_and_once(event: str) -> None:
+    r = _compare(_ran(0, 2, WEB), SCALED, event)
+    assert r["counts"]["seen"] == 1 and r["verdict"] != "all-seen"
+
+
+def test_a_change_whose_answer_is_not_in_the_log() -> None:
+    asked = _event(900, "deletecollection", "secrets", stage="RequestReceived", id="q")
+    assert "does not hold their answer" in str(_compare(_ran(0, 2, WEB), SCALED, asked)["notDetermined"])
+    both = [_event(1, "patch", "deployments/scale", "web", stage="RequestReceived"), SCALED]
+    assert _compare(_ran(0, 2, WEB), *both)["verdict"] == "all-seen"
+
+
+def test_only_refused_tries_are_no_pass() -> None:
+    assert _compare(_ran(0, 2, WEB), _event(900, "delete", "secrets", "db", code=403))["verdict"] == "not-determined"
+
+
+def test_commands_to_more_than_one_cluster_need_a_choice() -> None:
+    ran = [*_ran(0, 2, WEB, cluster="one"), *_ran(10, 12, WEB, cluster="two", id_="b")]
+    assert "say which one" in str(_compare(ran, SCALED)["notDetermined"])
+    one = unseen.of_cluster(_parsed(ran), "one")
+    assert unseen.compare(one, unseen.read([SCALED]), AGENT)["verdict"] == "all-seen"
+    with pytest.raises(ConfigError):
+        unseen.of_cluster(_parsed(ran), "three")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"names": 5}, {"names": [{}]}, {"names": ["x"]}, {"at": "yesterday"}, {"at": "2026-12-24T12:00:00"},
+        {"at": "0001-01-01T00:00:00+00:00"}, {"kind": 5}, {"call": ["a"]}, {"what": "x"}, {"cluster": None},
+        {"names": [{**WEB, "name": ["web"]}]}, {"names": [{**WEB, "asks": 5}]},
+    ],
+)  # fmt: skip
+def test_a_record_that_was_tampered_with_is_refused(bad: Obj) -> None:
+    with pytest.raises(ConfigError, match="line 1 "):
+        _parsed([{**_began(0, WEB), **bad}])
+
+
+def test_the_join_does_not_go_through_every_command_for_every_change() -> None:
+    n = 3000
+    ran = [e for i in range(n) for e in _ran(i * 10, i * 10 + 2, {**WEB, "name": f"w{i}"}, id_=str(i))]
+    events = [_event(i * 10 + k, "patch", "deployments", f"w{i}") for i in range(n) for k in (1, 5)]
+    parsed, log = _parsed(ran), unseen.read(events)
+    with bounds.bounded(bounds.LINEAR, honest_seconds=0.3, guards="3,000 commands and 6,000 changes"):
+        r = unseen.compare(parsed, log, AGENT, 0)
+    assert (r["counts"]["seen"], r["counts"]["unseen"] + r["counts"]["apart"]) == (n, n)
 
 
 def test_names_of_resources() -> None:
@@ -188,14 +275,12 @@ def test_the_hooks_write_down_when_a_command_ran_and_what_it_names(tmp_path: Pat
     rig.run("ls -la | grep x", "3")
     rig.run("kubectl get pods", "4")
     rig.run("kubectl label pod x a=hunter2", "5")
-    found = unseen.commands(rig.book.entries()[0])
+    found = unseen.commands(rig.book.dir)
     assert [(c.kind, c.failed, c.ended is not None) for c in found] == [
         ("kubectl scale", False, True), ("", True, True), ("kubectl label", False, True)]  # fmt: skip
-    assert found[0].names == [
-        {"resource": "deployments", "namespace": "shop", "name": "web", "verbs": ["patch", "update"]}
-    ]
-    assert "hunter2" not in (tmp_path / "promises" / proof.RECORD).read_text(encoding="utf-8")
-    assert proof.track(*rig.book.entries())["broken"] is None
+    assert ("apps", "deployments", "scale", "shop", "web", "patch") in found[0].names and not found[2].names
+    text = (rig.book.dir / unseen.COMMANDS).read_text(encoding="utf-8")
+    assert "hunter2" not in text and (rig.book.dir / unseen.COMMANDS).stat().st_mode & 0o77 == 0
 
 
 def test_from_the_command_line(
@@ -214,10 +299,11 @@ def test_from_the_command_line(
     log.write_text("\n".join([seen, _event(now + 900, "delete", "pods", "x")]), encoding="utf-8")
     assert main(["--format", "json", "hook", "unseen", "--audit-log", str(log), "--account", AGENT]) == 1
     assert json.loads(capsys.readouterr().out)["unseen"][0]["what"] == "delete pods shop/x"
-    log.write_text(other, encoding="utf-8")
+    log.write_text("\n".join([other, _event(now, "delete", "pods", "x", user="somebody")]), encoding="utf-8")
     assert main(["hook", "unseen", "--audit-log", str(log)]) == 2
-    assert "system:node:n1" in capsys.readouterr().err
-    record = tmp_path / "promises" / proof.RECORD
-    record.write_text(record.read_text(encoding="utf-8").replace("kubectl scale", "kubectl other"), encoding="utf-8")
+    err = capsys.readouterr().err
+    assert "somebody" in err and "system:node:n1" not in err, "a component of the cluster is not offered"
+    record = tmp_path / "promises" / unseen.COMMANDS
+    record.write_text(record.read_text(encoding="utf-8") + "{}\n", encoding="utf-8")
     assert main(["hook", "unseen", "--audit-log", str(log), "--account", AGENT]) == 2
-    assert "cannot be trusted" in capsys.readouterr().err
+    assert "is not an entry of theirs" in capsys.readouterr().err
