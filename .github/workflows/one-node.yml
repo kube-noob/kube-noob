@@ -8,7 +8,9 @@ on:
       - "src/kube_noob/onenode.py"
       - "src/kube_noob/attack_paths.py"
       - "src/kube_noob/grants.py"
+      - "src/kube_noob/offswitch.py"
       - "scripts/one_node_kind_test.py"
+      - "scripts/off_switch_kind_test.py"
       - ".github/workflows/one-node.yml"
   schedule:
     - cron: "41 5 * * 3"
@@ -56,3 +58,5 @@ jobs:
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
       - run: python scripts/one_node_kind_test.py
+      - name: Who can switch the security tools off, tried with their tokens (G623)
+        run: python scripts/off_switch_kind_test.py

@@ -1763,6 +1763,31 @@ It does not follow what admission decides: whoever may create a pod can try to p
 Neither does it follow rights over an operator's own objects, such as an Argo CD Application. CI makes about 40 accounts
 with one set of rights each, on Kubernetes 1.33 and 1.37, and tries the attacks with their tokens.
 
+### Who can switch your security tools off?
+
+Whoever gets into a cluster turns the cameras off first, and it takes one request: delete the sensor's DaemonSet, empty
+the ConfigMap with its rules, delete a policy or the webhook it is asked through, or take the Pod Security label off a
+namespace. Export the tools beside the pods and permissions of the section above:
+
+```bash
+kubectl get namespaces,configmaps -A -o yaml > export/more.yaml
+kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations -o yaml > export/webhooks.yaml
+kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings -o yaml > export/policies.yaml
+kube-noob posture off-switch -f export/
+```
+
+Add the policies of the tools you run, as for `posture guards`. It finds Falco, Tetragon, KubeArmor, NeuVector, the Red
+Hat ACS collector, Kyverno, Gatekeeper, ValidatingAdmissionPolicy and Pod Security, and names every account, user and
+group that can switch one off, by which right and binding, and through which other accounts. An account whose token is in
+a running pod comes first, because whoever gets into that pod has it.
+
+The tools' own accounts, the control plane and whoever administers the whole cluster are named and not counted. It exits
+0 when nobody else can, 1 when somebody can, 4 when the files hold more than 20,000 objects, and 5 when they do not
+settle it. A deployer that is meant to is kept with `--accept`.
+
+It reads rights, not what was done with them. An exception to a policy, and a right over an operator that installs the
+tool, switch it off as well and are not followed.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be
