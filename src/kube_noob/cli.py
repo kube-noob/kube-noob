@@ -3620,6 +3620,27 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "and not counted; repeat",
     )
 
+    pos = posub.add_parser(
+        "off-switch",
+        help="Who can switch your security tools off: which accounts, users and groups, and by which right",
+        description="Finds Falco, Tetragon, KubeArmor, NeuVector, the Red Hat ACS collector, Kyverno, Gatekeeper, "
+        "ValidatingAdmissionPolicy and Pod Security in exported objects, and says who may delete or change what each "
+        "stops with: a DaemonSet, the ConfigMap with its rules, a policy, a webhook, a namespace or its label. It "
+        "follows rights through other accounts. The tools' own accounts, the control plane and the people who "
+        "administer the cluster are named and not counted. Offline: it reads files only. Exit codes: 0 nobody can, 1 "
+        "somebody can, 2 a usage error, 4 more objects than it reads, 5 not determined. Example: kube-noob posture "
+        "off-switch -f export/",
+    )
+    pos.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pos.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="who is meant to, exactly as the report prints it, such as 'argocd/application-controller': shown and not "
+        "counted; repeat",
+    )
+
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -7612,6 +7633,22 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     return onenode.exit_code(report)
 
 
+def _posture_off_switch(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture off-switch` (G624)."""
+    from kube_noob import offswitch
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    report = offswitch.report(files, a.accept)
+    if a.format == "text":
+        _tprint(offswitch.text(report))
+    else:
+        _emit(report, fmt)
+    return offswitch.exit_code(report)
+
+
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import attack_paths as ap
 
@@ -7625,8 +7662,13 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_harden(a, fmt)
     if a.posture_cmd == "netpol":
         return _posture_netpol(a, fmt)
-    if a.posture_cmd in {"nodes", "guards", "one-node"}:
-        run = {"nodes": _posture_nodes, "guards": _posture_guards, "one-node": _posture_one_node}[a.posture_cmd]
+    whole = {
+        "nodes": _posture_nodes,
+        "guards": _posture_guards,
+        "one-node": _posture_one_node,
+        "off-switch": _posture_off_switch,
+    }
+    if run := whole.get(a.posture_cmd):
         with _whole_cluster(f"posture {a.posture_cmd}"):
             return run(a, fmt)
     if a.posture_cmd == "controls":

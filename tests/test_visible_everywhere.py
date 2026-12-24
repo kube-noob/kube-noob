@@ -657,6 +657,8 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
             "subjects": [subject],
         },
     ]
+    label = {"pod-security.kubernetes.io/enforce": "restricted"}
+    items.append({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": HOSTILE, "labels": label}})
     lone.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
     return {
         "ON": str(lone),
@@ -733,6 +735,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy exemptions": [["-f", "M"]],
     # M holds no security tool, so this one has its own: a policy with a hostile name that only reports.
     "posture guards": [["-f", "GD"], ["--format", "yaml", "-f", "GD"], ["--format", "json", "-f", "GD"]],
+    # The same objects: an account with a hostile name can take the label off a Namespace with one.
+    "posture off-switch": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # A DaemonSet, its account and its binding, all with the hostile name, so each is in the answer.
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
