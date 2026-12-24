@@ -2542,6 +2542,39 @@ own, from v1.0 to v1.37, and agree with all 4,241 pods in its tests.
   the namespace too, also with `--complete`: `kubectl get namespace shop -o yaml`.
 - An exemption or another default in the API server's own configuration is not seen. `audit` and `warn` refuse nothing.
 
+#### Does applying this file undo a fix somebody made in the cluster?
+
+Someone raises a memory limit during an incident and does not change the file. The next `kubectl apply`, for another
+reason, puts the old limit back and prints `configured`, as it does for any change.
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl -n shop apply -f web.yaml'
+```
+
+```text
+takes back what somebody changed since the last apply:
+  - Deployment shop/web: spec.template.spec.containers[web].resources.limits.memory goes back from 2Gi to 512Mi (set by kubectl-edit, last seen 2026-12-20)
+```
+
+`plan` compares three things: the file, what was applied last (kept in an annotation of the object) and what is there. It
+is a deny when the file says what it said the last time and the cluster says something else, and when a field that somebody
+took out comes back.
+
+- When the file changes the field too, a note says that the cluster has another value already.
+- What somebody added and the file never named stays, and is not listed. A list whose items have no name, such as
+  `tolerations` or the rules of a NetworkPolicy, is replaced as a whole, so an item somebody added there is taken back.
+- What the file no longer names is taken out, and a note lists it.
+- Who comes from the managers the API server writes down: `kubectl-edit` or `kubectl-set`, not the name of a person. The
+  day is the last one on which that manager wrote anything to the object. Exported files have both only with
+  `--show-managed-fields`.
+- A value that changed while it was applied, by a webhook for instance, is a note. So is a field the API does not have.
+- Values are shown for numbers, on and off, images, resources and the types of a Service or an update strategy. Of
+  environment variables, annotations, labels and arguments only the name is.
+- An autoscaler's number of replicas is not listed, since the autoscaler sets it again.
+- An object that names no last apply was made in another way. Where the managers say who made it, what another set since is
+  a deny. Where they do not, what the file overwrites is not determined. What somebody took out cannot be seen there.
+- A ConfigMap, a Secret, a ServiceAccount and a Namespace are not compared, and `--server-side` is not modelled.
+
 #### Can a pull request be stopped before it breaks what runs?
 
 [`examples/plan-gate`](../examples/plan-gate/README.md) has a GitHub workflow to copy, the read-only account it needs, and

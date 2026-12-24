@@ -16,6 +16,7 @@ import yaml
 from kube_noob import change, impact, proof
 from kube_noob.cli import main
 from kube_noob.debug import cluster
+from tests.applied import as_applied
 from tests.test_plan_impact import Cluster, _o, _says
 from tests.test_plan_quota import FULL, ROLL, _app, _box, _Live, _quota
 
@@ -23,7 +24,8 @@ Obj = dict[str, Any]
 
 
 def _world(objects: list[Obj]) -> list[Obj]:
-    return [_o("Namespace", "shop", None), *objects]
+    """What `kubectl apply` made of files that said the same, unless a test says what was applied last."""
+    return [_o("Namespace", "shop", None), *as_applied(objects)]
 
 
 def _plan(command: str, objects: list[Obj], *files: Obj, refuse: set[str] | None = None) -> Obj:
@@ -136,7 +138,7 @@ def test_a_file_that_stops_naming_replicas_sets_one() -> None:
     del file["spec"]["replicas"]
     r = _apply(web, file)
     assert _says(r["notes"], "no longer names replicas", "sets 1") and _says(r["reduces"], "from 5 to 1 pods")
-    web[0]["metadata"]["annotations"] = {}
+    _known(web[0], file)
     assert _apply(web, file)["reduces"] == [], "no file ever set it, so it stays"
 
 
@@ -189,6 +191,7 @@ def test_new_labels_on_the_pods_leave_the_service_behind() -> None:
     r = _apply(web, file)
     assert _says(r["breaks"], "Service shop/web loses its last") and _says(r["notes"], "no longer has the labels")
     wider = _file(web[-1], selector={"app": "web"})
+    _known(web[-1], wider)
     assert _apply(web, file, wider)["breaks"], "no file named tier before, so apply leaves it in the selector"
     _known(web[-1], _file(web[-1]))
     r = _apply(web, file, wider)
@@ -644,3 +647,12 @@ def test_only_a_planned_apply_sees_what_was_applied_last_and_masked() -> None:
 def test_an_annotation_of_the_last_apply_that_cannot_be_read_is_said(held: object) -> None:
     with pytest.raises(change.NotMerged, match="cannot be read from its annotation"):
         change._last({"metadata": {"annotations": {change.LAST: held}}})
+
+
+@pytest.mark.parametrize("kind", ["Deployment", "StatefulSet", "DaemonSet"])
+def test_a_status_that_is_no_object_is_no_status(kind: str) -> None:
+    app = _app(2, kind, "web")
+    app[0]["status"] = "odd"
+    file = _file(app[0])
+    file["spec"]["strategy" if kind == "Deployment" else "updateStrategy"] = {"type": "OnDelete"}
+    assert _apply(app, file)["verdict"]

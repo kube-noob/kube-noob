@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from kube_noob import impact, podsecurity
+from tests.applied import as_applied
 
 Obj = dict[str, Any]
 CASES = Path(__file__).parent / "fixtures" / "pod-security" / "cases.json.gz"
@@ -54,7 +55,9 @@ def _world(spec: Obj, labels: Obj | None = None, kind: str = "Deployment", runni
 
 
 def _plan(command: str, objects: list[Obj], *files: Obj) -> Obj:
-    world = impact.FileWorld(json.dumps({"apiVersion": "v1", "kind": "List", "items": objects}), complete=True)
+    world = impact.FileWorld(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": as_applied(objects)}), complete=True
+    )
     return impact.plan(command, lambda _: (world, None, "shop"), lambda _: [json.dumps(f) for f in files])
 
 
