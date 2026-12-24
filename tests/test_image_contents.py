@@ -696,6 +696,7 @@ def test_an_image_that_calls_itself_an_attestation_is_read(tmp_path: Path) -> No
     "platform",
     [
         {"os": "Linux", "architecture": "amd64"},
+        {"os": "L\u0130NUX", "architecture": "amd64"},
         {"architecture": "amd64"},
         {"os": "", "architecture": "AMD64"},
         {"os": "linux", "architecture": "x86_64"},
@@ -728,12 +729,15 @@ def test_an_image_left_out_by_one_spelling_is_not_forgotten(tmp_path: Path, firs
 def test_an_attestation_and_a_windows_image_are_left_out(tmp_path: Path) -> None:
     layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/amd64", "windows/amd64"))
     index = json.loads((layout / "index.json").read_text())
-    nobody = {"os": "unknown", "architecture": "unknown"}
-    index["manifests"].append({"digest": _blob(layout, b"{}"), "platform": nobody})
+    nobody = {"digest": _blob(layout, b"{}"), "platform": {"os": "unknown", "architecture": "unknown"}}
+    index["manifests"].append({**nobody, "annotations": {"vnd.docker.reference.type": "attestation-manifest"}})
     (layout / "index.json").write_text(json.dumps(index))
     r = contents.report(layout, today=TODAY)
     assert (r["verdict"], len(r["images"]), r["notForLinux"]) == ("ok", 1, ["windows/amd64"])
-    assert "not for Linux: windows/amd64" in contents.text(r)
+    assert "platform is not Linux: windows/amd64" in contents.text(r)
+    index["manifests"].append(nobody)
+    (layout / "index.json").write_text(json.dumps(index))
+    assert "unknown/unknown" in contents.report(layout, today=TODAY)["notForLinux"]
 
 
 @pytest.mark.parametrize("where", ["manifest", "index", "layout"])

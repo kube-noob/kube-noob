@@ -525,7 +525,9 @@ def each(
             # itself one in an annotation is an image a node would run.
             if os_ != "linux" or arch in {"", "unknown"}:
                 left_out.append(f"{chain[-1]} ({named})")
-                if others is not None and "unknown" not in (os_, arch):
+                notes = desc.get("annotations")
+                said = isinstance(notes, dict) and notes.get("vnd.docker.reference.type") == "attestation-manifest"
+                if others is not None and not (said and "unknown" in (os_, arch)):
                     others.append(named)
                 continue
         if platform and named not in ("", platform) and not named.startswith(f"{platform}/"):
@@ -549,7 +551,8 @@ def each(
 def _platform(p: dict[str, Any]) -> tuple[str, str, str]:
     """(os, architecture, variant) as containerd takes them (containerd/platforms, database.go): in any case, by the
     other names of an architecture, and its own system where none is named."""
-    os_, arch, variant = (str(p.get(k) or "").lower() for k in ("os", "architecture", "variant"))
+    # Go lowers a capital I with a dot to a plain i, and Python to an i and a dot.
+    os_, arch, variant = (str(p.get(k) or "").replace("\u0130", "i").lower() for k in ("os", "architecture", "variant"))
     also = {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64", "i386": "386"}
     if arch in ("armhf", "armel"):
         return os_ or "linux", "arm", "v7" if arch == "armhf" else "v6"

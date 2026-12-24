@@ -629,6 +629,6 @@ def text(r: dict[str, Any]) -> str:
                 lines.append(f"    looked into and fine? --accept {argument(u['acceptAs'])}")
         lines += [f"  worth knowing: {n}" for n in i["notes"]]
     lines += [f"not in the layout, so not read: {x}" for x in r["notInTheLayout"]]
-    lines += [f"not judged, because it is not for Linux: {x}" for x in r["notForLinux"]]
+    lines += [f"not judged, because its platform is not Linux: {x}" for x in r["notForLinux"]]
     lines += [f"not determined: {x}" for x in r["notAccepted"]]
     return "\n".join([*lines, "limits:", *(f"  - {x}" for x in r["limits"])])
