@@ -3724,6 +3724,20 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "shown and not counted; repeat",
     )
 
+    plo = posub.add_parser(
+        "lowered",
+        help="Which guards somebody took down or weakened, who, whether they are back, and what got in meanwhile",
+        description="Reads the API server's audit log for admission webhooks and policies, Kyverno and Gatekeeper "
+        "policies, NetworkPolicies, Tetragon's policies, SecurityContextConstraints and the Pod Security label of "
+        "namespaces: deleted, set to report only, or set to let everything through. Lists the workloads created while "
+        "a guard at the door was down, since putting it back does not look at them again. Offline: it reads files "
+        "only. Exit codes: 0 none, or each is back, 1 one is not, 2 a usage error, 4 refused input, 5 not determined. "
+        "Example: kube-noob posture lowered --audit-log audit.log -f export/",
+    )
+    plo.add_argument("--audit-log", action="append", required=True, metavar="FILE",
+                     help="the API server's audit log (JSON lines); repeat for several files")  # fmt: skip
+    plo.add_argument("-f", "--file", action="append", default=[],
+                     help="the same objects as they are now, exported after the log ends")  # fmt: skip
     pon = posub.add_parser(
         "one-node",
         help="What somebody who takes one node gets: which accounts on it take the whole cluster, and how",
@@ -8076,6 +8090,21 @@ def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
     return guards.exit_code(report)
 
 
+def _posture_lowered(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture lowered` (G647)."""
+    from kube_noob import lowered
+    from kube_noob.yamlio import load_documents
+
+    logs = [(f, _read(f).split("\n")) for f in a.audit_log]
+    now = [d.data for _, text in _yaml_files(a.file) for d in load_documents(text)] if a.file else None
+    result = lowered.report(logs, now)
+    if a.format == "text":
+        _tprint(lowered.text(result))
+    else:
+        _emit(result, fmt)
+    return lowered.exit_code(result)
+
+
 def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture one-node` (G623)."""
     from kube_noob import onenode
@@ -8176,6 +8205,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     whole = {
         "nodes": _posture_nodes,
         "guards": _posture_guards,
+        "lowered": _posture_lowered,
         "one-node": _posture_one_node,
         "off-switch": _posture_off_switch,
         "applied": _posture_applied,
