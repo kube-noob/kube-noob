@@ -13,10 +13,11 @@ from typing import Any
 import pytest
 import yaml
 
-from kube_noob import change, impact
+from kube_noob import change, impact, proof
 from kube_noob.cli import main
+from kube_noob.debug import cluster
 from tests.test_plan_impact import Cluster, _o, _says
-from tests.test_plan_quota import FULL, ROLL, _app, _box, _quota
+from tests.test_plan_quota import FULL, ROLL, _app, _box, _Live, _quota
 
 Obj = dict[str, Any]
 
@@ -429,13 +430,105 @@ def test_no_value_of_a_patch_or_a_file_is_shown() -> None:
     assert _apply(web, odd)["verdict"] == "not-determined"
 
 
-def test_a_masked_value_is_not_taken_for_an_unchanged_one() -> None:
-    boxes = [_box(env=[{"name": "DB_PASSWORD", "value": "***"}])]  # as the backend gives it
-    web = _app(boxes=boxes)
+class _Masked(Cluster):
+    """Answers as the live backend does: what looks like a credential is masked before anybody sees it."""
+
+    def get(self, *args: Any, **kwargs: Any) -> Obj:
+        return dict(cluster._redact_obj(super().get(*args, **kwargs)))
+
+
+def _masked(objects: list[Obj], *files: Obj) -> tuple[Obj, Any]:
+    world = _Masked(_world(objects))
+    text = yaml.safe_dump_all(copy.deepcopy(list(files)))
+    return impact.study(
+        "kubectl apply -f x.yaml", lambda c: (impact.LiveWorld(world), c or "here", "shop"), lambda _: [text]
+    )
+
+
+def test_a_credential_that_changes_is_seen_and_not_shown() -> None:
+    web = _app(boxes=[_box(image="a", env=[{"name": "DB_PASSWORD", "value": "hunter1"}])], **RECREATE)
+    web[0]["spec"]["template"]["metadata"]["annotations"] = {"checksum/secret": "aaa"}
+    _known(web[0], _file(web[0]))
+    same = _file(web[0])
+    assert _masked(web, same)[0]["verdict"] == "allow"
+    for change_it in (
+        lambda t: t["spec"]["containers"][0]["env"][0].update(value="hunter2"),
+        lambda t: t["metadata"]["annotations"].update({"checksum/secret": "bbb"}),
+    ):
+        file = _file(web[0], revisionHistoryLimit=5)
+        change_it(file["spec"]["template"])
+        r, model = _masked(web, file)
+        assert _says(r["interrupts"], "Service shop/web"), "it recreates its pods"
+        assert not any(x in f"{r} {model.effects if model else ''}" for x in ("hunter", "bbb"))
+    assert cluster._KEEP_APPLIED.get() is None
+
+
+@pytest.mark.parametrize("field", ["labels", "annotations"])
+def test_an_empty_word_is_a_word(field: str) -> None:
+    web = _app(**RECREATE)
     file = _file(web[0])
-    file["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = "hunter2"
-    r = _apply(web, file)
-    assert r["replaces"] == [] and _says(r["notDetermined"], "masked as a credential") and "hunter2" not in str(r)
+    file["spec"]["template"]["metadata"][field] = {"app": "web", "x": ""}
+    assert _apply(web, file)["verdict"] == "deny"
+    agent = _app(2, "DaemonSet", "agent")
+    file = _file(agent[0])
+    file["spec"]["template"]["spec"]["nodeSelector"] = {"infra": ""}
+    assert _apply([*agent, _o("Node", "n1", None, spec={})], file)["verdict"] == "deny"
+    assert _says(_apply(web, _file(web[-1], selector={"app": "web", "canary": ""}))["breaks"], "Service shop/web")
+
+
+def test_zero_and_what_is_filled_in_again_are_no_rollout() -> None:
+    token = {"name": "t", "projected": {"sources": [{"serviceAccountToken": {"path": "t", "expirationSeconds": 3600}}]}}
+    web = _app(boxes=[_box(ports=[{"containerPort": 80}], readinessProbe={"tcpSocket": {"port": 80}})],
+               pod={"volumes": [token]}, **RECREATE)  # fmt: skip
+    file = _file(web[0])
+    pod = file["spec"]["template"]["spec"]
+    pod["containers"][0]["ports"][0]["hostPort"] = 0
+    pod["containers"][0]["readinessProbe"]["initialDelaySeconds"] = 0
+    del pod["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]["expirationSeconds"]
+    _known(web[0], copy.deepcopy(file))
+    assert _apply(web, file)["verdict"] == "allow"
+    db = _app(1, "StatefulSet", "db", podManagementPolicy="OrderedReady")
+    _known(db[0], _file(db[0]))
+    file = _file(db[0])
+    del file["spec"]["podManagementPolicy"]
+    assert _apply(db, file)["verdict"] == "allow"
+
+
+def test_a_promise_keeps_no_value_and_no_mark_that_is_there_before() -> None:
+    limits = {"cpu": "1", "memory": "1Gi"}
+    web = _app(boxes=[_box(image="a", limits=limits, args=["--pw=hunter2"])])
+    space = _o("Namespace", "kube-system", None)
+    file = _file(web[0])
+    del file["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+    _known(web[0], _file(web[0]))
+    world = _Live(_world([space, *web]))
+    result, model = impact.study("kubectl apply -f x", lambda c: (impact.LiveWorld(world), c or "here", "shop"),
+                                 lambda _: [yaml.safe_dump(file)])  # fmt: skip
+    doc = proof.promise(result, model)
+    assert "hunter2" not in json.dumps(doc) and doc["ran"][0]["how"] == "applied"
+    look = proof._Look(doc, impact.LiveWorld(world))
+    assert "does not carry the change" in str(look.ran()), "nobody ran it yet"
+    world.objects = copy.deepcopy(world.objects)
+    live = next(o for o in world.objects if o["kind"] == "Deployment")
+    live["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"cpu": "1000m"}}
+    live["spec"]["template"]["spec"]["containers"][0]["terminationMessagePolicy"] = "File"
+    assert proof._Look(doc, impact.LiveWorld(world)).ran() is None
+
+
+def test_an_ingress_that_sends_elsewhere_is_no_allow() -> None:
+    web = _served(_app(), ports=[{"port": 80, "name": "http"}])
+
+    def front(port: Obj, path: str = "/", **more: Any) -> Obj:
+        way = {"path": path, "backend": {"service": {"name": "web", "port": port}}}
+        spec = {"rules": [{"host": "a.example", "http": {"paths": [way]}}], **more}
+        return _o("Ingress", "front", api="networking.k8s.io/v1", spec=spec)
+
+    now = front({"number": 80})
+    assert _apply([*web, now], _file(now))["verdict"] == "allow"
+    assert _says(_apply([*web, now], _file(front({"number": 81})))["breaks"], "port 81 of Service shop/web")
+    assert _apply([*web, now], _file(front({"name": "http"})))["verdict"] == "not-determined"
+    assert _apply([*web, now], _file(front({"number": 80}, "/api")))["verdict"] == "not-determined"
+    assert _apply([*web, now], _file(front({"number": 80}, ingressClassName="other")))["verdict"] == "not-determined"
 
 
 # -- what is not judged --------------------------------------------------------------------------------------------

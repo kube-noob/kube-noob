@@ -124,16 +124,13 @@ def patch(m: _Model) -> None:
     how = m.args.flags.get("--type", "strategic")
     if how not in {"strategic", "merge"}:
         raise impact._NotRead(f"a patch of type {how[:20]} is not modelled")
-    given = _body(m.args.flags.get("--patch"))
-    body = m.mask(given)
+    body = m.mask(_body(m.args.flags.get("--patch")))
     judged = []
     for plural, kind, name in impact._targets(m.args):
         if kind not in _VERSIONS or not name:
             raise impact._NotRead(f"patching a {kind} is not modelled, or it is not named in full")
         for live in m.find(plural, kind, name):
             who = f"{kind} {_ns(live)}/{name}"
-            if body != given:
-                m.masked.add(who)
             judged.append((who, kind, live, _merged(who, functools.partial(change.patched, live, body, how))))
     _judge(m, judged, by_list=how == "merge")
 
@@ -196,12 +193,13 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         if kind in {*_ROLLED, "ReplicaSet"} and not _sub(after, "spec", "template", "spec", "containers"):
             m.out.blocks.append(f"{who} would have no container, so the API server refuses it")
             continue
-        found = None if before is None else dict(change.differences(before.get("spec"), after.get("spec")))
+        found = (
+            None
+            if before is None
+            else dict(change.differences(before.get("spec"), after.get("spec"), within="workload"))
+        )
         if found == {}:
-            if who in m.masked:
-                m.miss(f"{who} holds a value that is masked as a credential, so whether that one changes is not known")
-            else:
-                m.out.notes.append(f"{who} already is as this leaves it")
+            m.out.notes.append(f"{who} already is as this leaves it")
             continue
         changing.append((who, kind, before, after, {str(p[0]) for p in found or () if p}))
         m.touched.add(_ns(after))
@@ -587,17 +585,29 @@ def _front_ports(front: Obj, service: str) -> Iterable[str]:
 
 def _ingress(m: _Model, who: str, before: Obj | None, after: Obj) -> None:
     ns = _ns(after)
-    there = {_name(s) for s in m.need("services", ns, f"whether {who} sends to Services that exist is not known")}
-    there |= {n for space, n in m.coming if space == ns}
+    there = {_name(s): s for s in m.need("services", ns, f"whether {who} sends to Services that exist is not known")}
+    there |= {n: o for (space, n), o in m.coming.items() if space == ns}
     if m.items("services", ns) is not None:
-        for name in sorted(impact._ingress_backends(after) - there):
-            m.out.breaks.append(f"{who} sends to Service {ns}/{name}, which is not there")
-    if before is not None:
-        hosts = [{str(r.get("host") or "any host") for r in _sub(o, "spec", "rules") or [] if isinstance(r, dict)}
-                 for o in (before, after)]  # fmt: skip
-        for host in sorted(hosts[0] - hosts[1]):
-            m.out.breaks.append(f"{who} no longer routes {host}")
-        m.out.notes.append(f"{who} changes; which path goes where is not compared")
+        for name in sorted(impact._ingress_backends(after)):
+            if name not in there:
+                m.out.breaks.append(f"{who} sends to Service {ns}/{name}, which is not there")
+            elif lost := sorted(set(_front_ports(after, name)) - _service_ports(there[name])):
+                m.out.breaks.append(f"{who} sends to port {lost[0]} of Service {ns}/{name}, which has no such port")
+    if before is None:
+        return
+    olds, news = _by_host(before), _by_host(after)
+    for host in sorted(set(olds) - set(news)):
+        m.out.breaks.append(f"{who} no longer routes {host}")
+    rest = [{k: v for k, v in o["spec"].items() if k != "rules"} for o in (before, after)]
+    if change.plain(rest[0]) != change.plain(rest[1]) or any(olds[h] != news[h] for h in set(olds) & set(news)):
+        m.miss(f"{who} changes its paths, its backends or its class, and who that cuts off is not known")
+
+
+def _by_host(o: Obj) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for r in _sub(o, "spec", "rules") or []:
+        out.setdefault(str(r.get("host") or "any host"), []).append(change.plain(r))
+    return out
 
 
 def _autoscaler(m: _Model, who: str, after: Obj, sized: dict[tuple[str, str, str], int]) -> None:

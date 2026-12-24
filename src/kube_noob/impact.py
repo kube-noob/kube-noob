@@ -588,7 +588,6 @@ class _Model:
         self.joins: dict[Key, set[Key]] = {}  # and the other way round
         self.gaps: set[Key] = set()  # Services that find none of the pods there are, until new ones are ready
         self.replaced_by: dict[tuple[str, str, str], Obj] = {}  # quotas and autoscalers as they will be
-        self.masked: set[str] = set()  # objects of the files with a value that is masked before it is compared
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
 
     # reading
@@ -613,15 +612,12 @@ class _Model:
         return [*[o for o in found if (_ns(o), _name(o)) not in then], *then.values()]
 
     def mask(self, o: Obj) -> Obj:
-        """An object of the user's as the backend would give it, which masks what looks like a credential."""
+        """An object of the user's as the backend would give it, which masks and seals what looks like a credential."""
         from kube_noob.debug.cluster import masked
 
         if not isinstance(self.w, LiveWorld):
             return o
-        out = masked(o)
-        if out != o:
-            self.masked.add(f"{o.get('kind')} {_ns(o) if _meta(o).get('namespace') else self.ns}/{_name(o)}")
-        return out
+        return masked(o)
 
     def _items(self, resource: str, namespace: str | None) -> list[Obj] | None:
         found = self.w.items(resource, namespace)
@@ -1830,10 +1826,10 @@ def study(
         if namespace is None and not cluster_wide:
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
         model = _Model(world, cmd.args, namespace or "default")
-        if cmd.args.verb == "apply":
-            model.documents = [model.mask(o) for o in _documents(cmd, files)]
         out = model.out
         with keeping_applied():
+            if cmd.args.verb == "apply":
+                model.documents = [model.mask(o) for o in _documents(cmd, files)]
             getattr(model, cmd.args.verb)()
         model.follow()
     except _NotRead as exc:

@@ -35,6 +35,7 @@ import datetime as dt
 import importlib
 import os
 import re
+import secrets
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -161,9 +162,16 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
             seen["was"] = _restarted_at(o)
         if how == "applied":
             # A field that is taken away may be filled in again, so only what is set can be looked for.
-            seen["want"] = [[path, value] for path, value in want if value is not None]
+            seen["salt"] = secrets.token_hex(8)
+            seen["want"] = [
+                [path, mark]
+                for path, value in want
+                if value is not None
+                and (mark := change.digest(value, tuple(path), seen["salt"]))
+                != change.digest(impact._sub(o, "spec", *path), tuple(path), seen["salt"])
+            ]
             if not seen["want"]:
-                raise ProofError(f"nothing to promise: what is taken from {resource} {_path(seen)} leaves no mark")
+                raise ProofError(f"nothing to promise: what changes of {resource} {_path(seen)} leaves no mark")
         if how == "cordoned":
             node = next((n for n in world.items("nodes") or [] if impact._name(n) == seen["name"]), None)
             if node is None:
@@ -335,7 +343,8 @@ class _Look:
             elif e["how"] == "restarted" and _restarted_at(now) == e["was"]:
                 return f"{what} was not restarted"
             elif e["how"] == "applied" and not all(
-                change.holds(impact._sub(now, "spec", *path), value, path[-1]) for path, value in e["want"]
+                change.digest(impact._sub(now, "spec", *path), tuple(path), e["salt"]) == mark
+                for path, mark in e["want"]
             ):
                 return f"{what} does not carry the change"
             elif e["how"] == "cordoned":

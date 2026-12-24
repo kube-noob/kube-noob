@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from kube_noob.audit.quantity import parse_quantity
+from kube_noob.receipt import digest_of
 
 Obj = dict[str, Any]
 Path = tuple[str | int, ...]
@@ -34,6 +35,10 @@ _RETAIN = frozenset({"volumes", "resourceClaims"})
 #: What the API server fills in where a field is left out, by the field that holds it ("" is the pod's own spec). Taking
 #: one of these away, or writing it out, changes nothing. Anything else counts as a change.
 _FILLED: dict[str, Obj] = {
+    "workload": {
+        "podManagementPolicy": "OrderedReady", "revisionHistoryLimit": 10, "progressDeadlineSeconds": 600,
+        "sessionAffinity": "None", "internalTrafficPolicy": "Cluster",
+    },
     "pod": {
         "terminationGracePeriodSeconds": 30, "dnsPolicy": "ClusterFirst", "restartPolicy": "Always",
         "schedulerName": "default-scheduler", "securityContext": {}, "enableServiceLinks": True,
@@ -43,7 +48,8 @@ _FILLED: dict[str, Obj] = {
     "probe": {"timeoutSeconds": 1, "periodSeconds": 10, "successThreshold": 1, "failureThreshold": 3},
     "httpGet": {"scheme": "HTTP"}, "fieldRef": {"apiVersion": "v1"},
     "configMap": {"defaultMode": 420}, "secret": {"defaultMode": 420}, "projected": {"defaultMode": 420},
-    "downwardAPI": {"defaultMode": 420}, "claim": {"volumeMode": "Filesystem"},
+    "downwardAPI": {"defaultMode": 420}, "serviceAccountToken": {"expirationSeconds": 3600},
+    "claim": {"volumeMode": "Filesystem"},
 }  # fmt: skip
 _WITHIN = {
     **dict.fromkeys(("containers", "initContainers", "ephemeralContainers"), "container"), "ports": "port",
@@ -52,6 +58,10 @@ _WITHIN = {
 #: Flags that are left out when they are off, so that off and not there are the same. Others, such as
 #: allowPrivilegeEscalation, tell the two apart.
 _OFF = frozenset({"hostNetwork", "hostPID", "hostIPC", "stdin", "stdinOnce", "tty", "readOnly", "paused"})
+#: Numbers that are left out when they are 0.
+_ZERO = frozenset({"initialDelaySeconds", "hostPort", "minReadySeconds", "nodePort"})
+#: Maps of a person's own words, in which an empty value is one.
+_WORDS = frozenset({"labels", "annotations", "nodeSelector", "matchLabels", "selector"})
 #: Maps that may be empty or not there. An empty one elsewhere can say something: `emptyDir: {}`.
 _EMPTY = frozenset({"limits", "requests", "labels", "annotations", "nodeSelector", "resources", "metadata", "overhead"})
 
@@ -196,14 +206,21 @@ def plain(value: Any, name: str = "", within: str = "") -> Any:
     """A value without what is written differently and means the same to the API server. ``name`` is the field it is
     in, and ``within`` what kind of thing it is. Where this is in doubt the two stay different."""
     if isinstance(value, dict):
-        if name in {"limits", "requests"}:
+        if name in {"limits", "requests", "hard"}:
             return {k: _amount(v) for k, v in value.items() if v is not None}
+        if name in _WORDS and not {"matchLabels", "matchExpressions"} & set(value):
+            return {k: v for k, v in value.items() if v is not None}
         if name == "spec" and "containers" in value:
             within = "pod"
         fills = _FILLED.get(within) or _FILLED.get(name) or {}
         out = {}
         for k, v in value.items():
-            if v is None or (v is False and k in _OFF) or (v in ("", []) and k != "storageClassName"):
+            if (
+                v is None
+                or (v is False and k in _OFF)
+                or (v == 0 and k in _ZERO)
+                or (v in ("", []) and k != "storageClassName")
+            ):
                 continue
             made = plain(v, str(k), _WITHIN.get(str(k), "claim" if within == "template" and k == "spec" else ""))
             if (k in fills and made == fills[k]) or (made == {} and k in _EMPTY):
@@ -249,19 +266,27 @@ def differences(before: Any, after: Any, path: Path = (), within: str = "") -> I
         yield path, after
 
 
-def holds(now: Any, wants: Any, name: str = "") -> bool:
-    """Whether a value carries what was asked for, besides what the API server filled in."""
-    if isinstance(wants, dict):
-        if not isinstance(now, dict):
-            return bool(plain({name: wants}) == {})
-        if name in {"limits", "requests"}:
-            return all(k in now and _amount(now[k]) == _amount(v) for k, v in wants.items())
-        return all(holds(now.get(k), v, str(k)) for k, v in wants.items())
-    if isinstance(wants, list):
-        if not wants:
-            return not now
-        return isinstance(now, list) and len(now) == len(wants) and all(map(holds, now, wants))
-    return bool(now == wants) or (now is None and bool(plain({name: wants}) == {}))
+def digest(value: Any, path: Path, salt: str) -> str:
+    """What stands for a value in a promise, which is kept on disk: enough to see it again, and nothing to read. Two
+    values that mean the same have the same one. What is masked counts as masked, whatever is behind it."""
+    name = str(path[-1]) if path else ""
+    made = plain({name: value}, "spec" if "containers" in path else "", _within(path))
+    return digest_of([salt, _blind(made)])[:32]
+
+
+def _within(path: Path) -> str:
+    """What kind of thing holds the last field of a path that starts in a spec."""
+    if len(path) >= 2 and path[-2] == "spec" and path[0] == "template":
+        return "pod"
+    return "workload" if len(path) == 1 else _WITHIN.get(str(path[-2]), "")
+
+
+def _blind(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _blind(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_blind(v) for v in value]
+    return "***" if isinstance(value, str) and ("***" in value or "<redacted" in value) else value
 
 
 def odd_key(value: Any) -> bool:
