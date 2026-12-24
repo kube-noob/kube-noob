@@ -178,6 +178,10 @@ def _same_image(a: ImageInfo, b: ImageInfo) -> str:
     return "they share no digest and no image id"
 
 
+def _two_ids(a: ImageInfo, b: ImageInfo) -> bool:
+    return a.image_id != b.image_id and all(_DIGEST.match(i.image_id) for i in (a, b))
+
+
 def _why(h: _Hole, other: _Side, loose: set[tuple[Place, bool]]) -> str:
     """``loose`` is where the other names a hole this one does not, and whether by a CVE."""
     key, version = h.place
@@ -225,8 +229,9 @@ def _rows(mine: list[_Hole], theirs: list[_Hole], other: _Side) -> list[dict[str
     return rows
 
 
-def compare(given: Iterable[tuple[str, ScanReport]]) -> dict[str, Any]:
-    """The answer for exactly two (name, report)."""
+def compare(given: Iterable[tuple[str, ScanReport]], same_image: bool = False) -> dict[str, Any]:
+    """The answer for exactly two (name, report). ``same_image`` is the word of whoever made both scans, for the reports
+    that do not show it; it does not stand against image ids that differ."""
     pair = [(reports._s(name.rstrip("/").rsplit("/", 1)[-1], 100), r) for name, r in given]
     if len(pair) != 2:
         raise ReportError(f"two reports are compared, and {len(pair)} were given")
@@ -240,7 +245,10 @@ def compare(given: Iterable[tuple[str, ScanReport]]) -> dict[str, Any]:
     ia, ib = a.report.image, b.report.image
     open_: list[str] = []
     notes = [f"{s.name}: {n}" for s in (a, b) for n in (*s.report.notes, *s.report.incomplete)]
-    if unsure := _same_image(ia, ib):
+    unsure = _same_image(ia, ib)
+    if unsure and same_image and not _two_ids(ia, ib):
+        notes.append(f"that both are of one image is your word: {unsure}")
+    elif unsure:
         open_.append(
             f"whether both are of one image: {a.name} says {ia.label} and {b.name} says {ib.label}, and {unsure}"
         )

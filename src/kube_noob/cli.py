@@ -1867,7 +1867,7 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         if a.vuln_cmd == "compare":
             from kube_noob.vuln import compare
 
-            told = compare.compare(zip(a.report, parse_reports(a.report), strict=True))
+            told = compare.compare(zip(a.report, parse_reports(a.report), strict=True), a.same_image)
             _tprint(compare.text(told)) if a.format == "text" else _emit(told, fmt)
             return compare.exit_code(told)
         if a.vuln_cmd == "threat":
@@ -2890,6 +2890,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         required=True,
         help="a Trivy or Grype JSON report, a CycloneDX report with vulnerabilities, or an RHACS image; exactly two. "
         "trivy --list-all-pkgs and grype -o cyclonedx-json also say which packages they read",
+    )
+    vc.add_argument(
+        "--same-image",
+        action="store_true",
+        help="You scanned one image twice, and the reports do not show it: they share no digest and no image id",
     )
     vt = vu_sub.add_parser(
         "threat",

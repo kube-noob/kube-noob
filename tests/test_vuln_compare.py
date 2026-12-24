@@ -152,6 +152,21 @@ def test_two_reports_that_may_be_of_two_images(one: Any, two: Any, said: str) ->
     assert compare.exit_code(r) == 5 and said in r["notDetermined"][0]
 
 
+def test_one_image_by_your_word(tmp_path: Path, capsys: Any) -> None:
+    found = (A, "libssl3", "3.0.1", "")
+    first, second = trivy(found), grype(found, digest=OTHER)
+    paths = [tmp_path / "a.json", tmp_path / "b.json"]
+    args = ["vuln", "compare", "-r", str(paths[0]), "-r", str(paths[1])]
+    for path, doc in zip(paths, (first, second), strict=True):
+        path.write_text(json.dumps(doc))
+    assert main(args) == 5 and main([*args, "--same-image"]) == 0
+    assert "is your word" in capsys.readouterr().out
+    first["Metadata"]["ImageID"], second["source"]["target"]["imageID"] = ("sha256:" + c * 64 for c in "cd")
+    for path, doc in zip(paths, (first, second), strict=True):
+        path.write_text(json.dumps(doc))
+    assert main([*args, "--same-image"]) == 5, "two image ids are two images, whoever says otherwise"
+
+
 def test_one_image_by_its_id_whatever_the_digests() -> None:
     found = (A, "libssl3", "3.0.1", "")
     first, second = trivy(found), grype(found, digest=OTHER)
