@@ -145,7 +145,9 @@ def test_a_restart_needs_room_for_one_more_pod_when_none_may_be_down() -> None:
 
 def test_a_restart_that_may_take_one_down_makes_its_own_room() -> None:
     r = _plan(RESTART, [*_app(**ROLL), FULL])
-    assert r["verdict"] == "allow" and _says(r["notes"], "gets through as its old pods go", "can take minutes")
+    assert r["verdict"] == "allow" and _says(
+        r["notes"], "gets through as its old pods go", "can take a quarter of an hour"
+    )
     assert not _says(_plan(RESTART, [*_app(**ROLL), _quota({"pods": "3"}, {"pods": "9"})])["notes"], "minutes")
     over = _plan(RESTART, [*_app(4, **ROLL), _quota({"pods": "4"}, {"pods": "3"})])
     assert _says(over["refuses"], "stops with 3 old and 0 new pods, 1 fewer than now")

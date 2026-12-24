@@ -220,9 +220,10 @@ def _not_pulled(b: Box) -> bool:
 def _why(b: Box) -> str:
     if b.engine != "containerd":
         return "This is only settled for containerd"
-    return ("Give the Node objects too, exported a minute after the pods started. A node lists its fifty largest images, "
-            "with at most five names each, and one that was removed there while a container still runs it is not in the "
-            "list")  # fmt: skip
+    return (
+        "Give the Node objects too, exported a minute after the pods started. A node lists its fifty largest images "
+        "with at most five names each, and one that was removed there while a container still runs it is not in the list"
+    )
 
 
 def _judge_tags(boxes: list[Box], out: _Report) -> list[dict[str, str]]:

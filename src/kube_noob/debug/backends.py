@@ -31,6 +31,7 @@ from kube_noob.debug.cluster import (
     _redact_obj,
     redact_text,
     resolve_resource,
+    wants_managers,
 )
 from kube_noob.errors import ClusterAccessError
 from kube_noob.net import USER_AGENT
@@ -153,6 +154,8 @@ class KubectlBackend:
         if field_selector:
             args += ["--field-selector", field_selector]
         args += ["--output", "json"]
+        if wants_managers(plural):
+            args.append("--show-managed-fields")
         out = self._run(args)
         try:
             data = json.loads(out or "{}")

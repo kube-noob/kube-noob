@@ -88,6 +88,10 @@ def apply(m: _Model, documents: list[Obj]) -> None:
         if (version, kind) in _QUIET:
             if why := _QUIET[(version, kind)]:
                 m.out.notes.append(f"{who} is applied: {why}")
+            if kind == "PodDisruptionBudget" and ns not in made:
+                held = m.need("poddisruptionbudgets", ns, f"what {who} takes back is not known")
+                if (budget := next((x for x in held if _name(x) == _name(wanted)), None)) is not None:
+                    _takes_back(m, who, kind, budget, wanted)
             if kind == "Namespace":
                 _relabel(m, who, wanted)
         elif version not in _VERSIONS.get(kind, ()):
@@ -107,12 +111,112 @@ def apply(m: _Model, documents: list[Obj]) -> None:
                 continue  # it is there and could not be read
             live = _typed(kind, live)
             after = o if live is None else _merged(who, functools.partial(change.applied, live, o))
+            if live is not None:
+                _takes_back(m, who, kind, live, o)
             judged.append((who, kind, live, after))
     _judge(m, judged, by_list=False)
     _next_pods(m)
     m.out.notes.append(
         "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
     )
+
+
+def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
+    """An apply of a file nobody edited still undoes what was changed in the cluster since."""
+    from kube_noob.debug.cluster import redact_text
+
+    try:
+        found = change.undone(live, wanted)
+        over = change.overwritten(live, wanted) if found is None else []
+    except change.NotMerged as exc:
+        raise impact._NotRead(f"what it takes back of {who} is not known: {exc}") from None
+    sized = kind in _SCALED and any(
+        _sub(h, "spec", "scaleTargetRef", "kind") == kind and _sub(h, "spec", "scaleTargetRef", "name") == _name(live)
+        for h in m.items("horizontalpodautoscalers", _ns(live)) or [])  # fmt: skip
+    # The autoscaler sets the number of pods again (`autoscaled`).
+    if found is None:
+        _overwrites(m, who, live, [x for x in over if not (sized and x.path == ("spec", "replicas"))])
+        return
+    back, out = found
+    # Containers are named where the rollout is judged, and the number of pods where it is scaled.
+    out = [
+        p for p in out if p != ("spec", "replicas") and (len(p) < 2 or p[-2] not in {"containers", "initContainers"})
+    ]
+    if out:
+        m.out.notes.append(f"{who}: the file no longer names {_paths(out)}, which apply takes out")
+    setters, strange, left = change.Setters(live), [], []
+    for x in back:
+        if sized and x.path == ("spec", "replicas"):
+            continue
+        by, at = redact_text(setters.of(x.path)), change.shown(x.path)
+        by = f" (set by {by})" if by else ""
+        now, wants = _plainly(x.path, x.now), _plainly(x.path, x.wants)
+        if x.now is None and not change.keeps(wanted, x.path):
+            strange.append(x.path)
+        elif x.meant:
+            m.out.notes.append(f"{who}: {at} is not what the last apply set{by}, and the file changes it as well")
+        elif x.wants is None and not (setters.of(x.path) if setters.managers else change.known_default(x.path)):
+            left.append(x.path)
+        elif x.now is None:
+            m.out.undoes.append(f"{who}: {at} was taken out after the last apply, and comes back")
+        elif x.wants is not None and setters.came_with_apply(x.path):
+            m.out.notes.append(f"{who}: {at} is not what the file says, and nobody has set it since: something changes "
+                               "it while it is applied, such as a webhook")  # fmt: skip
+        else:
+            m.out.undoes.append(f"{who}: {at} goes back{f' from {now} to {wants}' if now and wants else ''}{by}")
+    if left and not setters.managers:
+        m.miss(f"{who}: the file leaves {_paths(left)} to the server, and whether the value there is the server's or "
+               "somebody's is not known")  # fmt: skip
+    if strange:
+        m.out.notes.append(f"{who}: the API has no field {_paths(strange)}, and does not keep it")
+
+
+def _overwrites(m: _Model, who: str, live: Obj, found: list[change.Undone]) -> None:
+    """An object that names no last apply. Whoever made it set its fields, and what another set since is overwritten."""
+    from kube_noob.debug.cluster import redact_text
+
+    setters = change.Setters(live)
+    maker, open_ = setters.maker(), []
+    for x in found:
+        by = setters.of(x.path)
+        if x.now is None or (maker and (setters.set_by(x.path, maker) or not setters.anybody(x.path))):
+            continue  # the file adds it, its maker set it, or the server filled it in
+        if not maker or not by:
+            open_.append(x.path)
+            continue
+        now, wants = _plainly(x.path, x.now), _plainly(x.path, x.wants)
+        values = f", {now} by {wants}" if now and wants else ""
+        m.out.undoes.append(f"{who}: {change.shown(x.path)} is overwritten{values} (set by "
+                            f"{redact_text(by)}, after {redact_text(maker['manager'])} made it)")  # fmt: skip
+    if open_:
+        m.miss(f"{who} does not say what was applied last, so whether somebody set what this overwrites is not known: "
+               f"{_paths(open_)}")  # fmt: skip
+
+
+def _paths(paths: list[change.Path]) -> str:
+    return ", ".join(map(change.shown, paths[:8])) + (f" and {len(paths) - 8} more" if len(paths) > 8 else "")
+
+
+#: Maps and lists of a person's own words. What stands in them could be a password.
+_CLOSED = {"env", "annotations", "labels", "nodeSelector", "matchLabels", "volumeAttributes", "options", "args",
+           "command", "parameters"}  # fmt: skip
+
+
+def _plainly(path: change.Path, value: Any) -> str:
+    """A value as it may be shown, or "": numbers, on and off, images, amounts and the few words of a type."""
+    if _CLOSED & {str(p) for p in path}:
+        return ""
+    if isinstance(value, bool | int):
+        return str(value).lower() if isinstance(value, bool) else str(value)[:40]
+    above = (None, None, *path)
+    open_ = (
+        (path[-1] == "image" and above[-3] in {"containers", "initContainers"})
+        or (path[-1] == "type" and above[-2] in {"strategy", "updateStrategy"})
+        or path == ("spec", "type")
+        or (above[-2] in {"limits", "requests"} and above[-3] == "resources")
+        or above[-3:-1] == ("spec", "hard")
+    )
+    return str(value)[:120] if open_ and isinstance(value, str) else ""
 
 
 def _typed(kind: str, live: Obj | None) -> Obj | None:
@@ -551,7 +655,8 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
 
 def _pending(m: _Model, kind: str, before: Obj) -> str:
     """Why its pods are not all made from the template it has now, or "" when its status or ReplicaSet says they are."""
-    status = _sub(before, "status") or {}
+    held = _sub(before, "status")
+    status = held if isinstance(held, dict) else {}
     if kind == "StatefulSet":
         now, then = status.get("currentRevision"), status.get("updateRevision")
         return "" if now and now == then else "has an update that waits, or does not say that it has none"
@@ -562,7 +667,8 @@ def _pending(m: _Model, kind: str, before: Obj) -> str:
     for r in m.items("replicasets", _ns(before)) or []:
         if impact._owned_by(r, "Deployment", before) and _replicas(r):
             made = change.plain(_sub(r, "spec", "template") or {})
-            made.get("metadata", {}).get("labels", {}).pop("pod-template-hash", None)
+            if isinstance(labels := _sub(made, "metadata", "labels"), dict):
+                labels.pop("pod-template-hash", None)
             if made != wants:
                 return "has pods of an older template"
     return ""

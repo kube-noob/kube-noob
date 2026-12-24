@@ -9,6 +9,7 @@ import pytest
 
 from kube_noob import impact, paths
 from tests import bounds
+from tests.applied import as_applied
 
 Obj = dict[str, Any]
 
@@ -58,7 +59,9 @@ SHOP = [
 
 
 def _plan(command: str, objects: list[Obj], *files: Obj, complete: bool = True) -> Obj:
-    world = impact.FileWorld(json.dumps({"apiVersion": "v1", "kind": "List", "items": objects}), complete=complete)
+    world = impact.FileWorld(
+        json.dumps({"apiVersion": "v1", "kind": "List", "items": as_applied(objects)}), complete=complete
+    )
     text = "\n---\n".join(json.dumps(f) for f in files)
     return impact.plan(command, lambda _: (world, None, "shop"), lambda _: [text])
 
