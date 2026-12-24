@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kube_noob import gojson, seccomp
+from kube_noob import seccomp
 from kube_noob.cli import main
 from tests import libseccomp
 
@@ -17,7 +18,9 @@ Obj = dict[str, Any]
 ALLOW, ERRNO, LOG = "SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO", "SCMP_ACT_LOG"
 NAMESPACES = 0x7E020000
 LIB = libseccomp.library()
-needs_library = pytest.mark.skipif(LIB is None, reason="libseccomp is not on this machine")
+needs_library = pytest.mark.skipif(
+    LIB is None and "GITHUB_ACTIONS" not in os.environ, reason="libseccomp is not on this machine"
+)
 
 
 def rule(names: str, action: str = ALLOW, *args: Obj, **more: Any) -> Obj:
@@ -40,8 +43,7 @@ def profile(*rules: Obj, default: str = ERRNO, **more: Any) -> Obj:
 
 
 def run(o: Any, runtime: str = "", accept: Any = ()) -> Obj:
-    parsed = gojson.loads(o) if isinstance(o, str) else gojson.loads(json.dumps(o))
-    return seccomp.report([("app.json", parsed)], accept, runtime)
+    return seccomp.report([("app.json", o if isinstance(o, str) else json.dumps(o))], accept, runtime)
 
 
 def found(r: Obj) -> dict[str, Obj]:
@@ -200,25 +202,121 @@ def test_a_file_the_runtime_refuses_starts_no_container(change: Obj, why: str) -
         '{"defaultAction": "SCMP_ACT_ALLOW", "defaultAction": "SCMP_ACT_ERRNO", "syscalls": []}',
         '{"DefaultAction": "SCMP_ACT_ALLOW", "defaultAction": "SCMP_ACT_ERRNO"}',
         '{"defaultAction": "SCMP_ACT_ERRNO", "syscalls": [{"names": [], "Names": ["bpf"], "action": "SCMP_ACT_LOG"}]}',
+        '{"defaultAction": "SCMP_ACT_ERRNO", "archMap": [{"subArchitectures": [], "SubArchitectures": []}]}',
     ],
 )
-def test_a_file_that_reads_differently_in_go_is_open(text: str) -> None:
+def test_a_field_written_twice_is_open(text: str) -> None:
     r = run(text)
-    assert "twice or in another spelling" in open_(r) and seccomp.exit_code(r) != 0
+    assert "more than once" in open_(r) and seccomp.exit_code(r) != 0
 
 
-def test_what_is_no_profile_is_open(tmp_path: Path) -> None:
-    for o in ([], 7, None, {"kind": "Pod"}):
-        r = run(o)
-        assert "it is no seccomp profile" in open_(r) and seccomp.exit_code(r) == 5
-    (tmp_path / "bad.json").write_text("{")
+@pytest.mark.parametrize("key", ["Syscalls", "SYSCALLS", "\u017fyscalls"])
+def test_a_field_in_another_spelling_is_read_as_go_reads_it(key: str) -> None:
+    text = json.dumps({"DEFAULTACTION": ERRNO, key: [{"Names": ["mount"], "ACTION": ALLOW}]})
+    assert "mount" in found(run(text))["lets-mounts"]["title"]
+
+
+def test_what_was_accepted_as_open_holds_for_that_file_only() -> None:
+    some = profile(rule("mount", ALLOW, arg("EQ", 1), arg("EQ", 2, index=1)), *SMALL)
+    ids = [u["acceptAs"] for p in run(some)["profiles"] for u in p["notDetermined"]]
+    assert run(some, accept=ids)["verdict"] == "ok"
+    more = profile(rule("mount setns", ALLOW, arg("EQ", 1), arg("EQ", 2, index=1)), *SMALL)
+    assert seccomp.exit_code(run(more, accept=ids)) == 5
+
+
+def test_a_file_without_a_profile_in_it() -> None:
+    for o in ([], 7, "text"):
+        assert list(found(run(json.dumps(o)))) == ["refused"]
+    for o in (None, {}, {"kind": "Pod"}):
+        assert "off" in found(run(json.dumps(o)))
+    for text in ("", "{", "{} {}", '{"x": NaN}', "\ufeff{}"):
+        assert "it is not JSON" in open_(run(text)) and seccomp.exit_code(run(text)) == 5
+
+
+def test_an_operators_object_is_not_what_a_runtime_reads() -> None:
+    o = {"apiVersion": "security-profiles-operator.x-k8s.io/v1beta1", "kind": "SeccompProfile", "spec": profile(*SMALL)}
+    r = run(o)
+    assert "off" in found(r) and "Security Profiles Operator" in notes(r)
+    assert "mount" in found(run({**o, **profile(rule("mount"), *SMALL)}))["lets-mounts"]["title"]
+
+
+# -- what a reviewer got past the first version ------------------------------------------------------------------------
+
+
+def test_a_traced_call_is_let_through() -> None:
+    """The tracer can be the caller's own parent, and then the call runs."""
+    r = run(profile(rule("mount", "SCMP_ACT_TRACE"), *SMALL))
+    assert "mount" in found(r)["lets-mounts"]["title"] and "trace its own child" in notes(r)
+    assert "default-allows" in found(run(profile(default="SCMP_ACT_TRACE")))
+
+
+def test_a_name_ends_at_a_nul() -> None:
+    for name in ("mount\0", "mount\0x", "mount\0 (never used)"):
+        o = profile({"names": [name], "action": ALLOW}, *SMALL)
+        assert "mount" in found(run(o))["lets-mounts"]["title"]
+
+
+def test_a_rule_that_is_the_default_is_left_out_as_runc_does() -> None:
+    twice = profile(rule("mount", "SCMP_ACT_KILL_THREAD"), rule("mount"), *SMALL, default="SCMP_ACT_KILL")
+    assert "mount" in found(run(twice))["lets-mounts"]["title"]
+    named = profile(rule("mount", ERRNO, errnoRet=2), rule("mount"), *SMALL, defaultErrno="ENOENT")
+    assert "mount" in found(run(named, "CRI-O"))["lets-mounts"]["title"]
+    assert "is no error" in found(run(profile(*SMALL, defaultErrno="\u00b2"), "CRI-O"))["refused"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("one", "id_"),
+    [
+        (rule("clone", ALLOW, arg("EQ", 0x10020011)), "lets-namespaces"),
+        (rule("clone", ALLOW, arg("MASKED_EQ", 0x100, 0x100)), "lets-namespaces"),
+        (rule("clone", ALLOW, arg("NE", 0, index=1)), "lets-namespaces"),
+        (rule("socket", ALLOW, arg("EQ", 2, index=1)), "lets-sockets"),
+        (rule("personality", ALLOW, arg("EQ", 0x40008)), "lets-rare"),
+        (rule("mount", ALLOW, arg("GE", 0)), "lets-mounts"),
+    ],
+)
+def test_any_arguments_that_ask_for_it_count(one: Obj, id_: str) -> None:
+    assert id_ in found(run(profile(one, CLONE3)))
+
+
+def test_the_setting_that_only_asks_is_no_setting() -> None:
+    fine = [rule("personality", ALLOW, arg("EQ", n)) for n in (0, 8, 0x20000, 0x20008, 2**32 - 1)]
+    assert run(profile(*fine, *SMALL))["verdict"] == "ok"
+
+
+def test_the_calls_of_32_bit_programs_count_where_the_file_opens_them() -> None:
+    old = rule("umount stime clock_settime64 vm86 socketcall")
+    both = ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"]
+    r = run(profile(old, *SMALL, architectures=both))
+    assert {"lets-mounts", "lets-machine", "lets-rare"} == set(found(r)) and "socketcall" in notes(r)
+    assert run(profile(old, *SMALL, architectures=both[:1]))["verdict"] == "ok"
+    mapped = profile(old, *SMALL, archMap=[{"architecture": both[0], "subArchitectures": both[1:]}])
+    assert "lets-mounts" in found(run(mapped, "CRI-O")) and run(mapped, "containerd")["verdict"] == "ok"
+
+
+def test_a_call_newer_than_the_table_counts() -> None:
+    assert "open_tree_attr" in found(run(profile(rule("open_tree_attr"), *SMALL)))["lets-mounts"]["title"]
+
+
+def test_crio_gives_fewer_capabilities() -> None:
+    r = run(profile(rule("mount", excludes={"caps": ["CAP_NET_RAW"]}), *SMALL), "CRI-O")
+    assert "mount" in found(r)["lets-mounts"]["title"]
+
+
+def test_nothing_in_a_directory_is_passed_over(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "small.json").write_text(json.dumps(profile(*SMALL)))
+    (tmp_path / "sub" / "noname").write_text(json.dumps(profile(default=ALLOW)))
+    assert main(["posture", "seccomp", "-f", str(tmp_path)]) == 1
+    assert "noname" in capsys.readouterr().out
+    (tmp_path / "sub" / "noname").unlink()
+    assert main(["posture", "seccomp", "-f", str(tmp_path)]) == 0
+    (tmp_path / "sub" / "gone").symlink_to(tmp_path / "nowhere")
     assert main(["posture", "seccomp", "-f", str(tmp_path)]) == 5
-
-
-def test_an_operators_object_is_read_by_its_spec() -> None:
-    o = {"apiVersion": "security-profiles-operator.x-k8s.io/v1beta1", "kind": "SeccompProfile"}
-    assert "lets-mounts" in found(run({**o, "spec": profile(rule("mount"), *SMALL)}))
-    assert "builds on the profile base" in open_(run({**o, "spec": {**profile(*SMALL), "baseProfileName": "base"}}))
+    (tmp_path / "sub" / "gone").unlink()
+    (tmp_path / "sub" / "raw").write_bytes(b'{"defaultAction": "\xff"}')
+    assert main(["posture", "seccomp", "-f", str(tmp_path)]) == 5
+    assert main(["posture", "seccomp", "-f", str(tmp_path / "sub" / "raw")]) == 5
 
 
 def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -242,47 +340,66 @@ def test_the_default_is_the_one_of_containerd() -> None:
     assert not held & {"mount", "unshare", "bpf", "io_uring_setup", "keyctl", "socket", "clone", "clone3"}
 
 
-def _condition(rnd: random.Random) -> Obj:
-    op = rnd.choice(sorted(libseccomp._OPS))
-    value = rnd.choice([0, 1, 3, 8, 38, 40, NAMESPACES, 2**32 - 1, 2**32, 2**40 + 3])
-    return arg(op, value, rnd.choice([0, value, 8]) if op == "MASKED_EQ" else 0, rnd.choice([0, 0, 0, 1, 2]))
+NUMBERS = [0, 1, 2, 5, 8, 17, 38, 39, 40, 0x100, 0x20000, 0x40000, 0x10000000, 0x10000011, NAMESPACES, 2**32 - 1]
+
+
+def _condition(rnd: random.Random, index: int) -> Obj:
+    op, value = rnd.choice(sorted(libseccomp._OPS)), rnd.choice(NUMBERS)
+    return arg(op, value, rnd.choice([0, value, rnd.choice(NUMBERS)]) if op == "MASKED_EQ" else 0, index)
+
+
+def _passes(answer: int) -> bool:
+    return answer & 0xFFFF0000 in (0x7FFF0000, 0x7FFC0000, 0x7FF00000)  # allow, log, and trace with a tracer
 
 
 @needs_library
-@pytest.mark.parametrize("seed", range(4))
-def test_the_answer_for_a_call_is_what_libseccomps_filter_gives(seed: int) -> None:
-    """The rules are random; what the profile module says of a call is held to the filter runc would load."""
+@pytest.mark.parametrize("seed", range(6))
+def test_what_is_said_of_a_call_is_what_libseccomps_filter_does(seed: int) -> None:
+    """Random rules for the calls whose arguments decide. Where the module says a call is refused, the filter runc would
+    load refuses it with many arguments of that kind; where it says that it goes through, there are some it lets by."""
+    assert LIB is not None
     rnd = random.Random(seed)
-    calls = ("clone", "socket", "personality", "mount")
-    numbers = [0, 1, 2, 3, 8, 9, 38, 39, 40, 41, 2**32 - 1, 2**32, 2**32 + 38, 2**40 + 3, 2**64 - 1]
-    said = 0
-    for _ in range(150):
-        default = rnd.choice([(ERRNO, None), (ERRNO, 38), (ALLOW, None), (LOG, None)])
+    said: dict[str, int] = {}
+    asked = [*seccomp._ASKED.items(), ("mount", ("mount", ({},)))]
+    for _ in range(250):
+        what, (call, cubes) = rnd.choice(asked)
+        default = rnd.choice([(ERRNO, None), (ALLOW, None)])
+        many = rnd.choice([1, 1, 2, 3])
         rules = [
             rule(
-                " ".join(rnd.sample(calls, 2)),
-                rnd.choice([ALLOW, ERRNO, "SCMP_ACT_KILL", LOG]),
-                *(_condition(rnd) for _ in range(rnd.choice([0, 1, 1, 1, 2]))),
+                call,
+                rnd.choice([ALLOW, ERRNO, "SCMP_ACT_KILL", LOG, "SCMP_ACT_TRACE"]),
+                *(_condition(rnd, 0 if many > 1 else rnd.choice([0, 0, 1])) for _ in range(rnd.choice([1, 2]))),
             )
-            for _ in range(rnd.randint(1, 4))
+            for _ in range(many)
         ]
         program = libseccomp.build(LIB, default, rules)
-        if program is None:
+        held = seccomp._read(profile(*rules, default=default[0]), "containerd", "amd64")
+        if program is None or held is None:
             continue
-        o = profile(*rules, default=default[0], **({"defaultErrnoRet": default[1]} if default[1] else {}))
-        held = seccomp._read(o, "containerd", "amd64")
-        assert held is not None
-        for name in calls:
-            for _ in range(6):
-                args = tuple(rnd.choice(numbers) for _ in range(3))
-                how, _errno = held.verdict(name, args)
-                if how == "unclear":
-                    continue
-                got = libseccomp.run(program, libseccomp.number(LIB, name), args) & 0xFFFF0000
-                truth = {0x7FFF0000: "allow", 0x7FFC0000: "log"}.get(got, "deny")
-                assert how == truth, (name, args, o)
-                said += 1
-    assert said > 1500
+        got = seccomp._lets(held, what)
+        said[got] = said.get(got, 0) + 1
+        nr = libseccomp.number(LIB, call)
+
+        def sample(cube: seccomp._Cube, high: bool) -> list[int]:
+            out = []
+            for at in range(3):
+                mask, low = cube.get(at, (0, 0))
+                near = [rnd.getrandbits(64), 0, *(n + rnd.choice([-1, 0, 1]) for n in NUMBERS)]
+                number = low | (max(0, rnd.choice(near)) & ~mask)
+                out.append(number if high or at not in cube else number & (2**32 - 1))
+            return out
+
+        plain = [_passes(libseccomp.run(program, nr, sample(rnd.choice(cubes), False))) for _ in range(25)]
+        above = [_passes(libseccomp.run(program, nr, sample(rnd.choice(cubes), True))) for _ in range(25)]
+        where = (what, got, default, rules)
+        assert not (got == "" and any(plain + above)), where
+        assert not (got == "above" and any(plain)), where
+        assert not (got == "yes" and what == "mount" and not all(above)), where
+        if got in ("yes", "some", "above") and not held.always(call):
+            tries = [args for cube in cubes for args in seccomp._tries(held.rules[call], cube)]
+            assert any(_passes(libseccomp.run(program, nr, args)) for args in tries), where
+    assert said[""] > 30 and said["yes"] > 60, said
 
 
 @needs_library

@@ -39,37 +39,58 @@ _ACTIONS = {
     "SCMP_ACT_KILL_PROCESS": "deny",
     "SCMP_ACT_TRAP": "deny",
     "SCMP_ACT_ERRNO": "deny",
-    "SCMP_ACT_TRACE": "deny",  # no runtime traces a container, and without a tracer the call fails
+    "SCMP_ACT_TRACE": "allow",  # refused only while nobody traces the caller, and a process may trace its own child
     "SCMP_ACT_ALLOW": "allow",
-    "SCMP_ACT_LOG": "log",
+    "SCMP_ACT_LOG": "allow",
     "SCMP_ACT_NOTIFY": "ask",
 }
 _OPERATORS = ("NE", "LT", "LE", "EQ", "GE", "GT", "MASKED_EQ")
 _EPERM, _ENOSYS = 1, 38
 _FULL, _HALF = 2**64 - 1, 2**32 - 1
-#: The capabilities containerd and CRI-O give a container that asks for none, as far as a profile can ask for them
+#: The capabilities containerd gives a container that asks for none, as far as a profile can ask for them
 _CAPABILITIES = {
     "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID",
     "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE",
 }  # fmt: skip
+#: CRI-O gives fewer (internal/config/capabilities/capabilities_linux.go)
+_CRIO_CAPABILITIES = _CAPABILITIES - {
+    "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETFCAP", "CAP_SYS_CHROOT", "CAP_AUDIT_WRITE",
+}  # fmt: skip
 #: The node's architecture -> how the table of `containment.syscalls` names it
 _ARCHES = {"amd64": "x64", "arm64": "arm64"}
+#: The node's architecture -> its own name in a profile, and that of the 32-bit programs it can run
+_NATIVE = {"amd64": ("SCMP_ARCH_X86_64", "SCMP_ARCH_X86"), "arm64": ("SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM")}
+_FLAGS = {f"SECCOMP_FILTER_FLAG_{f}" for f in ("TSYNC", "LOG", "SPEC_ALLOW", "WAIT_KILLABLE_RECV")}
 _X86, _ARM, _OTHER = "X86 X86_64 X32", "ARM AARCH64", "PPC PPC64 PPC64LE RISCV64 S390 S390X"
 _MIPS = "MIPS MIPS64 MIPS64N32 MIPSEL MIPSEL64 MIPSEL64N32"
 _SCMP_ARCHES = {f"SCMP_ARCH_{a}" for a in " ".join((_X86, _ARM, _MIPS, _OTHER)).split()}
 
 _USER_NAMESPACE = 0x10000000
-_SIGCHLD = 17
 _AF_ALG, _AF_VSOCK = 38, 40
-#: A bit the filter compares and the kernel does not look at, where a call takes a number of 32 bits
-_ABOVE = 2**32
-#: Calls whose arguments decide -> what is asked for, and one or more ways to ask for it
-_ASKED: dict[str, tuple[str, tuple[Args, ...]]] = {
-    "clone (user namespace)": ("clone", ((_USER_NAMESPACE | _SIGCHLD,), (_USER_NAMESPACE,))),
-    "socket (AF_ALG)": ("socket", ((_AF_ALG, 5, 0), (_AF_ALG, 0x80005, 0))),
-    "socket (AF_VSOCK)": ("socket", ((_AF_VSOCK, 1, 0), (_AF_VSOCK, 0x80001, 0))),
-    "personality (no address randomisation)": ("personality", ((0x0040000,),)),
+#: A set of arguments: which bits of an argument are fixed, and to what. What is not named can be any number.
+_Cube = dict[int, tuple[int, int]]
+_SOCKET_FLAGS = (0, 0x800, 0x80000, 0x80800)  # SOCK_NONBLOCK, SOCK_CLOEXEC
+_NO_RANDOM = 0x0040000
+
+
+def _sockets(family: int, kinds: Iterable[int], protocols: Iterable[int]) -> tuple[_Cube, ...]:
+    ways = ((k | f, p) for k in kinds for f in _SOCKET_FLAGS for p in protocols)
+    return tuple({0: (_HALF, family), 1: (_HALF, how), 2: (_HALF, p)} for how, p in ways)
+
+
+#: Calls whose arguments decide -> the call, and the arguments that ask for it. The kernel takes the lower 32 bits of
+#: every argument here: also of clone's flags (kernel/fork.c), whose upper half only clone3 can give.
+_ASKED: dict[str, tuple[str, tuple[_Cube, ...]]] = {
+    "clone (user namespace)": ("clone", ({0: (_USER_NAMESPACE, _USER_NAMESPACE)},)),
+    "socket (AF_ALG)": ("socket", _sockets(_AF_ALG, (5,), (0,))),
+    "socket (AF_VSOCK)": ("socket", _sockets(_AF_VSOCK, (1, 2, 5), (0, _AF_VSOCK))),
+    # Every number with the bit but 0xffffffff, which only asks for the present setting
+    "personality (no address randomisation)": (
+        "personality",
+        tuple({0: (_NO_RANDOM | 1 << bit, _NO_RANDOM)} for bit in range(32) if 1 << bit != _NO_RANDOM),
+    ),
 }
+_MOST_RULES = 32  # with conditions for one call; past it the answer is open
 
 
 @dataclass(frozen=True)
@@ -104,7 +125,7 @@ _GROUPS = (
         "medium",
         "change what is mounted, or join another namespace, with the capability or in its own user namespace",
         ("mount", "umount", "umount2", "move_mount", "open_tree", "fsopen", "fsconfig", "fsmount", "fspick",
-         "mount_setattr", "pivot_root", "setns"),
+         "mount_setattr", "open_tree_attr", "pivot_root", "setns"),
     ),
     _Group(
         "handles",
@@ -134,7 +155,7 @@ _GROUPS = (
         "medium",
         "do what few programs need and many kernel exploits use",
         ("userfaultfd", "personality (no address randomisation)", "lookup_dcookie", "nfsservctl", "uselib", "ustat",
-         "sysfs", "_sysctl", "create_module", "get_kernel_syms", "query_module"),
+         "sysfs", "_sysctl", "create_module", "get_kernel_syms", "query_module", "vm86", "vm86old"),
     ),
 )  # fmt: skip
 _ORDER = ("high", "medium", "low")
@@ -143,7 +164,9 @@ _LIMITS = [
     "It says what the profile lets through, and not which pod uses it, whether the file is on the node, or whether the "
     "node has another barrier, such as a setting that keeps user namespaces from everybody.",
     "It compares with containerd's default for a container without extra capabilities. CRI-O's differs in some calls.",
-    "Rules are judged for 64-bit x86 and Arm nodes, and as runc hands them to libseccomp.",
+    "Rules are judged for 64-bit x86 and Arm nodes, with their 32-bit programs where the file lists that architecture, "
+    "and as runc hands them to libseccomp.",
+    "A call outside the groups it knows as dangerous is a note, even where the runtime's default refuses it.",
 ]
 
 
@@ -165,23 +188,24 @@ class _Profile:
     default: str
     errno: int | None
     rules: dict[str, list[_Rule]] = field(default_factory=dict)
+    arches: frozenset[str] = frozenset()
 
-    def verdict(self, name: str, args: Args | None = None) -> tuple[str, int | None]:
-        """("allow" | "deny" | "log" | "ask" | "some" | "unclear", the error number of a deny). Without ``args`` "some"
-        is a call that some arguments get through."""
+    def always(self, name: str) -> _Rule | None:
+        """What decides whatever the arguments are: the first rule without conditions, or the default."""
         mine = self.rules.get(name, [])
-        if always := next((r for r in mine if not r.args), None):
-            return _ACTIONS[always.action], always.errno
-        if not mine:
-            return _ACTIONS[self.default], self.errno
-        if args is None:
-            can = {_ACTIONS[r.action] for r in mine} | {_ACTIONS[self.default]}
-            return ("some" if can & {"allow", "log", "ask"} else "deny"), None
-        fit = {(r.action, r.errno) for r in mine if all(_holds(c, args) for c in r.args)}
-        if len(fit) > 1 or not _as_written(mine):
-            return "unclear", None
-        action, errno = fit.pop() if fit else (self.default, self.errno)
-        return _ACTIONS[action], errno
+        return next((r for r in mine if not r.args), None if mine else _Rule(self.default, self.errno, ()))
+
+    def verdict(self, name: str, args: Args) -> str:
+        """ "allow", "deny", "ask" or "unclear" for a call with these arguments."""
+        if one := self.always(name):
+            return _kind(one)
+        mine = self.rules[name]
+        fit = {_kind(r) for r in mine if all(_holds(c, args) for c in r.args)} or {_ACTIONS[self.default]}
+        return fit.pop() if len(fit) == 1 and _as_written(mine) else "unclear"
+
+
+def _kind(r: _Rule) -> str:
+    return _ACTIONS[r.action]
 
 
 def _as_written(rules: list[_Rule]) -> bool:
@@ -213,6 +237,91 @@ def _holds(cond: tuple[int, int, int, str], args: Args) -> bool:
     }[op]
 
 
+def _ends(cond: tuple[int, int, int, str], cube: _Cube) -> tuple[int, int, int]:
+    """The fixed bits of the argument a condition is about, the least number that has them and the greatest."""
+    mask, low = cube.get(cond[0], (0, 0))
+    return mask, low, low | (~mask & _FULL)
+
+
+def _covers(cond: tuple[int, int, int, str], cube: _Cube) -> bool:
+    """Whether a condition holds for all of these arguments."""
+    _, value, second, op = cond
+    mask, low, high = _ends(cond, cube)
+    if op in ("EQ", "MASKED_EQ"):
+        bits, want = (_FULL, value) if op == "EQ" else (value, second & value)
+        return not bits & ~mask and low & bits == want
+    if op == "NE":
+        return value & mask != low
+    return {"LT": high < value, "LE": high <= value, "GE": low >= value, "GT": low > value}[op]
+
+
+def _fits(cond: tuple[int, int, int, str], cube: _Cube) -> bool:
+    """Whether it holds for any of them."""
+    _, value, second, op = cond
+    mask, low, high = _ends(cond, cube)
+    if op in ("EQ", "MASKED_EQ"):
+        bits, want = (_FULL, value) if op == "EQ" else (value, second & value)
+        return (low ^ want) & bits & mask == 0
+    if op == "NE":
+        return not low == high == value
+    return {"LT": low < value, "LE": low <= value, "GE": high >= value, "GT": high > value}[op]
+
+
+def _tries(rules: list[_Rule], cube: _Cube) -> Iterable[Args]:
+    """Arguments out of ``cube`` worth asking about: each rule's own, those beside its numbers, and the ends."""
+    conds = [c for r in rules for c in r.args]
+    held: dict[int, list[int]] = {}
+    for at in range(6):
+        mask, low = cube.get(at, (0, 0))
+        free = ~mask & _FULL
+        near = [n for i, v, second, op in conds if i == at for n in (v - 1, v, v + 1, second & v)]
+        numbers = [low, *(low | (n & free) for n in near if n >= 0), low | free]
+        if any(i == at for i, *_ in conds):
+            numbers += [low ^ (1 << bit) for bit in range(64) if free >> bit & 1]
+        held[at] = list(dict.fromkeys(numbers))
+    first = tuple(held[at][0] for at in range(6))
+    for r in rules:  # what fits all conditions of one rule, as far as one number per argument tells
+        chosen = list(first)
+        for c in r.args:
+            chosen[c[0]] = next((n for n in held[c[0]] if _holds(c, (0,) * c[0] + (n,))), chosen[c[0]])
+        yield tuple(chosen)
+        for at in {c[0] for c in r.args}:
+            yield from ((*chosen[:at], n, *chosen[at + 1 :]) for n in held[at])
+
+
+def _reach(p: _Profile, name: str, cube: _Cube) -> str:
+    """Whether the filter lets through the call with any arguments out of ``cube``: "yes", "ask", "unclear", or "" where
+    it was shown that it does not."""
+    if one := p.always(name):
+        return {"allow": "yes", "ask": "ask"}.get(_kind(one), "")
+    mine = p.rules[name]
+    refuses = [r for r in mine if _kind(r) == "deny"]
+    others = [r for r in mine if _kind(r) != "deny" and all(_fits(c, cube) for c in r.args)]
+    if _ACTIONS[p.default] == "deny":
+        if len(refuses) == len(mine):
+            return ""
+        if _as_written(mine) and not others:
+            return ""
+    elif _as_written(mine) and not others and any(all(_covers(c, cube) for c in r.args) for r in refuses):
+        return ""
+    if len(mine) > _MOST_RULES or not _as_written(mine):
+        return "unclear"
+    got = set()
+    for args in _tries(mine, cube):
+        got.add(p.verdict(name, args))
+        if "allow" in got:
+            return "yes"
+    return "ask" if "ask" in got else "unclear"
+
+
+def _whatever(p: _Profile, name: str) -> bool:
+    """Whether a call that some arguments get through is let through with any."""
+    mine = p.rules.get(name, [])
+    if any(_kind(r) != "allow" and all(_fits(c, {}) for c in r.args) for r in mine):
+        return False
+    return _ACTIONS[p.default] == "allow" or any(all(_covers(c, {}) for c in r.args) for r in mine)
+
+
 # -- reading a profile as a runtime does ------------------------------------------------------------------------------
 
 
@@ -238,15 +347,20 @@ def _strings(v: object, what: str) -> list[str]:
 
 
 def _action(v: object, what: str) -> str:
-    if v not in _ACTIONS:
-        raise _Refused(f"{what} {str(v)[:40]!r} is no action")
-    return str(v)
+    said = _is(v, str, what) or ""
+    if said not in _ACTIONS:
+        raise _Refused(f"{what} {said[:40]!r} is no action")
+    return str(said)
+
+
+def _same(action: str, errno: int | None) -> tuple[str, int | None]:
+    """An action as libseccomp has it: runc leaves out a rule only where this is the default's."""
+    return ("SCMP_ACT_KILL_THREAD" if action == "SCMP_ACT_KILL" else action), errno
 
 
 def _errno(action: str, given: object, what: str) -> int | None:
-    if action != "SCMP_ACT_ERRNO":
-        return None
-    return _EPERM if given is None else _number(given, what, 2**32 - 1) & 0xFFFF
+    number = _number(given, what, 2**32 - 1) if given is not None else _EPERM
+    return number & 0xFFFF if action in ("SCMP_ACT_ERRNO", "SCMP_ACT_TRACE") else None
 
 
 def _named_errno(o: Obj, number: str, name: str) -> object:
@@ -254,11 +368,11 @@ def _named_errno(o: Obj, number: str, name: str) -> object:
     said = _is(o.get(name), str, name)
     if not said:
         return o.get(number)
-    if said.isdigit():
-        return int(said)
-    if said not in ("EPERM", "ENOSYS"):
-        return _EPERM  # another error is an error too
-    return _EPERM if said == "EPERM" else _ENOSYS
+    if said.isascii() and said.isdigit():
+        return int(said[:20])
+    if said not in _held()["errnos"]:
+        raise _Refused(f"{said[:40]!r} is no error")
+    return _held()["errnos"][said]
 
 
 def _applies(rule: Obj, arch: str) -> bool:
@@ -267,12 +381,17 @@ def _applies(rule: Obj, arch: str) -> bool:
     need = _is(rule.get("includes"), dict, "includes") or {}
     if arch in _strings(out.get("arches"), "excludes.arches"):
         return False
-    if _CAPABILITIES & set(_strings(out.get("caps"), "excludes.caps")):
+    if _CRIO_CAPABILITIES & set(_strings(out.get("caps"), "excludes.caps")):
         return False
     arches = _strings(need.get("arches"), "includes.arches")
     if arches and arch not in arches:
         return False
-    return set(_strings(need.get("caps"), "includes.caps")) <= _CAPABILITIES
+    return set(_strings(need.get("caps"), "includes.caps")) <= _CRIO_CAPABILITIES
+
+
+def _c(name: str) -> str:
+    """The name as libseccomp gets it: a C string, which ends at the first NUL."""
+    return name.partition("\0")[0]
 
 
 def _conditions(rule: Obj) -> list[tuple[tuple[int, int, int, str], ...]]:
@@ -282,7 +401,7 @@ def _conditions(rule: Obj) -> list[tuple[tuple[int, int, int, str], ...]]:
         a = _is(given, dict, "args")
         if a is None:
             raise _Refused("args holds nothing")
-        op = str(a.get("op"))
+        op = _is(a.get("op"), str, "op") or ""
         if op.removeprefix("SCMP_CMP_") not in _OPERATORS or not op.startswith("SCMP_CMP_"):
             raise _Refused(f"{op[:40]!r} is no comparison")
         at = _number(a.get("index"), "index", 5)
@@ -303,13 +422,21 @@ def _read(o: Obj, runtime: str, arch: str) -> _Profile | None:
     _action(default, "defaultAction")
     if default == "SCMP_ACT_NOTIFY":
         raise _Refused("SCMP_ACT_NOTIFY cannot be the default")
-    held, mapped = _strings(o.get("architectures"), "architectures"), o.get("archMap") if docker else None
-    if held and mapped:
-        raise _Refused("it has both architectures and archMap")
+    held = _strings(o.get("architectures"), "architectures")
+    if docker and (mapped := _is(o.get("archMap"), list, "archMap")):
+        if held:
+            raise _Refused("it has both architectures and archMap")
+        maps = [_is(m, dict, "archMap") or {} for m in mapped]
+        mine = next((m for m in maps if m.get("architecture") == _NATIVE[arch][0]), {})
+        held = _strings(mine.get("subArchitectures"), "subArchitectures")
     if bad := [a for a in held if a not in _SCMP_ARCHES]:
         raise _Refused(f"{bad[0][:40]!r} is no architecture")
+    if bad := [f for f in _strings(o.get("flags"), "flags") if f not in _FLAGS]:
+        raise _Refused(f"{bad[0][:60]!r} is no flag")
+    for part in ("listenerPath", "listenerMetadata"):
+        _is(o.get(part), str, part)
     given = _named_errno(o, "defaultErrnoRet", "defaultErrno") if docker else o.get("defaultErrnoRet")
-    out = _Profile(default, _errno(default, given, "defaultErrnoRet"))
+    out = _Profile(default, _errno(default, given, "defaultErrnoRet"), arches=frozenset(held))
     for entry in entries:
         rule = _is(entry, dict, "syscalls") or {}
         if docker and not _applies(rule, arch):
@@ -330,8 +457,8 @@ def _read(o: Obj, runtime: str, arch: str) -> _Profile | None:
                 raise _Refused("a rule names an empty call")
             if name == "write" and action == "SCMP_ACT_NOTIFY":
                 raise _Refused("SCMP_ACT_NOTIFY cannot be used for write")
-            if (action, errno) != (out.default, out.errno):  # the same as the default is left out
-                out.rules.setdefault(name, []).extend(_Rule(action, errno, c) for c in conds)
+            if _same(action, errno) != _same(out.default, out.errno):  # the same as the default is left out
+                out.rules.setdefault(_c(name), []).extend(_Rule(action, errno, c) for c in conds)
     return out
 
 
@@ -339,37 +466,43 @@ def _read(o: Obj, runtime: str, arch: str) -> _Profile | None:
 
 
 @cache
-def _default() -> frozenset[str]:
-    """What the runtime's own profile gives a container that asks for nothing."""
+def _held() -> Obj:
     from importlib import resources
 
     text = resources.files("kube_noob.containment").joinpath("seccomp_default.json").read_text(encoding="utf-8")
-    held = sanitize.loads_bounded(text)
-    more = [c for cap in _CAPABILITIES for c in held["withCapability"].get(cap, ())]
-    return frozenset([*held["always"], *more])
+    held: Obj = sanitize.loads_bounded(text)
+    return held
 
 
 @cache
-def _known(arch: str) -> frozenset[str]:
+def _default() -> frozenset[str]:
+    """What the runtime's own profile gives a container that asks for nothing."""
+    more = [c for cap in _CAPABILITIES for c in _held()["withCapability"].get(cap, ())]
+    return frozenset([*_held()["always"], *more])
+
+
+@cache
+def _known(arch: str, small: bool) -> frozenset[str]:
+    """The calls of a node, with those of its 32-bit programs when ``small``."""
     from kube_noob.containment import syscalls
 
-    return syscalls.names(_ARCHES[arch])
+    held = syscalls.names(_ARCHES[arch]) | set(_held()["newer"])
+    return held | set(_held()["only32"][_NATIVE[arch][1]]) if small else held
 
 
 def _lets(p: _Profile, what: str) -> str:
     """What is let through of a call or of one of `_ASKED`: "yes", "above" (with a bit set that the kernel ignores),
     "some" (for some arguments), "ask", "unclear" or ""."""
     if what not in _ASKED:
-        got = {p.verdict(what)[0]}
-        above = False
-    else:
-        name, ways = _ASKED[what]
-        got = {p.verdict(name, w)[0] for w in ways}
-        # clone takes a number of 64 bits, and the kernel looks at all it knows of them.
-        above = name != "clone" and p.verdict(name, (ways[0][0] | _ABOVE, *ways[0][1:]))[0] in ("allow", "log")
-    if got & {"allow", "log"}:
-        return "yes"
-    return next((x for x in ("unclear", "ask", "some") if x in got), "above" if above else "")
+        got = _reach(p, what, {})
+        return "some" if got == "yes" and not p.always(what) and not _whatever(p, what) else got
+    name, cubes = _ASKED[what]
+    if p.always(name):
+        return _reach(p, name, {})
+    plain = {_reach(p, name, {at: (m | _FULL ^ _HALF, v) for at, (m, v) in cube.items()}) for cube in cubes}
+    if plain == {""}:
+        plain = {{"yes": "above"}.get(x, x) for x in (_reach(p, name, cube) for cube in cubes)}
+    return next((x for x in ("yes", "above", "unclear", "ask") if x in plain), "")
 
 
 @dataclass
@@ -380,14 +513,15 @@ class _Lets:
     off: bool = False
     default: str = ""
     calls: dict[str, str] = field(default_factory=dict)
-    clone3: tuple[str, int | None] = ("", None)
+    clone3: int | None = None  # the error it is refused with
+    small: set[str] = field(default_factory=set)  # nodes whose 32-bit calls it opens
+    traces: bool = False
 
 
 def _judge(o: Obj, runtime: str) -> _Lets:
     out = _Lets()
     grouped = [c for g in _GROUPS for c in g.calls]
     for arch in _ARCHES:
-        known = _known(arch)
         try:
             p = _read(o, runtime, arch)
         except _Refused as exc:
@@ -396,13 +530,51 @@ def _judge(o: Obj, runtime: str) -> _Lets:
         if p is None:
             out.off = True
             return out
-        out.default, out.clone3 = p.default, p.verdict("clone3")
+        small = _NATIVE[arch][1] in p.arches
+        out.small |= {arch} if small else set()
+        out.traces |= "SCMP_ACT_TRACE" in {p.default, *(r.action for held in p.rules.values() for r in held)}
+        out.default = p.default
+        if (one := p.always("clone3")) and _kind(one) == "deny" and out.clone3 is None:
+            out.clone3 = one.errno
+        known = _known(arch, small)
         others = sorted(known - _default() - {"clone", "socket", "personality"} - set(grouped))
         for c in [*grouped, *others]:
             name = _ASKED[c][0] if c in _ASKED else c
             if name in known and (got := _lets(p, c)):
                 out.calls[c] = got if out.calls.get(c) != "yes" else "yes"
+        if small and _lets(p, "socketcall") == "yes":
+            out.calls["socketcall"] = "yes"
     return out
+
+
+def _plain(o: Obj) -> tuple[Obj, list[str]]:
+    """The file with every field under its own name, as Go takes it in any spelling, and which are there twice."""
+    top = ("defaultAction", "defaultErrnoRet", "defaultErrno", "architectures", "archMap", "syscalls", "flags",
+           "listenerPath", "listenerMetadata")  # fmt: skip
+    parts = ("names", "name", "action", "args", "errnoRet", "errno", "includes", "excludes")
+    out, twice = gojson.fields(o, top)
+
+    def each(held: object, names: Sequence[str]) -> Any:
+        if isinstance(held, list):
+            return [each(x, names) for x in held]
+        if not isinstance(held, dict):
+            return held
+        got, more = gojson.fields(held, names)
+        twice.extend(more)
+        return got
+
+    for key, names in (("archMap", ("architecture", "subArchitectures")), ("syscalls", parts)):
+        if key in out:
+            out[key] = each(out[key], names)
+    for rule in _entries(out):
+        for key, inner in (
+            ("args", ("index", "value", "valueTwo", "op")),
+            ("includes", ("caps", "arches")),
+            ("excludes", ("caps", "arches")),
+        ):
+            if key in rule:
+                rule[key] = each(rule[key], inner)
+    return out, sorted(set(twice))
 
 
 def _entries(o: Obj) -> list[Obj]:
@@ -415,21 +587,8 @@ def _names(o: Obj) -> set[str]:
     for r in _entries(o):
         names = r.get("names")
         held = [*(names if isinstance(names, list) else []), r.get("name")]
-        out |= {n for n in held if isinstance(n, str) and n}
+        out |= {_c(n) for n in held if isinstance(n, str) and _c(n)}
     return out
-
-
-def _odd(o: Obj) -> list[str]:
-    fields = ("defaultAction", "defaultErrnoRet", "architectures", "archMap", "syscalls", "defaultErrno")
-    bad = gojson.odd(o, fields)
-    for r in _entries(o):
-        bad += gojson.odd(r, ("names", "name", "action", "args", "errnoRet", "errno", "includes", "excludes"))
-        for part in ("includes", "excludes"):
-            bad += gojson.odd(r.get(part), ("caps", "arches"))
-        args = r.get("args")
-        for a in args if isinstance(args, list) else []:
-            bad += gojson.odd(a, ("index", "value", "valueTwo", "op"))
-    return sorted(set(bad))
 
 
 # -- the report --------------------------------------------------------------------------------------------------------
@@ -453,28 +612,32 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
             {"id": id_, "severity": severity, "title": title, "detail": detail, "fix": fix, "acceptAs": key}
         )
 
-    if isinstance(o, dict) and o.get("kind") == "SeccompProfile":  # the Security Profiles Operator writes the file
-        o = o.get("spec")
-        if isinstance(o, dict) and o.get("baseProfileName"):
-            unsettled.append(("base", f"it builds on the profile {str(o['baseProfileName'])[:80]}, which is not read"))
-    if not isinstance(o, dict) or not ({"defaultAction", "syscalls"} & set(o) or not o):
-        unsettled.append(("shape", "it is no seccomp profile: it has neither defaultAction nor syscalls"))
+    if o is not None and not isinstance(o, dict):
+        find(
+            "refused", "low", "no runtime starts a container with it",
+            "It holds no JSON object.", "Correct the file.",
+        )  # fmt: skip
         return {"file": file}, findings, unsettled, notes
-    if odd := _odd(o):
-        why = f"it writes {_some(odd)} twice or in another spelling, and a runtime reads both"
-        unsettled.append(("spelling", why))
+    if o and "spec" in o and o.get("kind") == "SeccompProfile":
+        notes.append(
+            "it is an object of the Security Profiles Operator, and a runtime reads nothing of its spec: give the file "
+            "the operator writes on the node"
+        )
+    o, twice = _plain(o or {})
+    if twice:
+        unsettled.append(("twice", f"it writes {_some(twice)} more than once, and a runtime joins the copies"))
     seen = {r: _judge(o, r) for r in runtimes}
     for r, got in seen.items():
         if got.off:
             find(
                 "off", "high", f"on {r} it turns the filter off",
-                "It names neither a default action nor a call, and the container then runs without a filter.",
+                "It names neither a default action nor a call, and a container that names it runs without a filter.",
                 "Give it a defaultAction of SCMP_ACT_ERRNO and the calls the program needs, or use RuntimeDefault.",
             )  # fmt: skip
         if got.refused:
             find(
                 "refused", "low", f"{r} does not start a container with it",
-                f"{got.refused[:1].upper()}{got.refused[1:]}, and the pod stays in CreateContainerError.",
+                f"{got.refused[:1].upper()}{got.refused[1:]}. The container fails to start.",
                 "Correct the file.",
             )  # fmt: skip
     judged = {r: got for r, got in seen.items() if not got.off and not got.refused}
@@ -486,7 +649,7 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
             "SCMP_ACT_LOG lets the call through. It is for finding out what a program needs.",
             "Put the calls the program made in the file and set defaultAction to SCMP_ACT_ERRNO.",
         )  # fmt: skip
-    elif "SCMP_ACT_ALLOW" in defaults:
+    elif defaults & {"SCMP_ACT_ALLOW", "SCMP_ACT_TRACE"}:
         find(
             "default-allows", "medium", "it lets through every call it does not name",
             "A newer kernel adds calls, and this file lets each of them through before anybody has looked at it.",
@@ -506,9 +669,9 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
                 "rest through.",
                 *above,
             )  # fmt: skip
-    listed = {c for g in _GROUPS for c in g.calls}
+    listed = {c for g in _GROUPS for c in g.calls} | {"socketcall"}
     more = sorted({c for got in judged.values() for c, how in got.calls.items() if c not in listed and how == "yes"})
-    if more and not defaults & {"SCMP_ACT_LOG", "SCMP_ACT_ALLOW"}:
+    if more and not defaults & {"SCMP_ACT_LOG", "SCMP_ACT_ALLOW", "SCMP_ACT_TRACE"}:
         notes.append(f"it also lets through {len(more)} call(s) the runtime's default refuses: {_some(more)}")
     _more_notes(o, judged, notes)
     return {"file": file, "default": sorted(defaults)}, findings, unsettled, notes
@@ -556,7 +719,7 @@ def _wider(g: _Group, judged: dict[str, _Lets], find: Any, unsettled: list[tuple
         )  # fmt: skip
     for how, why in (
         ("some", "for some arguments"),
-        ("unclear", "two rules with conditions fit, and which one wins is not known"),
+        ("unclear", "its rules with conditions meet in a way whose result was not seen to hold"),
         ("ask", "a program on the node decides (SCMP_ACT_NOTIFY)"),
     ):
         open_ = [c for c in g.calls if c not in every and any(got.calls.get(c) == how for got in judged.values())]
@@ -565,22 +728,32 @@ def _wider(g: _Group, judged: dict[str, _Lets], find: Any, unsettled: list[tuple
 
 
 def _more_notes(o: Obj, judged: dict[str, _Lets], notes: list[str]) -> None:
-    known = _known("amd64") | _known("arm64") | _default() | {c for g in _GROUPS for c in g.calls}
-    strange = sorted(n for n in _names(o) if n not in known and n not in ("clone", "socket", "personality"))
-    if strange:
+    known = _default() | _known("amd64", True) | _known("arm64", True) | {c for g in _GROUPS for c in g.calls}
+    if strange := sorted(_names(o) - known):
         notes.append(
-            f"{_some(strange)}: no call of 64-bit x86 or Arm has this name, so a rule for it does nothing there"
+            f"{_some(strange)}: no call of x86 or Arm up to Linux 7.1 has this name. A misspelled one does nothing, "
+            "and a newer one is not judged here"
         )
-    if any(got.clone3[0] == "deny" and got.clone3[1] not in (None, _ENOSYS) for got in judged.values()):
+    if any(got.clone3 not in (None, _ENOSYS) for got in judged.values()):
         notes.append(
             "it refuses clone3 with another error than ENOSYS (38): glibc 2.34 and later then fails to start a thread "
             "instead of using clone"
         )
+    if any(got.traces for got in judged.values()):
+        notes.append(
+            "SCMP_ACT_TRACE refuses a call only while nobody traces the caller, and a process may trace its own child: "
+            "such a call counts as let through"
+        )
+    if any("socketcall" in got.calls for got in judged.values()):
+        notes.append(
+            "it opens the calls of 32-bit programs, and socketcall among them makes a socket of any family: no filter "
+            "sees which"
+        )
 
 
-def report(files: Sequence[tuple[str, Any]], accepted: Iterable[str] = (), runtime: str = "") -> Obj:
-    """``files`` is (its name, the parsed file, or an exception's text for one that is no JSON). ``runtime`` is the one
-    the nodes run, "" for both. ``accepted`` is what somebody looked into, exactly as the report prints it."""
+def report(files: Sequence[tuple[str, str | Exception]], accepted: Iterable[str] = (), runtime: str = "") -> Obj:
+    """``files`` is (its name, the text, or why it could not be read). ``runtime`` is the one the nodes run, "" for
+    both. ``accepted`` is what somebody looked into, exactly as the report prints it."""
     from kube_noob.sanitize import visible
 
     runtimes = (runtime,) if runtime else RUNTIMES
@@ -590,12 +763,20 @@ def report(files: Sequence[tuple[str, Any]], accepted: Iterable[str] = (), runti
     found: list[Obj]
     notes: list[str]
     asked = {str(a) for a in accepted}
-    for name, o in files:
+    for name, given in files:
+        o: Any = given
+        try:
+            o = given if isinstance(given, Exception) else gojson.loads(given)
+        except (ValueError, RecursionError) as exc:
+            o = ValueError(f"it is not JSON: {exc}")
         if isinstance(o, Exception):
-            facts, found, unsettled, notes = {"file": name}, [], [("json", f"it is not JSON: {o}"[:200])], []
+            facts, found, unsettled, notes = {"file": name}, [], [("unread", str(o)[:200])], []
         else:
             facts, found, unsettled, notes = _one(name, o, runtimes)
-        opened = [{"what": why, "acceptAs": f"{PurePath(name).name}:{key}"} for key, why in unsettled]
+        # What is open is accepted for this very file: nothing says which part of it was looked into.
+        whole = given if isinstance(given, str) else str(given)
+        digest = hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        opened = [{"what": why, "acceptAs": f"{PurePath(name).name}:{key}@{digest}"} for key, why in unsettled]
         keys |= {visible(x["acceptAs"]) for x in (*found, *opened)}
         rows.append((facts, found, opened, notes))
     counted, left = 0, 0

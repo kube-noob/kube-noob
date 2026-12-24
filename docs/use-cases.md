@@ -1964,18 +1964,23 @@ HIGH on containerd it lets through 40 call(s) that it is written to refuse: unsh
 - It compares with what the runtime's own default gives a container without extra capabilities, and groups what is more:
   user namespaces and io_uring are high, the rest is medium.
 - **A comparison can be stepped around.** The filter compares 64 bits of an argument, and for `socket` the kernel takes
-  the lower 32. A profile that refuses a family with "not equal", "greater" or "less" lets the same number through with
-  a higher bit set. Docker 28's profile and containerd's default up to 2.4.1 refuse AF_VSOCK that way. Name the families
-  the program needs instead.
-- A name that is no system call is a note: `unsahre` refuses nothing.
-- `--accept` keeps one that is meant to be so, until the calls behind it change.
+  the lower 32. A profile that allows every family "not equal to" or "greater than" 40 lets AF_VSOCK, which is 40,
+  through with a higher bit set. Docker 28's profile and containerd's default up to 2.4.1 do that. Name the families the
+  program needs instead.
+- `SCMP_ACT_TRACE` counts as letting the call through: a process may trace its own child, and then the call runs.
+- 32-bit programs have calls of their own, such as `umount`. They count where the file lists that architecture.
+- A dangerous call is one of the groups it knows. Another call that the default refuses is a note, and so is a name that
+  is no system call: `unsahre` refuses nothing.
+- In a directory every file is read, whatever its name, because a pod can name any of them.
+- `--accept` keeps a finding that is meant to be so, until the calls behind it change. What is not determined is accepted
+  for that very file, and any change to the file asks again.
 
-It exits 0 when it finds nothing, 1 for a finding and 5 when the file does not settle it: a field written twice, a rule
-that hands the decision to a program on the node, or conditions that meet in a way whose result was not seen to hold.
+It exits 0 when it finds nothing, 1 for a finding and 5 when the file does not settle it: no JSON, a field written
+twice, a rule that hands the decision to a program on the node, or conditions that meet in a way whose result was not seen to hold.
 It does not say which pod uses a profile, or whether the file is on the node.
 
-CI puts Docker's profile and five others on a real node, asks the kernel for every one of these calls from a pod, and
-compares the answers.
+CI puts Docker's profile and others on a real containerd node, asks the kernel for these calls from a pod, and compares
+the answers. How CRI-O reads a file is taken from its code and was not run on a node.
 
 ### Which policy exemptions let through more than anybody meant?
 

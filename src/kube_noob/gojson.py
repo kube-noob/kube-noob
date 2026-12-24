@@ -27,9 +27,15 @@ def _object(pairs: list[tuple[str, Any]]) -> Object:
     return out
 
 
+def _no_number(word: str) -> Any:
+    raise ValueError(f"{word} is no JSON number")
+
+
 def loads(data: str | bytes) -> Any:
-    """``json.loads`` with the depth bounded, and with objects `odd` can judge."""
-    return sanitize.loads_bounded(data, sanitize.MAX_JSON_DEPTH_FILE, object_pairs_hook=_object)
+    """``json.loads`` with the depth bounded, without the NaN and Infinity that only Python takes, and with objects
+    `odd` can judge."""
+    limit = sanitize.MAX_JSON_DEPTH_FILE
+    return sanitize.loads_bounded(data, limit, object_pairs_hook=_object, parse_constant=_no_number)
 
 
 def odd(o: object, fields: Iterable[str]) -> list[str]:
@@ -38,3 +44,17 @@ def odd(o: object, fields: Iterable[str]) -> list[str]:
         return []
     known = {f.casefold(): f for f in fields}
     return sorted({f for k in o if (f := known.get(k.casefold())) and (k != f or k in o.twice)})
+
+
+def fields(o: dict[str, Any], names: Iterable[str]) -> tuple[dict[str, Any], list[str]]:
+    """The object with each field under its own name, in whatever spelling it was written, and which of them it holds
+    more than once. Go joins the copies of those, so what they come to is not settled."""
+    known = {f.casefold(): f for f in names}
+    out: dict[str, Any] = {}
+    twice = set()
+    for k, v in o.items():
+        if name := known.get(k.casefold()):
+            if name in out or (isinstance(o, Object) and k in o.twice):
+                twice.add(name)
+            out[name] = v
+    return out, sorted(twice)

@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from kube_noob import gojson, seccomp
+from kube_noob import seccomp
 from kube_noob.containment import syscalls
 
 Obj = dict[str, Any]
@@ -31,7 +31,12 @@ REFUSED = 123  # ENOMEDIUM: there is no medium in any drive
 ALLOW, ERRNO = "SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO"
 NAMESPACES = 0x7E020000
 
-#: Asks for each "label nr arg arg arg" of its input in a process of its own, and prints the error or 0.
+OLD = 1_000_000  # added to the number of a call that is made as a 32-bit program makes it
+#: Calls only a 32-bit program has: their numbers there
+ONLY32 = {"umount": 22, "stime": 25, "clock_settime64": 404, "vm86": 166, "vm86old": 113}
+
+#: Asks for each "label nr arg arg arg" of its input in a process of its own, and prints the error or 0, or -1 for one
+#: that did not live to tell.
 ASKS = r"""
 #include <errno.h>
 #include <signal.h>
@@ -52,8 +57,13 @@ int main(int argc, char **argv) {
     if (!child) {
       close(p[0]);
       alarm(5);
-      long r = syscall(atol(argv[i + 1]), strtoul(argv[i + 2], 0, 0), strtoul(argv[i + 3], 0, 0),
-                       strtoul(argv[i + 4], 0, 0), 0, 0, 0);
+      long nr = atol(argv[i + 1]), r;
+      unsigned long a = strtoul(argv[i + 2], 0, 0), b = strtoul(argv[i + 3], 0, 0), c = strtoul(argv[i + 4], 0, 0);
+      if (nr >= 1000000) {
+        __asm__ volatile("int $0x80" : "=a"(r) : "0"(nr - 1000000), "b"(a), "c"(b), "d"(c), "S"(0), "D"(0)
+                         : "memory", "r8", "r9", "r10", "r11");
+        if ((int)r < 0 && (int)r > -4096) { errno = -(int)r; r = -1; } else r = 0;
+      } else r = syscall(nr, a, b, c, 0, 0, 0);
       e = r < 0 ? errno : 0;
       if (write(p[1], &e, sizeof e) < 0) _exit(1);
       _exit(0);
@@ -98,6 +108,17 @@ def profiles() -> dict[str, Obj]:
                    *(rule("socket", ALLOW, (op, v, 0)) for op, v in (("LT", 38), ("EQ", 39), ("GT", 40)))]},
         "families": {"defaultAction": ERRNO, "syscalls": [rule(every), clone,
                      *(rule("socket", ALLOW, ("EQ", v, 0)) for v in (1, 2, 10, 16))]},
+        # What a recorder writes: the numbers one program used. The first is its fork.
+        "recorded": {"defaultAction": ERRNO, "syscalls": [rule(every),
+                     *(rule("clone", ALLOW, ("EQ", v, 0)) for v in (0x01200011, 0x10020011)),
+                     {**rule("socket", ALLOW, ("EQ", 2, 0)), "args": [{"index": 1, "op": "SCMP_CMP_EQ", "value": 2}]}]},
+        # A 32-bit program's calls: the same names with the architecture listed and without it
+        "old": {"defaultAction": ERRNO, "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"],
+                "syscalls": [rule(f"{every} umount stime clock_settime64"), clone]},
+        "closed": {"defaultAction": ERRNO, "syscalls": [rule(f"{every} umount stime clock_settime64"), clone]},
+        # A NUL ends a name, and a rule that is the default in other words is left out
+        "names": {"defaultAction": "SCMP_ACT_KILL", "syscalls": [rule(every), clone,
+                  rule("mount umount2", "SCMP_ACT_KILL_THREAD"), rule("mount umount2 setns\0x")]},
         "empty": {},
         "wrong": {"defaultAction": "SCMP_ACT_DENY", "syscalls": []},
     }  # fmt: skip
@@ -108,20 +129,29 @@ def profiles() -> dict[str, Obj]:
     return out
 
 
+#: More ways to ask for what the module asks for: the first two arguments
+WAYS = {
+    "clone (user namespace)": [(0x10000011, 0), (0x10000000, 0), (0x10020011, 0)],
+    "socket (AF_ALG)": [(38, 5), (38, 0x80005)],
+    "socket (AF_VSOCK)": [(40, 1), (40, 0x80001), (40, 2)],
+    "personality (no address randomisation)": [(0x40000, 0), (0x40008, 0)],
+}
+
+
 def questions() -> dict[str, tuple[str, int, tuple[int, ...]]]:
     """label -> (what the module calls it, the number, the arguments). "+" marks a bit the kernel does not look at."""
     numbers = {name: nr for nr, name in syscalls.table()["x64"].items()}
-    out = {}
+    out: dict[str, tuple[str, int, tuple[int, ...]]] = {}
     for c in [c for g in seccomp._GROUPS for c in g.calls]:
-        if c not in seccomp._ASKED:
-            if c in numbers:  # numbers no call takes: it is asked for and does nothing
-                out[c] = (c, numbers[c], (2**64 - 1,) * 3)
-            continue
-        name, ways = seccomp._ASKED[c]
-        for i, way in enumerate(ways):
-            out[f"{name}.{way[0]:x}.{i}"] = (c, numbers[name], way)
-            if name == "socket":
-                out[f"{name}.{way[0]:x}.{i}+"] = (c, numbers[name], (way[0] | 2**32, *way[1:]))
+        if c in ONLY32:
+            out[f"{c}@32"] = (c, ONLY32[c] + OLD, (2**32 - 1,) * 3)
+        elif c in numbers:  # numbers no call takes: it is asked for and does nothing
+            out[c] = (c, numbers[c], (2**64 - 1,) * 3)
+        for first, second in WAYS.get(c, []):
+            name = seccomp._ASKED[c][0]
+            out[f"{name}.{first:x}.{second:x}"] = (c, numbers[name], (first, second))
+            if name != "clone":  # clone would be the same with it
+                out[f"{name}.{first:x}.{second:x}+"] = (c, numbers[name], (first | 2**32, second))
     return out
 
 
@@ -135,15 +165,24 @@ def answers(printed: str) -> dict[str, int]:
 
 def held(name: str, profile: Obj, got: dict[str, int]) -> list[str]:
     """Where the command and the kernel differ on one profile."""
-    lets = seccomp._judge(gojson.loads(json.dumps(profile)), seccomp.CONTAINERD)
+    lets = seccomp._judge(profile, seccomp.CONTAINERD)
     if lets.off:
         return [] if got["mode"] == 0 else [f"{name}: said to be no filter, and the mode is {got['mode']}"]
     out = [] if got["mode"] == 2 else [f"{name}: the pod runs without a filter"]
-    for label, (call, _, _) in questions().items():
-        said, refused = lets.calls.get(call, ""), got[label] == REFUSED
-        through = said == "yes" or (said == "above" and label.endswith("+"))
-        if said in ("some", "unclear", "ask") or through == refused:
-            out.append(f"{name}: {label} is said to be {said or 'refused'}, and the answer was {got[label]}")
+    read = seccomp._read(profile, seccomp.CONTAINERD, "amd64")
+    if read is None:
+        return [*out, f"{name}: read as no filter"]
+    through: dict[str, set[bool]] = {}
+    for label, (call, _, args) in questions().items():
+        passed = got[label] not in (REFUSED, -1)
+        through.setdefault(call + "+" * label.endswith("+"), set()).add(passed)
+        if not label.endswith("@32") and (read.verdict(label.partition(".")[0], args) == "allow") != passed:
+            out.append(f"{name}: {label} got {got[label]}, and the module reads the rules otherwise")
+    for call in {c.rstrip("+") for c in through}:
+        said, plain, above = lets.calls.get(call, ""), through[call], through.get(call + "+", {False})
+        right = {"yes": True in plain, "above": plain == {False} and True in above}.get(said, plain | above == {False})
+        if not right:
+            out.append(f"{name}: {call} is said to be {said or 'refused'}: {sorted(plain)}, with a bit above {above}")
     return out
 
 
@@ -163,6 +202,8 @@ def pod(name: str) -> str:
         why = str(state.get("waiting", {}).get("reason"))
         if why in ("CreateContainerError", "RunContainerError"):
             return why
+        if state.get("terminated", {}).get("reason") == "StartError":
+            return "StartError"
         if "terminated" in state:
             return run("kubectl", "-n", SPACE, "logs", name)
         time.sleep(1)

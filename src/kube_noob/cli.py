@@ -3672,7 +3672,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "finding, 2 a usage error, 5 not determined. Example: kube-noob posture seccomp -f profiles/app.json",
     )
     psc.add_argument(
-        "-f", "--file", action="append", required=True, help="a profile, a directory of *.json files, or '-'; repeat"
+        "-f", "--file", action="append", required=True, help="a profile, a directory of profiles, or '-'; repeat"
     )
     psc.add_argument(
         "--runtime", choices=["containerd", "cri-o"], default=None, help="what the nodes run (default: judged for both)"
@@ -7768,20 +7768,32 @@ def _lines(path: str) -> Iterable[str]:
 
 def _posture_seccomp(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture seccomp` (G643)."""
-    from kube_noob import gojson, seccomp
+    from kube_noob import seccomp
 
-    files: list[tuple[str, Any]] = []
+    files: list[tuple[str, str | Exception]] = []
     for given in a.file:
         path = Path(given)
-        inside = sorted(p for p in path.rglob("*.json") if p.is_file()) if given != "-" and path.is_dir() else [path]
-        if not inside:
-            raise ConfigError(f"{given} holds no *.json file")
+        inside = [path]
+        if given != "-" and path.is_dir():
+            inside = [p for p in sorted(path.rglob("*")) if p.is_symlink() or not p.is_dir()]
+            if not inside:
+                raise ConfigError(f"{given} holds no file")
         for p in inside:
             name = "stdin" if given == "-" else str(p)
+            if p is not path:  # a pod can name any file there, whatever it is called
+                if p.is_dir():
+                    if not p.resolve().is_relative_to(path.resolve()):
+                        files.append((name, ValueError("it is a link to a directory elsewhere, which is not followed")))
+                    continue
+                if not p.is_file():
+                    files.append((name, ValueError("it is no file that can be read")))
+                    continue
             try:
-                files.append((name, gojson.loads(_read(given if given == "-" else str(p)))))
-            except (ValueError, RecursionError) as exc:
-                files.append((name, exc))
+                files.append((name, _read(given if given == "-" else str(p))))
+            except (OSError, UnicodeDecodeError) as exc:
+                if p is path and isinstance(exc, OSError):
+                    raise
+                files.append((name, ValueError(f"it cannot be read: {type(exc).__name__}")))
     runtime = {"containerd": seccomp.CONTAINERD, "cri-o": seccomp.CRIO}.get(a.runtime or "", "")
     report = seccomp.report(files, a.accept, runtime)
     if a.format == "text":

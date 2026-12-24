@@ -6,6 +6,8 @@ on:
   push:
     paths:
       - "src/kube_noob/seccomp.py"
+      - "src/kube_noob/gojson.py"
+      - "src/kube_noob/containment/seccomp_*.json"
       - "scripts/seccomp_kind_test.py"
       - ".github/workflows/seccomp.yml"
   schedule:
