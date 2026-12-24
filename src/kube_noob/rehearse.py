@@ -74,7 +74,7 @@ def twin(node: Obj) -> Obj:
         taints = new["spec"].get("taints")
         if isinstance(taints, list):
             new["spec"]["taints"] = [
-                t for t in taints if not str(_sub(t, "key") or "").startswith("node.kubernetes.io/")
+                t for t in taints if str(_sub(t, "key") or "").split("/")[0] != "node.kubernetes.io"
             ]
     return new
 

@@ -660,7 +660,20 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     label = {"pod-security.kubernetes.io/enforce": "restricted"}
     items.append({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": HOSTILE, "labels": label}})
     lone.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+    pool = tmp_path / "pool.json"
+    mine = {"name": HOSTILE, "namespace": "a", "labels": {"app": HOSTILE}}
+    held = {"nodeName": HOSTILE, "containers": [{"name": "c", "image": "x"}]}
+    budget = {"selector": {"matchLabels": {"app": HOSTILE}}, "minAvailable": 1}
+    counts = {"disruptionsAllowed": 0, "expectedPods": 1, "currentHealthy": 1, "desiredHealthy": 1}
+    ready = {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+    things = [
+        {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "spec": {}, "status": {}},
+        {"apiVersion": "v1", "kind": "Pod", "metadata": mine, "spec": held, "status": ready},
+        {"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": mine, "spec": budget, "status": counts},
+    ]
+    pool.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": things}))
     return {
+        "RN": str(pool),
         "ON": str(lone),
         "M": str(manifest),
         "A": str(anchored),
@@ -741,6 +754,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
+    # A node, a pod and a budget that lets it not go, all with the hostile name.
+    "rehearse": [["-f", "RN", "--complete"], ["--format", "yaml", "-f", "RN"], ["--format", "json", "-f", "RN"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
