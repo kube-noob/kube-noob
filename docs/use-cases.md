@@ -2358,10 +2358,10 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
-no other node takes, the new pods a quota refuses, and the connections a NetworkPolicy cuts. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+no other node takes, the new pods a quota or Pod Security refuses, and the connections a NetworkPolicy cuts. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
-It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall` and
-`create quota`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
+It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`,
+`create quota` and `label namespace`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
 
 ```bash
 kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,quota,limits -n shop -o yaml > shop.yaml
@@ -2419,7 +2419,7 @@ kube-noob --cluster-enabled plan 'kubectl -n shop rollout restart deploy/web'
 ```
 
 ```text
-refused by a quota:
+new pods that are refused:
   - the restart of Deployment shop/web stops with 3 old and 0 new pods, and the old pods keep running: ResourceQuota
     compute: 3 of 3 pods used now
 ```
@@ -2510,6 +2510,30 @@ What to know:
 - Up to 40,000 pairs are asked about; more is not determined.
 - From exported files it needs every namespace: `kubectl get pods,rs,svc,netpol,ns,cronjobs -A -o yaml`, and
   `--complete`.
+
+#### Does Pod Security let the new pods in?
+
+A namespace label with a stricter level leaves running pods alone, so nothing happens until one is lost and does not come
+back. `kubectl` prints a warning and reports success. The same goes for a Deployment whose template the namespace does
+not take: the rollout stops half way.
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl label ns shop pod-security.kubernetes.io/enforce=restricted'
+```
+
+```text
+cannot be made again once lost:
+  - Deployment shop/web: a pod that is lost is not made again: Pod Security restricted:latest does not allow it: runAsNonRoot != true (container "web")
+```
+
+It is asked for `label namespace`, for namespaces and workloads in the files of an `apply`, and for every command that
+needs new pods: a restart, a scale-up, a deleted pod, a drain. The rules are Kubernetes' own, from v1.0 to v1.37, and
+agree with all 4,241 pods its own tests hold.
+
+- `latest` is the version of the API server, which is not read. Where the answer goes by it, it is not determined.
+- A webhook may change a pod on its way in. The pod that runs shows what it did; with a new template the answer is not
+  determined where the two disagree.
+- An exemption or another default in the API server's own configuration is not seen. `audit` and `warn` refuse nothing.
 
 #### Can a pull request be stopped before it breaks what runs?
 

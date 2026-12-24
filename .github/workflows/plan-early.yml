@@ -1,7 +1,7 @@
 name: plan-early
 
 # What `kube-noob plan` says of quotas, edited objects and network policies, held to a real cluster on every push that
-# changes it (G625, G626, G628, G630). `ci` runs the same scripts on every supported version, and only after its tests: this
+# changes it (G625, G626, G628, G630, G631). `ci` runs the same scripts on every supported version, and only after its tests: this
 # answers in a few minutes instead of an hour.
 on:
   push:
@@ -16,6 +16,8 @@ on:
       - "scripts/paths_kind_test.py"
       - "src/kube_noob/ordered.py"
       - "scripts/ordered_kind_test.py"
+      - "src/kube_noob/podsecurity.py"
+      - "scripts/pod_security_kind_test.py"
       - ".github/workflows/plan-early.yml"
   workflow_dispatch:
 
@@ -52,7 +54,9 @@ jobs:
           node_image: ${{ matrix.node }}
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
+      - run: python scripts/pod_security_kind_test.py --out plan-pod-security.json
       - run: python scripts/ordered_kind_test.py --out plan-ordered.json
+        if: always()
       - run: python scripts/paths_kind_test.py --out plan-paths.json
         if: always()
       - run: python scripts/quota_kind_test.py --out plan-quotas.json

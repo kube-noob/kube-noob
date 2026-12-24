@@ -520,6 +520,17 @@ class Quotas:
 # -- what a controller does when it is refused ----------------------------------------------------------------------
 
 
+class Refusing(Quotas):
+    """In place of a quota: something else refuses every new pod of a workload (kube_noob.podsecurity, G631)."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__([])
+        self.why = why
+
+    def fit(self, pods: list[Obj], freed: Freed, wanted: int) -> Fit:
+        return Fit(0, self.why)
+
+
 @dataclass
 class Ask:
     """New pods a command needs of one workload. ``how``: `more` (a scale-up), `swap` (they replace `leaves`, which

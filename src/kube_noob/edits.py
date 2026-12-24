@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from kube_noob import change, impact
+from kube_noob import change, impact, podsecurity
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.impact import _count, _name, _ns, _strings, _sub
 
@@ -81,6 +81,8 @@ def apply(m: _Model, documents: list[Obj]) -> None:
             continue
         pairs.append((who, kind, version, ns, o))
     _spaces(m, {ns for *_, ns, _ in pairs if ns} - {n for k, _, n in seen if k == "Namespace"})
+    there = m.items("namespaces")
+    made = {n for k, _, n in seen if k == "Namespace"} - {_name(n) for n in there} if there is not None else set()
     judged: list[tuple[str, str, Obj | None, Obj]] = []
     for who, kind, version, ns, wanted in pairs:
         if (version, kind) in _QUIET:
@@ -94,8 +96,10 @@ def apply(m: _Model, documents: list[Obj]) -> None:
             _config(m, who, wanted, ns)
         else:
             plural = _plural(kind)
-            found = m.need(plural, ns, f"whether {who} is there already is not known")
-            if m.items(plural, ns) is None:
+            if ns not in made:  # nothing is in a namespace that these files make
+                m.need(plural, ns, f"whether {who} is there already is not known")
+            found = [] if ns in made else m.items(plural, ns)
+            if found is None:
                 continue
             live = next((x for x in found if _name(x) == _name(wanted)), None)
             o = {**wanted, "metadata": {**wanted["metadata"], "namespace": ns}}
@@ -105,6 +109,7 @@ def apply(m: _Model, documents: list[Obj]) -> None:
             after = o if live is None else _merged(who, functools.partial(change.applied, live, o))
             judged.append((who, kind, live, after))
     _judge(m, judged, by_list=False)
+    _next_pods(m)
     m.out.notes.append(
         "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
     )
@@ -125,11 +130,96 @@ def _relabel(m: _Model, who: str, wanted: Obj) -> None:
     """The labels of a namespace decide at once which policies hold its pods and whom they let in."""
     live = next((n for n in m.items("namespaces") or [] if _name(n) == _name(wanted)), None)
     if live is None:
+        m.levels[_name(wanted)], wrong = podsecurity.policy(_labels_of(wanted))
+        if wrong:
+            m.out.blocks.append(f"the API server refuses the labels of {who}: {wrong[0]}")
         return
     after = _merged(who, functools.partial(change.applied, live, wanted))
-    if _labels_of(after) != _labels_of(live):
+    _new_labels(m, who, live, _labels_of(after))
+
+
+def label(m: _Model) -> None:
+    """`kubectl label namespace`. The labels of anything else can decide too much to say what they do."""
+    given = [w for w in m.args.flags.get("--labels", "").split("\n") if w]
+    if not given:
+        raise impact._NotRead("it sets no label")
+    for plural, kind, name in impact._targets(m.args):
+        if kind != "Namespace":
+            raise impact._NotRead(f"labelling a {kind} is not modelled")
+        for live in m.find(plural, kind, name):
+            who, now = f"namespace {_name(live)}", _labels_of(live)
+            after = dict(now)
+            for word in given:
+                key, eq, value = word.partition("=")
+                if not eq:
+                    after.pop(word.removesuffix("-"), None)
+                    continue
+                if now.get(key, value) != value and not impact._on(m.args, "--overwrite"):
+                    m.out.blocks.append(f"{who} has a label {key[:80]} with another value, and without --overwrite "
+                                        "kubectl refuses to change it")  # fmt: skip
+                    return
+                after[key] = value
+            _new_labels(m, who, live, after)
+    _next_pods(m)
+
+
+def _new_labels(m: _Model, who: str, live: Obj, after: dict[str, str]) -> None:
+    now, ns = _labels_of(live), _name(live)
+    changed = {k for k in {*now, *after} if now.get(k) != after.get(k)}
+    if not changed:
+        m.out.notes.append(f"{who} has these labels already")
+        return
+    if [k for k in changed if not k.startswith(podsecurity.PREFIX)]:
         m.miss(f"{who} gets other labels, which decide which policies hold its pods and which connections they allow: "
                "that is not judged")  # fmt: skip
+    (old, was_wrong), (new, wrong) = podsecurity.policy(now), podsecurity.policy(after)
+    if wrong and wrong != was_wrong:
+        m.out.blocks.append(f"the API server refuses the labels of {who}: {wrong[0]}")
+        return
+    if new == old:
+        if any(k.startswith(podsecurity.PREFIX) for k in changed):
+            m.out.notes.append(f"{who} enforces {new} as before; what it audits and warns of refuses no pod")
+        return
+    m.levels[ns] = new
+    if podsecurity.ENFORCE not in after:
+        m.out.notes.append(f"{who} names no level any more, and the default in the API server's configuration, "
+                           "privileged unless somebody set another, is not read")  # fmt: skip
+    m.out.notes.append("pods that run are left alone, and an exemption in the API server's configuration is not seen")
+    if new.level == "privileged":
+        m.out.opens.append(f"{who} enforces no Pod Security level any more: it lets privileged pods in")
+        return
+    m.stricter.append((ns, old, new))
+
+
+def _next_pods(m: _Model) -> None:
+    """What a namespace with another level does to the pods its workloads make later. Those that the same command
+    changes are asked about as they will be, with the pods they make now."""
+    filed = {(o.get("kind"), str(impact._meta(o).get("namespace") or m.ns), _name(o)) for o in m.documents}
+    for ns, old, new in m.stricter:
+        for kind, owner, template, pods in m._makers(ns):
+            if (kind, ns, _name(owner)) not in m.changed:
+                _next_pod(m, ns, (old, new), kind, owner, template, pods, (kind, ns, _name(owner)) in filed)
+
+
+def _next_pod(
+    m: _Model, ns: str, levels: tuple[podsecurity.Policy, podsecurity.Policy], kind: str, owner: Obj, template: Any,
+    pods: list[Obj], filed: bool,
+) -> None:  # fmt: skip
+    old, new = levels
+    whose, pod = f"{kind} {ns}/{_name(owner)}", pods[0] if pods else None
+    if kind == "CronJob" and filed:
+        m.miss(f"{whose} is in the same files, and whether Pod Security {new} lets its next run in is not judged")
+        return
+    state, why = podsecurity.next_pod(new, template, pod)
+    if state == "fine":
+        return
+    says = "its next run is refused" if kind == "CronJob" else "a pod that is lost is not made again"
+    if state == "unknown":
+        m.miss(f"whether Pod Security {new} lets the next pod of {whose} in is not known: {why}")
+    elif podsecurity.next_pod(old, template, pod)[0] == "refused":
+        m.out.notes.append(f"{whose}: {says}, before this change as well")
+    else:
+        m.out.later.append(f"{whose}: {says}: Pod Security {new} does not allow it: {why}")
 
 
 def _labels_of(o: Obj) -> dict[str, str]:

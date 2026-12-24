@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from kube_noob import quota
+from kube_noob import podsecurity, quota
 from kube_noob.debug import shell
 from kube_noob.debug.steps import kube_root
 from kube_noob.errors import KubeNoobError
@@ -394,6 +394,7 @@ _FLAGS: dict[str, dict[str, bool]] = {
     "apply": {"--filename": True, "--validate": False, "--overwrite": False, "--record": False},
     "set_image": {"--record": False},
     "create": {"--hard": True, "--scopes": True, "--save-config": False},
+    "label": {"--overwrite": False, "--selector": True, "--all": False, "--labels": True},
     "uninstall": {"--keep-history": False, "--description": True, "--debug": False, "--no-hooks": False},
 }  # fmt: skip
 _FALSE = {"false", "f", "0"}
@@ -502,9 +503,14 @@ def read_command(text: str) -> _Command:
     if sub not in _FLAGS or sub == "uninstall":
         raise _NotRead(
             f"`{sub[:30]}` is not modelled (apply, patch, scale, set image, delete, rollout restart, drain, create "
-            "quota and helm uninstall are)"
+            "quota, label namespace and helm uninstall are)"
         )
     args = _parse(sub, rest)
+    if sub == "label":
+        # What a label is set to stands among the names.
+        words_ = [w for w in args.positional if "=" in w or w.endswith("-")]
+        args.positional = [w for w in args.positional if w not in words_]
+        args.flags["--labels"] = "\n".join(words_)
     if here is not None and args.files != ["-"]:
         raise _NotRead("it takes input this does not see")
     return _Command(args, args.flags.get("--context"), args.flags.get("--namespace"), here)
@@ -609,6 +615,10 @@ class _Model:
         self.replaced_by: dict[tuple[str, str, str], Obj] = {}  # quotas and autoscalers as they will be
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
         # Connections a NetworkPolicy closes or opens (kube_noob.paths, G628): from, to, and the sign of use if any.
+        self.levels: dict[str, podsecurity.Policy] = {}  # namespaces that get another Pod Security level (G631)
+        self.stricter: list[
+            tuple[str, podsecurity.Policy, podsecurity.Policy]
+        ] = []  # each with the old and the new one
         self.closed: list[Obj] = []
         self.wanted: dict[Key, int] = {}  # StatefulSets that get another number of replicas (kube_noob.ordered, G630)
         self.waiting: set[Key] = set()  # and those whose controller waits for a pod instead
@@ -1321,11 +1331,51 @@ class _Model:
     def _quota(self) -> None:
         returning, self.returning = self.returning, []
         self._ask_back(returning)
-        asks, self.asks = self.asks, []
+        asks, self.asks = self._secured(self.asks), []
         for ns in sorted({_ns(a.workload) for a in asks}):
             found = self.need("resourcequotas", ns, "whether a quota refuses the new pods is not known")
             if found:
                 self._quota_in(ns, found, [a for a in asks if _ns(a.workload) == ns])
+
+    def _enforced(self, ns: str) -> podsecurity.Policy | None:
+        """The Pod Security level of a namespace as it will be, or None when its labels were not read."""
+        if ns in self.levels:
+            return self.levels[ns]
+        space = next((n for n in self.items("namespaces") or [] if _name(n) == ns), None)
+        return None if space is None else podsecurity.policy(_strings(_meta(space).get("labels")))[0]
+
+    def _secured(self, asks: list[quota.Ask]) -> list[quota.Ask]:
+        """The asks Pod Security lets through. What it does to the others is what a full quota does."""
+        out = []
+        for a in asks:
+            p = self._enforced(_ns(a.workload))
+            if p is None:
+                self.out.notes.append(f"the labels of namespace {_ns(a.workload)} were not read, so whether Pod "
+                                      "Security lets new pods in is not known")  # fmt: skip
+            if p is None or p.level == "privileged":
+                out.append(a)
+                continue
+            state, why = podsecurity.next_pod(p, a.template, a.pods[0] if a.pods else None, a.before)
+            if (
+                state == "refused"
+                and not a.pods
+                and self._mutated(_ns(a.workload), {"metadata": _sub(a.template, "metadata")})
+            ):
+                state, why = "unknown", "a mutating webhook may change them, and none runs to show it"
+            if state == "fine":
+                out.append(a)
+            elif state == "unknown":
+                self.miss(f"whether Pod Security {p} lets the new pods of {a.who} in is not known: {why}")
+                out.append(a)
+            else:
+                refusing = quota.Refusing(f"Pod Security {p} does not allow them: {why}")
+                try:
+                    x = quota.answer(refusing, a, [a.pods[0] if a.pods else {}], _ready)
+                except quota.Unknown as exc:
+                    self.miss(f"{refusing.why}. What becomes of {a.who} is not known: {exc}")
+                    continue
+                self._refused(a, x)
+        return out
 
     def _next_pod(self, ns: str, template: Any, pods: list[Obj], before: Any = None) -> list[Obj]:
         def ranges() -> list[Obj]:
@@ -1481,6 +1531,11 @@ class _Model:
         from kube_noob import edits
 
         edits.patch(self)
+
+    def label(self) -> None:
+        from kube_noob import edits
+
+        edits.label(self)
 
     def set_image(self) -> None:
         from kube_noob import edits
@@ -1751,7 +1806,7 @@ class _Model:
 
 
 def _safe_targets(args: _Args) -> list[tuple[str, str, str]]:
-    if args.verb != "delete":
+    if args.verb not in {"delete", "label"}:
         return []
     try:
         return _targets(args)
@@ -2031,7 +2086,7 @@ _SECTIONS = (
     ("breaks", "breaks"),
     ("interrupts", "interrupts"),
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
-    ("refuses", "refused by a quota"),
+    ("refuses", "new pods that are refused"),
     ("later", "cannot be made again once lost"),
     ("opens", "takes away what holds"),
     ("fights", "does not last"),

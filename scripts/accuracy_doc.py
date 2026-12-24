@@ -122,6 +122,16 @@ ORDERED = {
     "ordered-scale-down": "Scale it down past the crashing pod: that works",
     "ordered-parallel": "The same fix with Parallel: it depends on the Kubernetes version, and plan says so",
 }
+POD_SECURITY = {
+    "pss-label-strict": "Label a namespace with a level its pods do not meet, then lose a pod: it does not come back",
+    "pss-label-fits": "The same with pods that meet it: it comes back",
+    "pss-restart": "Restart a Deployment the level refuses: nothing is replaced",
+    "pss-restart-fits": "The same with pods that meet it",
+    "pss-restart-statefulset": "Restart a StatefulSet the level refuses: the last pod is lost",
+    "pss-scale": "Scale up a Deployment the level refuses: no pod is added",
+    "pss-apply": "Apply a privileged template: nothing is replaced",
+    "pss-apply-both": "Apply a stricter level and a template that meets it together",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -141,13 +151,14 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
          ("edit", "`kube-noob plan`: what `kubectl apply`, `patch` and `set image` do", EDIT),
          ("path", "`kube-noob plan`: which connections a changed NetworkPolicy stops", PATHS),
          ("ordered", "`kube-noob plan`: a StatefulSet with a crashing pod", ORDERED),
+         ("pss", "`kube-noob plan`: what Pod Security refuses", POD_SECURITY),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 
