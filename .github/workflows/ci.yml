@@ -1095,16 +1095,21 @@ jobs:
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
       - name: Roles and bindings are changed, and what an account may no longer do is what was predicted (G636)
+        if: ${{ !cancelled() }} # one suite that fails does not hide the others
         run: python scripts/rights_kind_test.py --out plan-rights.json
       - name: Changes are put back, and what somebody else changed since is still there (G637)
+        if: ${{ !cancelled() }}
         run: python scripts/undo_kind_test.py --out undo.json
       - name: New pods push out others, and whether they do is what was predicted (G638)
+        if: ${{ !cancelled() }}
         run: python scripts/crowd_kind_test.py --out plan-crowd.json
       - name: Every node is drained in turn, and where it stops and what goes dark is what was predicted (G633)
+        if: ${{ !cancelled() }}
         run: python scripts/rehearse_kind_test.py --image "$NODE_IMAGE" --out rehearse.json
         env:
           NODE_IMAGE: ${{ matrix.node }}
       - name: Pods ask for things and three are changed behind their back, and the node's kernel says which (G634)
+        if: ${{ !cancelled() }}
         run: python scripts/applied_kind_test.py --out applied.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

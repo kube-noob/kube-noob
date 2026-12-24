@@ -145,7 +145,7 @@ def compared(way: str, rights: list[Obj], real: list[tuple[str, ...]]) -> list[s
     missed = [q for q in real if not any(covers(r, q) for r in rights)]
     # A right to list pods that nobody asked about here cannot be held against it: only what the questions cover is.
     asked = {(g, f"{r}/{s}" if s else r) for g, r, s in THINGS}
-    false = [r for r in rights if ((r["apiGroup"], r["resource"]) in asked or r["resource"] == "*")
+    false = [r for r in rights if "path" not in r and ((r["apiGroup"], r["resource"]) in asked or r["resource"] == "*")
              and r["verb"] in (*VERBS, "*") and not any(covers(r, q) for q in real)]  # fmt: skip
     return [*([f"{way} and not predicted: {missed[:3]}"] if missed else []),
             *([f"predicted as {way} and not so: {false[:3]}"] if false else [])]  # fmt: skip
