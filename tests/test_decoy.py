@@ -298,7 +298,7 @@ def test_what_openshift_lets_every_account_do_is_harmless() -> None:
         ("list", "project.openshift.io", "projects"), ("get", "rbac.authorization.k8s.io", "clusterroles"),
         ("impersonate", "authentication.k8s.io", "userextras/scopes.authorization.openshift.io"),
         ("create", "build.openshift.io", "buildconfigs/webhooks"), ("create", "", "builds/source"),
-        ("get", "console.openshift.io", "consolelinks"), ("get", "config.openshift.io", "clusterversions/status"),
+        ("get", "console.openshift.io", "consolelinks"), ("list", "certificates.k8s.io", "clustertrustbundles"), ("get", "config.openshift.io", "clusterversions/status"),
     )  # fmt: skip
     r = decoy.make(_world(*held), "shop", "deployer")
     assert r["verdict"] == "harmless" and "consolelinks" in r["may"]

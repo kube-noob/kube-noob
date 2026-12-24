@@ -42,11 +42,13 @@ _PLAIN = ("/api", "/apis", "/openapi", "/healthz", "/livez", "/readyz", "/versio
           "/openid")  # fmt: skip
 _LOOKS = frozenset({"get", "list", "watch"})
 #: What some platforms let every account look at, and what that tells is in the platform's own documents: links of a
-#: console, the version, the names of classes, the roles that come with it, the projects one is in.
+#: console, the version, the names of classes, the roles that come with it, the projects one is in. Kubernetes lets every
+#: account read the trust bundles, which are public certificates (found on 1.37).
 _KNOWN_GROUPS = frozenset({"console.openshift.io", "helm.openshift.io", "config.openshift.io", "storage.k8s.io",
                            "snapshot.storage.k8s.io"})  # fmt: skip
 _KNOWN = frozenset({"projects", "users", "clusterroles", "customresourcedefinitions", "apiservices",
-                    "ingressclasses", "priorityclasses", "runtimeclasses"})  # fmt: skip
+                    "ingressclasses", "priorityclasses", "runtimeclasses",
+                    "clustertrustbundles"})  # fmt: skip
 #: What OpenShift lets every account do beside looking (its bootstrap policy): ask about itself, narrow its own
 #: token's scope, and start a build whose webhook secret it knows. The build strategies are a right to choose one in a
 #: BuildConfig, which nobody can write with this alone.
