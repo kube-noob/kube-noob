@@ -1190,6 +1190,11 @@ class _Model:
             if alone is None:
                 continue
             x = alone
+            if x.waits:
+                self.out.notes.append(
+                    f"the restart of {a.who} has no room for all the pods it starts first: it gets through as its old "
+                    "pods go, and the pauses between tries double, so it can take minutes"
+                )
             if x.ok and not a.pods and q.limits(pods[0]) and self._mutated(ns, pods[0]):
                 self.miss(f"a mutating webhook may change what the pods of {a.who} ask for, and none of them runs to "
                           "show it, so whether a quota lets them in is not known")  # fmt: skip

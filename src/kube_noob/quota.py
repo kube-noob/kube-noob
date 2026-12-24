@@ -526,6 +526,7 @@ class Answer:
     made: int = 0
     why: str = ""
     first: bool = False  # it stops at the first of `pods`
+    waits: bool = False  # it gets through, and only by waiting for room its own old pods give back
 
 
 def answer(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool | None]) -> Answer:
@@ -600,7 +601,8 @@ def _rolling(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool |
     done = old_asked == 0 and made >= n
     if not done and ask.rollouts > 1:
         raise Unknown(f"{why}, and a rollout is under way already, so which pods it is left with is not known")
-    return Answer(done, old + made, max(0, now - old - made), old, made, "" if done else why)
+    short = max(0, now - old - made)
+    return Answer(done, old + made, short, old, made, "" if done else why, waits=done and bool(why))
 
 
 @dataclass

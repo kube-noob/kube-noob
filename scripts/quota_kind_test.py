@@ -161,8 +161,9 @@ def run_case(name: str, line: str, hard: Obj, old: int, new: int, more: Obj) -> 
         stay = len(set(s["uids"]) & set(before["uids"]))
         return (stay, len(s["uids"]) - stay) == (old, new) and s["ready"] == old + new
 
-    # What is refused is tried again: the number must still be the same after a while.
-    after = settle(ns, done, 150, 12)
+    # What is refused is tried again: the number must still be the same after a while. A ReplicaSet tries again after
+    # pauses that double each time, so a restart that has to wait for room can take minutes and still get through.
+    after = settle(ns, done, 420, 12)
     stay = len(set(after["uids"]) & set(before["uids"]))
     problems = []
     if (stay, len(after["uids"]) - stay) != (old, new):
