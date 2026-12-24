@@ -393,3 +393,9 @@ def test_the_script_starts_only_programs_that_read() -> None:
         "sudo",
     ):
         assert word not in text, word
+
+
+@pytest.mark.parametrize("text", ["", "\n \n"])
+def test_an_empty_file_is_not_taken_for_a_node_without_containers(text: str) -> None:
+    with pytest.raises(applied.NotEvidence, match="is empty: the script did not run"):
+        applied.read("NODE.txt", text)
