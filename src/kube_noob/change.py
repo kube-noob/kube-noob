@@ -42,6 +42,7 @@ _FILLED: dict[str, Obj] = {
     "workload": {
         "podManagementPolicy": "OrderedReady", "revisionHistoryLimit": 10, "progressDeadlineSeconds": 600,
         "sessionAffinity": "None", "internalTrafficPolicy": "Cluster",
+        "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}},
     },
     "pod": {
         "terminationGracePeriodSeconds": 30, "dnsPolicy": "ClusterFirst", "restartPolicy": "Always",
@@ -56,6 +57,11 @@ _FILLED: dict[str, Obj] = {
     "claim": {"volumeMode": "Filesystem"},
     "resourceFieldRef": {"divisor": "0"}, "podCondition": {"status": "True"},
 }  # fmt: skip
+#: What the server puts in the place of an `updateStrategy` that is null, for a StatefulSet and for a DaemonSet.
+_UPDATES = (
+    {"type": "RollingUpdate", "rollingUpdate": {"partition": 0}},
+    {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}},
+)
 _WITHIN = {
     **dict.fromkeys(("containers", "initContainers", "ephemeralContainers"), "container"), "ports": "port",
     **dict.fromkeys(("livenessProbe", "readinessProbe", "startupProbe"), "probe"), "volumeClaimTemplates": "template",
@@ -67,7 +73,9 @@ _OFF = frozenset({"hostNetwork", "hostPID", "hostIPC", "stdin", "stdinOnce", "tt
                   "publishNotReadyAddresses"})  # fmt: skip
 #: Numbers that are left out when they are 0.
 _ZERO = frozenset({"initialDelaySeconds", "hostPort", "minReadySeconds", "nodePort", "healthCheckNodePort"})
-#: Amounts that stand outside `limits`, `requests` and `hard`. `value` is one only in the target of an autoscaler.
+#: Maps of amounts.
+_SIZES = frozenset({"limits", "requests", "hard", "overhead"})
+#: Amounts that stand outside those. `value` is one only in the target of an autoscaler.
 _AMOUNTS = frozenset({"sizeLimit", "divisor", "averageValue"})
 #: Maps of a person's own words, in which an empty value is one.
 _WORDS = frozenset({"labels", "annotations", "nodeSelector", "matchLabels", "selector"})
@@ -216,23 +224,25 @@ def undone(live: Obj, file: Obj) -> tuple[list[Undone], list[Path]] | None:
     """What `kubectl apply` of this file takes back of the changes others made since the last one, and what it takes out
     because the file no longer names it. None when it is not known what was applied last: `apply` only compares the file
     with what is there, and says "configured" either way (G632)."""
-    last, version = _last(live), live.get("apiVersion")
-    last, file = _as_v2(last, version), _as_v2(file, version)
-    versions = [v for v in (last.get("apiVersion"), file.get("apiVersion"), version) if v is not None]
+    last, now = _last(live), _in_version_of(file, live)
+    versions = [v for v in (last.get("apiVersion"), file.get("apiVersion"), now.get("apiVersion")) if v is not None]
     if not isinstance(last.get("spec"), dict) or [v for v in versions if v != versions[0]]:
         return None  # in another version a field can have another name
-
-    walk = _Walk()
-    walk.maps(_told(last), _told(file), _told(live), "", "workload", ())
+    walk = _walked(last, file, now)
     return walk.back, walk.out
 
 
 def overwritten(live: Obj, file: Obj) -> list[Undone]:
     """What an apply sets to another value, when it is not known what was applied last."""
-    file = _as_v2(file, live.get("apiVersion"))
+    return _walked(file, file, _in_version_of(file, live)).back
+
+
+def _walked(last: Obj, file: Obj, live: Obj) -> _Walk:
     walk = _Walk()
-    walk.maps(_told(file), _told(file), _told(live), "", "workload", ())
-    return walk.back
+    was, wants, now = _told(last), _told(file), _told(live)
+    walk.maps(was["metadata"], wants["metadata"], now["metadata"], "metadata", "", ("metadata",))
+    walk.maps(was["spec"], wants["spec"], now["spec"], "", "workload", ("spec",))
+    return walk
 
 
 def _told(o: Obj) -> Obj:
@@ -243,15 +253,21 @@ def _told(o: Obj) -> Obj:
     return {"metadata": {k: v for k, v in meta.items() if k in {"labels", "annotations"} and v}, "spec": spec}
 
 
-def _as_v2(o: Obj, live: Any) -> Obj:
-    """An autoscaler of v1 as the API server gives it in v2, in which it is read."""
-    if o.get("apiVersion") != "autoscaling/v1" or live != "autoscaling/v2" or not isinstance(o.get("spec"), dict):
-        return o
-    spec = {k: v for k, v in o["spec"].items() if k != "targetCPUUtilizationPercentage"}
-    cpu = o["spec"].get("targetCPUUtilizationPercentage")
-    target = {"type": "Utilization", "averageUtilization": 80 if cpu is None else cpu}
-    metrics = [{"type": "Resource", "resource": {"name": "cpu", "target": target}}]
-    return {**o, "apiVersion": live, "spec": {**spec, "metrics": metrics}}
+def _in_version_of(file: Obj, live: Obj) -> Obj:
+    """An autoscaler that is read in v2, as the API server gives it to an apply of a file in v1. What v1 has no field
+    for is in an annotation there, which the apply leaves alone."""
+    spec = live.get("spec")
+    if (file.get("apiVersion"), live.get("apiVersion")) != ("autoscaling/v1", "autoscaling/v2"):
+        return live
+    if not isinstance(spec, dict) or not isinstance(spec.get("metrics") or [], list):
+        raise NotMerged("its metrics are not a list")
+    out = {k: v for k, v in spec.items() if k in {"scaleTargetRef", "minReplicas", "maxReplicas"}}
+    for m in spec.get("metrics") or []:
+        held = m.get("resource") if isinstance(m, dict) and m.get("type") == "Resource" else None
+        target = held.get("target") if isinstance(held, dict) and held.get("name") == "cpu" else None
+        if isinstance(target, dict) and target.get("averageUtilization") is not None:
+            out.setdefault("targetCPUUtilizationPercentage", target["averageUtilization"])
+    return {**live, "apiVersion": "autoscaling/v1", "spec": out}
 
 
 class _Walk:
@@ -261,7 +277,10 @@ class _Walk:
         self.back: list[Undone] = []
         self.out: list[Path] = []
 
-    def maps(self, was: Obj, wants: Obj, now: Obj, name: str, within: str, path: Path) -> None:
+    def maps(
+        self, was: Obj, wants: Obj, now: Obj, name: str, within: str, path: Path, keyed: bool = True
+    ) -> None:  # fmt: skip
+        """``keyed`` is off inside a list that is replaced as one: nothing in it is merged by a key either."""
         within = "pod" if name == "spec" and "containers" in {*wants, *now} else within
 
         def same(k: str, a: Any, b: Any) -> bool:
@@ -272,7 +291,12 @@ class _Walk:
         self.out += [(*path, k) for k in was if k not in wants and not same(k, now.get(k), None)]
         for k, v in wants.items():
             old, live, at = was.get(k), now.get(k), (*path, k)
-            if v is None or same(k, live, v):
+            if same(k, live, v) or (v is None and (live in _UPDATES if k == "updateStrategy" else name in _SIZES
+                                                   and _amount(live) == "0")):  # fmt: skip
+                continue  # an amount that is null is made 0
+            if v is None:  # apply takes out what is there, and the server puts its own value in its place
+                self.back += [Undone(at, live, None, False)] if old is None else []
+                self.out += [at] if old is not None else []
                 continue
             if old is None:
                 if not same(k, live, None):  # the file adds what is there already, from somebody or from the server
@@ -280,11 +304,11 @@ class _Walk:
                 continue
             inner = _WITHIN.get(k, "")
             if isinstance(v, dict) and isinstance(old, dict) and isinstance(live, dict):
-                self.maps(old, v, live, k, inner, at)
+                self.maps(old, v, live, k, inner, at, keyed)
             elif isinstance(v, list) and isinstance(old, list) and isinstance(live, list):
-                if key := _key(k, v):
+                if keyed and (key := _key(k, v)):
                     self.keyed(_by(key, old, k), _by(key, v, k), _by(key, live, k), k, inner, at)
-                elif k not in _JOINED:
+                elif not keyed or k not in _JOINED:
                     self.whole(old, v, live, k, inner, at)
             elif not same(k, live, old):
                 self.back.append(Undone(at, live, v, not same(k, old, v)))
@@ -313,7 +337,7 @@ class _Walk:
                     continue
                 before = len(self.back)
                 if isinstance(a, dict) and isinstance(b, dict) and isinstance(c, dict):
-                    self.maps(old[i], new[i], live[i], "", within, (*path, i))
+                    self.maps(old[i], new[i], live[i], "", within, (*path, i), keyed=False)
                 if len(self.back) == before:  # it only has more than the file
                     self.back.append(Undone((*path, i), live[i], new[i], a != b))
             return
@@ -331,11 +355,20 @@ def shown(path: Path) -> str:
     return out.lstrip(".")
 
 
+#: Kinds whose selector cannot be changed, so that whoever set it made the object.
+_FIXED = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"}
+
+
+def _same_manager(a: Obj, b: Obj) -> bool:
+    return bool(a["manager"] == b["manager"] and a.get("subresource") == b.get("subresource"))
+
+
 class Setters:
     """Who set the fields of an object, by the managers the API server writes down."""
 
     def __init__(self, live: Obj) -> None:
-        held = (live.get("metadata") or {}).get("managedFields")
+        self.live_meta, self.kind = live.get("metadata") or {}, str(live.get("kind"))
+        held = self.live_meta.get("managedFields")
         self.managers = [m for m in held if isinstance(m, dict) and m.get("subresource") != "status"
                          and isinstance(m.get("manager"), str)] if isinstance(held, list) else []  # fmt: skip
         self._by: dict[int, dict[str | int, Any]] = {}
@@ -376,18 +409,24 @@ class Setters:
         when, who = max(found)
         return f"{who[:80]}, last seen {when}" if re.fullmatch(r"\d{4}-\d\d-\d\d", when) else str(who[:80])
 
-    def maker(self) -> str:
-        """Who made the object: the one who set a field that has to be there from the start and rarely changes."""
-        for field in ("selector", "scaleTargetRef", "podSelector", "schedule", "rules", "ports", "hard"):
-            if held := self._holding(("spec", field)):
-                return str(max(held, key=lambda m: str(m.get("time") or ""))["manager"])
-        return ""
+    def maker(self) -> Obj | None:
+        """The manager that made the object, or None when that cannot be told. The time of a manager is that of the last
+        thing it did, so it is known only when that was to make it, when nobody else is there, or by a field that nobody
+        can change afterwards."""
+        made = self.live_meta.get("creationTimestamp")
+        first = [m for m in self.managers if made is not None and m.get("time") == made and not m.get("subresource")]
+        fixed = self._holding(("spec", "selector")) if self.kind in _FIXED else []
+        for found in (first, fixed, self.managers):
+            if len(found) == 1:
+                return found[0]
+        return None
 
     def anybody(self, path: Path) -> bool:
         return self._holding(path) != []
 
-    def set_by(self, path: Path, manager: str) -> bool:
-        return [m for m in self._holding(path) if m["manager"] == manager] != []
+    def set_by(self, path: Path, maker: Obj) -> bool:
+        """The same name with a subresource is another command: `kubectl scale` beside `kubectl apply --server-side`."""
+        return [m for m in self._holding(path) if _same_manager(m, maker)] != []
 
     def came_with_apply(self, path: Path) -> bool:
         """Nobody but `kubectl apply` set it, so another value than the file's came in while it was applied."""
@@ -434,7 +473,7 @@ def plain(value: Any, name: str = "", within: str = "") -> Any:
     """A value without what is written differently and means the same to the API server. ``name`` is the field it is
     in, and ``within`` what kind of thing it is. Where this is in doubt the two stay different."""
     if isinstance(value, dict):
-        if name in {"limits", "requests", "hard", "overhead"}:
+        if name in _SIZES:
             return {k: _amount(v) for k, v in value.items() if v is not None}
         if name in _WORDS and not any(isinstance(v, dict | list) for v in value.values()):
             return {k: v for k, v in value.items() if v is not None}

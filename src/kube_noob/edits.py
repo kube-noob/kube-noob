@@ -127,6 +127,7 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
 
     try:
         found = change.undone(live, wanted)
+        over = change.overwritten(live, wanted) if found is None else []
     except change.NotMerged as exc:
         raise impact._NotRead(f"what it takes back of {who} is not known: {exc}") from None
     sized = kind in _SCALED and any(
@@ -134,7 +135,6 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
         for h in m.items("horizontalpodautoscalers", _ns(live)) or [])  # fmt: skip
     # The autoscaler sets the number of pods again (`autoscaled`).
     if found is None:
-        over = change.overwritten(live, wanted)
         _overwrites(m, who, live, [x for x in over if not (sized and x.path == ("spec", "replicas"))])
         return
     back, out = found
@@ -151,7 +151,7 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
         by, at = redact_text(setters.of(x.path)), change.shown(x.path)
         by = f" (set by {by})" if by else ""
         now, wants = _plainly(x.path, x.now), _plainly(x.path, x.wants)
-        if x.now is None and not change.keeps({**wanted, "apiVersion": live.get("apiVersion")}, x.path):
+        if x.now is None and not change.keeps(wanted, x.path):
             strange.append(x.path)
         elif x.meant:
             m.out.notes.append(f"{who}: {at} is not what the last apply set{by}, and the file changes it as well")
@@ -182,7 +182,7 @@ def _overwrites(m: _Model, who: str, live: Obj, found: list[change.Undone]) -> N
         now, wants = _plainly(x.path, x.now), _plainly(x.path, x.wants)
         values = f", {now} by {wants}" if now and wants else ""
         m.out.undoes.append(f"{who}: {change.shown(x.path)} is overwritten{values} (set by "
-                            f"{redact_text(by)}, after {redact_text(maker)} made it)")  # fmt: skip
+                            f"{redact_text(by)}, after {redact_text(maker['manager'])} made it)")  # fmt: skip
     if open_:
         m.miss(f"{who} does not say what was applied last, so whether somebody set what this overwrites is not known: "
                f"{_paths(open_)}")  # fmt: skip

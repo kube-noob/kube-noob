@@ -359,3 +359,58 @@ def test_the_pull_policy_goes_by_the_image(says: str, now: str | None, row: bool
     live = _live(file)
     _box(live)["imagePullPolicy"] = now
     assert bool(_plan(live, file)["undoes"]) is row
+
+
+def test_null_in_a_file_is_what_the_server_puts_there() -> None:
+    rolling = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}
+    file = {**_pod(securityContext=None), "strategy": None}
+    assert _other("Deployment", "apps/v1", file, {**_pod(securityContext={}), "strategy": rolling})["undoes"] == []
+    r = _other("Deployment", "apps/v1", file, {**_pod(), "strategy": {"type": "Recreate"}})
+    assert r["undoes"] == ["Deployment shop/x: spec.strategy goes back"]
+    for kind, update in (("StatefulSet", {"partition": 0}), ("DaemonSet", {"maxSurge": 0, "maxUnavailable": 1})):
+        now = {**_pod(), "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": update}}
+        assert _other(kind, "apps/v1", {**_pod(), "updateStrategy": None}, now)["undoes"] == []
+
+
+def test_an_autoscaler_of_v1_leaves_alone_what_v1_has_no_field_for() -> None:
+    ref = {"scaleTargetRef": {"kind": "Deployment", "name": "none"}, "maxReplicas": 10}
+    cpu, memory = ({"type": "Resource", "resource": {"name": n, "target": {"type": "Utilization",
+                                                                         "averageUtilization": 50}}}
+                   for n in ("cpu", "memory"))  # fmt: skip
+    plan = lambda file, metrics: _other("HorizontalPodAutoscaler", "autoscaling/v1", file,  # noqa: E731
+                                        {**ref, "metrics": metrics})  # fmt: skip
+    assert plan(ref, [cpu])["undoes"] == []
+    assert plan({**ref, "targetCPUUtilizationPercentage": 50}, [cpu, memory])["undoes"] == []
+    assert "was taken out" in plan({**ref, "targetCPUUtilizationPercentage": 50}, [memory])["undoes"][0]
+
+
+def test_ports_of_a_policy_have_no_key() -> None:
+    dns = [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+    rule = lambda *ports: {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"ports": list(ports)}]}  # noqa: E731
+    r = _other("NetworkPolicy", "networking.k8s.io/v1", rule(*dns), rule(*dns, {"protocol": "TCP", "port": 443}))
+    assert r["undoes"] == ["NetworkPolicy shop/x: spec.egress[0].ports goes back"]
+    live = _live({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "spec": rule(*dns),
+                  "metadata": {"name": "x", "namespace": "shop", "annotations": {"note": "x"}}})  # fmt: skip
+    file = {**live, "metadata": {"name": "x", "namespace": "shop"}, "spec": rule({"protocol": "TCP"})}
+    del live["metadata"]["annotations"][change.LAST]
+    assert "spec.egress[0].ports" in str(_plan(live, file)["notDetermined"])
+
+
+def test_who_made_an_object_is_known_only_when_nothing_else_is_possible() -> None:
+    quota = {"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "q", "namespace": "shop"},
+             "spec": {"hard": {"pods": "10"}}}  # fmt: skip
+    live = copy.deepcopy(quota)
+    live["spec"]["hard"]["pods"] = "50"
+    made = _by("kubectl-create", "2026-12-01T10:00:00Z", "f:spec", "f:hard", "f:cpu")
+    edited = _by("kubectl-edit", "2026-12-20T10:00:00Z", "f:spec", "f:hard", "f:pods")
+    live["metadata"]["managedFields"] = [made, edited]
+    assert "spec.hard.pods" in str(_plan(live, quota)["notDetermined"]), "either of the two may have made it"
+    live["metadata"]["creationTimestamp"] = made["time"]
+    assert "50 by 10 (set by kubectl-edit" in str(_plan(live, quota)["undoes"])
+    # `kubectl scale` has the name of `kubectl apply --server-side`, and a subresource.
+    file = _file()
+    live = copy.deepcopy(file)
+    live["spec"]["replicas"] = 6
+    scaled = {**_by("kubectl", "2026-12-20T10:00:00Z", "f:spec", "f:replicas"), "subresource": "scale"}
+    live["metadata"]["managedFields"] = [_by("kubectl", "2026-12-01T10:00:00Z", "f:spec", "f:selector"), scaled]
+    assert "spec.replicas is overwritten, 6 by 3" in str(_plan(live, file)["undoes"])

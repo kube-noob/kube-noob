@@ -2571,8 +2571,8 @@ took out comes back.
 - Values are shown for numbers, on and off, images, resources and the types of a Service or an update strategy. Of
   environment variables, annotations, labels and arguments only the name is.
 - An autoscaler's number of replicas is not listed, since the autoscaler sets it again.
-- An object that names no last apply was made in another way. The managers then say who made it, and what another set since
-  is a deny. Without them what the file overwrites is not determined. What somebody took out cannot be seen there.
+- An object that names no last apply was made in another way. Where the managers say who made it, what another set since is
+  a deny. Where they do not, what the file overwrites is not determined. What somebody took out cannot be seen there.
 - A ConfigMap, a Secret, a ServiceAccount and a Namespace are not compared, and `--server-side` is not modelled.
 
 #### Can a pull request be stopped before it breaks what runs?
