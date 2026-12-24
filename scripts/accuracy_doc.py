@@ -166,6 +166,8 @@ CROWD = {
     "crowd-never": "A higher priority whose class never preempts: it waits",
     "crowd-higher": "A higher priority and no room: pods of a lower one are evicted",
     "crowd-default": "No class named, and a default one that is younger than what runs: the same",
+    "crowd-apart": "Two pods that must be on two nodes and one node: the second waits, whoever is there",
+    "crowd-spread": "Two pods a topology spread keeps apart, and one node: the same",
 }
 REHEARSE = {
     "rehearse-passes": "Three copies with a budget: every node drains and the Service answers throughout",

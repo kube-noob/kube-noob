@@ -33,7 +33,17 @@ CASES: list[tuple[str, str, int, bool]] = [
     ("crowd-never", "kn-patient", 6, False),
     ("crowd-higher", "kn-high", 6, True),
     ("crowd-default", "", 6, True),
+    ("crowd-apart", "kn-high", 1, False),
+    ("crowd-spread", "kn-high", 1, False),
 ]
+#: Rules of the new pods, two of them on one node: it has room for both, and may take one.
+RULES: dict[str, Obj] = {
+    "crowd-apart": {"affinity": {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+        {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"app": "new"}}}]}}},
+    "crowd-spread": {"topologySpreadConstraints": [
+        {"maxSkew": 1, "minDomains": 2, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "DoNotSchedule",
+         "labelSelector": {"matchLabels": {"app": "new"}}}]},
+}  # fmt: skip
 CLASSES = {"kn-low": -10, "kn-high": 1000, "kn-patient": 1000}
 
 
@@ -95,7 +105,9 @@ def run_case(name: str, named: str, tenths: int, pushes: bool) -> list[str]:
     try:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             path = Path(tmp) / "new.json"
-            path.write_text(json.dumps(work(ns, "new", node, left * tenths // 10, 1, named)), encoding="utf-8")
+            new = work(ns, "new", node, left * tenths // 10, 1 + (name in RULES), named)
+            new["spec"]["template"]["spec"] |= RULES.get(name, {})
+            path.write_text(json.dumps(new), encoding="utf-8")
             command = f"kubectl -n {ns} apply -f {path.relative_to(Path.cwd())}"
             code, said = kind.noob("plan", command)
             kind.kubectl(*command.split()[1:])
@@ -104,6 +116,10 @@ def run_case(name: str, named: str, tenths: int, pushes: bool) -> list[str]:
         gone = before.keys() - after.keys()
         if bool(gone) != pushes:
             problems.append(f"the case is not what it says: {len(gone)} of the old pods are gone")
+        if name in RULES and len(running(ns, "new")) != 1:
+            problems.append(f"the case is not what it says: {len(running(ns, 'new'))} of the new pods run")
+        if name in RULES and not any("2 new pods and room for 1" in x for x in said["notes"]):
+            problems.append(f"one of the new pods waits, and plan says {said['notes']}")
         spoke = [x for x in said["pushes"] if f"{ns}/old" in x]
         if bool(spoke) != bool(gone):
             problems.append(f"{len(gone)} old pods were pushed out, and plan says {said['pushes']} {said['notes']}")
