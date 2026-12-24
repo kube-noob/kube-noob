@@ -1516,8 +1516,9 @@ That takes Docker 25 or later; `skopeo copy docker://IMAGE oci:img` works as wel
 - **A checkpoint in place of an image.** A runtime that restores it brings back the rights the saved process had,
   whatever the pod says. `posture nodes` names the nodes that lack these fixes.
 
-An image whose config or manifest writes a field twice, or in another spelling, is not settled: a runtime reads such a
-file differently from most scanners, so what they show is not what runs.
+An image whose config, manifest or index writes a field twice, or in another spelling, is not settled: a runtime reads
+such a file differently from most scanners, so what they show is not what runs. Images for another system than Linux are
+named and not judged, and do not change the exit code.
 
 It also tells what is ready for whoever gets in: a shell, an interpreter, a download tool. It exits 0 when nothing was
 found, 1 for a finding and 5 when something was not settled. An image that names no operating system and keeps no records,

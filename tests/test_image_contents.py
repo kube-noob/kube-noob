@@ -659,6 +659,9 @@ EVIL = '{"containerd.io/restart.loguri": "binary:///x"}'
         ("manifest", '"layers": ', '"layers": [], "layers": '),
         ("index", '"manifests": ', '"Manifests": [], "manifests": '),
         ("index", '"digest": ', '"digest": "sha256:0", "digest": '),
+        ("index", '"architecture": ', '"Architecture": "amd64", "architecture": '),
+        ("manifest", '"digest": ', '"digest": "sha256:0", "Digest": "sha256:1", "digest": '),
+        ("manifest", '"layers": [{', '"layers": [{"Digest": "sha256:1", '),
     ],
 )
 def test_an_image_that_reads_differently_on_the_node_is_not_fine(tmp_path: Path, part: str, old: str, new: str) -> None:
@@ -689,12 +692,44 @@ def test_an_image_that_calls_itself_an_attestation_is_read(tmp_path: Path) -> No
     assert len(keys(contents.report(layout, today=TODAY))) == 2
 
 
+@pytest.mark.parametrize(
+    "platform",
+    [
+        {"os": "Linux", "architecture": "amd64"},
+        {"architecture": "amd64"},
+        {"os": "", "architecture": "AMD64"},
+        {"os": "linux", "architecture": "x86_64"},
+        {"os": "linux", "architecture": "x86-64"},
+    ],
+)
+def test_a_platform_is_read_as_the_runtime_reads_it(tmp_path: Path, platform: Any) -> None:
+    both = ("linux/arm64", "linux/amd64")
+    layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=both, Labels={LOG: "a"})
+    index = json.loads((layout / "index.json").read_text())
+    index["manifests"][1]["platform"] = platform
+    (layout / "index.json").write_text(json.dumps(index))
+    r = contents.report(layout, today=TODAY)
+    assert [i["platform"] for i in r["images"]] == list(both) and len(keys(r)) == 2
+    assert len(keys(contents.report(layout, "linux/amd64", today=TODAY))) == 1
+
+
+@pytest.mark.parametrize("first", ["windows", "unknown"])
+def test_an_image_left_out_by_one_spelling_is_not_forgotten(tmp_path: Path, first: str) -> None:
+    layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/arm64", "linux/amd64"))
+    text = (layout / "index.json").read_text()
+    amd64 = '"os": "linux", "architecture": "amd64"'
+    odd = text.replace(amd64, f'"os": "{first}", "OS": "linux", "architecture": "amd64"')
+    assert odd != text
+    (layout / "index.json").write_text(odd)
+    r = contents.report(layout, today=TODAY)
+    assert contents.exit_code(r) == 5 and "the platform writes os twice" in open_(r)
+
+
 def test_an_attestation_and_a_windows_image_are_left_out(tmp_path: Path) -> None:
     layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/amd64", "windows/amd64"))
     index = json.loads((layout / "index.json").read_text())
-    said = {"layers": [{"mediaType": "application/vnd.in-toto+json", "digest": "sha256:" + "0" * 64}]}
-    note = {"vnd.docker.reference.type": "attestation-manifest"}
-    index["manifests"].append({"digest": _blob(layout, json.dumps(said).encode()), "annotations": note})
+    nobody = {"os": "unknown", "architecture": "unknown"}
+    index["manifests"].append({"digest": _blob(layout, b"{}"), "platform": nobody})
     (layout / "index.json").write_text(json.dumps(index))
     r = contents.report(layout, today=TODAY)
     assert (r["verdict"], len(r["images"]), r["notForLinux"]) == ("ok", 1, ["windows/amd64"])

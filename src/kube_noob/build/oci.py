@@ -144,6 +144,7 @@ _FIELDS = {
     "manifest": ("config", "layers", "annotations"),
     "image config": ("config", "history", "rootfs", "os", "architecture"),
     "descriptor": ("digest", "mediaType", "platform", "annotations"),
+    "platform": ("os", "architecture", "variant"),
     "config of the image config": ("User", "Env", "Entrypoint", "Cmd", "Labels", "WorkingDir", "Volumes"),
 }
 
@@ -256,6 +257,7 @@ def scan(layout: Path, platform: str | None = None) -> ImageScan:
             out.config_hits.append(hit.as_dict())
 
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
+    out.not_read += sorted({why for x in layers for why in _odd(x, "descriptor")})
     if len(layers) > MAX_LAYERS:
         out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")
         layers = layers[:MAX_LAYERS]
@@ -455,10 +457,6 @@ def _fs_name(name: str) -> str:
     return posixpath.normpath("/" + name).lstrip("/")
 
 
-#: Index entries that are not an image a container runs (BuildKit's provenance and SBOM attestations).
-_ATTESTATION = "attestation-manifest"
-
-
 def _leaves(
     root: Path,
     index: dict[str, Any],
@@ -470,7 +468,7 @@ def _leaves(
     for m in index.get("manifests") or []:
         if not isinstance(m, dict):
             continue
-        odd += _odd(m, "descriptor")
+        odd += [*_odd(m, "descriptor"), *_odd(m.get("platform"), "platform")]
         digest = str(m.get("digest"))
         if m.get("mediaType") in _INDEX_TYPES:
             if len(chain) >= 3:
@@ -518,23 +516,18 @@ def each(
     found = False
     left_out: list[str] = []
     for desc, chain in leaves:
-        raw_notes = desc.get("annotations")
-        notes: dict[str, Any] = raw_notes if isinstance(raw_notes, dict) else {}
         plat = desc.get("platform")
         named = ""
         if isinstance(plat, dict):
-            os_, arch = str(plat.get("os") or ""), str(plat.get("architecture") or "")
-            variant = f"/{plat['variant']}" if plat.get("variant") else ""
-            named = f"{os_}/{arch}{variant}"
+            os_, arch, variant = _platform(plat)
+            named = f"{os_}/{arch}" + (f"/{variant}" if variant else "")
+            # BuildKit's provenance and SBOM statements are for `unknown/unknown`, which no node is. What only calls
+            # itself one in an annotation is an image a node would run.
             if os_ != "linux" or arch in {"", "unknown"}:
                 left_out.append(f"{chain[-1]} ({named})")
-                if others is not None and "unknown" not in (os_, arch) and os_:
+                if others is not None and "unknown" not in (os_, arch):
                     others.append(named)
                 continue
-        # The annotation alone does not keep a node from running the image: what is in it does.
-        if notes.get("vnd.docker.reference.type") == _ATTESTATION and _is_attestation(root, desc):
-            left_out.append(f"{chain[-1]} (an attestation)")
-            continue
         if platform and named not in ("", platform) and not named.startswith(f"{platform}/"):
             left_out.append(f"{chain[-1]} ({named})")
             continue
@@ -553,14 +546,14 @@ def each(
         raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
 
 
-def _is_attestation(root: Path, desc: dict[str, Any]) -> bool:
-    """Whether every layer is an in-toto statement, which no runtime unpacks."""
-    m = _DIGEST.match(str(desc.get("digest")))
-    if m and not (root / "blobs" / "sha256" / m[1]).exists():
-        return False  # not in the layout, which is told as of any other image
-    layers = _json(_small_blob(root, desc.get("digest")), "manifest").get("layers")
-    kinds = [x.get("mediaType") for x in layers if isinstance(x, dict)] if isinstance(layers, list) else []
-    return bool(kinds) and all(k == "application/vnd.in-toto+json" for k in kinds)
+def _platform(p: dict[str, Any]) -> tuple[str, str, str]:
+    """(os, architecture, variant) as containerd takes them (containerd/platforms, database.go): in any case, by the
+    other names of an architecture, and its own system where none is named."""
+    os_, arch, variant = (str(p.get(k) or "").lower() for k in ("os", "architecture", "variant"))
+    also = {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64", "i386": "386"}
+    if arch in ("armhf", "armel"):
+        return os_ or "linux", "arm", "v7" if arch == "armhf" else "v6"
+    return os_ or "linux", also.get(arch, arch), variant
 
 
 def _pairs(v: object) -> dict[str, str]:
@@ -604,6 +597,7 @@ def _filesystem(
         for held in (*(_json(_small_blob(root, d), "image index") for d in chain[:-1]), manifest):
             out.annotations |= _pairs(held.get("annotations"))
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
+    out.not_read += sorted({why for x in layers for why in _odd(x, "descriptor")})
     if len(layers) > MAX_LAYERS:
         out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")
         layers = layers[:MAX_LAYERS]

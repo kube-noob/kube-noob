@@ -441,7 +441,7 @@ def _judge_files(fs: oci.ImageFiles, held: _Records | None, out: _Report) -> Non
 
 
 def _short(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:20]
 
 
 def _cut(text: str, most: int = 200) -> str:
@@ -493,9 +493,9 @@ def _judge_runtime(fs: oci.ImageFiles, out: _Report) -> None:
             "checkpoint",
             "high",
             "it is a checkpoint, a saved running container, and not an image",
-            f"It has the annotation {named}. A runtime that restores it brings back the user, capabilities and seccomp "
-            "filter of the saved process, whatever the pod says (CVE-2026-95837 in containerd, CVE-2026-92574 in "
-            f"CRI-O). Source: {_CHECKPOINT_DOC}",
+            f"It has the annotation {named}, on its manifest or on an index before it. A runtime that restores it "
+            "brings back the user, capabilities and seccomp filter of the saved process, whatever the pod says "
+            f"(CVE-2026-95837 in containerd, CVE-2026-92574 in CRI-O). Source: {_CHECKPOINT_DOC}",
             "Run it only if you made it. `kube-noob posture nodes` names the nodes without the fixes.",
         )
 
