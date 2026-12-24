@@ -2,7 +2,7 @@
 
 Usage (in CI, with both on the PATH): python scripts/scanner_compare_test.py IMAGE...
 
-Each image is scanned with the two commands the documentation gives, and the comparison is held against what must be
+Each image is scanned and compared with the three commands the documentation gives, and the comparison is held against what must be
 true of any two honest scans of one image: both are read, both name vulnerabilities, they agree on at least half of what
 the shorter one names, every difference has a reason, and a scanner agrees with itself in another format. What they
 disagree about changes with their databases, so it is printed and not asserted.
@@ -39,7 +39,15 @@ def scan(which: str, image: str, folder: Path) -> Path:
 
 
 def compare(*args: str | Path) -> tuple[int, dict[str, Any], str]:
-    base = [sys.executable, "-m", "kube_noob", "vuln", "compare", *(str(x) for a in args for x in ("-r", a))]
+    base = [
+        sys.executable,
+        "-m",
+        "kube_noob",
+        "vuln",
+        "compare",
+        "--same-image",
+        *(str(x) for a in args for x in ("-r", a)),
+    ]
     said = subprocess.run([*base, "--format", "json"], capture_output=True, text=True, timeout=300, check=False)
     text = subprocess.run(base, capture_output=True, text=True, timeout=300, check=False).stdout
     if not said.stdout:
@@ -65,8 +73,6 @@ def main() -> int:
             scans = {w: scan(w, image, Path(tmp)) for w in SCANS}
             code, r, text = compare(scans["trivy"], scans["grype"])
             print(text)
-            meta = json.loads(scans["grype"].read_text())["metadata"]["component"]
-            print(f"::notice title=what grype says it scanned::{json.dumps(meta)[:900]}")
             named = [x["ids"] for x in r["reports"]]
             wrong = []
             if min(named) == 0:
@@ -82,8 +88,7 @@ def main() -> int:
                 wrong.append(f"grype differs from itself (exit {itself}): {reasons(own)}, {str(own['only'])[:400]}")
             print(
                 f"::{'error' if wrong else 'notice'} title=scanner compare {title}::exit {code}, "
-                f"named {named}, both {r['both']}, {reasons(r)}, images "
-                f"{[x['image'] for x in r['reports']]}; {'; '.join(wrong) or 'as expected'}".replace("\n", " ")
+                f"named {named}, both {r['both']}, {reasons(r)}; {'; '.join(wrong) or 'as expected'}".replace("\n", " ")
             )
             bad += bool(wrong)
     return 1 if bad else 0

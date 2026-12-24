@@ -36,7 +36,8 @@ _REASONS: dict[str, tuple[bool, str]] = {
     "left out": (True, "{other} found it and left it out, by its own analysis or a rule it was given"),
     "another id": (
         False,
-        "one of the two uses an id that is no CVE, for a hole of the same package: it may be the same one",
+        "one of the two uses an id that is no CVE, for a hole of the same package: it may be the same one. "
+        "grype --by-cve writes the CVE",
     ),
     "not known": (False, "{other} does not say which packages it read"),
     "another package": (True, "{other} names the same hole on another package of the same source and version"),
@@ -178,6 +179,26 @@ def _same_image(a: ImageInfo, b: ImageInfo) -> str:
     return "they share no digest and no image id"
 
 
+#: Packages that hold the kernel's headers and no kernel.
+_HEADERS = re.compile(r"kernel-headers\Z|linux-libc-dev\Z|linux-.*headers.*|linux-headers\Z")
+
+
+def _worth_knowing(left: list[_Hole]) -> list[str]:
+    """What explains many differences at once, and is a fact about the packages and ids and not about a scanner."""
+    notes = []
+    if headers := {h.id for h in left if _HEADERS.match(h.place[0][1])}:
+        notes.append(
+            f"{len(headers)} of these are holes of the kernel counted on a package of its headers. That package holds "
+            "no kernel, and a container runs the kernel of its node"
+        )
+    if temporary := {h.id for h in left if h.id.startswith("TEMP-")}:
+        notes.append(
+            f"{len(temporary)} are TEMP- ids, which Debian gives a hole that has no CVE yet: a scanner that names "
+            "holes by CVE cannot name them"
+        )
+    return notes
+
+
 def _two_ids(a: ImageInfo, b: ImageInfo) -> bool:
     return a.image_id != b.image_id and all(_DIGEST.match(i.image_id) for i in (a, b))
 
@@ -273,6 +294,7 @@ def compare(given: Iterable[tuple[str, ScanReport]], same_image: bool = False) -
     mine, theirs = ([h for h in x.holes.values() if y.same(h) is None] for x, y in ((a, b), (b, a)))
     only = {a.name: _rows(mine, theirs, b), b.name: _rows(theirs, mine, a)}
     differ = [r for held in only.values() for r in held]
+    notes += _worth_knowing([*mine, *theirs])
     unsettled = [r for r in differ if not r["settled"]]
     both = [(h, g) for h in a.holes.values() if (g := b.same(h)) is not None]
     return {
