@@ -293,7 +293,8 @@ kube-noob posture nodes -f nodes.yaml
 It holds each node to the configuration its pool wants, and finds nodes that wait in a paused pool or in one with a
 failed node, nodes that failed themselves, and nodes that are in two custom pools and so get nothing. An update that is
 still running is not determined, and the report says since when the pool calls itself updating: ask again when it is
-done. With systems built in the cluster, add `machineosconfigs`. On Flatcar it finds a node whose update waits for a reboot that somebody paused.
+done. With systems built in the cluster, add `machineosconfigs`. There a failed build is a finding too, and a pool with
+a cordoned node stays not determined, because the pool does not say whether it is that node or a new build it waits for. On Flatcar it finds a node whose update waits for a reboot that somebody paused.
 
 #### Which node first?
 

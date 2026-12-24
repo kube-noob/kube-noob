@@ -76,6 +76,7 @@ _TALOS_ENDED = {
     10: date(2025, 12, 22),
     11: date(2026, 4, 27),
     12: date(2026, 9, 3),
+    13: date(2026, 12, 23),
 }
 
 #: osImage -> the family and release of `build.os_support`. Anchored at both ends of what is read: a name that only

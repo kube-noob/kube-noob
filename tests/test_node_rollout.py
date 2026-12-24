@@ -238,7 +238,9 @@ def test_a_node_that_failed_is_a_finding_with_or_without_the_pool(state: str) ->
 @pytest.mark.parametrize("bad", ["NodeDegraded", "ImageBuildDegraded", "Degraded"])
 def test_a_pool_that_stopped_is_stuck(bad: str) -> None:
     r = run(worker("w1", current=OLD), worker("w2"), pool(bad=[bad]))
-    assert found(r)["pool-stuck"]["nodes"] == ["w1"] and bad in found(r)["pool-stuck"]["title"]
+    # No node of a pool can have an image that failed to build, whatever its annotations say.
+    late = ["w1", "w2"] if bad == "ImageBuildDegraded" else ["w1"]
+    assert found(r)["pool-stuck"]["nodes"] == late and bad in found(r)["pool-stuck"]["title"]
 
 
 def test_a_pool_that_cannot_make_its_configuration_makes_its_nodes_look_fine() -> None:
@@ -340,9 +342,18 @@ def test_an_image_annotation_that_is_empty_or_differs_is_not_done(pair: tuple[st
 
 def test_a_new_build_leaves_no_trace_on_the_nodes() -> None:
     r = run(on(A), pool(bad=["Updating"]), built())
-    assert not found(r) and "an image can be under way" in open_(r)
+    assert not found(r) and "An image can be under way" in open_(r)
     r = run(on(A), pool(bad=["ImageBuildDegraded", "Degraded"]), built())
     assert "ImageBuildDegraded" in found(r)["pool-stuck"]["title"]
+
+
+def test_the_first_build_of_a_pool_is_seen_on_the_pool_alone() -> None:
+    """No node has an image yet, and the documented export holds no MachineOSConfig."""
+    r = run(worker(), pool(bad=["ImageBuildDegraded", "Degraded"]))
+    assert "ImageBuildDegraded" in found(r)["pool-stuck"]["title"]
+    first = pool(bad=["Updating"])
+    first["status"]["conditions"][0]["message"] = "Pool is waiting for a new OS image build to start (mosc: worker)"
+    assert "no MachineOSConfig in the files" in open_(run(worker(), first))
 
 
 def test_two_answers_about_one_image_are_none() -> None:

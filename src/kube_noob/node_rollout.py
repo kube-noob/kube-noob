@@ -16,7 +16,8 @@ Flatcar's update operator writes its own annotations; a node that has them waits
 One export is one moment, and nothing in it says when this rollout began: ``Updating`` has been true since any node was
 last not ready or cordoned. So an update that is under way is not determined, however long, and the report says since
 when the pool calls itself updating. With images built in the cluster a new build leaves no trace on the nodes at all;
-there only the pool's own ``Updated`` settles that its nodes are done.
+there only the pool's own ``Updated`` settles that its nodes are done. That a pool builds images shows in the nodes'
+image annotations, in its MachineOSConfig, or, during its first build, in what its conditions say.
 """
 
 from __future__ import annotations
@@ -281,7 +282,11 @@ def _openshift(
     if current != pool.target or current != desired or (built and (not has or has != wants)):
         waiting[pool.name].append(name)
         return
-    if built or pool.name in images:
+    if _true(pool, "ImageBuildDegraded"):  # the operator clears it when no image is built for the pool
+        waiting[pool.name].append(name)
+        return
+    updating = _text(_dict(pool.conditions.get("Updating")).get("message"))
+    if built or pool.name in images or "OS image build" in updating:
         if not images.get(pool.name):
             why = (
                 "the node's system is an image built in the cluster, and no MachineOSConfig in the files says which is "
@@ -289,12 +294,15 @@ def _openshift(
             why += "the newest. Add oc get machineosconfigs -o yaml"
             out.add(Said("", f"whether the node waits for a newer image: {why}", "rollout=no-image"), name)
             return
-        if has != images[pool.name] or _true(pool, "ImageBuildDegraded"):
+        if has != images[pool.name]:
             waiting[pool.name].append(name)
             return
         if not _true(pool, "Updated"):
-            why = f"pool {pool.name} does not say that all its nodes are updated, and an image can be under way"
-            out.add(Said("", f"whether the node waits for a newer image: {why}", f"rollout=image@{pool.name}"), name)
+            since = _text(_dict(pool.conditions.get("Updated")).get("lastTransitionTime"))
+            why = f"pool {pool.name} does not say that all its nodes are updated. An image can be under way, or a node "
+            why += "of the pool is cordoned or not ready"
+            key = f"rollout=image@{pool.name}@{pool.target}@{since}"
+            out.add(Said("", f"whether the node waits for a newer image: {why}", key), name)
             return
     if state != "Done":
         what = f"the node has its configuration and has not reported that it is done ({state or 'it says no state'})"
