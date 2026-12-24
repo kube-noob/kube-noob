@@ -20,6 +20,9 @@ items:
     name: web
     namespace: shop
     uid: Deployment-web
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"web","namespace":"shop"},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"web","image":"registry.example.com/web:1.4.0","ports":[{"name":"http","containerPort":8080}],"env":[{"name":"DB_HOST","value":"db"}],"readinessProbe":{"httpGet":{"path":"/healthz","port":"http"}},"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"128Mi"}}}]}}}}
   spec:
     replicas: 3
     selector:
@@ -212,6 +215,9 @@ items:
   metadata:
     name: web
     namespace: shop
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"name":"web","namespace":"shop"},"spec":{"selector":{"app":"web"},"ports":[{"port":80,"targetPort":"http"}]}}
   spec:
     selector:
       app: web
@@ -224,6 +230,9 @@ items:
     name: db
     namespace: shop
     uid: StatefulSet-db
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"annotations":{},"name":"db","namespace":"shop"},"spec":{"replicas":1,"serviceName":"db","selector":{"matchLabels":{"app":"db"}},"template":{"metadata":{"labels":{"app":"db"}},"spec":{"containers":[{"name":"db","image":"registry.example.com/db:16.2","ports":[{"name":"sql","containerPort":5432}]}]}}}}
   spec:
     replicas: 1
     serviceName: db
@@ -272,6 +281,9 @@ items:
   metadata:
     name: db
     namespace: shop
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"name":"db","namespace":"shop"},"spec":{"selector":{"app":"db"},"ports":[{"port":5432,"targetPort":"sql"}]}}
   spec:
     selector:
       app: db
@@ -283,6 +295,9 @@ items:
   metadata:
     name: web
     namespace: shop
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"annotations":{},"name":"web","namespace":"shop"},"spec":{"rules":[{"host":"shop.example.com","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"web","port":{"number":80}}}}]}}]}}
   spec:
     rules:
     - host: shop.example.com

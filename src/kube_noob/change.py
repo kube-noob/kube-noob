@@ -10,6 +10,7 @@ that adds one container takes the others out.
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -53,20 +54,26 @@ _FILLED: dict[str, Obj] = {
     "configMap": {"defaultMode": 420}, "secret": {"defaultMode": 420}, "projected": {"defaultMode": 420},
     "downwardAPI": {"defaultMode": 420}, "serviceAccountToken": {"expirationSeconds": 3600},
     "claim": {"volumeMode": "Filesystem"},
+    "resourceFieldRef": {"divisor": "0"}, "podCondition": {"status": "True"},
 }  # fmt: skip
 _WITHIN = {
     **dict.fromkeys(("containers", "initContainers", "ephemeralContainers"), "container"), "ports": "port",
     **dict.fromkeys(("livenessProbe", "readinessProbe", "startupProbe"), "probe"), "volumeClaimTemplates": "template",
+    "onPodConditions": "podCondition",
 }  # fmt: skip
 #: Flags that are left out when they are off, so that off and not there are the same. Others, such as
 #: allowPrivilegeEscalation, tell the two apart.
-_OFF = frozenset({"hostNetwork", "hostPID", "hostIPC", "stdin", "stdinOnce", "tty", "readOnly", "paused"})
+_OFF = frozenset({"hostNetwork", "hostPID", "hostIPC", "stdin", "stdinOnce", "tty", "readOnly", "paused",
+                  "publishNotReadyAddresses"})  # fmt: skip
 #: Numbers that are left out when they are 0.
-_ZERO = frozenset({"initialDelaySeconds", "hostPort", "minReadySeconds", "nodePort"})
+_ZERO = frozenset({"initialDelaySeconds", "hostPort", "minReadySeconds", "nodePort", "healthCheckNodePort"})
+#: Amounts that stand outside `limits`, `requests` and `hard`. `value` is one only in the target of an autoscaler.
+_AMOUNTS = frozenset({"sizeLimit", "divisor", "averageValue"})
 #: Maps of a person's own words, in which an empty value is one.
 _WORDS = frozenset({"labels", "annotations", "nodeSelector", "matchLabels", "selector"})
 #: Maps that may be empty or not there. An empty one elsewhere can say something: `emptyDir: {}`.
-_EMPTY = frozenset({"limits", "requests", "labels", "annotations", "nodeSelector", "resources", "metadata", "overhead"})
+_EMPTY = frozenset({"limits", "requests", "labels", "annotations", "nodeSelector", "resources", "metadata", "overhead",
+                    "matchLabels", "volumeAttributes", "options"})  # fmt: skip
 
 
 class NotMerged(Exception):
@@ -196,8 +203,8 @@ def patched(live: Obj, patch: Any, how: str) -> Obj:
 
 @dataclass(frozen=True)
 class Undone:
-    """A field that somebody changed after the last apply. ``meant`` is that the file has another value than it had
-    then, so its author changes the field too; without it the file only says again what it said before."""
+    """A field that has another value than the file gives it. ``meant`` is that the file has another value than it had
+    at the last apply, so its author changes the field too; without it the file only says again what it said before."""
 
     path: Path
     now: Any  # None where it was taken out
@@ -209,86 +216,207 @@ def undone(live: Obj, file: Obj) -> tuple[list[Undone], list[Path]] | None:
     """What `kubectl apply` of this file takes back of the changes others made since the last one, and what it takes out
     because the file no longer names it. None when it is not known what was applied last: `apply` only compares the file
     with what is there, and says "configured" either way (G632)."""
-    last = _last(live)
-    if not last or len({o.get("apiVersion") for o in (last, file, live) if o.get("apiVersion")}) > 1:
+    last, version = _last(live), live.get("apiVersion")
+    last, file = _as_v2(last, version), _as_v2(file, version)
+    versions = [v for v in (last.get("apiVersion"), file.get("apiVersion"), version) if v is not None]
+    if not isinstance(last.get("spec"), dict) or [v for v in versions if v != versions[0]]:
         return None  # in another version a field can have another name
 
-    def told(o: Obj) -> Obj:
-        """Of the metadata only the labels and annotations are a file's to change."""
-        meta = {k: v for k, v in (o.get("metadata") or {}).items() if k in {"labels", "annotations"} and v}
-        return {"metadata": meta, "spec": o.get("spec")}
-
-    back: list[Undone] = []
-    out: list[Path] = []
-    _undone(told(last), told(file), told(live), "", "workload", (), back, out)
-    return back, out
+    walk = _Walk()
+    walk.maps(_told(last), _told(file), _told(live), "", "workload", ())
+    return walk.back, walk.out
 
 
-def _undone(
-    was: Obj, wants: Obj, now: Obj, name: str, within: str, path: Path, back: list[Undone], out: list[Path]
-) -> None:
-    within = "pod" if name == "spec" and "containers" in {*wants, *now} else within
+def overwritten(live: Obj, file: Obj) -> list[Undone]:
+    """What an apply sets to another value, when it is not known what was applied last."""
+    file = _as_v2(file, live.get("apiVersion"))
+    walk = _Walk()
+    walk.maps(_told(file), _told(file), _told(live), "", "workload", ())
+    return walk.back
 
-    def same(k: str, a: Any, b: Any) -> bool:
-        return bool(plain({k: a}, name, within) == plain({k: b}, name, within))
 
-    out += [(*path, k) for k in was if wants.get(k) is None and not same(k, now.get(k), None)]
-    for k, v in wants.items():
-        old, live = was.get(k), now.get(k)
-        if v is None or old is None or same(k, live, v) or (live is None and not v):
-            continue  # the file adds it, it is there, or the server leaves out what is off
-        inner, at = _WITHIN.get(k, ""), (*path, k)
-        if isinstance(v, dict) and isinstance(old, dict) and isinstance(live, dict):
-            _undone(old, v, live, k, inner, at, back, out)
-        elif isinstance(v, list) and isinstance(old, list) and isinstance(live, list) and (key := _key(k, v)):
-            olds, lives, news = _by(key, old, k), _by(key, live, k), _by(key, v, k)
-            out += [(*at, i) for i in olds if i in lives and i not in news]
-            for i, item in news.items():
-                if i in olds and i in lives:
-                    _undone(olds[i], item, lives[i], "", inner, (*at, i), back, out)
-                elif i in olds:
-                    back.append(Undone((*at, i), None, item, not same(k, [olds[i]], [item])))
-        elif not same(k, live, old):
-            back.append(Undone(at, live, v, not same(k, old, v)))
+def _told(o: Obj) -> Obj:
+    """What a file can change: of the metadata only the labels and annotations."""
+    meta, spec = o.get("metadata") or {}, o.get("spec") or {}
+    if not isinstance(meta, dict) or not isinstance(spec, dict):
+        raise NotMerged("its metadata or spec is not an object")
+    return {"metadata": {k: v for k, v in meta.items() if k in {"labels", "annotations"} and v}, "spec": spec}
+
+
+def _as_v2(o: Obj, live: Any) -> Obj:
+    """An autoscaler of v1 as the API server gives it in v2, in which it is read."""
+    if o.get("apiVersion") != "autoscaling/v1" or live != "autoscaling/v2" or not isinstance(o.get("spec"), dict):
+        return o
+    spec = {k: v for k, v in o["spec"].items() if k != "targetCPUUtilizationPercentage"}
+    cpu = o["spec"].get("targetCPUUtilizationPercentage")
+    target = {"type": "Utilization", "averageUtilization": 80 if cpu is None else cpu}
+    metrics = [{"type": "Resource", "resource": {"name": "cpu", "target": target}}]
+    return {**o, "apiVersion": live, "spec": {**spec, "metrics": metrics}}
+
+
+class _Walk:
+    """The file, what was applied last and what is there, side by side."""
+
+    def __init__(self) -> None:
+        self.back: list[Undone] = []
+        self.out: list[Path] = []
+
+    def maps(self, was: Obj, wants: Obj, now: Obj, name: str, within: str, path: Path) -> None:
+        within = "pod" if name == "spec" and "containers" in {*wants, *now} else within
+
+        def same(k: str, a: Any, b: Any) -> bool:
+            if k == "imagePullPolicy" and within == "container":  # what it is when it is left out goes by the image
+                return bool((a or _pull(wants.get("image"))) == (b or _pull(wants.get("image"))))
+            return bool(plain({k: a}, name, within) == plain({k: b}, name, within))
+
+        self.out += [(*path, k) for k in was if k not in wants and not same(k, now.get(k), None)]
+        for k, v in wants.items():
+            old, live, at = was.get(k), now.get(k), (*path, k)
+            if v is None or same(k, live, v):
+                continue
+            if old is None:
+                if not same(k, live, None):  # the file adds what is there already, from somebody or from the server
+                    self.back.append(Undone(at, live, v, True))
+                continue
+            inner = _WITHIN.get(k, "")
+            if isinstance(v, dict) and isinstance(old, dict) and isinstance(live, dict):
+                self.maps(old, v, live, k, inner, at)
+            elif isinstance(v, list) and isinstance(old, list) and isinstance(live, list):
+                if key := _key(k, v):
+                    self.keyed(_by(key, old, k), _by(key, v, k), _by(key, live, k), k, inner, at)
+                elif k not in _JOINED:
+                    self.whole(old, v, live, k, inner, at)
+            elif not same(k, live, old):
+                self.back.append(Undone(at, live, v, not same(k, old, v)))
+
+    def keyed(self, olds: Obj, news: Obj, lives: Obj, name: str, within: str, path: Path) -> None:
+        self.out += [(*path, i) for i in olds if i in lives and i not in news]
+        for i, item in news.items():
+            if i in olds and i in lives:
+                self.maps(olds[i], item, lives[i], "", within, (*path, i))
+            elif i in olds:
+                same = plain({name: [olds[i]]}) == plain({name: [item]})
+                self.back.append(Undone((*path, i), None, item, not same))
+
+    def whole(self, old: list[Any], new: list[Any], live: list[Any], name: str, within: str, path: Path) -> None:
+        """A list without a key is replaced as one, so an item that somebody added goes as well."""
+
+        def said(items: list[Any]) -> list[Any]:
+            return [plain(x, "", within) for x in items]
+
+        was, wants, now = said(old), said(new), said(live)
+        if now == was:
+            return
+        if len(was) == len(wants) == len(now):
+            for i, (a, b, c) in enumerate(zip(was, wants, now, strict=True)):
+                if c in (a, b):
+                    continue
+                before = len(self.back)
+                if isinstance(a, dict) and isinstance(b, dict) and isinstance(c, dict):
+                    self.maps(old[i], new[i], live[i], "", within, (*path, i))
+                if len(self.back) == before:  # it only has more than the file
+                    self.back.append(Undone((*path, i), live[i], new[i], a != b))
+            return
+        returned = [x for x in wants if x in was and x not in now]
+        self.back.append(Undone(path, live, new, was != wants and not returned and len(now) <= len(was)))
 
 
 def shown(path: Path) -> str:
-    """`spec.template.spec.containers[web].image`: what stands behind a keyed list is the key of the item."""
+    """`spec.template.spec.containers[web].image`: what stands behind a list is the key or the place of the item."""
     out, keyed = "", False
     for step in path:
-        out += f"[{str(step)[:63]}]" if keyed else f".{str(step)[:80]}"
-        keyed = not keyed and (step in _KEYS or step == "ports")
+        inside = keyed or isinstance(step, int)
+        out += f"[{str(step)[:63]}]" if inside else f".{str(step)[:80]}"
+        keyed = not inside and (step in _KEYS or step == "ports")
     return out.lstrip(".")
 
 
-def setter(live: Obj, path: Path) -> str:
-    """Who set a field last and when, by the managers the API server writes down, or "" when that is not there."""
-    found = []
-    for m in (live.get("metadata") or {}).get("managedFields") or []:
-        if not isinstance(m, dict) or m.get("subresource") == "status" or m.get("manager") == APPLIES:
-            continue
-        at, keyed = m.get("fieldsV1"), False
-        for step in path:
-            if not isinstance(at, dict):
-                break
-            at = next((v for k, v in at.items() if _is_step(str(k), step, keyed)), None)
-            keyed = not keyed and (step in _KEYS or step == "ports")
-        if isinstance(at, dict):
-            found.append((str(m.get("time") or ""), str(m.get("manager") or "")))
-    if not found:
+class Setters:
+    """Who set the fields of an object, by the managers the API server writes down."""
+
+    def __init__(self, live: Obj) -> None:
+        held = (live.get("metadata") or {}).get("managedFields")
+        self.managers = [m for m in held if isinstance(m, dict) and m.get("subresource") != "status"
+                         and isinstance(m.get("manager"), str)] if isinstance(held, list) else []  # fmt: skip
+        self._by: dict[int, dict[str | int, Any]] = {}
+
+    def _named(self, at: Obj) -> dict[str | int, Any]:
+        """The items of a keyed list by what they are named with: `k:{"name":"web"}`."""
+        if id(at) not in self._by:
+            out: dict[str | int, Any] = {}
+            for k, v in at.items():
+                try:
+                    key = loads_bounded(str(k)[2:]) if str(k).startswith("k:") else None
+                except (ValueError, RecursionError):
+                    key = None
+                for name in key.values() if isinstance(key, dict) else ():
+                    if isinstance(name, str | int):
+                        out.setdefault(name, v)
+            self._by[id(at)] = out
+        return self._by[id(at)]
+
+    def _holding(self, path: Path) -> list[Obj]:
+        found = []
+        for m in self.managers:
+            at, keyed = m.get("fieldsV1"), False
+            for step in path:
+                if not isinstance(at, dict) or not at:
+                    break  # all of it is this manager's
+                at = self._named(at).get(step) if keyed else at.get(f"f:{step}")
+                keyed = not keyed and (step in _KEYS or step == "ports")
+            if isinstance(at, dict):
+                found.append(m)
+        return found
+
+    def of(self, path: Path) -> str:
+        """Somebody else than `kubectl apply`, and the last day they wrote anything, or ""."""
+        found = [(str(m.get("time") or "")[:10], m["manager"]) for m in self._holding(path) if m["manager"] != APPLIES]
+        if not found:
+            return ""
+        when, who = max(found)
+        return f"{who[:80]}, last seen {when}" if re.fullmatch(r"\d{4}-\d\d-\d\d", when) else str(who[:80])
+
+    def maker(self) -> str:
+        """Who made the object: the one who set a field that has to be there from the start and rarely changes."""
+        for field in ("selector", "scaleTargetRef", "podSelector", "schedule", "rules", "ports", "hard"):
+            if held := self._holding(("spec", field)):
+                return str(max(held, key=lambda m: str(m.get("time") or ""))["manager"])
         return ""
-    when, who = max(found)
-    return f"{who[:80]} on {when[:10]}" if when else who[:80]
+
+    def anybody(self, path: Path) -> bool:
+        return self._holding(path) != []
+
+    def set_by(self, path: Path, manager: str) -> bool:
+        return [m for m in self._holding(path) if m["manager"] == manager] != []
+
+    def came_with_apply(self, path: Path) -> bool:
+        """Nobody but `kubectl apply` set it, so another value than the file's came in while it was applied."""
+        found = self._holding(path)
+        return bool(found) and not [m for m in found if m["manager"] != APPLIES]
 
 
-def _is_step(field: str, step: str | int, keyed: bool) -> bool:
-    if not keyed:
-        return field == f"f:{step}"
-    try:
-        key = loads_bounded(field.removeprefix("k:")) if field.startswith("k:") else None
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(key, dict) and step in key.values()
+def keeps(o: Obj, path: Path) -> bool:
+    """Whether the API has a field, by its own schema (v1.35). The server drops one it does not have."""
+    from kube_noob.schemas.validate import schema_index
+
+    group, _, version = str(o.get("apiVersion")).rpartition("/")
+    index = schema_index()
+    name = index.by_gvk.get((group, version, str(o.get("kind"))))
+    at: Any = {"$ref": f"#/definitions/{name}"} if name else None
+    for step in path:
+        while isinstance(at, dict) and "$ref" in at:
+            at = index.definitions.get(str(at["$ref"]).rpartition("/")[2])
+        if not isinstance(at, dict):
+            return True  # not known
+        if at.get("type") == "array":
+            at = at.get("items")
+        elif "properties" in at:
+            if step not in at["properties"]:
+                return False
+            at = at["properties"][step]
+        else:
+            at = at.get("additionalProperties")
+    return True
 
 
 def _kept(live: Obj, out: Obj) -> Obj:
@@ -306,7 +434,7 @@ def plain(value: Any, name: str = "", within: str = "") -> Any:
     """A value without what is written differently and means the same to the API server. ``name`` is the field it is
     in, and ``within`` what kind of thing it is. Where this is in doubt the two stay different."""
     if isinstance(value, dict):
-        if name in {"limits", "requests", "hard"}:
+        if name in {"limits", "requests", "hard", "overhead"}:
             return {k: _amount(v) for k, v in value.items() if v is not None}
         if name in _WORDS and not any(isinstance(v, dict | list) for v in value.values()):
             return {k: v for k, v in value.items() if v is not None}
@@ -320,9 +448,15 @@ def plain(value: Any, name: str = "", within: str = "") -> Any:
                 or (v is False and k in _OFF)
                 or (v == 0 and k in _ZERO)
                 or (v in ("", []) and k != "storageClassName")
+                or (v == 0 and within == "probe" and k in fills)
             ):
                 continue
-            made = plain(v, str(k), _WITHIN.get(str(k), "claim" if within == "template" and k == "spec" else ""))
+            amount = not isinstance(v, dict | list) and (k in _AMOUNTS or (k == "value" and name == "target"))
+            made = (
+                _amount(v)
+                if amount
+                else plain(v, str(k), _WITHIN.get(str(k), "claim" if within == "template" and k == "spec" else ""))
+            )
             if (k in fills and made == fills[k]) or (made == {} and k in _EMPTY):
                 continue
             out[k] = made
