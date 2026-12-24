@@ -1,0 +1,527 @@
+"""``kube-noob posture nodes``: which nodes run a version without a published fix, or a kubelet anybody can use (G618).
+
+It reads Node objects and, where given, the kubelet's settings. It reads files only and runs nothing on a node.
+
+What a Node object can and cannot say:
+
+- ``status.nodeInfo`` carries the kubelet's version, the container runtime's name and version, and the operating
+  system. It carries no version of runc or of the NVIDIA toolkit, so nothing here is an answer about them.
+- A version below the upstream fix is not proof on a vendor's build: Red Hat, GKE, EKS and others put fixes into older
+  version numbers. Where the node carries a vendor's mark, the answer is not determined, never "vulnerable" and never
+  "fine". A plain upstream number is a finding, and the report says a distribution may still have patched it.
+
+What the kubelet's settings mean depends on where they come from (kubernetes.io, "Set Kubelet Parameters Via A
+Configuration File", read 2026-12-23):
+
+- ``/configz`` answers with what the running kubelet uses, flags included. ``readOnlyPort`` is left out of it when it is
+  0 (``json:"readOnlyPort,omitempty"``), so there, and only there, a missing port is a port that is off.
+- a ``KubeletConfiguration`` file is what was asked for. A missing field takes the file format's default, which is the
+  safe one, but a flag or a drop-in file wins over it and is not in the file.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from typing import Any
+
+from kube_noob.node_fixes import CHECKED, FIXES, FRESH_DAYS, SUPPORT_SOURCE, SUPPORTED_UNTIL, Fix
+from kube_noob.yamlio import Document
+
+Obj = dict[str, Any]
+Version = tuple[int, int, int, int]
+
+_VERSION = re.compile(r"v?(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,5})([-+~].{0,100})?\Z", re.ASCII)
+_PRE = re.compile(r"-(alpha|beta|rc)(\.?\d+)?\Z", re.ASCII)
+#: What a node's operating system calls itself when a vendor builds the kubelet and the runtime for it.
+_VENDOR_OS = re.compile(r"(?i)red hat|coreos|bottlerocket|container-optimized|amazon linux|flatcar|talos|azure ?linux")
+_RUNTIMES = {"containerd": "containerd", "cri-o": "cri-o"}
+_ORDER = ("critical", "high", "medium", "low")
+_KUBELET_KIND = "KubeletConfiguration"
+_KUBELET_DOC = "https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/"
+
+_LIMITS = [
+    "A Node object carries no version of runc or of the NVIDIA container toolkit, and both had fixes for escapes to "
+    "the node in 2025 and 2026. On the node, `runc --version` and `nvidia-ctk --version` say it.",
+    "CVE-2025-1767 has no fix in any Kubernetes version: a pod with a gitRepo volume can read another pod's git "
+    "repository on the same node. Refuse gitRepo volumes by policy.",
+    "The node's kernel and its other packages are not judged.",
+]
+
+
+@dataclass(frozen=True)
+class Read:
+    """A version as a Node object states it."""
+
+    key: Version
+    shown: str
+    vendor: bool
+
+
+@dataclass
+class Node:
+    name: str
+    where: str
+    kubelet: Read | None = None
+    runtime: str = ""  # containerd | cri-o | "" when it is another, or could not be read
+    runtime_version: Read | None = None
+    system: str = ""
+    vendor: bool = False
+
+
+@dataclass
+class Finding:
+    id: str
+    severity: str
+    title: str
+    detail: str
+    fix: str
+    source: str
+    nodes: list[str] = field(default_factory=list)
+    accepted: bool = False
+
+
+@dataclass
+class _Report:
+    findings: dict[tuple[str, ...], Finding] = field(default_factory=dict)
+    unsettled: dict[str, list[str]] = field(default_factory=dict)
+    notes: dict[str, list[str]] = field(default_factory=dict)
+
+    def find(self, key: tuple[str, ...], node: str, make: Finding) -> None:
+        self.findings.setdefault(key, make).nodes.append(node)
+
+    def open(self, why: str, node: str) -> None:
+        self.unsettled.setdefault(why, []).append(node)
+
+    def note(self, what: str, node: str) -> None:
+        self.notes.setdefault(what, []).append(node)
+
+
+# -- versions -------------------------------------------------------------------------------------------------------
+
+
+def _key(text: str) -> Version:
+    """The order of a version from `node_fixes`: before "1.7.0" come its own release candidates."""
+    if text == "0":
+        return (0, 0, 0, 0)
+    a, b, c = (int(x) for x in text.split("."))
+    return (a, b, c, 1)
+
+
+def read_version(raw: object) -> Read | None:
+    """A version in a Node object, or None when it is not one this can order."""
+    m = _VERSION.match(raw) if isinstance(raw, str) else None
+    if m is None:
+        return None
+    pre = bool(m[4] and _PRE.match(m[4]))
+    return Read((int(m[1]), int(m[2]), int(m[3]), 0 if pre else 1), m[0], bool(m[4]) and not pre)
+
+
+def _within(v: Version, spans: Iterable[tuple[str, str]]) -> str | None:
+    """The end of the span ``v`` is in ("" for one without an end), or None. A span starts with its candidates."""
+    for start, end in spans:
+        low = _key(start)
+        if (low[0], low[1], low[2], 0) <= v and (not end or v < _key(end)):
+            return end
+    return None
+
+
+def _clears(component: str, v: Version, windows: bool) -> str | None:
+    """The first version at or above ``v`` that every listed fix for this component is in, or None if none is known."""
+    fixes = [f for f in FIXES if f.component == component and (windows or not f.windows_only)]
+    at, shown = v, ""
+    for _ in range(len(fixes) * 6 + 1):
+        ends = [e for f in fixes if (e := _within(at, f.affected)) is not None]
+        if not ends:
+            silent = [f for f in fixes if _within(at, f.silent) is not None]
+            return None if silent or not shown else shown
+        shown = max(ends, key=_key)
+        at = _key(shown)
+    return None
+
+
+# -- what a Node says -----------------------------------------------------------------------------------------------
+
+
+def _text(v: object) -> str:
+    return v if isinstance(v, str) else ""
+
+
+def read_nodes(files: Sequence[tuple[str, Sequence[Document]]], out: _Report) -> list[Node]:
+    found = []
+    for path, docs in files:
+        for doc in docs:
+            o = doc.data
+            if not isinstance(o, dict) or o.get("kind") != "Node" or o.get("apiVersion") != "v1":
+                continue
+            where = f"{path}:{doc.start_line}"
+            meta = o.get("metadata")
+            name = _text(meta.get("name")) if isinstance(meta, dict) else ""
+            if not name:
+                out.open("a Node without a name", where)
+                continue
+            if doc.duplicate_keys:
+                out.open("a key is written twice in the Node, and which one counts depends on the reader", name)
+                continue
+            status = o.get("status")
+            info = status.get("nodeInfo") if isinstance(status, dict) else None
+            if not isinstance(info, dict):
+                out.open("the Node has no status.nodeInfo: export it from the cluster, not from Git", name)
+                continue
+            found.append(_node(name, where, info, out))
+    for twice in sorted(n for n, times in Counter(n.name for n in found).items() if times > 1):
+        out.open("two Nodes carry this name: give one export of one cluster", twice)
+    return found
+
+
+def _node(name: str, where: str, info: Obj, out: _Report) -> Node:
+    n = Node(name, where)
+    n.kubelet = read_version(info.get("kubeletVersion"))
+    if n.kubelet is None:
+        out.open("the kubelet's version is missing or is not one this can compare", name)
+    raw = _text(info.get("containerRuntimeVersion"))
+    kind, _, version = raw.partition("://")
+    n.runtime = _RUNTIMES.get(kind, "")
+    if not n.runtime:
+        out.open("the container runtime is missing or is one this has no list of fixes for", name)
+    else:
+        n.runtime_version = read_version(version)
+        if n.runtime_version is None:
+            out.open(f"the version of {n.runtime} is missing or is not one this can compare", name)
+    n.system = _text(info.get("operatingSystem")).lower()
+    marked = [r for r in (n.kubelet, n.runtime_version) if r is not None and r.vendor]
+    n.vendor = bool(marked) or bool(_VENDOR_OS.search(_text(info.get("osImage"))))
+    return n
+
+
+def _judge_versions(n: Node, out: _Report, today: date) -> None:
+    for component, read in (("kubelet", n.kubelet), (n.runtime, n.runtime_version)):
+        if read is None:
+            continue
+        for f in FIXES:
+            if f.component == component:
+                _judge_fix(n, f, read, out)
+    if n.kubelet is None:
+        return
+    major, minor = n.kubelet.key[:2]
+    until = SUPPORTED_UNTIL.get(minor) if major == 1 else None
+    if until is None and (major != 1 or minor > max(SUPPORTED_UNTIL)):
+        out.open(f"Kubernetes {major}.{minor} is newer than the support dates this carries", n.name)
+    elif until is None or today > until:
+        ended = f"on {until}" if until else f"before {SUPPORTED_UNTIL[min(SUPPORTED_UNTIL)]}"
+        if n.vendor:
+            out.open(
+                f"upstream support for Kubernetes 1.{minor} ended {ended}; a vendor may support its own build for "
+                "longer, and this does not carry vendors' dates",
+                n.name,
+            )
+            return
+        out.find(
+            ("support", str(minor)),
+            n.name,
+            Finding(
+                "unsupported-kubelet",
+                "medium",
+                f"kubelet 1.{minor} gets no more fixes",
+                f"Upstream support ended {ended}: a hole found since then is not fixed in this version.",
+                "Upgrade to a supported minor version.",
+                SUPPORT_SOURCE,
+            ),
+        )
+
+
+def _judge_fix(n: Node, f: Fix, read: Read, out: _Report) -> None:
+    if f.windows_only and n.system != "windows":
+        if not n.system:
+            out.open(f"{f.cve} is for Windows nodes, and the Node does not say its operating system", n.name)
+        return
+    end = _within(read.key, f.affected)
+    if end is None:
+        if _within(read.key, f.silent) is not None:
+            out.open(
+                f"{f.cve}: its advisory does not say whether {f.component} {_line(read)} is affected ({f.source})",
+                n.name,
+            )
+        return
+    if n.vendor:
+        out.open(
+            f"{f.cve} ({f.severity}): {f.component} {read.shown} is below the upstream fix {end}, and this is a "
+            "vendor's build, which may carry the fix under the older number. Look it up at the vendor "
+            f"({f.source})",
+            n.name,
+        )
+        return
+    clear = _clears(f.component, read.key, n.system == "windows")
+    out.find(
+        (f.cve, read.shown),
+        n.name,
+        Finding(
+            f.cve,
+            f.severity,
+            f"{f.component} {read.shown}: {f.what}",
+            f"Fixed upstream in {end}. It takes {f.needs}. If your distribution patched this version itself, "
+            f"accept it with --accept {f.cve}.",
+            f"Upgrade {f.component} to {clear} or later, which has every fix listed here."
+            if clear
+            else f"Upgrade {f.component} to {end} or later.",
+            f.source,
+        ),
+    )
+
+
+def _line(read: Read) -> str:
+    return f"{read.key[0]}.{read.key[1]}"
+
+
+# -- the kubelet's settings -----------------------------------------------------------------------------------------
+
+
+class _Unreadable(Exception):
+    """Settings that cannot be judged, and why."""
+
+
+def _settings(docs: Sequence[Document]) -> tuple[Obj, bool]:
+    """(the settings, whether they are what the running kubelet uses)."""
+    held = [d for d in docs if d.data is not None]
+    if len(held) != 1:
+        raise _Unreadable(f"the kubelet settings file holds {len(held)} documents, not one")
+    if held[0].duplicate_keys:
+        raise _Unreadable("a key is written twice in the kubelet settings, and which one counts depends on the reader")
+    o = held[0].data
+    if isinstance(o, dict) and isinstance(o.get("kubeletconfig"), dict):
+        return o["kubeletconfig"], True
+    if isinstance(o, dict) and o.get("kind") == _KUBELET_KIND:
+        if o.get("apiVersion") != "kubelet.config.k8s.io/v1beta1":
+            raise _Unreadable("the KubeletConfiguration is not kubelet.config.k8s.io/v1beta1, the version this reads")
+        return o, False
+    raise _Unreadable("the kubelet settings file is neither the answer of /configz nor a KubeletConfiguration")
+
+
+def _at(o: Obj, *path: str) -> object:
+    """The value at ``path``, None when it is absent; a level of another shape is not an absence."""
+    at: object = o
+    for i, key in enumerate(path):
+        if at is None:
+            return None
+        if not isinstance(at, dict):
+            raise _Unreadable(f"{'.'.join(path[:i])} in the kubelet settings is not a mapping")
+        at = at.get(key)
+    return at
+
+
+def judge_settings(o: Obj, live: bool) -> tuple[list[Finding], list[str], list[str]]:
+    """(findings, what is not settled, notes) for one kubelet's settings."""
+    unsettled: list[str] = []
+    anonymous = _at(o, "authentication", "anonymous", "enabled")
+    mode = _at(o, "authorization", "mode")
+    port = _at(o, "readOnlyPort")
+    if live:
+        port = 0 if port is None else port
+    else:
+        anonymous = False if anonymous is None else anonymous
+        mode = "Webhook" if mode in (None, "") else mode
+        port = 0 if port is None else port
+    if not isinstance(anonymous, bool):
+        unsettled.append("authentication.anonymous.enabled is missing or is not true or false")
+    if mode not in ("Webhook", "AlwaysAllow"):
+        unsettled.append("authorization.mode is missing or is neither Webhook nor AlwaysAllow")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        unsettled.append("readOnlyPort is not a port number")
+        port = 0
+    found = []
+    if mode == "AlwaysAllow" and anonymous is not False:
+        found.append(
+            Finding(
+                "kubelet-open",
+                "critical" if anonymous is True else "high",
+                "the kubelet lets anybody run commands in any pod of the node"
+                if anonymous is True
+                else "the kubelet allows every request it accepts",
+                "authorization.mode is AlwaysAllow"
+                + (" and authentication.anonymous.enabled is true" if anonymous is True else "")
+                + ": whoever reaches its port 10250 can read, run and stop what is on the node.",
+                "Set authentication.anonymous.enabled: false and authorization.mode: Webhook.",
+                _KUBELET_DOC,
+            )
+        )
+    elif mode == "AlwaysAllow":
+        found.append(
+            Finding(
+                "kubelet-allows-everyone-signed-in",
+                "high",
+                "any account the kubelet accepts can run commands in any pod of the node",
+                "authorization.mode is AlwaysAllow, so the cluster's permissions are not asked.",
+                "Set authorization.mode: Webhook.",
+                _KUBELET_DOC,
+            )
+        )
+    elif anonymous is True:
+        found.append(
+            Finding(
+                "kubelet-anonymous",
+                "medium",
+                "the kubelet accepts requests without a sign-in",
+                "authentication.anonymous.enabled is true. What such a request may do is then only up to the "
+                "permissions of system:anonymous and system:unauthenticated.",
+                "Set authentication.anonymous.enabled: false.",
+                _KUBELET_DOC,
+            )
+        )
+    if port:
+        found.append(
+            Finding(
+                "kubelet-read-only-port",
+                "medium",
+                "the kubelet shows the node's pods to anybody, without a sign-in",
+                f"readOnlyPort is {port}: the names, images and environment of the node's pods are readable by "
+                "whoever reaches the port, pods included.",
+                "Set readOnlyPort: 0.",
+                _KUBELET_DOC,
+            )
+        )
+    notes = []
+    if _at(o, "seccompDefault") is not True:
+        notes.append("seccompDefault is not on: a pod that names no seccomp profile runs without one")
+    limit = _at(o, "podPidsLimit")
+    if limit is None or limit == -1:
+        notes.append("podPidsLimit is not set: one pod can use up the node's process numbers")
+    return found, unsettled, notes
+
+
+# -- the report -----------------------------------------------------------------------------------------------------
+
+
+def report(
+    files: Sequence[tuple[str, Sequence[Document]]],
+    settings: Sequence[tuple[str, Sequence[Document]]] = (),
+    accepted: Iterable[str] = (),
+    *,
+    no_overrides: bool = False,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """``settings`` is (node name, the documents of its settings file). ``no_overrides``: the caller checked that no
+    flag and no drop-in file changes what those files say. ``accepted`` names findings, by id, to show and not count."""
+    from kube_noob.sanitize import visible
+
+    today = today or datetime.now(UTC).date()
+    out = _Report()
+    nodes = read_nodes(files, out)
+    for n in nodes:
+        _judge_versions(n, out, today)
+    if files and not nodes:
+        out.open("no Node could be read from the files", "-")
+    names = {n.name for n in nodes}
+    judged: set[str] = set()
+    for name, docs in settings:
+        if name in judged:
+            out.open("two settings files are given for this node", name)
+        judged.add(name)
+        if files and name not in names:
+            out.open("settings are given for a node the files do not hold", name)
+        _one_kubelet(name, docs, out, no_overrides)
+    if settings:
+        for name in sorted(names - judged):
+            out.open("no kubelet settings are given for this node", name)
+    age = (today - CHECKED).days
+    if nodes and not 0 <= age <= FRESH_DAYS:
+        out.open(
+            f"the list of fixes was last checked on {CHECKED}: update kube-noob before relying on a node having "
+            "nothing against it",
+            "-",
+        )
+    known = {f.id for f in out.findings.values()} | {
+        f.cve for f in FIXES if [w for w in out.unsettled if w.startswith(f.cve)]
+    }
+    take = {str(a) for a in accepted}
+    for a in sorted(take - known):
+        out.open(f"nothing here is named {visible(a)}, so accepting it says nothing", "-")
+    take &= known
+    for f in out.findings.values():
+        f.accepted = f.id in take
+    settled = {w: who for w, who in out.unsettled.items() if w.split(":")[0].split(" ")[0] not in take}
+    rows = sorted(out.findings.values(), key=lambda f: (f.accepted, _ORDER.index(f.severity), f.id, f.title))
+    counted = [f for f in rows if not f.accepted]
+    return {
+        "verdict": "at-risk" if counted else "not-determined" if settled else "ok",
+        "nodes": len(nodes),
+        "kubeletSettings": len(judged),
+        "fixesChecked": CHECKED.isoformat(),
+        "findings": [
+            {
+                "id": f.id,
+                "severity": f.severity,
+                "title": visible(f.title),
+                "detail": visible(f.detail),
+                "fix": visible(f.fix),
+                "source": f.source,
+                "nodes": [visible(n) for n in sorted(set(f.nodes))],
+                "accepted": f.accepted,
+            }
+            for f in rows
+        ],
+        "notDetermined": _who(settled, visible),
+        "notes": _who(out.notes, visible),
+        "limits": [
+            *_LIMITS,
+            *([] if settings else ["The kubelet's settings are not read: give them with --kubelet-config."]),
+        ],
+    }
+
+
+def _who(rows: dict[str, list[str]], visible: Any) -> list[dict[str, Any]]:
+    return [
+        {"what": visible(what), "nodes": [visible(n) for n in sorted(set(who)) if n != "-"]}
+        for what, who in rows.items()
+    ]
+
+
+def _one_kubelet(name: str, docs: Sequence[Document], out: _Report, no_overrides: bool) -> None:
+    try:
+        o, live = _settings(docs)
+        found, unsettled, notes = judge_settings(o, live)
+    except _Unreadable as exc:
+        out.open(str(exc), name)
+        return
+    for f in found:
+        out.find((f.id, f.severity, f.detail), name, f)
+    for why in unsettled:
+        out.open(why, name)
+    for what in notes:
+        out.note(what, name)
+    if not live and not no_overrides:
+        out.open(
+            "the settings come from a file, and a flag or a drop-in file of the kubelet wins over it. Give the "
+            "answer of /configz, or --no-kubelet-overrides once you have checked there is neither",
+            name,
+        )
+
+
+def exit_code(r: dict[str, Any]) -> int:
+    return {"ok": 0, "at-risk": 1}.get(str(r["verdict"]), 5)
+
+
+def _names(nodes: list[str]) -> str:
+    more = f" and {len(nodes) - 3} more" if len(nodes) > 3 else ""
+    return ", ".join(nodes[:3]) + more
+
+
+def text(r: dict[str, Any]) -> str:
+    counts = f"{r['nodes']} node(s) read, kubelet settings of {r['kubeletSettings']}"
+    lines = [f"kube-noob posture nodes: {r['verdict']}", f"{counts}; fixes as published on {r['fixesChecked']}"]
+    for f in r["findings"]:
+        mark = "kept" if f["accepted"] else f["severity"].upper()
+        lines.append(f"{mark} {f['id']}: {f['title']}")
+        lines.append(f"  nodes: {_names(f['nodes'])}")
+        lines.append(f"  {f['detail']}")
+        lines.append("  accepted with --accept: not counted" if f["accepted"] else f"  fix: {f['fix']}")
+        lines.append(f"  source: {f['source']}")
+    for title, rows in (("not determined", r["notDetermined"]), ("worth knowing, not counted", r["notes"])):
+        if rows:
+            lines.append(f"{title}:")
+            lines += [f"  - {x['what']}" + (f" [{_names(x['nodes'])}]" if x["nodes"] else "") for x in rows]
+    lines.append("limits:")
+    lines += [f"  - {x}" for x in r["limits"]]
+    return "\n".join(lines)
