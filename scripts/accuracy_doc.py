@@ -2,9 +2,9 @@
 """The accuracy record: what kube-noob predicted on real clusters, and what happened (G614).
 
 CI predicts what a command or a broken webhook will do, does it on a disposable cluster of every supported Kubernetes
-version, and compares (scripts/plan_kind_test.py, scripts/webhook_kind_test.py). ``--add RUN`` reads the logs of one CI
-run and appends its results to docs/accuracy-record.json; without it the page docs/accuracy.md is written from that
-file, and ``--check`` fails when the two differ.
+version, and compares (scripts/plan_kind_test.py, scripts/drain_kind_test.py, scripts/webhook_kind_test.py).
+``--add RUN`` reads the logs of one CI run and appends its results to docs/accuracy-record.json; without it the page
+docs/accuracy.md is written from that file, and ``--check`` fails when the two differ.
 
 A miss is never taken out. Repeating the same commands is not new evidence, so the page leads with how many different
 predictions there are, and not with how often they were run.
@@ -30,7 +30,7 @@ REPO = "kube-noob/kube-noob"
 _JOB = re.compile(r"e2e-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
 _LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
 
-#: Every prediction there is, by its case in the two scripts, and what it asks in words.
+#: Every prediction there is, by its case in the three scripts, and what it asks in words.
 #: tests/test_accuracy_doc.py fails when a script gains a case that is not here.
 PLAN = {
     "scale-to-zero": "Scale a Deployment to 0",
@@ -45,6 +45,18 @@ PLAN = {
     "delete-statefulset": "Delete a StatefulSet with volumes",
     "delete-service": "Delete a Service",
     "delete-namespace": "Delete a namespace",
+}
+DRAIN = {
+    "drain-fits": "The evicted pod has another node to go to",
+    "drain-anti-affinity": "Three replicas that must be apart, on three nodes: one waits",
+    "drain-spread": "Three replicas spread over three nodes: one waits, since the drained node still counts",
+    "drain-spread-honor": "The same with `nodeTaintsPolicy: Honor`: none waits",
+    "drain-node-selector": "A pod tied to the node: it waits and its Service goes dark",
+    "drain-taints": "Every other node has a taint the pod does not tolerate",
+    "drain-no-cpu": "No other node has enough CPU left",
+    "drain-copies": "Four pods and room for two of them",
+    "drain-local-volume": "A StatefulSet whose volume lives on the node",
+    "drain-budget": "A disruption budget used up by a pod that waits: the drain hangs",
 }
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
@@ -65,8 +77,9 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
+         ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 
@@ -164,8 +177,9 @@ def page(record: list[dict[str, Any]]) -> str:
         "",
         "- Each prediction is one small case: a Deployment, a StatefulSet with volumes, two Services, or one webhook. "
         "Your cluster is not that small.",
-        "- `drain` and `helm uninstall` are modelled and tested, and not run on a real cluster yet.",
-        "- Clients that reach pods without a Service, and whether there is room for new pods, are not predicted.",
+        "- `helm uninstall` is modelled and tested, and not run on a real cluster yet.",
+        "- Clients that reach pods without a Service are not seen. Whether another node takes a pod is predicted for a "
+        "drain only, by the rules of the default scheduler; how many volumes a node may attach is not read.",
         "",
         "Got one that is wrong? Open an issue with the command and what happened: it becomes a case here.",
         "",

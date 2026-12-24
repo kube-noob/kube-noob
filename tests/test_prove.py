@@ -520,7 +520,6 @@ def test_a_promise_lapses() -> None:
 
 def test_a_drain_is_told_by_its_node() -> None:
     world = Live()
-    world.objects.append(_o("Node", "n1", None, spec={}))
     doc = promise(world, "kubectl drain n1 --ignore-daemonsets")
     assert "is not cordoned" in settle(doc, world)["why"][0]
     world.one("Node", "n1")["spec"]["unschedulable"] = True

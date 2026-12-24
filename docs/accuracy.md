@@ -4,7 +4,7 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**27 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 108 of 108 hold today. The record covers 14 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**37 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 148 of 148 hold today. The record covers 15 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
 ## `kube-noob plan`: what a command does
 
@@ -22,6 +22,21 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 | Delete a StatefulSet with volumes | right | right | right | right |
 | Delete a Service | right | right | right | right |
 | Delete a namespace | right | right | right | right |
+
+## `kube-noob plan 'kubectl drain ...'`: which pods no other node takes
+
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
+|---|---|---|---|---|
+| The evicted pod has another node to go to | right | right | right | right |
+| Three replicas that must be apart, on three nodes: one waits | right | right | right | right |
+| Three replicas spread over three nodes: one waits, since the drained node still counts | right | right | right | right |
+| The same with `nodeTaintsPolicy: Honor`: none waits | right | right | right | right |
+| A pod tied to the node: it waits and its Service goes dark | right | right | right | right |
+| Every other node has a taint the pod does not tolerate | right | right | right | right |
+| No other node has enough CPU left | right | right | right | right |
+| Four pods and room for two of them | right | right | right | right |
+| A StatefulSet whose volume lives on the node | right | right | right | right |
+| A disruption budget used up by a pod that waits: the drain hangs | right | right | right | right |
 
 ## `kube-noob policy outage`: what a webhook that is down does
 
@@ -59,7 +74,7 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 ## What this does not show
 
 - Each prediction is one small case: a Deployment, a StatefulSet with volumes, two Services, or one webhook. Your cluster is not that small.
-- `drain` and `helm uninstall` are modelled and tested, and not run on a real cluster yet.
-- Clients that reach pods without a Service, and whether there is room for new pods, are not predicted.
+- `helm uninstall` is modelled and tested, and not run on a real cluster yet.
+- Clients that reach pods without a Service are not seen. Whether another node takes a pod is predicted for a drain only, by the rules of the default scheduler; how many volumes a node may attach is not read.
 
 Got one that is wrong? Open an issue with the command and what happened: it becomes a case here.
