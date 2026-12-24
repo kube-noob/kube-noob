@@ -10,12 +10,12 @@ that adds one container takes the others out.
 from __future__ import annotations
 
 import copy
-import json
 from collections.abc import Iterator
 from typing import Any
 
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.receipt import digest_of
+from kube_noob.sanitize import loads_bounded
 
 Obj = dict[str, Any]
 Path = tuple[str | int, ...]
@@ -167,8 +167,8 @@ def _last(live: Obj) -> Obj:
     if text is None:
         return {}
     try:
-        found = json.loads(text)
-    except (TypeError, ValueError, RecursionError):
+        found = loads_bounded(text) if isinstance(text, str) else None
+    except (ValueError, RecursionError):
         raise NotMerged("what was applied last cannot be read from its annotation") from None
     if not isinstance(found, dict):
         raise NotMerged("what was applied last cannot be read from its annotation")
