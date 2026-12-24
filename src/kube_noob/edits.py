@@ -87,6 +87,8 @@ def apply(m: _Model, documents: list[Obj]) -> None:
     judged: list[tuple[str, str, Obj | None, Obj]] = []
     access: list[rights.Edit] = []
     for who, kind, version, ns, wanted in pairs:
+        if (version, kind) in _QUIET or kind == "ConfigMap":
+            m.unkept.append(f"{who} is applied too, and what was in it before is not kept")
         if (version, kind) in _QUIET:
             if why := _QUIET[(version, kind)]:
                 m.out.notes.append(f"{who} is applied: {why}")
@@ -143,6 +145,7 @@ def _access(m: _Model, into: list[rights.Edit], who: str, kind: str, live: Obj |
         m.out.notes.append(f"{who} already is as this leaves it")
     else:
         into.append((kind, live, after))
+        m.changes.append((kind, live, after))
 
 
 def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
@@ -292,6 +295,7 @@ def label(m: _Model) -> None:
                 after[key] = value
             else:
                 _new_labels(m, who, live, after)
+                m.changes.append((kind, live, {**live, "metadata": {**live["metadata"], "labels": after}}))
     _next_pods(m)
 
 
@@ -531,6 +535,7 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         if kind in {*_ROLLED, "ReplicaSet", "Job", "CronJob"}:
             m.edited[(kind, _ns(after), _name(after))] = (before, after)
         changing.append((who, kind, before, after, {str(p[0]) for p in found or () if p}))
+        m.changes.append((kind, before, after))
         m.touched.add(_ns(after))
         if before is not None:
             m.effects.append(("applied", _plural(kind), before, _wanted(found or {})))

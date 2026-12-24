@@ -805,6 +805,9 @@ NOT_DRIVEN: dict[str, str] = {
         "answer in the agent's hook protocol, before the boundary is in place: nothing, or one JSON document whose "
         "text went through sanitize.one_line and which is ASCII; held in tests/test_hook_proof.py",
     ),
+    "undo": "reads a live cluster and a change kept from one; it writes through _tprint and _emit, and a script whose "
+    "hostile names are quoted for a shell, held in "
+    "tests/test_undo.py::test_the_script_is_one_a_shell_reads_whatever_the_names_hold",
     "prove": "reads a live cluster and a promise made on one; hostile text in its record is driven in "
     "tests/test_prove.py::test_hostile_text_in_the_record_reaches_no_terminal",
     "drill": "exits 5 on the shared fixture, which holds no audit log or sensor events to stage a drill on; it "

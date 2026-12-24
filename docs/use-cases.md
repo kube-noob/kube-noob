@@ -1673,6 +1673,33 @@ An entry you wrote or changed yourself is left as it is. To remove them, delete 
 that before you go back to an older kube-noob: one that does not know these commands ends with exit code 2, which an agent
 takes as a block.
 
+### Put it back, and only it
+
+The change was wrong, and since then a colleague has raised a memory limit in the same Deployment. `kubectl rollout undo`
+and applying the old file take both back. This takes back the one:
+
+```bash
+kube-noob --cluster-enabled plan --keep-undo 'kubectl apply -f web.yaml -n shop'
+kubectl apply -f web.yaml -n shop
+kube-noob --cluster-enabled undo
+kube-noob --cluster-enabled undo --script > undo.sh
+```
+
+`plan --keep-undo` keeps on this machine what the command is about to change. `undo` compares that with what is there now.
+A field that still holds what the change put there goes back. One that somebody has set since is left alone and named, with
+who set it where the API server wrote that down, and then nothing of that object is touched. What was deleted is made
+again, and what was made is deleted, if nobody has changed it.
+
+Nothing is run for you. Each command in the script carries the state it was made for, so the API server refuses it when
+somebody comes in between; run `undo` again then.
+
+For an agent, `kube-noob hook install --prove` keeps this by itself around each of its commands. `kube-noob
+--cluster-enabled undo --agent --since 2h` then takes everything it changed in two hours as one change.
+
+Some things do not come back, and it says so: the data of a deleted volume, a deleted namespace, the content of a
+ConfigMap or Secret, and any value that looks like a credential, which is never written down. It exits 0 when all of it can
+be put back or already is, 1 when only part of it can and 5 when that could not be told.
+
 ### Did my agent change something that no command of it explains?
 
 A hook sees the commands an agent runs. It does not see another terminal with the same credential, a process the agent

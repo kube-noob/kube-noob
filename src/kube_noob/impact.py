@@ -656,6 +656,9 @@ class _Model:
         self.levels: dict[str, podsecurity.Policy] = {}  # namespaces that get another Pod Security level (G631)
         self.before_that: dict[str, podsecurity.Policy] = {}  # and the one each of them has now
         self.edited: dict[tuple[str, str, str], tuple[Obj | None, Obj]] = {}  # workloads: as they are, as they will be
+        # Each object the command changes, as it is and as it will be, and what is not here (kube_noob.undo, G637):
+        self.changes: list[tuple[str, Obj | None, Obj | None]] = []
+        self.unkept: list[str] = []
         self.unbound: list[Obj] = []  # accounts and the rights they lose (kube_noob.rights, G636)
         self.bound: list[Obj] = []  # and those they gain
         self.closed: list[Obj] = []
@@ -811,6 +814,7 @@ class _Model:
         if want != have:
             plural = next(p for p, k, _ in _KINDS.values() if k == kind)
             self.effects.append(("replicas", plural, o, want))
+            self.changes.append((kind, o, {**o, "spec": {**(_sub(o, "spec") or {}), "replicas": want}}))
             if want < have:  # whether the cluster has room for more is not judged, so it is not claimed
                 self.sized.append((plural, kind, o, want))
         self.touched.add(_ns(o))
@@ -859,6 +863,8 @@ class _Model:
         who = f"{kind} {_name(o)}" if kind in _CLUSTER_WIDE else f"{kind} {_ns(o)}/{_name(o)}"
         self.managed(o, who)
         self.effects.append(("absent", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
+        if _controller(o) is None:  # its controller makes the others again
+            self.changes.append((kind, o, None))
         if kind not in _CLUSTER_WIDE:
             self.touched.add(_ns(o))
         above = _controller(o)
@@ -922,6 +928,7 @@ class _Model:
             return
         self.out.deletes.append(f"namespace {name} and everything in it")
         self.effects.append(("absent", "namespaces", ns, None))
+        self.unkept.append(f"namespace {name} and everything in it is deleted, and no command brings that back")
         self.touched.add(name)
         self.managed(ns, f"namespace {name}")
         workloads = 0
@@ -977,6 +984,7 @@ class _Model:
             if (named != "Recreate" and self._held_up(who, o, rolling)) or not pods:
                 return
         if (kind, _ns(o), _name(o)) not in self.changed:
+            self.unkept.append(f"a restart of {kind} {_ns(o)}/{_name(o)} leaves nothing to put back")
             self.effects.append(("restarted", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
         self.touched.add(_ns(o))
         self.turned += pods
@@ -1129,6 +1137,9 @@ class _Model:
             self.stop(bare)
             self.out.ends.append(f"{_names(bare)} have no controller, so nothing recreates them")
         self.effects.append(("cordoned", "nodes", {"metadata": {"name": node}}, None))
+        this = next((n for n in self.items("nodes") or [] if _name(n) == node), None)
+        if this is not None and _sub(this, "spec", "unschedulable") is not True:
+            self.changes.append(("Node", this, {**this, "spec": {**(_sub(this, "spec") or {}), "unschedulable": True}}))
         self.touched |= {_ns(p) for p in evicted}
         self.evicted = evicted
         moved = [p for p in evicted if _controller(p) is not None]
@@ -1274,11 +1285,8 @@ class _Model:
     # what follows from the pods and objects that go
 
     def managed(self, o: Obj, who: str) -> None:
-        marks = {**_strings(_meta(o).get("labels")), **_strings(_meta(o).get("annotations"))}
-        if "argocd.argoproj.io/tracking-id" in marks or "argocd.argoproj.io/instance" in marks:
-            self.out.notes.append(f"{who} is managed by Argo CD, which may put it back")
-        elif any(k.endswith("toolkit.fluxcd.io/name") for k in marks):
-            self.out.notes.append(f"{who} is managed by Flux, which may put it back")
+        if by := managed_by(o):
+            self.out.notes.append(f"{who} is managed by {by}, which may put it back")
 
     def autoscaled(self, kind: str, o: Obj, want: int, have: int) -> None:
         for h in self.items("horizontalpodautoscalers", _ns(o)) or []:
@@ -1761,6 +1769,7 @@ class _Model:
         scopes = [s.strip() for s in self.args.flags.get("--scopes", "").split(",") if s.strip()]
         made = {"metadata": {"name": pos[1], "namespace": self.ns}, "spec": {"hard": {}, "scopes": scopes}}
         self._edit_quota(made, hard, there=False)
+        self.changes.append(("ResourceQuota", None, {**made, "spec": {"hard": hard, "scopes": scopes}}))
 
     def _edit_quota(self, o: Obj, hard: dict[str, Any], there: bool) -> Obj | None:
         """What an edit of a quota does. Returns the quota as it will be, or None when that is not known."""
@@ -2029,6 +2038,14 @@ class _Model:
                         f"PodDisruptionBudget {ns}/{_name(b)} asks for {floor} healthy pods and {healthy - gone} "
                         "remain (a budget does not stop a scale or a delete)"
                     )
+
+
+def managed_by(o: Obj) -> str:
+    """The GitOps tool that sets an object to what a repository says, or ""."""
+    marks = {**_strings(_meta(o).get("labels")), **_strings(_meta(o).get("annotations"))}
+    if "argocd.argoproj.io/tracking-id" in marks or "argocd.argoproj.io/instance" in marks:
+        return "Argo CD"
+    return "Flux" if any(k.endswith("toolkit.fluxcd.io/name") for k in marks) else ""
 
 
 def leaves_unasked(budget: Obj, pod: Obj) -> bool:

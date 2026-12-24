@@ -2621,6 +2621,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="with --cluster-enabled: keep what this answer claims, for `kube-noob prove` to check after the command",
     )
+    pl.add_argument(
+        "--keep-undo",
+        action="store_true",
+        help="with --cluster-enabled: keep on this machine what the command changes, for `kube-noob undo`",
+    )
     rh = sub.add_parser(
         "rehearse",
         help="Whether an upgrade that drains your nodes one by one gets to the end, and where it stops",
@@ -2666,6 +2671,24 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--record", action="store_true", help="show how often plan was right on each cluster, and each miss"
     )
     pv.add_argument("--case", metavar="FILE", help="write a miss as a case to share, with the names in it replaced")
+    ud = sub.add_parser(
+        "undo",
+        help="Put a change back, and leave alone what somebody else changed since",
+        description="For a change that `plan --keep-undo` kept before it ran, or that an agent made while the hooks of "
+        "`hook install --prove` were there. Compares what the change did with what is there now and says what can be "
+        "put back, what somebody has changed since and is left alone, and what no command brings back. --script prints "
+        "the kubectl commands; each carries the state it was made for, so the API server refuses it when somebody comes in "
+        "between. kube-noob runs none of them. Values that look like a credential are not kept. Exit codes: 0 all of "
+        "it can be put back or is already, 1 only part of it, 2 a usage error, 4 a kept change that cannot be used, 5 "
+        "not determined. Example: kube-noob --cluster-enabled undo --script > undo.sh",
+    )
+    ud.add_argument("change", nargs="*", metavar="ID", help="which changes (default: the last one kept)")
+    ud.add_argument("--agent", action="store_true", help="every change an agent made in the last day, as one")
+    ud.add_argument("--since", type=_minutes, metavar="TIME", help="with --agent: how far back, such as 90m, 2h or 3d")
+    ud.add_argument(
+        "--script", action="store_true", help="print the kubectl commands as a script, the report on stderr"
+    )
+    ud.add_argument("--list", action="store_true", help="show what is kept, for 30 days at most")
     dr = sub.add_parser(
         "drill",
         help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
@@ -5748,6 +5771,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _plan_cmd(a, s, fmt)
     if a.cmd == "rehearse":
         return _rehearse_cmd(a, s, fmt)
+    if a.cmd == "undo":
+        return _undo_cmd(a, s, fmt)
     if a.cmd == "prove":
         return _prove_cmd(a, s, fmt)
     if a.cmd == "drill":
@@ -6886,6 +6911,8 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             return impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete), None, None
         return _live_world(s, context)
 
+    if a.keep_undo and a.file:
+        raise ConfigError("--keep-undo keeps what is in a live cluster: pass --cluster-enabled, not -f")
     if a.promise and a.file:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
@@ -6894,7 +6921,16 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None
-    why = ""
+    kept: dict[str, Any] | None = None
+    why = no_undo = ""
+    if a.keep_undo:
+        from kube_noob import undo
+
+        try:
+            kept = undo.keep(result, model)
+            undo.Shelf(s.data_dir).put(kept)
+        except undo.UndoError as exc:
+            kept, no_undo = None, str(exc)
     if a.promise:
         from kube_noob import proof
 
@@ -6909,11 +6945,73 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         _tprint(impact.text(result))
         if made is not None:
             _tprint(f"promise {made['id']} is kept: after the command has run, `kube-noob --cluster-enabled prove`")
+        if kept is not None:
+            _tprint(f"what it takes to undo it is kept: `kube-noob --cluster-enabled undo {kept['id']}`")
     else:
-        _emit({**result, **({"promise": made["id"] if made else None} if a.promise else {})}, fmt)
+        extra = {"promise": made["id"] if made else None} if a.promise else {}
+        extra |= {"undo": kept["id"] if kept else None} if a.keep_undo else {}
+        _emit({**result, **extra}, fmt)
+    if no_undo:
+        print(f"nothing is kept to undo it: {sanitize.visible(no_undo)}", file=sys.stderr)
     if why:
         print(f"no promise is kept: {sanitize.visible(why)}", file=sys.stderr)
     return impact.exit_code(result)
+
+
+def _undo_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob undo` (G637)."""
+    import datetime as dt
+
+    from kube_noob import undo
+
+    shelf = undo.Shelf(s.data_dir)
+    if a.list:
+        if a.change or a.agent or a.script:
+            raise ConfigError("--list shows what is kept: give nothing else with it")
+        rows = [{k: d[k] for k in ("id", "made", "by", "command")} for d in shelf.all()]
+        if a.format == "text":
+            _tprint(
+                "\n".join(f"{r['id']}  {r['made'][:16]}  {r['by']}  {r['command']}" for r in rows) or "nothing is kept"
+            )
+        else:
+            _emit({"kept": rows}, fmt)
+        return 0
+    if a.agent and a.change:
+        raise ConfigError("--agent takes every change of an agent: give no id with it")
+    if a.since and not a.agent:
+        raise ConfigError("--since goes with --agent")
+    if not s.cluster.enabled:
+        raise ConfigError(
+            "undo compares with what is there now: pass --cluster-enabled to read the cluster (read-only)"
+        )
+    if a.agent:
+        after = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=a.since or 24 * 60)
+        docs = [d for d in shelf.all() if d["by"] == undo.HOOK and dt.datetime.fromisoformat(d["made"]) >= after]
+        if not docs:
+            raise ConfigError("no change of an agent is kept from that time (kube-noob undo --list shows what is)")
+    else:
+        docs = sorted((shelf.load(i) for i in dict.fromkeys(a.change or [shelf.last()])), key=lambda d: str(d["made"]))
+    if len({d["context"] for d in docs}) > 1:
+        raise ConfigError("these changes were made with different contexts: put them back one at a time, by id")
+    with _whole_cluster("undo"):
+        result = undo.undo(docs, _live_world(s, docs[-1]["context"])[0])
+    if a.script:
+        if result["commands"]:
+            sys.stdout.write(undo.script(result))
+        print(undo.text(result), file=sys.stderr)
+    elif a.format == "text":
+        _tprint(undo.text(result))
+    else:
+        _emit(result, fmt)
+    return undo.exit_code(result)
+
+
+def _minutes(text: str) -> int:
+    """`90m`, `2h` or `3d`, in minutes."""
+    m = re.match(r"(\d{1,4})([mhd])\Z", text, re.ASCII)
+    if m is None or not int(m[1]):
+        raise argparse.ArgumentTypeError("give a time such as 90m, 2h or 3d")
+    return int(m[1]) * {"m": 1, "h": 60, "d": 1440}[m[2]]
 
 
 def _rehearse_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
