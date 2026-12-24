@@ -141,7 +141,7 @@ def story(home: Path, log: Log) -> list[str]:
          "it says from which address its token was used")  # fmt: skip
 
     report, scripts = steps.ask(NS, pod, "--audit-log", log.now())
-    must(report["verdict"] == "way-open" and f"{NS}/{DECOY}-token" in report["did"]["secrets"],
+    must(report["verdict"] == "way-open" and f"{NS}/{DECOY}-token" in report["did"]["opened"],
          "respond has the Secret that was read")  # fmt: skip
     must(report["accountAgain"] and [x["account"] for x in report["did"]["minted"]] == [f"{NS}/web"],
          "it has the token that names no pod")  # fmt: skip
