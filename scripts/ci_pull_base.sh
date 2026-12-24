@@ -57,6 +57,18 @@ for arg in "$@"; do
   else
     ref=$arg
   fi
-  pull_one() { docker pull -q "$ref" >/dev/null; }
+  # Amazon's public mirror of Docker's official images refuses a shared runner's address once it has pulled enough
+  # ("Data limit exceeded", 2026-12-24). Google's mirror has the same images, so a tag of one is asked for there too.
+  second=
+  case $ref in
+    *@*) ;;
+    public.ecr.aws/docker/library/*) second="mirror.gcr.io/library/${ref#public.ecr.aws/docker/library/}" ;;
+  esac
+  pull_one() {
+    docker pull -q "$ref" >/dev/null && return 0
+    [ -n "$second" ] || return 1
+    echo "$ref was refused; asking for $second" >&2
+    docker pull -q "$second" >/dev/null && docker tag "$second" "$ref"
+  }
   retry "pulled $ref" pull_one || exit 1
 done

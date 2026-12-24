@@ -214,6 +214,17 @@ def test_the_pull_helper_retries_a_refused_pull(tmp_path: Path) -> None:
     assert "attempt 3" in out and DIGEST.search(_default_base("Containerfile"))
 
 
+def test_the_pull_helper_asks_a_second_mirror_for_an_official_image(tmp_path: Path) -> None:
+    code, out, calls = _helper(tmp_path, 1, "public.ecr.aws/docker/library/debian:13-slim")
+    assert code == 0 and calls == 3, out  # refused, pulled from the other mirror, tagged
+    assert "asking for mirror.gcr.io/library/debian:13-slim" in out and "attempt 1" in out
+
+
+def test_the_pull_helper_asks_no_second_mirror_for_a_digest(tmp_path: Path) -> None:
+    code, out, calls = _helper(tmp_path, 99, "public.ecr.aws/docker/library/debian@sha256:" + "0" * 64)
+    assert code == 1 and calls == 4 and "mirror.gcr.io" not in out, "a tag cannot stand for a digest"
+
+
 def test_the_pull_helper_fails_after_its_last_attempt(tmp_path: Path) -> None:
     code, out, pulls = _helper(tmp_path, 99, "registry.access.redhat.com/ubi9/ubi-minimal@sha256:" + "0" * 64)
     assert code == 1 and pulls == 4, out
