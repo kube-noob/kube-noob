@@ -202,8 +202,6 @@ class _Cluster:
             for x in readable:
                 ns = str(x.get("namespace") or ap._ns(b)) if x["kind"] == "ServiceAccount" else ""
                 self.by_subject[x["kind"], ns, x["name"]].append(i)
-        #: The namespaces whose Secrets are in the files
-        self.secrets = {ns for ns, _ in (*self.inv.legacy_accounts, *self.inv.other_secrets)}
 
     def before(self, minor: int) -> bool | None:
         """Whether the cluster is older than Kubernetes 1.``minor``, or None when the files do not settle it. The API
@@ -428,9 +426,8 @@ class _Cluster:
             for (at, secret), account in sorted(self.inv.legacy_accounts.items()):
                 if at == (ns or at) and account and (not names or secret in names):
                     yield Way(f"may read Secret {at}/{secret}, a token", _said(g), at, account=(at, account))
-            for at in [ns] if ns else sorted(self.accounts):
-                if at not in self.secrets:
-                    yield Way(f"may read Secrets in {at}", _said(g), at, unless=TOKEN_SECRETS)
+            # Whatever Secrets the files hold, only somebody who listed them knows that they are all of them.
+            yield Way(f"may read Secrets {where}", _said(g), ns, unless=TOKEN_SECRETS)
 
     def _named(self, found: tuple[ap.Grant, frozenset[str]], ns: str, does: str) -> Iterator[Way]:
         g, names = found
@@ -625,11 +622,13 @@ class _Reading:
         docs: list[Obj] = []
         for path, held in files:
             for d in held:
-                if isinstance(d.data, dict) and isinstance(d.data.get("kind"), str):
-                    docs.append(d.data)
-                else:
-                    at = f"{path}:{d.start_line}"
+                at = f"{path}:{d.start_line}"
+                if not isinstance(d.data, dict) or not isinstance(d.data.get("kind"), str):
                     self.unsettled.append((f"unread:{at}", f"{at} is no Kubernetes object: it has no kind"))
+                elif ap._get(d.data, "metadata", "namespace") in (GROUP, USER):
+                    self.unsettled.append((f"unread:{at}", f"{at} is in a namespace no cluster can have"))
+                else:
+                    docs.append(d.data)
         self.inv = ap.Inventory.from_documents(docs)
         #: Workloads of a kind the inventory leaves out: their pods say what they hold, where the files have them.
         self.others = [

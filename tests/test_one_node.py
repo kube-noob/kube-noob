@@ -442,7 +442,7 @@ def test_a_secret_that_may_be_a_token() -> None:
     assert onenode.exit_code(r) == 5 and questions(r) == ["token-secrets"] and "kubectl get secrets" in onenode.text(r)
     assert on(reads, "app")["verdict"] == "ok", "no account of app takes anything"
     plain = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": "s", "namespace": SYSTEM}}
-    assert on(reads, SYSTEM, plain)["verdict"] == "ok", "the Secrets are in the files and none is a token"
+    assert questions(on(reads, SYSTEM, plain)) == ["token-secrets"], "one Secret is not all of them"
 
 
 def test_a_pod_whose_account_is_not_in_the_files() -> None:
@@ -570,6 +570,12 @@ def test_a_workload_of_another_kind_is_said_unless_its_pods_are_there() -> None:
     assert questions(on([], "", *BOSS, held)) == ["unread:ReplicationController/ops/rc"]
     theirs = pod("rc-1", "default", "n1", "ops", owner=("ReplicationController", "rc"))
     assert on([], "", *BOSS, held, theirs)["verdict"] == "ok"
+
+
+@pytest.mark.parametrize("ns", ["User", "Group"])
+def test_a_namespace_that_reads_like_a_kind(ns: str) -> None:
+    r = on([], "", pod("p", "y", "n1", ns), account("y", ns), *bound("y", ALL, of=ns))
+    assert onenode.exit_code(r) == 5 and "no cluster can have" in str(r["notDetermined"])
 
 
 def test_a_name_is_accepted_as_it_is_printed() -> None:
