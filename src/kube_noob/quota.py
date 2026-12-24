@@ -207,8 +207,8 @@ class _Quota:
 
 
 def edited(quota: Obj, hard: dict[str, Any], pods: list[Obj]) -> Obj:
-    """The quota with other limits, once its controller has counted. ``pods`` are those of the namespace. Only what
-    counts pods is kept, since that is what is asked of it."""
+    """The quota with other limits, once its controller has counted. ``pods`` are all those of the namespace: one that
+    is finished still counts as an object. Only what counts pods is kept, since that is what is asked of it."""
     status = _dict(quota.get("status"), "its status")
     limits = {k: v for k, v in hard.items() if _of_pods(k)}
     used = {k: v for k, v in _dict(status.get("used"), "its status").items() if k in limits}
@@ -217,7 +217,8 @@ def edited(quota: Obj, hard: dict[str, Any], pods: list[Obj]) -> Obj:
         total: Sizes = dict.fromkeys(fresh, Decimal(0))
         for p in pods:
             if q.counts(p):
-                got = usage(p)
+                done = _get(p, "status", "phase") in {"Succeeded", "Failed"}
+                got = {"count/pods": Decimal(1)} if done else usage(p)
                 total = {k: v + got.get(k, Decimal(0)) for k, v in total.items()}
         used |= _plain(total)
     return {**quota, "spec": {**_dict(quota.get("spec"), "its spec"), "hard": limits},
@@ -323,6 +324,12 @@ def shapes(template: Any, pods: list[Obj], ranges: Callable[[], list[Obj]]) -> l
         return [made]
     if _same(made, alive):
         return [alive]
+    bare = _from_template(template, [])
+    if bare is not None and _same(bare, alive):
+        # Only the LimitRange is newer than the pod, and it fills what else is in the pod as well.
+        again = _from_template({"spec": alive["spec"]}, ranges())
+        if again is not None:
+            return [{**alive, "spec": again["spec"], "status": {}}]
     spec = {**made["spec"], "priorityClassName": _get(alive, "spec", "priorityClassName")}
     return [{**made, "spec": spec}, alive]
 
@@ -348,12 +355,13 @@ class Quotas:
     def __init__(self, found: list[Obj], leaving: Iterable[Obj] = ()) -> None:
         self.quotas = read_quotas(found)
         self.leaving = list(leaving)
+        self._known: dict[tuple[int, str], tuple[Freed, Sizes]] = {}
 
     def fit(self, pods: list[Obj], freed: Freed, wanted: int) -> Fit:
         """How many of ``wanted`` new pods are let in once ``freed`` are gone. ``pods`` is what `shapes` gives."""
         answers = []
-        for gone in ([], [(p, 1) for p in self.leaving]) if self.leaving else ([],):
-            answers += [self._fit(p, [*freed, *gone], wanted) for p in pods]
+        for out in (freed, [*freed, *[(p, 1) for p in self.leaving]]) if self.leaving else (freed,):
+            answers += [self._fit(p, out, wanted) for p in pods]
         if len({a.n for a in answers}) != 1:
             why = "pods that are being deleted right now still count" if len(pods) == 1 else (
                 "the pods that run do not ask for what their template now gives"
@@ -377,13 +385,16 @@ class Quotas:
             best = min(best, self._least(q, asks, self._back(q, freed), wanted), key=lambda f: f.n)
         return best
 
-    @staticmethod
-    def _back(q: _Quota, freed: Freed) -> Sizes:
+    def _back(self, q: _Quota, freed: Freed) -> Sizes:
+        # The same pods are asked about once for each workload. The list is kept, so its id stays its own.
+        if (id(freed), q.name) in self._known:
+            return self._known[(id(freed), q.name)][1]
         back: Sizes = {}
         for p, times in freed:
             if times and q.counts(p):
                 for k, v in usage(p).items():
                     back[k] = back.get(k, Decimal(0)) + v * times
+        self._known[(id(freed), q.name)] = (freed, back)
         return back
 
     def all_fit(self, needs: list[tuple[list[Obj], int]], freed: Freed) -> Fit:
@@ -495,6 +506,9 @@ class Ask:
     replicas: int = 0
     old_asked: int = 0  # what its ReplicaSets ask for now, which is more than run when some were refused before
     needs: str = ""  # an object it makes first, such as a ReplicaSet
+    missing: int = 0  # how many pods fewer than asked for run now, which are made before anything is replaced
+    in_order: bool = False  # it waits for every pod to be ready before it goes on
+    rollouts: int = 1  # how many of its ReplicaSets ask for pods
 
     @property
     def gives_room(self) -> bool:
@@ -531,16 +545,25 @@ def answer(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool | N
         n = len(ask.leaves)
         got = q.fit(like, [(p, 1) for p in ask.leaves], n)
         return Answer(got.n >= n, now - n + got.n, n - got.n, now - n, got.n, got.why)
+    if ask.missing and (first := q.fit(like, [], ask.missing)).n < ask.missing:
+        # The controller makes the missing ones first, and does not get past the refusal.
+        return Answer(False, now, 0, now, 0, first.why)
     everything = q.fit(like, [(p, 1) for p in ask.pods], now)
+    if ask.how == "surge":
+        return _rolling(q, ask, like, ready)
+    sizes = usage(ask.pods[0]) if q.quotas else {}
+    if [p for p in ask.pods[1:] if q.quotas and usage(p) != sizes] and q.fit(like, [], now).n < now:
+        raise Unknown("its pods do not all count for the same, so what the first ones free is not known")
+    down = [p for p in ask.pods if ready(p) is False]
     if ask.how == "step":
-        lost = min(now - everything.n, ask.down)
+        if everything.n < now and ask.kind == "StatefulSet" and down:
+            raise Unknown("one of its pods is not ready, and a StatefulSet may replace nothing until it is")
+        # A DaemonSet replaces those that are not ready all at once.
+        lost = min(now - everything.n, max(ask.down, len(down)))
         at_first = lost == 1 and ask.down == 1 and q.fit(like, [(ask.pods[0], 1)], 1).n < 1
         return Answer(lost == 0, now - lost, lost, 0, 0, everything.why, at_first)
-    if ask.how == "beside":
-        one = q.fit(like, [], 1)
-        why = one.why or everything.why
-        return Answer(one.n >= 1 and everything.n >= now, now, 0, now, 0, why)
-    return _rolling(q, ask, like, ready)
+    one = q.fit(like, [], 1)
+    return Answer(one.n >= 1 and everything.n >= now, now, 0, now, 0, one.why or everything.why)
 
 
 def _rolling(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool | None]) -> Answer:
@@ -571,6 +594,8 @@ def _rolling(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool |
     else:
         raise Unknown("it has too many pods to follow its rollout")
     done = old_asked == 0 and made >= n
+    if not done and ask.rollouts > 1:
+        raise Unknown(f"{why}, and a rollout is under way already, so which pods it is left with is not known")
     return Answer(done, old + made, max(0, now - old - made), old, made, "" if done else why)
 
 
@@ -604,8 +629,6 @@ def together(
     if len(asks) > 1:
         if at_once:
             try:
-                if sum(q.fit(pods, everything, 1).n for pods in like) == 0:
-                    return out  # not one of them gets a pod, whatever the others free
                 all_of_them = q.all_fit(
                     [(pods, a.count) for a, pods in zip(asks, like, strict=True)],
                     everything,
@@ -613,15 +636,19 @@ def together(
             except Unknown as exc:
                 return Together([None] * len(asks), [f"whether a quota lets all the new pods in is not known: {exc}"])
             if all_of_them.n < 1:
+                if next((1 for pods in like if q.fit(pods, everything, 1).n), None) is None:
+                    return out  # not one of them gets a pod, whatever the others free
                 return Together([None] * len(asks), [], all_of_them.why)
         elif any(not x.ok for x in known) and any(a.gives_room for a in asks):
             why = next(x.why for x in known if not x.ok)
             said = f"{why}: which of the restarts gets the room another one frees is not known"
             return Together([None] * len(asks), [said])
+    others: list[str] | None = None
     for i, (a, pods, x) in enumerate(zip(asks, like, known, strict=True)):
         if not (x.made if a.how in {"more", "swap"} else x.ok) or not _tight(q, a, pods):
             continue
-        if others := waiting():
+        others = waiting() if others is None else others
+        if others:
             out.answers[i] = None
             out.unknown.append(
                 f"{', '.join(others[:3])} {'runs' if len(others) == 1 else 'run'} fewer pods than asked for and may "

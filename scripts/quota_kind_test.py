@@ -170,7 +170,8 @@ def run_case(name: str, line: str, hard: Obj, old: int, new: int, more: Obj) -> 
             f"{stay} old and {len(after['uids']) - stay} new pods run, and the case expects {old} and {new}"
         )
     short = old + new < asked or (line == RESTART and old > 0)
-    wants = "deny" if short else "allow"
+    # One that recreates is down for a while even when all goes well.
+    wants = "deny" if short or more.get("spec") is RECREATE else "allow"
     if said["verdict"] != wants:
         problems.append(f"plan says {said['verdict']}, expected {wants}: {said['refuses']} {said['notDetermined']}")
     if code != {"allow": 0, "deny": 1}.get(said["verdict"], 5):

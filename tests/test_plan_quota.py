@@ -16,6 +16,7 @@ import yaml
 
 from kube_noob import impact, proof, quota
 from kube_noob.cli import main
+from tests import bounds
 from tests.test_plan_impact import Cluster, _o, _says
 
 Obj = dict[str, Any]
@@ -245,6 +246,99 @@ def test_a_webhook_that_changes_pods_none_of_which_runs() -> None:
     web = _app(1, run=0, boxes=[_box(requests={"cpu": "1"})])
     assert _plan(UP, [*web, q])["verdict"] == "allow"
     assert _says(_plan(UP, [*web, q, hook])["notDetermined"], "a mutating webhook may change")
+
+
+# -- found by the review -------------------------------------------------------------------------------------------
+
+
+def test_a_set_that_is_short_of_pods_never_starts_its_restart() -> None:
+    two = _quota({"pods": "2"}, {"pods": "2"})
+    r = _plan("kubectl rollout restart sts/db", [*_app(3, "StatefulSet", "db", run=2), two])
+    assert _says(r["refuses"], "does not get through, and the old pods keep running") and r["stops"] == []
+    agent = _app(2, "DaemonSet", "agent")
+    agent[0]["status"] = {"desiredNumberScheduled": 3, "currentNumberScheduled": 2}
+    assert _says(_plan("kubectl rollout restart ds/agent", [*agent, two])["refuses"], "old pods keep running")
+
+
+def test_a_job_or_a_replication_controller_may_take_the_room() -> None:
+    job = _o("Job", "load", api="batch/v1", spec={"parallelism": 3, "completions": 9}, status={})
+    running = _o("Pod", "load-a", owner=job, spec={"containers": [_box()]}, status={"phase": "Running"})
+    delete = "kubectl delete pod web-1-0"
+    r = _plan(delete, [*_app(2), job, running, FULL])
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "Job shop/load", "may take the room")
+    job["status"] = {"succeeded": 8}
+    assert _plan(delete, [*_app(2), job, running, FULL])["verdict"] == "allow", "it wants no more than the one it runs"
+    old = _o("ReplicationController", "old", spec={})
+    pod = _o("Pod", "old-a", owner=old, spec={"containers": [_box()]}, status={"phase": "Running"})
+    assert _says(_plan(delete, [*_app(2), pod, FULL])["notDetermined"], "ReplicationController shop/old")
+
+
+def test_finished_pods_count_as_objects_in_a_new_quota() -> None:
+    done = [_o("Pod", f"done-{i}", spec={"containers": [_box()]}, status={"phase": "Succeeded"}) for i in range(5)]
+    r = _plan("kubectl create quota small --hard=count/pods=5,pods=5", [*_app(), *done])
+    assert r["verdict"] == "deny" and _says(r["later"], "8 of 5 count/pods used now")
+
+
+def test_pods_of_one_set_that_differ_in_size() -> None:
+    db = _app(3, "StatefulSet", "db", boxes=[_box(requests={"cpu": "2"})])
+    pods = [o for o in db if o["kind"] == "Pod"]
+    for p, cpu, when in zip(pods, ("2", "3", "1"), ("3", "2", "1"), strict=True):
+        p["spec"]["containers"][0]["resources"]["requests"]["cpu"] = cpu
+        p["metadata"]["creationTimestamp"] = f"2026-12-0{when}T00:00:00Z"
+    r = _plan("kubectl rollout restart sts/db", [*db, _quota({"requests.cpu": "6"}, {"requests.cpu": "6"})])
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "do not all count for the same")
+
+
+def test_pods_that_are_not_ready_in_a_restart() -> None:
+    over = _quota({"pods": "5"}, {"pods": "2"})
+    db = _app(3, "StatefulSet", "db")
+    db[1]["status"]["conditions"][0]["status"] = "False"
+    r = _plan("kubectl rollout restart sts/db", [*db, _quota({"pods": "3"}, {"pods": "2"})])
+    assert r["stops"] == [] and _says(r["notDetermined"], "a StatefulSet may replace nothing until it is")
+    agent = _app(5, "DaemonSet", "agent")
+    for o in agent[1:4]:
+        o["status"]["conditions"][0]["status"] = "False"
+    assert _says(_plan("kubectl rollout restart ds/agent", [*agent, over])["refuses"], "3 fewer than now")
+
+
+def test_a_rollout_that_is_under_way_already() -> None:
+    web = _app(4, **ROLL)
+    second = copy.deepcopy(web[1])
+    second["metadata"].update(name="web-2", uid="web-2")
+    r = _plan(RESTART, [*web, second, _quota({"pods": "4"}, {"pods": "2"})])
+    assert r["refuses"] == [] and _says(r["notDetermined"], "a rollout is under way already")
+
+
+def test_several_pods_of_one_workload_are_counted_together() -> None:
+    r = _plan("kubectl delete pod web-1-0 web-1-1", [*_app(), _quota({"pods": "3"}, {"pods": "2"})])
+    assert _says(r["refuses"], "1 of 2 pods of ReplicaSet shop/web-1 is not made again")
+    assert _says(r["reduces"], "Service shop/web goes from 3 to 2")
+
+
+def test_a_limit_range_that_is_newer_than_the_pods_fills_the_next_one() -> None:
+    q = _quota({"limits.memory": "0"}, {"limits.memory": "1Gi"})
+    given = _o("LimitRange", "d", spec={"limits": [{"type": "Container", "default": {"memory": "100Mi"}}]})
+    delete = "kubectl delete pod web-1-0"
+    assert _says(_plan(delete, [*_app(), q])["refuses"], "demands a memory limit")
+    assert _plan(delete, [*_app(), q, given])["verdict"] == "allow"
+
+
+@pytest.mark.parametrize("amount", [".inf", ".nan", "1e1000000", "1e999999", "-.inf", "x", "[]"])
+def test_an_amount_no_api_server_holds_is_not_read(tmp_path: Path, amount: str) -> None:
+    text = yaml.safe_dump_all([_o("Namespace", "shop", None), *_app(), _quota({"pods": 3}, {"pods": 7777})])
+    path = tmp_path / "x.yaml"
+    for old in ("7777", "pods: 3"):
+        path.write_text(text.replace(old, amount if old == "7777" else f"pods: {amount}"), encoding="utf-8")
+        for command in ("scale deploy/web --replicas=5", "delete pod web-1-0", _patch({"pods": "1"})[8:]):
+            assert main(["plan", "-f", str(path), "--complete", f"kubectl -n shop {command}"]) == 5
+
+
+def test_deleting_many_pods_does_not_read_all_of_them_for_each() -> None:
+    n = 1500
+    objects = [*_app(n), _quota({"pods": str(n)}, {"pods": str(n)})]
+    with bounds.bounded(bounds.LINEAR, honest_seconds=0.6, guards=f"the pods of a namespace read once for {n} of them"):
+        r = _plan("kubectl delete pods --all", objects)
+    assert r["refuses"] == [] and _says(r["interrupts"], "Service shop/web")
 
 
 # -- an edit of the quota itself -----------------------------------------------------------------------------------

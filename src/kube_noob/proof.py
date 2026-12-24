@@ -191,6 +191,10 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     for owner, left in model.short.items():
         if owner in back:  # what a quota refuses does not come back
             back[owner] = min(back[owner], left)
+    for ns, kind, name in model.short:
+        sets = {_above(o) for o in world.items("replicasets", ns) or []}
+        if kind not in {"Deployment", "ReplicaSet", "StatefulSet", "DaemonSet"} and (kind, name) not in sets:
+            raise ProofError(f"nothing to promise: {kind} {ns}/{name} does not say when a quota refuses its pods")
     stuck: dict[tuple[str, str, str], int] = {}
     for p in model.stuck.values():
         owner = _top_owner(world, p)
@@ -248,6 +252,11 @@ def _top_owner(world: World, pod: Obj) -> tuple[str, str, str] | None:
         rs = next((r for r in world.items("replicasets", ns) or [] if impact._name(r) == above.get("name")), None)
         above = (impact._controller(rs) if rs is not None else None) or above
     return ns, str(above.get("kind")), str(above.get("name"))
+
+
+def _above(o: Obj) -> tuple[str, str]:
+    above = impact._controller(o) or {}
+    return str(above.get("kind")), str(above.get("name"))
 
 
 def _restarted_at(o: Obj) -> str | None:
@@ -439,8 +448,7 @@ class _Look:
         sets = [
             o
             for o in self.w.items("replicasets", ns) or []
-            if (b["kind"] == "ReplicaSet" and impact._name(o) == b["name"])
-            or any(impact._owned_by(o, "Deployment", d) for d in own)
+            if (b["kind"], b["name"]) in {("ReplicaSet", impact._name(o)), _above(o)}
         ]
         return any(
             (c.get("type"), c.get("status")) == ("ReplicaFailure", "True") or c.get("reason") == "ReplicaSetCreateError"

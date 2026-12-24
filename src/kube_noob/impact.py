@@ -184,7 +184,8 @@ def _sub(o: Any, *path: str) -> Any:
 #: is not read: `null` or a string where a list belongs would otherwise count as nothing there.
 _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "": {"metadata.name": str, "metadata.namespace": str, "metadata.labels": dict, "metadata.annotations": dict,
-         "metadata.ownerReferences": list, "metadata.ownerReferences[]": dict},
+         "metadata.ownerReferences": list, "metadata.ownerReferences[]": dict,
+         "metadata.ownerReferences[].kind": str, "metadata.ownerReferences[].name": str},
     "Pod": {"status.phase": str, "status.conditions": list, "status.conditions[]": dict, "spec.nodeName": str,
             "spec.volumes": list, "spec.volumes[]": dict, "spec.volumes[].persistentVolumeClaim": dict},
     "Deployment": {"spec": dict, "spec.replicas": int, "spec.strategy": dict, "spec.strategy.type": str,
@@ -200,6 +201,7 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
                       "spec.scopeSelector": dict, "status": dict, "status.hard": dict, "status.used": dict},
     "LimitRange": {"spec": dict, "spec.limits": list, "spec.limits[]": dict},
     "CronJob": {"spec": dict, "spec.suspend": bool},
+    "Job": {"spec": dict, "status": dict, "status.conditions": list},
     "Service": {"spec": dict, "spec.selector": dict, "spec.type": str, "spec.publishNotReadyAddresses": bool},
     "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
     "PersistentVolume": {"spec": dict, "spec.persistentVolumeReclaimPolicy": str, "spec.capacity": dict},
@@ -565,7 +567,11 @@ class _Model:
         self.crowded = False  # some of the evicted pods stay Pending, and which is not known
         self.held: set[Key] = set()  # claims a pod still mounts, which are removed only when it stops
         self.refused = False  # admission would refuse the pods this needs
+        self.returning: list[Obj] = []  # pods that go, and that their controllers make again
         self.asks: list[quota.Ask] = []  # the new pods this needs, by the workload that makes them
+        self._found: dict[tuple[str, str | None], list[Obj] | None] = {}
+        self._sets: dict[str, dict[str, Obj]] = {}  # the ReplicaSets of a namespace by name
+        self._owned: dict[str, dict[tuple[str, str], list[Obj]]] = {}
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
 
     # reading
@@ -580,6 +586,12 @@ class _Model:
 
     def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
         """What the world holds, without the objects that cannot be read, each of which is said."""
+        key = (resource, namespace)
+        if key not in self._found:
+            self._found[key] = self._items(resource, namespace)
+        return self._found[key]
+
+    def _items(self, resource: str, namespace: str | None) -> list[Obj] | None:
         found = self.w.items(resource, namespace)
         if found is None:
             return None
@@ -723,7 +735,7 @@ class _Model:
                 self.out.ends.append(f"{who} has no controller, so nothing recreates it")
             else:
                 self.replace([o])
-                self._ask_back([o])
+                self.returning.append(o)
                 if _on(self.args, "--force") and above.get("kind") == "StatefulSet":
                     self.out.notes.append(f"{who} with --force may run twice until its node confirms the first is gone")
             return
@@ -742,7 +754,7 @@ class _Model:
             pods = self.pods_of(kind, o)
             if above is not None:
                 self.replace(pods)
-                self._ask_back([p for p in pods if _active(p)])
+                self.returning += pods
                 self.out.notes.append(f"{who} is owned by {above.get('kind')} {above.get('name')}, which recreates it")
             else:
                 n = self.stop(pods)
@@ -899,7 +911,7 @@ class _Model:
         self.evicted = evicted
         moved = [p for p in evicted if _controller(p) is not None]
         self.replace(moved)
-        self._ask_back(moved)
+        self.returning += moved
         self._quota()
         # One that a quota refuses is never made, so it waits for no node.
         self._room(node, everywhere, [p for p in moved if (_ns(p), _name(p)) not in self.stopped], evicted)
@@ -1077,36 +1089,63 @@ class _Model:
             if _active(p) and above.get("kind") != "Job":
                 by.setdefault((_ns(p), str(above.get("kind")), str(above.get("name"))), []).append(p)
         for (ns, kind, name), gone in by.items():
-            plural = next((p for p, k, _ in _KINDS.values() if k == kind), None)
-            found = self.items(plural, ns) if plural in _WORKLOADS else None
-            owner = next((o for o in found or [] if _name(o) == name), None)
-            running = [p for p in self.pods(ns) if _active(p) and _owned_by(p, kind, owner)] if owner else gone
+            owner = self._workload(ns, kind, name)
             made_up: Obj = {"metadata": {"namespace": ns, "name": name}}
+            running = self._running(ns, _controller).get((kind, name), gone)
             self._ask(kind, owner or made_up, "swap", running, len(gone), leaves=gone)
+
+    def _workload(self, ns: str, kind: str, name: str) -> Obj | None:
+        plural = next((p for p, k, _ in _KINDS.values() if k == kind), None)
+        found = self.items(plural, ns) if plural in _WORKLOADS else None
+        return next((o for o in found or [] if _name(o) == name), None)
+
+    def _running(self, ns: str, of: Callable[[Obj], Any]) -> dict[tuple[str, str], list[Obj]]:
+        """The pods of a namespace that run, by the kind and name of what makes them: `_controller` for the object
+        that owns them, `self._top` for the Deployment above it."""
+        key = f"{ns}/{'own' if of is _controller else 'top'}"
+        if key not in self._owned:
+            by: dict[tuple[str, str], list[Obj]] = {}
+            for p in self.pods(ns):
+                above = of(p) if _active(p) else None
+                if above:
+                    kind, name = above[1:] if isinstance(above, tuple) else (above.get("kind"), above.get("name"))
+                    by.setdefault((str(kind), str(name)), []).append(p)
+            self._owned[key] = by
+        return self._owned[key]
 
     def _ask_rollout(self, kind: str, o: Obj, pods: list[Obj], named: Any, rolling: Obj, down: int) -> quota.Ask:
         n = len(pods)
+        if kind == "StatefulSet":
+            wants = _sub(o, "spec", "replicas")
+            missing = (1 if wants is None else wants) - len(
+                self._running(_ns(o), _controller).get((kind, _name(o)), pods)
+            )
+        elif kind == "DaemonSet":
+            wants, has = _sub(o, "status", "desiredNumberScheduled"), _sub(o, "status", "currentNumberScheduled")
+            missing = wants - has if isinstance(wants, int) and isinstance(has, int) else 0
         if kind != "Deployment":
             beside = kind == "DaemonSet" and not down
             pods = sorted(pods, key=_ordinal, reverse=True)
             return self._ask(kind, o, "beside" if beside else "step", pods, n, down=down,
-                             needs="controllerrevisions.apps")  # fmt: skip
+                             missing=max(0, missing), needs="controllerrevisions.apps")  # fmt: skip
         if named == "Recreate":
             return self._ask(kind, o, "swap", pods, n, leaves=pods, needs="replicasets.apps")
         wants = _sub(o, "spec", "replicas")
         wants = 1 if wants is None else wants
-        asked = sum(
+        asked = [
             r["spec"].get("replicas", 1)
             for r in self.items("replicasets", _ns(o)) or []
             if _owned_by(r, "Deployment", o)
-        )
+        ]
         return self._ask(
             kind, o, "surge", pods, n, down=_unavailable(rolling, wants) or 0,
             surge=_share(rolling.get("maxSurge"), "25%", wants, up=True) or 0, replicas=wants,
-            old_asked=max(asked, n), needs="replicasets.apps",
+            old_asked=max(sum(asked), n), rollouts=sum(1 for a in asked if a), needs="replicasets.apps",
         )  # fmt: skip
 
     def _quota(self) -> None:
+        returning, self.returning = self.returning, []
+        self._ask_back(returning)
         asks, self.asks = self.asks, []
         for ns in sorted({_ns(a.workload) for a in asks}):
             found = self.need("resourcequotas", ns, "whether a quota refuses the new pods is not known")
@@ -1179,16 +1218,21 @@ class _Model:
     def _waiting(self, ns: str, asks: list[quota.Ask]) -> list[str]:
         """The workloads that run fewer pods than they ask for, besides the ones this is about."""
         mine = {(a.kind, _name(a.workload)) for a in asks}
-        pods = [p for p in self.pods(ns) if _active(p)]
-        out = []
+        running = self._running(ns, _controller)
+        # What a ReplicationController asks for is not read, so one that runs a pod may want more of them.
+        out = [f"{k} {ns}/{n} (its size is not read)" for k, n in sorted(running)
+               if k == "ReplicationController" and (k, n) not in mine]  # fmt: skip
+        for o in self.need("jobs", ns, "whether a Job waits for room under the quota is not known"):
+            left = _still_wanted(o)
+            if left is None or left > len(running.get(("Job", _name(o)), ())):
+                out.append(f"Job {ns}/{_name(o)}")
         for plural, kind in (("replicasets", "ReplicaSet"), ("statefulsets", "StatefulSet")):
             for o in self.need(plural, ns, "whether another workload waits for room under the quota is not known"):
                 above = _controller(o) or {}
                 if (kind, _name(o)) in mine or (above.get("kind"), above.get("name")) in mine:
                     continue
-                if _sub(o, "spec", "replicas") != 0 and sum(1 for p in pods if _owned_by(p, kind, o)) < (
-                    1 if (n := _sub(o, "spec", "replicas")) is None else n
-                ):
+                wants = _sub(o, "spec", "replicas")
+                if len(running.get((kind, _name(o)), ())) < (1 if wants is None else wants):
                     out.append(f"{kind} {ns}/{_name(o)}")
         for o in self.items("daemonsets", ns) or []:
             wants, has = _sub(o, "status", "desiredNumberScheduled"), _sub(o, "status", "currentNumberScheduled")
@@ -1211,7 +1255,7 @@ class _Model:
         top = _controller(a.workload) if a.kind == "ReplicaSet" else None
         kind, name = (str(top.get("kind")), str(top.get("name"))) if top else (a.kind, _name(a.workload))
         ns = _ns(a.workload)
-        now = sum(1 for p in self.pods(ns) if _active(p) and self._top(p) == (ns, kind, name))
+        now = len(self._running(ns, self._top).get((kind, name), ()))
         left = self.short.get((ns, kind, name), now) + x.left - len(a.pods)
         self.short[(ns, kind, name)] = left
         if a.how == "more":
@@ -1283,7 +1327,7 @@ class _Model:
         found = self.items("resourcequotas", ns)
         if found is None:
             return
-        running = [p for p in self.pods(ns) if _sub(p, "status", "phase") not in {"Succeeded", "Failed"}]
+        running = self.pods(ns)
         try:
             before = quota.Quotas(found)
             now = [quota.edited(o, hard, running) if _name(q) == _name(o) else q for q in found]
@@ -1319,15 +1363,12 @@ class _Model:
 
     def _makers(self, ns: str) -> Iterable[tuple[str, Obj, Any, list[Obj]]]:
         """What makes pods in a namespace, each with its template and its pods. One that runs none makes none again."""
-        by: dict[tuple[str, str], list[Obj]] = {}
-        for p in self.pods(ns):
-            _, kind, name = self._top(p)
-            if _active(p) and _controller(p) is not None and kind != "Job":
-                by.setdefault((kind, name), []).append(p)
-        for (kind, name), pods in sorted(by.items()):
-            plural = next((p for p, k, _ in _KINDS.values() if k == kind), None)
-            found = self.need(plural, ns, f"what the pods of {kind} {name} ask for next is not known") if plural else []
-            owner = next((o for o in found if _name(o) == name), None)
+        for (kind, name), pods in sorted(self._running(ns, self._top).items()):
+            if kind == "Job" or _controller(pods[0]) is None:
+                continue
+            owner = self._workload(ns, kind, name)
+            if owner is None and kind in {"Deployment", "ReplicaSet", "StatefulSet", "DaemonSet"}:
+                self.miss(f"{kind} {ns}/{name} could not be read, so what its next pod asks for is not known")
             made_up: Obj = {"metadata": {"namespace": ns, "name": name}}
             yield kind, owner or made_up, _sub(owner, "spec", "template"), pods
         for o in self.need("cronjobs", ns, "whether the next run of a CronJob is let in is not known"):
@@ -1337,8 +1378,9 @@ class _Model:
     def _top(self, pod: Obj) -> tuple[str, str, str]:
         ns, above = _ns(pod), _controller(pod) or {}
         if above.get("kind") == "ReplicaSet":
-            rs = next((r for r in self.items("replicasets", ns) or [] if _name(r) == above.get("name")), None)
-            above = (_controller(rs) if rs is not None else None) or above
+            if ns not in self._sets:
+                self._sets[ns] = {_name(r): r for r in self.items("replicasets", ns) or []}
+            above = _controller(self._sets[ns].get(str(above.get("name"))) or {}) or above
         return ns, str(above.get("kind")), str(above.get("name"))
 
     def follow(self) -> None:
@@ -1531,7 +1573,7 @@ def _equality(text: str) -> dict[str, str]:
 
 def _ordinal(pod: Obj) -> int:
     tail = _name(pod).rsplit("-", 1)[-1]
-    return int(tail) if tail.isdigit() else -1
+    return int(tail) if tail.isascii() and tail.isdigit() and len(tail) < 12 else -1
 
 
 def _unavailable(rolling: Any, replicas: Any) -> int | None:
@@ -1609,6 +1651,23 @@ _FRONTS: tuple[tuple[str, str, Callable[[Obj], set[str]], Callable[[Obj], str]],
     ("routes", "Route", _route_backends, lambda o: str(_sub(o, "spec", "host") or "no host")),
     ("httproutes", "HTTPRoute", _http_backends, _http_host),
 )
+
+
+def _still_wanted(job: Obj) -> int | None:
+    """How many pods a Job runs at once now, or None when that cannot be read."""
+    if _sub(job, "spec", "suspend") is True:
+        return 0
+    for c in _sub(job, "status", "conditions") or []:
+        if isinstance(c, dict) and c.get("type") in {"Complete", "Failed", "SuccessCriteriaMet", "FailureTarget"}:
+            return 0
+    at_once, whole, done = _sub(job, "spec", "parallelism"), _sub(job, "spec", "completions"), _sub(
+        job, "status", "succeeded")  # fmt: skip
+    if any(v is not None and not isinstance(v, int) for v in (at_once, whole, done)):
+        return None
+    at_once = 1 if at_once is None else at_once
+    if whole is None and done:
+        return 0  # a work queue starts no more pods once one of them succeeded
+    return int(at_once if whole is None else min(at_once, whole - (done or 0)))
 
 
 def _count(n: int, noun: str) -> str:
