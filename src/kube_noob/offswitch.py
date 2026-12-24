@@ -221,7 +221,6 @@ def _engine(out: _Tools, o: Obj, tool: str, resource: str, maps: set[str]) -> No
     ns, name = ap._ns(o), ap._name(o)
     what, pod = f"{o['kind']} {ns}/{name}", ap._get(o, "spec", "template", "spec") or {}
     out.engines[tool].add(ns)
-    out.own.add((tool, (ns, _runs_as(pod))))
     out.add(tool, what, ns, "apps", resource, name)
     if resource == "deployments":
         out.add(tool, what, ns, "apps", "deployments/scale", name, _WRITE)
@@ -266,24 +265,30 @@ def find_tools(objects: Iterable[Obj]) -> _Tools:
         elif o.get("kind") == "Namespace" and ap._labels(o).get(_ENFORCE) in ("baseline", "restricted"):
             name = ap._name(o)
             out.add(POD_SECURITY, f"the label on Namespace {name}", name, "", "namespaces", name, _WRITE)
-    asked = _webhooks(out, [o for o in objects if o.get("kind") in _HOOKS])
+    hooks = _webhooks(out, [o for o in objects if o.get("kind") in _HOOKS])
     for tool, spaces in sorted(out.engines.items()):
-        parts = re.compile(_PARTS[tool])
-        for o in objects:  # its other controllers, beside it
-            pod = ap._get(o, "spec", "template", "spec")
-            if pod and ap._ns(o) in spaces and [i for i in guards._images([o]) if parts.search(i)]:
-                out.own.add((tool, (ap._ns(o), _runs_as(pod))))
         for ns in sorted(spaces - _IMMORTAL):
             for group, resource in (("", "namespaces"), ("project.openshift.io", "projects")):
                 out.add(tool, f"Namespace {ns}", ns, group, resource, ns, ("delete",))
-    for tool in (guards.KYVERNO, guards.GATEKEEPER, guards.KUBEARMOR):
+        # An image can be called anything. Where a tool seems to run twice, only the one that is asked is the tool.
+        true = spaces if len(spaces) == 1 else {ns for t, ns in hooks if t == tool}
+        parts = re.compile(_PARTS[tool])
+        for o in objects:
+            pod = ap._get(o, "spec", "template", "spec")
+            if pod and ap._ns(o) in true and [i for i in guards._images([o]) if parts.search(i)]:
+                out.own.add((tool, (ap._ns(o), _runs_as(pod))))
+        for ns in sorted(spaces) if tool in (guards.KYVERNO, guards.GATEKEEPER) else ():
+            if not maps.get(ns):
+                text = f"no ConfigMap of namespace {ns} is in the files, and {tool} reads its settings from one"
+                out.open.append((f"configmaps:{ns}", text))
+    for tool in sorted({t for t, _ in _POLICIES.values()} - {guards.VAP}):
         if tool in out.engines and tool not in policies:
             out.open.append((f"policies:{tool}", f"{tool} runs and the files hold no policy of it: export those too"))
         if tool in policies and tool not in out.engines:
             text = f"{tool} has policies, and what it runs as was not found in the files: export its workloads too"
             out.open.append((f"engine:{tool}", text))
-        if tool in out.engines and tool in _ASKED and tool not in asked:
-            text = f"the webhook {tool} is asked through is not in the files: export the webhook configurations"
+        if tool in out.engines and tool in (guards.KYVERNO, guards.GATEKEEPER) and tool not in {t for t, _ in hooks}:
+            text = f"the validating webhook {tool} is asked through is not in the files: export the configurations"
             out.open.append((f"webhook:{tool}", text))
     if not [o for o in objects if o.get("kind") == "Namespace"]:
         text = "no Namespace is in the files, so what Pod Security enforces is not known: export them"
@@ -291,8 +296,8 @@ def find_tools(objects: Iterable[Obj]) -> _Tools:
     return out
 
 
-def _webhooks(out: _Tools, hooks: list[Obj]) -> set[str]:
-    """Gives each webhook configuration to the tool it asks, and says which tools have one."""
+def _webhooks(out: _Tools, hooks: list[Obj]) -> set[tuple[str, str]]:
+    """Gives each webhook configuration to the tool it asks. Returns (tool, namespace) of the ones that validate."""
     found = set()
     for o in hooks:
         name, resource = ap._name(o), _HOOKS[str(o["kind"])]
@@ -300,7 +305,8 @@ def _webhooks(out: _Tools, hooks: list[Obj]) -> set[str]:
         beside = [t for t in _ASKED if out.engines.get(t, set()) & {ns for ns, _ in services}]
         called = [t for t in beside if name.startswith(_ASKED[t])]
         for tool in called or [t for t in beside if not [ns for ns, _ in services if _shared(ns)]]:
-            found.add(tool)
+            if resource == _HOOKS["ValidatingWebhookConfiguration"]:
+                found |= {(tool, ns) for ns, _ in services}
             out.add(tool, f"{o['kind']} {name}", "", _HOOK_GROUP, resource, name)
             for ns, service in sorted(services):
                 out.add(tool, f"Service {ns}/{service}", ns, "", "services", service)
@@ -324,13 +330,31 @@ class _Hold:
 
 
 class _Search:
-    def __init__(self, cluster: _Cluster, tools: _Tools) -> None:
+    """Who holds a switch, by walking back from the accounts that do to the ones that can become them. One walk for each
+    tool answers for every account, however long the way."""
+
+    def __init__(self, cluster: _Cluster, tools: _Tools, everyone: Iterable[Account]) -> None:
         self.cluster, self.tools = cluster, tools
         self.every = set(tools.names())
         self.kinds = tools.by_right()
         self.held: dict[tuple[tuple[int, ...], str], dict[str, tuple[Switch, ap.Grant]]] = {}
-        #: What the accounts of a namespace lead to, asked once: many can have the same right over it.
-        self.behind: dict[tuple[str, bool, frozenset[str]], tuple[dict[str, _Hold], list[ap.Gap]]] = {}
+        #: who can become an account, and who can become all accounts of a (namespace, running) at once
+        self.into: dict[Account, list[tuple[Account, Way]]] = defaultdict(list)
+        self.into_all: dict[tuple[str, bool], list[tuple[Account, Way]]] = defaultdict(list)
+        self.all: dict[Account, None] = {}
+        todo = deque(everyone)
+        while todo:
+            a = todo.popleft()
+            if a in self.all:
+                continue
+            self.all[a] = None
+            for w in cluster.of(a)[1]:
+                if w.account:
+                    self.into[w.account].append((a, w))
+                    todo.append(w.account)
+                else:
+                    self.into_all[w.namespace, w.running].append((a, w))
+        self.ways: dict[frozenset[str], dict[str, dict[Account, tuple[Account, Way] | None]]] = {}
 
     def direct(self, a: Account) -> dict[str, tuple[Switch, ap.Grant]]:
         """tool -> a switch of it that the account holds by its own rights, with the grant."""
@@ -361,58 +385,50 @@ class _Search:
                         out[tool] = s, x.grant
         return out
 
-    def walk(self, a: Account, allow: frozenset[str] = frozenset()) -> tuple[dict[str, _Hold], list[ap.Gap]]:
-        """tool -> how it is switched off, and the roles on the way that are not in the files."""
-        return self._walk([a], allow, ask=True)
+    def _back(self, tool: str, allow: frozenset[str]) -> dict[Account, tuple[Account, Way] | None]:
+        """Everybody who can switch the tool off -> the next account on the shortest way, or None for a holder."""
+        limits.check_time("following who can become whom")
+        next_: dict[Account, tuple[Account, Way] | None] = {}
+        for a in self.all:
+            whole = self.cluster.of(a)[0]
+            if (whole and not whole[0].secrets) or tool in self.direct(a):
+                next_[a] = None
+        todo = deque(next_)
+        done: set[tuple[str, bool]] = set()
+        while todo:
+            b = todo.popleft()
+            before = list(self.into.get(b, ()))
+            for running in (False, True):
+                held = self.cluster.running if running else self.cluster.accounts
+                for ns in (b[0], "") if b[1] in held.get(b[0], ()) else ():
+                    if (ns, running) not in done:
+                        done.add((ns, running))
+                        before += self.into_all.get((ns, running), ())
+            for a, w in before:
+                if a not in next_ and (not w.unless or w.unless in allow):
+                    next_[a] = b, w
+                    todo.append(a)
+        return next_
 
-    def _group(self, w: Way, allow: frozenset[str]) -> tuple[dict[str, _Hold], list[ap.Gap]]:
-        key = (w.namespace, w.running, allow)
-        if key not in self.behind:
-            found, gaps = self._walk(self.cluster.given(w), allow, ask=False)
-            self.behind[key] = found, list(dict.fromkeys(gaps))
-        return self.behind[key]
-
-    def _walk(
-        self, starts: list[Account], allow: frozenset[str], *, ask: bool
-    ) -> tuple[dict[str, _Hold], list[ap.Gap]]:
-        came: dict[Account, tuple[Account, Way] | None] = dict.fromkeys(starts)
-        found: dict[str, _Hold] = {}
-        gaps: list[ap.Gap] = []
-        spent: set[tuple[str, bool]] = set()
-        todo = deque(starts)
-        while todo and self.every - set(found):
-            a = todo.popleft()
-            whole, inside, unknown = self.cluster.of(a)
-            gaps += unknown
-            steps, at = [], came[a]
-            while at is not None:
-                steps.append(at)
-                at = came[at[0]]
-            steps.reverse()
+    def walk(self, a: Account, allow: frozenset[str] = frozenset()) -> dict[str, _Hold]:
+        """tool -> how it is switched off."""
+        if allow not in self.ways:
+            self.ways[allow] = {tool: self._back(tool, allow) for tool in sorted(self.every)}
+        out = {}
+        for tool, next_ in self.ways[allow].items():
+            if a not in next_:
+                continue
+            steps, at = [], a
+            while (on := next_[at]) is not None:
+                steps.append((at, on[1]))
+                at = on[0]
+            whole = self.cluster.of(at)[0]
             if whole and not whole[0].secrets:
-                for tool in self.every - set(found):
-                    found[tool] = _Hold(steps, a, whole[0].does, whole[0].evidence)
-                break
-            for tool, (s, g) in self.direct(a).items():
-                found.setdefault(tool, _Hold(steps, a, f"may {_verbs(s)} {s.what}", _said(g)))
-            for w in inside:
-                if w.unless and w.unless not in allow:
-                    continue
-                if not w.account:
-                    if {(w.namespace, w.running), (w.namespace, False), ("", w.running), ("", False)} & spent:
-                        continue
-                    spent.add((w.namespace, w.running))
-                    known = self._group(w, allow) if ask else self.behind.get((w.namespace, w.running, allow))
-                    if known is not None:
-                        gaps += known[1]
-                        for tool, h in known[0].items():
-                            found.setdefault(tool, _Hold([*steps, (a, w), *h.steps], h.last, h.does, h.evidence))
-                        continue
-                for b in self.cluster.given(w):
-                    if b not in came:
-                        came[b] = (a, w)
-                        todo.append(b)
-        return found, gaps
+                out[tool] = _Hold(steps, at, whole[0].does, whole[0].evidence)
+            else:
+                s, g = self.direct(at)[tool]
+                out[tool] = _Hold(steps, at, f"may {_verbs(s)} {s.what}", _said(g))
+        return out
 
 
 def _control_plane(a: Account, cluster: _Cluster) -> bool:
@@ -428,6 +444,8 @@ def _control_plane(a: Account, cluster: _Cluster) -> bool:
 def _administers(a: Account, cluster: _Cluster) -> bool:
     """A user or group that may do anything: somebody has to. A way to get there is something else."""
     whole = cluster.of(a)[0]
+    if a[1].startswith("system:"):  # everybody, nobody, or every account: none of them is a person
+        return False
     return a[0] in (GROUP, USER) and bool(whole) and whole[0].does == "may do anything in the cluster"
 
 
@@ -439,7 +457,6 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
     docs = [d.data for _, held in files for d in held if isinstance(d.data, dict)]
     tools = find_tools(docs)
     cluster = read.cluster()
-    search = _Search(cluster, tools)
     everyone: set[Account] = {(ns, n) for ns, names in cluster.accounts.items() for n in names}
     for kind, _ns, name in cluster.by_subject:
         as_account = name.split(":") if kind == USER and name.startswith("system:serviceaccount:") else []
@@ -447,6 +464,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
             everyone.add((as_account[2], as_account[3]))
         elif kind in (GROUP, USER) and not name.startswith("system:node:"):
             everyone.add((kind, name))
+    search = _Search(cluster, tools, sorted(everyone))
     findings: list[dict[str, Any]] = []
     asks: dict[str, set[str]] = defaultdict(set)
     admins: list[str] = []
@@ -454,24 +472,24 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
     own: list[str] = []
     unsettled = read.unsettled + tools.open
     every = set(tools.names())
-    for a in sorted(everyone) if tools.switches else ():
+    for a in sorted(search.all) if tools.switches else ():
         who = _label(a)
-        held, gaps = search.walk(a)
+        held = search.walk(a)
         mine = {t for t, b in tools.own if b == a}
         if set(held) & mine:
             own.append(who)
-        if _control_plane(a, cluster) or _administers(a, cluster):
-            (system if _control_plane(a, cluster) else admins).append(who)
-            continue
-        judged = {t: h for t, h in held.items() if t not in mine}
-        if judged:
-            findings.append(_finding(a, judged, read))
-        if left := every - mine - set(held):
-            for q in _QUESTIONS:
-                if set(search.walk(a, frozenset([q]))[0]) & left:
-                    asks[q].add(who)
-            for g in {(g.binding, g.role_ref): g for g in gaps}.values():
+        if left := every - mine - set(held):  # said here for whoever can become it too
+            for g in {(g.binding, g.role_ref): g for g in cluster.of(a)[2]}.values():
                 unsettled.append((f"{who}:{g.role_ref}", f"what {who} may do: {g.reason} ({g.binding})"))
+        if _control_plane(a, cluster) or _administers(a, cluster):
+            if held:
+                (system if _control_plane(a, cluster) else admins).append(who)
+            continue
+        if judged := {t: h for t, h in held.items() if t not in mine}:
+            findings.append(_finding(a, judged, read))
+        for q in _QUESTIONS if left else ():
+            if set(search.walk(a, frozenset([q]))) & left:
+                asks[q].add(who)
     for q, whose in sorted(asks.items()):
         unsettled.append((q, f"{_some(sorted(whose))} {_QUESTIONS[q]}"))
     if not tools.switches:

@@ -50,7 +50,7 @@ KYVERNO = [
 ]
 SHIELDED = named("v1", "Namespace", "shop")
 SHIELDED["metadata"]["labels"] = {"pod-security.kubernetes.io/enforce": "restricted"}
-TOOLS = [*FALCO, *KYVERNO, SHIELDED]
+TOOLS = [*FALCO, *KYVERNO, SHIELDED, named("v1", "ConfigMap", "kube-root-ca.crt", "kyverno")]
 
 
 def ask(*objects: Obj, accept: Any = ()) -> Obj:
@@ -259,13 +259,47 @@ def test_a_webhook_beside_a_sensor_is_not_the_sensors() -> None:
     assert on([rule("", "namespaces", "delete", names=["kube-system"])], "", *held)["findings"] == []
 
 
+@pytest.mark.parametrize(
+    ("kind", "name"),
+    [("Group", "system:unauthenticated"), ("User", "system:anonymous"), ("Group", "system:serviceaccounts")],
+)
+def test_nobody_in_particular_administers_a_cluster(kind: str, name: str) -> None:
+    r = on([], "", tied(kind, name, "cluster-admin"))
+    assert off(r)[f"{kind.lower()} {name}"] == ["Falco", "Kyverno", "Pod Security"]
+    assert next(f for f in r["findings"] if f["account"].endswith(name))["severity"] == "high"
+
+
+def test_an_image_that_is_called_like_the_tool_exempts_nobody() -> None:
+    fake = image(workload("Deployment", "web", "a", "app"), "registry.local/team/kyverno:1")
+    r = on([rule("policies.kyverno.io", "validatingpolicies", "delete")], "", fake)
+    assert off(r) == {"app/a": ["Kyverno"]}
+    fake = image(workload("DaemonSet", "web", "a", "app"), "team/falco:1")
+    assert off(on([rule("apps", "daemonsets", "delete")], "falco", fake)) == {"app/a": ["Falco"]}
+
+
+def test_a_long_way_takes_no_longer_for_each_account() -> None:
+    objects = [account("end", "n240"), *bound("end", [rule("apps", "daemonsets", "delete")], "falco", of="n240")]
+    for n in range(240):
+        objects += [account(f"a{n}", f"n{n}")]
+        objects += bound(f"a{n}", [rule("", "pods", "create")], f"n{n + 1}", of=f"n{n}")
+    with bounds.bounded(bounds.LINEAR, honest_seconds=0.3, guards="240 namespaces, each a step to the next"):
+        r = ask(*objects, *TOOLS)
+    assert len(r["findings"]) == 241, "each can become the last one, and that one can delete Falco"
+    assert max(len(f["ways"][0]["evidence"]) for f in r["findings"]) == 241
+
+
 def test_what_was_not_exported_is_asked_for() -> None:
     def keys(*objects: Obj) -> set[str]:
         return {x["acceptAs"] for x in ask(*objects)["notDetermined"]}
 
     assert {"policies:Kyverno", "webhook:Kyverno", "no-Namespace"} <= keys(*KYVERNO[:2])
-    assert "engine:Kyverno" in keys(KYVERNO[2])
-    assert not {k for k in keys(*TOOLS) if "Kyverno" in k or "Namespace" in k}
+    assert "engine:Kyverno" in keys(KYVERNO[2]) and "configmaps:kyverno" in keys(*KYVERNO)
+    trace = named("cilium.io/v1alpha1", "TracingPolicy", "t", spec={})
+    sensor = image(workload("DaemonSet", "tetragon", "tetragon", "kube-system"), "quay.io/cilium/tetragon:v1.6.0")
+    assert "policies:Tetragon" in keys(sensor) and "engine:Tetragon" in keys(trace)
+    mutating = {**KYVERNO[3], "kind": "MutatingWebhookConfiguration"}
+    assert "webhook:Kyverno" in keys(*KYVERNO[:3], mutating), "the one that validates is another object"
+    assert keys(*TOOLS) == set()
 
 
 def test_the_evidence_is_the_rule_that_names_it() -> None:

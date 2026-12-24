@@ -189,7 +189,7 @@ def main() -> int:
     report = offswitch.report(files)
     print(offswitch.text(report))
     said = {f["account"]: set(f["tools"]) for f in report["findings"]}
-    search = offswitch._Search(_Reading(files).cluster(), offswitch.find_tools(export))
+    search = offswitch._Search(_Reading(files).cluster(), offswitch.find_tools(export), [])
     view = json.loads(must("config", "view", "--raw", "--minify", "-o", "json"))["clusters"][0]["cluster"]
     node = next(o["metadata"]["name"] for o in export if o["kind"] == "Node")
     accounts = sorted(
