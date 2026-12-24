@@ -249,7 +249,7 @@ def _constraint(spec: Obj) -> tuple[bool | None, str]:
         }
         if one.get("action") == "deny" and points & {"validation.gatekeeper.sh", "*"}:
             return True, "it denies at admission"
-        native = native or (one.get("action") == "deny" and "vap.k8s.io" in points)
+        native = native or (one.get("action") == "deny" and bool(points & {"vap.k8s.io"}))
     if native:
         return None, "it denies only through a ValidatingAdmissionPolicy that Gatekeeper may or may not have made"
     return False, "it is scoped, and denies nowhere at admission"
