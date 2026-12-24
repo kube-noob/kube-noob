@@ -71,6 +71,16 @@ def check(node: str, cluster: str) -> list[str]:
     build("kube-noob.test/by-hand:dev", "three")
     run("kind", "load", "docker-image", "kube-noob.test/by-hand:dev", "--name", cluster)
     start("by-hand", "kube-noob.test/by-hand:dev")
+    loaded = "kube-noob.test/by-hand:dev"
+    # The kubelet writes down what images its node has every few minutes.
+    end = time.monotonic() + 420
+    while time.monotonic() < end:
+        names = json.dumps(json.loads(run("kubectl", "get", "node", node, "-o", "json"))["status"].get("images"))
+        if loaded in names and f"{image}@{first}" in names and f"{image}@{second}" in names:
+            break
+        time.sleep(5)
+    else:
+        return [f"the node never listed the images: {names}"]
     with tempfile.TemporaryDirectory() as tmp:
         export = Path(tmp) / "export.yaml"
         parts = [run("kubectl", "-n", SPACE, "get", "pods", "-o", "yaml"), run("kubectl", "get", "nodes", "-o", "yaml")]
@@ -80,8 +90,8 @@ def check(node: str, cluster: str) -> list[str]:
     print(told.stdout, told.stderr)
     r: Obj = json.loads(told.stdout)
     problems = []
-    got = {f["acceptAs"]: f for f in r["findings"]}
-    if set(got) != {f"tag:{image}:1", "loaded:kube-noob.test/by-hand:dev"}:
+    got = {str(f["acceptAs"]).partition("#")[0]: f for f in r["findings"]}
+    if set(got) != {f"tag:{image}:1", f"not-pulled:{loaded}"}:
         problems.append(f"the findings are {sorted(got)}")
     moved = got.get(f"tag:{image}:1", {})
     if not all(d in str(moved.get("detail")) for d in (first, second)):

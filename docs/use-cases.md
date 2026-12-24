@@ -1832,8 +1832,8 @@ objects of the tools on a real cluster and tries each switch with the token of e
 ### Is what runs the image we asked for?
 
 A manifest names an image by a tag, and somebody can move a tag. A pod started before the move and one started after it
-run different images, and both say `web:1.4`. An image loaded on a node by hand never passed your registry, its scanner
-or a signature check.
+run different images, and both say `web:1.4`. An image loaded on a node by hand never passed what your cluster checks at
+a pull.
 
 ```bash
 kubectl get pods -A -o yaml > export/pods.yaml
@@ -1842,19 +1842,21 @@ kube-noob posture images -f export/
 ```
 
 ```text
-MEDIUM registry.example.com/web:1.4 is 2 digests on amd64 nodes
+MEDIUM registry.example.com/web:1.4 stands for 2 digests
   containers: shop/web-7d9-0[web], shop/web-7d9-1[web], shop/web-7d9-2[web]
-  Pods that ask for the same tag do not run under the same digest, so the tag does not say what runs: sha256:9f2c... in 2 pods, sha256:41aa... in 1 pod.
 ```
 
-It compares what each container asks for with the digest in the pod's status. It exits 0 when every digest that was asked
-for is the one that runs and every tag stands for one, 1 for a tag with several digests or an image that came from no
-registry, and 5 when the files do not settle it. It also prints what to write to pin each tag. What is meant to be so is
-kept with `--accept`.
+It compares what each container asks for with the digest in the pod's status and with the names the image has in its
+node's own list. It exits 0 when it finds nothing, 1 for a tag that was given out as several digests or an image the
+kubelet did not pull, 4 when the files hold more than 20,000 objects, and 5 when they do not settle it. For each tag with
+one digest it prints what to write to pin it. What is meant to be so is kept with `--accept`, for the digests that were
+seen and no others.
 
-- One image can have several digests. So another digest than the one asked for is not determined, and never "wrong image".
-- Two digests for one tag are a finding on containerd nodes with the same kind of processor. CRI-O may give the digest of
-  the whole image on one node and of a part on another, so there it is not determined.
+- One image can have several digests, so another digest than the one asked for is not determined, and never "wrong
+  image". Two digests for one tag are a finding only when the nodes' lists show that they are not two names of one image.
+- A node lists its fifty largest images with at most five names each. What is not in the list is not determined.
+- Both findings are for nodes that run containerd. CRI-O makes up a digest for an image that was loaded by hand, so there
+  such an image is not found.
 - The status is the node's word. This finds a moved tag, not somebody who controls the node.
 
 CI moves a tag between two pods on a real cluster, loads an image by hand and checks that both are found.

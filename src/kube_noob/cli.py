@@ -3661,12 +3661,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
 
     pim = posub.add_parser(
         "images",
-        help="What image each container really runs: tags that stand for several, and images no registry gave",
+        help="What image each container really runs: tags that stand for several, and images the kubelet did not pull",
         description="Compares the image each pod asks for with the one its status says it runs. Says which tags stand "
-        "for more than one digest, which images were loaded on a node and came from no registry, and what to write to "
-        "pin the rest. Give the Node objects too: images for two kinds of processor differ. Offline: it reads files "
-        "only. Exit codes: 0 every container runs what was asked for as far as a digest or a tag says it, 1 at least "
-        "one finding, 2 a usage error, 5 not determined. Example: kube-noob posture images -f pods.yaml -f nodes.yaml",
+        "for more than one digest, which images the kubelet did not pull, and what to write to pin the rest. Give the "
+        "Node objects too: they list every name an image has there, and one image can have several. Offline: it reads "
+        "files only. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 4 more objects than it "
+        "reads, 5 not determined. Example: kube-noob posture images -f pods.yaml -f nodes.yaml",
     )
     pim.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
     pim.add_argument(
@@ -3675,7 +3675,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=[],
         metavar="ID",
         help="one that is meant to be so, exactly as the report prints it, such as "
-        "'loaded:docker.io/library/web:dev': shown and not counted; repeat",
+        "'not-pulled:docker.io/library/web:dev#1f3b...': shown and not counted; repeat",
     )
 
     pos = posub.add_parser(

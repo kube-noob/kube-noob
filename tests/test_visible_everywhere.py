@@ -636,9 +636,11 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "status": {"nodeInfo": info}}
     nodes.write_text(json.dumps(node))
     pods = tmp_path / "pods.json"
-    ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64}]
+    ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64, "containerID": "containerd://1"}]
     pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": HOSTILE}, "status": {"containerStatuses": ran}}
-    pods.write_text(json.dumps({**pod, "spec": {"containers": [{"name": HOSTILE, "image": HOSTILE}]}}))
+    pod["spec"] = {"nodeName": "n", "containers": [{"name": HOSTILE, "image": HOSTILE}]}
+    held = {**node, "metadata": {"name": "n"}, "status": {"images": [{"names": [HOSTILE]}]}}
+    pods.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [held, pod]}))
     guarded = tmp_path / "guards.json"
     policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": HOSTILE}}
     guarded.write_text(json.dumps({**policy, "spec": {"rules": [{"name": HOSTILE, "validate": {}}]}}))
