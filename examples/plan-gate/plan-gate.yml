@@ -1,0 +1,49 @@
+# Copy this to .github/workflows/plan-gate.yml, and change the three lines under `env`.
+# It asks what applying the manifests of a pull request would do to what runs now, and fails when something breaks.
+name: plan-gate
+on:
+  pull_request:
+    paths: ["k8s/**"]
+
+permissions:
+  contents: read
+
+env:
+  MANIFESTS: k8s/            # what you would give to `kubectl apply -f`
+  NAMESPACE: shop
+  UNKNOWN: warn              # `fail` also stops a change whose effect is not determined
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install 'kube-noob>0.17.0'
+      - name: What would this change break?
+        env:
+          # The kubeconfig of the account in reader.yaml. GitHub gives no secrets to a pull request from a fork.
+          KUBECONFIG_READER: ${{ secrets.KUBECONFIG_READER }}
+        run: |
+          if [ -z "$KUBECONFIG_READER" ]; then
+            echo "::error title=plan-gate::there is no KUBECONFIG_READER here, so nothing was checked"; exit 1
+          fi
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/reader"
+          printf '%s' "$KUBECONFIG_READER" > "$KUBECONFIG"
+          code=0
+          kube-noob --cluster-enabled plan "kubectl -n $NAMESPACE apply -f $MANIFESTS" > "$RUNNER_TEMP/plan.txt" || code=$?
+          cat "$RUNNER_TEMP/plan.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/plan.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          case "$code" in
+            0) echo "nothing that runs is lost" ;;
+            1) echo "::error title=plan-gate::this change breaks something that runs: see the summary"; exit 1 ;;
+            5) echo "::warning title=plan-gate::part of what this change does is not determined: see the summary"
+               [ "$UNKNOWN" != fail ] || exit 1 ;;
+            *) echo "::error title=plan-gate::kube-noob could not answer (exit $code)"; exit 1 ;;
+          esac

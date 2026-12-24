@@ -1,0 +1,297 @@
+# What runs in the example: `kubectl get ... -A -o yaml` of a small shop, cut down to what `plan` reads.
+apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+    labels:
+      kubernetes.io/metadata.name: shop
+- apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: kube-system
+    labels:
+      kubernetes.io/metadata.name: kube-system
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+    namespace: shop
+    uid: Deployment-web
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: web
+    template:
+      metadata:
+        labels:
+          app: web
+      spec:
+        containers:
+        - name: web
+          image: registry.example.com/web:1.4.0
+          ports:
+          - name: http
+            containerPort: 8080
+          env:
+          - name: DB_HOST
+            value: db
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 128Mi
+- apiVersion: apps/v1
+  kind: ReplicaSet
+  metadata:
+    name: web-7d9
+    namespace: shop
+    uid: ReplicaSet-web-7d9
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: web
+      uid: Deployment-web
+      controller: true
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: web
+    template:
+      metadata:
+        labels:
+          app: web
+      spec:
+        containers:
+        - name: web
+          image: registry.example.com/web:1.4.0
+          ports:
+          - name: http
+            containerPort: 8080
+          env:
+          - name: DB_HOST
+            value: db
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 128Mi
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: web-7d9-0
+    namespace: shop
+    labels:
+      app: web
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: ReplicaSet
+      name: web-7d9
+      uid: ReplicaSet-web-7d9
+      controller: true
+  spec:
+    containers:
+    - name: web
+      image: registry.example.com/web:1.4.0
+      ports:
+      - name: http
+        containerPort: 8080
+      env:
+      - name: DB_HOST
+        value: db
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: http
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          memory: 128Mi
+  status:
+    phase: Running
+    podIP: 10.244.0.4
+    conditions:
+    - type: Ready
+      status: 'True'
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: web-7d9-1
+    namespace: shop
+    labels:
+      app: web
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: ReplicaSet
+      name: web-7d9
+      uid: ReplicaSet-web-7d9
+      controller: true
+  spec:
+    containers:
+    - name: web
+      image: registry.example.com/web:1.4.0
+      ports:
+      - name: http
+        containerPort: 8080
+      env:
+      - name: DB_HOST
+        value: db
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: http
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          memory: 128Mi
+  status:
+    phase: Running
+    podIP: 10.244.0.5
+    conditions:
+    - type: Ready
+      status: 'True'
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: web-7d9-2
+    namespace: shop
+    labels:
+      app: web
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: ReplicaSet
+      name: web-7d9
+      uid: ReplicaSet-web-7d9
+      controller: true
+  spec:
+    containers:
+    - name: web
+      image: registry.example.com/web:1.4.0
+      ports:
+      - name: http
+        containerPort: 8080
+      env:
+      - name: DB_HOST
+        value: db
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: http
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          memory: 128Mi
+  status:
+    phase: Running
+    podIP: 10.244.0.6
+    conditions:
+    - type: Ready
+      status: 'True'
+- apiVersion: v1
+  kind: Service
+  metadata:
+    name: web
+    namespace: shop
+  spec:
+    selector:
+      app: web
+    ports:
+    - port: 80
+      targetPort: http
+- apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: db
+    namespace: shop
+    uid: StatefulSet-db
+  spec:
+    replicas: 1
+    serviceName: db
+    selector:
+      matchLabels:
+        app: db
+    template:
+      metadata:
+        labels:
+          app: db
+      spec:
+        containers:
+        - name: db
+          image: registry.example.com/db:16.2
+          ports:
+          - name: sql
+            containerPort: 5432
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: db-0
+    namespace: shop
+    labels:
+      app: db
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: StatefulSet
+      name: db
+      uid: StatefulSet-db
+      controller: true
+  spec:
+    containers:
+    - name: db
+      image: registry.example.com/db:16.2
+      ports:
+      - name: sql
+        containerPort: 5432
+  status:
+    phase: Running
+    podIP: 10.244.0.9
+    conditions:
+    - type: Ready
+      status: 'True'
+- apiVersion: v1
+  kind: Service
+  metadata:
+    name: db
+    namespace: shop
+  spec:
+    selector:
+      app: db
+    ports:
+    - port: 5432
+      targetPort: sql
+- apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: web
+    namespace: shop
+  spec:
+    rules:
+    - host: shop.example.com
+      http:
+        paths:
+        - path: /
+          pathType: Prefix
+          backend:
+            service:
+              name: web
+              port:
+                number: 80
