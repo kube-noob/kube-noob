@@ -1048,6 +1048,8 @@ jobs:
         run: python scripts/drain_kind_test.py --image "$NODE_IMAGE" --out plan-drains.json
         env:
           NODE_IMAGE: ${{ matrix.node }}
+      - name: A quota refuses pods, and how many run is what was predicted (G625)
+        run: python scripts/quota_kind_test.py --out plan-quotas.json
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
@@ -1059,6 +1061,7 @@ jobs:
           path: |
             plan-consequences.json
             plan-drains.json
+            plan-quotas.json
             webhook-outage.json
           if-no-files-found: ignore
       - name: Build image and load into kind

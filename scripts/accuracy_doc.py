@@ -2,7 +2,8 @@
 """The accuracy record: what kube-noob predicted on real clusters, and what happened (G614).
 
 CI predicts what a command or a broken webhook will do, does it on a disposable cluster of every supported Kubernetes
-version, and compares (scripts/plan_kind_test.py, scripts/drain_kind_test.py, scripts/webhook_kind_test.py).
+version, and compares (scripts/plan_kind_test.py, scripts/drain_kind_test.py, scripts/quota_kind_test.py,
+scripts/webhook_kind_test.py).
 ``--add RUN`` reads the logs of one CI run and appends its results to docs/accuracy-record.json; without it the page
 docs/accuracy.md is written from that file, and ``--check`` fails when the two differ.
 
@@ -30,7 +31,7 @@ REPO = "kube-noob/kube-noob"
 _JOB = re.compile(r"e2e-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
 _LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
 
-#: Every prediction there is, by its case in the three scripts, and what it asks in words.
+#: Every prediction there is, by its case in the scripts, and what it asks in words.
 #: tests/test_accuracy_doc.py fails when a script gains a case that is not here.
 PLAN = {
     "scale-to-zero": "Scale a Deployment to 0",
@@ -58,6 +59,26 @@ DRAIN = {
     "drain-local-volume": "A StatefulSet whose volume lives on the node",
     "drain-budget": "A disruption budget used up by a pod that waits: the drain hangs",
 }
+QUOTA = {
+    "quota-scale-fits": "Scale from 3 to 5 with room for 5",
+    "quota-scale-short": "The same with room for 4: one is never made",
+    "quota-scale-cpu": "The same with CPU left for one more",
+    "quota-scale-other-scope": "A full quota that does not count these pods",
+    "quota-scale-claims": "A StatefulSet, and a quota on volume claims with room for one more",
+    "quota-restart-stuck": "Restart a Deployment under a full quota: nothing is replaced",
+    "quota-restart-fits": "The same with room for one more pod",
+    "quota-restart-one-down": "A full quota, and one pod may be down: the restart gets through",
+    "quota-restart-over": "The same over the quota: one pod is lost and the restart stops",
+    "quota-restart-recreate": "A Deployment that recreates, over the quota: one of three comes back",
+    "quota-restart-demands": "A quota that demands a limit the pods do not have: none comes back",
+    "quota-restart-limit-range": "The same with a LimitRange that gives one: all come back",
+    "quota-restart-replicasets": "No room for one more ReplicaSet",
+    "quota-restart-statefulset": "Restart a StatefulSet over its quota: the last pod is lost",
+    "quota-restart-statefulset-full": "Restart a StatefulSet under a full quota: it gets through",
+    "quota-delete-fits": "Delete a pod under a full quota: it comes back",
+    "quota-delete-over": "Delete a pod over the quota: it does not",
+    "quota-cut": "Cut a quota, then lose a pod",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -77,9 +98,10 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
+         ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 

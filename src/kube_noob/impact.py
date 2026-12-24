@@ -17,12 +17,14 @@ The verdict is `verify`'s, with its meaning:
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from kube_noob import quota
 from kube_noob.debug import shell
 from kube_noob.debug.steps import kube_root
 from kube_noob.errors import KubeNoobError
@@ -48,6 +50,7 @@ _KINDS: dict[str, tuple[str, str, str]] = {
         ("ingress ingresses ing", "ingresses", "Ingress", "networking.k8s.io"),
         ("persistentvolumeclaim persistentvolumeclaims pvc", "persistentvolumeclaims", "PersistentVolumeClaim", ""),
         ("namespace namespaces ns", "namespaces", "Namespace", ""),
+        ("resourcequota resourcequotas quota", "resourcequotas", "ResourceQuota", ""),
     )
     for spelling in spellings.split()
 }
@@ -55,7 +58,7 @@ _KINDS: dict[str, tuple[str, str, str]] = {
 _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
     "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
-    "nodes": "Node",
+    "nodes": "Node", "limitranges": "LimitRange",
     "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
     "mutatingwebhookconfigurations": "MutatingWebhookConfiguration",
 }  # fmt: skip
@@ -193,6 +196,9 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "DaemonSet": {"spec": dict, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
                   "spec.updateStrategy.rollingUpdate": dict},
     "ReplicaSet": {"spec": dict, "spec.replicas": int},
+    "ResourceQuota": {"spec": dict, "spec.hard": dict, "spec.scopes": list, "spec.scopes[]": str,
+                      "spec.scopeSelector": dict, "status": dict, "status.hard": dict, "status.used": dict},
+    "LimitRange": {"spec": dict, "spec.limits": list, "spec.limits[]": dict},
     "CronJob": {"spec": dict, "spec.suspend": bool},
     "Service": {"spec": dict, "spec.selector": dict, "spec.type": str, "spec.publishNotReadyAddresses": bool},
     "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
@@ -356,6 +362,8 @@ _FLAGS: dict[str, dict[str, bool]] = {
     "restart": {"--selector": True},
     "drain": {"--ignore-daemonsets": False, "--delete-emptydir-data": False, "--delete-local-data": False,
               "--force": False, "--grace-period": True, "--disable-eviction": False},
+    "patch": {"--patch": True, "--type": True},
+    "create": {"--hard": True, "--scopes": True, "--save-config": False},
     "uninstall": {"--keep-history": False, "--description": True, "--debug": False, "--no-hooks": False},
 }  # fmt: skip
 _FALSE = {"false", "f", "0"}
@@ -368,6 +376,7 @@ class _NotRead(Exception):
 def _parse(verb: str, words: list[str]) -> _Args:
     out = _Args(verb)
     known = _COMMON | _FLAGS[verb]
+    short = _SHORT | ({"p": "--patch"} if verb == "patch" else {})
     if verb == "uninstall":
         known = {**known, "--kube-context": True}
     i = 0
@@ -383,7 +392,7 @@ def _parse(verb: str, words: list[str]) -> _Args:
         if t.startswith("--"):
             name, eq, value = t.partition("=")
         else:
-            name, eq, value = _SHORT.get(t[1], t[:2]), "=" if len(t) > 2 else "", t[2:].removeprefix("=")
+            name, eq, value = short.get(t[1], t[:2]), "=" if len(t) > 2 else "", t[2:].removeprefix("=")
         if name not in known:
             raise _NotRead(f"it carries {name[:40]}, a flag this does not model for {verb}")
         if known[name] and not eq:
@@ -452,9 +461,28 @@ def read_command(text: str) -> _Command:
             raise _NotRead("of `oc adm` only `oc adm drain` is modelled")
         sub, rest = "drain", rest[:then] + rest[then + 1 :]
     if sub not in _FLAGS or sub == "uninstall":
-        raise _NotRead(f"`{sub[:30]}` is not modelled (scale, delete, rollout restart, drain and helm uninstall are)")
+        raise _NotRead(
+            f"`{sub[:30]}` is not modelled (scale, delete, rollout restart, drain, helm uninstall and an edit of a "
+            "ResourceQuota are)"
+        )
     args = _parse(sub, rest)
     return _Command(args, args.flags.get("--context"), args.flags.get("--namespace"))
+
+
+def _hard_of(patch: str | None) -> dict[str, Any]:
+    """What a patch of a ResourceQuota sets its limits to; None takes one away."""
+    from kube_noob.yamlio import load_documents
+
+    try:
+        docs = load_documents(patch or "")
+    except KubeNoobError:
+        raise _NotRead("its patch cannot be read") from None
+    data = docs[0].data if len(docs) == 1 else None
+    spec = data.get("spec") if isinstance(data, dict) and set(data) == {"spec"} else None
+    hard = spec.get("hard") if isinstance(spec, dict) and set(spec) == {"hard"} else None
+    if not isinstance(hard, dict) or any(str(k).startswith("$") for k in hard):
+        raise _NotRead("its patch does something else than set spec.hard")
+    return {str(k): v for k, v in hard.items()}
 
 
 def _targets(args: _Args) -> list[tuple[str, str, str]]:
@@ -503,6 +531,8 @@ class Impact:
     strands: list[str] = field(default_factory=list)  # evicted pods whose replacement no node takes
     destroys: list[str] = field(default_factory=list)  # volumes whose data is deleted
     blocks: list[str] = field(default_factory=list)  # what makes the command itself fail or hang
+    refuses: list[str] = field(default_factory=list)  # new pods a ResourceQuota does not let in
+    later: list[str] = field(default_factory=list)  # what runs now and could not be made again
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
     notes: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)  # what this could not read or does not model
@@ -531,9 +561,12 @@ class _Model:
         self.sized: list[tuple[str, str, Obj, int]] = []  # resource, kind, workload and the pods it is left with
         self.evicted: list[Obj] = []  # pods a drain moves off its node
         self.stuck: dict[Key, Obj] = {}  # evicted pods whose replacement stays Pending
+        self.rollouts: dict[int, str] = {}  # what `replaces` says of a restart, by its ask
         self.crowded = False  # some of the evicted pods stay Pending, and which is not known
         self.held: set[Key] = set()  # claims a pod still mounts, which are removed only when it stops
         self.refused = False  # admission would refuse the pods this needs
+        self.asks: list[quota.Ask] = []  # the new pods this needs, by the workload that makes them
+        self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
 
     # reading
 
@@ -647,6 +680,8 @@ class _Model:
         if want >= have:
             if want > have:
                 self.started += pods[:1] or [_from_template(o)]
+                if above is None:
+                    self._ask(kind, o, "more", pods, max(0, want - len(pods)))
                 self.out.notes.append(f"{who} goes from {have} to {want}; whether the cluster has room is not judged")
             return
         if want == 0:
@@ -688,6 +723,7 @@ class _Model:
                 self.out.ends.append(f"{who} has no controller, so nothing recreates it")
             else:
                 self.replace([o])
+                self._ask_back([o])
                 if _on(self.args, "--force") and above.get("kind") == "StatefulSet":
                     self.out.notes.append(f"{who} with --force may run twice until its node confirms the first is gone")
             return
@@ -706,6 +742,7 @@ class _Model:
             pods = self.pods_of(kind, o)
             if above is not None:
                 self.replace(pods)
+                self._ask_back([p for p in pods if _active(p)])
                 self.out.notes.append(f"{who} is owned by {above.get('kind')} {above.get('name')}, which recreates it")
             else:
                 n = self.stop(pods)
@@ -802,6 +839,7 @@ class _Model:
         if down is None:
             self.miss(f"{who} has a rolling update setting this cannot read")
             return
+        asked = self._ask_rollout(kind, o, pods, named, rolling, down)
         if down >= n:
             self.replace(pods)
             return
@@ -811,7 +849,9 @@ class _Model:
             down = max(0, down - sum(1 for p in pods if _ready(p) is False))
         if down:
             self.rolling.append((pods, down))
-        self.out.replaces.append(f"{who}: {_count(n, 'pod')}, {down or 'none'} of the ready ones down at a time")
+        says = f"{who}: {_count(n, 'pod')}, {down or 'none'} of the ready ones down at a time"
+        self.out.replaces.append(says)
+        self.rollouts[id(asked)] = says
 
     def drain(self) -> None:
         if len(self.args.positional) != 1:
@@ -859,7 +899,10 @@ class _Model:
         self.evicted = evicted
         moved = [p for p in evicted if _controller(p) is not None]
         self.replace(moved)
-        self._room(node, everywhere, moved, evicted)
+        self._ask_back(moved)
+        self._quota()
+        # One that a quota refuses is never made, so it waits for no node.
+        self._room(node, everywhere, [p for p in moved if (_ns(p), _name(p)) not in self.stopped], evicted)
         if not _on(self.args, "--disable-eviction"):
             self._budgets_block(evicted)
 
@@ -908,7 +951,7 @@ class _Model:
         for pod, why in said.stuck:
             self.stuck[(_ns(pod), _name(pod))] = pod
             self.out.strands.append(f"{_ns(pod)}/{_name(pod)}: {why}")
-        self.crowded = bool(said.crowded)
+        self.crowded |= bool(said.crowded)
         self.out.strands += said.crowded
         for x in said.unknown:
             self.miss(x)
@@ -1017,7 +1060,289 @@ class _Model:
             if _name(c) in wanted:
                 self.gone.append(("PersistentVolumeClaim", c))
 
+    # new pods, and whether a quota lets them in (kube_noob.quota, G625)
+
+    def _ask(self, kind: str, o: Obj, how: str, pods: list[Obj], count: int, **more: Any) -> quota.Ask:
+        ask = quota.Ask(f"{kind} {_ns(o)}/{_name(o)}", kind, o, how, pods, count, **more)
+        ask.template = ask.template or _sub(o, "spec", "template")
+        if count > 0:
+            self.asks.append(ask)
+        return ask
+
+    def _ask_back(self, pods: list[Obj]) -> None:
+        """Pods that go, and that their controllers make again. A Job decides for itself whether to try once more."""
+        by: dict[tuple[str, str, str], list[Obj]] = {}
+        for p in pods:
+            above = _controller(p) or {}
+            if _active(p) and above.get("kind") != "Job":
+                by.setdefault((_ns(p), str(above.get("kind")), str(above.get("name"))), []).append(p)
+        for (ns, kind, name), gone in by.items():
+            plural = next((p for p, k, _ in _KINDS.values() if k == kind), None)
+            found = self.items(plural, ns) if plural in _WORKLOADS else None
+            owner = next((o for o in found or [] if _name(o) == name), None)
+            running = [p for p in self.pods(ns) if _active(p) and _owned_by(p, kind, owner)] if owner else gone
+            made_up: Obj = {"metadata": {"namespace": ns, "name": name}}
+            self._ask(kind, owner or made_up, "swap", running, len(gone), leaves=gone)
+
+    def _ask_rollout(self, kind: str, o: Obj, pods: list[Obj], named: Any, rolling: Obj, down: int) -> quota.Ask:
+        n = len(pods)
+        if kind != "Deployment":
+            beside = kind == "DaemonSet" and not down
+            pods = sorted(pods, key=_ordinal, reverse=True)
+            return self._ask(kind, o, "beside" if beside else "step", pods, n, down=down,
+                             needs="controllerrevisions.apps")  # fmt: skip
+        if named == "Recreate":
+            return self._ask(kind, o, "swap", pods, n, leaves=pods, needs="replicasets.apps")
+        wants = _sub(o, "spec", "replicas")
+        wants = 1 if wants is None else wants
+        asked = sum(
+            r["spec"].get("replicas", 1)
+            for r in self.items("replicasets", _ns(o)) or []
+            if _owned_by(r, "Deployment", o)
+        )
+        return self._ask(
+            kind, o, "surge", pods, n, down=_unavailable(rolling, wants) or 0,
+            surge=_share(rolling.get("maxSurge"), "25%", wants, up=True) or 0, replicas=wants,
+            old_asked=max(asked, n), needs="replicasets.apps",
+        )  # fmt: skip
+
+    def _quota(self) -> None:
+        asks, self.asks = self.asks, []
+        for ns in sorted({_ns(a.workload) for a in asks}):
+            found = self.need("resourcequotas", ns, "whether a quota refuses the new pods is not known")
+            if found:
+                self._quota_in(ns, found, [a for a in asks if _ns(a.workload) == ns])
+
+    def _next_pod(self, ns: str, template: Any, pods: list[Obj]) -> list[Obj]:
+        def ranges() -> list[Obj]:
+            got = self.items("limitranges", ns)
+            if got is None:
+                raise quota.Unknown(f"the LimitRanges in {ns} could not be read")
+            return got
+
+        return quota.shapes(template, pods, ranges)
+
+    def _quota_in(self, ns: str, found: list[Obj], asks: list[quota.Ask]) -> None:
+        leaving = [p for p in self.pods(ns) if _meta(p).get("deletionTimestamp")
+                   and _sub(p, "status", "phase") not in {"Succeeded", "Failed"}]  # fmt: skip
+        like = []
+        try:
+            q = quota.Quotas(found, leaving)
+            for a in asks:
+                like.append(self._next_pod(ns, a.template, a.pods))
+        except quota.Unknown as exc:
+            self.miss(f"whether a quota in {ns} lets the new pods in is not known: {exc}")
+            return
+
+        def waiting() -> list[str]:
+            return self._waiting(ns, asks)
+
+        said = quota.together(q, asks, like, _ready, waiting)
+        for why in said.unknown:
+            self.miss(why)
+        if said.crowded:
+            self.crowded = True
+            self.out.refuses.append(f"not all of the new pods of {', '.join(a.who for a in asks)}: {said.crowded}")
+            return
+        for a, pods, alone in zip(asks, like, said.answers, strict=True):
+            if alone is None:
+                continue
+            x = alone
+            if x.ok and not a.pods and q.limits(pods[0]) and self._mutated(ns, pods[0]):
+                self.miss(f"a mutating webhook may change what the pods of {a.who} ask for, and none of them runs to "
+                          "show it, so whether a quota lets them in is not known")  # fmt: skip
+            claims = _sub(a.workload, "spec", "volumeClaimTemplates") if a.how == "more" else None
+            if claims:
+                try:
+                    got = q.claims(claims, functools.partial(self._claims_there, a, claims), a.count)
+                except quota.Unknown as exc:
+                    self.miss(f"whether a quota lets the claims of {a.who} in is not known: {exc}")
+                    continue
+                if got.n < a.count and got.n <= x.made:
+                    x = quota.Answer(False, len(a.pods) + got.n, a.count - got.n, 0, got.n, got.why)
+            if not x.ok:
+                self._refused(a, x)
+
+    def _claims_there(self, ask: quota.Ask, templates: Any, nth: int) -> bool:
+        """Whether the claims of the nth further pod of a StatefulSet are there from before."""
+        found = self.items("persistentvolumeclaims", _ns(ask.workload))
+        if found is None:
+            raise quota.Unknown("the claims that are there already could not be read")
+        have = {_name(c) for c in found}
+        first = _sub(ask.workload, "spec", "ordinals", "start") or 0
+        at = first + (_sub(ask.workload, "spec", "replicas") or 0) + nth
+        mine = [f"{_name(t)}-{_name(ask.workload)}-{at}" in have for t in templates]
+        if any(mine) and not all(mine):
+            raise quota.Unknown(f"some of the claims of its pod {at} are there and some are not")
+        return all(mine)
+
+    def _waiting(self, ns: str, asks: list[quota.Ask]) -> list[str]:
+        """The workloads that run fewer pods than they ask for, besides the ones this is about."""
+        mine = {(a.kind, _name(a.workload)) for a in asks}
+        pods = [p for p in self.pods(ns) if _active(p)]
+        out = []
+        for plural, kind in (("replicasets", "ReplicaSet"), ("statefulsets", "StatefulSet")):
+            for o in self.need(plural, ns, "whether another workload waits for room under the quota is not known"):
+                above = _controller(o) or {}
+                if (kind, _name(o)) in mine or (above.get("kind"), above.get("name")) in mine:
+                    continue
+                if _sub(o, "spec", "replicas") != 0 and sum(1 for p in pods if _owned_by(p, kind, o)) < (
+                    1 if (n := _sub(o, "spec", "replicas")) is None else n
+                ):
+                    out.append(f"{kind} {ns}/{_name(o)}")
+        for o in self.items("daemonsets", ns) or []:
+            wants, has = _sub(o, "status", "desiredNumberScheduled"), _sub(o, "status", "currentNumberScheduled")
+            if ("DaemonSet", _name(o)) not in mine and isinstance(wants, int) and wants > (has or 0):
+                out.append(f"DaemonSet {ns}/{_name(o)}")
+        return out
+
+    def _mutated(self, ns: str, pod: Obj) -> bool:
+        from kube_noob import webhooks
+
+        cluster = webhooks.Cluster(self.w)
+        hooks = cluster.hooks()
+        labels = _strings(_meta(pod).get("labels"))
+        return hooks is None or any(
+            h.kind.startswith("Mutating") and cluster.starts(h, ns, labels) is not False for h in hooks
+        )
+
+    def _refused(self, a: quota.Ask, x: quota.Answer) -> None:
+        """What a quota does to one workload: how many pods it is left with, and which are gone for good."""
+        top = _controller(a.workload) if a.kind == "ReplicaSet" else None
+        kind, name = (str(top.get("kind")), str(top.get("name"))) if top else (a.kind, _name(a.workload))
+        ns = _ns(a.workload)
+        now = sum(1 for p in self.pods(ns) if _active(p) and self._top(p) == (ns, kind, name))
+        left = self.short.get((ns, kind, name), now) + x.left - len(a.pods)
+        self.short[(ns, kind, name)] = left
+        if a.how == "more":
+            self.out.refuses.append(f"{a.who} asks for {now + a.count} pods and runs {left}: {x.why}")
+            return
+        turned = {id(p) for p in a.pods}
+        self.turned = [p for p in self.turned if id(p) not in turned]
+        self.rolling = [r for r in self.rolling if not any(id(p) in turned for p in r[0])]
+        if (says := self.rollouts.pop(id(a), None)) in self.out.replaces:
+            self.out.replaces.remove(says)
+        if a.how == "swap":
+            if x.short == len(a.leaves):
+                for p in a.leaves:
+                    self.replaced.pop((_ns(p), _name(p)), None)
+                self.stop(a.leaves)
+            else:
+                self.less.append((a.leaves, x.short, False))
+            one = _names(a.leaves) if len(a.leaves) == 1 else f"{x.short} of {_count(len(a.leaves), 'pod')} of {a.who}"
+            self.out.refuses.append(f"{one} {'is' if x.short == 1 else 'are'} not made again: {x.why}")
+        else:
+            for p in a.pods:
+                self.replaced.pop((_ns(p), _name(p)), None)
+            if a.kind == "StatefulSet" and x.first:
+                self.stop(a.pods[:1])
+            elif x.short:
+                self.less.append((a.pods, x.short, True))
+            after = f"stops with {x.old} old and {x.made} new pods" if a.how == "surge" else "does not get through"
+            less = f", {x.short} fewer than now" if x.short else ", and the old pods keep running"
+            self.out.refuses.append(f"the restart of {a.who} {after}{less}: {x.why}")
+        if left == 0:
+            self.out.ends.append(f"{kind} {ns}/{name} is left with no pod ({now} now)")
+
+    # an edit of a quota: nothing stops now, and what is lost later may not come back
+
+    def patch(self) -> None:
+        targets = _targets(self.args)
+        if any(kind != "ResourceQuota" or not name for _, kind, name in targets):
+            raise _NotRead("of `patch` only a ResourceQuota named in full is modelled")
+        if len(targets) != 1:
+            raise _NotRead("it patches more than one ResourceQuota")
+        if self.args.flags.get("--type", "strategic") not in {"strategic", "merge"}:
+            raise _NotRead(f"a patch of type {self.args.flags['--type'][:20]} is not modelled")
+        change = _hard_of(self.args.flags.get("--patch"))
+        for plural, kind, name in targets:
+            for o in self.find(plural, kind, name):
+                hard = {**(_sub(o, "spec", "hard") or {}), **change}
+                self._edit_quota(o, {k: v for k, v in hard.items() if v is not None}, there=True)
+
+    def create(self) -> None:
+        pos = self.args.positional
+        if len(pos) != 2 or (_KINDS.get(pos[0].lower()) or ("", "", ""))[1] != "ResourceQuota":
+            raise _NotRead("of `create` only `create quota NAME` is modelled")
+        hard = {}
+        for part in filter(None, self.args.flags.get("--hard", "").split(",")):
+            k, eq, v = part.partition("=")
+            if not eq or not k.strip() or not v.strip():
+                raise _NotRead(f"{part[:40]!r} in --hard is not a resource and an amount")
+            hard[k.strip()] = v.strip()
+        self.need("resourcequotas", self.ns, f"whether a quota named {pos[1]} is there already is not known")
+        if any(_name(o) == pos[1] for o in self.items("resourcequotas", self.ns) or []):
+            self.out.blocks.append(f"ResourceQuota {self.ns}/{pos[1]} exists already, so the API server refuses it")
+            return
+        scopes = [s.strip() for s in self.args.flags.get("--scopes", "").split(",") if s.strip()]
+        made = {"metadata": {"name": pos[1], "namespace": self.ns}, "spec": {"hard": {}, "scopes": scopes}}
+        self._edit_quota(made, hard, there=False)
+
+    def _edit_quota(self, o: Obj, hard: dict[str, Any], there: bool) -> None:
+        who, ns = f"ResourceQuota {_ns(o)}/{_name(o)}", _ns(o)
+        found = self.items("resourcequotas", ns)
+        if found is None:
+            return
+        running = [p for p in self.pods(ns) if _sub(p, "status", "phase") not in {"Succeeded", "Failed"}]
+        try:
+            before = quota.Quotas(found)
+            now = [quota.edited(o, hard, running) if _name(q) == _name(o) else q for q in found]
+            after = quota.Quotas(now if there else [*now, quota.edited(o, hard, running)])
+        except quota.Unknown as exc:
+            self.miss(f"what {who} lets in after this is not known: {exc}")
+            return
+        self.managed(o, who)
+        self.out.notes += [f"{who} is over its own limit then, and nothing is stopped for it: {x}"
+                           for x in after.over(_name(o))]  # fmt: skip
+        for kind, owner, template, pods in self._makers(ns):
+            whose = f"{kind} {ns}/{_name(owner)}"
+            lost = [(p, 1) for p in pods[:1]]
+            try:
+                like = self._next_pod(ns, template, pods)
+                got = after.fit(like, lost, 1)
+                if got.n and not pods and after.limits(like[0]) and self._mutated(ns, like[0]):
+                    raise quota.Unknown("a mutating webhook may change what its pods ask for, and none runs to show it")
+                if got.n:
+                    if kind == "Deployment" and not after.fit(like, [], 1).n and before.fit(like, [], 1).n:
+                        self.out.notes.append(f"{whose} has no room for one more pod then, so an update that starts "
+                                              "the new pod first does not get through")  # fmt: skip
+                    continue
+                already = not before.fit(like, lost, 1).n
+            except quota.Unknown as exc:
+                self.miss(f"whether {whose} can still make its pods after this is not known: {exc}")
+                continue
+            says = "its next run is refused" if kind == "CronJob" else "a pod that is lost is not made again"
+            if already:
+                self.out.notes.append(f"{whose}: {says}, before this change as well: {got.why}")
+            else:
+                self.out.later.append(f"{whose}: {says}: {got.why}")
+
+    def _makers(self, ns: str) -> Iterable[tuple[str, Obj, Any, list[Obj]]]:
+        """What makes pods in a namespace, each with its template and its pods. One that runs none makes none again."""
+        by: dict[tuple[str, str], list[Obj]] = {}
+        for p in self.pods(ns):
+            _, kind, name = self._top(p)
+            if _active(p) and _controller(p) is not None and kind != "Job":
+                by.setdefault((kind, name), []).append(p)
+        for (kind, name), pods in sorted(by.items()):
+            plural = next((p for p, k, _ in _KINDS.values() if k == kind), None)
+            found = self.need(plural, ns, f"what the pods of {kind} {name} ask for next is not known") if plural else []
+            owner = next((o for o in found if _name(o) == name), None)
+            made_up: Obj = {"metadata": {"namespace": ns, "name": name}}
+            yield kind, owner or made_up, _sub(owner, "spec", "template"), pods
+        for o in self.need("cronjobs", ns, "whether the next run of a CronJob is let in is not known"):
+            if _sub(o, "spec", "suspend") is not True:
+                yield "CronJob", o, _sub(o, "spec", "jobTemplate", "spec", "template"), []
+
+    def _top(self, pod: Obj) -> tuple[str, str, str]:
+        ns, above = _ns(pod), _controller(pod) or {}
+        if above.get("kind") == "ReplicaSet":
+            rs = next((r for r in self.items("replicasets", ns) or [] if _name(r) == above.get("name")), None)
+            above = (_controller(rs) if rs is not None else None) or above
+        return ns, str(above.get("kind")), str(above.get("name"))
+
     def follow(self) -> None:
+        self._quota()
         self._claims()
         self._services()
         self._floors()
@@ -1343,7 +1668,16 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
     except _NotRead as exc:
         out.missing.insert(0, f"this command is not planned: {exc}")
         model = None
-    harm = bool(out.ends or out.breaks or out.interrupts or out.strands or out.destroys or out.blocks)
+    harm = bool(
+        out.ends
+        or out.breaks
+        or out.interrupts
+        or out.strands
+        or out.destroys
+        or out.blocks
+        or out.refuses
+        or out.later
+    )
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
 
     def clean(values: list[str]) -> list[str]:
@@ -1367,6 +1701,8 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
                 "strands",
                 "destroys",
                 "blocks",
+                "refuses",
+                "later",
                 "reduces",
                 "notes",
             )
@@ -1395,6 +1731,8 @@ _SECTIONS = (
     ("breaks", "breaks"),
     ("interrupts", "interrupts"),
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
+    ("refuses", "refused by a quota"),
+    ("later", "cannot be made again once lost"),
     ("ends", "stops"),
     ("reduces", "reduces"),
     ("deletes", "deletes"),

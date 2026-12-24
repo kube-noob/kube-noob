@@ -2261,14 +2261,14 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 ```
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
-go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, and the evicted pods that
-no other node takes. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
+no other node takes, and the new pods a quota refuses. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
-It models `scale`, `delete`, `rollout restart`, `drain` and `helm uninstall`. The objects come from the context the
-command itself names. Without cluster access, export them first and pass the files:
+It models `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`, `create quota` and a patch of a quota. The
+objects come from the context the command itself names. Without cluster access, export them first and pass the files:
 
 ```bash
-kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa -n shop -o yaml > shop.yaml
+kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,quota,limits -n shop -o yaml > shop.yaml
 kubectl get pv,nodes -o yaml > volumes.yaml
 kube-noob plan -f shop.yaml -f volumes.yaml 'kubectl -n shop delete deploy web'
 ```
@@ -2287,7 +2287,7 @@ then only as good as that. Reading the cluster with `--cluster-enabled` needs no
 How often it is right, and every time it was not, is in [accuracy.md](accuracy.md): CI makes each prediction, does the
 thing on a real cluster and compares.
 
-What it does not see: clients that reach pods without a Service, whether the cluster has room for the new pods of a
+What it does not see: clients that reach pods without a Service, whether a node has room for the new pods of a
 scale-up or a restart, custom resources in a namespace, and anything that changes between the reading and the command.
 
 #### Will the evicted pods find another node?
@@ -2312,6 +2312,35 @@ kube-noob --cluster-enabled plan 'kubectl drain worker-3 --ignore-daemonsets --d
 A pod that no node takes is a deny. Pods of one workload are counted together, so "room for 2 of the 4" is said too. A
 cluster autoscaler may add a node; that is not predicted. Another scheduler, a device claim, or a node that cannot be
 read makes the answer not determined.
+
+#### Does a quota let the new pods in?
+
+`kubectl rollout restart` and `kubectl scale` report success, and a ResourceQuota then refuses the new pods. The only
+sign is an event on a ReplicaSet. `plan` applies the API server's own quota rules to the pods the command needs:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl -n shop rollout restart deploy/web'
+```
+
+```text
+refused by a quota:
+  - the restart of Deployment shop/web stops with 3 old and 0 new pods, and the old pods keep running: ResourceQuota
+    compute: 3 of 3 pods used now
+```
+
+| Command | What it says |
+|---|---|
+| `scale` up | How many of the new pods are let in, and for a StatefulSet how many get their volume claims |
+| `rollout restart` | Whether it gets through, and how many pods are lost on the way. With 3 replicas and the default settings it needs room for one more pod |
+| `delete pod`, `drain` | Which pods are not made again |
+| `create quota`, `patch quota` | Which workloads could not replace a pod they lose later. Nothing stops when a quota is cut, so nobody notices until a node goes |
+
+It counts pods, CPU, memory, ephemeral storage, huge pages and extended resources, reads the scopes of the quota and the
+defaults of a LimitRange, and says when a quota demands an amount that a container does not name. What makes the answer
+not determined: a quota that was changed a moment ago, pods that are just stopping, pods that differ from their template
+in a way that matters, resources set for a whole pod, and another workload that waits for the same room. It does not
+check a LimitRange's own minimum and maximum, or limits an administrator sets for the whole cluster in the API server's
+configuration.
 
 ## Model builders
 
