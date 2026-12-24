@@ -639,7 +639,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64, "containerID": "containerd://1"}]
     pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": HOSTILE}, "status": {"containerStatuses": ran}}
     pod["spec"] = {"nodeName": "n", "containers": [{"name": HOSTILE, "image": HOSTILE}]}
-    held = {**node, "metadata": {"name": "n"}, "status": {"images": [{"names": [HOSTILE]}]}}
+    held = {**node, "metadata": {"name": "n"}, "status": {"images": [{"names": [f"{HOSTILE}:latest"]}]}}
     pods.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [held, pod]}))
     guarded = tmp_path / "guards.json"
     policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": HOSTILE}}
