@@ -46,6 +46,8 @@ _SENSORS: dict[str, str] = {
     **dict.fromkeys(TETRAGON_IMAGES, TETRAGON),
     "kubearmor": KUBEARMOR,
     "enforcer": NEUVECTOR,
+    "neuvector-enforcer": NEUVECTOR,
+    "mirrored-neuvector-enforcer": NEUVECTOR,
     "collector": RHACS,
     "collector-rhel8": RHACS,
     "rhacs-collector-rhel8": RHACS,
@@ -56,9 +58,11 @@ _NEEDS_PATH = {
     "enforcer": re.compile(r"neuvector"),
     "collector": re.compile(r"stackrox|rhacs|advanced-cluster-security"),
 }
-_KYVERNO_IMAGE = re.compile(r"(?:^|/)kyverno/kyverno(?:[:@]|\Z)")
-_GATEKEEPER_IMAGE = re.compile(r"(?:^|/)openpolicyagent/gatekeeper(?:[:@]|\Z)")
-_TAG = re.compile(r":v?(\d+)\.(\d+)")
+_KYVERNO_IMAGE = re.compile(r"(?:^|/)kyverno(?:[:@]|\Z)")
+_GATEKEEPER_IMAGE = re.compile(r"(?:^|/)gatekeeper(?:[:@]|\Z)")
+_TAG = re.compile(r":v?(\d{1,4})\.(\d{1,4})")
+#: Falco settings that change where alerts go or which rules run, as `-o` takes them.
+_FALCO_OPTION = re.compile(r"(stdout|file|syslog|program|http|grpc)_output|rules|priority|config_files")
 #: Tetragon actions that stop something; the others only record.
 _STOPS = frozenset({"Sigkill", "Override", "Signal", "NotifyEnforcer"})
 _FALCO_OUTPUTS = ("stdout_output", "file_output", "syslog_output", "program_output", "http_output")
@@ -72,6 +76,7 @@ _LIMITS = [
     "What a tool keeps in its own console or was told on its command line is not in the cluster's objects: Red Hat "
     "ACS's built-in policies and a Tetragon mode set with `tetra` among it.",
     "What Falco reads from the files under `config_files`, and falcosidekick from its Secret, is not read.",
+    "Whether the tool's admission webhook is installed is not judged: without it a policy that blocks refuses nothing.",
     "Whether a policy that blocks covers the right workloads is not judged; `kube-noob policy exemptions` reads who is "
     "let through, and `kube-noob policy outage` what happens while the tool is down.",
     "Tools read: Falco, Tetragon, KubeArmor, NeuVector, Red Hat ACS, Kyverno, Gatekeeper and "
@@ -167,12 +172,19 @@ def _kyverno_action(v: Any) -> bool | None:
 
 
 def _overrides(v: Any, blocks: bool | None) -> bool | None:
-    """An override changes the action for the namespaces it names. A policy that blocks anywhere blocks."""
+    """An override changes the action for the namespaces it names. A policy that blocks anywhere blocks; one that
+    blocks except where it was told not to is only known to when the exceptions are plain names."""
     for o in _list(v, "the failure action overrides"):
-        action = _kyverno_action(_map(o, "an override").get("action"))
+        one = _map(o, "an override")
+        action = _kyverno_action(one.get("action"))
+        spaces = _words(one.get("namespaces"), "the namespaces of an override")
+        plain = bool(spaces) and not one.get("namespaceSelector") and not [n for n in spaces if "*" in n or "?" in n]
         if action is None:
             return None
-        blocks = blocks or action
+        if action:
+            blocks = True
+        elif blocks and not plain:
+            return None
     return blocks
 
 
@@ -228,14 +240,18 @@ def _constraint(spec: Obj) -> tuple[bool | None, str]:
         return False, f"enforcementAction is {action}"
     if action != "scoped":
         return None, "enforcementAction holds a value this does not know"
+    native = False
     for s in _list(spec.get("scopedEnforcementActions"), "spec.scopedEnforcementActions"):
         one = _map(s, "a scoped action")
         points = {
             _word(_map(p, "an enforcement point").get("name"), "the name of a point")
             for p in _list(one.get("enforcementPoints"), "points")
         }
-        if one.get("action") == "deny" and points & {"validation.gatekeeper.sh", "vap.k8s.io", "*"}:
+        if one.get("action") == "deny" and points & {"validation.gatekeeper.sh", "*"}:
             return True, "it denies at admission"
+        native = native or (one.get("action") == "deny" and "vap.k8s.io" in points)
+    if native:
+        return None, "it denies only through a ValidatingAdmissionPolicy that Gatekeeper may or may not have made"
     return False, "it is scoped, and denies nowhere at admission"
 
 
@@ -259,7 +275,7 @@ def _tetragon(spec: Obj) -> tuple[bool | None, str] | None:
 
 
 def _kubearmor(spec: Obj) -> tuple[bool | None, str]:
-    parts = [k for k in ("process", "file", "network", "capabilities") if spec.get(k)]
+    parts = [k for k in ("process", "file", "network", "capabilities", "presets") if spec.get(k)]
     if not parts:
         only = "it only has rules for system calls, which only report"
         return False, only if spec.get("syscalls") else "it has no rule"
@@ -276,7 +292,7 @@ def _kubearmor(spec: Obj) -> tuple[bool | None, str]:
 
 def _neuvector(spec: Obj) -> tuple[bool | None, str]:
     mode = _sub(spec, "target", "policymode")
-    if mode == "Protect":
+    if "Protect" in (mode, _sub(spec, "process_profile", "mode")):
         return True, "it protects"
     if mode in ("Discover", "Monitor"):
         return False, f"policymode is {mode}"
@@ -287,6 +303,8 @@ def _stackrox(spec: Obj) -> tuple[bool | None, str]:
     if spec.get("disabled") is True:
         return False, "it is disabled"
     actions = set(_words(spec.get("enforcementActions"), "spec.enforcementActions")) - {"UNSET_ENFORCEMENT"}
+    if actions == {"FAIL_BUILD_ENFORCEMENT"}:
+        return False, "it fails builds and refuses nothing in the cluster"
     return (True, "it enforces") if actions else (False, "it has no enforcementActions, so it only informs")
 
 
@@ -307,6 +325,12 @@ _KINDS: dict[tuple[str, str], tuple[str, Any]] = {
 }
 
 
+def _not_ready(o: Obj) -> bool:
+    status = _sub(o, "status", "conditions")
+    ready = [_sub(c, "status") for c in (status if isinstance(status, list) else []) if _sub(c, "type") == "Ready"]
+    return ready == ["False"] or _sub(o, "status", "conditionStatus", "ready") is False
+
+
 def judge(o: Obj) -> Policy | None:
     """What one policy object does, or None when it is not a policy that could block."""
     group, kind = _group(o), str(o.get("kind"))
@@ -320,7 +344,11 @@ def judge(o: Obj) -> Policy | None:
         found = reader(_map(o.get("spec"), "spec"))
     except _Unreadable as exc:
         return Policy(tool, full, "", None, str(exc))
-    return None if found is None else Policy(tool, full, "", *found)
+    if found is None:
+        return None
+    if tool == KYVERNO and _not_ready(o):
+        found = (False, "its status says it is not ready, so Kyverno does not run it")
+    return Policy(tool, full, "", *found)
 
 
 # -- the sensors ------------------------------------------------------------------------------------------------------
@@ -337,41 +365,62 @@ def _sensor(ds: Obj) -> str | None:
     return None
 
 
-def _on_nodes(tool: str, ds: Obj, pods: list[Obj], nodes: list[Obj], out: _Report) -> None:
-    full = f"{_ns(ds)}/{_name(ds)}"
-    near = [p for p in pods if _ns(p) == _ns(ds)]
-    mine = [p for p in near if _owned(p, ds)]
-    counted = _sub(ds, "status", "numberReady")
+def _left_out(node: Obj) -> str:
+    """Why no sensor is expected on this node, or ""."""
+    labels = _sub(node, "metadata", "labels")
+    labels = labels if isinstance(labels, dict) else {}
+    if labels.get("kubernetes.io/os") == "windows" or _sub(node, "status", "nodeInfo", "operatingSystem") == "windows":
+        return "Windows"
+    if labels.get("eks.amazonaws.com/compute-type") == "fargate":
+        return "Fargate"
+    if labels.get("type") == "virtual-kubelet":
+        return "virtual"
+    return "not Ready itself" if _ready(node) is False else ""
+
+
+def _on_nodes(tool: str, sets: list[Obj], pods: list[Obj], nodes: list[Obj], out: _Report) -> None:
+    """A tool may have one DaemonSet per processor or runtime, so a node is watched when any of them runs there."""
+    full = " and ".join(f"{_ns(d)}/{_name(d)}" for d in sets)
+    mine = [p for p in pods if [d for d in sets if _owned(p, d)]]
     ready = {str(_sub(p, "spec", "nodeName")) for p in mine if _active(p) and _ready(p) is True}
-    without = [_name(n) for n in nodes if _name(n) not in ready]
+    counts = [_sub(d, "status", "numberReady") for d in sets]
+    counted = sum(c for c in counts if isinstance(c, int))
+    skipped = {_name(n): why for n in nodes if (why := _left_out(n)) and _name(n) not in ready}
+    for why in sorted(set(skipped.values())):
+        on = sorted(n for n, w in skipped.items() if w == why)
+        out.notes.append(f"{tool}: {len(on)} node(s) not counted, {why}: {', '.join(on[:5])}")
+    wanted = [_name(n) for n in nodes if _name(n) not in skipped]
+    without = [n for n in wanted if n not in ready]
     why = (
         f"nothing {tool} would see there is seen. A taint it does not tolerate, a selector that leaves the node out "
         "and a pod that keeps failing all look like this."
     )
-    fix = f"kubectl -n {_ns(ds)} describe daemonset {_name(ds)}, then add the missing toleration or fix the pod."
-    if nodes and near and without:
-        title = f"{tool} does not run on {len(without)} of {len(nodes)} nodes"
-        detail = f"No pod of DaemonSet {full} is Ready there, so {why}"
-        out.find(f"{tool}:no-sensor", "high", title, detail, fix, without, each=True)
-    elif nodes and not near and isinstance(counted, int) and counted < len(nodes):
-        title = f"{tool} runs on {counted} of {len(nodes)} nodes"
-        detail = f"DaemonSet {full} reports {counted} ready pods. On the other nodes {why}"
-        out.find(f"{tool}:no-sensor={counted}/{len(nodes)}", "high", title, detail, fix)
-    elif not nodes or not near:
-        what = f"{tool} ({full}): on which nodes it runs is not known. Export the Nodes and the Pods of {_ns(ds)} too"
+    first = sets[0]
+    fix = f"kubectl -n {_ns(first)} describe daemonset {_name(first)}, then add the missing toleration or fix the pod."
+    if not wanted or (mine and len(ready) < counted and without):
+        what = f"{tool} ({full}): on which nodes it runs is not known. Export the Nodes and all of its Pods too"
         out.open(f"{tool}:coverage", what)
-    _restarts(tool, full, mine, out)
+    elif mine and without:
+        title = f"{tool} does not run on {len(without)} of {len(wanted)} nodes"
+        out.find(f"{tool}:no-sensor", "high", title, f"No pod of {full} is Ready there, so {why}", fix, without, True)
+    elif not mine and None in counts:
+        out.open(f"{tool}:coverage", f"{tool} ({full}): on which nodes it runs is not known. Export its Pods too")
+    elif not mine and counted < len(wanted):
+        title = f"{tool} runs on {counted} of {len(wanted)} nodes"
+        detail = f"{full} reports {counted} ready pods. On the other nodes {why}"
+        out.find(f"{tool}:no-sensor={counted}/{len(wanted)}", "high", title, detail, fix)
+    for d in sets:
+        _restarts(tool, f"{_ns(d)}/{_name(d)}", [p for p in mine if _owned(p, d)], out)
 
 
 def _owned(pod: Obj, ds: Obj) -> bool:
     owners = _sub(pod, "metadata", "ownerReferences")
-    return bool(
-        [
-            r
-            for r in (owners if isinstance(owners, list) else [])
-            if _sub(r, "kind") == "DaemonSet" and _sub(r, "name") == _name(ds)
-        ]
-    )
+    named = [
+        r
+        for r in (owners if isinstance(owners, list) else [])
+        if _sub(r, "kind") == "DaemonSet" and _sub(r, "name") == _name(ds)
+    ]
+    return bool(named) and _ns(pod) == _ns(ds)
 
 
 def _restarts(tool: str, full: str, pods: list[Obj], out: _Report) -> None:
@@ -386,7 +435,7 @@ def _restarts(tool: str, full: str, pods: list[Obj], out: _Report) -> None:
                 killed.add(str(_sub(p, "spec", "nodeName")))
     if killed:
         out.find(
-            f"{tool}:out-of-memory",
+            f"{tool}:out-of-memory:{full}",
             "high",
             f"{tool} was killed for using more memory than its limit",
             f"While a pod of DaemonSet {full} restarts, its node is not watched.",
@@ -404,31 +453,54 @@ def _texts(v: Any) -> list[str]:
 
 def _falco_config(ds: Obj, maps: dict[tuple[str, str], Obj], out: _Report) -> None:
     full = f"{_ns(ds)}/{_name(ds)}"
-    found = None
+    key = f"Falco:{full}"
     pod = _sub(ds, "spec", "template", "spec")
-    if [a for held in (*_under(pod, "args"), *_under(pod, "command")) for a in _texts(held) if "_output" in a]:
-        out.open("Falco:settings", f"Falco ({full}) is given outputs on its command line, which win over falco.yaml")
-        return
-    for name in _config_maps(ds):
-        held = _sub(maps.get((_ns(ds), name)), "data", "falco.yaml")
-        if isinstance(held, str):
-            found = held
-    if found is None:
+    given = [a for held in (*_under(pod, "args"), *_under(pod, "command")) for a in _texts(held)]
+    if [a for a in given if _FALCO_OPTION.search(a)]:
         out.open(
-            "Falco:settings",
-            f"Falco ({full}): its falco.yaml was not found, so where its alerts go is not known. Export the ConfigMaps "
-            f"of {_ns(ds)} too",
+            f"{key}:command-line", f"Falco ({full}) is given settings on its command line, which win over its file"
+        )
+    found = [m for n in _config_maps(ds) if isinstance(m := _sub(maps.get((_ns(ds), n)), "data", "falco.yaml"), str)]
+    if len(found) != 1:
+        what = "its falco.yaml was not found" if not found else "it has more than one falco.yaml"
+        out.open(
+            f"{key}:settings-not-found",
+            f"Falco ({full}): {what}, so where its alerts go is not known. Export the ConfigMaps of {_ns(ds)} too",
         )
         return
     try:
-        docs = [d for d in load_documents(found) if d.data is not None]
+        docs = [d for d in load_documents(found[0]) if d.data is not None]
         if len(docs) != 1 or docs[0].duplicate_keys:
             raise _Unreadable("falco.yaml is not one document with each key once")
-        _falco_yaml(_map(docs[0].data, "falco.yaml"), full, out)
+        o = _map(docs[0].data, "falco.yaml")
+        if _mounts_more(pod, _list(o.get("config_files"), "config_files")):
+            out.open(
+                f"{key}:more-files", f"Falco ({full}) also reads settings from config_files, which can change these"
+            )
+        _falco_yaml(o, full, out)
+        _falco_rules(o, full, out)
     except _Unreadable as exc:
-        out.open("Falco:settings", f"Falco ({full}): {exc}")
+        out.open(f"{key}:settings", f"Falco ({full}): {exc}")
     except (KubeNoobError, ValueError):
-        out.open("Falco:settings", f"Falco ({full}): its falco.yaml could not be read")
+        out.open(f"{key}:settings", f"Falco ({full}): its falco.yaml could not be read")
+
+
+def _mounts_more(pod: Any, extra: list[Any]) -> bool:
+    """Whether a ConfigMap or Secret is mounted where falco.yaml says more settings are read from."""
+    volumes = _sub(pod, "volumes")
+    held = {
+        str(_sub(v, "name"))
+        for v in (volumes if isinstance(volumes, list) else [])
+        if isinstance(v, dict) and ("configMap" in v or "secret" in v or "projected" in v)
+    }
+    at = [
+        str(_sub(m, "mountPath")).rstrip("/")
+        for mounts in _under(pod, "volumeMounts")
+        for m in (mounts if isinstance(mounts, list) else [])
+        if str(_sub(m, "name")) in held
+    ]
+    places = [str(e).rstrip("/") for e in extra]
+    return bool([m for m in at for e in places if m == e or m.startswith(e + "/")])
 
 
 def _falco_yaml(o: Obj, full: str, out: _Report) -> None:
@@ -447,10 +519,11 @@ def _falco_yaml(o: Obj, full: str, out: _Report) -> None:
             on.append(name)
     named = [n for n in _FALCO_OUTPUTS if n in o]
     if not on and len(named) < len(_FALCO_OUTPUTS):
-        out.open("Falco:outputs", f"Falco ({full}): no output is on in falco.yaml, and it does not name all of them")
+        what = f"Falco ({full}): no output is on in falco.yaml, and it does not name all of them"
+        out.open(f"Falco:{full}:outputs-not-named", what)
     elif not on:
         out.find(
-            "Falco:outputs",
+            f"Falco:{full}:no-output",
             "high",
             "Falco is told to send its alerts nowhere",
             f"Every output in the falco.yaml of {full} is off, so an attack it sees is told to nobody.",
@@ -460,7 +533,6 @@ def _falco_yaml(o: Obj, full: str, out: _Report) -> None:
         out.notes.append(
             f"Falco ({full}) writes alerts to its own pod's log only: they reach somebody if something collects them"
         )
-    _falco_rules(o, full, out)
 
 
 def _falco_rules(o: Obj, full: str, out: _Report) -> None:
@@ -479,9 +551,18 @@ def _falco_rules(o: Obj, full: str, out: _Report) -> None:
                 back.append(str(pick.get("rule") or f"tag {pick.get('tag')}"))
             elif what == "disable" and not all_off:
                 out.notes.append(f"Falco ({full}): {pick.get('rule') or 'tag ' + str(pick.get('tag'))} is switched off")
-    if all_off and not back:
+    files = o.get("rules_files", o.get("rules_file"))
+    if files == []:
         out.find(
-            "Falco:rules",
+            f"Falco:{full}:no-rules",
+            "high",
+            "Falco loads no rules",
+            f"rules_files in the falco.yaml of {full} is empty, so nothing it sees is an alert.",
+            "List your rule files, such as /etc/falco/falco_rules.yaml.",
+        )
+    elif all_off and not back:
+        out.find(
+            f"Falco:{full}:rules-off",
             "high",
             "every Falco rule is switched off",
             f"The falco.yaml of {full} disables all rules and enables none again.",
@@ -490,7 +571,13 @@ def _falco_rules(o: Obj, full: str, out: _Report) -> None:
     elif all_off:
         out.notes.append(f"Falco ({full}) runs only these rules: {', '.join(back[:10])}")
     priority = o.get("priority")
-    if isinstance(priority, str) and priority.lower() in _PRIORITIES[:4]:
+    if isinstance(priority, str) and priority.lower() in _PRIORITIES[:2]:
+        out.open(
+            f"Falco:{full}:priority",
+            f"Falco ({full}) loads only rules of priority {priority.lower()} or more severe, and whether you have any "
+            "is not known",
+        )
+    elif isinstance(priority, str) and priority.lower() in _PRIORITIES[:4]:
         out.notes.append(
             f"Falco ({full}) loads only rules of priority {priority.lower()} or more severe; most of its own rules are "
             "warnings and notices"
@@ -514,6 +601,11 @@ def _kyverno_version(objects: list[Obj]) -> tuple[int, int] | None:
     return max((int(m[1]), int(m[2])) for m in seen) if seen else None
 
 
+def _versionless(objects: list[Obj]) -> bool:
+    images = [i for i in _images(objects) if _KYVERNO_IMAGE.search(i)]
+    return not images or bool([i for i in images if not _TAG.search(i)])
+
+
 def _bindings(objects: list[tuple[str, Obj]], out: _Report) -> list[Policy]:
     """ValidatingAdmissionPolicy: the policy says what is wrong and only its bindings say whether that is refused."""
     group = "admissionregistration.k8s.io"
@@ -530,8 +622,10 @@ def _bindings(objects: list[tuple[str, Obj]], out: _Report) -> list[Policy]:
         if _group(o) != group or o.get("kind") != "ValidatingAdmissionPolicy":
             continue
         held = bound.get(_name(o), [])
-        if not held:
-            verdict: tuple[bool | None, str] = (
+        if not _sub(o, "spec", "validations"):
+            verdict: tuple[bool | None, str] = (False, "it has no validations, so there is nothing it could refuse")
+        elif not held:
+            verdict = (
                 None,
                 "the files hold no binding of it, and without one it does nothing",
             )
@@ -572,14 +666,23 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
             else p
             for p in policies
         ]
+    elif _versionless(plain) and [
+        p for p in policies if p.name.split(" ")[0] in ("ClusterPolicy", "Policy") and p.blocks
+    ]:
+        out.open(
+            f"{KYVERNO}:version",
+            "which Kyverno runs is not known, and 1.20 or later no longer runs ClusterPolicy and Policy. Export its "
+            "Deployment, with a version in the image's tag",
+        )
     _policies(policies, out)
 
     nodes = [o for o in plain if o.get("kind") == "Node" and o.get("apiVersion") == "v1"]
     pods = [o for o in plain if o.get("kind") == "Pod" and o.get("apiVersion") == "v1"]
     maps = {(_ns(o), _name(o)): o for o in plain if o.get("kind") == "ConfigMap"}
     sensors = [(tool, o) for o in plain if o.get("kind") == "DaemonSet" and (tool := _sensor(o))]
+    for tool in sorted({t for t, _ in sensors}):
+        _on_nodes(tool, [ds for t, ds in sensors if t == tool], pods, nodes, out)
     for tool, ds in sensors:
-        _on_nodes(tool, ds, pods, nodes, out)
         if tool == FALCO:
             _falco_config(ds, maps, out)
     for o in plain:
@@ -595,6 +698,19 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
                 f"{tool}:policies", f"{tool} is installed and the files hold no policy of it: export its {kinds} too"
             )
             tools.append(tool)
+    seen, told = {t for t, _ in sensors}, {p.tool for p in policies}
+    for tool in (KUBEARMOR, NEUVECTOR):
+        if tool in seen and tool not in told:
+            out.open(f"{tool}:policies", f"{tool} is installed and the files hold no policy of it: export those too")
+    for tool in (TETRAGON, KUBEARMOR, NEUVECTOR, RHACS):
+        if tool in told and tool not in seen:
+            out.open(f"{tool}:coverage", f"{tool} has policies, and no DaemonSet of it was found in the files")
+    if RHACS in seen | told or [o for o in plain if _group(o) == "platform.stackrox.io"]:
+        out.open(
+            f"{RHACS}:built-in",
+            "Red Hat ACS keeps its built-in policies in Central and not in the cluster, so whether those enforce is "
+            "not known here",
+        )
     if not tools:
         out.open("no-tool", "the files hold no security tool this reads")
     return _answer(out, policies, tools, len(nodes), set(accepted), visible)
@@ -635,13 +751,7 @@ def _policies(policies: list[Policy], out: _Report) -> None:
                     f"{p.why} ({p.where}).",
                     "Remove the policy-mode option, or set it to enforce once its events look right.",
                 )
-        elif tool == RHACS:
-            out.open(
-                f"{tool}:built-in",
-                "Red Hat ACS keeps its built-in policies in Central and not in the cluster, so whether those enforce "
-                "is not known here",
-            )
-        elif len(reports) == len(mine):
+        elif tool != RHACS and len(reports) == len(mine):
             out.find(
                 f"{tool}:only-reports",
                 "high",
@@ -730,7 +840,7 @@ def text(r: dict[str, Any]) -> str:
         else:
             more = f" (and one for each of {len(f['acceptAs']) - 1} more)" if len(f["acceptAs"]) > 1 else ""
             lines += [f"  fix: {f['fix']}", f"  meant to be so? --accept '{f['acceptAs'][0]}'{more}"]
-    for title, blocks in (("blocks", True), ("only reports", False)):
+    for title, blocks in (("blocks", True), ("does not block", False)):
         held = [p for p in r["policies"] if p["blocks"] is blocks]
         if held:
             lines.append(f"{title}:")

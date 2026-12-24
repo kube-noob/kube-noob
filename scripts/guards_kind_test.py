@@ -2,11 +2,12 @@
 
 Usage (in CI, on a kind cluster with Kyverno installed): python scripts/guards_kind_test.py
 
-Every case is a policy against Pods with one label. The script asks `guards.judge` whether it blocks, then sends such a
-Pod with a server-side dry-run. A policy said to block must refuse it. One said to only report must let it in, and that
-is asked only after the same policy in its blocking form was seen refusing the Pod: otherwise a policy nobody had loaded
-yet would look like one that only reports. A case the report leaves open is not compared; what the cluster did is
-printed. The results are GitHub annotations.
+Every case is a policy against Pods with one label. The script asks `guards.judge` whether it blocks, then sends such
+a Pod with a server-side dry-run. A policy said to block must refuse it, having let it in before the policy was there.
+One said to only report must let it in, and that is asked only after the same policy in its blocking form was seen
+refusing the Pod: otherwise a policy nobody had loaded yet would look like one that only reports. What the report
+should say of each case is written beside it, so a report that settles nothing fails too. A case it rightly leaves
+open is not compared; what the cluster did is printed. The results are GitHub annotations.
 """
 
 from __future__ import annotations
@@ -79,22 +80,26 @@ def native(actions: list[str] | None) -> list[Obj]:
 ENFORCE, AUDIT = {"failureAction": "Enforce"}, {"failureAction": "Audit"}
 OLD, NEW, VAP = [old(ENFORCE)], [new(["Deny"])], native(["Deny"])
 ELSEWHERE = {"failureActionOverrides": [{"action": "Enforce", "namespaces": [OTHER]}]}
-#: (title, the case, the same in its blocking form)
-CASES: list[tuple[str, list[Obj], list[Obj]]] = [
-    ("old: the rule enforces", OLD, OLD),
-    ("old: the policy enforces", [old({}, validationFailureAction="Enforce")], OLD),
-    ("old: nothing said", [old({})], OLD),
-    ("old: the rule audits, the policy enforces", [old(AUDIT, validationFailureAction="Enforce")], OLD),
-    ("old: the policy audits, the rule enforces", [old(ENFORCE, validationFailureAction="Audit")], OLD),
-    ("old: not in admission", [old(ENFORCE, admission=False, background=True)], OLD),
-    ("old: enforces in one namespace only", [old({**AUDIT, **ELSEWHERE})], OLD),
-    ("new: denies", NEW, NEW),
-    ("new: audits", [new(["Audit"])], NEW),
-    ("new: nothing said", [new(None)], NEW),
-    ("new: not in admission", [new(["Deny"], evaluation={"admission": {"enabled": False}})], NEW),
-    ("built in: denies", VAP, VAP),
-    ("built in: warns and audits", native(["Warn", "Audit"]), VAP),
-    ("built in: no binding", native(None), VAP),
+SPARED = {"failureActionOverrides": [{"action": "Audit", "namespaces": [SPACE]}]}
+NOBODY = {"failureActionOverrides": [{"action": "Audit", "namespaces": ["*"]}]}
+#: (title, what the report should say, the case, the same in its blocking form)
+CASES: list[tuple[str, bool | None, list[Obj], list[Obj]]] = [
+    ("old: the rule enforces", True, OLD, OLD),
+    ("old: the policy enforces", True, [old({}, validationFailureAction="Enforce")], OLD),
+    ("old: nothing said", False, [old({})], OLD),
+    ("old: the rule audits, the policy enforces", False, [old(AUDIT, validationFailureAction="Enforce")], OLD),
+    ("old: the policy audits, the rule enforces", True, [old(ENFORCE, validationFailureAction="Audit")], OLD),
+    ("old: not in admission", False, [old(ENFORCE, admission=False, background=True)], OLD),
+    ("old: enforces in one namespace only", True, [old({**AUDIT, **ELSEWHERE})], OLD),
+    ("old: audits in one namespace only", True, [old({**ENFORCE, **SPARED})], OLD),
+    ("old: enforces, and audits everywhere", None, [old({**ENFORCE, **NOBODY})], OLD),
+    ("new: denies", True, NEW, NEW),
+    ("new: audits", False, [new(["Audit"])], NEW),
+    ("new: nothing said", None, [new(None)], NEW),
+    ("new: not in admission", False, [new(["Deny"], evaluation={"admission": {"enabled": False}})], NEW),
+    ("built in: denies", True, VAP, VAP),
+    ("built in: warns and audits", False, native(["Warn", "Audit"]), VAP),
+    ("built in: no binding", None, native(None), VAP),
 ]
 
 
@@ -162,14 +167,20 @@ def main() -> int:
                 break
             time.sleep(1)
     bad = held = 0
-    for title, case, blocking in CASES:
+    for title, expected, case, blocking in CASES:
         said = said_of(case)
-        apply(blocking)
-        if not settles(True):
+        if said is not expected:
+            print(f"::error title=guards {title}::the report says {said} and should say {expected}")
+            bad += 1
+        if settles(False):
+            raise SystemExit(f"::error title=guards setup::before {title}, something still refuses the Pod")
+        if not said:
+            apply(blocking)
+        if not said and not settles(True):
             print(f"::error title=guards {title}::the blocking form never refused the Pod, so nothing is proven")
             bad += 1
         else:
-            for o in blocking:  # an apply does not take out a binding the case leaves out
+            for o in () if said else blocking:  # an apply does not take out a binding the case leaves out
                 if o["kind"] not in {c["kind"] for c in case}:
                     kubectl("delete", o["kind"], o["metadata"]["name"], "--wait")
             apply(case)
@@ -181,7 +192,6 @@ def main() -> int:
             )
         for o in reversed(blocking):
             kubectl("delete", o["kind"], o["metadata"]["name"], "--ignore-not-found", "--wait")
-        settles(False)
     print(f"guards: {held} held, {bad} did not")
     return 1 if bad else 0
 

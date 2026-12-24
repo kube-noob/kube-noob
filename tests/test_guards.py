@@ -101,6 +101,37 @@ KINDS: list[tuple[str, dict[str, Any], bool | None]] = [
         True,
     ),
     (
+        "scoped to a policy Gatekeeper may not have made",
+        obj(
+            "constraints.gatekeeper.sh/v1beta1",
+            "K8sX",
+            spec={
+                "enforcementAction": "scoped",
+                "scopedEnforcementActions": [{"action": "deny", "enforcementPoints": [{"name": "vap.k8s.io"}]}],
+            },
+        ),
+        None,
+    ),
+    (
+        "armor preset",
+        obj("security.kubearmor.com/v1", "KubeArmorPolicy", spec={"presets": [{"action": "Block"}]}),
+        True,
+    ),
+    (
+        "nv processes only",
+        obj(
+            "neuvector.com/v1",
+            "NvSecurityRule",
+            spec={"target": {"policymode": "Monitor"}, "process_profile": {"mode": "Protect"}},
+        ),
+        True,
+    ),
+    (
+        "acs fails builds",
+        obj("config.stackrox.io/v1alpha1", "SecurityPolicy", spec={"enforcementActions": ["FAIL_BUILD_ENFORCEMENT"]}),
+        False,
+    ),
+    (
         "armor default",
         obj("security.kubearmor.com/v1", "KubeArmorPolicy", spec={"process": {"matchPaths": [{}]}}),
         True,
@@ -150,9 +181,23 @@ def test_whether_a_policy_blocks(held: dict[str, Any], want: bool | None) -> Non
     found = guards.judge(held)
     assert found is not None and found.blocks is want, found
     r = run(held)
-    assert (guards.exit_code(r) == 0) is (want is True and found.tool != "Red Hat ACS"), r
+    assert not (r["findings"] and want is not False), r
+    if want is False and found.tool != "Red Hat ACS":
+        assert guards.exit_code(r) == 1, r
+    if want is True and found.tool == "Kyverno":
+        assert run(held, KYVERNO)["verdict"] == "ok"
+    if want is True and found.tool == "Gatekeeper":
+        assert r["verdict"] == "ok"
     if want is None:
         assert guards.exit_code(r) == 5 and found.name in open_(r)
+
+
+def workload(kind: str, image: str, ns: str = "sec", name: str = "tool", **pod: Any) -> dict[str, Any]:
+    template = {"spec": {"containers": [{"name": "c", "image": image}], **pod}}
+    return obj("apps/v1", kind, name, ns, spec={"template": template})
+
+
+KYVERNO = workload("Deployment", "reg.kyverno.io/kyverno/kyverno:v1.19.3")
 
 
 def tracing(action: str = "Sigkill", *options: Any) -> dict[str, Any]:
@@ -162,7 +207,7 @@ def tracing(action: str = "Sigkill", *options: Any) -> dict[str, Any]:
 
 def test_tetragon_policies_that_were_written_to_stop() -> None:
     mode = {"name": "policy-mode", "value": "monitor"}
-    assert run(tracing())["verdict"] == "ok"
+    assert not run(tracing())["findings"]
     r = run(tracing("Sigkill", mode))
     assert guards.exit_code(r) == 1 and "only watches it" in titles(r)
     assert guards.exit_code(run(tracing("Sigkill", {"name": "policy-mode", "value": "?"}))) == 5
@@ -201,8 +246,8 @@ def test_an_engine_that_only_reports_is_said_and_one_that_blocks_is_not() -> Non
     r = run(cluster_policy(rule()), {**cluster_policy(rule(**AUDIT)), "metadata": {"name": "q"}})
     assert guards.exit_code(r) == 1 and titles(r) == "Kyverno is installed and blocks nothing"
     assert r["findings"][0]["on"] == ["ClusterPolicy p", "ClusterPolicy q"]
-    mixed = run(cluster_policy(rule()), {**cluster_policy(rule(**ENFORCE)), "metadata": {"name": "q"}})
-    assert mixed["verdict"] == "ok" and "only reports:\n  - ClusterPolicy p" in guards.text(mixed)
+    mixed = run(KYVERNO, cluster_policy(rule()), {**cluster_policy(rule(**ENFORCE)), "metadata": {"name": "q"}})
+    assert mixed["verdict"] == "ok" and "does not block:\n  - ClusterPolicy p" in guards.text(mixed)
     unsure = run(cluster_policy(rule()), {**cluster_policy(rule(failureAction="?")), "metadata": {"name": "q"}})
     assert guards.exit_code(unsure) == 5, "one that is not known may be the one that blocks"
 
@@ -210,11 +255,6 @@ def test_an_engine_that_only_reports_is_said_and_one_that_blocks_is_not() -> Non
 def test_a_policy_that_changes_objects_is_not_one_that_fails_to_block() -> None:
     mutate = cluster_policy({"name": "m", "mutate": {}})
     assert guards.judge(mutate) is None
-
-
-def workload(kind: str, image: str, ns: str = "sec", name: str = "tool", **pod: Any) -> dict[str, Any]:
-    template = {"spec": {"containers": [{"name": "c", "image": image}], **pod}}
-    return obj("apps/v1", kind, name, ns, spec={"template": template})
 
 
 def test_kyverno_1_20_no_longer_runs_the_old_kinds() -> None:
@@ -225,6 +265,43 @@ def test_kyverno_1_20_no_longer_runs_the_old_kinds() -> None:
         assert guards.exit_code(r) == 1 and "no longer runs this kind" in guards.text(r)
     new = obj("policies.kyverno.io/v1", "ValidatingPolicy", spec={"validationActions": ["Deny"]})
     assert run(new, workload("Deployment", "ghcr.io/kyverno/kyverno:v1.20.0"))["verdict"] == "ok"
+    mirror = run(held, workload("Deployment", "registry.corp/mirror/kyverno:v1.20.1"))
+    assert guards.exit_code(mirror) == 1, "a mirror keeps the name and not the path"
+
+
+@pytest.mark.parametrize("image", ["reg.kyverno.io/kyverno/kyverno@sha256:" + "a" * 64, "x/kyverno:latest", None])
+def test_a_kyverno_of_unknown_version_may_no_longer_run_the_old_kinds(image: str | None) -> None:
+    held = [cluster_policy(rule(**ENFORCE)), *([workload("Deployment", image)] if image else [])]
+    r = run(*held)
+    assert guards.exit_code(r) == 5 and "which Kyverno runs is not known" in open_(r)
+    assert run(*held, accept=["Kyverno:version"])["verdict"] == "ok"
+
+
+def test_a_policy_kyverno_says_is_not_ready_does_not_block() -> None:
+    status = {"conditions": [{"type": "Ready", "status": "False"}]}
+    assert guards.exit_code(run(KYVERNO, {**cluster_policy(rule(**ENFORCE)), "status": status})) == 1
+    new = obj("policies.kyverno.io/v1", "ValidatingPolicy", spec={"validationActions": ["Deny"]})
+    assert guards.exit_code(run({**new, "status": {"conditionStatus": {"ready": False}}})) == 1
+    assert run({**new, "status": {"conditionStatus": {"ready": True}}})["verdict"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("override", "want"),
+    [
+        ({"action": "Audit", "namespaces": ["*"]}, None),
+        ({"action": "Audit", "namespaces": ["team-*"]}, None),
+        ({"action": "Audit"}, None),
+        ({"action": "Audit", "namespaces": ["a"], "namespaceSelector": {"matchLabels": {"x": "y"}}}, None),
+        ({"action": "Audit", "namespaces": ["a"]}, True),
+        ({"action": "Enforce", "namespaces": ["a"]}, True),
+        ({"action": "?", "namespaces": ["a"]}, None),
+    ],
+)
+def test_an_override_that_may_audit_everywhere(override: Any, want: bool | None) -> None:
+    found = guards.judge(
+        cluster_policy(rule(), validationFailureAction="Enforce", validationFailureActionOverrides=[override])
+    )
+    assert found is not None and found.blocks is want
 
 
 def test_an_engine_without_a_policy_in_the_files_is_not_fine() -> None:
@@ -241,7 +318,9 @@ def binding(*actions: str, policy: str = "p") -> dict[str, Any]:
 
 
 def test_an_admission_policy_does_what_its_binding_says() -> None:
-    held = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", spec={})
+    held = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", spec={"validations": [{}]})
+    empty = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", spec={"validations": []})
+    assert guards.exit_code(run(empty, binding("Deny"))) == 1
     assert run(held, binding("Deny"))["verdict"] == "ok"
     assert guards.exit_code(run(held, binding("Warn", "Audit"))) == 1
     assert guards.exit_code(run(held)) == 5 and "no binding" in open_(run(held))
@@ -305,6 +384,64 @@ def test_a_sensor_on_every_node_that_tells_somebody_is_ok_and_not_proof() -> Non
 def test_a_node_without_a_working_pod_is_named(second: list[Any]) -> None:
     r = run(*falco(), node("a"), node("b"), pod("a"), *second)
     assert guards.exit_code(r) == 1 and r["findings"][0]["on"] == ["b"]
+
+
+def test_one_tool_in_two_daemonsets_watches_the_nodes_of_both() -> None:
+    first, settings = falco()
+    second = {**first, "metadata": {"name": "falco-arm64", "namespace": "sec"}}
+    r = run(first, second, settings, node("a"), node("b"), pod("a"), pod("b", owner="falco-arm64"))
+    assert r["verdict"] == "ok", r["findings"]
+    r = run(first, second, settings, node("a"), node("b"), node("c"), pod("a"), pod("b", owner="falco-arm64"))
+    assert r["findings"][0]["on"] == ["c"]
+
+
+def test_nodes_no_sensor_can_watch_are_named_and_not_counted() -> None:
+    def labelled(name: str, **labels: str) -> dict[str, Any]:
+        held = node(name)
+        held["metadata"]["labels"] = {k.replace("__", "/").replace("_", "."): v for k, v in labels.items()}
+        return held
+
+    down = {**node("down"), "status": {"conditions": [{"type": "Ready", "status": "False"}]}}
+    odd = [
+        labelled("win", kubernetes_io__os="windows"),
+        {**node("win2"), "status": {"nodeInfo": {"operatingSystem": "windows"}}},
+        {**node("far"), "metadata": {"name": "far", "labels": {"eks.amazonaws.com/compute-type": "fargate"}}},
+        labelled("virt", type="virtual-kubelet"),
+        down,
+    ]
+    r = run(*falco(), node("a"), pod("a"), *odd)
+    assert r["verdict"] == "ok" and all(n in str(r["notes"]) for n in ("win", "win2", "far", "virt", "down"))
+    assert guards.exit_code(run(*falco(), down)) == 5, "with every node left out, nothing was judged"
+
+
+def test_pods_that_were_not_all_exported_are_not_pods_that_are_missing() -> None:
+    held = [node("a"), node("b")]
+    assert run(*falco(status={"numberReady": 2}), *held, pod("x", owner="other"))["verdict"] == "ok"
+    r = run(*falco(status={"numberReady": 2}), *held, pod("a"))
+    assert guards.exit_code(r) == 5 and "all of its Pods" in open_(r)
+
+
+def test_a_sensor_that_should_block_needs_its_policies_and_the_other_way_round() -> None:
+    for tool, image in (
+        ("KubeArmor", "kubearmor/kubearmor:v1"),
+        ("NeuVector", "rancher/mirrored-neuvector-enforcer:5"),
+    ):
+        r = run(workload("DaemonSet", image), node("a"), pod("a", owner="tool"))
+        assert guards.exit_code(r) == 5 and f"{tool} is installed and the files hold no policy" in open_(r)
+    r = run(workload("DaemonSet", "quay.io/stackrox-io/collector:4"), node("a"), pod("a", owner="tool"))
+    assert guards.exit_code(r) == 5 and "built-in policies" in open_(r)
+    for held in (tracing(), obj("security.kubearmor.com/v1", "KubeArmorPolicy", spec={"file": {"a": 1}})):
+        assert guards.exit_code(run(held)) == 5 and "no DaemonSet of it" in open_(run(held))
+
+
+def test_accepting_one_thing_about_falco_accepts_no_other() -> None:
+    unclear = on_one({"http_output": {"enabled": False}})
+    keys = [x["acceptAs"] for x in unclear["notDetermined"]]
+    mute = [*falco(MUTE), node("a"), pod("a")]
+    assert guards.exit_code(run(*mute, accept=keys)) == 1
+    first, second = falco(), [{**o, "metadata": {**o["metadata"], "namespace": "sec2"}} for o in falco("a: [")]
+    r = run(first[0], *second, node("a"), pod("a"), accept=["Falco:sec/falco:settings-not-found"])
+    assert guards.exit_code(r) == 5 and "sec2/falco" in open_(r)
 
 
 def test_accepting_one_node_does_not_accept_the_next() -> None:
@@ -376,6 +513,27 @@ def test_falco_rules_that_are_off() -> None:
     assert r["verdict"] == "ok" and "runs only these rules: Terminal shell" in str(r["notes"])
     assert "is switched off" in str(on_one({**HTTP, "rules": [{"disable": {"tag": "network"}}]})["notes"])
     assert "or more severe" in str(on_one({**HTTP, "priority": "Critical"})["notes"])
+
+
+def test_a_falco_that_loads_nothing_or_reads_more_settings() -> None:
+    assert "loads no rules" in titles(on_one({**HTTP, "rules_files": []}))
+    assert on_one({**HTTP, "rules_files": ["/etc/falco/falco_rules.yaml"]})["verdict"] == "ok"
+    assert "whether you have any" in open_(on_one({**HTTP, "priority": "emergency"}))
+
+    def options(*args: str) -> dict[str, Any]:
+        ds, settings = falco()
+        ds["spec"]["template"]["spec"]["containers"][0]["args"] = list(args)
+        return run(ds, settings, node("a"), pod("a"))
+
+    assert guards.exit_code(options("-o", 'rules[]={"disable":{"rule":"*"}}')) == 5
+    assert options("/usr/bin/falco", "-pk", "-o", "json_output=true")["verdict"] == "ok"
+    more = {**HTTP, "config_files": ["/etc/falco/config.d"]}
+    ds, settings = falco(more)
+    assert run(ds, settings, node("a"), pod("a"))["verdict"] == "ok"
+    inside = ds["spec"]["template"]["spec"]
+    inside["volumes"].append({"name": "more", "configMap": {"name": "more"}})
+    inside["containers"][0]["volumeMounts"] = [{"name": "more", "mountPath": "/etc/falco/config.d/"}]
+    assert "also reads settings from config_files" in open_(run(ds, settings, node("a"), pod("a")))
 
 
 def test_a_word_anybody_may_use_is_not_a_sensor() -> None:
