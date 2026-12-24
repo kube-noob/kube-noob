@@ -970,8 +970,8 @@ class _Model:
                 name = f"{_ns(going[0])}/{_name(going[0])}"
                 self.miss(f"the update of {who} waits until pod {name} is gone, which is being deleted")
             elif most is None or sum(not ordered.healthy(p) for p in stay) >= max(1, most):
-                self.miss(f"{who}: pod {name} is not ready, and in Kubernetes 1.35 and 1.36 its update does "
-                          "not start until it is, even with Parallel")  # fmt: skip
+                self.miss(f"{who}: pod {name} is not ready, and in Kubernetes 1.35.0 to 1.35.3 its update "
+                          "does not start until it is, even with Parallel")  # fmt: skip
             return False
         if not stop.lasts or self._brings_settings():
             self.miss(f"the update of {who} starts only when pod {name} is ready, which it is not now: {stop.why}")

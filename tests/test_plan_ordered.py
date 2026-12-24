@@ -99,7 +99,7 @@ def test_the_directions_of_a_scale() -> None:
 
 def test_parallel_pods_and_other_ordinals() -> None:
     r = _plan(RESTART, _world({1: CRASH}, podManagementPolicy="Parallel"))
-    assert r["verdict"] == "not-determined" and "in Kubernetes 1.35 and 1.36" in str(r["notDetermined"])
+    assert r["verdict"] == "not-determined" and "in Kubernetes 1.35.0 to 1.35.3" in str(r["notDetermined"])
     two = {"rollingUpdate": {"maxUnavailable": 2}}
     r = _plan(RESTART, _world({1: CRASH}, podManagementPolicy="Parallel", updateStrategy=two))
     assert not r["blocks"] and not r["notDetermined"]
