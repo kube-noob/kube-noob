@@ -1829,6 +1829,36 @@ It reads rights, not what was done with them. A tool stops in more ways than the
 in its console, a NetworkPolicy that cuts it off, an operator that installs it. Those are not followed. CI makes the
 objects of the tools on a real cluster and tries each switch with the token of every ServiceAccount in it.
 
+### Is what runs the image we asked for?
+
+A manifest names an image by a tag, and somebody can move a tag. A pod started before the move and one started after it
+run different images, and both say `web:1.4`. An image loaded on a node by hand never passed your registry, its scanner
+or a signature check.
+
+```bash
+kubectl get pods -A -o yaml > export/pods.yaml
+kubectl get nodes -o yaml > export/nodes.yaml
+kube-noob posture images -f export/
+```
+
+```text
+MEDIUM registry.example.com/web:1.4 is 2 digests on amd64 nodes
+  containers: shop/web-7d9-0[web], shop/web-7d9-1[web], shop/web-7d9-2[web]
+  Pods that ask for the same tag do not run under the same digest, so the tag does not say what runs: sha256:9f2c... in 2 pods, sha256:41aa... in 1 pod.
+```
+
+It compares what each container asks for with the digest in the pod's status. It exits 0 when every digest that was asked
+for is the one that runs and every tag stands for one, 1 for a tag with several digests or an image that came from no
+registry, and 5 when the files do not settle it. It also prints what to write to pin each tag. What is meant to be so is
+kept with `--accept`.
+
+- One image can have several digests. So another digest than the one asked for is not determined, and never "wrong image".
+- Two digests for one tag are a finding on containerd nodes with the same kind of processor. CRI-O may give the digest of
+  the whole image on one node and of a part on another, so there it is not determined.
+- The status is the node's word. This finds a moved tag, not somebody who controls the node.
+
+CI moves a tag between two pods on a real cluster, loads an image by hand and checks that both are found.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be
