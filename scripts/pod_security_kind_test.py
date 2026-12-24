@@ -44,6 +44,7 @@ CASES: list[tuple[str, str, Obj, str, str, Obj, str, int, int, str]] = [
     ("pss-on-delete", "StatefulSet/OnDelete", STRICT, "restricted", "apply", {}, "restricted", 2, 0, "deny"),
     ("pss-job", "Job", {}, "restricted", "delete pod {pod}", {}, "", 2, 0, "deny"),
     ("pss-job-fits", "Job", STRICT, "restricted", "delete pod {pod}", {}, "", 2, 1, "allow"),
+    ("pss-partition", "StatefulSet/3", STRICT, "restricted", "apply 5", {}, "restricted", 3, 0, "deny"),
     ("pss-new-daemonset", "Deployment", STRICT, "restricted", "apply DaemonSet", {}, "restricted", 3, 0, "deny"),
 ]
 #: Those in which nothing asks for a new pod until one is lost.
@@ -63,7 +64,11 @@ def app(ns: str, what: str, context: Obj, level: str) -> list[Obj]:
         spec = {"parallelism": 3, "completions": 6, "template": template}
         template["spec"] |= {"restartPolicy": "Never"}
     if what == "StatefulSet":
-        spec |= {"serviceName": "web", **({"updateStrategy": {"type": strategy}} if strategy else {})}
+        spec["serviceName"] = "web"
+        if strategy.isdigit():
+            spec["updateStrategy"] = {"type": "RollingUpdate", "rollingUpdate": {"partition": int(strategy)}}
+        elif strategy:
+            spec["updateStrategy"] = {"type": strategy}
     space = {"name": ns, "labels": {LEVEL: level} if level else {}}
     return [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": space},
@@ -94,7 +99,11 @@ def run_case(
         kind.apply(app(ns, what, context, level)[:1])
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         path = Path(tmp) / "app.json"
-        files = {"apiVersion": "v1", "kind": "List", "items": app(ns, line.partition(" ")[2] or what, then, new_level)}
+        other = line.partition(" ")[2] if line.startswith("apply") else ""  # another kind, or another size
+        filed = app(ns, what if other.isdigit() else other or what, then, new_level)
+        if other.isdigit():
+            filed[1]["spec"]["replicas"] = int(other)
+        files = {"apiVersion": "v1", "kind": "List", "items": filed}
         path.write_text(json.dumps(files), encoding="utf-8")
         words = line.format(ns=ns, pod=sorted(before["uids"].values())[0])
         if line.startswith("apply"):

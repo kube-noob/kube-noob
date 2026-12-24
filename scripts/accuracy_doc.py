@@ -135,6 +135,7 @@ POD_SECURITY = {
     "pss-on-delete": "The same with a StatefulSet that updates OnDelete",
     "pss-job": "Delete a pod of a Job the level refuses: no other takes its place",
     "pss-job-fits": "The same with a Job that meets it",
+    "pss-partition": "Scale up a StatefulSet with a partition and a new template the level refuses: no pod is added",
     "pss-new-daemonset": "Apply a new DaemonSet the level refuses: it gets no pod",
 }
 WEBHOOK = {

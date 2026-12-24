@@ -198,7 +198,9 @@ def _new_labels(m: _Model, who: str, live: Obj, after: dict[str, str]) -> None:
 def _next_pods(m: _Model) -> None:
     """The pods that are made later, and not by this command: those of every workload in a namespace that gets another
     level, and those of each workload that gets another template. What needs new pods at once is asked there."""
-    asked = {(a.kind, _ns(a.workload), _name(a.workload)) for a in m.asks}
+    # A scale-up does not ask about a template that waits, behind a partition or in a paused Deployment.
+    asked = {(a.kind, _ns(a.workload), _name(a.workload)) for a in m.asks
+             if a.how != "more" or not _waits(a.workload)}  # fmt: skip
     for ns in sorted({*m.before_that, *(k[1] for k in m.edited)}):
         own = {k: v for k, v in m.edited.items() if k[1] == ns}
         new = m._enforced(ns)
@@ -211,6 +213,12 @@ def _next_pods(m: _Model) -> None:
         if ns in m.before_that:
             for kind, owner, _, pods in [*m._makers(ns), *_jobs(m, ns)]:
                 found[(kind, ns, _name(owner))] = (owner, owner, pods)
+            for plural, kind in (("deployments", "Deployment"), ("statefulsets", "StatefulSet"),
+                                 ("daemonsets", "DaemonSet"), ("replicasets", "ReplicaSet")):  # fmt: skip
+                why = "whether one that runs no pod now could start one is not known"
+                for owner in m.need(plural, ns, why):
+                    if impact._controller(owner) is None:
+                        found.setdefault((kind, ns, _name(owner)), (owner, owner, []))
         for key, (before, after) in own.items():
             if key in found or before is None or impact.template_of(before) != impact.template_of(after):
                 found[key] = (before, after, m._running(ns, m._top).get((key[0], key[2]), []))
@@ -222,6 +230,11 @@ def _next_pods(m: _Model) -> None:
                 before is None or not kept or impact.template_of(before) != impact.template_of(after)
             ):
                 _next_pod(m, old, new, key[0], before, after, pods)
+
+
+def _waits(o: Obj) -> bool:
+    return _sub(o, "spec", "paused") is True or bool(
+        _sub(o, "spec", "updateStrategy", "rollingUpdate", "partition"))  # fmt: skip
 
 
 def _kept(before: Obj | None, after: Obj, pods: list[Obj]) -> list[Obj]:
@@ -258,12 +271,12 @@ def _next_pod(
         waits = state != "fine"
     if state == "fine":
         return
-    says, held = "a pod that is lost is not made again", _sub(after, "spec", "updateStrategy", "rollingUpdate")
+    says = "a pod that is lost is not made again"
     if kind == "CronJob":
         says = "its next run is refused"
     elif before is None:
         says = "it is new, and none of its pods is let in"
-    elif not pods or waits or (not same and (_sub(after, "spec", "paused") is True or (held or {}).get("partition"))):
+    elif not pods or waits or (not same and _waits(after)):
         says = "no pod of its template is let in"
     if state == "unknown":
         m.miss(f"whether Pod Security {new} lets the next pod of {whose} in is not known: {why}")

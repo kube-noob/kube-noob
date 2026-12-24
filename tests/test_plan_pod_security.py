@@ -428,6 +428,8 @@ def test_a_template_that_waits_in_a_paused_deployment() -> None:
     # The pods there are come from the ReplicaSet, and so do those that take their place.
     held = [{**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}, *here[1:]]
     assert _plan("kubectl delete pod web-0", held)["verdict"] == "allow"
+    assert _plan("kubectl scale deploy/web --replicas=6", held)["verdict"] == "allow"
+    held[1]["spec"]["paused"] = False
     r = _plan("kubectl scale deploy/web --replicas=6", held)
     assert r["verdict"] == "not-determined" and "different templates" in str(r["notDetermined"])
 
@@ -450,3 +452,40 @@ def test_a_level_and_a_quota_in_one_command() -> None:
 def test_complete_files_without_the_namespace_say_what_to_add() -> None:
     r = _plan("kubectl rollout restart deploy/web", _world(_spec())[1:])
     assert r["verdict"] == "not-determined" and "kubectl get namespace shop -o yaml" in str(r["notDetermined"])
+
+
+def test_a_scale_up_makes_each_pod_from_the_template_its_partition_gives_it() -> None:
+    for held, runs in ((3, 3), (4, 4), (6, None)):
+        here = _world(WORSE, _level("restricted"), "StatefulSet", running=_spec(**STRICT))
+        here[1]["spec"]["updateStrategy"] = {"type": "RollingUpdate", "rollingUpdate": {"partition": held}}
+        here[1]["status"] = {"currentRevision": "a", "updateRevision": "b"}
+        for pod in here[2:]:
+            pod["metadata"]["labels"]["controller-revision-hash"] = "a"
+        r = _plan("kubectl scale sts web --replicas=6", here)
+        if runs is None:
+            assert r["verdict"] == "allow"
+        else:
+            assert f"asks for 6 pods and runs {runs}" in r["refuses"][0]
+    canary = {"updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 3}}}
+    here = _world(_spec(**STRICT), _level("restricted"), "StatefulSet")
+    here[1]["spec"].update(canary)
+    r = _plan("kubectl apply -f x", here, _as_file(here[1], WORSE, replicas=5, **canary))
+    assert r["verdict"] == "deny" and "asks for 5 pods and runs 3" in r["refuses"][0]
+    wide = {"updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 5}}}
+    r = _plan("kubectl apply -f x", here, _as_file(here[1], WORSE, replicas=5, **wide))
+    assert r["refuses"] == [] and "no pod of its template is let in" in r["later"][0]
+
+
+def test_a_scale_up_of_a_paused_deployment_makes_the_pods_it_has() -> None:
+    here = _world(_spec(**STRICT), _level("restricted"))
+    here[1] = json.loads(json.dumps(here[1]))
+    here[1]["spec"]["paused"] = True
+    r = _plan("kubectl apply -f x", here, _as_file(here[1], WORSE, replicas=6, paused=True))
+    assert r["refuses"] == [] and "no pod of its template is let in" in r["later"][0]
+
+
+@pytest.mark.parametrize("kind", ["Deployment", "StatefulSet", "ReplicaSet", "DaemonSet"])
+def test_a_level_and_a_workload_that_runs_no_pod(kind: str) -> None:
+    here = [o for o in _world(_spec(), kind=kind) if o["kind"] in {"Namespace", kind}]
+    here[1]["spec"]["replicas"] = 0
+    assert "no pod of its template is let in" in str(_plan(LABEL, here)["later"])

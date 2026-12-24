@@ -1396,15 +1396,13 @@ class _Model:
             if p is None or p.level == "privileged":
                 out += [] if again else [a]
                 continue
-            if a.kind == "Deployment" and a.how == "more" and (
-                "Deployment", ns, _name(a.workload)) not in self.edited:  # fmt: skip
-                state, why = self.made_again(p, a.kind, a.workload, a.pods, every=True)
-            else:
-                state, why = self.lets_in(p, a.kind, a.workload, a.template, a.pods, a.before, a.leaves)
+            state, why, made = self._lets_ask(p, a)
             if state == "refused":
                 refusing = quota.Refusing(f"Pod Security {p} does not allow them: {why}")
                 try:
                     x = quota.answer(refusing, a, [a.pods[0] if a.pods else {}], _ready)
+                    if made:  # those below its partition
+                        x = quota.Answer(False, x.left + made, x.short - made, x.old, made, x.why)
                 except quota.Unknown as exc:
                     self.miss(f"{refusing.why}. What becomes of {a.who} is not known: {exc}")
                     continue
@@ -1414,6 +1412,36 @@ class _Model:
                 self.miss(f"whether Pod Security {p} lets the new pods of {a.who} in is not known: {why}")
             out += [] if again else [a]
         return out
+
+    def _lets_ask(self, p: podsecurity.Policy, a: quota.Ask) -> tuple[str, str, int]:
+        """`lets_in` for the pods of one ask, and how many of them are made before the first that is refused."""
+        was = self.edited.get((a.kind, _ns(a.workload), _name(a.workload)), (None, a.workload))[0]
+        template, before = a.template, a.before
+        if a.how == "more" and was is not None and template_of(was) != template:
+            before = template_of(was)
+        if a.how != "more" or a.kind not in {"Deployment", "StatefulSet"}:
+            return (*self.lets_in(p, a.kind, a.workload, template, a.pods, before, a.leaves), 0)
+        if a.kind == "Deployment":
+            paused = _sub(a.workload, "spec", "paused") is True
+            if a.pods and (paused or before is None):
+                return (*self.made_again(p, a.kind, was or a.workload, a.pods, every=True, own=not paused), 0)
+            return (*self.lets_in(p, a.kind, a.workload, template, a.pods, before), 0)
+        # A new pod below the partition is made as the others there were, and one above it from the template.
+        held = _sub(a.workload, "spec", "updateStrategy", "rollingUpdate", "partition") or 0
+        have = _sub(a.workload, "spec", "replicas")
+        low = min(a.count, max(0, held - (1 if have is None else have)))
+        said = []
+        if low:
+            kept = [q for q in a.pods if _ordinal(q) < (_sub(a.workload, "spec", "ordinals", "start") or 0) + held]
+            said.append(podsecurity.next_pod(p, None, kept[0] if kept else None, oldest=self._oldest()))
+        if low < a.count:
+            whole: Obj = {**a.workload, "spec": {**a.workload["spec"], "updateStrategy": {}}}
+            said.append(self.lets_in(p, a.kind, whole, template, a.pods, before))
+        if len(said) == 2 and said[0][0] == "fine" and said[1][0] == "refused":
+            return (*said[1], low)
+        if len(said) == 2 and said[0][0] == "refused" and _sub(a.workload, "spec", "podManagementPolicy") == "Parallel":
+            return (*(said[0] if said[1][0] == "refused" else ("unknown", "some of them are refused")), 0)
+        return (*next((x for s in ("refused", "unknown") for x in said if x[0] == s), said[-1]), 0)
 
     def lets_in(
         self, p: podsecurity.Policy, kind: str, owner: Obj, template: Any, pods: list[Obj], before: Any = None,
@@ -1439,10 +1467,11 @@ class _Model:
         return next((x for s in ("refused", "unknown") for x in said if x[0] == s), said[-1])
 
     def made_again(
-        self, p: podsecurity.Policy, kind: str, owner: Obj, pods: list[Obj], every: bool = False
+        self, p: podsecurity.Policy, kind: str, owner: Obj, pods: list[Obj], every: bool = False, own: bool = True
     ) -> tuple[str, str]:
         """The same for a pod that is lost now. A Deployment has its ReplicaSets make them, each from its own template,
-        also while it is paused. ``every`` asks for one answer that holds for all of them."""
+        also while it is paused. ``every`` asks for one answer that holds for all of them, and with ``own`` for the
+        template it has now as well."""
         if kind != "Deployment" or not pods:
             return self.lets_in(p, kind, owner, template_of(owner), pods)
         sets = {_name(r): r for r in self.items("replicasets", _ns(owner)) or []}
@@ -1454,7 +1483,7 @@ class _Model:
             made = sets.get(name) or {"metadata": {"namespace": _ns(owner), "name": name}}
             said.append(self.lets_in(p, "ReplicaSet", made, template_of(made), held))
         if every:
-            said.append(self.lets_in(p, kind, owner, template_of(owner), pods))
+            said += [self.lets_in(p, kind, owner, template_of(owner), pods)] if own else []
             if len({state for state, _ in said}) > 1:
                 return "unknown", "its ReplicaSets make pods of different templates, and some of them are refused"
         return next((x for s in ("refused", "unknown") for x in said if x[0] == s), said[-1])
