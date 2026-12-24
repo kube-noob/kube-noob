@@ -682,7 +682,14 @@ class _Model:
             return None
         kept = []
         for o in found:
-            bad = _malformed(o, _KIND_OF[resource])
+            # A walk over many nodes asks the same objects again, and keeps what it found (kube_noob.rehearse).
+            sound = getattr(self.w, "sound", None)
+            if sound is None:
+                bad = _malformed(o, _KIND_OF[resource])
+            else:
+                if id(o) not in sound:
+                    sound[id(o)] = (o, _malformed(o, _KIND_OF[resource]))
+                bad = sound[id(o)][1]
             if bad is None:
                 kept.append(o)
             else:
@@ -1152,7 +1159,7 @@ class _Model:
         leaving = {(_ns(p), _name(p)) for p in evicted}
         others = [p for p in everywhere if (_ns(p), _name(p)) not in leaving]
         try:
-            said = room.Room(nodes, others, node, moved, volumes).judge()
+            said = room.Room(nodes, others, node, moved, volumes, getattr(self.w, "sums", None)).judge()
         except room.Unknown as exc:
             self.miss(f"whether another node takes the evicted pods is not known: {exc}")
             return
@@ -1185,19 +1192,23 @@ class _Model:
                     continue
                 for p in hit:
                     budgets[(_ns(p), _name(p))] = budgets.get((_ns(p), _name(p)), 0) + 1
+                hit = [p for p in hit if not leaves_unasked(b, p)]
+                if not hit:
+                    continue
                 left = _sub(b, "status", "disruptionsAllowed")
                 if not isinstance(left, int):
                     self.miss(f"PodDisruptionBudget {ns}/{_name(b)} does not say how many disruptions it allows now")
                 elif left == 0:
+                    never = never_allows(b)
                     self.out.blocks.append(
-                        f"PodDisruptionBudget {ns}/{_name(b)} allows no disruption now, so the drain hangs on "
-                        f"{_names(hit)}"
+                        f"PodDisruptionBudget {ns}/{_name(b)} allows no disruption "
+                        f"{f'at all ({never})' if never else 'now'}, so the drain hangs on {_names(hit)}"
                     )
-                elif left < len(never := [p for p in hit if (_ns(p), _name(p)) in self.stuck and _ready(p)]):
+                elif left < len(kept := [p for p in hit if (_ns(p), _name(p)) in self.stuck and _ready(p)]):
                     # Each of these takes one disruption and never gives it back.
                     self.out.blocks.append(
                         f"PodDisruptionBudget {ns}/{_name(b)} allows {left} at a time, and the replacements of "
-                        f"{_names(never)} stay Pending, so the drain hangs after the first {left}"
+                        f"{_names(kept)} stay Pending, so the drain hangs after the first {left}"
                     )
                 elif left < len(hit):
                     self.out.notes.append(
@@ -1928,12 +1939,30 @@ class _Model:
             return False
         steady = sum(1 for k, v in states.items() if v and k not in self.stopped and k not in self.replaced)
         steady -= sum(min(ready, down) for ready, down in rolling)
+        if steady <= 0 and self._leave_in_turn(ns, behind):
+            return None
         if steady <= 0 and (self.replaced or rolling):
             self.out.interrupts.append(f"{who} has no ready endpoint until a replacement pod is ready")
             return False
         if after < before:
             self.out.reduces.append(f"{who} goes from {before} to {after} ready endpoints")
         return None
+
+    def _leave_in_turn(self, ns: str, behind: list[Obj]) -> bool:
+        """Whether a budget keeps one of a Service's pods ready all through a drain: it wants at least one of pods that
+        are all behind the Service, and the eviction API takes none below that."""
+        if self.args.verb != "drain" or _on(self.args, "--disable-eviction"):
+            return False
+        mine = {(_ns(p), _name(p)) for p in behind}
+        for b in self.items("poddisruptionbudgets", ns) or []:
+            wants = _sub(b, "status", "desiredHealthy")
+            if not isinstance(wants, int) or isinstance(wants, bool) or wants < 1:
+                continue
+            guards = [p for p in self.pods(ns) if _active(p) and selects(
+                _sub(b, "spec", "selector"), _strings(_meta(p).get("labels")))]  # fmt: skip
+            if guards and all((_ns(p), _name(p)) in mine for p in guards):
+                return True
+        return False
 
     def _fronts(self, ns: str, dark: dict[str, bool]) -> None:
         for resource, kind, backends, host in _FRONTS:
@@ -1981,6 +2010,29 @@ class _Model:
                         f"PodDisruptionBudget {ns}/{_name(b)} asks for {floor} healthy pods and {healthy - gone} "
                         "remain (a budget does not stop a scale or a delete)"
                     )
+
+
+def leaves_unasked(budget: Obj, pod: Obj) -> bool:
+    """Whether the eviction API lets a pod that is not ready go without taking from the budget: always with
+    ``AlwaysAllow``, and else while the pods that are ready are as many as the budget wants (eviction.go, v1.35.0)."""
+    if _ready(pod) is not False:
+        return False
+    if _sub(budget, "spec", "unhealthyPodEvictionPolicy") == "AlwaysAllow":
+        return True
+    healthy, wanted = (_sub(budget, "status", k) for k in ("currentHealthy", "desiredHealthy"))
+    return isinstance(healthy, int) and isinstance(wanted, int) and healthy >= wanted > 0
+
+
+def never_allows(budget: Obj) -> str:
+    """Why a budget lets no ready pod go even when all of them are ready, or "" when it may."""
+    conditions = _sub(budget, "status", "conditions")
+    for c in conditions if isinstance(conditions, list) else []:
+        if isinstance(c, dict) and c.get("type") == "DisruptionAllowed" and c.get("reason") == "SyncFailed":
+            return f"its controller cannot work it out: {str(c.get('message'))[:120]}"
+    expected, wanted = (_sub(budget, "status", k) for k in ("expectedPods", "desiredHealthy"))
+    if isinstance(expected, int) and isinstance(wanted, int) and 0 < expected <= wanted:
+        return f"it wants {wanted} ready and there are to be {expected}"
+    return ""
 
 
 def _safe_targets(args: _Args) -> list[tuple[str, str, str]]:

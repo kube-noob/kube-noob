@@ -54,6 +54,7 @@ def test_every_case_ci_runs_is_one_the_page_can_name() -> None:
     assert _cases("ordered_kind_test.py", "CASES") == set(acc.ORDERED)
     assert _cases("pod_security_kind_test.py", "CASES") == set(acc.POD_SECURITY)
     assert _cases("takes_back_kind_test.py", "CASES") == set(acc.TAKES_BACK)
+    assert _cases("rehearse_kind_test.py", "CASES") == set(acc.REHEARSE)
     assert _cases("webhook_kind_test.py", "CASES", "STARTS") == set(acc.WEBHOOK)
 
 

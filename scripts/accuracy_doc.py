@@ -3,7 +3,7 @@
 
 CI predicts what a command or a broken webhook will do, does it on a disposable cluster of every supported Kubernetes
 version, and compares (scripts/plan_kind_test.py, scripts/drain_kind_test.py, scripts/quota_kind_test.py,
-scripts/webhook_kind_test.py).
+scripts/rehearse_kind_test.py, scripts/webhook_kind_test.py and the others that end the same way).
 ``--add RUN`` reads the logs of one CI run and appends its results to docs/accuracy-record.json; without it the page
 docs/accuracy.md is written from that file, and ``--check`` fails when the two differ.
 
@@ -148,6 +148,16 @@ TAKES_BACK = {
     "back-label": "The same after a label was added: it stays",
     "back-nothing": "Apply a file again when nobody changed anything",
 }
+REHEARSE = {
+    "rehearse-passes": "Three copies with a budget: every node drains and the Service answers throughout",
+    "rehearse-apart": "Three copies that must be apart, on three nodes: one waits while each node is away",
+    "rehearse-in-turn": "Two copies on one node with a budget: they leave one after the other",
+    "rehearse-local-volume": "A StatefulSet whose volume lives on a node: dark until that node is back",
+    "rehearse-bare-pod": "A pod that nothing recreates: it is lost",
+    "rehearse-budget-full": "One copy, and a budget that wants one: the rollout stops at its node",
+    "rehearse-not-ready": "A copy that is not ready uses the budget up: the rollout stops at the other's node",
+    "rehearse-unknown-owner": "A budget over pods whose owner has no scale: it lets none go",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -167,7 +177,8 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **REHEARSE, **WEBHOOK,
+         **RETIRED}  # fmt: skip
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
@@ -176,6 +187,7 @@ KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("ordered", "`kube-noob plan`: a StatefulSet with a crashing pod", ORDERED),
          ("pss", "`kube-noob plan`: what Pod Security refuses", POD_SECURITY),
          ("back", "`kube-noob plan`: what `kubectl apply` takes back", TAKES_BACK),
+         ("rehearse", "`kube-noob rehearse`: what an upgrade of every node does", REHEARSE),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 

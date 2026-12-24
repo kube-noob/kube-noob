@@ -1734,6 +1734,31 @@ platforms call some of their own webhooks by URL, so on those the answer is not 
 it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
 every Kubernetes version kube-noob supports.
 
+### Will this upgrade get to the end?
+
+An upgrade drains every node in turn. One budget that wants every copy running lets no pod go, and the upgrade hangs at
+that node, at night, half done. `kubectl drain --dry-run` looks at one node and does not ask the budgets.
+
+```bash
+kube-noob --cluster-enabled rehearse
+kube-noob --cluster-enabled rehearse -l node-role.kubernetes.io/worker
+kube-noob --cluster-enabled rehearse -l cloud.google.com/gke-nodepool=main --surge
+```
+
+It answers in two parts. What holds in whatever order the nodes go: the budgets that never let a pod go, with the nodes
+they stop the upgrade at, and the copies that the nodes left cannot hold. And what holds as things stand, node by node:
+the pods that wait and why each other node refuses them, the Services that go dark while the node is away, and the pods
+and volumes that are lost. It also names what is slow to stop and what has nothing to keep its copies apart.
+
+Without `--surge` a node comes back when it is done, as with kubeadm and OpenShift. With it a new node of the same shape
+is there first and the old one does not come back, as with most managed pools; a volume that lives on a node is then
+lost and not only away. The exit code is 0 when every node drains and nothing is lost or dark, 1 when something is, and
+5 when it could not be told.
+
+It takes one node at a time and judges each on what runs now. Two nodes at once leave less room, and are not predicted.
+It works on exported objects too (`-f`, with `--complete` when they are all there). CI drains every node of a real
+cluster with a client watching each Service, and compares, on every Kubernetes version kube-noob supports.
+
 ### Is that security tool protecting anything?
 
 A tool can be installed and do nothing: every policy only reports, the sensor is not on the control-plane nodes, or its

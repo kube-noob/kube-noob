@@ -1041,6 +1041,10 @@ jobs:
         run: python scripts/pod_security_kind_test.py --out plan-pod-security.json
       - name: A file is applied again, and what it takes back is what was predicted (G632)
         run: python scripts/takes_back_kind_test.py --out plan-takes-back.json
+      - name: Every node is drained in turn, and where it stops and what goes dark is what was predicted (G633)
+        run: python scripts/rehearse_kind_test.py --image "$NODE_IMAGE" --out rehearse.json
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
@@ -1058,6 +1062,7 @@ jobs:
             plan-ordered.json
             plan-pod-security.json
             plan-takes-back.json
+            rehearse.json
             webhook-outage.json
           if-no-files-found: ignore
 

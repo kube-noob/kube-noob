@@ -2621,6 +2621,31 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="with --cluster-enabled: keep what this answer claims, for `kube-noob prove` to check after the command",
     )
+    rh = sub.add_parser(
+        "rehearse",
+        help="Whether an upgrade that drains your nodes one by one gets to the end, and where it stops",
+        description="An upgrade drains every node in turn. This asks what each drain would do before the first is "
+        "touched: the disruption budgets that let no pod go and the nodes they stop the rollout at, the pods no other "
+        "node takes, the Services that go dark while a node is away, the volumes and pods that are lost, and the "
+        "copies the nodes left cannot hold in whatever order. Nothing is drained, nothing is changed and Secrets are "
+        "never read. Exit codes: 0 every node can be drained and nothing is lost or dark while one is away, 1 the "
+        "rollout stops or something is, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob "
+        "--cluster-enabled rehearse -l node-role.kubernetes.io/worker",
+    )
+    rh.add_argument("node", nargs="*", metavar="NODE", help="the nodes that are upgraded (default: every node)")
+    rh.add_argument("-l", "--selector", default=None, metavar="LABELS", help="the nodes with these labels: k=v, or k")
+    rh.add_argument(
+        "--surge",
+        action="store_true",
+        help="nodes are replaced: a new one is there before each old one goes, which does not come back (managed "
+        "node pools). Without it a node comes back when it is done (kubeadm, OpenShift)",
+    )
+    rh.add_argument("-f", "--file", action="append", default=[], help="exported objects instead of the live cluster")
+    rh.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of every namespace, so a kind they lack is taken as not there",
+    )
     pv = sub.add_parser(
         "prove",
         help="Hold the last `plan --promise` to what the cluster did, and keep the score",
@@ -5692,6 +5717,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _verify_cmd(a, s, fmt)
     if a.cmd == "plan":
         return _plan_cmd(a, s, fmt)
+    if a.cmd == "rehearse":
+        return _rehearse_cmd(a, s, fmt)
     if a.cmd == "prove":
         return _prove_cmd(a, s, fmt)
     if a.cmd == "drill":
@@ -6858,6 +6885,52 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if why:
         print(f"no promise is kept: {sanitize.visible(why)}", file=sys.stderr)
     return impact.exit_code(result)
+
+
+def _rehearse_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob rehearse` (G633): every node of a pool drained in the model, none in the cluster."""
+    from kube_noob import impact, rehearse
+
+    if a.file and a.cluster_enabled:
+        raise ConfigError("pass -f files or --cluster-enabled, not both")
+    if a.complete and not a.file:
+        raise ConfigError("--complete says something about -f files; the cluster is read as it is")
+    if a.node and a.selector:
+        raise ConfigError("name the nodes or select them with -l, not both")
+    if not a.file and not s.cluster.enabled:
+        raise ConfigError("rehearse reads what runs: pass --cluster-enabled (read-only), or -f with exported objects")
+    wanted: dict[str, str | None] = {}
+    for part in a.selector.split(",") if a.selector else []:
+        key, given, value = part.strip().partition("=")
+        if not key or key.endswith("!") or " " in part.strip():
+            raise ConfigError(f"-l takes labels as k=v or k, separated by commas: {part[:60]!r}")
+        wanted[key] = value.removeprefix("=") if given else None
+    names = {n.removeprefix("node/") for n in a.node}
+
+    def chosen(node: dict[str, Any]) -> bool:
+        labels = impact._strings(impact._sub(node, "metadata", "labels"))
+        if names:
+            return impact._name(node) in names
+        return all(k in labels and v in {None, labels[k]} for k, v in wanted.items())
+
+    try:
+        with _whole_cluster("rehearse"):
+            world: impact.World
+            if a.file:
+                world = impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete)
+            else:
+                world = _live_world(s, None)[0]
+            result = rehearse.rehearse(world, chosen, a.surge)
+    except impact.PlanError as exc:
+        raise ConfigError(str(exc)) from exc
+    unknown = sorted(names - {n["node"] for n in result["nodes"]})
+    if unknown and result["nodes"]:
+        raise ConfigError(f"no node is named {', '.join(unknown)}")
+    if a.format == "text":
+        _tprint(rehearse.text(result))
+    else:
+        _emit(result, fmt)
+    return rehearse.exit_code(result)
 
 
 def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
