@@ -162,8 +162,12 @@ def run_case(name: str, line: str, hard: Obj, old: int, new: int, more: Obj) -> 
         return (stay, len(s["uids"]) - stay) == (old, new) and s["ready"] == old + new
 
     # What is refused is tried again: the number must still be the same after a while. A ReplicaSet tries again after
-    # pauses that double each time, so a restart that has to wait for room can take minutes and still get through.
-    after = settle(ns, done, 420, 12)
+    # pauses that double each time, up to 1,000 seconds, so a restart that waits for room can still get through long
+    # after this stops looking. A change to the ReplicaSet makes its controller try now, and decides nothing else.
+    after = settle(ns, done, 240, 12)
+    if not done(after):
+        kubectl("-n", ns, "annotate", "replicasets", "--all", "kube-noob.test/look=again", "--overwrite")
+        after = settle(ns, done, 240, 12)
     stay = len(set(after["uids"]) & set(before["uids"]))
     problems = []
     if (stay, len(after["uids"]) - stay) != (old, new):

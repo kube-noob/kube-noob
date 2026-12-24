@@ -1587,7 +1587,7 @@ class _Model:
             if x.waits:
                 self.out.notes.append(
                     f"the restart of {a.who} has no room for all the pods it starts first: it gets through as its old "
-                    "pods go, and the pauses between tries double, so it can take minutes"
+                    "pods go, and the pauses between tries double, so it can take a quarter of an hour"
                 )
             if x.ok and not a.pods and q.limits(pods[0]) and self._mutated(ns, pods[0]):
                 self.miss(f"a mutating webhook may change what the pods of {a.who} ask for, and none of them runs to "
