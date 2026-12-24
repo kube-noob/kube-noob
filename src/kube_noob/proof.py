@@ -69,7 +69,7 @@ AGREE = 10.0
 #: How long after the command is first seen to have run something on its way is waited for before what is not as
 #: promised may be a miss.
 MOVING = dt.timedelta(minutes=15)
-CLAIMS = ("stops", "replaced", "back", "sized", "dark", "keeps", "lost", "kept")
+CLAIMS = ("stops", "replaced", "back", "stuck", "sized", "dark", "keeps", "lost", "kept")
 
 
 class ProofError(KubeNoobError):
@@ -140,6 +140,8 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
         raise ProofError("nothing to promise: the command is not one plan models, or it names nothing that is there")
     if model.refused:
         raise ProofError("nothing to promise: a webhook that is down would refuse the new pods, which leaves no mark")
+    if model.crowded:
+        raise ProofError("nothing to promise: some of the evicted pods have no room, and which ones is not predicted")
     world = model.w
     if isinstance(world, impact.FileWorld):
         raise ProofError("a promise is made about a live cluster, and these objects come from files")
@@ -185,11 +187,17 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
         for p in world.items("pods", ns) or []:
             owner = _top_owner(world, p)
             if owner in back and impact._active(p) and impact._ready(p):
-                back[owner] += 1
+                back[owner] += (impact._ns(p), impact._name(p)) not in model.stuck
+    stuck: dict[tuple[str, str, str], int] = {}
+    for p in model.stuck.values():
+        owner = _top_owner(world, p)
+        if owner is not None:
+            stuck[owner] = stuck.get(owner, 0) + 1
     claims = {
         "stops": [_at(p) for p in model.stopped.values()],
         "replaced": [_at(p) for p in pods.values()],
         "back": [{"namespace": k[0], "kind": k[1], "name": k[2], "want": n} for k, n in sorted(back.items()) if n],
+        "stuck": [{"namespace": k[0], "kind": k[1], "name": k[2], "want": n} for k, n in sorted(stuck.items())],
         "sized": [
             {**_at(o), "resource": r, "kind": k, "want": want}
             for r, k, o, want in model.sized
@@ -206,7 +214,7 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     if not any(claims[k] for k in CLAIMS):
         raise ProofError("nothing to promise: no running pod, answering Service or volume is touched by it")
     # A deny is scored when some of the harm it rests on can be looked up, and an allow when anything can.
-    harm = bool(claims["dark"] or claims["lost"] or (claims["stops"] and result["ends"]))
+    harm = bool(claims["dark"] or claims["lost"] or claims["stuck"] or (claims["stops"] and result["ends"]))
     scored = result["verdict"] == "allow" or (result["verdict"] == "deny" and harm)
     doc = {
         "schema": SCHEMA,
@@ -331,6 +339,16 @@ class _Look:
                     self.expect(kind, now is None or not impact._active(now), f"pod {_path(p)} {says}")
         for w in c["sized"]:
             self.sized(w)
+        for b in c.get("stuck", ()):  # a promise made before G622 has none
+            n = sum(
+                1
+                for p in (self.by_uid("pods", b["namespace"]) or {}).values()
+                if impact._active(p)
+                and not impact._sub(p, "spec", "nodeName")
+                and _top_owner(self.w, p) == (b["namespace"], b["kind"], b["name"])
+            )
+            says = f"{b['kind']} {_path(b)} was to have {b['want']} pods no node takes and has {n}"
+            self.expect("stuck", n >= b["want"], says)
         for b in c["back"]:
             # An autoscaler or a person may ask for fewer by now, and those are all it owes.
             asked = self.asked(b)
@@ -389,7 +407,7 @@ class _Look:
         the pods and the rollout of the workloads. Another pod of the namespace that comes and goes is no motion."""
         c = self.doc["claims"]
         named = {p["uid"] for k in ("stops", "replaced") for p in c[k]}
-        owners = {(x["namespace"], x["kind"], x["name"]) for k in ("back", "sized") for x in c[k]}
+        owners = {(x["namespace"], x["kind"], x["name"]) for k in ("back", "stuck", "sized") for x in c.get(k, ())}
         for ns in sorted(
             {x["namespace"] for k in ("dark", "keeps", "stops", "replaced", "back", "sized") for x in c[k]}
         ):
@@ -802,6 +820,18 @@ def track(entries: list[Obj], broken: str | None) -> Obj:
 #: "map" are renamed, "enum" is kept only when it is a word of the Kubernetes API below, "set" says that it is there.
 _SELECTOR: Obj = {"matchLabels": "map", "matchExpressions": [{"key": "text", "operator": "enum", "values": ["text"]}]}
 _BACKEND: Obj = {"service": {"name": "text"}}
+#: What decides on which node a pod may run (kube_noob.room).
+_NODE_TERMS: Obj = {"nodeSelectorTerms": [{
+    "matchExpressions": [{"key": "text", "operator": "enum", "values": ["text"]}],
+    "matchFields": [{"key": "text", "operator": "enum", "values": ["text"]}],
+}]}  # fmt: skip
+_POD_TERMS: Obj = {"requiredDuringSchedulingIgnoredDuringExecution": [{
+    "labelSelector": _SELECTOR, "topologyKey": "text", "namespaces": ["text"], "namespaceSelector": _SELECTOR,
+}]}  # fmt: skip
+_CONTAINER: Obj = {
+    "restartPolicy": "enum", "resources": {"requests": "sizes"},
+    "ports": [{"hostPort": "port", "protocol": "enum", "hostIP": "text"}],
+}  # fmt: skip
 _FIELDS: Obj = {
     "apiVersion": "enum",
     "kind": "enum",
@@ -823,13 +853,28 @@ _FIELDS: Obj = {
             "backendRefs": [{"name": "text", "namespace": "text", "kind": "enum"}],
         }],
         "ports": [{"port": "port"}], "template": {"metadata": {"labels": "map"}},
+        "unschedulable": "enum", "taints": [{"key": "text", "value": "text", "effect": "enum"}],
+        "tolerations": [{"key": "text", "operator": "enum", "value": "text", "effect": "enum"}],
+        "nodeSelector": "map", "priority": "enum", "preemptionPolicy": "enum", "overhead": "sizes",
+        "schedulerName": "enum", "resourceClaims": "set", "resources": {"requests": "sizes"},
+        "containers": [_CONTAINER], "initContainers": [_CONTAINER],
+        "nodeAffinity": {"required": _NODE_TERMS},
+        "affinity": {
+            "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": _NODE_TERMS},
+            "podAffinity": _POD_TERMS, "podAntiAffinity": _POD_TERMS,
+        },
+        "topologySpreadConstraints": [{
+            "maxSkew": "enum", "minDomains": "enum", "topologyKey": "text", "whenUnsatisfiable": "enum",
+            "labelSelector": _SELECTOR, "matchLabelKeys": ["text"], "nodeAffinityPolicy": "enum",
+            "nodeTaintsPolicy": "enum",
+        }],
         "volumes": [{"persistentVolumeClaim": {"claimName": "text"}, "emptyDir": "set", "ephemeral": "set"}],
         "volumeClaimTemplates": [{"metadata": {"name": "text"}}],
         "persistentVolumeClaimRetentionPolicy": {"whenDeleted": "enum", "whenScaled": "enum"},
     },
     "status": {
         "phase": "enum", "conditions": [{"type": "enum", "status": "enum"}], "disruptionsAllowed": "enum",
-        "desiredHealthy": "enum", "currentHealthy": "enum",
+        "desiredHealthy": "enum", "currentHealthy": "enum", "allocatable": "sizes", "resize": "enum",
     },
     "webhooks": [{
         "name": "text", "failurePolicy": "enum", "matchPolicy": "enum", "matchConditions": "set",
@@ -855,7 +900,9 @@ _API_WORDS = frozenset({
     "apps", "batch", "policy", "autoscaling", "networking.k8s.io", "coordination.k8s.io", "certificates.k8s.io",
     "pods", "pods/*", "*/*", "pods/binding", "pods/status", "nodes", "nodes/status", "leases", "services",
     "deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs", "namespaces", "configmaps",
-    "secrets", "certificatesigningrequests", "kubernetes.io/metadata.name",
+    "secrets", "certificatesigningrequests", "kubernetes.io/metadata.name", "NoSchedule", "NoExecute",
+    "PreferNoSchedule", "Equal", "Gt", "Lt", "Never", "PreemptLowerPriority", "Always", "default-scheduler",
+    "DoNotSchedule", "ScheduleAnyway", "Honor", "TCP", "UDP", "SCTP", "PodResizePending",
 })  # fmt: skip
 #: The annotations plan reads. Any other may hold anything, and is left out.
 _MARKS = (
@@ -867,9 +914,20 @@ _MARKS = (
 )
 #: Names that are the same on every cluster. Every other name is replaced, one that is also a word of the API included.
 _PUBLIC = frozenset(
-    {"", "*", "default", "kube-system", "kube-public", "kube-node-lease", "kubernetes.io/metadata.name"}
+    {
+        "",
+        "*",
+        "default",
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        "kubernetes.io/metadata.name",
+        "metadata.name",
+        "node.kubernetes.io/unschedulable",
+    }
 )
 _TOKEN = re.compile(r"[^\W_]+")
+_AMOUNT = re.compile(r"\d{1,20}(\.\d{1,9})?([KMGTPE]i|[numkMGTPE])?\Z")
 _ORDINAL = re.compile(r"-\d{1,3}\Z")
 
 
@@ -914,6 +972,8 @@ class _Names:
             )
         if shape == "map":
             return self._map(value)
+        if shape == "sizes":
+            return self._sizes(value)
         if shape == "marks":
             kept = {k: v for k, v in value.items() if k in _MARKS} if isinstance(value, dict) else {}
             return {k: v if v == "keep" else self.text(str(v)) for k, v in kept.items()}
@@ -932,6 +992,18 @@ class _Names:
         if not isinstance(value, dict):
             return self._odd(value)
         return {self.text(str(k)): self.text(str(v)) for k, v in value.items()}
+
+    def _sizes(self, value: Any) -> Any:
+        """What is asked for or there: the amounts stay, and the name of a resource only one vendor has does not."""
+        if not isinstance(value, dict):
+            return self._odd(value)
+        plain = {"cpu", "memory", "ephemeral-storage", "pods"}
+        return {
+            k if k in plain or str(k).startswith("hugepages-") else self.text(str(k)): (
+                v if _AMOUNT.match(str(v)) else "x"
+            )
+            for k, v in value.items()
+        }
 
     @staticmethod
     def _odd(value: Any) -> Any:
@@ -997,7 +1069,7 @@ def _case(result: Obj, model: impact._Model) -> Obj:
     return {"command": command, "objects": text}
 
 
-_COUNTED = ("ends", "stops", "breaks", "interrupts", "destroys", "reduces")
+_COUNTED = ("ends", "stops", "breaks", "interrupts", "strands", "destroys", "reduces")
 
 
 def case_text(doc: Obj, entry: Obj) -> str:
@@ -1026,6 +1098,7 @@ def _unnamed(why: str) -> str:
 
 _SAYS = {
     "stops": "pods stopped", "replaced": "pods replaced", "back": "workloads back to their ready pods",
+    "stuck": "workloads with pods no node takes",
     "sized": "workloads at their size",
     "dark": "Services dark as said", "keeps": "Services still answering", "lost": "volumes deleted",
     "kept": "volumes kept",

@@ -2261,15 +2261,15 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 ```
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
-go nowhere, the volumes whose data is deleted, and the disruption budgets that would hang a drain. The command is never
-run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, and the evicted pods that
+no other node takes. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
 It models `scale`, `delete`, `rollout restart`, `drain` and `helm uninstall`. The objects come from the context the
 command itself names. Without cluster access, export them first and pass the files:
 
 ```bash
 kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa -n shop -o yaml > shop.yaml
-kubectl get pv -o yaml > volumes.yaml
+kubectl get pv,nodes -o yaml > volumes.yaml
 kube-noob plan -f shop.yaml -f volumes.yaml 'kubectl -n shop delete deploy web'
 ```
 
@@ -2287,8 +2287,31 @@ then only as good as that. Reading the cluster with `--cluster-enabled` needs no
 How often it is right, and every time it was not, is in [accuracy.md](accuracy.md): CI makes each prediction, does the
 thing on a real cluster and compares.
 
-What it does not see: clients that reach pods without a Service, whether the cluster has room for a replacement, custom
-resources in a namespace, and anything that changes between the reading and the command.
+What it does not see: clients that reach pods without a Service, whether the cluster has room for the new pods of a
+scale-up or a restart, custom resources in a namespace, and anything that changes between the reading and the command.
+
+#### Will the evicted pods find another node?
+
+`kubectl drain` does not say. A pod can be evicted, and its replacement then waits for a node that takes it. `plan`
+applies the filters of the Kubernetes scheduler to every pod the drain evicts, and names each node's reason:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl drain worker-3 --ignore-daemonsets --delete-emptydir-data'
+```
+
+| What keeps a pod off a node | Read from |
+|---|---|
+| Taints and cordoned nodes | the node's taints, the pod's tolerations |
+| `nodeSelector` and required node affinity | the node's labels and name |
+| CPU, memory, ephemeral storage, the number of pods, devices | what the node can give, less what its pods request |
+| Required anti-affinity, both ways, and required affinity | the pods on every node |
+| Topology spread with `DoNotSchedule` | the pods and labels of every node, the drained one included |
+| A volume that only some nodes reach | the volume's node affinity |
+| A host port in use | the pods on the node |
+
+A pod that no node takes is a deny. Pods of one workload are counted together, so "room for 2 of the 4" is said too. A
+cluster autoscaler may add a node; that is not predicted. Another scheduler, a device claim, or a node that cannot be
+read makes the answer not determined.
 
 ## Model builders
 
