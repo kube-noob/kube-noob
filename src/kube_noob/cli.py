@@ -2572,8 +2572,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pl = sub.add_parser(
         "plan",
         help="What a kubectl command would stop, cut off and destroy, before it runs",
-        description="Reads one kubectl, oc or helm command (scale, delete, rollout restart, drain, helm uninstall, "
-        "create quota, patch quota) and "
+        description="Reads one kubectl, oc or helm command (apply -f, patch, set image, scale, delete, rollout "
+        "restart, drain, helm uninstall, create quota) and "
         "says what it does to what is running: the pods that stop, the Services left with no ready endpoint, the "
         "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain, "
         "the new pods a ResourceQuota refuses. "

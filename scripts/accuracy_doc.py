@@ -79,6 +79,23 @@ QUOTA = {
     "quota-delete-over": "Delete a pod over the quota: it does not",
     "quota-cut": "Cut a quota, then lose a pod",
 }
+EDIT = {
+    "edit-nothing": "Apply the file that is applied already",
+    "edit-image": "Apply another image",
+    "edit-set-image": "`kubectl set image`",
+    "edit-image-quota": "Apply another image under a full quota: nothing is replaced",
+    "edit-replicas-dropped": "The file no longer names `replicas`: one pod is left",
+    "edit-service-selector": "A Service whose selector matches nothing: it goes dark",
+    "edit-pod-labels": "Pods with another label: their Service goes dark",
+    "edit-port-name": "A container port with another name: its Service goes dark",
+    "edit-merge-patch": "A merge patch that takes a container and a port out",
+    "edit-strategic-patch": "The same as a strategic patch: both stay",
+    "edit-labels-and-selector": "Pods and their Service get another label together: a gap until the first is ready",
+    "edit-order": "The containers of a pod in another order: a rollout",
+    "edit-written-out": "Defaults written out in the file: no rollout",
+    "edit-autoscaler-lower": "An autoscaler with a lower maximum",
+    "edit-autoscaler-fights": "A size above the autoscaler's maximum does not last",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -98,10 +115,11 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
+         ("edit", "`kube-noob plan`: what `kubectl apply`, `patch` and `set image` do", EDIT),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 

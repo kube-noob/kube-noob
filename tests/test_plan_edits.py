@@ -473,7 +473,7 @@ def test_an_empty_word_is_a_word(field: str) -> None:
     file = _file(agent[0])
     file["spec"]["template"]["spec"]["nodeSelector"] = {"infra": ""}
     assert _apply([*agent, _o("Node", "n1", None, spec={})], file)["verdict"] == "deny"
-    assert _says(_apply(web, _file(web[-1], selector={"app": "web", "canary": ""}))["breaks"], "Service shop/web")
+    assert _says(_apply(web, _file(web[-1], selector={"app": "web", "matchExpressions": ""}))["breaks"], "Service")
 
 
 def test_zero_and_what_is_filled_in_again_are_no_rollout() -> None:

@@ -208,7 +208,7 @@ def plain(value: Any, name: str = "", within: str = "") -> Any:
     if isinstance(value, dict):
         if name in {"limits", "requests", "hard"}:
             return {k: _amount(v) for k, v in value.items() if v is not None}
-        if name in _WORDS and not {"matchLabels", "matchExpressions"} & set(value):
+        if name in _WORDS and not any(isinstance(v, dict | list) for v in value.values()):
             return {k: v for k, v in value.items() if v is not None}
         if name == "spec" and "containers" in value:
             within = "pod"

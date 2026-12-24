@@ -49,6 +49,7 @@ def test_every_case_ci_runs_is_one_the_page_can_name() -> None:
     assert _cases("plan_kind_test.py", "CASES") == set(acc.PLAN)
     assert _cases("drain_kind_test.py", "CASES") == set(acc.DRAIN)
     assert _cases("quota_kind_test.py", "CASES") | {"quota-cut"} == set(acc.QUOTA)
+    assert _cases("edits_kind_test.py", "CASES") == set(acc.EDIT)
     assert _cases("webhook_kind_test.py", "CASES", "STARTS") == set(acc.WEBHOOK)
 
 

@@ -2294,8 +2294,8 @@ It names the pods that stop, the Services left with no ready endpoint, the Ingre
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
 no other node takes, and the new pods a quota refuses. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
-It models `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`, `create quota` and a patch of a quota. The
-objects come from the context the command itself names. Without cluster access, export them first and pass the files:
+It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall` and
+`create quota`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
 
 ```bash
 kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,quota,limits -n shop -o yaml > shop.yaml
@@ -2371,6 +2371,37 @@ not determined: a quota that was changed a moment ago, pods that are just stoppi
 in a way that matters, resources set for a whole pod, and another workload that waits for the same room. It does not
 check a LimitRange's own minimum and maximum, or limits an administrator sets for the whole cluster in the API server's
 configuration.
+
+#### What does this `kubectl apply` do to what is running?
+
+`kubectl diff` shows which lines change. `plan` says what the change does:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl -n shop apply -f app.yaml'
+kube-noob --cluster-enabled plan "kubectl -n shop patch deploy web --type merge -p '$PATCH'"
+kube-noob --cluster-enabled plan 'kubectl -n shop set image deploy/web web=registry.example.com/web:2'
+```
+
+| The change | What it says |
+|---|---|
+| A new pod template | A rollout: how many pods are down at once, and whether the new pods fit the quota with what they ask for now |
+| The file no longer names `replicas` | The API server sets 1. This is the usual accident when an autoscaler takes over |
+| A Service with another selector, or pods with other labels | Whether the Service loses its last endpoint, for good or until the new pods are ready |
+| A port that is renamed or taken away | Which Service, Ingress or HTTPRoute still sends to it |
+| A merge patch with a list of containers | Which containers it takes out: a merge patch replaces the whole list |
+| An autoscaler with other limits, or a size outside them | The pods that go, or that the size does not last |
+| A quota | Which workloads could not replace a pod they lose |
+| A claim, a StatefulSet, a Job | Fields the API server does not let you change |
+
+It works out the merge as kubectl does: the file, what was applied last, and what is there now. The files are read from
+the working directory only. Objects of one command are judged with each other. A value that looks like a credential is
+never shown or kept; whether it changes is still seen.
+
+What is not judged: whether the new pods start (image, command, configuration, admission policies), what a ConfigMap or
+Secret does to the pods that mount it, and most of what the API server's validation refuses (`kubectl apply
+--dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
+a NetworkPolicy, a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
+that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
 
 ## Model builders
 
