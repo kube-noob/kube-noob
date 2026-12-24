@@ -2878,10 +2878,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "compare",
         help="Why two scanners disagree about one image: not seen, another version, no fix, or their data",
         description="Takes two scans of one image and gives every difference the reason the reports show: a package "
-        "one of them did not see or read at another version, a hole without a fix that one leaves out, the same hole "
-        "on another package of one source. What is left is where their data disagree. Offline. Exit codes: 0 they agree, "
-        "1 they differ and each difference has its reason, 2 a usage error, 5 one has none, or the images are not the "
-        "same. Example: kube-noob vuln compare -r trivy.json -r grype.cdx.json",
+        "one of them did not see or read at another version, a hole one left out by its own rules or because it has no "
+        "fix. What is left is where their data disagree. Offline. Exit codes: 0 they name the same, 1 they differ and "
+        "each difference has its reason, 2 a usage error, 5 one has none, or it is not known that both are of one "
+        "image. Example: kube-noob vuln compare -r trivy.json -r grype.cdx.json",
     )
     vc.add_argument(
         "-r",

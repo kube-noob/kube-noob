@@ -1526,14 +1526,16 @@ grype -o cyclonedx-json IMAGE > grype.json
 kube-noob vuln compare -r trivy.json -r grype.json
 ```
 
-Every difference gets the reason the two reports show, and is grouped by it. What is left under "their data disagree" is
-the part worth your time: both read the same package at the same version, and only one names the vulnerability. Look
-those up at your distribution. It also lists what both name and rate differently.
+Every difference is grouped by the reason the two reports show, and one they do not prove is "not known". What is left
+under "their data disagree" is the part worth your time: both read the same package at the same version, and only one
+names the vulnerability. Look those up at your distribution. What one scanner found and left out, by your ignore rules
+or its own analysis, is listed as left out. It also lists what both name and rate differently.
 
 It exits 0 when they agree, 1 when they differ and each difference has its reason, and 5 when one has none or the
 reports are not known to be of one image. Those two flags matter: without them a report does not say which packages it
-read, so "it did not see it" cannot be told from "it says it is fine". It takes the same formats as `vuln report`, an RHACS
-image among them, and decides nothing about which scanner is right.
+read, so "it did not see it" cannot be told from "it says it is fine". It takes the scan formats `vuln report` takes, an
+RHACS image among them. An SBOM that names no vulnerability is refused, because it is not a scan. It decides nothing
+about which scanner is right.
 
 ### Which code findings matter? SAST output, the images that ship it and the pods that run it
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,15 +106,19 @@ def test_one_that_leaves_out_what_has_no_fix() -> None:
 
 def test_the_same_hole_on_another_package_of_one_source() -> None:
     r = run(trivy((A, "libssl3", "3.0.1", ""), packages=[SSL]), grype((A, "openssl", "3.0.1", ""), source="openssl"))
-    assert r["verdict"] == "ok" and r["onAnotherPackageOfTheSameSource"] == 1
+    assert r["verdict"] == "ok" and why(r, "grype") == {A: "another package"}
+    assert "openssl 3.0.1" in compare.text(r), "shown, and not counted"
+    listed = trivy((A, "libssl3", "3.0.1", ""), packages=[SSL, ("openssl", "3.0.1", "openssl")])
+    r = run(listed, grype((A, "openssl", "3.0.1", ""), source="openssl"))
+    assert why(r, "grype") == {A: "their data disagree"} and compare.exit_code(r) == 1
     extra = grype((A, "openssl", "3.0.1", ""), (A, "nodejs", "20", ""), source="")
     r = run(trivy((A, "libssl3", "3.0.1", ""), packages=[SSL]), extra)
-    assert [x["package"] for x in r["only"]["grype"]] == ["nodejs"], "one match does not hide the rest of a hole"
+    assert {x["package"]: x["reason"] for x in r["only"]["grype"]}["nodejs"] == "not seen", "one match hides no other"
 
 
 def test_an_id_that_is_no_cve_may_be_the_same_hole() -> None:
     r = run(trivy((A, "libssl3", "3.0.1", ""), packages=[SSL]), grype(("GHSA-aaaa-bbbb-cccc", "libssl3", "3.0.1", "")))
-    assert why(r, "trivy") == {A: "another name"} and why(r, "grype") == {"GHSA-aaaa-bbbb-cccc": "another name"}
+    assert why(r, "trivy") == {A: "another id"} and why(r, "grype") == {"GHSA-aaaa-bbbb-cccc": "another id"}
     assert compare.exit_code(r) == 5
 
 
@@ -122,32 +127,156 @@ def test_a_report_that_rules_it_out_itself() -> None:
     doc = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
-        "metadata": {"component": {"type": "container", "name": "x/web:1", "purl": f"pkg:oci/web@{DIGEST}"}},
+        "metadata": {"component": {"type": "container", "name": "x/web:1", "version": DIGEST}},
         "components": [{"type": "library", "name": "libssl3", "version": "3.0.1", "purl": ref, "bom-ref": ref}],
         "vulnerabilities": [{"id": A, "analysis": {"state": "not_affected"}, "affects": [{"ref": ref}]}],
     }
     r = run(trivy((A, "libssl3", "3.0.1", ""), packages=[SSL]), doc)
-    assert why(r, "trivy") == {A: "its own analysis"} and r["both"] == 0
+    assert why(r, "trivy") == {A: "left out"} and r["both"] == 0
 
 
-def test_two_images_are_not_compared() -> None:
-    r = run(trivy((A, "libssl3", "3.0.1", "")), grype((A, "libssl3", "3.0.1", ""), digest=OTHER))
-    assert compare.exit_code(r) == 5 and r["only"] == {} and "nothing to compare" in compare.text(r)
-    r = run(trivy((A, "libssl3", "3.0.1", ""), digest=""), grype((A, "libssl3", "3.0.1", "")))
-    assert compare.exit_code(r) == 5 and "share no digest" in r["notDetermined"][0]
+@pytest.mark.parametrize(
+    ("one", "two", "said"),
+    [
+        ({}, {"digest": OTHER}, "share no digest"),
+        ({"digest": ""}, {}, "share no digest"),
+        ({"image": DIGEST}, {"image": OTHER}, "two platforms of one image"),
+    ],
+)
+def test_two_reports_that_may_be_of_two_images(one: Any, two: Any, said: str) -> None:
+    found = (A, "libssl3", "3.0.1", "")
+    first, second = trivy(found, digest=one.get("digest", DIGEST)), grype(found, digest=two.get("digest", DIGEST))
+    first["Metadata"]["ImageID"] = one.get("image", "")
+    second["source"]["target"]["imageID"] = two.get("image", "")
+    r = run(first, second)
+    assert compare.exit_code(r) == 5 and said in r["notDetermined"][0]
+
+
+def test_one_image_by_its_id_whatever_the_digests() -> None:
+    found = (A, "libssl3", "3.0.1", "")
+    first, second = trivy(found), grype(found, digest=OTHER)
+    first["Metadata"]["ImageID"] = second["source"]["target"]["imageID"] = "sha256:" + "c" * 64
+    assert run(first, second)["verdict"] == "ok"
 
 
 def test_two_that_read_nothing_do_not_agree() -> None:
     r = run(trivy(), grype())
-    assert compare.exit_code(r) == 5 and "trivy and grype names no hole" in r["notDetermined"][0]
+    assert compare.exit_code(r) == 5 and len(r["notDetermined"]) == 2
+    empty = cyclonedx([("deb", "", "libssl3", "3.0.1")])
+    r = run(trivy(packages=[SSL]), empty)
+    assert compare.exit_code(r) == 5 and "nobody scanned" in str(r["notDetermined"])
+
+
+def cyclonedx(components: Any, *holes: tuple[str, int, str]) -> dict[str, Any]:
+    """``components`` is (type, namespace, name, version); a hole is (id, the component's place, its analysis)."""
+    refs = [f"pkg:{t}/{ns + '/' if ns else ''}{n}@{v}" for t, ns, n, v in components]
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "metadata": {"component": {"type": "container", "name": "x/web:1", "version": DIGEST}},
+        "components": [
+            {"type": "library", "name": n, "version": v, "purl": r, "bom-ref": r, **({"group": ns} if ns else {})}
+            for (_, ns, n, v), r in zip(components, refs, strict=True)
+        ],
+        "vulnerabilities": [
+            {"id": i, "affects": [{"ref": refs[at]}], **({"analysis": {"state": state}} if state else {})}
+            for i, at, state in holes
+        ],
+    }
+
+
+def language(kind: str, *found: tuple[str, str, str], listed: Any = ()) -> dict[str, Any]:
+    """A Trivy report of language packages."""
+    doc = trivy()
+    rows = [{"VulnerabilityID": i, "PkgName": n, "InstalledVersion": v} for i, n, v in found]
+    held = [{"Name": n, "Version": v} for n, v in (*[(n, v) for _, n, v in found], *listed)]
+    doc["Results"] = [{"Type": kind, "Class": "lang-pkgs", "Vulnerabilities": rows, "Packages": held}]
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "version", "component"),
+    [
+        ("jar", "org.apache:log4j-core", "2.14", ("maven", "org.apache", "log4j-core", "2.14")),
+        ("node-pkg", "@babel/traverse", "7.1.0", ("npm", "%40babel", "traverse", "7.1.0")),
+        ("python-pkg", "PyYAML", "5.3", ("pypi", "", "pyyaml", "5.3")),
+        ("python-pkg", "ruamel.yaml", "5.3", ("pypi", "", "ruamel-yaml", "5.3")),
+        ("gobinary", "stdlib", "v1.21.4", ("golang", "", "stdlib", "1.21.4")),
+        ("gobinary", "github.com/x/y", "v1.2.0", ("golang", "github.com/x", "y", "v1.2.0")),
+    ],
+)
+def test_one_package_in_two_spellings(kind: str, name: str, version: str, component: Any) -> None:
+    r = run(language(kind, (A, name, version)), cyclonedx([component], (A, 0, "")))
+    assert r["verdict"] == "ok" and r["both"] == 1, r["only"]
+
+
+def test_an_advisory_that_covers_several() -> None:
+    doc = grype(("ALAS-2099-1", "libssl3", "3.0.1", "3.0.2"))
+    doc["matches"][0]["relatedVulnerabilities"] = [{"id": A}, {"id": B}]
+    r = run(trivy((A, "libssl3", "3.0.1", "3.0.2"), (B, "libssl3", "3.0.1", "3.0.2"), packages=[SSL]), doc)
+    assert r["verdict"] == "ok" and r["both"] == 2
+
+
+def test_an_analysis_of_one_version_says_nothing_about_another() -> None:
+    parts = [("npm", "", "lodash", "4.17.20"), ("npm", "", "lodash", "3.10.0")]
+    held = cyclonedx(parts, (A, 0, "not_affected"), (A, 1, ""))
+    r = run(language("node-pkg", listed=[("lodash", "4.17.20"), ("lodash", "3.10.0")]), held)
+    assert compare.exit_code(r) == 1 and r["only"]["cyclonedx"][0]["version"] == "3.10.0"
+    r = run(language("node-pkg", (A, "lodash", "3.10.0"), (A, "lodash", "4.17.20")), held)
+    assert {x["version"]: x["reason"] for x in r["only"]["trivy"]} == {"4.17.20": "left out"} and r["both"] == 1
+
+
+def test_what_a_scanner_was_told_to_leave_out() -> None:
+    both = grype((A, "libssl3", "3.0.1", ""), (B, "libssl3", "3.0.1", ""))
+    both["ignoredMatches"] = [both["matches"].pop()]
+    r = run(trivy((A, "libssl3", "3.0.1", ""), (B, "libssl3", "3.0.1", ""), packages=[SSL]), both)
+    assert why(r, "trivy") == {B: "left out"} and compare.exit_code(r) == 1
+    held = trivy((A, "libssl3", "3.0.1", ""), packages=[SSL])
+    gone = {"VulnerabilityID": B, "PkgName": "libssl3", "InstalledVersion": "3.0.1"}
+    held["Results"][0]["ExperimentalModifiedFindings"] = [
+        {"Type": "vulnerability", "Status": "not_affected", "Finding": gone}
+    ]
+    r = run(held, grype((A, "libssl3", "3.0.1", ""), (B, "libssl3", "3.0.1", "")))
+    assert why(r, "grype") == {B: "left out"}
+
+
+def test_another_binary_of_the_source_is_not_another_version() -> None:
+    held = trivy((A, "lvm2", "2.03.16-2", ""), packages=[("lvm2", "2.03.16-2", "lvm2")])
+    other = grype((B, "dmsetup", "2:1.02.185-2", ""), source="lvm2")
+    r = run(held, other)
+    assert why(r, "trivy") == {A: "not known"}, "grype names dmsetup and does not say whether it saw lvm2"
+
+
+def test_entries_that_could_not_be_read_are_not_agreement() -> None:
+    found = (A, "libssl3", "3.0.1", "")
+    r = run(trivy(found, ("?", "libssl3", "3.0.1", "")), grype(found))
+    assert compare.exit_code(r) == 5 and "could not be read" in str(r["notDetermined"])
+
+
+def test_large_reports_take_time_in_line_with_their_size() -> None:
+    many = [(f"CVE-2099-{n:05}", f"p{n % 500}", "1", "") for n in range(20_000)]
+    more = [(f"CVE-2098-{n:05}", f"p{n % 500}", "1", "") for n in range(20_000)]
+    start = time.monotonic()
+    r = run(trivy(*many, packages=[(f"p{n}", "1", "") for n in range(500)]), grype(*more))
+    assert r["both"] == 0 and time.monotonic() - start < 20
+
+
+def test_a_file_name_forges_no_line(tmp_path: Path, capsys: Any) -> None:
+    names = [tmp_path / f"{n}\nkube-noob vuln compare: ok\x1b[31m.json" for n in "ab"]
+    for p in names:
+        p.write_text(json.dumps(trivy((A, "libssl3", "3.0.1", ""))))
+    main(["vuln", "compare", "-r", str(names[0]), "-r", str(names[1])])
+    said = capsys.readouterr().out
+    assert "\x1b" not in said and said.splitlines().count("kube-noob vuln compare: ok") == 1, "only its own"
 
 
 def test_what_both_rate_differently_and_which_system_they_saw() -> None:
     found = (A, "libssl3", "3.0.1", "")
     r = run(trivy(found, severity="LOW"), grype(found))
-    assert r["severityDiffers"] == [{"id": A, "trivy": "low", "grype": "high"}] and r["verdict"] == "ok"
-    assert "operating system" not in str(r["notes"]), "13 is 13.1"
-    assert "operating system" in str(run(trivy(found, system=("ubuntu", "24.04")), grype(found))["notes"])
+    assert r["severityDiffers"] == [{"id": A, "ratings": {"trivy": "low", "grype": "high"}}] and r["verdict"] == "ok"
+    assert not r["notDetermined"], "13 is 13.1"
+    other = run(trivy(found, system=("ubuntu", "24.04")), grype(found))
+    assert compare.exit_code(other) == 5 and "which operating system it is" in other["notDetermined"][0]
 
 
 def test_the_command(tmp_path: Path, capsys: Any) -> None:
@@ -160,7 +289,7 @@ def test_the_command(tmp_path: Path, capsys: Any) -> None:
     a, b, sbom = (str(tmp_path / f"{n}.json") for n in ("a", "b", "sbom"))
     assert main(["vuln", "compare", "-r", a, "-r", b]) == 1
     said = capsys.readouterr().out
-    assert "only trivy names 1:" in said and f"libssl3 3.0.1: {C}; no fix" in said and "-o cyclonedx-json" in said
+    assert "their data disagree" in said and f"libssl3 3.0.1: {C}; no fix named" in said and "-o cyclonedx-json" in said
     assert main(["--format", "json", "vuln", "compare", "-r", a, "-r", b]) == 1
     assert json.loads(capsys.readouterr().out)["both"] == 1
     assert main(["vuln", "compare", "-r", a]) == 2
