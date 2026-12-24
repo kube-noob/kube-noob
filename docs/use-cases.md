@@ -86,8 +86,8 @@ kube-noob --format json audit -f k8s/ --platform openshift --compact
 
 Each rule's constant fields -- title, severity, remediation, citations, controls and the rest -- are collected
 once into a `ruleInfo` map keyed by rule id instead of being repeated on every finding that rule produced. On
-this repository's `examples/` directory that is 200 findings over 23 rules, and the JSON goes from 262 508 to
-119 358 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
+this repository's `examples/` directory that is 683 findings over 26 rules, and the JSON goes from 861 268 to
+314 650 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
 exactly. The MCP and HTTP tool takes the same thing as `compact: true`, off by default so the flat shape stays
 what it was. The exit code is the audit's either way, so a gate reads the same verdict with the flag as without.
 
@@ -2552,6 +2552,17 @@ Secret does to the pods that mount it, and most of what the API server's validat
 --dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
 a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
 that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
+
+#### Would it have said so in a real outage?
+
+```bash
+kube-noob lab
+kube-noob lab skyscanner-2021-namespaces
+```
+
+`lab` holds six outages that companies wrote about, each rebuilt as a small cluster with the link to what they wrote. It
+asks kube-noob about each as it would have been asked on that day, and says what of it kube-noob does not see. They are
+in [examples/incidents](../examples/incidents), so you can change one and ask again.
 
 #### Whom do the new pods push out?
 

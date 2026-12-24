@@ -4671,6 +4671,16 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     st.add_argument("--gate", type=float, help="with --cases: fail (exit 1) when the pass rate is below this, 0-1")
     st.add_argument("--out", help="with --cases: write report.md and report.json to this folder")
+    lb = sub.add_parser(
+        "lab",
+        help="Public outages rebuilt as small clusters: what happened, and what kube-noob says before it does",
+        description="Each one is an outage somebody wrote about, with the link, rebuilt from what they wrote. "
+        "kube-noob is asked about it as it would have been on that day, and its answer is worked out now and not "
+        "written down. It says as well what kube-noob does not see of it, and what in the rebuilding is ours. Offline; "
+        "nothing is run. Exit codes: 0 the answer is the one the outage calls for, 1 it is not, 2 a usage error. "
+        "Example: kube-noob lab grafana-2019-priorities",
+    )
+    lb.add_argument("incident", nargs="?", metavar="NAME", help="which one, or 'all' (default: list them)")
     dm = sub.add_parser("demo", help="Offline walkthroughs of common use cases (no network, no cluster)")
     dm.add_argument("scenario", nargs="?", help="scenario name or 'all' (see --list)")
     dm.add_argument("--list", action="store_true", dest="list_demos")
@@ -5779,6 +5789,27 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _drill_cmd(a, fmt)
     if a.cmd == "hook":
         return _hook_unseen(a, fmt) if a.hook_cmd == "unseen" else _hook_install(a, fmt)
+    if a.cmd == "lab":
+        from kube_noob import lab
+
+        if not a.incident:
+            rows = lab.listing()
+            if a.format == "text":
+                _tprint(lab.list_text(rows))
+            else:
+                _emit({"incidents": rows}, fmt)
+            return 0
+        names = lab.names() if a.incident == "all" else [a.incident]
+        if a.incident != "all" and a.incident not in lab.names():
+            raise ConfigError(f"no incident is named {a.incident[:60]}: kube-noob lab lists them")
+        with _whole_cluster("lab"):
+            done = [lab.run(n) for n in names]
+        if a.format == "text":
+            _tprint("\n\n".join(lab.text(d) for d in done))
+        else:
+            _emit({"incidents": done}, fmt)
+        return 0 if all(d["asExpected"] for d in done) else 1
+
     if a.cmd == "demo":
         from kube_noob import demo
 

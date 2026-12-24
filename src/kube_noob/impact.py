@@ -947,9 +947,9 @@ class _Model:
                 else:
                     self.gone.append((kind, o))
                     workloads += plural in _WORKLOADS and _controller(o) is None
-        if self.stopped:
+        if lost := sum(ns == name for ns, _ in self.stopped):
             self.out.ends.append(
-                f"namespace {name} loses {_count(len(self.stopped), 'running pod')} in {_count(workloads, 'workload')}"
+                f"namespace {name} loses {_count(lost, 'running pod')} in {_count(workloads, 'workload')}"
             )
         self.miss(
             f"the other kinds in namespace {name} (custom resources, ConfigMaps, Secrets, RBAC) are deleted too and "

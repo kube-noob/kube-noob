@@ -808,6 +808,7 @@ NOT_DRIVEN: dict[str, str] = {
     "undo": "reads a live cluster and a change kept from one; it writes through _tprint and _emit, and a script whose "
     "hostile names are quoted for a shell, held in "
     "tests/test_undo.py::test_the_script_is_one_a_shell_reads_whatever_the_names_hold",
+    "lab": "reads only the outages that ship with it; held in tests/test_lab.py",
     "prove": "reads a live cluster and a promise made on one; hostile text in its record is driven in "
     "tests/test_prove.py::test_hostile_text_in_the_record_reaches_no_terminal",
     "drill": "exits 5 on the shared fixture, which holds no audit log or sensor events to stage a drill on; it "
