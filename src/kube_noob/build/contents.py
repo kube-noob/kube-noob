@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -605,8 +606,6 @@ def exit_code(r: dict[str, Any]) -> int:
 
 
 def text(r: dict[str, Any]) -> str:
-    from kube_noob.sanitize import argument
-
     lines = [f"kube-noob build contents: {r['verdict']}"]
     for i in r["images"]:
         held = i["packages"]
@@ -622,11 +621,11 @@ def text(r: dict[str, Any]) -> str:
             if f["accepted"]:
                 lines.append("    accepted with --accept: not counted")
             else:
-                lines += [f"    fix: {f['fix']}", f"    looked into and fine? --accept {argument(f['acceptAs'])}"]
+                lines += [f"    fix: {f['fix']}", f"    looked into and fine? --accept {shlex.quote(f['acceptAs'])}"]
         for u in i["notDetermined"]:
             lines.append(f"  not determined{', accepted and not counted' if u['accepted'] else ''}: {u['what']}")
             if not u["accepted"]:
-                lines.append(f"    looked into and fine? --accept {argument(u['acceptAs'])}")
+                lines.append(f"    looked into and fine? --accept {shlex.quote(u['acceptAs'])}")
         lines += [f"  worth knowing: {n}" for n in i["notes"]]
     lines += [f"not in the layout, so not read: {x}" for x in r["notInTheLayout"]]
     lines += [f"not judged, because its platform is not Linux: {x}" for x in r["notForLinux"]]

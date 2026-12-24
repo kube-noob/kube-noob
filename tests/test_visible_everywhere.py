@@ -651,6 +651,12 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         {"apiVersion": "v1", "kind": "Pod", "metadata": pod_meta, "spec": pod_spec},
     ]
     nodes.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": export}))
+    pods = tmp_path / "pods.json"
+    ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64, "containerID": "containerd://1"}]
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": HOSTILE}, "status": {"containerStatuses": ran}}
+    pod["spec"] = {"nodeName": "n", "containers": [{"name": HOSTILE, "image": HOSTILE}]}
+    held = {**node, "metadata": {"name": "n"}, "status": {"images": [{"names": [f"{HOSTILE}:latest"]}]}}
+    pods.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [held, pod]}))
     guarded = tmp_path / "guards.json"
     policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": HOSTILE}}
     guarded.write_text(json.dumps({**policy, "spec": {"rules": [{"name": HOSTILE, "validate": {}}]}}))
@@ -685,6 +691,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "CO": str(compliance),
         "GD": str(guarded),
         "ND": str(nodes),
+        "PD": str(pods),
         "EV": str(events),
         "DEN": str(denial),
         "OUT": str(tmp_path / "out.json"),
@@ -753,6 +760,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture guards": [["-f", "GD"], ["--format", "yaml", "-f", "GD"], ["--format", "json", "-f", "GD"]],
     # The same objects: an account with a hostile name can take the label off a Namespace with one.
     "posture off-switch": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
+    # M holds no Pod, so this one has its own: one that runs an image with a hostile name, loaded by hand.
+    "posture images": [["-f", "PD"], ["--format", "yaml", "-f", "PD"], ["--format", "json", "-f", "PD"]],
     # A DaemonSet, its account and its binding, all with the hostile name, so each is in the answer.
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.

@@ -581,7 +581,7 @@ def test_the_command(tmp_path: Path, capsys: Any) -> None:
     p.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [cluster_policy(rule())]}))
     assert main(["posture", "guards", "-f", str(p)]) == 1
     said = capsys.readouterr().out
-    assert "HIGH Kyverno is installed and blocks nothing" in said and "--accept 'Kyverno:only-reports'" in said
+    assert "HIGH Kyverno is installed and blocks nothing" in said and "--accept Kyverno:only-reports" in said
     assert main(["posture", "guards", "-f", str(p), "--accept", "Kyverno:only-reports"]) == 0
     capsys.readouterr()
     assert main(["--format", "json", "posture", "guards", "-f", str(p), "--accept", "nothing"]) == 1

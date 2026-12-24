@@ -25,6 +25,7 @@ Configuration File", read 2026-12-23):
 from __future__ import annotations
 
 import re
+import shlex
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -641,8 +642,6 @@ def _names(nodes: list[str]) -> str:
 
 
 def text(r: dict[str, Any]) -> str:
-    from kube_noob.sanitize import argument
-
     counts = f"{r['nodes']} node(s) read, kubelet settings of {r['kubeletSettings']}"
     lines = [f"kube-noob posture nodes: {r['verdict']}", f"{counts}; fixes as published on {r['fixesChecked']}"]
     for f in r["findings"]:
@@ -655,7 +654,7 @@ def text(r: dict[str, Any]) -> str:
             lines.append("  accepted with --accept: not counted")
         else:
             lines.append(f"  fix: {f['fix']}")
-            lines.append(f"  looked into and fine? --accept {argument(f['acceptAs'])}")
+            lines.append(f"  looked into and fine? --accept {shlex.quote(f['acceptAs'])}")
         lines.append(f"  source: {f['source']}")
     if r["patchFirst"]:
         lines.append("patch in this order:")
@@ -679,7 +678,7 @@ def text(r: dict[str, Any]) -> str:
         for x in rows:
             lines.append(f"  - {x['what']}" + (f" [{_names(x['nodes'])}]" if x["nodes"] else ""))
             if title == "not determined" and "acceptAs" in x:
-                lines.append(f"    looked into and fine? --accept {argument(x['acceptAs'])}")
+                lines.append(f"    looked into and fine? --accept {shlex.quote(x['acceptAs'])}")
     lines.append("limits:")
     lines += [f"  - {x}" for x in r["limits"]]
     return "\n".join(lines)
