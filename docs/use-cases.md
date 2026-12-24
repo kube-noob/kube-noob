@@ -1940,6 +1940,33 @@ which `respond` names but does not judge. It cannot say whether somebody is in t
 evidence for that. CI cuts off pods on a real cluster, tries the usual advice first to see it fail, and checks which
 tokens the API server still takes.
 
+### How would I know that somebody is looking for credentials?
+
+Leave one to be found. A decoy is a ServiceAccount that may do nothing and the Secret with its token. Nobody has a
+reason to touch either, so whoever does is worth a question.
+
+```bash
+kube-noob --cluster-enabled decoy make shop/deployer > decoy.yaml
+```
+
+Pick a name that looks worth stealing. Before it prints anything, it works out from the roles of the cluster that the
+token would open nothing, and it names the accounts that could find it. If every account there has rights by a group, it
+refuses and says which. Nothing in the file says what it is, so keep the name out of your repository. Apply the file, then
+read the Secret once yourself, to see that the log would show it:
+
+```bash
+kubectl -n shop get secret deployer-token -o name
+kube-noob decoy check shop/deployer --audit-log audit.log --tested-by kubernetes-admin
+```
+
+It names who read the Secret and from which pod, and the address from which its token was used. It says quiet only when
+your own touch is in the log and the log goes on for ten minutes after it without a gap. Give the name of a tool that
+reads every Secret by its name, such as a backup, with `--expected`. It exits 0 when quiet, 1 when touched and 5 when it
+could not be told. For a pod that it names, go on with `respond`, as above.
+
+An intruder who lists all Secrets at once is not counted, because controllers do the same all day. The accounts that did
+are listed. Using the token gives them away.
+
 ### If somebody takes one node, what else do they get?
 
 Whoever escapes a container onto its node can read the token of every pod there. So one escape costs every account that

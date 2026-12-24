@@ -709,7 +709,14 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     pod_spec = {"nodeName": HOSTILE, "containers": [{"name": HOSTILE, "image": "x", "securityContext": wants}]}
     one = {"apiVersion": "v1", "kind": "Pod", "metadata": mine, "spec": pod_spec}
     asked.write_text(json.dumps({**one, "status": {"containerStatuses": [runs]}}))
+    touched = tmp_path / "audit.log"
+    by = {"kind": "Event", "auditID": "1", "stage": "ResponseComplete", "verb": "get", "sourceIPs": ["10.0.0.9"],
+          "user": {"username": HOSTILE}, "requestURI": f"/x?{HOSTILE}", "responseStatus": {"code": 200},
+          "objectRef": {"resource": "secrets", "namespace": "shop", "name": "deployer-token"},
+          "stageTimestamp": "2026-12-24T10:00:00Z", "requestReceivedTimestamp": "2026-12-24T10:00:00Z"}  # fmt: skip
+    touched.write_text(json.dumps(by) + "\n", encoding="utf-8")
     return {
+        "AL": str(touched),
         "NE": str(evidence),
         "AP": str(asked),
         "RN": str(pool),
@@ -732,6 +739,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
 
 #: Commands driven with hostile input. Every value is an argv tail; M, EV, DEN, OUT and T are filled in.
 DRIVEN: dict[str, list[list[str]]] = {
+    "decoy check": [["shop/deployer", "--audit-log", "AL"], ["--format", "json", "shop/deployer", "--audit-log", "AL"]],
     "audit": [["-f", "M"], ["-f", "M", "--compact"], ["--format", "yaml", "-f", "M"], ["--format", "sarif", "-f", "M"]],
     "validate": [["-f", "M"]],
     "redteam": [["-f", "M"]],
@@ -830,6 +838,8 @@ NOT_DRIVEN: dict[str, str] = {
         "answer in the agent's hook protocol, before the boundary is in place: nothing, or one JSON document whose "
         "text went through sanitize.one_line and which is ASCII; held in tests/test_hook_proof.py",
     ),
+    "decoy make": "answers only of a whole export of roles and bindings; hostile names in one are driven in "
+    "tests/test_decoy.py::test_the_command",
     "respond": "needs the name of one pod and what is around it; it writes through _tprint and _emit, and scripts "
     "whose hostile names are quoted for a shell, held in "
     "tests/test_respond.py::test_the_scripts_are_ones_a_shell_reads_whatever_the_names_hold",

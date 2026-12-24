@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import impact, rights
@@ -44,6 +44,8 @@ _LOOKS = frozenset({"get", "list", "watch"})
 #: Kinds whose content is worth something by itself, and "*" for every kind.
 _TELLS = frozenset({"*", "secrets", "configmaps", "pods", "nodes", "serviceaccounts"})
 MOST = 30
+#: Seconds of log after your own touch before a silence says anything.
+LEAST = 600
 
 
 class DecoyError(KubeNoobError):
@@ -129,6 +131,7 @@ class _Seen:
     used: list[Obj] = field(default_factory=list)  # a request with the decoy's own token
     read: list[Obj] = field(default_factory=list)  # the Secret read by its name, or a token made for the account
     listed: dict[str, int] = field(default_factory=dict)  # who read a list with the Secret in it
+    expected: dict[str, int] = field(default_factory=dict)  # your own tools that read it by its name
     tests: list[dt.datetime] = field(default_factory=list)
     made: dt.datetime | None = None  # when the Secret was made, where the log has that
 
@@ -163,14 +166,17 @@ def _look(lines: Iterable[str], ns: str, name: str, testers: set[str], expected:
             elif e.authenticated in _OWN:
                 continue
             elif (e.resource, e.ns, e.name) in {("secrets", ns, secret), ("serviceaccounts", ns, name)}:
-                if e.resource == "serviceaccounts" and e.sub != "token":
+                # Tools read and mark every account all day. Whoever takes this one away has found it.
+                if e.resource == "serviceaccounts" and e.sub != "token" and e.verb != "delete":
                     continue
                 if e.resource == "secrets" and e.verb == "create" and not e.refused and e.when is not None:
                     made.append((e.when, row))
                 elif e.authenticated in testers:
                     if not e.refused and e.when is not None and e.resource == "secrets" and e.verb == "get":
                         out.tests.append(e.when)
-                elif e.authenticated not in expected:
+                elif e.authenticated in expected:
+                    out.expected[e.authenticated] = out.expected.get(e.authenticated, 0) + 1
+                else:
                     out.read.append(row)
             elif e.resource == "secrets" and not e.name and e.ns in {"", ns} and e.verb in {"list", "watch"}:
                 if not e.refused and e.authenticated not in expected | testers:
@@ -195,20 +201,18 @@ def check(
     """Whether anybody touched the decoy. Quiet needs a touch of your own in the log, and no gap after it."""
     log = runtime.read(files=files)
     seen = _look((x for _, lines in files for x in lines), ns, name, set(testers), set(expected))
-    unknown: list[str] = []
     since = min(seen.tests, default=None)
-    if log.unread or log.cut:
-        unknown.append(f"{log.unread + log.cut} lines of the log could not be read")
+    # Gaps after that time, a rotated file that is missing, lines that were not read, a log without reads.
+    unknown = list(dict.fromkeys(replace(log, since=since).reasons))
     if since is None:
         unknown.append("whether the log would show it at all: it holds no touch of yours. Read the Secret once on "
                        "purpose, and say who you are with --tested-by")  # fmt: skip
     else:
-        start = since.timestamp()
-        holes = [h for sp in log.spans for h in sp.holes(start)]
-        if holes:
-            gap = dt.datetime.fromtimestamp(holes[0][0], dt.UTC)
-            unknown.append(f"what happened in a gap of the log that begins at {_at(gap)}")
-        elif not any(sp.threshold for sp in log.spans):
+        if not (seen.used or seen.read) and (log.last is None or (log.last - since).total_seconds() < LEAST):
+            unknown.append(
+                f"whether it stayed quiet: the log ends less than {LEAST // 60} minutes after your own touch"
+            )
+        if not any(sp.threshold for sp in log.spans):
             unknown.append("whether the log has gaps: it holds too few events to tell")
     touched = bool(seen.used or seen.read)
     return {
@@ -216,6 +220,7 @@ def check(
         "verdict": "touched" if touched else "not-determined" if unknown else "quiet",
         "used": sorted(seen.used, key=lambda x: x["at"]), "read": sorted(seen.read, key=lambda x: x["at"]),
         "listedBy": [{"who": k, "times": n} for k, n in sorted(seen.listed.items())],
+        "expected": [{"who": k, "times": n} for k, n in sorted(seen.expected.items())], "tests": len(seen.tests),
         "since": _at(since) if since else None, "until": _at(log.last) if log.last else None, "notDetermined": unknown,
     }  # fmt: skip
 
@@ -260,7 +265,8 @@ def text(r: Obj) -> str:
             "not-determined": "nobody is seen, and that is not enough to say nobody was there"}  # fmt: skip
     lines = [f"kube-noob decoy check: {r['verdict']}: {says[r['verdict']]}", f"  decoy: {r['decoy']}"]
     if r["since"]:
-        lines.append(f"  your own touch is in the log at {r['since']}, and it goes on until {r['until']}")
+        more = f", with {r['tests'] - 1} more of yours" if r["tests"] > 1 else ""
+        lines.append(f"  your own touch is in the log at {r['since']}{more}, and it goes on until {r['until']}")
 
     def rows(title: str, found: list[Obj]) -> None:
         if found:
@@ -273,7 +279,7 @@ def text(r: Obj) -> str:
                 lines.append(f"  - and {len(found) - MOST} more (--format json has them all)")
 
     rows("its token was used: whoever did has read the Secret", r["used"])
-    rows("it was read, or a token was made for it", r["read"])
+    rows("it was read or changed, or a token was made for it", r["read"])
     if r["read"] or r["used"]:
         for pod in dict.fromkeys(x["pod"] for x in [*r["read"], *r["used"]] if x["pod"]):
             ns, _, name = pod.partition("/")
@@ -283,10 +289,14 @@ def text(r: Obj) -> str:
     if r["listedBy"]:
         lines.append("read a list that has it, which a controller does as well and is not counted: "
                      + ", ".join(f"{x['who']} ({x['times']})" for x in r["listedBy"][:8]))  # fmt: skip
+    if r["expected"]:
+        lines.append("read by what you named as expected, so look here if one of them is taken over: "
+                     + ", ".join(f"{x['who']} ({x['times']})" for x in r["expected"][:8]))  # fmt: skip
     if r["notDetermined"]:
         lines.append("not determined:")
         lines += [f"  - {x}" for x in r["notDetermined"]]
-    return "\n".join(lines)
+    # A name in the log is chosen by whoever sent the request: it must not begin a line of its own.
+    return "\n".join(x.replace("\r", " ").replace("\n", " ") for x in lines)
 
 
 __all__ = ["DecoyError", "check", "exit_code", "made", "make", "text"]

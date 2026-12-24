@@ -167,16 +167,46 @@ def test_one_request_is_counted_once_for_all_its_stages() -> None:
 def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     f, log = tmp_path / "rbac.json", tmp_path / "audit.log"
     items = [{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "web", "namespace": "shop"}},
-             {"apiVersion": RBAC, "kind": "Role", "metadata": {"name": "a", "namespace": "shop"}, "rules": []},
+             {"apiVersion": RBAC, "kind": "Role", "metadata": {"name": "a", "namespace": "shop"},
+              "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]},
              {"apiVersion": RBAC, "kind": "RoleBinding", "metadata": {"name": "a", "namespace": "shop"},
-              "roleRef": {"kind": "Role", "name": "a"}, "subjects": []}, *BASIC, *PATHS]  # fmt: skip
+              "roleRef": {"kind": "Role", "name": "a"},
+              "subjects": [{"kind": "User", "name": "eve\x1b[2J\u202e", "apiGroup": "rbac.authorization.k8s.io"}]},
+             *BASIC, *PATHS]  # fmt: skip
     f.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}), encoding="utf-8")
     assert main(["decoy", "make", "shop/deployer", "-f", str(f)]) == 0
     out = capsys.readouterr()
     assert [d.data["kind"] for d in load_documents(out.out)] == ["ServiceAccount", "Secret"]
-    assert "keep the name to yourself" in out.err
+    assert "keep the name to yourself" in out.err and "eve" in out.err
+    assert "\x1b" not in out.err and "\u202e" not in out.err
     log.write_text("\n".join(_log(MINE)[0][1]), encoding="utf-8")
     ask = ["decoy", "check", "shop/deployer", "--audit-log", str(log)]
     assert main([*ask, "--tested-by", "ann"]) == 0 and "quiet" in capsys.readouterr().out
     assert main(ask) == 1, "without a tester, that is somebody"
     assert main(["decoy", "make", "deployer", "-f", str(f)]) == 2
+
+
+def test_a_silence_is_as_long_as_it_says_and_a_missing_file_ends_it() -> None:
+    assert _check(MINE)["verdict"] == "quiet"
+    short = _check(MINE, seconds=600)
+    assert short["verdict"] == "not-determined" and "less than 10 minutes" in " ".join(short["notDetermined"])
+    ((_, lines),) = _log(MINE)
+    parts = [("a", lines[:300]), ("b", [*lines[1100:]])]
+    r = decoy.check(parts, "shop", "deployer", ["ann"])
+    assert r["verdict"] == "not-determined" and any("a rotated file" in x for x in r["notDetermined"])
+
+
+def test_taking_the_account_away_is_a_touch_and_marking_it_is_not() -> None:
+    assert _check(MINE, _line("eve", "delete", "serviceaccounts", "deployer", "10:09:00"))["verdict"] == "touched"
+    assert _check(MINE, _line("argocd", "patch", "serviceaccounts", "deployer", "10:09:00"))["verdict"] == "quiet"
+
+
+def test_what_a_named_tool_read_is_said() -> None:
+    r = _check(MINE, _line("backup", "get", "secrets", SECRET, "10:09:00"))
+    assert r["verdict"] == "quiet" and r["expected"] == [{"who": "backup", "times": 1}]
+    assert "backup (1)" in decoy.text(r)
+
+
+def test_a_name_with_a_new_line_forges_no_line_of_the_report() -> None:
+    said = decoy.text(_check(_line("eve\nkube-noob decoy check: quiet: nobody", "get", "secrets", SECRET, "10:09:00")))
+    assert sum(x.startswith("kube-noob decoy check:") for x in said.splitlines()) == 1
