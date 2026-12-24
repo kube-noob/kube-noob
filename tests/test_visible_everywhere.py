@@ -672,7 +672,24 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         {"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": mine, "spec": budget, "status": counts},
     ]
     pool.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": things}))
+    evidence, asked = tmp_path / "node.txt", tmp_path / "asked.json"
+    ident = "ab" * 32
+    rows = [
+        "kube-noob-node-evidence\t1", f"node\tkernel/hostname\t{plain}", "node\tkernel/cap_last_cap\t40",
+        "node\tnamespaces\t1 2 3 4 5 6", f"process\t9\t/kubepods/{ident}", f"status\tName:\t{plain}",
+        "status\tUid:\t0\t0\t0\t0", "status\tGid:\t0\t0\t0\t0", "status\tCapPrm:\t0", "status\tCapEff:\t0",
+        "status\tCapBnd:\t0", "status\tNoNewPrivs:\t0", "status\tSeccomp:\t0", f"label\t{plain}",
+        "namespaces\t7 8 9 10 11 6", "end\t9", "done\t1",
+    ]  # fmt: skip
+    evidence.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    wants = {"runAsNonRoot": True, "allowPrivilegeEscalation": False}
+    runs = {"name": HOSTILE, "containerID": f"containerd://{ident}", "state": {"running": {}}}
+    pod_spec = {"nodeName": HOSTILE, "containers": [{"name": HOSTILE, "image": "x", "securityContext": wants}]}
+    one = {"apiVersion": "v1", "kind": "Pod", "metadata": mine, "spec": pod_spec}
+    asked.write_text(json.dumps({**one, "status": {"containerStatuses": [runs]}}))
     return {
+        "NE": str(evidence),
+        "AP": str(asked),
         "RN": str(pool),
         "ON": str(lone),
         "M": str(manifest),
@@ -754,6 +771,12 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
+    # A process, its container, pod and node with the hostile name.
+    "posture applied": [
+        ["NE", "-f", "AP"],
+        ["--format", "yaml", "NE", "-f", "AP"],
+        ["--format", "json", "NE", "-f", "AP"],
+    ],
     # A node, a pod and a budget that lets it not go, all with the hostile name.
     "rehearse": [["-f", "RN", "--complete"], ["--format", "yaml", "-f", "RN"], ["--format", "json", "-f", "RN"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
