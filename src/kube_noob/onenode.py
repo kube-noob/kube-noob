@@ -9,14 +9,13 @@ how many nodes they are. "Take the cluster" is one of a short list of rights, ea
 ``bind`` without the right to write a binding gives nothing, and so does ``escalate`` without the right to change a
 role. A right inside one namespace is followed: creating pods in ``kube-system`` runs one as any account there.
 
-It asks the RBAC reading ``posture reach`` uses (`attack_paths._grants`), so the two read a role the same way. What the
-files do not show is one of three things, and never a pass: a binding whose role is missing (a gap), an object that
-could not be read, or a question whose answer decides about an account (`_QUESTIONS`).
+It reads roles with the reader ``posture reach`` uses (`attack_paths._role_book`), so the two read one the same way.
+What the files do not show is one of three things, and never a pass: a binding whose role is missing (a gap), an object
+that could not be read, or a question whose answer decides about an account (`_QUESTIONS`).
 """
 
 from __future__ import annotations
 
-import copy
 import re
 import shlex
 from collections import defaultdict, deque
@@ -61,10 +60,10 @@ TOKEN_SECRETS, EXEC_BY_GET, ASKED_FOR = "token-secrets", "exec-by-get", "tokens-
 _QUESTIONS = {
     TOKEN_SECRETS: "may read Secrets that could be the token of an account that takes the cluster. See which are: "
     "kubectl get secrets -A --field-selector type=kubernetes.io/service-account-token",
-    EXEC_BY_GET: "may get pods/exec, which opens a shell before Kubernetes 1.35, and no Node in the files says the "
-    "version",
+    EXEC_BY_GET: "may get pods/exec, which opens a shell before Kubernetes 1.35, and the Nodes in the files do not "
+    "settle the version",
     ASKED_FOR: "takes the cluster and its pods hold no token. Before Kubernetes 1.33 their node can ask for one, and "
-    "no Node in the files says the version",
+    "the Nodes in the files do not settle the version",
 }
 
 _LIMITS = [
@@ -73,7 +72,8 @@ _LIMITS = [
     "or another admission rule decides, which this does not read: such a right is followed only to the accounts of "
     "its namespace.",
     "Rights over an operator's own objects, such as an Argo CD Application, and rights to register an API service or a "
-    "validating webhook are not followed.",
+    "validating webhook are not followed. A right to act as one named user counts what a binding gives that user, and "
+    "not the groups its certificate may name.",
     "It does not say how likely an escape is: `kube-noob posture scan` ranks the workloads that can reach their node.",
 ]
 
@@ -106,17 +106,21 @@ class _Rule:
     grant: ap.Grant
 
 
+def _rule(g: ap.Grant) -> _Rule:
+    groups, verbs, names = (frozenset(ap._strs(g.rule.get(k))) for k in ("apiGroups", "verbs", "resourceNames"))
+    return _Rule(groups, ap._strs(g.rule.get("resources")), verbs, names, g)
+
+
 class _Rights:
-    def __init__(self, grants: Iterable[ap.Grant], gaps: Iterable[ap.Gap] = ()) -> None:
+    def __init__(self, held: Iterable[_Rule], gaps: Iterable[ap.Gap] = ()) -> None:
         self.gaps = list(gaps)
         #: namespace ("": the cluster) -> its rules
         self.rules: dict[str, list[_Rule]] = defaultdict(list)
         self.roles: set[tuple[str, str]] = set()  # (namespace or "", role) it is bound to
-        for g in grants:
-            ns = "" if g.cluster else g.namespace
-            self.roles.add((ns, g.role_ref))
-            held = [frozenset(ap._strs(g.rule.get(k))) for k in ("apiGroups", "verbs", "resourceNames")]
-            self.rules[ns].append(_Rule(held[0], ap._strs(g.rule.get("resources")), held[1], held[2], g))
+        for x in held:
+            ns = "" if x.grant.cluster else x.grant.namespace
+            self.roles.add((ns, x.grant.role_ref))
+            self.rules[ns].append(x)
 
     def find(
         self, ns: str, group: str | tuple[str, ...], resource: str, *verbs: str
@@ -171,64 +175,65 @@ class _Cluster:
     pods: dict[tuple[str, str], str]
     #: (kind, namespace, name) of the workloads in the files
     workloads: set[tuple[str, str, str]]
-    #: The newest kubelet's minor version, which the API server is at or above
-    minor: int | None
-    held: dict[Account, _Rights] = field(default_factory=dict)
-    ways: dict[Account, tuple[list[Way], list[Way]]] = field(default_factory=dict)
+    #: namespace -> the accounts a binding names and that do not exist
+    dangling: dict[str, set[str]]
+    #: The minor versions of the kubelets in the files
+    minors: set[int]
+    #: The bindings of an account, each with how it is bound -> its ways to the cluster, its ways to others, its gaps.
+    #: Accounts bound alike share one, or a group bound in every namespace would cost each account all of them.
+    ways: dict[tuple[tuple[int, str], ...], tuple[list[Way], list[Way], list[ap.Gap]]] = field(default_factory=dict)
+    bound: dict[tuple[int, str], tuple[list[_Rule], list[ap.Gap]]] = field(default_factory=dict)
+    known: dict[Account, tuple[tuple[int, str], ...]] = field(default_factory=dict)
     behind: dict[tuple[str, bool, frozenset[str]], list[ap.Gap] | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         #: The ClusterRoles read from a cluster, which gives every object a uid
         self.stored = {f"ClusterRole/{ap._name(o)}" for o in self.inv.of("ClusterRole") if _uid(o)}
         self.any: list[Obj] = []  # bindings with a subject that cannot be read
-        self.by_subject: dict[tuple[str, str, str], list[Obj]] = defaultdict(list)
-        self.order = {id(b): i for i, b in enumerate(self.inv.of("RoleBinding", "ClusterRoleBinding"))}
-        for b in self.inv.of("RoleBinding", "ClusterRoleBinding"):
+        self.by_subject: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+        self.bindings = {id(b): b for b in self.inv.of("RoleBinding", "ClusterRoleBinding")}
+        for i, b in self.bindings.items():
             subjects = b.get("subjects")
-            if subjects is not None and (
-                not isinstance(subjects, list) or not all(ap._subject_readable(s) for s in subjects)
-            ):
+            if subjects is not None and not isinstance(subjects, list):
                 self.any.append(b)
                 continue
-            for s in subjects or ():
-                ns = str(s.get("namespace") or ap._ns(b)) if s["kind"] == "ServiceAccount" else ""
-                self.by_subject[s["kind"], ns, s["name"]].append(b)
+            readable = [x for x in subjects or () if ap._subject_readable(x)]
+            if len(readable) < len(subjects or ()):
+                self.any.append(b)
+            for x in readable:
+                ns = str(x.get("namespace") or ap._ns(b)) if x["kind"] == "ServiceAccount" else ""
+                self.by_subject[x["kind"], ns, x["name"]].append(i)
+        #: The namespaces whose Secrets are in the files
+        self.secrets = {ns for ns, _ in (*self.inv.legacy_accounts, *self.inv.other_secrets)}
 
-    def rights(self, a: Account) -> _Rights:
-        if a not in self.held:
-            self.held[a] = self._rights(a)
-        return self.held[a]
+    def before(self, minor: int) -> bool | None:
+        """Whether the cluster is older than Kubernetes 1.``minor``, or None when the files do not settle it. The API
+        server is as new as its newest kubelet, but a virtual kubelet makes its version up: so they have to agree."""
+        older = {m < minor for m in self.minors}
+        return older.pop() if len(older) == 1 else None
 
-    def _rights(self, a: Account) -> _Rights:
-        gaps: list[ap.Gap] = []
-        if a == (GROUP, _MASTERS):
-            every = {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}
-            return _Rights([ap.Grant(every, True, "", "the API server refuses this group nothing", "")])
-        subjects = [(GROUP, "", "system:authenticated")]
-        if a[0] in (GROUP, USER):
-            subjects.append((a[0], "", a[1]))
-        else:
-            subjects += [(GROUP, "", g) for g in ("system:serviceaccounts", f"system:serviceaccounts:{a[0]}")]
-            subjects += [(USER, "", f"system:serviceaccount:{a[0]}:{a[1]}"), ("ServiceAccount", *a)]
-        mine = {id(b): b for s in subjects for b in self.by_subject.get(s, ())}
-        if a[0] in (GROUP, USER):
-            grants = [g for b in mine.values() for g in self._of_binding(b, gaps)]
-        else:
-            held = {**mine, **{id(b): b for b in self.any}}
-            few = copy.copy(self.inv)
-            few.objects = {k: v for k, v in self.inv.objects.items() if k not in ("RoleBinding", "ClusterRoleBinding")}
-            for b in sorted(held.values(), key=lambda b: self.order[id(b)]):
-                few.objects.setdefault(str(b.get("kind")), []).append(b)
-            grants = ap._grants(few, *a, gaps=gaps, book=self.book)
-        # A subject that cannot be read is said once, by the inventory, and not for every account it could be.
-        return _Rights(grants, [g for g in gaps if "unreadable" not in g.subject and not self._settled(g)])
+    def _bindings(self, a: Account) -> tuple[tuple[int, str], ...]:
+        if a not in self.known:
+            groups = ["system:authenticated"]
+            named = [(a[0], "", a[1])]
+            if a[0] not in (GROUP, USER):
+                named = [("ServiceAccount", *a), (USER, "", f"system:serviceaccount:{a[0]}:{a[1]}")]
+                groups += ["system:serviceaccounts", f"system:serviceaccounts:{a[0]}"]
+            how: dict[int, str] = {i: "" for x in named for i in self.by_subject.get(x, ())}
+            for g in groups:
+                for i in self.by_subject.get((GROUP, "", g), ()):
+                    how.setdefault(i, f" (group {g})")
+            self.known[a] = tuple(sorted(how.items()))
+        return self.known[a]
 
-    def _of_binding(self, b: Obj, gaps: list[ap.Gap]) -> list[ap.Grant]:
-        cluster = b.get("kind") == "ClusterRoleBinding"
-        role, ns = _role_of(b), "" if cluster else ap._ns(b)
-        return self.role(role, ns, gaps, f"{ap._ref(b)} -> ")
+    def _of_binding(self, i: int, how: str) -> tuple[list[_Rule], list[ap.Gap]]:
+        if (i, how) not in self.bound:
+            b, gaps = self.bindings[i], list[ap.Gap]()
+            ns = "" if b.get("kind") == "ClusterRoleBinding" else ap._ns(b)
+            self.bound[i, how] = self.role(_role_of(b), ns, gaps, f"{ap._ref(b)}{how} -> "), gaps
+        return self.bound[i, how]
 
-    def role(self, role: str, ns: str, gaps: list[ap.Gap], by: str = "") -> list[ap.Grant]:
+    def role(self, role: str, ns: str, gaps: list[ap.Gap], by: str = "") -> list[_Rule]:
         """What a role gives whoever is bound to it, everywhere for ``ns`` "" and else there. What the files do not
         show of it goes to ``gaps``."""
         rules = self.book.get(role)
@@ -240,7 +245,7 @@ class _Cluster:
             gap = ap.Gap(by.removesuffix(" -> ") or role, "", "", role, why)
             gaps += [] if self._settled(gap) else [gap]
         return [
-            ap.Grant(r, not ns, ns, f"{by}{role} rules[{i}]", role)
+            _rule(ap.Grant(r, not ns, ns, f"{by}{role} rules[{i}]", role))
             for i, r in enumerate(rules or ())
             if not malformed_rule(r)
         ]
@@ -249,15 +254,20 @@ class _Cluster:
         """The control plane writes an aggregated role's rules into it, so one read from a cluster has them all."""
         return g.role_ref in self.stored and g.reason.startswith(f"{g.role_ref} aggregates the rules")
 
-    def of(self, a: Account) -> tuple[list[Way], list[Way]]:
-        if a not in self.ways:
+    def of(self, a: Account) -> tuple[list[Way], list[Way], list[ap.Gap]]:
+        """The ways of an account to the cluster, its ways to other accounts, and the roles of it that are not known."""
+        if a == (GROUP, _MASTERS):
+            return [Way("may do anything in the cluster", f"the API server refuses {_MASTERS} nothing")], [], []
+        key = self._bindings(a)
+        if key not in self.ways:
             limits.check_time("following the rights of an account")
-            r = self.rights(a)
+            parts = [self._of_binding(*x) for x in key]
+            r = _Rights((x for rules, _ in parts for x in rules), (g for _, gaps in parts for g in gaps))
             whole = sorted(self.cluster_ways(r), key=lambda w: w.secrets)
             done = bool(whole) and not whole[0].secrets
             inside = [] if done else [w for ns in sorted(r.rules) for w in self.namespace_ways(r, ns)]
-            self.ways[a] = whole, inside
-        return self.ways[a]
+            self.ways[key] = whole, inside, r.gaps
+        return self.ways[key]
 
     def bindable(self, r: _Rights, kind: str, ns: str) -> Iterator[tuple[str, str, str]]:
         """Each role it may bind to itself by writing a ``kind`` (clusterrolebindings, or rolebindings in ``ns``), as
@@ -366,6 +376,14 @@ class _Cluster:
             for k, at, name in sorted(self.workloads) if found else ():
                 if k == kind and at == (ns or at) and found and name in found[1]:
                     yield Way(f"may change {kind} {at}/{name}, to run as any ServiceAccount there", _said(found[0]), at)
+        if g := r.all(ns, "", "serviceaccounts", "create"):
+            runs = [r.all(ns, "", "pods", "create"), r.all(ns, "", "serviceaccounts/token", "create")]
+            runs += [r.all(ns, group, resource, "create") for group, resource, _, _ in _TEMPLATES]
+            use = next((x for x in runs if x), None)
+            for at in ([ns] if ns else sorted(self.dangling)) if use else ():
+                for name in sorted(self.dangling.get(at, ())):
+                    does = f"may create ServiceAccount {at}/{name}, which a binding waits for, and run as it"
+                    yield Way(does, _said(g, use) if use else "", at, account=(at, name))
         if found := r.find(ns, "", "serviceaccounts/token", "create"):
             yield from self._named(found, ns, "may ask for a token of {}")
         if found := r.find(ns, "", "serviceaccounts", "impersonate"):
@@ -404,8 +422,9 @@ class _Cluster:
             for (at, secret), account in sorted(self.inv.legacy_accounts.items()):
                 if at == (ns or at) and account and (not names or secret in names):
                     yield Way(f"may read Secret {at}/{secret}, a token", _said(g), at, account=(at, account))
-            if not self.inv.dropped_unread:
-                yield Way(f"may read Secrets {where}", _said(g), ns, unless=TOKEN_SECRETS)
+            for at in [ns] if ns else sorted(self.accounts):
+                if at not in self.secrets:
+                    yield Way(f"may read Secrets in {at}", _said(g), at, unless=TOKEN_SECRETS)
 
     def _named(self, found: tuple[ap.Grant, frozenset[str]], ns: str, does: str) -> Iterator[Way]:
         g, names = found
@@ -427,9 +446,10 @@ class _Cluster:
         ):
             found = r.find(ns, "", resource, *verbs)
             by_get = verbs == ("get",)
-            if not found or (by_get and self.minor is not None and self.minor >= 35):
+            old = self.before(35) if by_get else True
+            if not found or old is False:
                 continue
-            unless = EXEC_BY_GET if by_get and self.minor is None else ""
+            unless = EXEC_BY_GET if old is None else ""
             before = " (get is enough before Kubernetes 1.35)" if by_get else ""
             if not found[1]:
                 said = f"may {does} running pods {_where(ns)}{before}"
@@ -477,7 +497,7 @@ class _Cluster:
         todo = deque(starts)
         while todo:
             a = todo.popleft()
-            whole, inside = self.of(a)
+            whole, inside, unknown = self.of(a)
             if whole and not (whole[0].secrets and secrets):
                 chain, at = [(a, whole[0])], came[a]
                 while at is not None:
@@ -486,7 +506,7 @@ class _Cluster:
                 if not whole[0].secrets:
                     return chain[::-1], []
                 secrets = chain[::-1]
-            gaps += self.rights(a).gaps
+            gaps += unknown
             for w in inside:
                 if w.unless and w.unless not in allow:
                     continue
@@ -611,7 +631,7 @@ class _Reading:
         ]
         nodes = {ap._name(o): o for o in docs if o.get("kind") == "Node" and o.get("apiVersion") == "v1"}
         self.nodes = set(nodes)
-        self.minor = max((m for o in nodes.values() if (m := _kubelet_minor(o)) is not None), default=None)
+        self.minors = {m for o in nodes.values() if (m := _kubelet_minor(o)) is not None}
         self.control = {n for n, o in nodes.items() if set(ap._labels(o)) & _CONTROL_PLANE}
         self.alone = bool(nodes) and self.control == self.nodes
         if self.alone:  # a cluster that runs its workloads there
@@ -654,12 +674,15 @@ class _Reading:
             node = self._node(s) if alive else ""
             selector = s.spec.get("nodeSelector")
             chosen = {str(k) for k in selector} if isinstance(selector, dict) else set()
-            if node in self.control or (not alive and not self.alone and chosen & _CONTROL_PLANE):
+            if node in self.control:
+                continue
+            if not alive and not self.alone and chosen & _CONTROL_PLANE:
+                self.notes.append(f"{owner} asks for a control-plane node, so it is not counted")
                 continue
             for m in own:
                 if m.unknown:
                     self.unsettled.append((f"{owner}:token", f"{owner}: {m.unknown}"))
-            asked = alive and not own
+            asked = not own
             for name in {m.service_account for m in own} or ({_runs_as(s.spec)} if asked else set()):
                 at = self.held[ns, name]
                 at.workloads.add(owner)
@@ -673,28 +696,36 @@ class _Reading:
                 f"{other_audience} token(s) made for another audience than the API server are not counted"
             )
 
-    def accounts(self) -> dict[str, set[str]]:
-        """The accounts of each namespace. A binding can name one that does not exist, and nobody can run as it: so
-        where the files hold a namespace's accounts, only those and the ones pods run as count."""
+    def accounts(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """The accounts of each namespace, and those that only a binding names. Nobody can run as an account that does
+        not exist: so where the files hold a namespace's accounts, only those and the ones pods run as count."""
         objects: dict[str, set[str]] = defaultdict(set)
         for o in self.inv.of("ServiceAccount"):
             objects[ap._ns(o)].add(ap._name(o))
         out: dict[str, set[str]] = defaultdict(set)
         for s in self.sites:
             out[ap._ns(s.obj)].add(_runs_as(s.spec))
-        for ns, names in objects.items():
-            out[ns] |= names
+        for held in (objects, self.running):
+            for ns, names in held.items():
+                out[ns] |= names
+        for o in self.inv.of("Role", "RoleBinding"):
+            out[ap._ns(o)].add("default")
+        named: dict[str, set[str]] = defaultdict(set)
         for b in self.inv.of("RoleBinding", "ClusterRoleBinding"):
             for subject in ap._list(b.get("subjects")):
-                if isinstance(subject, dict) and subject.get("kind") == "ServiceAccount":
-                    ns = str(subject.get("namespace") or ap._ns(b))
-                    if ns not in objects:
-                        out[ns].add(str(subject.get("name")))
-        for ns, names in self.running.items():
-            out[ns] |= names
-        return {ns: names | {"default"} for ns, names in out.items()}
+                if not ap._subject_readable(subject):
+                    continue
+                if subject["kind"] == "ServiceAccount":
+                    named[str(subject.get("namespace") or ap._ns(b))].add(subject["name"])
+                elif subject["kind"] == GROUP and subject["name"].startswith("system:serviceaccounts:"):
+                    out[subject["name"].split(":", 2)[2]].add("default")
+        for ns, names in named.items():
+            if ns not in objects:
+                out[ns] |= names
+        every = {ns: names | {"default"} for ns, names in out.items()}
+        return every, {ns: left for ns, names in named.items() if (left := names - every.get(ns, set()))}
 
-    def missing(self) -> None:
+    def missing(self, unreadable: list[str]) -> None:
         """What the files should hold and do not, and what could not be read. Asked last: following the rights reads
         more."""
         inv, say = self.inv, self.unsettled
@@ -709,10 +740,16 @@ class _Reading:
             self.notes.append("No running pod is in the files, so on how many nodes a workload runs is not known")
         for n in sorted(self.nodes - self.control - {self._node(s) for s in self.live}) if self.live else ():
             say.append((f"no-pods:{n}", f"no pod of node {n} is in the files, and every node runs some"))
+        shown = {
+            f"{ref.get('kind')}/{ap._ns(s.obj)}/{ref.get('name')}"
+            for s in self.live
+            for ref in ap._list(ap._get(s.obj, "metadata", "ownerReferences"))
+            if isinstance(ref, dict)
+        }
         unranked = [x for x in inv.not_read if "not ranked" in x and not self.live]
-        unranked += [f"{x}: a workload of a kind this does not read" for x in self.others if not self.live]
-        for line in dict.fromkeys([*inv.refused, *inv.rbac_unread, *unranked]):
-            say.append((f"unread:{line.split(':')[0].split(' (')[0]}", line))
+        unranked += [f"{x}: a workload of a kind this does not read" for x in self.others if x not in shown]
+        for line in dict.fromkeys([*unreadable, *inv.refused, *inv.rbac_unread, *unranked]):
+            say.append((f"unread:{line.split(': ')[0].split(' (')[0]}", line))
         for name in sorted(inv.unplaced):
             if name.split("/")[0] in {*ap.WORKLOAD_KINDS, "RoleBinding", "Role", "ServiceAccount"}:
                 say.append((f"no-namespace:{name}", f"{name} has no namespace, so whose it is is not known"))
@@ -727,7 +764,8 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
     read = _Reading(files)
     names = {(k, ap._ns(o), ap._name(o)) for _, _, k, _ in _TEMPLATES for o in read.inv.of(k)}
     book = ap._role_book(read.inv)
-    cluster = _Cluster(read.inv, book, read.accounts(), dict(read.running), read.pods, names, read.minor)
+    accounts, dangling = read.accounts()
+    cluster = _Cluster(read.inv, book, accounts, dict(read.running), read.pods, names, dangling, read.minors)
     for kind, _ns, name in list(cluster.by_subject):  # a node's own identity, and the group they are all in
         if (kind, name) == NODES:
             read.held[NODES].everywhere = True
@@ -740,10 +778,10 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
     for a in sorted(read.held):
         at, who = read.held[a], _label(a)
         no_token = at.asked and a[0] not in (GROUP, USER)
-        if no_token and read.minor is not None and read.minor >= 33:
+        if no_token and cluster.before(33) is False:
             continue  # its node may only ask for a token the pod is given
         chain, gaps = cluster.takes(a)
-        if chain and no_token and read.minor is None:
+        if chain and no_token and cluster.before(33) is None:
             asks[ASKED_FOR].add(who)
             continue
         if chain:
@@ -760,7 +798,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
             read.unsettled.append((f"{who}:{g.role_ref}", f"what {who} can become: {g.reason} ({g.binding})"))
     for q, whose in sorted(asks.items()):
         read.unsettled.append((q, f"{_some(sorted(whose))} {_QUESTIONS[q]}"))
-    read.missing()
+    read.missing([f"{ap._ref(b)}: a subject of it cannot be read, so whom it binds is not known" for b in cluster.any])
     findings.sort(key=lambda f: (f["gives"] != "the cluster", not f["everyNode"], -len(f["nodes"]), f["account"]))
     return _answer(findings, read.unsettled, read.notes, read.workers, set(accepted), visible)
 
@@ -813,9 +851,11 @@ def _answer(
     asked: set[str],
     visible: Any,
 ) -> dict[str, Any]:
-    known = {f["account"] for f in findings} | {k for k, _ in unsettled}
-    unknown = [("", f"nothing here is accepted as {a}: give it exactly as the report prints it") for a in asked - known]
-    take = asked & known
+    keys = {f["account"] for f in findings} | {k for k, _ in unsettled}
+    known = {visible(k): k for k in keys} | {k: k for k in keys}  # what is printed is cleaned
+    missing = asked - set(known)
+    unknown = [("", f"nothing here is accepted as {a}: give it exactly as the report prints it") for a in missing]
+    take = {known[a] for a in asked - missing}
     rows = [{**f, "accepted": f["account"] in take} for f in findings]
     rows.sort(key=lambda f: f["accepted"])
     counted = [f for f in rows if not f["accepted"]]

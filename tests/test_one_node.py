@@ -510,6 +510,74 @@ def test_the_fix_and_the_count_fit_the_workload() -> None:
     assert "that you did not accept" in onenode.text(r)
 
 
+def test_a_secret_of_another_namespace_settles_nothing() -> None:
+    elsewhere = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": "s", "namespace": "app"}}
+    assert questions(on([rule("", "secrets", "get", "list")], SYSTEM, elsewhere)) == ["token-secrets"]
+
+
+@pytest.mark.parametrize("subjects", [[{"kind": "Group", "name": "system:nodes"}, "garbage"], "x"])
+def test_a_binding_that_cannot_be_read_is_always_said(subjects: Any) -> None:
+    here = node("n1")
+    here["status"] = {"nodeInfo": {"kubeletVersion": "v1.33.1"}}
+    grant = {**bound("x", ALL)[1], "subjects": subjects}
+    r = ask(here, pod("w", "a", "n1", token=False), grant, bound("x", ALL)[0])
+    assert questions(r) == ["unread:ClusterRoleBinding/r-x-"]
+    assert gives(r) == ({"group system:nodes": "the cluster"} if isinstance(subjects, list) else {})
+
+
+def test_a_template_without_a_token_is_asked_about_too() -> None:
+    off = workload("Deployment", "w", "boss", "ops", pod={"automountServiceAccountToken": False})
+    assert questions(ask(*BOSS, off)) == ["tokens-a-node-can-ask-for"]
+    here = node("n1")
+    here["status"] = {"nodeInfo": {"kubeletVersion": "v1.31.0"}}
+    assert gives(ask(*BOSS, off, here)) == {"ops/boss": "the cluster"}
+
+
+def test_roles_with_a_colon_are_accepted_one_by_one() -> None:
+    roles = [{**bound("a", "x")[0], "metadata": {"name": f"system:{n}"}} for n in "pq"]
+    ties = [bound("a", [])[1] | {"metadata": {"name": n}} for n in "pq"]
+    for tie, held in zip(ties, roles, strict=True):
+        tie["roleRef"] = {**tie["roleRef"], "name": held["metadata"]["name"]}
+    r = on([], "", *roles, *ties)
+    assert {"app/a:ClusterRole/system:p", "app/a:ClusterRole/system:q"} <= set(questions(r))
+
+
+def test_versions_that_do_not_agree_settle_nothing() -> None:
+    virtual = node("n9")
+    virtual["status"] = {"nodeInfo": {"kubeletVersion": "v1.35.0-vk-azure-aci-1.6.2"}}
+    there = [*BOSS, pod("b", "boss", "n1", "ops"), virtual, pod("v", "default", "n9")]
+    r = on([rule("", "pods/exec", "get")], "ops", *there)
+    assert "exec-by-get" in questions(r) and "app/a" not in gives(r)
+
+
+def test_an_account_a_binding_waits_for() -> None:
+    makes = [rule("", "serviceaccounts", "create"), rule("", "pods", "create")]
+    waiting = [account("default", "ops"), *BOSS[1:]]
+    r = on(makes, "ops", *waiting)
+    assert gives(r) == {"app/a": "the cluster"} and "may create ServiceAccount ops/boss" in r["findings"][0]["how"]
+    assert on(makes[1:], "ops", *waiting)["findings"] == []
+
+
+def test_a_namespace_known_only_by_a_binding_has_a_default_account() -> None:
+    grant = bound("x", ALL)
+    grant[1]["subjects"] = [{"kind": "Group", "name": "system:serviceaccounts:far"}]
+    assert "app/a" in gives(on([rule("", "pods", "create")], "far", *grant))
+
+
+def test_a_workload_of_another_kind_is_said_unless_its_pods_are_there() -> None:
+    held = {"apiVersion": "v1", "kind": "ReplicationController", "metadata": {"name": "rc", "namespace": "ops"}}
+    held["spec"] = workload("Deployment", "w", "boss")["spec"]
+    assert questions(on([], "", *BOSS, held)) == ["unread:ReplicationController/ops/rc"]
+    theirs = pod("rc-1", "default", "n1", "ops", owner=("ReplicationController", "rc"))
+    assert on([], "", *BOSS, held, theirs)["verdict"] == "ok"
+
+
+def test_a_name_is_accepted_as_it_is_printed() -> None:
+    odd = [workload("Deployment", "w", "a\nb"), *bound("a\nb", ALL)]
+    printed = ask(*odd)["findings"][0]["account"]
+    assert "\n" not in printed and ask(*odd, accept=[printed])["verdict"] == "ok"
+
+
 def test_bindings_in_many_namespaces() -> None:
     objects = []
     for n in range(300):
