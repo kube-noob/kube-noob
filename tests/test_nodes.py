@@ -420,3 +420,15 @@ def test_hostile_names_stay_on_their_line(tmp_path: Path, capsys: Any) -> None:
     main(["posture", "nodes", "-f", str(tmp_path / "n.json")])
     said = capsys.readouterr().out
     assert "\x1b" not in said and not [x for x in said.splitlines() if x.startswith("CRITICAL forged")]
+
+
+def test_a_line_is_affected_from_its_first_pre_release() -> None:
+    assert "CVE-2026-53488" in ids(run(node(runtime="containerd://2.2.0-rc.1")))
+    assert "CVE-2024-25621" in ids(run(node(runtime="containerd://2.2.0-beta.0")))
+    assert "CVE-2024-25621" not in ids(run(node(runtime="containerd://2.2.0")))
+
+
+def test_a_setting_written_twice_is_not_judged() -> None:
+    text = json.dumps(configz()).replace('"mode"', '"mode": "AlwaysAllow", "mode"')
+    r = nodes.report([], [("n1", load_documents(text))], today=TODAY)
+    assert nodes.exit_code(r) == 5 and "written twice" in open_(r)
