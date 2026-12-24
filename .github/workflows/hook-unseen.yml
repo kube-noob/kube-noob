@@ -8,6 +8,7 @@ on:
       - "src/kube_noob/unseen.py"
       - "src/kube_noob/hook_proof.py"
       - "src/kube_noob/accounts.py"
+      - "src/kube_noob/onenode.py"
       - "scripts/unseen_kind_test.py"
       - "scripts/accounts_kind_test.py"
       - ".github/workflows/hook-unseen.yml"

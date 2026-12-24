@@ -1610,7 +1610,7 @@ def _subject_readable(subj: Any) -> bool:
     """A subject of a kind the API defines, with a string name and, if any, a string namespace."""
     return (
         isinstance(subj, dict)
-        and subj.get("kind") in {"ServiceAccount", "User", "Group"}
+        and subj.get("kind") in ("ServiceAccount", "User", "Group")
         and isinstance(subj.get("name"), str)
         and isinstance(subj.get("namespace"), (str, type(None)))
     )

@@ -85,13 +85,20 @@ def test_a_cluster_whose_accounts_all_exist_is_ok() -> None:
 def test_a_binding_for_an_account_that_is_gone() -> None:
     r = run(binding("tiller", "cluster-admin", sa("shop", "deployer")))
     (f,) = found(r)
-    assert (f["severity"], f["acceptAs"], accounts.exit_code(r)) == ("high", "waiting=shop/deployer", 1)
+    assert f["severity"] == "high" and f["acceptAs"].startswith("waiting=shop/deployer@") and accounts.exit_code(r) == 1
     assert "may do anything in the cluster" in f["detail"] and "edit and admin may" in f["detail"]
-    assert (
-        "ClusterRoleBinding" in f["fix"]
-        and run(binding("tiller", "cluster-admin", sa("shop", "deployer")), accept=["waiting=shop/deployer"])["verdict"]
-        == "ok"
-    )
+    assert "ClusterRoleBinding" in f["fix"]
+
+
+def test_what_is_accepted_is_these_bindings_with_these_roles() -> None:
+    small = binding("b", "reader", sa("shop", "gone"), ns="shop")
+    (f,) = found(run(small))
+    assert run(small, accept=[f["acceptAs"]])["verdict"] == "ok"
+    for more in (binding("c", "cluster-admin", sa("shop", "gone")), binding("d", "reader", sa("shop", "gone"))):
+        r = run(small, more, accept=[f["acceptAs"]])
+        assert len(found(r)) == 1 and "nothing here is accepted as" in open_(r)
+    other = binding("b", "cluster-admin", sa("shop", "gone"), ns="shop")
+    assert len(found(run(other, accept=[f["acceptAs"]]))) == 1
 
 
 def test_small_rights_are_a_small_finding() -> None:
@@ -108,7 +115,7 @@ def test_small_rights_are_a_small_finding() -> None:
 )
 def test_every_way_to_name_an_account(subject: Obj) -> None:
     (f,) = found(run(binding("b", "reader", subject, ns="shop")))
-    assert f["acceptAs"] == "waiting=shop/gone"
+    assert f["acceptAs"].startswith("waiting=shop/gone@")
 
 
 def test_a_namespace_that_does_not_exist() -> None:
@@ -122,19 +129,36 @@ def test_where_everybody_may_make_a_project_they_get_it() -> None:
     projects = [role("self-provisioner", READ), binding("sp", "self-provisioner", group("system:authenticated:oauth"))]
     (f,) = found(run(*projects, binding("b", "reader", sa("old", "bot"))))
     assert f["severity"] == "medium" and "everybody who signs in create it" in f["detail"]
-    (f,) = found(run(*projects, binding("b", "reader", sa("kube-old", "bot"))))
-    assert f["severity"] == "low", "nobody may name a project so"
+    for name in ("kube-old", "default-team"):
+        (f,) = found(run(*projects, binding("b", "reader", sa(name, "bot"))))
+        assert (f["severity"] == "low") is (name == "kube-old"), "nobody may ask for a project with that prefix"
 
 
-def test_a_system_namespace_is_tidying_up() -> None:
-    (f,) = found(run(binding("b", "cluster-admin", sa("kube-system", "tiller"))))
-    assert f["severity"] == "low" and "tidying up" in f["detail"]
+@pytest.mark.parametrize("ns", ["kube-system", "openshift-infra"])
+def test_a_system_namespace_is_a_note(ns: str) -> None:
+    """Whoever creates accounts there runs the cluster, and Kubernetes and OpenShift bind some that are not there."""
+    r = run(account(ns), binding("b", "cluster-admin", sa(ns, "tiller")))
+    assert r["verdict"] == "ok" and f"Rights wait for {ns}/tiller" in r["notes"][0]
 
 
-def test_what_kubernetes_binds_itself_is_a_note() -> None:
+def test_a_label_or_a_prefix_hides_nothing() -> None:
     label = {"labels": {"kubernetes.io/bootstrapping": "rbac-defaults"}}
-    r = run(binding("system:controller:route-controller", "reader", sa("kube-system", "route-controller"), **label))
-    assert r["verdict"] == "ok" and "Kubernetes makes itself" in r["notes"][0]
+    (f,) = found(run(binding("system:x", "cluster-admin", sa("shop", "gone"), **label)))
+    assert f["severity"] == "high"
+    (f,) = found(run(account("kube-prometheus"), binding("b", "cluster-admin", sa("kube-prometheus", "op"))))
+    assert f["severity"] == "high", "anybody may have a namespace whose name starts with kube-"
+
+
+def test_the_same_binding_twice_is_one() -> None:
+    one = binding("b", "reader", sa("shop", "gone"))
+    (f,) = found(run(one, {**one, "metadata": {**one["metadata"], "resourceVersion": "7"}}))
+    assert "1 binding(s)" in f["title"]
+
+
+@pytest.mark.parametrize("kind", [["ServiceAccount"], {}, None])
+def test_a_subject_of_an_odd_kind_does_not_stop_it(kind: Any) -> None:
+    r = run(binding("b", "reader", {"kind": kind, "name": "x"}, {"kind": "Group", "name": "system:serviceaccounts:"}))
+    assert not found(r) and "a subject of it cannot be read" in open_(r)
 
 
 def test_an_export_without_the_accounts_settles_nothing() -> None:
@@ -169,7 +193,9 @@ def pod(name: str, who: str = "web", started: float = 60, ns: str = "shop", **sp
     mount = {"name": "api", "mountPath": "/var/run/x"}
     held = {"nodeName": "n1", "serviceAccountName": who, "volumes": [token]}
     held["containers"] = [{"name": "c", "image": "i", "volumeMounts": [mount]}]
-    status = {"phase": "Running", "startTime": f"{NOON + dt.timedelta(minutes=started):%Y-%m-%dT%H:%M:%SZ}"}
+    began = f"{NOON + dt.timedelta(minutes=started):%Y-%m-%dT%H:%M:%SZ}"
+    ran = [{"name": "c", "state": {"running": {"startedAt": began}}}]
+    status = {"phase": "Running", "startTime": began, "containerStatuses": ran}
     owner = [{"kind": "ReplicaSet", "name": name.rpartition("-")[0], "controller": True}] if "-" in name else []
     return obj("Pod", name, ns, spec={**held, **spec}, status=status, meta={"ownerReferences": owner})
 
@@ -191,8 +217,9 @@ def event(
     )  # fmt: skip
 
 
-#: Two days of a log in which another account reads
-DAYS = [event(0, "system:serviceaccount:kube-system:x"), event(48, "system:serviceaccount:kube-system:x")]
+OTHER = "system:serviceaccount:kube-system:x"
+#: Two days of a log in which another account reads, without an hour missing
+DAYS = [event(h, OTHER) for h in range(50)]
 
 
 def test_a_token_nobody_used() -> None:
@@ -215,6 +242,13 @@ def test_a_request_of_the_pod_is_a_use(code: int) -> None:
     assert r["verdict"] == "ok", open_(r)
 
 
+def test_a_request_without_a_time_is_a_use_too() -> None:
+    late = json.loads(event(5, of="web-1"))
+    late |= {"requestReceivedTimestamp": "2026-12-20T17:00:00", "stageTimestamp": "2026-12-20T17:00:00"}
+    r = run(pod("web-1"), log=[*DAYS, json.dumps(late)], every_api_server=True)
+    assert not found(r) and "do not say when it was" in open_(r)
+
+
 def test_two_workloads_with_one_account_are_told_apart() -> None:
     held = [pod("web-1"), pod("job-1")]
     r = run(*held, log=[*DAYS, event(5, of="web-1")], every_api_server=True)
@@ -228,26 +262,57 @@ def test_one_api_server_of_several_settles_nothing() -> None:
     assert not found(r) and "--every-api-server" in open_(r) and "ReplicaSet/shop/web" in open_(r)
 
 
-@pytest.mark.parametrize("started", [-600, 48 * 60 - 5])
-def test_a_start_the_log_did_not_see_settles_nothing(started: float) -> None:
+@pytest.mark.parametrize("started", [-600, 26 * 60, 48 * 60 - 5])
+def test_a_start_without_a_day_of_log_after_it_settles_nothing(started: float) -> None:
     r = run(pod("web-1", started=started), log=DAYS, every_api_server=True)
     assert not found(r) and "asks once, at its start" in open_(r)
     r = run(pod("web-1", started=started), pod("web-2"), log=DAYS, every_api_server=True)
     assert len(found(r)) == 1, "one start that was seen is enough"
 
 
+def test_a_pod_that_never_ran_did_not_choose_not_to_ask() -> None:
+    waits = pod("web-1")
+    waits["status"] |= {"phase": "Pending", "containerStatuses": [{"name": "c", "state": {"waiting": {}}}]}
+    assert not found(run(waits, log=DAYS, every_api_server=True))
+    half = pod("web-1", containers=[*pod("x")["spec"]["containers"], {"name": "d", "image": "i"}])
+    assert not found(run(half, log=DAYS, every_api_server=True)), "one of two containers waits"
+
+
+def test_hours_that_are_missing_are_not_observed() -> None:
+    hole = [event(h, OTHER) for h in (*range(7), *range(42, 49))]
+    r = run(pod("web-1", started=20 * 60), log=hole, every_api_server=True)
+    assert not found(r) and "covers 6.0 hours without one missing" in open_(r)
+    late = [event(h, OTHER) for h in (0, *range(20, 60))]
+    r = run(pod("web-1", started=60), pod("job-1", started=21 * 60), log=late, every_api_server=True)
+    assert [f["objects"] for f in found(r)] == [["ReplicaSet/shop/job"]] and "in 1 day" in found(r)[0]["title"]
+    far = [*(event(h, OTHER) for h in range(3)), event(5000, OTHER)]
+    assert "covers 2.0 hours" in open_(run(pod("web-1"), log=far, every_api_server=True)), "one wrong clock is no span"
+
+
 @pytest.mark.parametrize(
     ("log", "why"),
     [
         ([], "holds no event"),
-        ([event(0, "alice"), event(48, "alice")], "holds no read by an account"),
-        ([event(0, verb="create"), event(48, verb="create")], "holds no read by an account"),
-        ([DAYS[0], event(5, "alice")], "covers 5.0 hours"),
+        ([event(h, "alice") for h in range(50)], "holds no read by an account"),
+        ([event(h, verb="create") for h in range(50)], "holds no read by an account"),
+        ([event(h, OTHER) for h in range(6)], "covers 5.0 hours"),
+        ([json.dumps({"nextToken": "x", "events": [{"message": e} for e in DAYS]})], "one page of a longer answer"),
+        (
+            [json.dumps({"category": "kube-audit-admin", "properties": {"log": e}}) for e in DAYS],
+            "leaves out every get and list",
+        ),
     ],
 )
 def test_a_log_that_cannot_say_it(log: list[str], why: str) -> None:
     r = run(pod("job-1"), log=log, every_api_server=True)
     assert not found(r) and why in open_(r) and accounts.exit_code(r) == 5
+    assert "acceptAs" not in r["notDetermined"][0], "it is answered by another log, and not by a yes"
+
+
+def test_what_is_accepted_about_the_api_servers_is_these_workloads() -> None:
+    said = run(pod("web-1"), log=DAYS)["notDetermined"][0]["acceptAs"]
+    assert run(pod("web-1"), log=DAYS, accept=[said])["verdict"] == "ok"
+    assert run(pod("web-1"), pod("job-1"), log=DAYS, accept=[said])["verdict"] == "not-determined"
 
 
 def test_an_export_without_pods_is_not_ok() -> None:
@@ -256,13 +321,22 @@ def test_an_export_without_pods_is_not_ok() -> None:
 
 def test_a_token_that_gives_nothing_is_a_note() -> None:
     r = run(pod("web-1", "default"), log=DAYS, every_api_server=True)
-    assert r["verdict"] == "ok" and "gives nothing" in r["notes"][0]
+    assert r["verdict"] == "ok" and "no binding names" in r["notes"][0]
+    everybody = [
+        binding("system:service-account-issuer-discovery", "reader", group("system:serviceaccounts")),
+        binding("system:image-pullers", "reader", group("system:serviceaccounts:shop"), ns="shop"),
+        binding("system:discovery", "reader", group("system:authenticated")),
+    ]
+    assert run(*everybody, pod("web-1", "default"), log=DAYS, every_api_server=True)["verdict"] == "ok"
+    whole = binding("oops", "cluster-admin", group("system:serviceaccounts"))
+    (f,) = found(run(whole, pod("web-1", "default"), log=DAYS, every_api_server=True))
+    assert f["severity"] == "high"
 
 
 def test_a_token_for_somebody_else_is_not_counted() -> None:
     vault = {"projected": {"sources": [{"serviceAccountToken": {"path": "token", "audience": "vault"}}]}, "name": "api"}
     r = run(pod("web-1", volumes=[vault]), log=DAYS, every_api_server=True)
-    assert not found(r) and "no running pod with a token" in open_(r)
+    assert not found(r) and "no running pod with a token for the API server" in open_(r)
 
 
 def test_who_asked_whose_a_token_is_is_told() -> None:
@@ -270,7 +344,7 @@ def test_who_asked_whose_a_token_is_is_told() -> None:
     r = run(pod("web-1"), log=log, every_api_server=True)
     assert "system:serviceaccount:vault:vault asked the API server" in r["notes"][0]
     log = [*DAYS, event(3, "system:node:n1", verb="create", resource="tokenreviews")]
-    assert run(pod("web-1"), log=log, every_api_server=True)["notes"] == []
+    assert "a kubelet asked" in run(pod("web-1"), log=log, every_api_server=True)["notes"][0]
 
 
 def test_lines_that_are_no_event_are_said() -> None:
@@ -292,5 +366,5 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     capsys.readouterr()
     assert main([*args, "--audit-log", str(tmp_path / "audit.log"), "--every-api-server"]) == 1
     said = capsys.readouterr().out
-    assert "MEDIUM ReplicaSet/shop/web holds a token" in said and "2 request(s) in the audit log" in said
+    assert "MEDIUM ReplicaSet/shop/web holds a token" in said and "50 request(s) in the audit log" in said
     assert main([*args, "--every-api-server"]) == 2

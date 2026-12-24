@@ -1931,15 +1931,18 @@ kube-noob posture accounts -f export.yaml --audit-log audit-1.log --audit-log au
 
 - Each API server writes its own log. Without `--every-api-server`, which says that you gave all of them, no token is
   called unused.
-- The log has to cover a day, hold reads of some account, and the start of at least one pod of the workload: many
-  programs ask once, when they start.
+- The log has to hold reads of some account, and the start of a pod of the workload with a day after it in which no hour
+  is missing: many programs ask once, when they start. It cannot see what the audit policy leaves out, so a pod that
+  only writes Events can look unused.
 - A request names the pod whose token it came with, so two workloads with one account are told apart. One that names no
   pod, or a pod that is gone, counts for every workload of the account.
 - A pod can show its token to something else, such as Vault. The log then has a TokenReview by whoever asked, and the
   report names them. Check that before you set `automountServiceAccountToken: false`.
 
-It exits 0 when it finds nothing, 1 for a finding and 5 when the files do not settle it, such as an export without a
-namespace's accounts. A binding that waits on purpose, for an operator still to be installed, is kept with `--accept`.
+It exits 0 when it finds nothing, 1 for a finding, 4 when the files hold more than 20,000 objects and 5 when they do not
+settle it, such as an export without a namespace's accounts. A binding that waits on purpose, for an operator still to
+be installed, is kept with `--accept`, until a binding or a role of that account changes. Rights that wait in
+`kube-system` or an `openshift-` namespace are a note: whoever can create accounts there runs the cluster already.
 CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 

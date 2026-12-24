@@ -64,7 +64,7 @@ def main() -> int:
     home = Path(tempfile.mkdtemp(prefix="accounts-kind-"))
     os.environ["KUBECONFIG"] = str(home / "admin")
     # This cluster lives for minutes. What a day and an hour are for is held by the unit tests.
-    accounts._LEAST, accounts._STARTING = timedelta(0), timedelta(0)
+    accounts._LEAST = timedelta(0)
     problems = []
 
     def expect(what: str, ok: bool, detail: object = "") -> None:
@@ -86,7 +86,7 @@ def main() -> int:
             "create clusterrolebinding left-behind --clusterrole=cluster-admin --serviceaccount=shop:gone",
         ):
             run(KUBECTL, *line.split())
-        shell = {"image": ASKS, "command": ["/bin/sh", "-c", f"{CALL}; sleep 3600"]}
+        shell = {"image": ASKS, "command": ["/bin/sh", "-c", f"until {CALL}; do sleep 1; done; sleep 3600"]}
         items = [
             deployment("asks", "asker", shell),
             deployment("shares", "asker", {"image": IMAGE}),
@@ -105,9 +105,9 @@ def main() -> int:
 
         r = ask(home)
         found = {f["acceptAs"]: f for f in r["findings"]}
-        gone = found.get("waiting=shop/gone", {})
+        gone = next((f for k, f in found.items() if k.startswith("waiting=shop/gone@")), {})
         expect("rights wait for shop/gone", gone.get("severity") == "high", sorted(found))
-        unused = {k for k in found if k.startswith("unused=") and "/shop/" in k}
+        unused = {k.rpartition("@")[0] for k in found if k.startswith("unused=") and "/shop/" in k}
         want = {"unused=Deployment/shop/shares@shop/asker", "unused=Deployment/shop/quiet@shop/quiet"}
         expect("the two that did not ask are named, and the one that did is not", unused == want, sorted(unused))
         one = ask(home, whole=False)
