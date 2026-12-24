@@ -148,6 +148,18 @@ TAKES_BACK = {
     "back-label": "The same after a label was added: it stays",
     "back-nothing": "Apply a file again when nobody changed anything",
 }
+RIGHTS = {
+    "rights-binding": "Delete a binding: the account of a running pod loses exactly these rights",
+    "rights-still-held": "The same where another binding gives all of it: nothing is lost",
+    "rights-role": "Delete a Role: everybody bound to it loses its rights",
+    "rights-edit": "Apply a Role with other rules: some rights go and some come",
+    "rights-group": "Delete a binding to a group of ServiceAccounts",
+    "rights-one-place-left": "Delete a ClusterRoleBinding: a binding in one namespace still gives some of it",
+    "rights-aggregated": "Delete a ClusterRole that another collects by its label",
+    "rights-role-ref": "Apply a binding with another role: the API server refuses it",
+    "rights-power": "Bind an account to cluster-admin",
+    "rights-account": "Delete a ServiceAccount: the token of its running pod ends",
+}
 REHEARSE = {
     "rehearse-passes": "Three copies with a budget: every node drains and the Service answers throughout",
     "rehearse-apart": "Three copies that must be apart, on three nodes: one waits while each node is away",
@@ -177,8 +189,8 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **REHEARSE, **WEBHOOK,
-         **RETIRED}  # fmt: skip
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **RIGHTS, **REHEARSE,
+         **WEBHOOK, **RETIRED}  # fmt: skip
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
@@ -187,6 +199,7 @@ KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("ordered", "`kube-noob plan`: a StatefulSet with a crashing pod", ORDERED),
          ("pss", "`kube-noob plan`: what Pod Security refuses", POD_SECURITY),
          ("back", "`kube-noob plan`: what `kubectl apply` takes back", TAKES_BACK),
+         ("rights", "`kube-noob plan`: who loses and gains access by a change to RBAC", RIGHTS),
          ("rehearse", "`kube-noob rehearse`: what an upgrade of every node does", REHEARSE),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 

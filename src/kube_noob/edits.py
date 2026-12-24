@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from kube_noob import change, impact, podsecurity
+from kube_noob import change, impact, podsecurity, rights
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.impact import _count, _name, _ns, _strings, _sub
 
@@ -30,6 +30,7 @@ _VERSIONS = {
     "HorizontalPodAutoscaler": ("autoscaling/v1", "autoscaling/v2"), "Ingress": ("networking.k8s.io/v1",),
     "Job": ("batch/v1",), "CronJob": ("batch/v1",), "PersistentVolumeClaim": ("v1",), "ConfigMap": ("v1",),
     "NetworkPolicy": ("networking.k8s.io/v1",),
+    **dict.fromkeys(("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"), ("rbac.authorization.k8s.io/v1",)),
 }  # fmt: skip
 _MOUNTED = "pods that mount it see the new content, and what they do with it is not judged"
 #: Kinds that stop no pod, take no endpoint and delete no volume by being applied.
@@ -43,7 +44,7 @@ _HARMLESS = {"sessionAffinity", "sessionAffinityConfig", "clusterIP", "clusterIP
              "publishNotReadyAddresses", "allocateLoadBalancerNodePorts", "healthCheckNodePort"}  # fmt: skip
 #: What of a Job can still change.
 _JOB = {"parallelism", "suspend", "activeDeadlineSeconds", "backoffLimit", "ttlSecondsAfterFinished"}
-_CLUSTER_WIDE = {"Namespace"}
+_CLUSTER_WIDE = impact._CLUSTER_WIDE
 #: What decides together with a NetworkPolicy who may connect to whom.
 _DECIDES = {*_ROLLED, "ReplicaSet", "Service", "CronJob", "Job"}
 #: What may be changed in the spec of a StatefulSet; the API server refuses the rest.
@@ -84,6 +85,7 @@ def apply(m: _Model, documents: list[Obj]) -> None:
     there = m.items("namespaces")
     made = {n for k, _, n in seen if k == "Namespace"} - {_name(n) for n in there} if there is not None else set()
     judged: list[tuple[str, str, Obj | None, Obj]] = []
+    access: list[rights.Edit] = []
     for who, kind, version, ns, wanted in pairs:
         if (version, kind) in _QUIET:
             if why := _QUIET[(version, kind)]:
@@ -101,24 +103,46 @@ def apply(m: _Model, documents: list[Obj]) -> None:
         else:
             plural = _plural(kind)
             if ns not in made:  # nothing is in a namespace that these files make
-                m.need(plural, ns, f"whether {who} is there already is not known")
-            found = [] if ns in made else m.items(plural, ns)
+                m.need(plural, ns or None, f"whether {who} is there already is not known")
+            found = [] if ns in made else m.items(plural, ns or None)
             if found is None:
                 continue
             live = next((x for x in found if _name(x) == _name(wanted)), None)
-            o = {**wanted, "metadata": {**wanted["metadata"], "namespace": ns}}
+            o = {**wanted, "metadata": {**wanted["metadata"], **({"namespace": ns} if ns else {})}}
             if live is None and any(who in x for x in m.out.missing):
                 continue  # it is there and could not be read
-            live = _typed(kind, live)
+            live = _collected(live, o) if kind == "ClusterRole" else _typed(kind, live)
             after = o if live is None else _merged(who, functools.partial(change.applied, live, o))
             if live is not None:
                 _takes_back(m, who, kind, live, o)
-            judged.append((who, kind, live, after))
+            if kind in rights.KINDS:
+                _access(m, access, who, kind, live, after)
+            else:
+                judged.append((who, kind, live, after))
+    rights.judge(m, access)
     _judge(m, judged, by_list=False)
     _next_pods(m)
     m.out.notes.append(
         "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
     )
+
+
+def _collected(live: Obj | None, wanted: Obj) -> Obj | None:
+    """A ClusterRole that collects the rules of others, without those a controller wrote into it."""
+    if live is None or not (live.get("aggregationRule") and wanted.get("aggregationRule")):
+        return live
+    return {**live, "rules": wanted.get("rules")}
+
+
+def _access(m: _Model, into: list[rights.Edit], who: str, kind: str, live: Obj | None, after: Obj) -> None:
+    if why := rights.refused(who, live, after):
+        m.out.blocks.append(why)
+    elif live is not None and all(
+        live.get(k) == after.get(k) for k in ("rules", "subjects", "roleRef", "aggregationRule")
+    ) and _labels_of(live) == _labels_of(after):  # fmt: skip
+        m.out.notes.append(f"{who} already is as this leaves it")
+    else:
+        into.append((kind, live, after))
 
 
 def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
@@ -420,13 +444,19 @@ def patch(m: _Model) -> None:
         raise impact._NotRead(f"a patch of type {how[:20]} is not modelled")
     body = m.mask(_body(m.args.flags.get("--patch")))
     judged = []
+    access: list[rights.Edit] = []
     for plural, kind, name in impact._targets(m.args):
         if kind not in _VERSIONS or not name:
             raise impact._NotRead(f"patching a {kind} is not modelled, or it is not named in full")
         for found in m.find(plural, kind, name):
             live = _typed(kind, found) or found
-            who = f"{kind} {_ns(live)}/{name}"
-            judged.append((who, kind, live, _merged(who, functools.partial(change.patched, live, body, how))))
+            who = f"{kind} {name}" if kind in _CLUSTER_WIDE else f"{kind} {_ns(live)}/{name}"
+            after = _merged(who, functools.partial(change.patched, live, body, how))
+            if kind in rights.KINDS:
+                _access(m, access, who, kind, live, after)
+            else:
+                judged.append((who, kind, live, after))
+    rights.judge(m, access)
     _judge(m, judged, by_list=how == "merge")
     _next_pods(m)
 

@@ -2414,7 +2414,7 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
-no other node takes, the new pods a quota or Pod Security refuses, and the connections a NetworkPolicy cuts. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+no other node takes, the new pods a quota or Pod Security refuses, the connections a NetworkPolicy cuts, and the accounts that lose a right they use. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
 It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`,
 `create quota` and `label namespace`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
@@ -2525,6 +2525,30 @@ Secret does to the pods that mount it, and most of what the API server's validat
 --dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
 a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
 that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
+
+#### Who loses access when this role or binding goes?
+
+`kubectl delete rolebinding` and an edited Role report success. What breaks shows later, as a 403 in the log of some
+controller. `plan` reads roles, bindings and ServiceAccounts in `delete`, `apply` and `patch`:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl delete clusterrolebinding metrics-reader'
+```
+
+```text
+kube-noob plan: deny
+takes away access that something running has:
+  - ServiceAccount monitoring/agent may no longer list pods, nodes, and 6 pods run as it (monitoring/agent-2x9kq, ...)
+```
+
+A right counts as lost only when nothing else gives it: every other binding of the account and of its groups is taken
+into account, and so are the ClusterRoles that collect the rules of others by label, such as `admin` and `view`. With
+`--format json` each right is listed under `access`. Where a ServiceAccount is deleted, the tokens of the pods that run
+as it end at once and no pod can be made again.
+
+It is a deny when running pods hold a token of the account, and not determined for people and for accounts no pod runs
+as, since who signs in from outside is not seen. The other way round, a change that gives somebody a right over the whole
+cluster that leads to more is a deny as well: reading every Secret, making pods, a token for any account.
 
 #### Which connections does this NetworkPolicy cut?
 

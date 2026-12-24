@@ -52,6 +52,16 @@ _KINDS: dict[str, tuple[str, str, str]] = {
         ("namespace namespaces ns", "namespaces", "Namespace", ""),
         ("resourcequota resourcequotas quota", "resourcequotas", "ResourceQuota", ""),
         ("networkpolicy networkpolicies netpol", "networkpolicies", "NetworkPolicy", "networking.k8s.io"),
+        ("serviceaccount serviceaccounts sa", "serviceaccounts", "ServiceAccount", ""),
+        ("role roles", "roles", "Role", "rbac.authorization.k8s.io"),
+        ("rolebinding rolebindings", "rolebindings", "RoleBinding", "rbac.authorization.k8s.io"),
+        ("clusterrole clusterroles", "clusterroles", "ClusterRole", "rbac.authorization.k8s.io"),
+        (
+            "clusterrolebinding clusterrolebindings",
+            "clusterrolebindings",
+            "ClusterRoleBinding",
+            "rbac.authorization.k8s.io",
+        ),
     )
     for spelling in spellings.split()
 }
@@ -66,6 +76,8 @@ _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
     "mutatingwebhookconfigurations": "MutatingWebhookConfiguration",
 }  # fmt: skip
+#: Kinds of these that are in no namespace.
+_CLUSTER_WIDE = {"Namespace", "ClusterRole", "ClusterRoleBinding"}
 _WORKLOADS = ("deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs")
 #: What a namespace holds that this reads. Everything else in it is deleted too, and is named as not read.
 _IN_NAMESPACE = (*_WORKLOADS, "pods", "services", "ingresses", "persistentvolumeclaims")
@@ -587,6 +599,8 @@ class Impact:
     fights: list[str] = field(default_factory=list)  # what something else in the cluster sets back
     undoes: list[str] = field(default_factory=list)  # what somebody changed since the last apply, and it takes back
     later: list[str] = field(default_factory=list)  # what runs now and could not be made again
+    loses: list[str] = field(default_factory=list)  # accounts that pods run as, and what they may no longer do
+    grants: list[str] = field(default_factory=list)  # accounts that gain a right that leads to more
     opens: list[str] = field(default_factory=list)  # pods no NetworkPolicy holds any more, and what gets in
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
     notes: list[str] = field(default_factory=list)
@@ -642,6 +656,8 @@ class _Model:
         self.levels: dict[str, podsecurity.Policy] = {}  # namespaces that get another Pod Security level (G631)
         self.before_that: dict[str, podsecurity.Policy] = {}  # and the one each of them has now
         self.edited: dict[tuple[str, str, str], tuple[Obj | None, Obj]] = {}  # workloads: as they are, as they will be
+        self.unbound: list[Obj] = []  # accounts and the rights they lose (kube_noob.rights, G635)
+        self.bound: list[Obj] = []  # and those they gain
         self.closed: list[Obj] = []
         self.wanted: dict[Key, int] = {}  # StatefulSets that get another number of replicas (kube_noob.ordered, G630)
         self.waiting: set[Key] = set()  # and those whose controller waits for a pod instead
@@ -740,12 +756,12 @@ class _Model:
 
     def _find(self, plural: str, kind: str, name: str) -> list[Obj]:
         """The objects a target names, or [] with the reason recorded."""
-        ns = None if kind == "Namespace" else self.ns
+        ns = None if kind in _CLUSTER_WIDE else self.ns
         found = self.need(plural, ns, f"whether {kind.lower()} {name or 'objects'} exists is not known")
         if name:
             found = [o for o in found if _name(o) == name]
             if not found and self.items(plural, ns) is not None:
-                where = "" if kind == "Namespace" else f" in namespace {self.ns}"
+                where = "" if kind in _CLUSTER_WIDE else f" in namespace {self.ns}"
                 self.miss(
                     f"no {kind} named {name}{where} was found, so the command would fail or meets another cluster"
                 )
@@ -831,17 +847,20 @@ class _Model:
                     self._namespace(o)
                 else:
                     self._delete_one(kind, o)
-        from kube_noob import paths
+        from kube_noob import paths, rights
 
+        rights.judge(self, [(k, o, None) for k, o in self.gone if k in rights.KINDS])
+        rights.gone(self, [o for k, o in self.gone if k == "ServiceAccount"])
         paths.judge(
             self, [(f"NetworkPolicy {_ns(o)}/{_name(o)}", o, None) for k, o in self.gone if k == "NetworkPolicy"]
         )
 
     def _delete_one(self, kind: str, o: Obj) -> None:
-        who = f"{kind} {_ns(o)}/{_name(o)}"
+        who = f"{kind} {_name(o)}" if kind in _CLUSTER_WIDE else f"{kind} {_ns(o)}/{_name(o)}"
         self.managed(o, who)
         self.effects.append(("absent", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
-        self.touched.add(_ns(o))
+        if kind not in _CLUSTER_WIDE:
+            self.touched.add(_ns(o))
         above = _controller(o)
         if kind == "Pod":
             if not _active(o):
@@ -2230,7 +2249,7 @@ def study(
         world, context, default = open_world(cmd.context)
         source, unread = world.source, world.unread
         kinds = {kind for _, kind, _ in _safe_targets(cmd.args)}
-        cluster_wide = cmd.args.verb == "drain" or kinds == {"Namespace"}
+        cluster_wide = cmd.args.verb == "drain" or bool(kinds and kinds <= _CLUSTER_WIDE)
         namespace = cmd.namespace or default
         if namespace is None and not cluster_wide:
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
@@ -2253,6 +2272,8 @@ def study(
         or out.blocks
         or out.refuses
         or out.later
+        or out.loses
+        or out.grants
         or out.opens
         or out.fights
         or out.undoes
@@ -2282,6 +2303,8 @@ def study(
                 "blocks",
                 "refuses",
                 "later",
+                "loses",
+                "grants",
                 "opens",
                 "fights",
                 "undoes",
@@ -2294,11 +2317,22 @@ def study(
             if model is not None and (model.closed or model.opened)
             else {}
         ),
+        **({"access": _access(model)} if model is not None and (model.unbound or model.bound) else {}),
         "notDetermined": clean(out.missing),
         "notRead": [{"what": visible(k), "why": visible(v)} for k, v in sorted(unread.items())],
         "limits": LIMITS,
     }
     return result, model
+
+
+def _access(m: _Model) -> dict[str, Any]:
+    from kube_noob.sanitize import visible
+
+    def clean(row: Obj) -> Obj:
+        rights = [{k: visible(v) for k, v in r.items()} for r in row["rights"]]
+        return {"account": visible(row["account"]), "says": visible(row["says"]), "rights": rights}
+
+    return {"lost": [clean(r) for r in m.unbound], "gained": [clean(r) for r in m.bound]}
 
 
 LIMITS = [
@@ -2320,6 +2354,8 @@ _SECTIONS = (
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
     ("refuses", "new pods that are refused"),
     ("later", "cannot be made again once lost"),
+    ("loses", "takes away access that something running has"),
+    ("grants", "gives a right that leads to more"),
     ("opens", "takes away what holds"),
     ("fights", "does not last"),
     ("undoes", "takes back what somebody changed since the last apply"),
