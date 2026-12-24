@@ -180,7 +180,7 @@ def keep(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     cluster = cluster_id(model.w)
     if cluster is None:
         raise UndoError("kube-system could not be read among the namespaces, so this cluster cannot be told apart")
-    rows = []
+    rows: list[Obj] = []
     for kind, before, after in model.changes:
         o = before or after or {}
         meta = o.get("metadata") or {}
