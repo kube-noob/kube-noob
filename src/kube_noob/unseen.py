@@ -53,7 +53,7 @@ _KUBECTL = re.compile(r"kubectl[-_.]?v?[\d.]*\Z")
 #: The groups a component reports its events in. Another API may have a resource of that name.
 _EVENTS = frozenset({"", "events.k8s.io"})
 #: Commands that ask for nothing when the object is already as they want it.
-_MAY_ASK_NOTHING = frozenset({"kubectl apply", "kubectl set image"})
+_MAY_ASK_NOTHING = frozenset({"kubectl apply", "kubectl set"})
 #: How long a command whose end was never written down may have run.
 UNENDED = dt.timedelta(hours=2)
 #: How far from a command that names the object a write still says that the two clocks disagree.
@@ -258,7 +258,7 @@ def read(lines: Iterable[str]) -> Log:
                 continue
             users = frozenset({e.authenticated, e.user} - {""})
             # Before it is answered a request says neither the name of what it creates nor whom it is done as.
-            asked = (e.request, e.verb, e.group, e.resource, e.sub)
+            asked = (e.request, e.authenticated, e.verb, e.group, e.resource, e.sub, e.ns)
             if item.get("stage") == "RequestReceived":
                 asked_for[asked] = users
                 continue

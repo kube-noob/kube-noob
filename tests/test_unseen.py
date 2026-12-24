@@ -259,6 +259,21 @@ def test_the_stage_before_the_answer_says_less_and_is_the_same_request() -> None
         assert (r["verdict"], r["notDetermined"]) == ("all-seen", [])
 
 
+def test_the_answer_to_somebody_elses_request_is_not_an_answer() -> None:
+    asked = _event(900, "delete", "secrets", "a", id="X", stage="RequestReceived")
+    for other in ({"user": "other"}, {"ns": "elsewhere"}):
+        r = _compare(_ran(0, 2, WEB), SCALED, asked, _event(900, "delete", "secrets", "b", id="X", code=404, **other))
+        assert r["verdict"] == "not-determined"
+
+
+def test_an_image_that_is_already_set_asks_for_nothing(tmp_path: Path) -> None:
+    kind = hook_proof._runs("kubectl set image deploy/web c=nginx:1.29 -n shop", str(tmp_path))
+    assert kind and kind == "kubectl set"
+    later = _event(60, "get", "pods", "x")
+    r = _compare([*_ran(0, 2, WEB), *_ran(10, 12, WEB, kind=kind, id_="b")], SCALED, later)
+    assert r["verdict"] == "all-seen"
+
+
 def test_a_refused_request_never_stands_for_one_that_went_through() -> None:
     both = [_event(900, "delete", "secrets", "db", id="X", code=code) for code in (422, 200)]
     for events in (both, both[::-1]):
