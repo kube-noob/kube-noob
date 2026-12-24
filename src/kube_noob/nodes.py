@@ -231,7 +231,8 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
         # The newest line's own pre-releases can be older than the fixes in the lines before it.
         if newest and (read.key[:2] > newest or read.key == (*newest, 0, 0)):
             out.open(
-                f"{component} {_line(read)} is newer than the release lines the advisories were read for, or a pre-release of the newest",
+                f"{component} {read.shown} is newer than the release lines the advisories were read for, or a "
+                "pre-release of the newest",
                 n.name,
                 f"{component}={read.shown}",
             )
