@@ -143,7 +143,7 @@ def test_restore_goes_by_what_is_there_and_leaves_another_pod_cut_off() -> None:
     lost = _cut(_pod())
     del lost["metadata"]["annotations"]
     r = _ask(_world(lost))
-    assert r["scripts"]["restore"] == [] and any("which labels the pod had" in x for x in r["notDetermined"])
+    assert r["scripts"]["restore"] == [] and any("restore cannot be made" in x for x in r["notes"])
 
 
 def test_what_the_owner_does_is_said() -> None:
@@ -453,10 +453,13 @@ def test_a_directory_of_the_node_that_it_may_write(path: str, read_only: bool, v
     pv = _o(
         "PersistentVolume", "pv1", "", spec={"hostPath": {"path": path}, "claimRef": {"namespace": "shop", "name": "c"}}
     )
+    by_claim = _o("PersistentVolume", "pv1", "", spec={"hostPath": {"path": path}})
+    claim = _o("PersistentVolumeClaim", "c", spec={"volumeName": "pv1"})
     if not claimed and read_only:
         verdict = "way-open"  # to read the node's root is enough: the kubelet's credentials are there
     mount = [{"name": "v", "mountPath": "/v", "readOnly": read_only}]
     assert _ask(_world(_pod(box={"volumeMounts": mount}, volumes=[volume]), pv))["verdict"] == verdict
+    assert _ask(_world(_pod(box={"volumeMounts": mount}, volumes=[volume]), by_claim, claim))["verdict"] == verdict
 
 
 def test_the_scripts_are_for_the_cluster_that_was_read() -> None:
@@ -498,11 +501,14 @@ def test_an_annotation_somebody_wrote_does_not_stop_it(note: str) -> None:
     pod = _cut(_pod())
     pod["metadata"]["annotations"][respond.BEFORE] = note
     r = _ask(_world(pod))
-    assert r["scripts"]["restore"] == [] and any("which labels the pod had" in x for x in r["notDetermined"])
+    assert r["scripts"]["restore"] == [] and any("restore cannot be made" in x for x in r["notes"])
 
 
 def test_objects_of_an_odd_shape_and_names_with_a_new_line() -> None:
     odd = _pod(containers=5, initContainers=5, ephemeralContainers=5)
+    taken = _pod(box={"securityContext": {"privileged": True}})
+    for volumes in (5, [5], [{"projected": {"sources": 5}}]):
+        assert _ask(_world(taken, _pod("b", volumes=volumes)))["verdict"] == "way-open"
     beside = _pod("b", volumes=5, containers=5)
     beside["status"]["podIPs"] = 5
     node = _o("Node", "n1", "", status={"addresses": 5}, spec={})
@@ -512,3 +518,12 @@ def test_objects_of_an_odd_shape_and_names_with_a_new_line() -> None:
     r = respond.respond(_world(odd, beside, node), "shop", "web-1", log, when, respond.knocks(lines))
     said = respond.text(r).splitlines()
     assert sum(x.startswith("kube-noob respond:") for x in said) == 1
+
+
+def test_an_account_of_the_control_planes_namespace_is_not_told_apart_from_its_controllers() -> None:
+    pod = _pod()
+    pod["metadata"]["namespace"] = "kube-system"
+    log, when = runtime.read(_steady(1500)), runtime.parse_time("2026-12-24T10:05:00Z")
+    r = respond.respond(_world(pod, _o("ServiceAccount", "web", "kube-system")), "kube-system", "web-1", log, when)
+    assert r["after"]["verdict"] == "not-determined"
+    assert any("a token of kube-system/web that names no pod" in x for x in r["notDetermined"])

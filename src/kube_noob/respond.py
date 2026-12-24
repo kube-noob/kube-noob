@@ -295,7 +295,10 @@ class _Case:
             str(m.get("name")) for key in ("containers", "initContainers", "ephemeralContainers")
             for c in _dicts(self.spec.get(key)) for m in _dicts(c.get("volumeMounts")) if m.get("readOnly") is not True
         }  # fmt: skip
-        out, volumes = [], None
+        out: list[tuple[str, str]] = []
+        volumes: list[Obj] | None = None
+        claims = {_name(c): _sub(c, "spec", "volumeName") for c in self.w.items("persistentvolumeclaims") or []
+                  if _ns(c) == self.ns}  # fmt: skip
         for v in _dicts(self.spec.get("volumes")):
             if str(v.get("name")) not in written:
                 continue
@@ -307,7 +310,8 @@ class _Case:
                 for pv in volumes:
                     ref = _sub(pv, "spec", "claimRef") or {}
                     path = _sub(pv, "spec", "hostPath", "path")
-                    if (ref.get("namespace"), ref.get("name")) == (self.ns, claim) and isinstance(path, str):
+                    its = isinstance(ref, dict) and (ref.get("namespace"), ref.get("name")) == (self.ns, claim)
+                    if (its or claims.get(claim) == _name(pv)) and isinstance(path, str):
                         out.append((path, f"PersistentVolume {_name(pv)}"))
         return out
 
@@ -431,6 +435,7 @@ class _Case:
         self.minted_at = [e.when for e in minted.values()]
         self.theirs = {f"system:serviceaccount:{k.replace('/', ':')}" for k in minted}
         out["minted"] = [{"account": k, "at": e.at} for k, e in sorted(minted.items())]
+        self.out.unknown += self._unseen()
         since = min((e.when for e in minted.values() if e.when), default=None)
         for e in log.events:
             if not e.refused and (how := self._elsewhere(e, since)):
@@ -493,6 +498,13 @@ class _Case:
         self._way(
             f"it {done} {e.what}, which goes on without the pod: look at it, and delete it if nobody of yours did"
         )
+
+    def _unseen(self) -> list[str]:
+        """Requests that the reader of the log leaves out, since the cluster's controllers make them all day."""
+        users = sorted(u for u in {self.account.user, *self.theirs} if u.startswith(runtime._CONTROL_PLANE))
+        return [f"what a token of {u.removeprefix('system:serviceaccount:').replace(':', '/')} that names no pod did: "
+                "the controllers of the cluster ask with such tokens all the time, so they are not told apart"
+                for u in users]  # fmt: skip
 
     def _mine(self, e: runtime.Event) -> bool:
         """Made with the token of this pod: by its uid where the log has one, for a name is used again."""
@@ -641,6 +653,7 @@ def _after(case: _Case, log: runtime.Log | None, since: dt.datetime | None, foun
     if (log.last - since).total_seconds() < _LEAST:
         why.append(f"the audit log goes on until {_at(log.last)}, which is less than {_LEAST // 60} minutes after "
                    "that time")  # fmt: skip
+    why += case._unseen()
     if not any(sp.threshold for sp in log.spans):
         why.append("the audit log holds too few events to tell a silence from a gap")
     if why:
@@ -828,8 +841,8 @@ class _Writer:
             was = None
         labels = was.get("labels") if isinstance(was, dict) else None
         if not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values()):
-            case.out.unknown.append(f"which labels the pod had: its annotation {BEFORE} is not there or not as it was "
-                                    "written")  # fmt: skip
+            case.out.notes.append(f"restore cannot be made: which labels the pod had is in its annotation {BEFORE}, "
+                                  "and that is not there or not as it was written")  # fmt: skip
             return []
         ops: list[Obj] = [*self.same, {"op": "replace", "path": "/metadata/labels", "value": labels},
                {"op": "remove", "path": f"/metadata/annotations/{BEFORE.replace('/', '~1')}"}]  # fmt: skip
