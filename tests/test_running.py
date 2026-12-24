@@ -41,7 +41,9 @@ def test_a_digest_that_runs_as_asked_and_a_tag_with_its_pin() -> None:
     r = _ask(_pod("a", f"quay.io/shop/web:1@{A}", f"quay.io/shop/web@{A}"),
              _pod("b", "nginx", f"docker.io/library/nginx@{B}"))  # fmt: skip
     assert (r["verdict"], r["byDigest"], r["byTag"], running.exit_code(r)) == ("ok", 1, 1, 0)
-    assert r["pins"] == [{"asked": "docker.io/library/nginx:latest", "write": f"docker.io/library/nginx@{B}"}]
+    assert r["pins"] == [
+        {"asked": "docker.io/library/nginx:latest", "write": f"docker.io/library/nginx@{B}", "note": ""}
+    ]
 
 
 def test_a_tag_that_was_moved_between_two_pods() -> None:
@@ -55,8 +57,8 @@ def test_a_tag_that_was_moved_between_two_pods() -> None:
     assert (kept["verdict"], kept["findings"][0]["accepted"]) == ("ok", True)
     assert "not counted" in running.text(kept)
     # A third digest is another thing than the one that was looked into.
-    more = _ask(_node([f"{WEB}@{A}"], [f"{WEB}@{B}"], [f"{WEB}@{C}"]), *held, _pod("d", "web:1", f"{WEB}@{C}"),
-                accept=(found["acceptAs"],))  # fmt: skip
+    node = _node([f"{WEB}@{A}"], [f"{WEB}@{B}"], [f"{WEB}@{C}", f"{WEB}:1"])
+    more = _ask(node, *held, _pod("d", "web:1", f"{WEB}@{C}"), accept=(found["acceptAs"],))
     assert more["verdict"] == "at-risk" and "exactly as the report prints it" in str(more["notDetermined"])
 
 
@@ -64,7 +66,7 @@ def test_one_image_under_two_digests_is_one_image() -> None:
     """A node that also pulled it by the digest of a manifest reports whichever of the two comes first."""
     nodes = _node([f"{WEB}@{B}", f"{WEB}:1"]), _node([f"{WEB}@{A}", f"{WEB}@{B}", f"{WEB}:1"], name="n2")
     r = _ask(*nodes, _pod("a", "web:1", f"{WEB}@{B}"), _pod("b", "web:1", f"{WEB}@{A}", "n2"))
-    assert r["verdict"] == "ok" and r["pins"] == [{"asked": f"{WEB}:1", "write": f"{WEB}@{B}"}]
+    assert r["verdict"] == "ok" and r["pins"] == [{"asked": f"{WEB}:1", "write": f"{WEB}@{B}", "note": ""}]
 
 
 @pytest.mark.parametrize(
@@ -100,9 +102,32 @@ def test_an_image_the_kubelet_did_not_pull(runs: str, names: list[str]) -> None:
         assert (r["verdict"], r["findings"], r["pins"]) == ("not-determined", [], [])
 
 
+def test_a_list_that_is_older_than_the_pull_proves_nothing() -> None:
+    """The kubelet lists its images up to a minute late, and the status is there at once."""
+    late = _node(["ghcr.io/org/web@" + A, "ghcr.io/org/web:1"])
+    r = _ask(late, _pod("a", "mirror.example/web:1", f"ghcr.io/org/web@{A}"))
+    assert (r["verdict"], r["findings"]) == ("not-determined", [])
+    nodes = _node([f"{WEB}@{B}", f"{WEB}:1"]), _node([f"{WEB}@{A}"], name="n2")
+    r = _ask(*nodes, _pod("a", "web:1", f"{WEB}@{B}"), _pod("b", "web:1", f"{WEB}@{A}", "n2"))
+    assert (r["verdict"], r["findings"]) == ("not-determined", []) and "a minute after" in str(r["notDetermined"])
+    # What was accepted while it was open is not accepted as a finding.
+    key = r["notDetermined"][0]["acceptAs"]
+    held = [_pod(n, "web:1", f"{WEB}@{d}") for n, d in (("a", A), ("b", B))]
+    assert _ask(_node([f"{WEB}@{A}"], [f"{WEB}@{B}", f"{WEB}:1"]), *held, accept=(key,))["verdict"] == "at-risk"
+
+
+def test_a_pin_says_when_it_has_to_be_looked_at() -> None:
+    both = _ask(_node([f"{WEB}@{A}", f"{WEB}@{B}", f"{WEB}:1"]), _pod("a", "web:1", f"{WEB}@{A}"))
+    assert "one of 2 digests" in both["pins"][0]["note"] and "(one of 2 digests" in running.text(both)
+    made_up = _ask(_pod("a", "quay.io/shop/web:1", f"quay.io/shop/web@{A}", engine="cri-o"))
+    assert made_up["pins"][0]["note"] == "check that the registry has it"
+
+
 def test_a_short_name_on_cri_o_is_what_the_node_made_of_it() -> None:
     r = _ask(_pod("a", "ubi9", f"registry.access.redhat.com/ubi9@{A}", engine="cri-o"))
     assert r["pins"][0]["write"] == f"registry.access.redhat.com/ubi9@{A}"
+    r = _ask(_pod("a", "shop/web", f"quay.io/shop/web@{A}", engine="cri-o"))
+    assert r["verdict"] == "ok" and r["pins"][0]["write"] == f"quay.io/shop/web@{A}"
     assert "loaded by hand looks like one that was pulled" in str(r["limits"])
 
 

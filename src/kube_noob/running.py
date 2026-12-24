@@ -14,9 +14,10 @@ What the two objects are worth (kubelet v1.35, containerd v2.1 and CRI-O v1.34, 
   manifest in it, two pushes of the same content, two repositories. So the same digest is the same image, and another
   digest may still be.
 - ``status.images`` of the Node lists every name the store has for an image, digests first: at most five names for each
-  of the fifty largest images, unless somebody set another number. When the kubelet pulls a tag, containerd writes down
-  the digest the registry gave for it. So two nodes whose lists for the running image have no digest of that repository
-  in common were given two digests, and one with none was not given any by the kubelet.
+  of the fifty largest images, unless somebody set another number, and up to a minute late. When the kubelet pulls a
+  tag, containerd writes down the digest the registry gave for it. So two nodes whose lists for the running image have
+  no digest of that repository in common were given two digests, and one with none was not given any by the kubelet. A
+  list that does not have the tag at all may be older than the pull, and proves neither.
 - CRI-O makes such names up from every tag and every digest it has, also for an image that was loaded by hand. Nothing
   is concluded there from a digest that is missing or different.
 """
@@ -61,6 +62,8 @@ class Box:
     ran: str  # the digest or id in the status
     given: frozenset[str]  # the digests of the repository asked for that the image has on this node
     listed: bool  # the node lists the image with all its names
+    named: bool  # and the tag asked for is one of them
+    known: bool  # the node has the tag asked for on one of its images
     engine: str
 
     @property
@@ -78,6 +81,9 @@ class _Node:
             names = x.get("names") if isinstance(x, dict) else None
             told = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
             self.images.append(([parse_ref(n) for n in told], len(told) < _NAMES))
+
+    def knows(self, tag: str) -> bool:
+        return tag in {_tag(n) for names, _ in self.images for n in names if n.tag}
 
     def find(self, digest: str, tag: str) -> tuple[list[ImageRef], bool] | None:
         """The image with this digest. One that has none is found by the tag, when that is what it is called there."""
@@ -158,14 +164,16 @@ def _box(who: str, name: str, image: str, raw: str, container: str, node: _Node 
     ran, want, bare = parse_ref(said), parse_ref(image), bool(_ID.match(said))
     if not want.repository or not (bare or (ran.digest and ran.repository)):
         return None
-    if engine != "containerd" and not bare and "/" not in image.partition("@")[0]:
+    if engine != "containerd" and not bare and want.registry == "docker.io" and "docker.io" not in image:
         # Which registry a short name means is a setting of the node there, and the status says what came of it.
         want = replace(want, registry=ran.registry, repository=ran.repository)
     digest = said if bare else ran.digest
     names, whole = (node.find(digest, _tag(want)) if node else None) or ([], False)
     of = [n for n in ([] if bare else [ran]) + names if n.digest]
     given = {n.digest for n in of if (n.registry, n.repository) == (want.registry, want.repository)}
-    return Box(who, name, image.strip(), _tag(want), want.digest, digest, frozenset(given), whole, engine)
+    tag = _tag(want)
+    named, known = tag in {_tag(n) for n in names if n.tag}, node is not None and node.knows(tag)
+    return Box(who, name, image.strip(), tag, want.digest, digest, frozenset(given), whole, named, known, engine)
 
 
 def _judge_pinned(b: Box, out: _Report) -> bool:
@@ -187,44 +195,54 @@ def _judge_loaded(boxes: list[Box], out: _Report) -> None:
         if not b.given and not b.pinned:
             by[b.tag].append(b)
     for tag, held in sorted(by.items()):
-        proven = [b for b in held if b.listed and b.engine == "containerd"]
+        proven = [b for b in held if _not_pulled(b)]
         if proven:
             out.findings.append(_finding(
                 "not-pulled", "medium", f"{tag} was not pulled by the kubelet",
-                "The node has no digest of that repository for the image it runs under this name. The kubelet leaves "
+                "The image that has this name on the node has no digest of that repository. The kubelet leaves "
                 "one for every image it pulls, so this one was loaded, built, renamed or pulled there by something "
                 "else, and what your cluster checks at a pull did not see it.",
                 "Push it to your registry, name it by digest, and find out how it got there.", proven,
                 _key("not-pulled", tag, proven),
             ))  # fmt: skip
-        rest = [b for b in held if not (b.listed and b.engine == "containerd")]
-        key = _key("not-pulled", tag, held)
+        rest = [b for b in held if not _not_pulled(b)]
+        key = _key("open-not-pulled", tag, held)
         for b in rest:
             out.open(f"{tag} runs without a digest of its repository, and the files do not say why. {_why(b)}",
                      b.where, key)  # fmt: skip
 
 
+def _not_pulled(b: Box) -> bool:
+    """A list that is older than the pull has neither the tag nor the digest. Whoever loads an image leaves the tag."""
+    return b.engine == "containerd" and b.listed and b.named
+
+
 def _why(b: Box) -> str:
     if b.engine != "containerd":
         return "This is only settled for containerd"
-    return ("Give the Node objects too. A node lists its fifty largest images, with at most five names each, and one "
-            "that was removed there while a container still runs it is not in the list")  # fmt: skip
+    return ("Give the Node objects too, exported a minute after the pods started. A node lists its fifty largest images, "
+            "with at most five names each, and one that was removed there while a container still runs it is not in the "
+            "list")  # fmt: skip
 
 
-def _judge_tags(boxes: list[Box], out: _Report) -> dict[str, str]:
-    """Whether each tag stands for one digest. Returns the digest of those that do, where one is known."""
+def _judge_tags(boxes: list[Box], out: _Report) -> list[dict[str, str]]:
+    """Whether each tag stands for one digest. Returns what to write for those that do."""
     by: dict[str, list[Box]] = defaultdict(list)
     for b in boxes:
         if b.given and not b.pinned:
             by[b.tag].append(b)
-    pins = {}
+    pins = []
     for tag, held in sorted(by.items()):
         common = frozenset.intersection(*(b.given for b in held))
         if common:  # each node was given this one, or has the image under it
-            pins[tag] = min(common)
+            note = "" if not [b for b in held if b.engine != "containerd"] else "check that the registry has it"
+            if len(common) > 1:
+                note = f"one of {len(common)} digests it has there: take the one for all your processors"
+            pins.append({"asked": tag, "write": f"{tag.rpartition(':')[0]}@{min(common)}", "note": note})
             continue
         key = _key("tag", tag, held)
-        apart = _apart([b for b in held if b.listed and b.engine == "containerd"])
+        # Without the tag on any image the list is older than the pull, and its digests are not all there are.
+        apart = _apart([b for b in held if b.listed and b.known and b.engine == "containerd"])
         if apart:
             out.findings.append(_finding(
                 "tag-has-several-digests", "medium", f"{tag} stands for {len(apart)} digests",
@@ -237,6 +255,7 @@ def _judge_tags(boxes: list[Box], out: _Report) -> dict[str, str]:
         said = f"{tag} runs under {len({b.ran for b in held})} digests, and one image can have several. "
         other = [b for b in held if b.engine != "containerd"]
         why = said + ("This is only settled for nodes that run containerd" if other else _why(held[0]))
+        key = _key("open-tag", tag, held)
         for b in held:
             out.open(why, b.where, key)
     return pins
@@ -302,7 +321,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
         out.open("no running pod could be read from the files: export them with `kubectl get pods -A -o yaml`", "-")
     proven = [b for b in boxes if b.pinned and _judge_pinned(b, out)]
     _judge_loaded(boxes, out)
-    pins = [{"asked": t, "write": f"{t.rpartition(':')[0]}@{d}"} for t, d in _judge_tags(boxes, out).items()]
+    pins = _judge_tags(boxes, out)
 
     known = {f["acceptAs"] for f in out.findings} | {key for _, key in out.unsettled if key}
     asked = {str(a) for a in accepted}
@@ -349,6 +368,10 @@ def _some(names: list[str]) -> str:
     return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
+def _noted(note: str) -> str:
+    return f" ({note})" if note else ""
+
+
 def text(r: dict[str, Any]) -> str:
     lines = [
         f"kube-noob posture images: {r['verdict']}",
@@ -376,7 +399,7 @@ def text(r: dict[str, Any]) -> str:
                 lines.append(f"    looked into and fine? --accept {shlex.quote(x['acceptAs'])}")
     if r["pins"]:
         lines.append("to run the same image next time, write:")
-        lines += [f"  - {p['asked']} -> {p['write']}" for p in r["pins"][:_MOST]]
+        lines += [f"  - {p['asked']} -> {p['write']}{_noted(p['note'])}" for p in r["pins"][:_MOST]]
         if len(r["pins"]) > _MOST:
             lines.append(f"  - and {len(r['pins']) - _MOST} more (--format json lists all of them)")
     lines.append("limits:")
