@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 RECORD = ROOT / "docs" / "accuracy-record.json"
 PAGE = ROOT / "docs" / "accuracy.md"
 REPO = "kube-noob/kube-noob"
-_JOB = re.compile(r"e2e-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
+#: The predictions ran in e2e-kind before they had a job of their own.
+_JOB = re.compile(r"(?:e2e|predict)-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
 _LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
 
 #: Every prediction there is, by its case in the scripts, and what it asks in words.

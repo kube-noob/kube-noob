@@ -24,6 +24,7 @@ concurrency:
 #   lint 1.0, plugin 1.1, publishable 0.5, airgap 0.5, helm-and-dogfood 0.9            -> 10
 #   db-image 2.2, admission-kind 2.9, gate-ci 3.7, e2e-kind 4.7, policy-kind (vap) 6.2 -> 20
 #   test: see the job.
+#   predict-kind: 28 on 2026-12-24, as part of e2e-kind, which its limit of 30 ended four times      -> 50
 # Ten is nine times the slowest job without a cluster; twenty is three times the slowest job with one, because
 # those pull node images and install Tekton or Kyverno over a network nothing here controls.
 # tests/test_ci_timeouts.py fails on a job without one (G348).
@@ -989,6 +990,65 @@ jobs:
           "
           docker rm -f kn
 
+  predict-kind:
+    # What kube-noob says a change does, held to a real cluster of every version e2e-kind covers. A job of its own: the
+    # suites take longer than everything else that needs a cluster, and they need nothing of the test jobs.
+    name: predict-kind (OpenShift ${{ matrix.ocp }}, Kubernetes ${{ matrix.k8s }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    needs: [lint]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {ocp: "4.20", k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {ocp: "4.21", k8s: "1.34", kind: v0.33.0, kubectl: v1.34.11,
+             node: "kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d"}
+          - {ocp: "4.22", k8s: "1.35", kind: v0.33.0, kubectl: v1.35.8,
+             node: "kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0"}
+          - {ocp: "next", k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          version: ${{ matrix.kind }}
+          node_image: ${{ matrix.node }}
+          kubectl_version: ${{ matrix.kubectl }}
+      - run: pip install -e .
+      - name: kube-noob plan predicts, the command runs, and what is left is counted (G607)
+        run: python scripts/plan_kind_test.py --out plan-consequences.json
+      - name: A node is drained, and the pods no other node takes are the ones that were predicted (G622)
+        run: python scripts/drain_kind_test.py --image "$NODE_IMAGE" --out plan-drains.json
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
+      - name: A quota refuses pods, and how many run is what was predicted (G625)
+        run: python scripts/quota_kind_test.py --out plan-quotas.json
+      - name: Files are applied and objects patched, and what then runs is what was predicted (G626)
+        run: python scripts/edits_kind_test.py --out plan-edits.json
+      - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
+        run: python scripts/webhook_kind_test.py --out webhook-outage.json
+      - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
+        run: python scripts/nodes_kind_test.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: plan-consequences-k8s-${{ matrix.k8s }}
+          path: |
+            plan-consequences.json
+            plan-drains.json
+            plan-quotas.json
+            plan-edits.json
+            webhook-outage.json
+          if-no-files-found: ignore
+
   e2e-kind:
     # One leg per supported OpenShift minor (by its Kubernetes version) plus the newest Kubernetes kind ships.
     name: e2e-kind (OpenShift ${{ matrix.ocp }}, Kubernetes ${{ matrix.k8s }})
@@ -1042,31 +1102,6 @@ jobs:
           kube-noob fix -f tests/fixtures/legacy-bundle.yaml --platform kubernetes --version 1.35 -o /tmp/migrated.yaml
           kubectl apply --dry-run=server -f /tmp/migrated.yaml 2>&1 | tee /tmp/migrated.out \
             || { sed 's/^/::error title=migrated dry-run::/' /tmp/migrated.out; exit 1; }
-      - name: kube-noob plan predicts, the command runs, and what is left is counted (G607)
-        run: python scripts/plan_kind_test.py --out plan-consequences.json
-      - name: A node is drained, and the pods no other node takes are the ones that were predicted (G622)
-        run: python scripts/drain_kind_test.py --image "$NODE_IMAGE" --out plan-drains.json
-        env:
-          NODE_IMAGE: ${{ matrix.node }}
-      - name: A quota refuses pods, and how many run is what was predicted (G625)
-        run: python scripts/quota_kind_test.py --out plan-quotas.json
-      - name: Files are applied and objects patched, and what then runs is what was predicted (G626)
-        run: python scripts/edits_kind_test.py --out plan-edits.json
-      - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
-        run: python scripts/webhook_kind_test.py --out webhook-outage.json
-      - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
-        run: python scripts/nodes_kind_test.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: plan-consequences-k8s-${{ matrix.k8s }}
-          path: |
-            plan-consequences.json
-            plan-drains.json
-            plan-quotas.json
-            plan-edits.json
-            webhook-outage.json
-          if-no-files-found: ignore
       - name: Build image and load into kind
         run: |
           bash scripts/ci_pull_base.sh Containerfile
