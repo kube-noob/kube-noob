@@ -648,8 +648,8 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
         if got.off:
             find(
                 "off", "high", f"on {r} it turns the filter off",
-                "It takes neither a default action nor a call from the file, and a container that names it runs without "
-                "a filter.",
+                "It takes neither a default action nor a call from the file, and a container that names it runs "
+                "without a filter.",
                 "Give it a defaultAction of SCMP_ACT_ERRNO and the calls the program needs, or use RuntimeDefault.",
             )  # fmt: skip
         if got.refused:
