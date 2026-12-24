@@ -1714,7 +1714,7 @@ kube-noob posture guards -f export/
 Export the namespace of each tool you run, and its policies: `constraints` for Gatekeeper,
 `validatingadmissionpolicies,validatingadmissionpolicybindings`, `tracingpolicies,tracingpoliciesnamespaced`,
 `kubearmorpolicies`, `nvsecurityrules,nvclustersecurityrules`, and `securedclusters,securitypolicies` for Red Hat ACS. A
-kind your cluster does not have makes `kubectl get` fail, and one file holds up to 1,000 objects. The answer lists:
+kind your cluster does not have makes `kubectl get` fail. The answer lists:
 
 - **Policies:** which block and which only report, for Kyverno, Gatekeeper, ValidatingAdmissionPolicy, KubeArmor,
   NeuVector and Red Hat ACS. A tool whose every policy only reports is a finding, except Red Hat ACS, and so is a Tetragon policy written to
@@ -1732,6 +1732,36 @@ finding, and for a sensor it takes one node at a time, so a new node without a s
 
 Red Hat ACS keeps its built-in policies in Central, not in the cluster, so its answer is never complete here. CI holds
 what is said of Kyverno and ValidatingAdmissionPolicy to a real API server; the rest rests on each tool's documentation.
+
+### If somebody takes one node, what else do they get?
+
+Whoever escapes a container onto its node can read the token of every pod there. So one escape costs every account that
+has a pod on that node, and a DaemonSet has one on all of them. Export the pods and the permissions, without any Secret:
+
+```bash
+kubectl get nodes,pods,daemonsets,deployments,statefulsets,replicasets,jobs,cronjobs,serviceaccounts -A -o yaml > export/pods.yaml
+kubectl get roles,rolebindings,clusterroles,clusterrolebindings -A -o yaml > export/rbac.yaml
+kube-noob posture one-node -f export/
+```
+
+It names every account on a worker node that takes the whole cluster, or reads every Secret in it, with:
+
+- **How:** the right, and the binding and rule it comes from. A right in one namespace is followed: whoever may create
+  pods in `kube-system` can run one as an account there that may change any role.
+- **Where:** on every node, or on how many of them. That is also how many nodes give the cluster to whoever takes one.
+- **What to change:** for a DaemonSet, move the part that needs the right into a Deployment with its own account.
+
+A right that gives nothing by itself is not listed: `bind` without the right to write a binding, or `escalate` without
+the right to change a role. A control-plane node is not counted, because it is the cluster already. It exits 0 when no
+account does, 1 when one does, 4 when the files hold more than 20,000 objects, and 5 when they do not settle it, such as
+a binding whose role is not in them. `--accept` keeps an account you decided about.
+
+The export has no Secret in it, so an account that may read Secrets beside a powerful account is not determined until you
+have looked whether one of them is a token. The report prints the command that lists them.
+
+It does not follow what admission decides: whoever may create a pod can try to put a privileged one on another node.
+Neither does it follow rights over an operator's own objects, such as an Argo CD Application. CI makes about 40 accounts
+with one set of rights each, on Kubernetes 1.33 and 1.37, and tries the attacks with their tokens.
 
 ### Which policy exemptions let through more than anybody meant?
 
