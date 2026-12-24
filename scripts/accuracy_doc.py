@@ -3,7 +3,7 @@
 
 CI predicts what a command or a broken webhook will do, does it on a disposable cluster of every supported Kubernetes
 version, and compares (scripts/plan_kind_test.py, scripts/drain_kind_test.py, scripts/quota_kind_test.py,
-scripts/webhook_kind_test.py).
+scripts/rehearse_kind_test.py, scripts/webhook_kind_test.py and the others that end the same way).
 ``--add RUN`` reads the logs of one CI run and appends its results to docs/accuracy-record.json; without it the page
 docs/accuracy.md is written from that file, and ``--check`` fails when the two differ.
 
@@ -29,7 +29,7 @@ RECORD = ROOT / "docs" / "accuracy-record.json"
 PAGE = ROOT / "docs" / "accuracy.md"
 REPO = "kube-noob/kube-noob"
 #: The predictions ran in e2e-kind before they had a job of their own.
-_JOB = re.compile(r"(?:e2e|predict)-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
+_JOB = re.compile(r"(?:e2e|predict|change)-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
 _LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
 
 #: Every prediction there is, by its case in the scripts, and what it asks in words.
@@ -148,6 +148,37 @@ TAKES_BACK = {
     "back-label": "The same after a label was added: it stays",
     "back-nothing": "Apply a file again when nobody changed anything",
 }
+RIGHTS = {
+    "rights-binding": "Delete a binding: the account of a running pod loses exactly these rights",
+    "rights-still-held": "The same where another binding gives all of it: nothing is lost",
+    "rights-role": "Delete a Role: everybody bound to it loses its rights",
+    "rights-edit": "Apply a Role with other rules: some rights go and some come",
+    "rights-group": "Delete a binding to a group of ServiceAccounts",
+    "rights-one-place-left": "Delete a ClusterRoleBinding: a binding in one namespace still gives some of it",
+    "rights-aggregated": "Delete a ClusterRole that another collects by its label",
+    "rights-role-ref": "Apply a binding with another role: the API server refuses it",
+    "rights-power": "Bind an account to cluster-admin",
+    "rights-account": "Delete a ServiceAccount: the token of its running pod ends",
+}
+CROWD = {
+    "crowd-has-room": "A new pod of a higher priority, and room for it: nobody goes",
+    "crowd-lower": "A new pod of a lower priority and no room: it waits",
+    "crowd-never": "A higher priority whose class never preempts: it waits",
+    "crowd-higher": "A higher priority and no room: pods of a lower one are evicted",
+    "crowd-default": "No class named, and a default one that is younger than what runs: the same",
+    "crowd-apart": "Two pods that must be on two nodes and one node: the second waits, whoever is there",
+    "crowd-spread": "Two pods a topology spread keeps apart, and one node: the same",
+}
+REHEARSE = {
+    "rehearse-passes": "Three copies with a budget: every node drains and the Service answers throughout",
+    "rehearse-apart": "Three copies that must be apart, on three nodes: one waits while each node is away",
+    "rehearse-in-turn": "Two copies on one node with a budget: they leave one after the other",
+    "rehearse-local-volume": "A StatefulSet whose volume lives on a node: dark until that node is back",
+    "rehearse-bare-pod": "A pod that nothing recreates: it is lost",
+    "rehearse-budget-full": "One copy, and a budget that wants one: the rollout stops at its node",
+    "rehearse-not-ready": "A copy that is not ready uses the budget up: the rollout stops at the other's node",
+    "rehearse-unknown-owner": "A budget over pods whose owner has no scale: it lets none go",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -167,7 +198,8 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **RIGHTS, **CROWD,
+         **REHEARSE, **WEBHOOK, **RETIRED}  # fmt: skip
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
@@ -176,6 +208,9 @@ KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("ordered", "`kube-noob plan`: a StatefulSet with a crashing pod", ORDERED),
          ("pss", "`kube-noob plan`: what Pod Security refuses", POD_SECURITY),
          ("back", "`kube-noob plan`: what `kubectl apply` takes back", TAKES_BACK),
+         ("rights", "`kube-noob plan`: who loses and gains access by a change to RBAC", RIGHTS),
+         ("crowd", "`kube-noob plan`: whom new pods push out", CROWD),
+         ("rehearse", "`kube-noob rehearse`: what an upgrade of every node does", REHEARSE),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 
@@ -201,7 +236,7 @@ def add(run: str, record: list[dict[str, Any]]) -> int:
     info = json.loads(_gh(f"repos/{REPO}/actions/runs/{run}"))
     jobs = json.loads(_gh(f"repos/{REPO}/actions/runs/{run}/jobs?per_page=100"))["jobs"]
     known = {(r["run"], r["kubernetes"]) for r in record}
-    new = 0
+    new: dict[str, dict[str, Any]] = {}  # one entry for a version, whichever jobs of the run its results come from
     for job in jobs:
         m = _JOB.search(job["name"])
         if m is None or (int(run), m.group(1)) in known:
@@ -210,10 +245,15 @@ def add(run: str, record: list[dict[str, Any]]) -> int:
         if not found:
             print(f"run {run}, Kubernetes {m.group(1)}: no prediction in its log ({job['conclusion']})")
             continue
-        record.append({"run": int(run), "commit": info["head_sha"], "when": job["completed_at"],
-                       "kubernetes": m.group(1), "results": found})  # fmt: skip
-        new += 1
-    return new
+        if m.group(1) in new:
+            held = new[m.group(1)]
+            held["results"] |= found
+            held["when"] = max(held["when"], job["completed_at"])
+            continue
+        new[m.group(1)] = {"run": int(run), "commit": info["head_sha"], "when": job["completed_at"],
+                           "kubernetes": m.group(1), "results": found}  # fmt: skip
+    record += new.values()
+    return len(new)
 
 
 def _version(v: str) -> tuple[int, ...]:

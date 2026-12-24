@@ -1,0 +1,20 @@
+title: One name in the wrong place, and production was deleted
+who: InfluxData
+when: 2022-05-13 (the article; the day of the outage is not given)
+source: https://thenewstack.io/deleting-production-in-a-few-easy-steps-and-how-to-fix-it/
+happened: A generated file gave a new Argo CD application the name of an existing one. The last one in the file
+  won, and the production instance was deleted with its StatefulSets and claims. Most volumes were kept, since their
+  reclaim policy was Retain. Those of ZooKeeper were not, and came from a backup. It took just under six hours,
+  and no data was lost.
+rebuilt: 'One StatefulSet of each kind: storage with Retain and ZooKeeper with Delete. The deletion is one kubectl
+  command.'
+ask:
+  tool: plan
+  command: kubectl delete statefulset,persistentvolumeclaim --all -n influxdb
+exit: 1
+says:
+- zookeeper
+- destroys data
+sees: part
+misses: The clash of names in the generated file, which is where it could have been stopped.
+proof: delete-statefulset

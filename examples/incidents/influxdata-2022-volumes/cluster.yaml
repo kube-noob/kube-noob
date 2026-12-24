@@ -1,0 +1,324 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: influxdb
+  labels:
+    kubernetes.io/metadata.name: influxdb
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kube-system
+  labels:
+    kubernetes.io/metadata.name: kube-system
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n1
+  labels:
+    kubernetes.io/hostname: n1
+spec: {}
+status:
+  allocatable:
+    cpu: '8'
+    memory: 32Gi
+    pods: '110'
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n2
+  labels:
+    kubernetes.io/hostname: n2
+spec: {}
+status:
+  allocatable:
+    cpu: '8'
+    memory: 32Gi
+    pods: '110'
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: storage
+  namespace: influxdb
+  uid: influxdb-storage
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: storage
+  template:
+    metadata:
+      labels:
+        app: storage
+    spec:
+      containers:
+      - name: storage
+        image: registry.example.com/storage:1.0
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+  serviceName: storage
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-storage-0
+  namespace: influxdb
+  labels:
+    app: storage
+spec:
+  accessModes:
+  - ReadWriteOnce
+  volumeName: pv-storage-0
+  resources:
+    requests:
+      storage: 10Gi
+status:
+  phase: Bound
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-storage-0
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: influxdb
+    name: data-storage-0
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: storage-0
+  namespace: influxdb
+  uid: influxdb-storage-0
+  labels:
+    app: storage
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    name: storage
+    uid: influxdb-storage
+    controller: true
+spec:
+  containers:
+  - name: storage
+    image: registry.example.com/storage:1.0
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+  nodeName: n1
+  priority: 0
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data-storage-0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-storage-1
+  namespace: influxdb
+  labels:
+    app: storage
+spec:
+  accessModes:
+  - ReadWriteOnce
+  volumeName: pv-storage-1
+  resources:
+    requests:
+      storage: 10Gi
+status:
+  phase: Bound
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-storage-1
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: influxdb
+    name: data-storage-1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: storage-1
+  namespace: influxdb
+  uid: influxdb-storage-1
+  labels:
+    app: storage
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    name: storage
+    uid: influxdb-storage
+    controller: true
+spec:
+  containers:
+  - name: storage
+    image: registry.example.com/storage:1.0
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+  nodeName: n2
+  priority: 0
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data-storage-1
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: storage
+  namespace: influxdb
+spec:
+  selector:
+    app: storage
+  ports:
+  - port: 80
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zookeeper
+  namespace: influxdb
+  uid: influxdb-zookeeper
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: zookeeper
+  template:
+    metadata:
+      labels:
+        app: zookeeper
+    spec:
+      containers:
+      - name: zookeeper
+        image: registry.example.com/zookeeper:1.0
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+  serviceName: zookeeper
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-zookeeper-0
+  namespace: influxdb
+  labels:
+    app: zookeeper
+spec:
+  accessModes:
+  - ReadWriteOnce
+  volumeName: pv-zookeeper-0
+  resources:
+    requests:
+      storage: 10Gi
+status:
+  phase: Bound
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-zookeeper-0
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Delete
+  claimRef:
+    namespace: influxdb
+    name: data-zookeeper-0
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: zookeeper-0
+  namespace: influxdb
+  uid: influxdb-zookeeper-0
+  labels:
+    app: zookeeper
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    name: zookeeper
+    uid: influxdb-zookeeper
+    controller: true
+spec:
+  containers:
+  - name: zookeeper
+    image: registry.example.com/zookeeper:1.0
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+  nodeName: n1
+  priority: 0
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data-zookeeper-0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zookeeper
+  namespace: influxdb
+spec:
+  selector:
+    app: zookeeper
+  ports:
+  - port: 80

@@ -1,0 +1,394 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cortex
+  labels:
+    kubernetes.io/metadata.name: cortex
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: customer
+  labels:
+    kubernetes.io/metadata.name: customer
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kube-system
+  labels:
+    kubernetes.io/metadata.name: kube-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: customer
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n1
+  labels:
+    kubernetes.io/hostname: n1
+spec: {}
+status:
+  allocatable:
+    cpu: '16'
+    memory: 60Gi
+    pods: '110'
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n2
+  labels:
+    kubernetes.io/hostname: n2
+spec: {}
+status:
+  allocatable:
+    cpu: '16'
+    memory: 60Gi
+    pods: '110'
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: system-cluster-critical
+value: 2000000000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: system-node-critical
+value: 2000001000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: critical
+value: 4000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: high
+value: 3000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: medium
+value: 2000
+globalDefault: true
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: low
+value: 1000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingester
+  namespace: cortex
+  uid: cortex-ingester
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: ingester
+  template:
+    metadata:
+      labels:
+        app: ingester
+    spec:
+      containers:
+      - name: ingester
+        image: registry.example.com/ingester:1.0
+        resources:
+          requests:
+            cpu: '4'
+            memory: 15G
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: ingester-7c9
+  namespace: cortex
+  uid: cortex-ingester-7c9
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: ingester
+    uid: cortex-ingester
+    controller: true
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: ingester
+  template:
+    metadata:
+      labels:
+        app: ingester
+    spec:
+      containers:
+      - name: ingester
+        image: registry.example.com/ingester:1.0
+        resources:
+          requests:
+            cpu: '4'
+            memory: 15G
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-a
+  namespace: cortex
+  uid: cortex-ingester-7c9-a
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-b
+  namespace: cortex
+  uid: cortex-ingester-7c9-b
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-c
+  namespace: cortex
+  uid: cortex-ingester-7c9-c
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-d
+  namespace: cortex
+  uid: cortex-ingester-7c9-d
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-e
+  namespace: cortex
+  uid: cortex-ingester-7c9-e
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n2
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-f
+  namespace: cortex
+  uid: cortex-ingester-7c9-f
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n2
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-g
+  namespace: cortex
+  uid: cortex-ingester-7c9-g
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n2
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingester-7c9-h
+  namespace: cortex
+  uid: cortex-ingester-7c9-h
+  labels:
+    app: ingester
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: ingester-7c9
+    uid: cortex-ingester-7c9
+    controller: true
+spec:
+  containers:
+  - name: ingester
+    image: registry.example.com/ingester:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 15G
+  nodeName: n2
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingester
+  namespace: cortex
+spec:
+  selector:
+    app: ingester
+  ports:
+  - port: 80

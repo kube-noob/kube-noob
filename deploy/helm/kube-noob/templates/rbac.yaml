@@ -62,6 +62,10 @@ rules:
     resources: [roles, rolebindings{{ if .cluster }}, clusterroles, clusterrolebindings{{ end }}]
     verbs: [get, list]
 {{- if .cluster }}
+  # The priority a pod gets from its class, for `plan`: whom new pods push out. Cluster-scoped, no credentials.
+  - apiGroups: [scheduling.k8s.io]
+    resources: [priorityclasses]
+    verbs: [get, list]
   # The cluster-scoped network policy tiers, read for `policy reach --live`: the v1alpha1 pair this evaluator
   # understands, and ClusterNetworkPolicy (v1alpha2, the API upstream is actively developing), which it reads so
   # it can say the kind was present and not evaluated rather than answering as if it were absent. Cluster-scoped,

@@ -241,6 +241,15 @@ def _term_matches(term: Obj, owner: Obj, other: Obj) -> bool:
     return by_label is not None  # an empty selector is every namespace
 
 
+def _at_home(pod: Obj) -> bool:
+    """Whether its anti-affinity is about pods of its own namespace only. What cannot be read is not said to be."""
+    try:
+        terms = _pod_terms(pod, "podAntiAffinity")
+    except Unknown:
+        return False
+    return not any(t.get("namespaces") or t.get("namespaceSelector") is not None for t in terms)
+
+
 def _host_ports(pod: Obj) -> list[tuple[str, str, int]]:
     found = []
     spec = _dict(pod.get("spec"), "its spec")
@@ -288,6 +297,7 @@ class Room:
         drained: str,
         evicted: list[Obj],
         volumes: Callable[[Obj], list[Obj]],
+        sums: dict[tuple[str, int | None], tuple[int, Sizes, dict[str, str]]] | None = None,
     ) -> None:
         self.nodes = [self._cordoned(n) if _name(n) == drained else n for n in nodes]
         self.drained, self.evicted, self.volumes = drained, evicted, volumes
@@ -298,11 +308,20 @@ class Room:
             done = _get(p, "status", "phase") in {"Succeeded", "Failed"} or _get(p, "metadata", "deletionTimestamp")
             if at in self.on and not done and (_namespace(p), _name(p)) not in leaving:
                 self.on[at].append(p)
-        self.keeping_away = [
-            (n, p) for n in self.nodes for p in self.on[_name(n)] if _get(p, "spec", "affinity", "podAntiAffinity")
-        ]
+        #: The same pods by namespace, each with its node, and those with an anti-affinity of their own: by namespace
+        #: where every term is about its own namespace, and under None where one is about another.
+        self.in_space: dict[str, list[tuple[Obj, Obj]]] = {}
+        self.keeping_away: dict[str | None, list[tuple[Obj, Obj]]] = {}
+        for n in self.nodes:
+            for p in self.on[_name(n)]:
+                self.in_space.setdefault(_namespace(p), []).append((n, p))
+                if _get(p, "spec", "affinity", "podAntiAffinity"):
+                    self.keeping_away.setdefault(_namespace(p) if _at_home(p) else None, []).append((n, p))
         #: What is worked out once for a pod and asked of every node. The pod is kept, so its id stays its own.
         self._known: dict[tuple[str, int, bool], tuple[Obj, Any]] = {}
+        #: What each node's pods ask for in all. A walk over many nodes of one world hands the same dict to each room,
+        #: since a drain changes this for the drained node alone, which is not kept.
+        self._sums = {} if sums is None else sums
 
     def _once(self, what: str, pod: Obj, work: Callable[[], Any], yielding: bool = False) -> Any:
         key = (what, id(pod), yielding)
@@ -335,10 +354,37 @@ class Room:
         mine = _priority(pod)
         return [p for p in here if _priority(p) >= mine]
 
+    def _taken(self, node: Obj, floor: int | None) -> tuple[int, Sizes, dict[str, str]]:
+        """What the pods of a node ask for in all: how many they are, each size, and for each size a pod whose ask is
+        changing. ``floor`` leaves out the pods of a lower priority. Each node is added up once for each floor."""
+        key = (_name(node), floor)
+        if key in self._sums and key[0] != self.drained:
+            return self._sums[key]
+        here = [p for p in self.on[_name(node)] if floor is None or _priority(p) >= floor]
+        total: Sizes = {}
+        moving: dict[str, str] = {}
+        for p in here:
+            asks = self._asks(p)
+            for k, v in asks.items():
+                total[k] = total.get(k, Decimal(0)) + v
+            if _resizing(p):
+                moving |= dict.fromkeys(asks, f"{_namespace(p)}/{_name(p)}")
+        found = (len(here), total, moving)
+        if key[0] != self.drained:
+            self._sums[key] = found
+        return found
+
+    def _gives(self, node: Obj) -> Sizes:
+        found: Sizes = self._once(
+            "gives", node, lambda: _sizes(_get(node, "status", "allocatable"), f"what node {_name(node)} can give")
+        )
+        return found
+
     def left(self, node: Obj, pod: Obj, yielding: bool) -> Sizes:
         """What a node has left of what ``pod`` asks for, `pods` included."""
-        has = _sizes(_get(node, "status", "allocatable"), f"what node {_name(node)} can give")
-        here = self.staying(node, pod, yielding)
+        has = self._gives(node)
+        floor = _priority(pod) if yielding and _get(pod, "spec", "preemptionPolicy") != "Never" else None
+        many, asked, moving = self._taken(node, floor)
         out: Sizes = {}
         for k in {*(k for k, v in self._asks(pod).items() if v > 0), "pods"}:
             if k not in has:
@@ -346,15 +392,9 @@ class Room:
                     raise Unknown(f"node {_name(node)} does not say how much {k} it can give")
                 if not self._from_a_plugin(k):
                     raise Unknown(f"no node says it can give {k}, which a DeviceClass may serve")
-            out[k] = has.get(k, Decimal(0))
-        out["pods"] -= len(here)
-        for p in here:
-            asks = self._asks(p)
-            if _resizing(p) and any(k in asks for k in out):
-                raise Unknown(f"pod {_namespace(p)}/{_name(p)} is being resized")
-            for k in out:
-                if k != "pods":
-                    out[k] -= asks.get(k, Decimal(0))
+            if k in moving:
+                raise Unknown(f"pod {moving[k]} is being resized")
+            out[k] = has.get(k, Decimal(0)) - (many if k == "pods" else asked.get(k, Decimal(0)))
         return out
 
     def _from_a_plugin(self, resource: str) -> bool:
@@ -381,9 +421,8 @@ class Room:
                 if k == "pods":
                     return "runs as many pods as it may"
                 return f"has too little {k} left ({_shown(k, need)} asked, {_shown(k, max(free, Decimal(0)))} free)"
-        here = self.staying(node, pod, yielding)
         mine = _host_ports(pod)
-        if mine and any(_clash(a, b) for p in here for a in mine for b in _host_ports(p)):
+        if mine and any(_clash(a, b) for p in self.staying(node, pod, yielding) for a in mine for b in _host_ports(p)):
             return "has its host port in use"
         return self._spread(node, pod, yielding) or self._apart(node, pod, yielding) or self._together(node, pod)
 
@@ -408,6 +447,7 @@ class Room:
             if c.get("whenUnsatisfiable") == "DoNotSchedule"
         ]
         keys, space = [str(c.get("topologyKey")) for c in rules], _namespace(pod)
+        spares = yielding and _get(pod, "spec", "preemptionPolicy") != "Never"
         out = []
         for c, key in zip(rules, keys, strict=True):
             most, least = c.get("maxSkew"), c.get("minDomains") or 1
@@ -429,6 +469,12 @@ class Room:
             others = [p for p in self.evicted if p is not pod and counts(p)]
             here: dict[str, int] = {}
             best: dict[str, int] = {}
+            many: dict[str, tuple[int, int]] = {}
+            for n, p in self.in_space.get(space, []):
+                if counts(p):
+                    stays = not spares or _priority(p) >= _priority(pod)
+                    was = many.get(_name(n), (0, 0))
+                    many[_name(n)] = (was[0] + stays, was[1] + 1)
             for n in self.nodes:
                 labels = _labels(n)
                 if any(k not in labels for k in keys):
@@ -438,8 +484,9 @@ class Room:
                 if c.get("nodeTaintsPolicy") == "Honor" and _taint_in_the_way(pod, n) is not None:
                     continue
                 at = labels[key]
-                here[at] = here.get(at, 0) + sum(map(counts, self.staying(n, pod, yielding)))
-                best[at] = best.get(at, 0) + sum(map(counts, self.on[_name(n)]))
+                staying, all_there = many.get(_name(n), (0, 0))
+                here[at] = here.get(at, 0) + staying
+                best[at] = best.get(at, 0) + all_there
                 best[at] += sum(1 for p in others if not _cordoned_for(p, n) and _taint_in_the_way(p, n) is None)
             fewest = 0 if len(best) < least else min(best.values(), default=0)
             out.append((key, most, here, fewest, int(counts(pod)), self._still_counts(key, best)))
@@ -478,13 +525,14 @@ class Room:
             except Unknown as exc:
                 out[place] = exc
 
+        spares = yielding and _get(pod, "spec", "preemptionPolicy") != "Never"
         if mine:
-            for n in self.nodes:
-                for p in self.staying(n, pod, yielding):
+            near = self.in_space.get(_namespace(pod), [])
+            for n, p in near if _at_home(pod) else [x for some in self.in_space.values() for x in some]:
+                if not spares or _priority(p) >= _priority(pod):
                     for t in mine:
                         look(n, t, p, pod, p)
-        spares = yielding and _get(pod, "spec", "preemptionPolicy") != "Never"
-        for n, p in self.keeping_away:
+        for n, p in [*self.keeping_away.get(_namespace(pod), []), *self.keeping_away.get(None, [])]:
             if not spares or _priority(p) >= _priority(pod):
                 for t in _pod_terms(p, "podAntiAffinity"):
                     look(n, t, p, p, pod)
@@ -586,7 +634,7 @@ class Room:
             # Pods with volumes of their own differ in where they may go: together they may go wherever one may.
             pod = self.evicted[group[0]]
             nodes = {_name(n): n for i in group for n in takes[i]}
-            most = self._at_most(pod, list(nodes.values()))
+            most = self.at_most(pod, list(nodes.values()))
             if most >= len(group):
                 continue
             n = len(group) - most
@@ -597,15 +645,23 @@ class Room:
                 out.stuck.append((self.evicted[i], why))
                 del takes[i]
 
-    def _at_most(self, pod: Obj, nodes: list[Obj]) -> int:
+    def at_most(self, pod: Obj, nodes: list[Obj]) -> int:
+        """How many copies of a pod these nodes hold at most, each of which takes one."""
+        return self.fit(pod, nodes, self.holds(pod, nodes))
+
+    def holds(self, pod: Obj, nodes: list[Obj], yielding: bool = True) -> dict[str, int]:
         asks = {**{k: v for k, v in self._asks(pod).items() if v > 0}, "pods": Decimal(1)}
         holds: dict[str, int] = {}
         for n in nodes:
-            free = self.left(n, pod, yielding=True)
+            free = self.left(n, pod, yielding)
             holds[_name(n)] = max(0, min(int(free[k] // v) for k, v in asks.items()))
             if _host_ports(pod):
                 holds[_name(n)] = min(1, holds[_name(n)])
-        total = sum(holds.values())
+        return holds
+
+    @staticmethod
+    def fit(pod: Obj, nodes: list[Obj], holds: dict[str, int]) -> int:
+        total = sum(holds[_name(n)] for n in nodes)
         for t in _pod_terms(pod, "podAntiAffinity"):
             if not _term_matches(t, pod, pod):
                 continue

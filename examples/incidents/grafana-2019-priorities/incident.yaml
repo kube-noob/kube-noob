@@ -1,0 +1,21 @@
+title: A new cluster's pods pushed out production
+who: Grafana Labs
+when: '2019-07-19'
+source: https://grafana.com/blog/2019/07/24/how-a-production-outage-was-caused-using-kubernetes-pod-priorities/
+happened: Priority classes were introduced on a Thursday, with medium as the default. On Friday somebody set up
+  a new Cortex cluster for one customer. Its ingesters got the default, and the production ingesters, older than
+  the classes, had none. The new pods pushed out a production pod, whose replacement got the default as well and
+  pushed out the next one, until all of them were gone. Writes failed for 26 minutes. No data was lost.
+rebuilt: The four classes, the sizes (4 cores and 15 GB each, a quarter of a machine) and the order are those of
+  the post. The value of each class, the nodes and the number of pods are ours.
+ask:
+  tool: plan
+  command: kubectl apply -n customer -f change.yaml
+exit: 1
+says:
+- pushes out pods of a lower priority
+- cortex/ingester
+- can push out others in their turn
+sees: all
+misses: ''
+proof: crowd-default

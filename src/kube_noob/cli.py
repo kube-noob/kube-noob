@@ -2621,6 +2621,36 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="with --cluster-enabled: keep what this answer claims, for `kube-noob prove` to check after the command",
     )
+    pl.add_argument(
+        "--keep-undo",
+        action="store_true",
+        help="with --cluster-enabled: keep on this machine what the command changes, for `kube-noob undo`",
+    )
+    rh = sub.add_parser(
+        "rehearse",
+        help="Whether an upgrade that drains your nodes one by one gets to the end, and where it stops",
+        description="An upgrade drains every node in turn. This asks what each drain would do before the first is "
+        "touched: the disruption budgets that let no pod go and the nodes they stop the rollout at, the pods no other "
+        "node takes, the Services that go dark while a node is away, the volumes and pods that are lost, and the "
+        "copies the nodes left cannot hold in whatever order. Nothing is drained, nothing is changed and Secrets are "
+        "never read. Exit codes: 0 every node can be drained and nothing is lost or dark while one is away, 1 the "
+        "rollout stops or something is, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob "
+        "--cluster-enabled rehearse -l node-role.kubernetes.io/worker",
+    )
+    rh.add_argument("node", nargs="*", metavar="NODE", help="the nodes that are upgraded (default: every node)")
+    rh.add_argument("-l", "--selector", default=None, metavar="LABELS", help="the nodes with these labels: k=v, or k")
+    rh.add_argument(
+        "--surge",
+        action="store_true",
+        help="nodes are replaced: a new one is there before each old one goes, which does not come back (managed "
+        "node pools). Without it a node comes back when it is done (kubeadm, OpenShift)",
+    )
+    rh.add_argument("-f", "--file", action="append", default=[], help="exported objects instead of the live cluster")
+    rh.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of every namespace, so a kind they lack is taken as not there",
+    )
     pv = sub.add_parser(
         "prove",
         help="Hold the last `plan --promise` to what the cluster did, and keep the score",
@@ -2641,6 +2671,24 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--record", action="store_true", help="show how often plan was right on each cluster, and each miss"
     )
     pv.add_argument("--case", metavar="FILE", help="write a miss as a case to share, with the names in it replaced")
+    ud = sub.add_parser(
+        "undo",
+        help="Put a change back, and leave alone what somebody else changed since",
+        description="For a change that `plan --keep-undo` kept before it ran, or that an agent made while the hooks of "
+        "`hook install --prove` were there. Compares what the change did with what is there now and says what can be "
+        "put back, what somebody has changed since and is left alone, and what no command brings back. --script prints "
+        "the kubectl commands. Each carries the state it was made for, so the API server refuses it when somebody "
+        "comes in between. kube-noob runs none of them. Values that look like a credential are not kept. Exit codes: "
+        "0 all of it can be put back or is already, 1 only part of it, 2 a usage error, 4 a kept change that cannot "
+        "be used, 5 not determined. Example: kube-noob --cluster-enabled undo --script > undo.sh",
+    )
+    ud.add_argument("change", nargs="*", metavar="ID", help="which changes (default: the last one kept)")
+    ud.add_argument("--agent", action="store_true", help="every change an agent made in the last day, as one")
+    ud.add_argument("--since", type=_minutes, metavar="TIME", help="with --agent: how far back, such as 90m, 2h or 3d")
+    ud.add_argument(
+        "--script", action="store_true", help="print the kubectl commands as a script, the report on stderr"
+    )
+    ud.add_argument("--list", action="store_true", help="show what is kept, for 30 days at most")
     dr = sub.add_parser(
         "drill",
         help="Stage the attacks kube-noob claims to catch on your own evidence, and say which it caught",
@@ -3668,6 +3716,36 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "and not counted; repeat",
     )
 
+    pap = posub.add_parser(
+        "applied",
+        help="What the kernel really applies to each container, against what its manifest asks for",
+        description="A manifest is a request; the runtime, its settings, a hook and the node's kernel decide. Compares "
+        "running pods with what a node says of their processes: seccomp, capabilities, no_new_privs, user and groups, "
+        "read-only root and mounts, AppArmor, SELinux, namespaces and the memory limit. It also finds processes that "
+        "have more than their container was given, containers on the node that no pod has, and namespaces whose "
+        "containers share their SELinux categories. A short script collects it: --script prints it, you read it and "
+        "run it as root on a node. It only reads. Nothing here reaches a node or the cluster. Exit codes: 0 everything "
+        "is as asked, 1 something is not, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob "
+        "posture applied node-a.txt -f pods.yaml",
+    )
+    pap.add_argument("evidence", nargs="*", metavar="NODE.txt", help="what the script printed on a node; several nodes")
+    pap.add_argument("--script", action="store_true", help="print the script that collects it, and nothing else")
+    pap.add_argument(
+        "-f",
+        "--file",
+        action="append",
+        default=[],
+        help="the pods with their status (kubectl get pods -A -o yaml), and RuntimeClasses if there are any; repeat",
+    )
+    pap.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it, such as 'shop/web/app:groups': shown and "
+        "not counted; repeat",
+    )
+
     pim = posub.add_parser(
         "images",
         help="What image each container really runs: tags that stand for several, and images the kubelet did not pull",
@@ -4622,6 +4700,16 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     st.add_argument("--gate", type=float, help="with --cases: fail (exit 1) when the pass rate is below this, 0-1")
     st.add_argument("--out", help="with --cases: write report.md and report.json to this folder")
+    lb = sub.add_parser(
+        "lab",
+        help="Public outages rebuilt as small clusters: what happened, and what kube-noob says before it does",
+        description="Each one is an outage somebody wrote about, with the link, rebuilt from what they wrote. "
+        "kube-noob is asked about it as it would have been on that day, and its answer is worked out now and not "
+        "written down. It says as well what kube-noob does not see of it, and what in the rebuilding is ours. Offline; "
+        "nothing is run. Exit codes: 0 the answer is the one the outage calls for, 1 it is not, 2 a usage error. "
+        "Example: kube-noob lab grafana-2019-priorities",
+    )
+    lb.add_argument("incident", nargs="?", metavar="NAME", help="which one, or 'all' (default: list them)")
     dm = sub.add_parser("demo", help="Offline walkthroughs of common use cases (no network, no cluster)")
     dm.add_argument("scenario", nargs="?", help="scenario name or 'all' (see --list)")
     dm.add_argument("--list", action="store_true", dest="list_demos")
@@ -5720,12 +5808,37 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _verify_cmd(a, s, fmt)
     if a.cmd == "plan":
         return _plan_cmd(a, s, fmt)
+    if a.cmd == "rehearse":
+        return _rehearse_cmd(a, s, fmt)
+    if a.cmd == "undo":
+        return _undo_cmd(a, s, fmt)
     if a.cmd == "prove":
         return _prove_cmd(a, s, fmt)
     if a.cmd == "drill":
         return _drill_cmd(a, fmt)
     if a.cmd == "hook":
         return _hook_unseen(a, fmt) if a.hook_cmd == "unseen" else _hook_install(a, fmt)
+    if a.cmd == "lab":
+        from kube_noob import lab
+
+        if not a.incident:
+            rows = lab.listing()
+            if a.format == "text":
+                _tprint(lab.list_text(rows))
+            else:
+                _emit({"incidents": rows}, fmt)
+            return 0
+        names = lab.names() if a.incident == "all" else [a.incident]
+        if a.incident != "all" and a.incident not in lab.names():
+            raise ConfigError(f"no incident is named {a.incident[:60]}: kube-noob lab lists them")
+        with _whole_cluster("lab"):
+            done = [lab.run(n) for n in names]
+        if a.format == "text":
+            _tprint("\n\n".join(lab.text(d) for d in done))
+        else:
+            _emit({"incidents": done}, fmt)
+        return 0 if all(d["asExpected"] for d in done) else 1
+
     if a.cmd == "demo":
         from kube_noob import demo
 
@@ -6858,6 +6971,8 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             return impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete), None, None
         return _live_world(s, context)
 
+    if a.keep_undo and a.file:
+        raise ConfigError("--keep-undo keeps what is in a live cluster: pass --cluster-enabled, not -f")
     if a.promise and a.file:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
@@ -6866,7 +6981,16 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None
-    why = ""
+    kept: dict[str, Any] | None = None
+    why = no_undo = ""
+    if a.keep_undo:
+        from kube_noob import undo
+
+        try:
+            kept = undo.keep(result, model)
+            undo.Shelf(s.data_dir).put(kept)
+        except undo.UndoError as exc:
+            kept, no_undo = None, str(exc)
     if a.promise:
         from kube_noob import proof
 
@@ -6881,11 +7005,119 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         _tprint(impact.text(result))
         if made is not None:
             _tprint(f"promise {made['id']} is kept: after the command has run, `kube-noob --cluster-enabled prove`")
+        if kept is not None:
+            _tprint(f"what it takes to undo it is kept: `kube-noob --cluster-enabled undo {kept['id']}`")
     else:
-        _emit({**result, **({"promise": made["id"] if made else None} if a.promise else {})}, fmt)
+        extra = {"promise": made["id"] if made else None} if a.promise else {}
+        extra |= {"undo": kept["id"] if kept else None} if a.keep_undo else {}
+        _emit({**result, **extra}, fmt)
+    if no_undo:
+        print(f"nothing is kept to undo it: {sanitize.visible(no_undo)}", file=sys.stderr)
     if why:
         print(f"no promise is kept: {sanitize.visible(why)}", file=sys.stderr)
     return impact.exit_code(result)
+
+
+def _undo_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob undo` (G637)."""
+    import datetime as dt
+
+    from kube_noob import undo
+
+    shelf = undo.Shelf(s.data_dir)
+    if a.list:
+        if a.change or a.agent or a.script:
+            raise ConfigError("--list shows what is kept: give nothing else with it")
+        rows = [{k: d[k] for k in ("id", "made", "by", "command")} for d in shelf.all()]
+        if a.format == "text":
+            _tprint(
+                "\n".join(f"{r['id']}  {r['made'][:16]}  {r['by']}  {r['command']}" for r in rows) or "nothing is kept"
+            )
+        else:
+            _emit({"kept": rows}, fmt)
+        return 0
+    if a.agent and a.change:
+        raise ConfigError("--agent takes every change of an agent: give no id with it")
+    if a.since and not a.agent:
+        raise ConfigError("--since goes with --agent")
+    if not s.cluster.enabled:
+        raise ConfigError(
+            "undo compares with what is there now: pass --cluster-enabled to read the cluster (read-only)"
+        )
+    if a.agent:
+        after = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=a.since or 24 * 60)
+        docs = [d for d in shelf.all() if d["by"] == undo.HOOK and dt.datetime.fromisoformat(d["made"]) >= after]
+        if not docs:
+            raise ConfigError("no change of an agent is kept from that time (kube-noob undo --list shows what is)")
+    else:
+        docs = sorted((shelf.load(i) for i in dict.fromkeys(a.change or [shelf.last()])), key=lambda d: str(d["made"]))
+    if len({d["context"] for d in docs}) > 1:
+        raise ConfigError("these changes were made with different contexts: put them back one at a time, by id")
+    with _whole_cluster("undo"):
+        result = undo.undo(docs, _live_world(s, docs[-1]["context"])[0])
+    if a.script:
+        if result["commands"]:
+            sys.stdout.write(undo.script(result))
+        print(undo.text(result), file=sys.stderr)
+    elif a.format == "text":
+        _tprint(undo.text(result))
+    else:
+        _emit(result, fmt)
+    return undo.exit_code(result)
+
+
+def _minutes(text: str) -> int:
+    """`90m`, `2h` or `3d`, in minutes."""
+    m = re.match(r"(\d{1,4})([mhd])\Z", text, re.ASCII)
+    if m is None or not int(m[1]):
+        raise argparse.ArgumentTypeError("give a time such as 90m, 2h or 3d")
+    return int(m[1]) * {"m": 1, "h": 60, "d": 1440}[m[2]]
+
+
+def _rehearse_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob rehearse` (G633): every node of a pool drained in the model, none in the cluster."""
+    from kube_noob import impact, rehearse
+
+    if a.file and a.cluster_enabled:
+        raise ConfigError("pass -f files or --cluster-enabled, not both")
+    if a.complete and not a.file:
+        raise ConfigError("--complete says something about -f files; the cluster is read as it is")
+    if a.node and a.selector:
+        raise ConfigError("name the nodes or select them with -l, not both")
+    if not a.file and not s.cluster.enabled:
+        raise ConfigError("rehearse reads what runs: pass --cluster-enabled (read-only), or -f with exported objects")
+    wanted: dict[str, str | None] = {}
+    for part in a.selector.split(",") if a.selector else []:
+        key, given, value = part.strip().partition("=")
+        if not key or key.endswith("!") or " " in part.strip():
+            raise ConfigError(f"-l takes labels as k=v or k, separated by commas: {part[:60]!r}")
+        wanted[key] = value.removeprefix("=") if given else None
+    names = {n.removeprefix("node/") for n in a.node}
+
+    def chosen(node: dict[str, Any]) -> bool:
+        labels = impact._strings(impact._sub(node, "metadata", "labels"))
+        if names:
+            return impact._name(node) in names
+        return all(k in labels and v in {None, labels[k]} for k, v in wanted.items())
+
+    try:
+        with _whole_cluster("rehearse"):
+            world: impact.World
+            if a.file:
+                world = impact.FileWorld("\n---\n".join(_read(f) for f in a.file), a.complete)
+            else:
+                world = _live_world(s, None)[0]
+            result = rehearse.rehearse(world, chosen, a.surge)
+    except impact.PlanError as exc:
+        raise ConfigError(str(exc)) from exc
+    unknown = sorted(names - {n["node"] for n in result["nodes"]})
+    if unknown and result["nodes"]:
+        raise ConfigError(f"no node is named {', '.join(unknown)}")
+    if a.format == "text":
+        _tprint(rehearse.text(result))
+    else:
+        _emit(result, fmt)
+    return rehearse.exit_code(result)
 
 
 def _prove_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
@@ -7701,6 +7933,42 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     return onenode.exit_code(report)
 
 
+def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture applied` (G634)."""
+    from kube_noob import applied
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if a.script:
+        if a.evidence or a.file or a.accept:
+            raise ConfigError("--script only prints the script: give nothing else with it")
+        sys.stdout.write(applied.script())
+        return 0
+    if not a.evidence or not a.file:
+        raise ConfigError(
+            "give what the script printed on a node, and the pods with -f. The script: kube-noob posture applied "
+            "--script > node-evidence.sh"
+        )
+    texts = []
+    for name in a.evidence:
+        with open(name, "rb") as f:
+            held = f.read(applied.MAX_BYTES + 1)
+        if len(held) > applied.MAX_BYTES:
+            raise ConfigError(f"{name} is larger than {applied.MAX_BYTES // 1024 // 1024} MiB")
+        texts.append((name, held.decode("utf-8-sig", "replace")))
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    try:
+        report = applied.report(texts, files, a.accept)
+    except applied.NotEvidence as exc:
+        raise ConfigError(str(exc)) from None
+    if a.format == "text":
+        _tprint(applied.text(report))
+    else:
+        _emit(report, fmt)
+    return applied.exit_code(report)
+
+
 def _posture_images(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture images` (G635)."""
     from kube_noob import running
@@ -7751,6 +8019,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "guards": _posture_guards,
         "one-node": _posture_one_node,
         "off-switch": _posture_off_switch,
+        "applied": _posture_applied,
         "images": _posture_images,
     }
     if run := whole.get(a.posture_cmd):

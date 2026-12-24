@@ -49,6 +49,7 @@ ALLOWED_RESOURCES: dict[str, ResourceDef] = {
     "nodes": ResourceDef("v1", "nodes", False),
     "namespaces": ResourceDef("v1", "namespaces", False),
     "resourcequotas": ResourceDef("v1", "resourcequotas", True),
+    "priorityclasses": ResourceDef("scheduling.k8s.io/v1", "priorityclasses", False),  # whom new pods push out (G638)
     "limitranges": ResourceDef("v1", "limitranges", True),
     "serviceaccounts": ResourceDef("v1", "serviceaccounts", True),
     "deployments": ResourceDef("apps/v1", "deployments", True),
