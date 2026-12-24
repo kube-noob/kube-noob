@@ -662,6 +662,12 @@ def test_an_entry_that_never_sees_a_shell_command_is_in_nobodys_place() -> None:
     assert json.dumps(out["hooks"]["PostToolUse"]).count("hook after") == 1 and len(out["hooks"]["PostToolUse"]) == 1
 
 
+def test_a_group_the_user_left_empty_stays() -> None:
+    mine = [{"matcher": "Edit", "hooks": []}, {"matcher": "Bash", "hooks": [], "description": "kept"}]
+    out, _ = hook.merged({"hooks": {"PostToolUse": list(mine)}}, _options(prove=True))
+    assert out["hooks"]["PostToolUse"][:2] == mine and len(out["hooks"]["PostToolUse"]) == 3
+
+
 def test_a_group_after_ours_keeps_its_place() -> None:
     out, _ = hook.merged({}, _options(prove=True))
     out["hooks"]["PostToolUse"].append({"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt"}]})

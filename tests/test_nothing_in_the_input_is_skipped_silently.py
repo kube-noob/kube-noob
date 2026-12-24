@@ -338,6 +338,8 @@ def _cli_over_a_directory(d: str, tmp_path: Path) -> dict[str, list[str]]:
         "gate --quiet": ["gate", "-f", d, "--quiet"],
         "policy migrate-check": ["policy", "migrate-check", "-f", d],
         "policy exemptions": ["policy", "exemptions", "-f", d],
+        "posture guards": ["posture", "guards", "-f", d],
+        "posture nodes": ["posture", "nodes", "-f", d],
     }
 
 

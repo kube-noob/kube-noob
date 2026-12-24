@@ -1,4 +1,4 @@
-"""Whether the pods a drain evicts have another node to go to (G618).
+"""Whether the pods a drain evicts have another node to go to (G622).
 
 A drain evicts pods, and their controllers make new ones. Nothing in ``kubectl drain`` says whether another node takes
 them. This reads the nodes, what runs on them and what each pod asks for, and applies the filters of kube-scheduler,

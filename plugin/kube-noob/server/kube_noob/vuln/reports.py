@@ -274,6 +274,7 @@ class Finding:
     notes: list[str] = field(default_factory=list)
     vex: list[dict[str, Any]] = field(default_factory=list)  # the VEX statements that speak to it
     paths: tuple[str, ...] = ()  # where in the image the scanner found the package (lockfile, site-packages, jar)
+    aliases: tuple[str, ...] = ()  # every other id the report gives it: an advisory can cover several CVEs
 
     @property
     def key(self) -> tuple[str, str, str, str]:
@@ -390,6 +391,10 @@ class ScanReport:
     #: Why this document cannot show that what it does not list is clean: a CycloneDX composition its author
     #: declared other than complete. Empty when the document makes no such statement (G466).
     incomplete: list[str] = field(default_factory=list)
+    #: What the scanner found and then left out by its own rules or VEX, as it says itself.
+    suppressed: list[Finding] = field(default_factory=list)
+    #: Entries of the report that could not be read as a finding.
+    unread: int = 0
 
 
 def distro_id(value: Any) -> str:
@@ -459,6 +464,7 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
     )
     findings = _Findings()
     packages: list[Package] = []
+    suppressed: list[Finding] = []
     for res in _dicts(doc.get("Results")):
         rtype = _s(res.get("Type"), 40).lower()
         eco = _ECOSYSTEM_BY_TRIVY.get(rtype, "generic")
@@ -510,15 +516,23 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
                     severity(v.get("Severity")),
                     score,
                     sources=["trivy"],
+                    aliases=tuple(_s(x, 80) for x in _list(v.get("VendorIDs"))[:50]),
                     layer=_s(layer.get("Digest") or layer.get("DiffID"), 100),
                     title=_s(v.get("Title"), 200),
                     paths=_image_paths([v.get("PkgPath") or lockfile] if (v.get("PkgPath") or lockfile) else []),
                 ),
                 where,
             )
+        for modified in _dicts(res.get("ExperimentalModifiedFindings")):  # trivy --show-suppressed
+            v = _dict(modified.get("Finding"))
+            vid = _s(v.get("VulnerabilityID"), 80)
+            purl = _dict(v.get("PkgIdentifier")).get("PURL", "")
+            pkg = make_package(v.get("PkgName"), v.get("InstalledVersion"), eco, purl)
+            if vid and pkg.name and len(suppressed) < MAX_FINDINGS:
+                suppressed.append(Finding(vid, _cve(vid, []), pkg))
     if not isinstance(doc.get("Results"), list) and doc.get("Results") is not None:
         raise ReportError(f"{where}: Trivy Results is not a list")
-    return ScanReport("trivy", image, findings, packages, sbom=False)
+    return ScanReport("trivy", image, findings, packages, sbom=False, suppressed=suppressed)
 
 
 # -- Grype -----------------------------------------------------------------------------------------------------------
@@ -578,6 +592,7 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
                 score,
                 known_exploited=bool(_list(v.get("knownExploited"))),
                 sources=["grype"],
+                aliases=tuple(_s(r.get("id"), 80) for r in related[:50]),
                 paths=_image_paths(_dict(loc).get("path") for loc in _list(a.get("locations"))),
             ),
             where,
@@ -585,8 +600,18 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
     notes = []
     ignored = len(_list(doc.get("ignoredMatches")))
     if ignored:
-        notes.append(f"{ignored} matches Grype itself ignored (its ignore rules or VEX) are not read")
-    return ScanReport("grype", image, findings, [f.package for f in findings], sbom=False, notes=notes)
+        notes.append(f"{ignored} matches Grype itself ignored (its ignore rules or VEX) are not counted as findings")
+    suppressed = []
+    for m in _dicts(doc.get("ignoredMatches"))[:MAX_FINDINGS]:
+        v, a = _dict(m.get("vulnerability")), _dict(m.get("artifact"))
+        eco = _ECOSYSTEM_BY_GRYPE.get(_s(a.get("type"), 40), "generic")
+        pkg = make_package(a.get("name"), a.get("version"), eco, a.get("purl", ""))
+        ids = [_s(_dict(r).get("id"), 80) for r in _list(m.get("relatedVulnerabilities"))[:50]]
+        vid = _s(v.get("id"), 80)
+        if vid and pkg.name:
+            suppressed.append(Finding(vid, _cve(vid, ids), pkg, aliases=tuple(ids)))
+    seen = [f.package for f in findings]
+    return ScanReport("grype", image, findings, seen, sbom=False, notes=notes, suppressed=suppressed)
 
 
 # -- CycloneDX -------------------------------------------------------------------------------------------------------
@@ -724,6 +749,8 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
         analysis = _dict(v.get("analysis"))
         state = _s(analysis.get("state"), 40)
         recs = _RECOMMEND.findall(_s(v.get("recommendation"), 4000))
+        if not _dicts(v.get("affects")):
+            findings.rejected.append(f"{vid[:40]!r}, which names no component")
         for aff in _dicts(v.get("affects")):
             ref = _s(aff.get("ref"), 2000)
             pkg = by_ref.get(ref)
@@ -731,6 +758,7 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 stripped = re.sub(r"[?&]package-id=[^&]*", "", ref)
                 pkg = make_package("", "", "", stripped) if parse_purl(stripped) else None
             if pkg is None or not pkg.name:
+                findings.rejected.append(f"{vid[:40]!r} on {ref[:40]!r}, which is no component of the document")
                 continue
             fixes: list[str] = []
             installed = pkg.version
@@ -757,6 +785,7 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 sev,
                 score,
                 sources=["cyclonedx"],
+                aliases=tuple(aliases[:50]),
                 paths=paths_by_ref.get(ref, ()),
             )
             if state in {"not_affected", "resolved", "resolved_with_pedigree", "false_positive"}:
@@ -909,6 +938,7 @@ def parse(data: str | bytes, where: str = "report", max_depth: int = sanitize.MA
     fmt = detect(doc)
     report = {"trivy": _trivy, "grype": _grype, "cyclonedx": _cdx, "spdx": _spdx, "rhacs": _rhacs}[fmt](doc, where)
     rejected = getattr(report.findings, "rejected", [])
+    report.unread = len(rejected)
     if rejected:
         report.notes.append(
             f"{len(rejected)} findings were not read: no usable vulnerability id or package name (first: "

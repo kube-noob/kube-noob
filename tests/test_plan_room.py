@@ -1,4 +1,4 @@
-"""Whether another node takes what a drain evicts (G618).
+"""Whether another node takes what a drain evicts (G622).
 
 The rules are kube-scheduler's own filters at v1.35.0. scripts/drain_kind_test.py holds the same predictions to real
 clusters: it drains a node and counts the pods that no node took."""

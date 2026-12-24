@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold what `kube-noob plan` says of a drain to a real cluster: predict, drain, count the pods no node took (G618).
+"""Hold what `kube-noob plan` says of a drain to a real cluster: predict, drain, count the pods no node took (G622).
 
 It makes a kind cluster of its own with three worker nodes, since a drain on one node proves little. Each case puts a
 small application on it, asks `kube-noob plan --promise` about draining one node, drains it with kubectl, and then

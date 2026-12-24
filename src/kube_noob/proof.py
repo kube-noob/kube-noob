@@ -339,7 +339,7 @@ class _Look:
                     self.expect(kind, now is None or not impact._active(now), f"pod {_path(p)} {says}")
         for w in c["sized"]:
             self.sized(w)
-        for b in c.get("stuck", ()):  # a promise made before G618 has none
+        for b in c.get("stuck", ()):  # a promise made before G622 has none
             n = sum(
                 1
                 for p in (self.by_uid("pods", b["namespace"]) or {}).values()

@@ -864,7 +864,7 @@ class _Model:
             self._budgets_block(evicted)
 
     def _room(self, node: str, everywhere: list[Obj], moved: list[Obj], evicted: list[Obj]) -> None:
-        """Whether another node takes what the drain evicts, by the scheduler's own filters (kube_noob.room, G618)."""
+        """Whether another node takes what the drain evicts, by the scheduler's own filters (kube_noob.room, G622)."""
         from kube_noob import room
 
         # A Job may be done by then, and its controller decides whether to try again.

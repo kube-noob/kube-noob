@@ -631,12 +631,21 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         encoding="utf-8",
     )
     assert json.loads(flows.read_text(encoding="utf-8").splitlines()[-1])["flow"]["drop_reason_desc"].startswith("full")
+    nodes = tmp_path / "nodes.json"
+    info = {"kubeletVersion": "v1.30.0", "containerRuntimeVersion": "containerd://2.1.4", "osImage": HOSTILE}
+    node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "status": {"nodeInfo": info}}
+    nodes.write_text(json.dumps(node))
+    guarded = tmp_path / "guards.json"
+    policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": HOSTILE}}
+    guarded.write_text(json.dumps({**policy, "spec": {"rules": [{"name": HOSTILE, "validate": {}}]}}))
     return {
         "M": str(manifest),
         "A": str(anchored),
         "NP": str(reviewed),
         "NF": str(flows),
         "CO": str(compliance),
+        "GD": str(guarded),
+        "ND": str(nodes),
         "EV": str(events),
         "DEN": str(denial),
         "OUT": str(tmp_path / "out.json"),
@@ -701,6 +710,10 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy outage": [["-f", "M", "--complete"]],
     # Hostile exemption names are in tests/test_exemptions.py; the shared manifests hold none.
     "policy exemptions": [["-f", "M"]],
+    # M holds no security tool, so this one has its own: a policy with a hostile name that only reports.
+    "posture guards": [["-f", "GD"], ["--format", "yaml", "-f", "GD"], ["--format", "json", "-f", "GD"]],
+    # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
+    "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
@@ -838,6 +851,7 @@ NOT_DRIVEN: dict[str, str] = {
         [
             "admission review",
             "build analytics",
+            "build contents",
             "build audit",
             "build history",
             "code report",
@@ -849,6 +863,7 @@ NOT_DRIVEN: dict[str, str] = {
             "posture diff",
             "posture report",
             "rhacs compare",
+            "vuln compare",
             "vuln report",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "

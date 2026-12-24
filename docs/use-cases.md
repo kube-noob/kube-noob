@@ -253,6 +253,44 @@ kube-noob corpus advisories --online --cves CVE-2023-44487
 kube-noob search 'CVE-2023-44487 openshift haproxy router'
 ```
 
+### Which nodes run something with a published hole?
+
+```bash
+kubectl get nodes -o yaml > nodes.yaml
+kube-noob posture nodes -f nodes.yaml
+```
+
+It compares the kubelet, containerd and CRI-O of every node with the published fixes and with upstream's support dates,
+and names the version that has every fix it lists. Each finding links its advisory. It exits 0 when nothing was found,
+1 for at least one finding and 5 when something was not settled:
+
+- **A vendor's build** (OpenShift, EKS, GKE, k3s, or a version with a package suffix) below the upstream fix is not
+  determined. Vendors put fixes into older version numbers. A plain number, which some Debian and Ubuntu packages also
+  print, is read as upstream's and is a finding.
+- **A version the advisories leave open**, a release line newer than they were read for, or something like `2.3.4-dev`, which may or may not hold 2.3.4's fix.
+- **An old list.** 90 days after its last check, a node with nothing against it is not determined.
+
+Looked one up and it is patched? Pass `--accept` with the text the report prints under it, such as
+`--accept 'CVE-2026-53488=1.7.27-k3s1 (vendor build)'`. It covers that CVE in that version only, and stays in the report.
+
+A Node object does not carry the version of runc or of the NVIDIA toolkit, and the report says so each time. The list
+holds the fixes that matter most for a node, not every one there is. With more than 1,000 nodes, export them in parts
+with a label selector and give each file with `-f`.
+
+To judge the kubelet's settings too, save what the running kubelet uses, one file per node:
+
+```bash
+kubectl get --raw /api/v1/nodes/worker-1/proxy/configz > settings/worker-1.json
+kube-noob posture nodes -f nodes.yaml --kubelet-config settings/
+```
+
+It finds a kubelet that allows every request, one that accepts requests without a sign-in, and an open read-only port.
+The file's name is the node's; `--kubelet-config worker-1=saved.txt` names it for any other file.
+kube-noob never makes that request itself: it takes the `nodes/proxy` permission, which also allows running commands in
+every pod of the node. Have an administrator save the file. A `KubeletConfiguration` file works as well, but a flag or
+a drop-in file wins over it, so the answer is not determined until you pass `--no-kubelet-overrides`. CI opens a real
+kubelet on every Kubernetes version kube-noob supports, and compares what it then answers with what was said of it.
+
 ### Is this a known bug?
 
 `known-issues` matches an error or symptom against the issues Red Hat lists in the OpenShift 4.20, 4.21 and 4.22 release
@@ -1421,6 +1459,31 @@ kube-noob posture scan -f serving/     # per-component attack paths
 kube-noob --cluster-enabled posture scan --live -n model-serving
 ```
 
+### The scan is clean. Was there anything to scan?
+
+Removing the package database makes an image smaller and its scan empty, with every library still inside. A scanner looks
+up the packages an image says it has, and a clean report does not say that there were none:
+
+```bash
+mkdir img && docker save registry.example.com/web:1.4 | tar -x -C img
+kube-noob build contents --image-layout img/
+```
+
+That takes Docker 25 or later; `skopeo copy docker://IMAGE oci:img` works as well. It reads the image from disk, runs nothing of it, and finds:
+
+- **No package records**, or packages whose files are there and whose names were taken out of the records.
+- **An operating system that gets no more security updates.** The date is the image's own `SUPPORT_END`, else from a
+  table with a source for each family. Debian's LTS counts; support you pay for is told and does not.
+- **A setuid or setgid program no package owns.**
+- **A program, or a directory on PATH, that anybody in the container may rewrite.**
+
+It also tells what is ready for whoever gets in: a shell, an interpreter, a download tool. It exits 0 when nothing was
+found, 1 for a finding and 5 when something was not settled. An image that names no operating system and keeps no records,
+such as one built `FROM scratch`, is not settled: nothing in it says what it is made of. Neither is one with rpm's older
+database, as RHEL 8 has: it is found and not read. `--accept` takes the text the
+report prints under a finding. It names no CVE; run a scanner for those. CI compares what it reads in
+Debian, Alpine and UBI images with what their own package manager and files say.
+
 ### Which vulnerabilities matter here? Scanner output, VEX and reachability
 
 `vuln report` reads what your scanner already wrote: Trivy or Grype JSON, a CycloneDX or SPDX SBOM, or an RHACS
@@ -1451,6 +1514,30 @@ or medium without one, and a known-exploited one counts as at least high, so it 
 CycloneDX report's own analysis (`not_affected`, `resolved`) does not clear its findings unless you pass
 `--trust-report-vex`: whoever wrote the report could otherwise empty it. `--product` takes CPE prefixes down to a
 release (`cpe:/o:redhat:enterprise_linux:9`), so RHEL 8 statements never speak for a RHEL 9 image.
+
+### Two scanners disagree. Which one is right?
+
+Usually neither is wrong. One did not see a package, read another version of it, counts the source package where the
+other counts the binary, or leaves out what has no fix. Neither says so:
+
+```bash
+trivy image -f json --list-all-pkgs IMAGE > trivy.json
+grype --by-cve -o cyclonedx-json IMAGE > grype.json
+kube-noob vuln compare --same-image -r trivy.json -r grype.json
+```
+
+Every difference is grouped by the reason the two reports show, and one they do not prove is "not known". What is left
+under "their data disagree" is the part worth your time: both read the same package at the same version, and only one
+names the vulnerability. Look those up at your distribution. What one scanner found and left out, by your ignore rules
+or its own analysis, is listed as left out. It also lists what both name and rate differently.
+
+It exits 0 when they name the same vulnerabilities on the same packages, however each rates them, 1 when they differ and
+each difference has its reason, and 5 when one has none or the reports are not known to be of one image. The flags
+matter. `--list-all-pkgs` and `cyclonedx-json` make a report say which packages it read; without them "it did not see
+it" cannot be told from "it says it is fine". `--by-cve` makes Grype write the CVE where it has one, and not only
+GitHub's id. `--same-image` is your word that you scanned one image twice: Trivy and Grype often write no digest in
+common. It takes the scan formats `vuln report` takes, an RHACS image among them. An SBOM that names no vulnerability is
+refused, because it is not a scan. It decides nothing about which scanner is right.
 
 ### Which code findings matter? SAST output, the images that ship it and the pods that run it
 
@@ -1533,7 +1620,8 @@ shows how often `plan` was right on each cluster and every miss. A promise is wr
 look that settled nothing, so harm that was undone before anyone looked is there to see too. Each entry carries the
 digest of the one before it, and the last digest is kept beside the record, so taking a miss out shows; that does not stop
 someone from writing a new record or putting an older copy back. The record and the open promises stay in kube-noob's data directory, and nothing
-is sent anywhere.
+is sent anywhere. The command is kept as you typed it; a line that carries a credential, or a flag `plan` does not know,
+is not predicted at all.
 
 Three limits. Some of what `plan` warns of leaves no mark, such as a Service that was dark for a moment or a disruption
 budget that was broken; a "no" that rests only on those is checked and not scored. If someone else broke a Service of
@@ -1609,6 +1697,41 @@ platforms call some of their own webhooks by URL, so on those the answer is not 
 `--accept NAME` shows what such a webhook would refuse and does not count it. Its being down still counts. CI holds
 it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
 every Kubernetes version kube-noob supports.
+
+### Is that security tool protecting anything?
+
+A tool can be installed and do nothing: every policy only reports, the sensor is not on the control-plane nodes, or its
+alerts go nowhere. Export the objects and ask:
+
+```bash
+kubectl get nodes -o yaml > export/nodes.yaml
+kubectl -n falco get pods,daemonsets,deployments,configmaps -o yaml > export/falco.yaml
+kubectl -n kyverno get deployments -o yaml > export/kyverno.yaml
+kubectl get clusterpolicies,validatingpolicies -A -o yaml > export/policies.yaml
+kube-noob posture guards -f export/
+```
+
+Export the namespace of each tool you run, and its policies: `constraints` for Gatekeeper,
+`validatingadmissionpolicies,validatingadmissionpolicybindings`, `tracingpolicies,tracingpoliciesnamespaced`,
+`kubearmorpolicies`, `nvsecurityrules,nvclustersecurityrules`, and `securedclusters,securitypolicies` for Red Hat ACS. A
+kind your cluster does not have makes `kubectl get` fail, and one file holds up to 1,000 objects. The answer lists:
+
+- **Policies:** which block and which only report, for Kyverno, Gatekeeper, ValidatingAdmissionPolicy, KubeArmor,
+  NeuVector and Red Hat ACS. A tool whose every policy only reports is a finding, except Red Hat ACS, and so is a Tetragon policy written to
+  stop an attack and set to `monitor`. Beside Kyverno 1.20 or later, a ClusterPolicy is one that no longer runs.
+- **Sensors:** the nodes where no pod of Falco, Tetragon, KubeArmor, NeuVector or the Red Hat ACS collector is Ready, and
+  the ones where it was killed for memory. Windows, Fargate and virtual nodes and nodes that are not Ready are named and
+  not counted. A Ready pod is not proof that a sensor sees anything; the canary of
+  `kube-noob posture tripwires` is.
+- **Falco's own settings:** every output off, every rule off, or alerts that only reach the pod's own log.
+
+It exits 0 when nothing was found, 1 when a tool is not protecting and 5 when something was not settled, such as a tool
+with no policy in the files, or a ClusterPolicy without the Deployment that shows which Kyverno runs. Whether the
+admission webhook itself is installed is not judged. Reporting first is often on purpose: `--accept` takes the text the report prints under a
+finding, and for a sensor it takes one node at a time, so a new node without a sensor is still said.
+
+Red Hat ACS keeps its built-in policies in Central, not in the cluster, so its answer is never complete here. CI holds
+what is said of Kyverno and ValidatingAdmissionPolicy to a real API server; the rest rests on each tool's documentation.
 
 ### Which policy exemptions let through more than anybody meant?
 
