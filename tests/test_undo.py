@@ -198,6 +198,62 @@ def test_a_dropped_container_and_variable_come_back_to_their_places() -> None:
     assert _spec(c.get("Deployment", "web")) == plain["spec"]
 
 
+def test_a_container_that_went_does_not_send_the_rest_to_its_neighbour() -> None:
+    """A patch finds a container by its number, and that number moves when another is put back before it."""
+    box = {n: {"name": n, "image": f"{n}:1"} for n in ("app", "log", "side")}
+    box["log"]["args"] = ["-v"]
+    old = _web(template={"metadata": {"labels": {"app": "web"}}, "spec": {"containers": list(box.values())}})
+    c = Cluster(old)
+    left = [{"name": "new", "image": "new:1"}, {"name": "log", "image": "log:2"}]
+    patch = json.dumps({"spec": {"template": {"spec": {"containers": left}}}})
+    kept = _kept(c, f"kubectl patch deploy web --type=merge -p '{patch}'")
+    template = old["spec"]["template"]
+    c.edit(
+        "Deployment", "web", template={**template, "spec": {"containers": [*left, {"name": "mesh", "image": "m:1"}]}}
+    )
+    r = undo.undo([kept], c)
+    c.run(r)
+    boxes = _spec(c.get("Deployment", "web"))["template"]["spec"]["containers"]
+    assert {b["name"]: b for b in boxes} == {**box, "mesh": {"name": "mesh", "image": "m:1"}}, "each has its own"
+
+
+def test_what_two_commands_took_out_of_one_list_comes_back_in_its_order() -> None:
+    names = ["a", "b", "c"]
+    c = Cluster(_web(**_boxes([{"name": n, "image": "i"} for n in names])["spec"]))
+    records = []
+    for left in (["a", "c"], ["a"]):
+        body = _boxes([{"name": n, "image": "i"} for n in left])
+        records.append(_kept(c, f"kubectl patch deploy web --type=merge -p '{json.dumps(body)}'"))
+        c.edit("Deployment", "web", **body["spec"])
+    c.run(undo.undo(records, c))
+    assert [b["name"] for b in _spec(c.get("Deployment", "web"))["template"]["spec"]["containers"]] == names
+
+
+def test_the_last_container_is_not_taken_away() -> None:
+    c = Cluster(_web(template={"metadata": {}, "spec": {"containers": [{"name": "app", "image": "app:1"}]}}))
+    both = [{"name": "app", "image": "app:1"}, {"name": "new", "image": "new:1"}]
+    kept = _kept(c, f"kubectl patch deploy web --type=merge -p '{json.dumps(_boxes(both))}'")
+    c.edit("Deployment", "web", **_boxes(both[1:])["spec"])
+    r = undo.undo([kept], c)
+    assert r["verdict"] == "not-determined" and not r["commands"]
+
+
+def _boxes(held: list[Obj]) -> Obj:
+    return {"spec": {"template": {"metadata": {}, "spec": {"containers": held}}}}
+
+
+def test_a_change_of_labels_alone_is_kept_too() -> None:
+    c = Cluster(_web())
+    patch = json.dumps({"metadata": {"labels": {"team": "a"}, "annotations": {"example.com/n": "1"}}})
+    kept = _kept(c, f"kubectl patch deploy web --type=merge -p '{patch}'")
+    after = copy.deepcopy(c.get("Deployment", "web"))
+    after["metadata"] |= {"labels": {"team": "a"}, "annotations": {"example.com/n": "1"}}
+    c.put(after)
+    c.run(undo.undo([kept], c))
+    meta = c.get("Deployment", "web")["metadata"]
+    assert not meta["labels"] and not meta["annotations"]
+
+
 def test_a_value_like_a_password_is_never_written_down() -> None:
     c = Cluster(_web())
     doc = _kept(c, "kubectl delete deploy web")
