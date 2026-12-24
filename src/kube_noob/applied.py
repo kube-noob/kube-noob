@@ -132,6 +132,8 @@ def read(where: str, text: str) -> Evidence:
     """One node's evidence. What is cut short or damaged is said, and a process that ended half way is left out."""
     if len(text) > MAX_BYTES:
         raise NotEvidence(f"{where} is larger than {MAX_BYTES // 1024 // 1024} MiB")
+    if not text.strip():
+        raise NotEvidence(f"{where} is empty: the script did not run, or its output did not arrive")
     lines = text.replace("\r\n", "\n").split("\n")
     # `kubectl debug` and `oc debug` may say a line of their own first.
     start = next((i for i, line in enumerate(lines[:50]) if line == FORMAT), None)
