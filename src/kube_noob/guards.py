@@ -62,7 +62,7 @@ _KYVERNO_IMAGE = re.compile(r"(?:^|/)kyverno(?:[:@]|\Z)")
 _GATEKEEPER_IMAGE = re.compile(r"(?:^|/)gatekeeper(?:[:@]|\Z)")
 _TAG = re.compile(r":v?(\d{1,4})\.(\d{1,4})")
 #: Falco settings that change where alerts go or which rules run, as `-o` takes them.
-_FALCO_OPTION = re.compile(r"(stdout|file|syslog|program|http|grpc)_output|rules|priority|config_files")
+_FALCO_OPTION = re.compile(r"(stdout|file|syslog|program|http|grpc)_output|rules|priority|config_files|^-c|--config")
 #: Tetragon actions that stop something; the others only record.
 _STOPS = frozenset({"Sigkill", "Override", "Signal", "NotifyEnforcer"})
 _FALCO_OUTPUTS = ("stdout_output", "file_output", "syslog_output", "program_output", "http_output")
@@ -211,7 +211,7 @@ def _legacy_kyverno(spec: Obj) -> tuple[bool | None, str] | None:
         only = judged.count(False)
         return True, f"it blocks; {only} of its {len(judged)} checks only report" if only else "it blocks"
     if None in judged:
-        return None, "its failure action is neither Enforce nor Audit"
+        return None, "its failure action is not Enforce or Audit, or an override may audit in every namespace"
     return False, "its failure action is Audit"
 
 
@@ -382,7 +382,8 @@ def _on_nodes(tool: str, sets: list[Obj], pods: list[Obj], nodes: list[Obj], out
     """A tool may have one DaemonSet per processor or runtime, so a node is watched when any of them runs there."""
     full = " and ".join(f"{_ns(d)}/{_name(d)}" for d in sets)
     mine = [p for p in pods if [d for d in sets if _owned(p, d)]]
-    ready = {str(_sub(p, "spec", "nodeName")) for p in mine if _active(p) and _ready(p) is True}
+    working = [p for p in mine if _active(p) and _ready(p) is True]
+    ready = {str(_sub(p, "spec", "nodeName")) for p in working}
     counts = [_sub(d, "status", "numberReady") for d in sets]
     counted = sum(c for c in counts if isinstance(c, int))
     skipped = {_name(n): why for n in nodes if (why := _left_out(n)) and _name(n) not in ready}
@@ -397,13 +398,13 @@ def _on_nodes(tool: str, sets: list[Obj], pods: list[Obj], nodes: list[Obj], out
     )
     first = sets[0]
     fix = f"kubectl -n {_ns(first)} describe daemonset {_name(first)}, then add the missing toleration or fix the pod."
-    if not wanted or (mine and len(ready) < counted and without):
+    if not wanted or (mine and len(working) < counted and without):
         what = f"{tool} ({full}): on which nodes it runs is not known. Export the Nodes and all of its Pods too"
         out.open(f"{tool}:coverage", what)
     elif mine and without:
         title = f"{tool} does not run on {len(without)} of {len(wanted)} nodes"
         out.find(f"{tool}:no-sensor", "high", title, f"No pod of {full} is Ready there, so {why}", fix, without, True)
-    elif not mine and None in counts:
+    elif not mine and (None in counts or len(sets) > 1):
         out.open(f"{tool}:coverage", f"{tool} ({full}): on which nodes it runs is not known. Export its Pods too")
     elif not mine and counted < len(wanted):
         title = f"{tool} runs on {counted} of {len(wanted)} nodes"
@@ -499,8 +500,8 @@ def _mounts_more(pod: Any, extra: list[Any]) -> bool:
         for m in (mounts if isinstance(mounts, list) else [])
         if str(_sub(m, "name")) in held
     ]
-    places = [str(e).rstrip("/") for e in extra]
-    return bool([m for m in at for e in places if m == e or m.startswith(e + "/")])
+    places = [str(e.get("path") if isinstance(e, dict) else e).rstrip("/") for e in extra]
+    return bool([m for m in at for e in places if m == e or m.startswith(e + "/") or e.startswith(m + "/")])
 
 
 def _falco_yaml(o: Obj, full: str, out: _Report) -> None:
@@ -598,12 +599,14 @@ def _images(objects: list[Obj]) -> list[str]:
 
 def _kyverno_version(objects: list[Obj]) -> tuple[int, int] | None:
     seen = [m for i in _images(objects) if _KYVERNO_IMAGE.search(i) and (m := _TAG.search(i))]
-    return max((int(m[1]), int(m[2])) for m in seen) if seen else None
+    found = {(int(m[1]), int(m[2])) for m in seen}
+    # Two that differ on the one thing asked do not say which of them runs the policies.
+    return max(found) if found and (min(found) >= (1, 20)) is (max(found) >= (1, 20)) else None
 
 
 def _versionless(objects: list[Obj]) -> bool:
     images = [i for i in _images(objects) if _KYVERNO_IMAGE.search(i)]
-    return not images or bool([i for i in images if not _TAG.search(i)])
+    return not images or _kyverno_version(objects) is None or bool([i for i in images if not _TAG.search(i)])
 
 
 def _bindings(objects: list[tuple[str, Obj]], out: _Report) -> list[Policy]:
@@ -689,6 +692,16 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
         if _group(o) == "platform.stackrox.io" and o.get("kind") == "SecuredCluster":
             _secured_cluster(o, out)
     tools = sorted({p.tool for p in policies} | {t for t, _ in sensors})
+    for tool, image in ((KYVERNO, _KYVERNO_IMAGE), (GATEKEEPER, _GATEKEEPER_IMAGE)):
+        mine = [o for o in plain if [i for i in _images([o]) if image.search(i)]]
+        if mine and not [o for o in mine if _sub(o, "spec", "replicas") != 0]:
+            out.find(
+                f"{tool}:stopped",
+                "high",
+                f"{tool} is scaled to zero",
+                f"{', '.join(f'{_ns(o)}/{_name(o)}' for o in mine)} asks for no pod, so no policy of it is applied.",
+                f"kubectl -n {_ns(mine[0])} scale deployment {_name(mine[0])} --replicas=3",
+            )
     for tool, image, kinds in (
         (KYVERNO, _KYVERNO_IMAGE, "clusterpolicies,validatingpolicies"),
         (GATEKEEPER, _GATEKEEPER_IMAGE, "constraints"),

@@ -269,6 +269,18 @@ def test_kyverno_1_20_no_longer_runs_the_old_kinds() -> None:
     assert guards.exit_code(mirror) == 1, "a mirror keeps the name and not the path"
 
 
+def test_an_engine_scaled_to_zero_applies_nothing() -> None:
+    stopped = {**KYVERNO, "spec": {**KYVERNO["spec"], "replicas": 0}}
+    r = run(stopped, cluster_policy(rule(**ENFORCE)))
+    assert guards.exit_code(r) == 1 and titles(r) == "Kyverno is scaled to zero"
+
+
+def test_two_kyvernos_do_not_say_which_runs_the_policies() -> None:
+    stray = workload("Deployment", "ghcr.io/kyverno/kyverno:v1.20.0", ns="old")
+    r = run(KYVERNO, stray, cluster_policy(rule(**ENFORCE)))
+    assert guards.exit_code(r) == 5 and "which Kyverno runs" in open_(r)
+
+
 @pytest.mark.parametrize("image", ["reg.kyverno.io/kyverno/kyverno@sha256:" + "a" * 64, "x/kyverno:latest", None])
 def test_a_kyverno_of_unknown_version_may_no_longer_run_the_old_kinds(image: str | None) -> None:
     held = [cluster_policy(rule(**ENFORCE)), *([workload("Deployment", image)] if image else [])]
@@ -395,6 +407,15 @@ def test_one_tool_in_two_daemonsets_watches_the_nodes_of_both() -> None:
     assert r["findings"][0]["on"] == ["c"]
 
 
+def test_two_installations_on_one_node_are_not_one_on_two() -> None:
+    first, settings = falco(status={"numberReady": 1})
+    second = {**first, "metadata": {"name": "falco-b", "namespace": "sec"}}
+    held = [first, second, settings, node("a"), node("b")]
+    assert guards.exit_code(run(*held)) == 5, "two counts do not say they are on two nodes"
+    r = run(*held, pod("a"), pod("a", owner="falco-b"))
+    assert guards.exit_code(r) == 1 and r["findings"][0]["on"] == ["b"]
+
+
 def test_nodes_no_sensor_can_watch_are_named_and_not_counted() -> None:
     def labelled(name: str, **labels: str) -> dict[str, Any]:
         held = node(name)
@@ -411,6 +432,8 @@ def test_nodes_no_sensor_can_watch_are_named_and_not_counted() -> None:
     ]
     r = run(*falco(), node("a"), pod("a"), *odd)
     assert r["verdict"] == "ok" and all(n in str(r["notes"]) for n in ("win", "win2", "far", "virt", "down"))
+    seen = run(*falco(), odd[0], pod("win"))
+    assert seen["verdict"] == "ok" and "not counted" not in str(seen["notes"]), "one runs there after all"
     assert guards.exit_code(run(*falco(), down)) == 5, "with every node left out, nothing was judged"
 
 
@@ -508,7 +531,8 @@ def test_falco_rules_that_are_off() -> None:
     off, back = {"disable": {"rule": "*"}}, {"enable": {"rule": "Terminal shell in container"}}
     assert "every Falco rule" in titles(on_one({**HTTP, "rules": [off]}))
     assert "every Falco rule" in titles(on_one({**HTTP, "rules": [back, off]})), "the order counts"
-    assert on_one({**HTTP, "rules": [off, {"enable": {"tag": "*"}}]})["verdict"] == "ok"
+    r = on_one({**HTTP, "rules": [off, {"enable": {"tag": "*"}}]})
+    assert r["verdict"] == "ok" and "runs only" not in str(r["notes"])
     r = on_one({**HTTP, "rules": [off, back]})
     assert r["verdict"] == "ok" and "runs only these rules: Terminal shell" in str(r["notes"])
     assert "is switched off" in str(on_one({**HTTP, "rules": [{"disable": {"tag": "network"}}]})["notes"])
@@ -526,6 +550,7 @@ def test_a_falco_that_loads_nothing_or_reads_more_settings() -> None:
         return run(ds, settings, node("a"), pod("a"))
 
     assert guards.exit_code(options("-o", 'rules[]={"disable":{"rule":"*"}}')) == 5
+    assert guards.exit_code(options("-c", "/other/falco.yaml")) == 5
     assert options("/usr/bin/falco", "-pk", "-o", "json_output=true")["verdict"] == "ok"
     more = {**HTTP, "config_files": ["/etc/falco/config.d"]}
     ds, settings = falco(more)
@@ -534,6 +559,10 @@ def test_a_falco_that_loads_nothing_or_reads_more_settings() -> None:
     inside["volumes"].append({"name": "more", "configMap": {"name": "more"}})
     inside["containers"][0]["volumeMounts"] = [{"name": "more", "mountPath": "/etc/falco/config.d/"}]
     assert "also reads settings from config_files" in open_(run(ds, settings, node("a"), pod("a")))
+    for entry, at in (({"path": "/etc/falco/d", "strategy": "override"}, "/etc/falco/d"), ("/x/99.yaml", "/x")):
+        inside["containers"][0]["volumeMounts"][0]["mountPath"] = at
+        _, settings = falco({**HTTP, "config_files": [entry]})
+        assert "also reads settings" in open_(run(ds, settings, node("a"), pod("a"))), entry
 
 
 def test_a_word_anybody_may_use_is_not_a_sensor() -> None:
