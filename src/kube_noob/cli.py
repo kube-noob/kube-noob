@@ -3713,8 +3713,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="A manifest is a request; the runtime, its settings, a hook and the node's kernel decide. Compares "
         "running pods with what a node says of their processes: seccomp, capabilities, no_new_privs, user and groups, "
         "read-only root and mounts, AppArmor, SELinux, namespaces and the memory limit. It also finds processes that "
-        "have more than their container was given. A short script collects it: --script prints it, you read it and run "
-        "it as root on a node. It only reads. Nothing here reaches a node or the cluster. Exit codes: 0 everything is "
+        "have more than their container was given, containers on the node that no pod has, and namespaces whose "
+        "containers share their SELinux categories. A short script collects it: --script prints it, you read it and "
+        "run it as root on a node. It only reads. Nothing here reaches a node or the cluster. Exit codes: 0 everything is "
         "as asked, 1 something is not, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob posture "
         "applied node-a.txt -f pods.yaml",
     )

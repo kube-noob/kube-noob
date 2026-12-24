@@ -50,20 +50,30 @@ printf 'node\tapparmor/enabled\t%s\n' "$line"
 # shellcheck disable=SC2046  # six numbers, split on purpose
 set -- $(namespaces "$proc/1")
 printf 'node\tnamespaces\t%s\n' "$*"
+own=${2:-}
 
 seen=' '
 count=0
 for dir in "$proc"/[0-9]*; do
     first "$dir/cgroup"
     path=
+    other=
     while IFS= read -r line; do
+        other=${line#*:*:}
         # shellcheck disable=SC2254  # a pattern, on purpose
         case $line in
         *crio-conmon-*) ;;
         *$id64*) path=${line#*:*:} ;;
         esac
     done 2>/dev/null <"$dir/cgroup" || :
-    [ -n "$path" ] || continue
+    if [ -z "$path" ]; then
+        # Not a container by its cgroup. One that somebody started without Kubernetes may have any name, and still has
+        # process numbers of its own.
+        # shellcheck disable=SC2046
+        set -- $(namespaces "$dir")
+        if [ "$#" -ne 6 ] || [ -z "$own" ] || [ "$2" = "$own" ]; then continue; fi
+        path=${other:-/}
+    fi
 
     printf 'process\t%s\t%s\n' "${dir##*/}" "$path"
     while IFS= read -r line; do
