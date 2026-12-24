@@ -634,7 +634,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     nodes = tmp_path / "nodes.json"
     info = {"kubeletVersion": "v1.30.0", "containerRuntimeVersion": "containerd://2.1.4", "osImage": HOSTILE}
     node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "status": {"nodeInfo": info}}
-    # The same name on a node that failed, on a pool two of its nodes wait in, and on a pod that can be reached (G639).
+    # The same name on a node that failed, on a pool two of its nodes wait in, and on a pod that can be reached (G640).
     mco = "machineconfiguration.openshift.io/"
     failed = {mco + "state": "Degraded", mco + "reason": HOSTILE, mco + "desiredConfig": HOSTILE}
     waits = {mco + "currentConfig": HOSTILE, mco + "desiredConfig": HOSTILE, mco + "state": "Done"}

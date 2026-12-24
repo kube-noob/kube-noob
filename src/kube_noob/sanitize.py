@@ -489,7 +489,7 @@ def one_line(text: str) -> str:
 
 def argument(text: str) -> str:
     """``text`` as one argument of a command to paste into a shell, always in quotes. A name from a cluster is not
-    chosen by who pastes it (G639)."""
+    chosen by who pastes it (G640)."""
     return "'" + text.replace("'", "'\"'\"'") + "'"
 
 

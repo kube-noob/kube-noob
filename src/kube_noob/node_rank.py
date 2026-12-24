@@ -1,4 +1,4 @@
-"""Which node to patch first (G639): of the nodes something was found on, the ones an attacker gets to first.
+"""Which node to patch first (G640): of the nodes something was found on, the ones an attacker gets to first.
 
 A hole in a kubelet or a runtime is used from a pod on that node. So the order asks, one after the other:
 

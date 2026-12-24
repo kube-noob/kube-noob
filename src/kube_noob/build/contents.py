@@ -11,7 +11,7 @@ layout on disk and says:
 - which programs run with more rights than whoever starts them (setuid and setgid) and belong to no package;
 - which programs, and directories on PATH, anybody in the container may rewrite;
 - whether it carries something the node's runtime acts on: a label in the names containerd keeps for itself, or the
-  annotation of a checkpoint (G640).
+  annotation of a checkpoint (G641).
 
 It is not a vulnerability scanner and names no CVE. Nothing is extracted, and nothing in the image is run.
 """
@@ -59,8 +59,12 @@ _PIPED = re.compile(r"\b(?:curl|wget)\b[^|;&\n]{0,500}\|\s{0,20}(?:sudo\s{1,20})
 #: containerd copied an image's labels onto the container until the fix for CVE-2026-53488, and reads the ones in these
 #: names as its own (pkg/labels/validate.go, IsReserved, containerd 2.3.2).
 _RESERVED = ("containerd.io/", "io.cri-containerd")
-#: The restart monitor's label for where logs go: `binary://` runs a program of the node, `file://` writes to its disk.
-_LOG_URI = "containerd.io/restart.loguri"
+#: The restart monitor acts on containers with the first label, and sends their output where one of the others says:
+#: `binary://` runs a program of the node, and `file://`, or the path of the last one, which containerd takes up to 1.7,
+#: writes to its disk.
+_RESTART, _LOGS = "containerd.io/restart.status", ("containerd.io/restart.loguri", "containerd.io/restart.logpath")
+#: What a label and its name may hold together: containerd leaves out one that is longer (pkg/labels, Validate).
+_LONGEST = 4096
 #: What containerd and CRI-O take a checkpoint by, instead of an image.
 _CHECKPOINT = ("org.criu.checkpoint.container.name", "io.kubernetes.cri-o.annotations.checkpoint.name")
 _LABEL_DOC = "https://github.com/containerd/containerd/security/advisories/GHSA-xhf5-7wjv-pqxp"
@@ -436,25 +440,54 @@ def _judge_files(fs: oci.ImageFiles, held: _Records | None, out: _Report) -> Non
             out.notes.append(f"/{p}, which it starts, belongs to the user it runs as, who may rewrite it")
 
 
+def _short(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def _cut(text: str, most: int = 200) -> str:
+    """The start and the end: what is cut out is told, since the end is where a path goes."""
+    if len(text) <= most:
+        return repr(text)
+    return f"{text[: most // 2]!r} ... {text[-most // 2 :]!r} ({len(text)} characters)"
+
+
 def _judge_runtime(fs: oci.ImageFiles, out: _Report) -> None:
     """What in the image is meant for the runtime of the node and not for the program in it."""
-    reserved = sorted((k for k in fs.labels if k.startswith(_RESERVED)), key=lambda k: (k != _LOG_URI, k))
+    reserved = sorted((k for k in fs.labels if k.startswith(_RESERVED)), key=lambda k: (k not in _LOGS, k))
     for k in reserved[:_MANY]:
-        runs = k == _LOG_URI
-        value = f"Its value is {fs.labels[k][:200]!r}: a program containerd runs on the node, or a file there. "
-        out.find(
-            f"runtime-label:{k}",
-            "critical" if runs else "high",
-            f"it carries the label {k}, which containerd takes for its own",
-            f"{value if runs else ''}containerd before 1.7.33, 2.0.10, 2.1.9, 2.2.5 and 2.3.2 copies it to the "
-            "container and acts on it (CVE-2026-53488), and later ones leave it out. No image needs it. Source: "
-            f"{_LABEL_DOC}",
-            "Do not run the image before you know who put the label there. `kube-noob posture nodes` names the nodes "
-            "whose containerd would act on it.",
+        value = fs.labels[k]
+        copied = len(k.encode("utf-8", "replace")) + len(value.encode("utf-8", "replace")) <= _LONGEST
+        runs = k in _LOGS and copied and _RESTART in fs.labels
+        what = f"Its value is {_cut(value)}"
+        if runs:
+            what += ": a program containerd runs on the node, or a file there it writes to. "
+        elif k in _LOGS:
+            what += f", which containerd uses only beside {_RESTART}. "
+        else:
+            what += ". "
+        what += (
+            "containerd before 1.7.33, 2.0.10, 2.1.9, 2.2.5 and 2.3.2 copies it from the image to the container, where "
+            "its own parts look for such names (CVE-2026-53488), and later ones leave it out. "
+            if copied
+            else "It is too long for containerd to copy it to the container. "
         )
-    if len(reserved) > _MANY:
-        rest = f"it carries {len(reserved) - _MANY} more labels of that kind"
-        out.find("runtime-label:more", "high", rest, "Only the first are told one by one.", "See the ones above.")
+        known = k if re.fullmatch(r"[\w./-]{1,100}", k, re.ASCII) else _short(k)
+        out.find(
+            f"runtime-label:{known}@{_short(value)}",
+            "critical" if runs else "high",
+            f"it carries the label {k if len(k) <= 100 else _cut(k, 100)}, a name containerd keeps for itself",
+            f"{what}No image needs it. Source: {_LABEL_DOC}",
+            "Do not run the image before you know who put the label there. `kube-noob posture nodes` names the nodes "
+            "whose containerd has no fix.",
+        )
+    if rest := reserved[_MANY:]:
+        out.find(
+            f"runtime-label:more@{_short(''.join(f'{k}={fs.labels[k]};' for k in rest))}",
+            "high",
+            f"it carries {len(rest)} more labels of that kind",
+            "Only the first are told one by one.",
+            "See the ones above.",
+        )
     if named := next((k for k in _CHECKPOINT if k in fs.annotations), ""):
         out.find(
             "checkpoint",
@@ -489,8 +522,9 @@ def report(
 
     today = today or datetime.now(UTC).date()
     absent: list[str] = []
+    others: list[str] = []
     rows = []
-    for fs in oci.each(layout, _wanted, platform, absent):
+    for fs in oci.each(layout, _wanted, platform, absent, others):
         out = _Report()
         facts = _examine(fs, out, today)
         rows.append((fs.manifest, fs.platform, out, facts))
@@ -527,6 +561,7 @@ def report(
             for manifest, where, out, facts in rows
         ],
         "notInTheLayout": absent,
+        "notForLinux": others,
         "notAccepted": strays,
         "limits": _LIMITS,
     }
@@ -594,5 +629,6 @@ def text(r: dict[str, Any]) -> str:
                 lines.append(f"    looked into and fine? --accept {argument(u['acceptAs'])}")
         lines += [f"  worth knowing: {n}" for n in i["notes"]]
     lines += [f"not in the layout, so not read: {x}" for x in r["notInTheLayout"]]
+    lines += [f"not judged, because it is not for Linux: {x}" for x in r["notForLinux"]]
     lines += [f"not determined: {x}" for x in r["notAccepted"]]
     return "\n".join([*lines, "limits:", *(f"  - {x}" for x in r["limits"])])

@@ -1,4 +1,4 @@
-"""Whether a node runs the configuration its cluster wants, or waits in a paused or stuck rollout (G639).
+"""Whether a node runs the configuration its cluster wants, or waits in a paused or stuck rollout (G640).
 
 On OpenShift a node's operating system, kubelet settings and fixes arrive as one MachineConfig. Three places say where
 a node is, and each alone misleads (openshift/machine-config-operator, release-4.21, read 2026-12-24):

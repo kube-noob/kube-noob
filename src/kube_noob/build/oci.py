@@ -15,6 +15,7 @@ import io
 import posixpath
 import re
 import tarfile
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -124,9 +125,43 @@ def _small_blob(root: Path, digest: Any) -> bytes:
     return data
 
 
+class _Object(dict[str, Any]):
+    """A JSON object that still knows which of its names were written twice."""
+
+    twice: frozenset[str] = frozenset()
+
+
+def _object(pairs: list[tuple[str, Any]]) -> _Object:
+    out = _Object(pairs)
+    if len(out) != len(pairs):
+        out.twice = frozenset(k for k, n in Counter(k for k, _ in pairs).items() if n > 1)
+    return out
+
+
+#: The fields read of each part of an image, as the image specification spells them.
+_FIELDS = {
+    "index": ("manifests", "annotations"),
+    "manifest": ("config", "layers", "annotations"),
+    "image config": ("config", "history", "rootfs", "os", "architecture"),
+    "descriptor": ("digest", "mediaType", "platform", "annotations"),
+    "config of the image config": ("User", "Env", "Entrypoint", "Cmd", "Labels", "WorkingDir", "Volumes"),
+}
+
+
+def _odd(o: object, what: str) -> list[str]:
+    """Why a runtime reads ``o`` differently from this. The runtimes are written in Go: its JSON reader takes a field
+    in any spelling of upper and lower case, and joins one that is written twice. So a second `Labels`, or a `labels`,
+    is a way to show a scanner one image and the node another (G641)."""
+    if not isinstance(o, _Object):
+        return []
+    known = {f.casefold(): f for f in _FIELDS[what]}
+    bad = sorted(f for f in {known.get(k.casefold()) for k in o if k not in known.values() or k in o.twice} if f)
+    return [f"the {what} writes {', '.join(bad)} twice or in another spelling, and a runtime reads both"] if bad else []
+
+
 def _json(data: bytes, what: str) -> dict[str, Any]:
     try:
-        doc = sanitize.loads_bounded(data, sanitize.MAX_JSON_DEPTH_FILE)
+        doc = sanitize.loads_bounded(data, sanitize.MAX_JSON_DEPTH_FILE, object_pairs_hook=_object)
     except (ValueError, RecursionError) as exc:
         raise LayoutError(f"{what} is not JSON") from exc
     if not isinstance(doc, dict):
@@ -202,6 +237,11 @@ def scan(layout: Path, platform: str | None = None) -> ImageScan:
         labels=dict(list(labels.items())[:100]),
         layers=0,
     )
+    out.not_read += [
+        *_odd(manifest, "manifest"),
+        *_odd(config, "image config"),
+        *_odd(raw_cfg, "config of the image config"),
+    ]
     for e in env:
         name, _, value = e.partition("=")
         for hit in secrets.scan_text(f"{name}={value}", f"config Env {name}"):
@@ -420,16 +460,22 @@ _ATTESTATION = "attestation-manifest"
 
 
 def _leaves(
-    root: Path, index: dict[str, Any], chain: tuple[str, ...], out: list[tuple[dict[str, Any], tuple[str, ...]]]
+    root: Path,
+    index: dict[str, Any],
+    chain: tuple[str, ...],
+    out: list[tuple[dict[str, Any], tuple[str, ...]]],
+    odd: list[str],
 ) -> None:
+    odd += _odd(index, "index")
     for m in index.get("manifests") or []:
         if not isinstance(m, dict):
             continue
+        odd += _odd(m, "descriptor")
         digest = str(m.get("digest"))
         if m.get("mediaType") in _INDEX_TYPES:
             if len(chain) >= 3:
                 raise LayoutError("image indexes nested too deeply")
-            _leaves(root, _json(_small_blob(root, digest), "image index"), (*chain, digest), out)
+            _leaves(root, _json(_small_blob(root, digest), "image index"), (*chain, digest), out, odd)
         else:
             out.append((m, (*chain, digest)))
 
@@ -451,20 +497,24 @@ def each(
     keep: Callable[[str], bool] | None = None,
     platform: str | None = None,
     absent: list[str] | None = None,
+    others: list[str] | None = None,
 ) -> Iterator[ImageFiles]:
     """:func:`filesystems` one image at a time, so that a reader of many holds one.
 
     With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, up to
     :data:`MAX_KEPT` for the image. A file a later layer deleted stays in ``kept`` and is no longer in ``files``.
     ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
-    as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused."""
+    as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused.
+    An image for another operating system is left out, and named in ``others`` when a list is given."""
     root = layout
     if not (root / "oci-layout").is_file() or not (root / "index.json").is_file():
         raise LayoutError(f"{layout} is not an OCI image layout (no oci-layout and index.json)")
     if (root / "index.json").stat().st_size > MAX_MANIFEST:
         raise LayoutError("index.json is too large")
     leaves: list[tuple[dict[str, Any], tuple[str, ...]]] = []
-    _leaves(root, _json((root / "index.json").read_bytes(), "index.json"), (), leaves)
+    odd: list[str] = []
+    top = _json((root / "index.json").read_bytes(), "index.json")
+    _leaves(root, top, (), leaves, odd)
     found = False
     left_out: list[str] = []
     for desc, chain in leaves:
@@ -478,8 +528,11 @@ def each(
             named = f"{os_}/{arch}{variant}"
             if os_ != "linux" or arch in {"", "unknown"}:
                 left_out.append(f"{chain[-1]} ({named})")
+                if others is not None and "unknown" not in (os_, arch) and os_:
+                    others.append(named)
                 continue
-        if notes.get("vnd.docker.reference.type") == _ATTESTATION:
+        # The annotation alone does not keep a node from running the image: what is in it does.
+        if notes.get("vnd.docker.reference.type") == _ATTESTATION and _is_attestation(root, desc):
             left_out.append(f"{chain[-1]} (an attestation)")
             continue
         if platform and named not in ("", platform) and not named.startswith(f"{platform}/"):
@@ -490,10 +543,24 @@ def each(
             absent.append(named or chain[-1])
             continue
         found = True
-        yield _filesystem(root, desc, chain, named, str(layout), keep)
+        out = _filesystem(root, desc, chain, named, str(layout), keep)
+        out.not_read += odd
+        # `crane push --index` pushes the layout's own list as the index of the image.
+        out.annotations |= _pairs(top.get("annotations"))
+        yield out
     if not found:
         why = ", ".join(left_out[:5]) or "no manifests"
         raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
+
+
+def _is_attestation(root: Path, desc: dict[str, Any]) -> bool:
+    """Whether every layer is an in-toto statement, which no runtime unpacks."""
+    m = _DIGEST.match(str(desc.get("digest")))
+    if m and not (root / "blobs" / "sha256" / m[1]).exists():
+        return False  # not in the layout, which is told as of any other image
+    layers = _json(_small_blob(root, desc.get("digest")), "manifest").get("layers")
+    kinds = [x.get("mediaType") for x in layers if isinstance(x, dict)] if isinstance(layers, list) else []
+    return bool(kinds) and all(k == "application/vnd.in-toto+json" for k in kinds)
 
 
 def _pairs(v: object) -> dict[str, str]:
@@ -521,6 +588,12 @@ def _filesystem(
         cmd=_words(cfg.get("Cmd")),
         platform=platform,
         source=source,
+        not_read=[
+            *_odd(manifest, "manifest"),
+            *_odd(raw_desc, "descriptor"),
+            *_odd(config, "image config"),
+            *_odd(raw_cfg, "config of the image config"),
+        ],
     )
     if keep:
         out.user = str(cfg.get("User") or "")

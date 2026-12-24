@@ -1,7 +1,7 @@
 """``kube-noob posture nodes``: which nodes run a version without a published fix, or a kubelet anybody can use (G618).
 
 It also says whose operating system gets no more updates (`node_os`), which nodes wait for a configuration that does not
-come (`node_rollout`), and which node to patch first (`node_rank`) (G639).
+come (`node_rollout`), and which node to patch first (`node_rank`) (G640).
 
 It reads Node objects and, where given, the kubelet's settings. It reads files only and runs nothing on a node.
 
