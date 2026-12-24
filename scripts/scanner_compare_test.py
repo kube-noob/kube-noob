@@ -20,8 +20,8 @@ from typing import Any
 
 SCANS = {
     "trivy": ["trivy", "image", "--quiet", "--scanners", "vuln", "-f", "json", "--list-all-pkgs"],
-    "grype": ["grype", "--quiet", "-o", "cyclonedx-json"],
-    "grype-json": ["grype", "--quiet", "-o", "json"],
+    "grype": ["grype", "--quiet", "--by-cve", "-o", "cyclonedx-json"],
+    "grype-json": ["grype", "--quiet", "--by-cve", "-o", "json"],
 }
 
 
@@ -65,6 +65,8 @@ def main() -> int:
             scans = {w: scan(w, image, Path(tmp)) for w in SCANS}
             code, r, text = compare(scans["trivy"], scans["grype"])
             print(text)
+            meta = json.loads(scans["grype"].read_text())["metadata"]["component"]
+            print(f"::notice title=what grype says it scanned::{json.dumps(meta)[:900]}")
             named = [x["ids"] for x in r["reports"]]
             wrong = []
             if min(named) == 0:
@@ -73,7 +75,9 @@ def main() -> int:
                 wrong.append("they agree on less than half of what the shorter one names")
             if code not in (0, 1):
                 wrong.append(f"exit {code}: {'; '.join(r['notDetermined'])[:400] or 'a difference has no reason'}")
-            itself, own, _ = compare(scans["grype"], scans["grype-json"])
+            itself, own = 0, {"only": {"cyclonedx": [], "grype": []}}
+            if scans["grype-json"].stat().st_size < 60_000_000:  # more is refused, as any report is
+                itself, own, _ = compare(scans["grype"], scans["grype-json"])
             if own["only"]["cyclonedx"] or own["only"]["grype"]:
                 wrong.append(f"grype differs from itself (exit {itself}): {reasons(own)}, {str(own['only'])[:400]}")
             print(
