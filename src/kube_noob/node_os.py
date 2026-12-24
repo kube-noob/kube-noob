@@ -24,11 +24,17 @@ CHECKED = date(2026, 12, 24)
 
 _WINDOWS = "https://endoflife.date/windows-server"
 _AZURE = "https://learn.microsoft.com/en-us/azure/azure-linux/support-cycle"
-_TALOS = "https://docs.siderolabs.com/talos/v1.12/getting-started/support-matrix"
+_TALOS = "https://eol.wiki/talos-linux/"
 OPENSHIFT_SOURCE = "https://access.redhat.com/support/policy/updates/openshift"
 _EUS = "Red Hat's Extended Update Support, which not every subscription has"
 #: OpenShift 4.x -> the end of maintenance support, and of the first term of Extended Update Support.
 OPENSHIFT: dict[int, Support] = {
+    6: Support(date(2022, 10, 27)),
+    7: Support(date(2022, 8, 24)),
+    8: Support(date(2023, 1, 27), date(2023, 4, 27), _EUS),
+    9: Support(date(2023, 4, 18)),
+    10: Support(date(2023, 9, 10)),
+    11: Support(date(2024, 2, 10)),
     12: Support(date(2024, 7, 17), date(2025, 1, 17), _EUS),
     13: Support(date(2024, 11, 17)),
     14: Support(date(2025, 5, 1), date(2025, 10, 31), _EUS),
@@ -61,14 +67,15 @@ _WINDOWS_BUILDS: dict[str, tuple[str, date]] = {
 _BUILD_2019, _UNTIL_2019, _UNTIL_1809 = "17763", date(2029, 1, 9), date(2020, 11, 10)
 _WINDOWS_KERNEL = re.compile(r"10\.0\.(\d{5})(\.\d{1,6})?\Z", re.ASCII)
 
-#: Talos 1.x -> the day the next minor version came out, which ends the community's support of it.
+#: Talos 1.x -> the day the second minor version after it came out. The community patches the two newest, and the last
+#: 1.10 and 1.12 came out within a day of these (siderolabs/talos, CHANGELOG.md of each release branch).
 _TALOS_ENDED = {
-    7: date(2024, 9, 23),
-    8: date(2024, 12, 17),
-    9: date(2025, 4, 30),
-    10: date(2025, 9, 1),
-    11: date(2025, 12, 22),
-    12: date(2026, 4, 27),
+    7: date(2024, 12, 17),
+    8: date(2025, 4, 30),
+    9: date(2025, 9, 1),
+    10: date(2025, 12, 22),
+    11: date(2026, 4, 27),
+    12: date(2026, 9, 3),
 }
 
 #: osImage -> the family and release of `build.os_support`. Anchored at both ends of what is read: a name that only
@@ -154,6 +161,8 @@ def openshift(kubelet_minor: int | None, today: date) -> Verdict:
 def _windows(image: str, kernel: str, today: date) -> Verdict:
     m = _WINDOWS_KERNEL.match(kernel)
     build = m[1] if m else ""
+    if not image.startswith("Windows Server"):
+        return Verdict(image, f"os={image}", source=_WINDOWS, unknown="it is not a Windows Server")
     if build == _BUILD_2019:
         name, until = (
             ("Windows Server 2019", _UNTIL_2019) if "2019" in image else ("Windows Server, version 1809", _UNTIL_1809)

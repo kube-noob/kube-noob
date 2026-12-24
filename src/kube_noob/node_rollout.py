@@ -13,8 +13,10 @@ A node is in one pool: master before a custom pool before worker, and none at al
 
 Flatcar's update operator writes its own annotations; a node that has them waits for a reboot, or is kept from it.
 
-One export is one moment. An update that is running is not a finding, so long as it could still be done by then: the
-newest heartbeat in the files is the earliest the export can have been made, and the pool says since when it updates.
+One export is one moment, and nothing in it says when this rollout began: ``Updating`` has been true since any node was
+last not ready or cordoned. So an update that is under way is not determined, however long, and the report says since
+when the pool calls itself updating. With images built in the cluster a new build leaves no trace on the nodes at all;
+there only the pool's own ``Updated`` settles that its nodes are done.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import shlex
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from kube_noob.audit.podspec import selector_matches
@@ -36,9 +38,6 @@ _FLATCAR = "flatcar-linux-update.v1.flatcar-linux.net/"
 _POOL_DOC = "https://github.com/openshift/machine-config-operator/blob/release-4.21/docs/MachineConfigController.md"
 _FLATCAR_DOC = "https://github.com/flatcar/flatcar-linux-update-operator"
 _FAILED = ("Degraded", "Unreconcilable")
-_OPERATORS = ("In", "NotIn", "Exists", "DoesNotExist")
-#: A node is drained and restarted in minutes. An hour for each, one after the other and a day at least, is ample.
-_LEAST = timedelta(days=1)
 
 
 @dataclass(frozen=True)
@@ -61,7 +60,6 @@ class _Pool:
     paused: bool
     selector: Obj
     conditions: dict[str, Obj]
-    machines: int | None
     nodes: list[str] = field(default_factory=list)
 
 
@@ -109,16 +107,21 @@ def _selector(o: Obj) -> Obj | None:
     exprs = s.get("matchExpressions") or []
     if not isinstance(s.get("matchLabels") or {}, dict) or not isinstance(exprs, list):
         return None
-    good = all(isinstance(e, dict) and e.get("operator") in _OPERATORS and _strings(e.get("values")) for e in exprs)
-    return s if good else None
+    return s if all(_expression(e) for e in exprs) else None
 
 
-def _strings(v: object) -> bool:
-    return v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+def _expression(e: object) -> bool:
+    """One term as the operator's parser takes it: values with In and NotIn, and none with the other two."""
+    if not isinstance(e, dict) or not _text(e.get("key")):
+        return False
+    values = e.get("values") or []
+    if not isinstance(values, list) or not all(isinstance(x, str) for x in values):
+        return False
+    return e.get("operator") in (("In", "NotIn") if values else ("Exists", "DoesNotExist"))
 
 
 def _pools(files: Iterable[tuple[str, Sequence[Document]]], out: Rollout) -> tuple[dict[str, _Pool], dict[str, str]]:
-    """(the pools by name, the image each pool's MachineOSConfig reached last)."""
+    """(the pools by name, the image each pool's MachineOSConfig reached last: "" when it says none)."""
     pools: dict[str, _Pool] = {}
     images: dict[str, str] = {}
     for path, docs in files:
@@ -126,26 +129,36 @@ def _pools(files: Iterable[tuple[str, Sequence[Document]]], out: Rollout) -> tup
             o = doc.data
             if not isinstance(o, dict) or not _text(o.get("apiVersion")).startswith(_MCO):
                 continue
-            spec = _dict(o.get("spec"))
             if o.get("kind") == "MachineOSConfig":
-                pool = _text(_dict(spec.get("machineConfigPool")).get("name"))
-                images[pool] = _text(_dict(o.get("status")).get("currentImagePullSpec"))
-            if o.get("kind") != "MachineConfigPool":
-                continue
-            name = _text(_dict(o.get("metadata")).get("name"))
-            selector, paused = _selector(o), spec.get("paused")
-            target = _text(_dict(spec.get("configuration")).get("name"))
-            if not name or doc.duplicate_keys or selector is None or not target or paused not in (None, True, False):
-                where = f"MachineConfigPool {name}" if name else f"a MachineConfigPool at {path}:{doc.start_line}"
-                out.add(Said("", f"{where} cannot be read, so where its nodes are is not known"), "-")
-                continue
-            if name in pools:
-                out.add(Said("", f"MachineConfigPool {name} is in the files twice: give one export"), "-")
-                continue
-            count = _dict(o.get("status")).get("machineCount")
-            whole = count if isinstance(count, int) and not isinstance(count, bool) else None
-            pools[name] = _Pool(name, target, paused is True, selector, _conditions(o), whole)
+                _image(o, doc, f"{path}:{doc.start_line}", images, out)
+            elif o.get("kind") == "MachineConfigPool":
+                _pool(o, doc, f"{path}:{doc.start_line}", pools, out)
     return pools, images
+
+
+def _image(o: Obj, doc: Document, where: str, images: dict[str, str], out: Rollout) -> None:
+    pool = _text(_dict(_dict(o.get("spec")).get("machineConfigPool")).get("name"))
+    if not pool or doc.duplicate_keys or pool in images:
+        images[pool] = ""
+        why = "two MachineOSConfigs name one pool" if pool and not doc.duplicate_keys else "it cannot be read"
+        out.add(Said("", f"the MachineOSConfig at {where}: {why}, so the image its nodes should run is not known"), "-")
+        return
+    status = _dict(o.get("status"))
+    # Up to OpenShift 4.18 the field was spelled with a small s.
+    images[pool] = _text(status.get("currentImagePullSpec")) or _text(status.get("currentImagePullspec"))
+
+
+def _pool(o: Obj, doc: Document, where: str, pools: dict[str, _Pool], out: Rollout) -> None:
+    spec, name = _dict(o.get("spec")), _text(_dict(o.get("metadata")).get("name"))
+    selector, paused = _selector(o), spec.get("paused")
+    target = _text(_dict(spec.get("configuration")).get("name"))
+    if not name or doc.duplicate_keys or selector is None or not target or paused not in (None, True, False):
+        what = f"MachineConfigPool {name}" if name else f"a MachineConfigPool at {where}"
+        out.add(Said("", f"{what} cannot be read, so where its nodes are is not known"), "-")
+    elif name in pools:
+        out.add(Said("", f"MachineConfigPool {name} is in the files twice: give one export"), "-")
+    else:
+        pools[name] = _Pool(name, target, paused is True, selector, _conditions(o))
 
 
 def _pool_of(labels: dict[str, str], pools: dict[str, _Pool]) -> _Pool | list[str] | None:
@@ -260,21 +273,29 @@ def _openshift(
             "none of the MachineConfigPools given takes this node"
             if any_pools
             else "a node that waits for its turn, or whose pool is paused, looks up to date by itself. Add the pools: "
-            "oc get machineconfigpools,machineosconfigs -o yaml"
+            "oc get machineconfigpools -o yaml"
         )
         out.add(Said("", f"whether the node waits for a newer configuration: {why}", "rollout=no-pool"), name)
         return
-    if current != pool.target or current != desired or has != wants:
+    built = has is not None or wants is not None  # an empty one is an image that is still to come
+    if current != pool.target or current != desired or (built and (not has or has != wants)):
         waiting[pool.name].append(name)
         return
-    if (has is not None or pool.name in images) and has != images.get(pool.name):
-        if images.get(pool.name):
-            waiting[pool.name].append(name)
-        else:
-            why = "the node's system is an image built in the cluster, and the newest one is not in the files. Add "
-            why += "oc get machineosconfigs -o yaml"
+    if built or pool.name in images:
+        if not images.get(pool.name):
+            why = (
+                "the node's system is an image built in the cluster, and no MachineOSConfig in the files says which is "
+            )
+            why += "the newest. Add oc get machineosconfigs -o yaml"
             out.add(Said("", f"whether the node waits for a newer image: {why}", "rollout=no-image"), name)
-        return
+            return
+        if has != images[pool.name] or _true(pool, "ImageBuildDegraded"):
+            waiting[pool.name].append(name)
+            return
+        if not _true(pool, "Updated"):
+            why = f"pool {pool.name} does not say that all its nodes are updated, and an image can be under way"
+            out.add(Said("", f"whether the node waits for a newer image: {why}", f"rollout=image@{pool.name}"), name)
+            return
     if state != "Done":
         what = f"the node has its configuration and has not reported that it is done ({state or 'it says no state'})"
         out.add(Said("", what, f"rollout={name}:{state}"), name)
@@ -289,43 +310,34 @@ def _judge_pool(p: _Pool, late: list[str], taken: datetime | None, out: Rollout)
             f"pool-paused={p.name}@{p.target}",
             f"The pool wants {p.target}, and nothing reaches its nodes until it is resumed. Their own annotations can "
             "say they are up to date. A fix in the node's system or kubelet comes this way.",
-            f'oc patch machineconfigpool {shlex.quote(p.name)} --type merge -p \'{{"spec":{{"paused":false}}}}\' once the nodes may '
-            "restart.",
+            f"oc patch machineconfigpool {shlex.quote(p.name)} --type merge "
+            f'-p \'{{"spec":{{"paused":false}}}}\' once the nodes may restart.',
             _POOL_DOC,
             "pool-paused",
         )
     elif bad := _true(p, "NodeDegraded", "ImageBuildDegraded", "Degraded"):
         said = Said(
             "medium",
-            f"pool {p.name} is stuck ({bad}), and these nodes wait for its configuration",
+            f"pool {p.name} reports {bad}, and these nodes wait for its configuration",
             f"pool-stuck={p.name}@{p.target}",
-            f"The pool wants {p.target}. The operator stops at a node or a build that fails, and the rest waits.",
+            f"The pool wants {p.target}. A failed node takes the place of one that could be updated, and after a "
+            "failed build there is nothing to update to, so the rest can wait for good.",
             f"oc describe machineconfigpool {shlex.quote(p.name)} says what failed.",
             _POOL_DOC,
             "pool-stuck",
         )
     else:
         since = _when(_dict(p.conditions.get("Updating")).get("lastTransitionTime")) if _true(p, "Updating") else None
-        ran = taken - since if taken and since else None
-        limit = max(_LEAST, timedelta(hours=max(p.machines or 0, len(p.nodes))))
-        if since is None or ran is None or ran <= limit:
-            when = f", which has run since {since:%Y-%m-%d %H:%M} UTC" if since else ""
-            said = Said(
-                "",
-                f"an update of pool {p.name} is under way{when}: ask again when it is done",
-                f"rollout-running={p.name}@{p.target}",
-            )
-        else:
-            said = Said(
-                "medium",
-                f"the update of pool {p.name} has run for {ran.days} days, and these nodes are not done",
-                f"pool-stuck={p.name}@{p.target}",
-                f"It has been updating since {since:%Y-%m-%d} and wants {p.target}. At an hour for each node it would "
-                "be done. A pod that cannot be evicted is a common reason.",
-                f"oc describe machineconfigpool {shlex.quote(p.name)}, and look for a node that stays SchedulingDisabled.",
-                _POOL_DOC,
-                "pool-stuck",
-            )
+        long = ""
+        if since:
+            days = (taken - since).days if taken and taken > since else 0
+            long = f". The pool has said so since {since.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+            long += f", {days} day(s) before the export: look for a node that stays SchedulingDisabled" if days else ""
+        said = Said(
+            "",
+            f"pool {p.name} is being updated, or waits to be{long}. Ask again when it is done",
+            f"rollout-running={p.name}@{p.target}",
+        )
     for name in late:
         out.add(said, name)
 

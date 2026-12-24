@@ -290,10 +290,10 @@ oc get nodes,machineconfigpools -o yaml > nodes.yaml
 kube-noob posture nodes -f nodes.yaml
 ```
 
-It holds each node to the configuration its pool wants, and finds nodes that wait in a paused pool, in one that stopped
-at a failed node, or in an update that takes longer than an hour for each node, and nodes that are in two custom pools
-and so get nothing. An update that is still running is not determined: ask again when it is done. With systems built in
-the cluster, add `machineosconfigs`. On Flatcar it finds a node whose update waits for a reboot that somebody paused.
+It holds each node to the configuration its pool wants, and finds nodes that wait in a paused pool or in one with a
+failed node, nodes that failed themselves, and nodes that are in two custom pools and so get nothing. An update that is
+still running is not determined, and the report says since when the pool calls itself updating: ask again when it is
+done. With systems built in the cluster, add `machineosconfigs`. On Flatcar it finds a node whose update waits for a reboot that somebody paused.
 
 #### Which node first?
 

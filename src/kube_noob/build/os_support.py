@@ -45,17 +45,23 @@ _ESM, _ELS = "Ubuntu Pro, paid", "Red Hat's extended life cycle, paid"
 _LTSS = "SUSE's long-term service pack support, paid"
 #: (ID, release) -> its support. The release is VERSION_ID cut to what the family counts in: see `release`.
 SUPPORT: dict[tuple[str, str], Support] = {
+    ("debian", "8"): Support(date(2018, 6, 17), date(2020, 6, 30), _LTS),
     ("debian", "9"): Support(date(2020, 7, 6), date(2022, 6, 30), _LTS),
     ("debian", "10"): Support(date(2022, 6, 30), date(2024, 6, 30), _LTS),
     ("debian", "11"): Support(date(2024, 8, 14), date(2026, 8, 31), _LTS),
     ("debian", "12"): Support(date(2026, 7, 12), date(2028, 6, 30), _LTS),
     ("debian", "13"): Support(date(2028, 8, 9), date(2030, 6, 30), _LTS),
+    ("ubuntu", "14.04"): Support(date(2019, 4, 2), date(2024, 4, 2), _ESM),
     ("ubuntu", "16.04"): Support(date(2021, 4, 2), date(2026, 4, 2), _ESM),
     ("ubuntu", "18.04"): Support(date(2023, 5, 31), date(2028, 5, 31), _ESM),
     ("ubuntu", "20.04"): Support(date(2025, 5, 31), date(2030, 5, 31), _ESM),
     ("ubuntu", "22.04"): Support(date(2027, 5, 31), date(2032, 5, 31), _ESM),
     ("ubuntu", "24.04"): Support(date(2029, 5, 31), date(2034, 5, 31), _ESM),
     ("ubuntu", "26.04"): Support(date(2031, 4, 30), date(2036, 5, 31), _ESM),
+    ("ubuntu", "20.10"): Support(date(2021, 7, 22)),
+    ("ubuntu", "21.04"): Support(date(2022, 1, 20)),
+    ("ubuntu", "21.10"): Support(date(2022, 7, 14)),
+    ("ubuntu", "22.10"): Support(date(2023, 7, 20)),
     ("ubuntu", "23.04"): Support(date(2024, 1, 20)),
     ("ubuntu", "23.10"): Support(date(2024, 7, 12)),
     ("ubuntu", "24.10"): Support(date(2025, 7, 10)),

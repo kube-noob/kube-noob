@@ -65,7 +65,7 @@ def _runs(o: Any) -> bool:
 def _pods(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[dict[str, _On], list[str]]:
     """(what is on each node, why the picture is not whole)."""
     held = [d.data for _, docs in files for d in docs if isinstance(d.data, dict)]
-    kept = [o for o in held if o.get("kind") not in _LEFT_OUT and (o.get("kind") != "Pod" or _runs(o))]
+    kept = [o for o in held if str(o.get("kind")) not in _LEFT_OUT and (o.get("kind") != "Pod" or _runs(o))]
     pods = [o for o in kept if o.get("kind") == "Pod" and ap._get(o, "spec", "nodeName")]
     if not pods:
         return {}, []

@@ -487,6 +487,12 @@ def one_line(text: str) -> str:
     return out
 
 
+def argument(text: str) -> str:
+    """``text`` as one argument of a command to paste into a shell, always in quotes. A name from a cluster is not
+    chosen by who pastes it (G639)."""
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
 #: The service-message prefixes CI systems read ANYWHERE in a line: GitHub's legacy ``##[`` (actions/runner
 #: v2.321.0, src/Runner.Common/ActionCommand.cs, TryParse), Azure Pipelines' ``##vso[`` and TeamCity's
 #: ``##teamcity[``. One rule covers all three: ``##``, letters, ``[``.
