@@ -32,6 +32,8 @@ Obj = dict[str, Any]
 OTHER_IMAGE = "registry.k8s.io/pause:3.9"
 PATCH = json.dumps({"spec": {"template": {"spec": {"containers": [{"name": "c", "image": OTHER_IMAGE}]}}}})
 
+#: Which of the pods an autoscaler takes away is the ReplicaSet's choice: then only their number is compared.
+ANY = -1
 #: name, the command after `kubectl` ("" applies the files), how many old pods still run afterwards, how many new ones,
 #: whether the Service answers, and the verdict.
 CASES: list[tuple[str, str, int, int, bool, str]] = [
@@ -49,7 +51,7 @@ CASES: list[tuple[str, str, int, int, bool, str]] = [
     ("edit-order", "", 0, 3, True, "allow"),
     ("edit-written-out", "", 3, 0, True, "allow"),
     ("edit-autoscaler-lower", "", 2, 0, True, "allow"),
-    ("edit-autoscaler-fights", "scale deploy/web --replicas=6", 3, 1, True, "deny"),
+    ("edit-autoscaler-fights", "scale deploy/web --replicas=6", ANY, 4, True, "deny"),
 ]  # fmt: skip
 
 
@@ -142,13 +144,15 @@ def run_case(name: str, line: str, old: int, new: int, answers: bool, verdict: s
         if ran.returncode != 0:
             problems.append(f"the command failed: {ran.stderr.strip()[-300:]}")
 
-    def done(s: Obj) -> bool:
+    def count(s: Obj) -> tuple[int, int, bool]:
         stay = len(set(s["uids"]) & set(before["uids"]))
-        return (stay, len(s["uids"]) - stay, reached(ns)) == (old, new, answers) and s["ready"] == old + new
+        return (ANY, len(s["uids"]), reached(ns)) if old == ANY else (stay, len(s["uids"]) - stay, reached(ns))
+
+    def done(s: Obj) -> bool:
+        return count(s) == (old, new, answers) and s["ready"] == len(s["uids"])
 
     after = kind.settle(ns, done, 420, 12)
-    stay = len(set(after["uids"]) & set(before["uids"]))
-    seen = (stay, len(after["uids"]) - stay, reached(ns))
+    seen = count(after)
     if seen != (old, new, answers):
         problems.append(
             f"old pods, new pods and an answering Service: {seen}, and the case expects {(old, new, answers)}"
