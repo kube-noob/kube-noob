@@ -194,11 +194,17 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
             "spec.containers[].ports[]": dict, "spec.containers[].env": list, "spec.containers[].env[]": dict,
             "spec.initContainers": list, "spec.initContainers[]": dict, "spec.initContainers[].ports": list,
             "spec.initContainers[].ports[]": dict, "spec.hostNetwork": bool, "status.podIP": str,
+            "status.containerStatuses": list, "status.containerStatuses[]": dict,
+            "status.containerStatuses[].state": dict, "status.containerStatuses[].state.waiting": dict,
+            "status.containerStatuses[].restartCount": int, "status.initContainerStatuses": list,
+            "status.initContainerStatuses[]": dict, "status.initContainerStatuses[].state": dict,
+            "status.initContainerStatuses[].state.waiting": dict, "status.initContainerStatuses[].restartCount": int,
             "status.phase": str, "status.conditions": list, "status.conditions[]": dict, "spec.nodeName": str,
             "spec.volumes": list, "spec.volumes[]": dict, "spec.volumes[].persistentVolumeClaim": dict},
     "Deployment": {"spec": dict, "spec.replicas": int, "spec.strategy": dict, "spec.strategy.type": str,
                    "spec.strategy.rollingUpdate": dict, "spec.paused": bool},
-    "StatefulSet": {"spec": dict, "spec.replicas": int, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
+    "StatefulSet": {"spec": dict, "spec.ordinals": dict, "spec.ordinals.start": int,
+                    "spec.replicas": int, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
                     "spec.updateStrategy.rollingUpdate": dict, "spec.updateStrategy.rollingUpdate.partition": int,
                     "spec.volumeClaimTemplates": list, "spec.volumeClaimTemplates[]": dict,
                     "spec.persistentVolumeClaimRetentionPolicy": dict},
@@ -739,6 +745,8 @@ class _Model:
                 self.miss(
                     f"a rollout of {who} is under way, so whether its ready pods are the ones that go is not known"
                 )
+        if kind == "StatefulSet" and want != have and self._held_up_at(who, o, want, want > have):
+            return
         if want != have:
             plural = next(p for p, k, _ in _KINDS.values() if k == kind)
             self.effects.append(("replicas", plural, o, want))
@@ -890,6 +898,8 @@ class _Model:
         if not pods:
             return
         rolling = _sub(how, "rollingUpdate") or {}
+        if kind == "StatefulSet" and self._held_up(who, o, pods, rolling):
+            return
         if kind == "StatefulSet" and rolling.get("partition"):
             held = rolling["partition"]
             pods = [p for p in pods if _ordinal(p) >= held]
@@ -928,6 +938,64 @@ class _Model:
         says = f"{who}: {_count(n, 'pod')}, {down or 'none'} of the ready ones down at a time"
         self.out.replaces.append(says)
         self.rollouts[id(asked)] = says
+
+    def _held_up(self, who: str, o: Obj, pods: list[Obj], rolling: Obj) -> bool:
+        """Whether the update of a StatefulSet does not start, because of a pod that is broken already."""
+        from kube_noob import ordered
+
+        wants = _sub(o, "spec", "replicas")
+        stay, _ = ordered.split(o, pods, 1 if wants is None else wants, _ordinal)
+        broken = [p for p in stay if _ready(p) is False]
+        if not broken:
+            return False
+        first = broken[0]
+        why = ordered.trouble(first)
+        name = f"{_ns(first)}/{_name(first)}"
+        if not ordered.in_order(o):
+            most = _share(rolling.get("maxUnavailable"), "1", len(stay), up=False)
+            if most is None or len(broken) >= max(1, most):
+                self.miss(f"{who}: pod {name} is not ready, and from Kubernetes 1.35 on its update does not start "
+                          "until it is, even with Parallel; before that it does")  # fmt: skip
+            return False
+        if not why:
+            self.miss(f"the update of {who} starts only when pod {name} is ready, which it is not now")
+            return False
+        held = _ordinal(first) < (rolling.get("partition") or 0)
+        then = "" if held else ". The new template does not reach that pod either, until you delete it after the change"
+        self.out.blocks.append(f"the update of {who} does not start: pod {name} is not ready ({why}), and its "
+                               f"controller waits for that before it replaces any pod{then}")  # fmt: skip
+        return True
+
+    def _held_up_at(self, who: str, o: Obj, want: int, more: bool) -> bool:
+        """The same for another number of replicas. Stops the pods that do go."""
+        from kube_noob import ordered
+
+        if not ordered.in_order(o):
+            return False
+        pods = [p for p in self.pods_of("StatefulSet", o) if _active(p)]
+        stay, go = ordered.split(o, pods, want, _ordinal)
+        broken = sorted((p for p in pods if _ready(p) is False), key=_ordinal)
+        # Of the pods to remove, only the first broken one of all may go before it is ready.
+        stops = next((p for p in stay if _ready(p) is False), None)
+        gone: list[Obj] = []
+        if stops is None:
+            for p in go:
+                if _ready(p) is False and p is not broken[0]:
+                    stops = p
+                    break
+                gone.append(p)
+        if stops is None:
+            return False
+        name, why = f"{_ns(stops)}/{_name(stops)}", ordered.trouble(stops)
+        does = "adds no pod" if more else f"stops after {_count(len(gone), 'pod')}" if gone else "removes no pod"
+        if not why:
+            self.miss(f"{who} {does} until pod {name} is ready, which it is not now")
+            return False
+        self.touched.add(_ns(o))
+        self.stop(gone)
+        self.out.blocks.append(f"{who} {does}: pod {name} is not ready ({why}), and its controller waits for that. "
+                               "Deleting that pod makes it try again")  # fmt: skip
+        return True
 
     def drain(self) -> None:
         if len(self.args.positional) != 1:
