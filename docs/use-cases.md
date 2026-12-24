@@ -2578,7 +2578,6 @@ kube-noob --cluster-enabled plan 'kubectl delete clusterrolebinding metrics-read
 ```
 
 ```text
-kube-noob plan: deny
 takes away access that something running has:
   - ServiceAccount monitoring/agent may no longer list pods, nodes, and 6 pods run as it (monitoring/agent-2x9kq, ...)
 ```
