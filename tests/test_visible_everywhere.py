@@ -851,6 +851,7 @@ NOT_DRIVEN: dict[str, str] = {
         [
             "admission review",
             "build analytics",
+            "build contents",
             "build audit",
             "build history",
             "code report",

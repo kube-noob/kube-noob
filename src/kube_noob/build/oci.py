@@ -15,6 +15,7 @@ import io
 import posixpath
 import re
 import tarfile
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
@@ -326,6 +327,8 @@ def _scan_layer(
 MAX_PATHS = 500_000
 #: Symbolic links followed while resolving one path, as the kernel's own limit (path_resolution(7): 40).
 MAX_HOPS = 40
+#: Bytes of the files a reader asks for by name, for one image.
+MAX_KEPT = 64 * 1_048_576
 #: Where a shell lives in an image that has one. An image with none of them is distroless for this purpose.
 SHELL_PATHS = ("bin/sh", "bin/bash", "bin/ash", "bin/dash", "bin/busybox", "usr/bin/sh", "usr/bin/bash")
 
@@ -352,6 +355,13 @@ class ImageFiles:
     platform: str = ""
     #: The layout directory it was read from: every platform of one layout shares it.
     source: str = ""
+    #: The rest is only filled for a reader that asked for it (`filesystems(keep=...)`): USER, PATH and the history of
+    #: the config, (mode, uid, gid, size) of each file and directory, and what the files it named hold.
+    user: str = ""
+    path: str = ""
+    history: tuple[str, ...] = ()
+    meta: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    kept: dict[str, bytes] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -430,6 +440,21 @@ def filesystems(layout: Path) -> list[ImageFiles]:
     an entry for an unknown or non-Linux platform, is not an image a pod runs and is left out; a layout with nothing
     else is refused. Each layer is checked against its digest; one that does not match, or that cannot be read, is
     named in ``not_read`` and that view is incomplete. Bounded as :func:`scan` is, and by :data:`MAX_PATHS`."""
+    return list(each(layout))
+
+
+def each(
+    layout: Path,
+    keep: Callable[[str], bool] | None = None,
+    platform: str | None = None,
+    absent: list[str] | None = None,
+) -> Iterator[ImageFiles]:
+    """:func:`filesystems` one image at a time, so that a reader of many holds one.
+
+    With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, up to
+    :data:`MAX_KEPT` for the image. A file a later layer deleted stays in ``kept`` and is no longer in ``files``.
+    ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
+    as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused."""
     root = layout
     if not (root / "oci-layout").is_file() or not (root / "index.json").is_file():
         raise LayoutError(f"{layout} is not an OCI image layout (no oci-layout and index.json)")
@@ -437,7 +462,7 @@ def filesystems(layout: Path) -> list[ImageFiles]:
         raise LayoutError("index.json is too large")
     leaves: list[tuple[dict[str, Any], tuple[str, ...]]] = []
     _leaves(root, _json((root / "index.json").read_bytes(), "index.json"), (), leaves)
-    out: list[ImageFiles] = []
+    found = False
     left_out: list[str] = []
     for desc, chain in leaves:
         raw_notes = desc.get("annotations")
@@ -454,14 +479,28 @@ def filesystems(layout: Path) -> list[ImageFiles]:
         if notes.get("vnd.docker.reference.type") == _ATTESTATION:
             left_out.append(f"{chain[-1]} (an attestation)")
             continue
-        out.append(_filesystem(root, desc, chain, named, str(layout)))
-    if not out:
+        if platform and named not in ("", platform) and not named.startswith(f"{platform}/"):
+            left_out.append(f"{chain[-1]} ({named})")
+            continue
+        m = _DIGEST.match(str(desc.get("digest")))
+        if absent is not None and m and not (root / "blobs" / "sha256" / m[1]).exists():
+            absent.append(named or chain[-1])
+            continue
+        found = True
+        yield _filesystem(root, desc, chain, named, str(layout), keep)
+    if not found:
         why = ", ".join(left_out[:5]) or "no manifests"
         raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
-    return out
 
 
-def _filesystem(root: Path, desc: dict[str, Any], chain: tuple[str, ...], platform: str, source: str) -> ImageFiles:
+def _filesystem(
+    root: Path,
+    desc: dict[str, Any],
+    chain: tuple[str, ...],
+    platform: str,
+    source: str,
+    keep: Callable[[str], bool] | None,
+) -> ImageFiles:
     manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
     raw_desc = manifest.get("config")
     config_desc: dict[str, Any] = raw_desc if isinstance(raw_desc, dict) else {}
@@ -476,6 +515,11 @@ def _filesystem(root: Path, desc: dict[str, Any], chain: tuple[str, ...], platfo
         platform=platform,
         source=source,
     )
+    if keep:
+        out.user = str(cfg.get("User") or "")
+        out.path = next((e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")), "")
+        steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
+        out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
     if len(layers) > MAX_LAYERS:
         out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")
@@ -484,7 +528,7 @@ def _filesystem(root: Path, desc: dict[str, Any], chain: tuple[str, ...], platfo
     unpacked = [MAX_UNPACKED]
     for li, layer in enumerate(layers, 1):
         try:
-            _apply_layer(root, li, layer, out, unpacked)
+            _apply_layer(root, li, layer, out, unpacked, keep)
         except LayoutError as exc:
             out.not_read.append(f"layer {li}: {exc}")
         except (tarfile.TarError, OSError, EOFError) as exc:
@@ -492,7 +536,14 @@ def _filesystem(root: Path, desc: dict[str, Any], chain: tuple[str, ...], platfo
     return out
 
 
-def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, unpacked: list[int]) -> None:
+def _apply_layer(
+    root: Path,
+    li: int,
+    layer: dict[str, Any],
+    out: ImageFiles,
+    unpacked: list[int],
+    keep: Callable[[str], bool] | None,
+) -> None:
     digest = str(layer.get("digest"))
     media = str(layer.get("mediaType") or "application/vnd.oci.image.layer.v1.tar")
     if "nondistributable" in media or "foreign" in media:
@@ -503,6 +554,10 @@ def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, un
     files: dict[str, bool] = {}
     dirs: set[str] = set()
     links: dict[str, str] = {}
+    meta: dict[str, tuple[int, int, int, int]] = {}
+    kept: dict[str, bytes] = {}
+    room = MAX_KEPT - sum(len(v) for v in out.kept.values())
+    too_large: list[str] = []
     with path.open("rb") as fh:
         counted = _Counting(fh)
         stream = io.BufferedReader(_Budgeted(_opener(media, io.BufferedReader(counted)), unpacked))
@@ -526,6 +581,24 @@ def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, un
                     links[name] = member.linkname
                 elif member.isfile() or member.islnk():
                     files[name] = bool(member.mode & 0o111)
+                if keep is None or not name or member.issym() or base.startswith(".wh."):
+                    continue
+                meta[name] = (member.mode, member.uid, member.gid, member.size)
+                if name not in files or not keep(name):
+                    continue
+                if member.islnk():
+                    source = _fs_name(member.linkname)
+                    held = kept.get(source, out.kept.get(source))
+                    if held is None:
+                        too_large.append(name)
+                    else:
+                        kept[name] = held
+                elif member.size > room:
+                    too_large.append(name)
+                else:
+                    stream_of = tar.extractfile(member)
+                    kept[name] = stream_of.read() if stream_of else b""
+                    room -= member.size
         while counted.read(1 << 20):  # finish the hash over the rest of the blob
             pass
     if counted.sha.hexdigest() != digest.split(":", 1)[1]:
@@ -542,6 +615,13 @@ def _apply_layer(root: Path, li: int, layer: dict[str, Any], out: ImageFiles, un
         out.files.pop(p, None)
     out.files.update(files)
     out.links.update(links)
+    for p in files:
+        out.kept.pop(p, None)
+    out.meta.update(meta)
+    out.kept.update(kept)
+    out.not_read += [
+        f"layer {li}: /{p} was not read: too large, or a link to a file that was not" for p in too_large[:10]
+    ]
     out.dirs |= dirs
     if len(out.files) + len(out.links) + len(out.dirs) > MAX_PATHS:
         raise LayoutError(f"the image holds more than {MAX_PATHS} paths; the rest were not kept")
