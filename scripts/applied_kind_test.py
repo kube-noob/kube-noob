@@ -92,7 +92,7 @@ def first_process(text: str, ident: str) -> applied.Process:
 
 def tamper(node: str, text: str, ids: dict[str, str]) -> None:
     pid = {n: str(first_process(text, ident).pid) for n, ident in ids.items()}
-    on(node, "nsenter", "-t", pid["applied-root-remounted"], "-m", "mount", "-o", "remount,rw,bind", "/")
+    on(node, "nsenter", "-t", pid["applied-root-remounted"], "-m", "-p", "mount", "-o", "remount,rw,bind", "/")
     found = on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids['applied-limit-taken-off']}*").split()
     on(node, "sh", "-c", 'echo max > "$1/memory.max"', "sh", found[0])
     group = on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids['applied-stranger']}*").split()[0]
