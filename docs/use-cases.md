@@ -1794,6 +1794,37 @@ finding, and for a sensor it takes one node at a time, so a new node without a s
 Red Hat ACS keeps its built-in policies in Central, not in the cluster, so its answer is never complete here. CI holds
 what is said of Kyverno and ValidatingAdmissionPolicy to a real API server; the rest rests on each tool's documentation.
 
+### Did the settings arrive? What the kernel really applies
+
+A scanner reads what a manifest asks for. What a process gets is decided later, on the node, by the runtime, its
+settings, a hook and the kernel, and none of them reports back. A privileged container that also asks for
+`seccompProfile: RuntimeDefault` runs without a filter. `capabilities.add` gives nothing to a process that is not root.
+And whoever has been on the node may have made a read-only root writable, or put a shell into a container.
+
+```bash
+kube-noob posture applied --script > node-evidence.sh
+```
+
+Read it: it is about a hundred lines of shell that read `/proc` and `/sys`, print, and write nothing. It leaves out command
+lines and environments, since those hold passwords. Then run it on a node as root. Where you have no shell there, a debug
+pod does (it stays behind until you delete it):
+
+```bash
+kubectl debug node/NODE -i --quiet --profile=sysadmin --image=busybox:1.36 -- chroot /host sh < node-evidence.sh > NODE.txt
+kubectl get pods -A -o yaml > pods.yaml
+kube-noob posture applied NODE.txt -f pods.yaml
+```
+
+For each container it says what was asked, what the kernel has, and where a reason is known, why: seccomp, capabilities,
+`no_new_privs`, user and groups, read-only root and mounts, AppArmor, SELinux, namespaces and the memory limit. OPEN is less
+protection than was asked, SHORT is something asked for and not given. A process with more than its container was given is
+said first: those settings only ever get stricter from parent to child, so nothing in the container can have started it.
+What is in place and not asked for is listed too, which settles many a finding of a manifest scanner.
+
+It exits 0 when everything is as asked, 1 when something is not and 5 when it could not be told, such as a container in a
+gVisor or Kata sandbox. The node's own kernel is the witness, so this does not prove that a node is clean. CI makes the
+pods, changes three of them on the node, and compares what the script reads with what the kernel says inside.
+
 ### If somebody takes one node, what else do they get?
 
 Whoever escapes a container onto its node can read the token of every pod there. So one escape costs every account that

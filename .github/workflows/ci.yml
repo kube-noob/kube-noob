@@ -1045,6 +1045,8 @@ jobs:
         run: python scripts/rehearse_kind_test.py --image "$NODE_IMAGE" --out rehearse.json
         env:
           NODE_IMAGE: ${{ matrix.node }}
+      - name: Pods ask for things and three are changed behind their back, and the node's kernel says which (G634)
+        run: python scripts/applied_kind_test.py --out applied.json
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
@@ -1063,6 +1065,7 @@ jobs:
             plan-pod-security.json
             plan-takes-back.json
             rehearse.json
+            applied.json
             webhook-outage.json
           if-no-files-found: ignore
 

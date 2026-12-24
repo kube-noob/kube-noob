@@ -3684,6 +3684,35 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "and not counted; repeat",
     )
 
+    pap = posub.add_parser(
+        "applied",
+        help="What the kernel really applies to each container, against what its manifest asks for",
+        description="A manifest is a request; the runtime, its settings, a hook and the node's kernel decide. Compares "
+        "running pods with what a node says of their processes: seccomp, capabilities, no_new_privs, user and groups, "
+        "read-only root and mounts, AppArmor, SELinux, namespaces and the memory limit. It also finds processes that "
+        "have more than their container was given. A short script collects it: --script prints it, you read it and run "
+        "it as root on a node. It only reads. Nothing here reaches a node or the cluster. Exit codes: 0 everything is "
+        "as asked, 1 something is not, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob posture "
+        "applied node-a.txt -f pods.yaml",
+    )
+    pap.add_argument("evidence", nargs="*", metavar="NODE.txt", help="what the script printed on a node; several nodes")
+    pap.add_argument("--script", action="store_true", help="print the script that collects it, and nothing else")
+    pap.add_argument(
+        "-f",
+        "--file",
+        action="append",
+        default=[],
+        help="the pods with their status (kubectl get pods -A -o yaml), and RuntimeClasses if there are any; repeat",
+    )
+    pap.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it, such as 'shop/web/app:groups': shown and "
+        "not counted; repeat",
+    )
+
     pos = posub.add_parser(
         "off-switch",
         help="Who can switch your security tools off: which accounts, users and groups, and by which right",
@@ -7746,6 +7775,42 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     return onenode.exit_code(report)
 
 
+def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture applied` (G634)."""
+    from kube_noob import applied
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if a.script:
+        if a.evidence or a.file or a.accept:
+            raise ConfigError("--script only prints the script: give nothing else with it")
+        sys.stdout.write(applied.script())
+        return 0
+    if not a.evidence or not a.file:
+        raise ConfigError(
+            "give what the script printed on a node, and the pods with -f. The script: kube-noob posture applied "
+            "--script > node-evidence.sh"
+        )
+    texts = []
+    for name in a.evidence:
+        with open(name, "rb") as f:
+            held = f.read(applied.MAX_BYTES + 1)
+        if len(held) > applied.MAX_BYTES:
+            raise ConfigError(f"{name} is larger than {applied.MAX_BYTES // 1024 // 1024} MiB")
+        texts.append((name, held.decode("utf-8", "replace")))
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    try:
+        report = applied.report(texts, files, a.accept)
+    except applied.NotEvidence as exc:
+        raise ConfigError(str(exc)) from None
+    if a.format == "text":
+        _tprint(applied.text(report))
+    else:
+        _emit(report, fmt)
+    return applied.exit_code(report)
+
+
 def _posture_off_switch(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture off-switch` (G624)."""
     from kube_noob import offswitch
@@ -7780,6 +7845,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "guards": _posture_guards,
         "one-node": _posture_one_node,
         "off-switch": _posture_off_switch,
+        "applied": _posture_applied,
     }
     if run := whole.get(a.posture_cmd):
         with _whole_cluster(f"posture {a.posture_cmd}"):
