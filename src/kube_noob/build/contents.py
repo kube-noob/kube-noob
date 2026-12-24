@@ -185,7 +185,7 @@ def _rpm(fs: oci.ImageFiles) -> _Records | None:
             log = _bytes_size(fs, f"{p}-wal")
             read = None if log else rpmdb.packages(held)
             if read is None:
-                why = "has changes in a log beside it" if log else "is damaged or is not one rpm wrote"
+                why = "has unwritten changes beside it" if log else "is damaged"
                 return _Records("rpm", None, unread=f"/{p} {why}")
             return _Records("rpm", len(read), _real(fs, [f for files in read for f in files]))
         # Packages.db (NDB) starts with its name, Packages (Berkeley DB, hash) has its number at byte 12.
@@ -266,7 +266,7 @@ def _judge_records(fs: oci.ImageFiles, system: dict[str, str], out: _Report) -> 
         return None
     if held.unread:
         out.open(
-            f"records-unread:{subject}",
+            f"records-unread:{subject}: {held.unread}",
             f"{held.unread}: how many packages it names is not known, so neither is whether a scanner sees them all",
         )
     if held.unnamed:
