@@ -135,7 +135,9 @@ def story(home: Path, log: Log) -> list[str]:
     must(
         code == 1 and [x["pod"] for x in seen["read"]] == [f"{NS}/{pod}"], "the decoy names the pod that lost its token"
     )
-    must(bool(seen["used"]) and all(x["from"] and x["refused"] for x in seen["used"]),
+    # kubectl asks what the API holds first, which every account may.
+    tried = [x for x in seen["used"] if "secrets" in x["what"]]
+    must(bool(tried) and all(x["refused"] for x in tried) and all(x["from"] for x in seen["used"]),
          "it says from which address its token was used")  # fmt: skip
 
     report, scripts = steps.ask(NS, pod, "--audit-log", log.now())
