@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
-X86_64 = 0xC000003E
+X86_64, X86 = 0xC000003E, 0x40000003
 _OPS = {"NE": 1, "LT": 2, "LE": 3, "EQ": 4, "GE": 5, "GT": 6, "MASKED_EQ": 7}
 _ACTIONS = {"KILL": 0, "KILL_THREAD": 0, "KILL_PROCESS": 0x80000000, "TRAP": 0x30000, "TRACE": 0x7FF00001,
             "LOG": 0x7FFC0000, "ALLOW": 0x7FFF0000, "NOTIFY": 0x7FC00000}  # fmt: skip
@@ -56,9 +56,14 @@ def _context(lib: Any, default: int) -> Iterator[Any]:
         lib.seccomp_release(ctx)
 
 
-def build(lib: Any, default: tuple[str, int | None], rules: Iterable[dict[str, Any]]) -> list[tuple[int, ...]] | None:
+def build(
+    lib: Any, default: tuple[str, int | None], rules: Iterable[dict[str, Any]], x86: bool = False
+) -> list[tuple[int, ...]] | None:
     """The filter's instructions, or None when libseccomp refuses a rule. ``rules`` are those of a profile file."""
     with _context(lib, action(*default)) as ctx:
+        if x86:
+            lib.seccomp_arch_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            assert lib.seccomp_arch_add(ctx, X86) == 0
         for r in rules:
             act = action(r["action"], r.get("errnoRet"))
             if act == action(*default):
@@ -85,9 +90,9 @@ def build(lib: Any, default: tuple[str, int | None], rules: Iterable[dict[str, A
     return [struct.unpack("<HBBI", raw[i : i + 8]) for i in range(0, len(raw), 8)]
 
 
-def run(program: Sequence[tuple[int, ...]], nr: int, args: Sequence[int] = ()) -> int:
+def run(program: Sequence[tuple[int, ...]], nr: int, args: Sequence[int] = (), arch: int = X86_64) -> int:
     """What the filter answers for one call: a classic BPF machine, as far as libseccomp uses it."""
-    data = struct.pack("<iIQ6Q", nr, X86_64, 0, *[*args, 0, 0, 0, 0, 0, 0][:6])
+    data = struct.pack("<iIQ6Q", nr, arch, 0, *[*args, 0, 0, 0, 0, 0, 0][:6])
     memory = [0] * 16
     acc = at = 0
     while True:

@@ -3666,7 +3666,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "seccomp",
         help="What a seccomp profile lets through, as containerd and CRI-O read it",
         description="Reads seccomp profiles, the JSON files a pod names with seccompProfile type Localhost, and says "
-        "which dangerous calls each lets through that the runtime's default refuses. containerd and CRI-O read one "
+        "which dangerous calls each lets through that containerd's default refuses. containerd and CRI-O read one "
         "file differently: Docker's own profile, given to a pod on containerd, allows every container to mount and to "
         "load kernel modules. Offline: it reads files and applies nothing. Exit codes: 0 nothing found, 1 at least one "
         "finding, 2 a usage error, 5 not determined. Example: kube-noob posture seccomp -f profiles/app.json",
@@ -7789,6 +7789,9 @@ def _posture_seccomp(a: argparse.Namespace, fmt: str) -> int:
                     files.append((name, ValueError("it is no file that can be read")))
                     continue
             try:
+                if given != "-" and p.stat().st_size > seccomp.MOST_BYTES:
+                    files.append((name, ValueError(f"it is larger than {seccomp.MOST_BYTES >> 20} MiB: no profile is")))
+                    continue
                 files.append((name, _read(given if given == "-" else str(p))))
             except (OSError, UnicodeDecodeError) as exc:
                 if p is path and isinstance(exc, OSError):

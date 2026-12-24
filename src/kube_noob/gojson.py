@@ -38,22 +38,34 @@ def loads(data: str | bytes) -> Any:
     return sanitize.loads_bounded(data, limit, object_pairs_hook=_object, parse_constant=_no_number)
 
 
+_SAME: dict[int, int | str] = {
+    **{upper: upper + 32 for upper in range(ord("A"), ord("Z") + 1)},
+    0x17F: "s",
+    0x212A: "k",
+}
+
+
+def _fold(name: str) -> str:
+    """A field's name as Go compares it: upper and lower case of ASCII, the long s and the Kelvin sign."""
+    return name.translate(_SAME)
+
+
 def odd(o: object, fields: Iterable[str]) -> list[str]:
     """Which of ``fields`` the object writes twice, or in another spelling."""
     if not isinstance(o, Object):
         return []
-    known = {f.casefold(): f for f in fields}
-    return sorted({f for k in o if (f := known.get(k.casefold())) and (k != f or k in o.twice)})
+    known = {_fold(f): f for f in fields}
+    return sorted({f for k in o if (f := known.get(_fold(k))) and (k != f or k in o.twice)})
 
 
 def fields(o: dict[str, Any], names: Iterable[str]) -> tuple[dict[str, Any], list[str]]:
     """The object with each field under its own name, in whatever spelling it was written, and which of them it holds
     more than once. Go joins the copies of those, so what they come to is not settled."""
-    known = {f.casefold(): f for f in names}
+    known = {_fold(f): f for f in names}
     out: dict[str, Any] = {}
     twice = set()
     for k, v in o.items():
-        if name := known.get(k.casefold()):
+        if name := known.get(_fold(k)):
             if name in out or (isinstance(o, Object) and k in o.twice):
                 twice.add(name)
             out[name] = v

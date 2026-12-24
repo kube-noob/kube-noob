@@ -294,6 +294,57 @@ def test_the_calls_of_32_bit_programs_count_where_the_file_opens_them() -> None:
     assert "lets-mounts" in found(run(mapped, "CRI-O")) and run(mapped, "containerd")["verdict"] == "ok"
 
 
+def test_a_32_bit_program_gets_any_family_where_socket_is_allowed_for_one() -> None:
+    both = ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"]
+    r = run(profile(*SMALL, architectures=both))
+    assert r["verdict"] == "ok" and "socket of any family" in notes(r)
+    assert "any family" not in notes(run(profile(*SMALL)))
+    assert "any family" not in notes(run(profile(rule("socketcall", ERRNO, errnoRet=2), *SMALL, architectures=both)))
+    arm = ["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"]
+    r = run(profile(rule("socketcall usr26 get_tls"), *SMALL, architectures=arm))
+    assert "any family" not in notes(r) and "no call of" not in notes(r), "Arm has no socketcall, and has the others"
+
+
+@needs_library
+def test_libseccomp_drops_the_family_for_socketcall() -> None:
+    assert LIB is not None
+    program = libseccomp.build(LIB, (ERRNO, None), FAMILIES, x86=True)
+    assert program is not None
+    assert libseccomp.run(program, 102, (1, 0), arch=libseccomp.X86) == 0x7FFF0000
+    assert libseccomp.run(program, 102, (2, 0), arch=libseccomp.X86) == 0x50001
+
+
+def test_crio_drops_what_is_not_for_the_container_before_it_looks_for_a_filter() -> None:
+    o = {"syscalls": [rule("mount", includes={"caps": ["CAP_SYS_ADMIN"]})]}
+    assert "off" in found(run(o, "CRI-O")) and "refused" in found(run(o, "containerd"))
+
+
+def test_an_accepted_finding_is_not_that_of_another_file_with_the_same_name() -> None:
+    text = json.dumps(profile(rule("mount"), *SMALL))
+    first = seccomp.report([("a/app.json", text)])
+    ids = [f["acceptAs"] for f in first["profiles"][0]["findings"]]
+    both = seccomp.report([("a/app.json", text), ("b/app.json", text)], ids)
+    assert [f["accepted"] for p in both["profiles"] for f in p["findings"]] == [True, False]
+
+
+def test_only_what_go_folds_is_folded() -> None:
+    assert run(json.dumps(profile(*SMALL, **{"\ufb02ags": ["bogus"]})))["verdict"] == "ok"
+    assert "refused" in found(run(json.dumps(profile(*SMALL, **{"FLAG\u017f": ["bogus"]}))))
+
+
+def test_a_file_too_large_for_a_profile_is_open(tmp_path: Path) -> None:
+    (tmp_path / "small.json").write_text(json.dumps(profile(*SMALL)))
+    with (tmp_path / "huge").open("wb") as f:
+        f.truncate(seccomp.MOST_BYTES + 1)
+    assert main(["posture", "seccomp", "-f", str(tmp_path)]) == 5
+
+
+def test_two_that_fit_with_different_answers_are_open() -> None:
+    held = [rule("mount", "SCMP_ACT_NOTIFY", arg("LT", 2048)), rule("mount", ALLOW, arg("EQ", 5))]
+    r = run(profile(*held, *SMALL))
+    assert "not seen to hold" in open_(r) and seccomp.exit_code(r) == 5
+
+
 def test_a_call_newer_than_the_table_counts() -> None:
     assert "open_tree_attr" in found(run(profile(rule("open_tree_attr"), *SMALL)))["lets-mounts"]["title"]
 

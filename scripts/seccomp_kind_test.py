@@ -33,7 +33,7 @@ NAMESPACES = 0x7E020000
 
 OLD = 1_000_000  # added to the number of a call that is made as a 32-bit program makes it
 #: Calls only a 32-bit program has: their numbers there
-ONLY32 = {"umount": 22, "stime": 25, "clock_settime64": 404, "vm86": 166, "vm86old": 113}
+ONLY32 = {"umount": 22, "stime": 25, "clock_settime64": 404, "vm86": 166, "vm86old": 113, "socketcall": 102}
 
 #: Asks for each "label nr arg arg arg" of its input in a process of its own, and prints the error or 0, or -1 for one
 #: that did not live to tell.
@@ -114,7 +114,8 @@ def profiles() -> dict[str, Obj]:
                      {**rule("socket", ALLOW, ("EQ", 2, 0)), "args": [{"index": 1, "op": "SCMP_CMP_EQ", "value": 2}]}]},
         # A 32-bit program's calls: the same names with the architecture listed and without it
         "old": {"defaultAction": ERRNO, "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"],
-                "syscalls": [rule(f"{every} umount stime clock_settime64"), clone]},
+                "syscalls": [rule(f"{every} umount stime clock_settime64"), clone,
+                             rule("socket", ALLOW, ("EQ", 2, 0))]},
         "closed": {"defaultAction": ERRNO, "syscalls": [rule(f"{every} umount stime clock_settime64"), clone]},
         # A NUL ends a name, and a rule that is the default in other words is left out
         "names": {"defaultAction": "SCMP_ACT_KILL", "syscalls": [rule(every), clone,
@@ -142,6 +143,7 @@ def questions() -> dict[str, tuple[str, int, tuple[int, ...]]]:
     """label -> (what the module calls it, the number, the arguments). "+" marks a bit the kernel does not look at."""
     numbers = {name: nr for nr, name in syscalls.table()["x64"].items()}
     out: dict[str, tuple[str, int, tuple[int, ...]]] = {}
+    out["socketcall@32"] = ("socketcall", ONLY32["socketcall"] + OLD, (1, 2**32 - 1, 0))  # 1 asks for a socket
     for c in [c for g in seccomp._GROUPS for c in g.calls]:
         if c in ONLY32:
             out[f"{c}@32"] = (c, ONLY32[c] + OLD, (2**32 - 1,) * 3)

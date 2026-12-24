@@ -13,7 +13,7 @@ read stricter than it is, and each was taken from the runtimes' own code:
   to libseccomp itself).
 - **A name nobody knows is skipped**, so a rule that refuses a misspelled call refuses nothing.
 
-It compares the result with what the runtime's own default profile allows a container without extra capabilities
+It compares the result with what containerd's own default profile allows a container without extra capabilities
 (`containment/seccomp_default.json`). It reads files and applies nothing.
 """
 
@@ -23,7 +23,6 @@ import hashlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import cache
-from pathlib import PurePath
 from typing import Any
 
 from kube_noob import gojson, sanitize
@@ -32,6 +31,7 @@ Obj = dict[str, Any]
 Args = tuple[int, ...]
 CONTAINERD, CRIO = "containerd", "CRI-O"
 RUNTIMES = (CONTAINERD, CRIO)
+MOST_BYTES = 8 * 2**20  # a profile has some thousand lines at most
 
 _ACTIONS = {
     "SCMP_ACT_KILL": "deny",
@@ -166,7 +166,7 @@ _LIMITS = [
     "It compares with containerd's default for a container without extra capabilities. CRI-O's differs in some calls.",
     "Rules are judged for 64-bit x86 and Arm nodes, with their 32-bit programs where the file lists that architecture, "
     "and as runc hands them to libseccomp.",
-    "A call outside the groups it knows as dangerous is a note, even where the runtime's default refuses it.",
+    "A call outside the groups it knows as dangerous is a note, even where containerd's default refuses it.",
 ]
 
 
@@ -295,6 +295,9 @@ def _reach(p: _Profile, name: str, cube: _Cube) -> str:
     if one := p.always(name):
         return {"allow": "yes", "ask": "ask"}.get(_kind(one), "")
     mine = p.rules[name]
+    if len(mine) > _MOST_RULES:
+        only = _ACTIONS[p.default] == "deny" and all(_kind(r) == "deny" for r in mine)
+        return "" if only else "unclear"
     refuses = [r for r in mine if _kind(r) == "deny"]
     others = [r for r in mine if _kind(r) != "deny" and all(_fits(c, cube) for c in r.args)]
     if _ACTIONS[p.default] == "deny":
@@ -304,14 +307,14 @@ def _reach(p: _Profile, name: str, cube: _Cube) -> str:
             return ""
     elif _as_written(mine) and not others and any(all(_covers(c, cube) for c in r.args) for r in refuses):
         return ""
-    if len(mine) > _MOST_RULES or not _as_written(mine):
+    if not _as_written(mine):
         return "unclear"
     got = set()
     for args in _tries(mine, cube):
         got.add(p.verdict(name, args))
         if "allow" in got:
             return "yes"
-    return "ask" if "ask" in got else "unclear"
+    return "ask" if "ask" in got and "unclear" not in got else "unclear"
 
 
 def _whatever(p: _Profile, name: str) -> bool:
@@ -417,6 +420,8 @@ def _read(o: Obj, runtime: str, arch: str) -> _Profile | None:
     docker = runtime == CRIO
     entries = _is(o.get("syscalls"), list, "syscalls") or []
     default = _is(o.get("defaultAction"), str, "defaultAction") or ""
+    if docker:  # it drops what is not for this container first, and what is left may be nothing
+        entries = [e for e in entries if _applies(_is(e, dict, "syscalls") or {}, arch)]
     if not default and not entries:
         return None
     _action(default, "defaultAction")
@@ -439,8 +444,6 @@ def _read(o: Obj, runtime: str, arch: str) -> _Profile | None:
     out = _Profile(default, _errno(default, given, "defaultErrnoRet"), arches=frozenset(held))
     for entry in entries:
         rule = _is(entry, dict, "syscalls") or {}
-        if docker and not _applies(rule, arch):
-            continue
         names = _strings(rule.get("names"), "names")
         one = _is(rule.get("name"), str, "name") if docker else None
         if one and names:
@@ -542,9 +545,18 @@ def _judge(o: Obj, runtime: str) -> _Lets:
             name = _ASKED[c][0] if c in _ASKED else c
             if name in known and (got := _lets(p, c)):
                 out.calls[c] = got if out.calls.get(c) != "yes" else "yes"
-        if small and _lets(p, "socketcall") == "yes":
+        if small and arch == "amd64" and _socketcall(p):
             out.calls["socketcall"] = "yes"
     return out
+
+
+def _socketcall(p: _Profile) -> bool:
+    """Whether a 32-bit x86 program gets a socket of any family. libseccomp makes a rule for socket one for socketcall
+    too, and there it can only ask that a socket is wanted: the family is behind a pointer."""
+    if p.rules.get("socketcall"):
+        return _lets(p, "socketcall") in ("yes", "some")
+    kinds = {_kind(r) for r in p.rules.get("socket", [])}
+    return "deny" not in kinds if _ACTIONS[p.default] == "allow" else "allow" in kinds
 
 
 def _plain(o: Obj) -> tuple[Obj, list[str]]:
@@ -607,7 +619,7 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
 
     def find(id_: str, severity: str, title: str, detail: str, fix: str, *what: str) -> None:
         digest = hashlib.sha256("\0".join([title, detail, *what]).encode("utf-8", "surrogatepass")).hexdigest()[:12]
-        key = f"{PurePath(file).name}:{id_}@{digest}"
+        key = f"{file}:{id_}@{digest}"
         findings.append(
             {"id": id_, "severity": severity, "title": title, "detail": detail, "fix": fix, "acceptAs": key}
         )
@@ -672,7 +684,7 @@ def _one(file: str, o: Any, runtimes: Sequence[str]) -> tuple[Obj, list[Obj], li
     listed = {c for g in _GROUPS for c in g.calls} | {"socketcall"}
     more = sorted({c for got in judged.values() for c, how in got.calls.items() if c not in listed and how == "yes"})
     if more and not defaults & {"SCMP_ACT_LOG", "SCMP_ACT_ALLOW", "SCMP_ACT_TRACE"}:
-        notes.append(f"it also lets through {len(more)} call(s) the runtime's default refuses: {_some(more)}")
+        notes.append(f"it also lets through {len(more)} call(s) containerd's default refuses: {_some(more)}")
     _more_notes(o, judged, notes)
     return {"file": file, "default": sorted(defaults)}, findings, unsettled, notes
 
@@ -712,7 +724,7 @@ def _wider(g: _Group, judged: dict[str, _Lets], find: Any, unsettled: list[tuple
         where = f"on {only[0]} " if len(judged) > 1 and len(only) == 1 else ""
         find(
             f"lets-{g.id}", g.severity, f"{where}it lets through {_some(every, 12)}",
-            f"With that a process can {g.does}. The runtime's default refuses it to a container without extra "
+            f"With that a process can {g.does}. containerd's default refuses it to a container without extra "
             "capabilities.",
             "Take them out of the file, unless the program needs them.",
             *every,
@@ -746,8 +758,8 @@ def _more_notes(o: Obj, judged: dict[str, _Lets], notes: list[str]) -> None:
         )
     if any("socketcall" in got.calls for got in judged.values()):
         notes.append(
-            "it opens the calls of 32-bit programs, and socketcall among them makes a socket of any family: no filter "
-            "sees which"
+            "it opens the calls of 32-bit programs, and socketcall among them makes a socket of any family, also where "
+            "socket is allowed for some only: no filter sees which. containerd's default does the same"
         )
 
 
@@ -776,7 +788,7 @@ def report(files: Sequence[tuple[str, str | Exception]], accepted: Iterable[str]
         # What is open is accepted for this very file: nothing says which part of it was looked into.
         whole = given if isinstance(given, str) else str(given)
         digest = hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()[:12]
-        opened = [{"what": why, "acceptAs": f"{PurePath(name).name}:{key}@{digest}"} for key, why in unsettled]
+        opened = [{"what": why, "acceptAs": f"{name}:{key}@{digest}"} for key, why in unsettled]
         keys |= {visible(x["acceptAs"]) for x in (*found, *opened)}
         rows.append((facts, found, opened, notes))
     counted, left = 0, 0
@@ -832,6 +844,6 @@ def text(r: Obj) -> str:
                 lines.append(f"    looked into and fine? --accept {shlex.quote(u['acceptAs'])}")
         lines += [f"  worth knowing: {n}" for n in p["notes"]]
         if not p["findings"] and not p["notDetermined"]:
-            lines.append("  it lets through nothing dangerous that the runtime's default refuses")
+            lines.append("  it lets through nothing dangerous that containerd's default refuses")
     lines += [f"not determined: {x}" for x in r["notAccepted"]]
     return "\n".join([*lines, "limits:", *(f"  - {x}" for x in r["limits"])])
