@@ -222,7 +222,7 @@ def _why(b: Box) -> str:
         return "This is only settled for containerd"
     return (
         "Give the Node objects too, exported a minute after the pods started. A node lists its fifty largest images "
-        "with at most five names each, and one that was removed there while a container still runs it is not in the list"
+        "with at most five names each, and one that was removed there while a container still runs it is not in it"
     )
 
 
