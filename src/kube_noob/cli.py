@@ -3598,6 +3598,25 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "shown and not counted; repeat",
     )
 
+    pon = posub.add_parser(
+        "one-node",
+        help="What somebody who takes one node gets: which accounts on it take the whole cluster, and how",
+        description="Whoever escapes onto a node reads the token of every pod there. Reads exported pods, workloads "
+        "and RBAC, and says which ServiceAccounts on worker nodes take the cluster or read every Secret, by which "
+        "right, through which other accounts, and on how many nodes they are. A DaemonSet's account is on all of "
+        "them. Offline: it reads files only. Exit codes: 0 none does, 1 at least one does, 2 a usage error, 5 not "
+        "determined. Example: kube-noob posture one-node -f export/",
+    )
+    pon.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pon.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="an account that is meant to be so, exactly as the report prints it, such as 'kyverno/admission': shown "
+        "and not counted; repeat",
+    )
+
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -7509,6 +7528,15 @@ def _kubelet_files(values: list[str]) -> list[tuple[str, str]]:
     return out
 
 
+def _whole_cluster(owner: str) -> contextlib.AbstractContextManager[Any]:
+    """Room for a whole cluster's export: the parser's own cap is 1,000 objects, and a cluster has more pods (G622)."""
+    from kube_noob.containment import budget
+
+    fewer = "export only the kinds this command reads, or fewer namespaces, and run it once for each"
+    advice = dict.fromkeys(("object", "YAML node", "byte", "time"), fewer)
+    return budget.applied(20_000, 600, owner=owner, advice=advice, max_bytes=128_000_000)
+
+
 def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture nodes` (G618)."""
     from kube_noob import nodes
@@ -7545,6 +7573,22 @@ def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
     return guards.exit_code(report)
 
 
+def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture one-node` (G622)."""
+    from kube_noob import onenode
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    report = onenode.report(files, a.accept)
+    if a.format == "text":
+        _tprint(onenode.text(report))
+    else:
+        _emit(report, fmt)
+    return onenode.exit_code(report)
+
+
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import attack_paths as ap
 
@@ -7558,10 +7602,10 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_harden(a, fmt)
     if a.posture_cmd == "netpol":
         return _posture_netpol(a, fmt)
-    if a.posture_cmd == "nodes":
-        return _posture_nodes(a, fmt)
-    if a.posture_cmd == "guards":
-        return _posture_guards(a, fmt)
+    if a.posture_cmd in {"nodes", "guards", "one-node"}:
+        run = {"nodes": _posture_nodes, "guards": _posture_guards, "one-node": _posture_one_node}[a.posture_cmd]
+        with _whole_cluster(f"posture {a.posture_cmd}"):
+            return run(a, fmt)
     if a.posture_cmd == "controls":
         from kube_noob import controls
 

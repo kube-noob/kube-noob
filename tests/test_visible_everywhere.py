@@ -638,7 +638,28 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     guarded = tmp_path / "guards.json"
     policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": HOSTILE}}
     guarded.write_text(json.dumps({**policy, "spec": {"rules": [{"name": HOSTILE, "validate": {}}]}}))
+    lone = tmp_path / "one-node.json"
+    spec = {"serviceAccountName": HOSTILE, "containers": [{"name": "c", "image": "x"}]}
+    group = "rbac.authorization.k8s.io"
+    subject = {"kind": "ServiceAccount", "name": HOSTILE, "namespace": "a"}
+    items = [
+        {
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": HOSTILE, "namespace": "a"},
+            "spec": {"template": {"spec": spec}},
+        },
+        {
+            "apiVersion": f"{group}/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": HOSTILE},
+            "roleRef": {"apiGroup": group, "kind": "ClusterRole", "name": "cluster-admin"},
+            "subjects": [subject],
+        },
+    ]
+    lone.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
     return {
+        "ON": str(lone),
         "M": str(manifest),
         "A": str(anchored),
         "NP": str(reviewed),
@@ -712,6 +733,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy exemptions": [["-f", "M"]],
     # M holds no security tool, so this one has its own: a policy with a hostile name that only reports.
     "posture guards": [["-f", "GD"], ["--format", "yaml", "-f", "GD"], ["--format", "json", "-f", "GD"]],
+    # A DaemonSet, its account and its binding, all with the hostile name, so each is in the answer.
+    "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
