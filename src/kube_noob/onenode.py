@@ -36,6 +36,8 @@ GROUP, USER = "Group", "User"
 #: Every node's own identity is in this group, so what is bound to it is on every node.
 NODES: Account = (GROUP, "system:nodes")
 _MASTERS = "system:masters"  # the API server refuses this group nothing, binding or not
+#: Whoever sends no credential
+_NOBODY = {(USER, "system:anonymous"), (GROUP, "system:unauthenticated")}
 _CONTROL_PLANE = {"node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"}
 #: OpenShift still serves roles and bindings under its older group.
 _RBAC = (RBAC_GROUP, "authorization.openshift.io")
@@ -215,6 +217,8 @@ class _Cluster:
         if a[0] not in (GROUP, USER):
             named = [("ServiceAccount", *a), (USER, "", f"system:serviceaccount:{a[0]}:{a[1]}")]
         own = tuple(sorted({i for x in named for i in self.by_subject.get(x, ())}))
+        if a in _NOBODY:
+            return own, _MASTERS  # no group is bound beside these: they are not system:authenticated
         if a[0] in (GROUP, USER):
             return own, USER
         return own, a[0] if (GROUP, "", f"system:serviceaccounts:{a[0]}") in self.by_subject else ""
@@ -223,6 +227,8 @@ class _Cluster:
         """Each binding, with the group it is reached through."""
         yield from ((i, "") for i in own)
         seen = set(own)
+        if ns == _MASTERS:
+            return
         accounts = [] if ns == USER else ["system:serviceaccounts", *([f"system:serviceaccounts:{ns}"] if ns else [])]
         for g in ("system:authenticated", *accounts):
             for i in self.by_subject.get((GROUP, "", g), ()):

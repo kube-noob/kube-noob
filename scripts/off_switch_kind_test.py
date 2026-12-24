@@ -4,17 +4,20 @@ Usage (in CI, on a kind cluster): python scripts/off_switch_kind_test.py
 
 The objects of a sensor, a policy engine, an admission policy and Pod Security are created without the tools behind
 them, which nothing here needs. An account is made for each case below. The cluster is exported and read, and for every
-ServiceAccount in it, the cases' and the cluster's own, a token is asked for and each switch is tried with it: a delete
-as a server-side dry run, and a change by asking the API server whether it may. The tools an account can stop must be
-the ones that the report reads from its rights, for every account.
+ServiceAccount in it, the cases' and the cluster's own, a token is asked for and each switch is tried with it, as a dry
+run: a delete, and a patch that changes nothing. The tools an account can stop must be the ones that the report reads
+from its rights, for every account, and what is said of a case must be what the case is for.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import ssl
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -50,7 +53,12 @@ CASES: dict[str, tuple[set[str], str, list[Obj]]] = {
     "another-webhook": (set(), "", [rule(ADMISSION, "validatingwebhookconfigurations", "delete", names=("other",))]),
     "deletes-policies": ({VAP}, "", [rule(ADMISSION, "validatingadmissionpolicies", "delete")]),
     "deletes-bindings": ({VAP}, "", [rule(ADMISSION, "validatingadmissionpolicybindings", "delete")]),
-    "all-in-the-group": ({KYVERNO, VAP}, "", [rule(ADMISSION, "*", "*")]),
+    "labels-from-inside": ({PSA}, "off-shop", [rule("", "namespaces", "patch")]),
+    "deletes-from-inside": ({FALCO}, "off-falco", [rule("", "namespaces", "delete")]),
+    "deletes-another-namespace": (set(), SPACE, [rule("", "namespaces", "delete", "patch")]),
+    "deletes-the-service": ({KYVERNO}, "off-kyverno", [rule("", "services", "delete")]),
+    # a mutating webhook of its own rewrites every new pod, and so takes the cluster
+    "all-in-the-group": ({FALCO, KYVERNO, VAP, PSA}, "", [rule(ADMISSION, "*", "*")]),
     "everything": ({FALCO, KYVERNO, VAP, PSA}, "", [rule("*", "*", "*")]),
 }
 
@@ -82,6 +90,13 @@ def objects() -> list[Obj]:
     out = [
         *spaces,
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rules", "namespace": "off-falco"}},
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rules", "namespace": "off-kyverno"}},
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "svc", "namespace": "off-kyverno"},
+            "spec": {"ports": [{"port": 443}]},
+        },
         runs("DaemonSet", "falco", "off-falco", "docker.io/falcosecurity/falco:0.43.0"),
         runs("Deployment", "admission", "off-kyverno", "ghcr.io/kyverno/kyverno:v1.19.0", replicas=0),
         {
@@ -108,36 +123,62 @@ def objects() -> list[Obj]:
     return out
 
 
+def request(who: Attacker, method: str, path: str) -> bool:
+    """Whether the API server does it, as a dry run: a patch that changes nothing, or a delete."""
+    given = dict(x.removeprefix("--").split("=", 1) for x in who.base)
+    asked = urllib.request.Request(  # noqa: S310 -- the cluster's own address
+        f"{given['server']}{path}?dryRun=All",
+        method=method,
+        data=b"{}" if method == "PATCH" else None,
+        headers={"Authorization": f"Bearer {given['token']}", "Content-Type": "application/merge-patch+json"},
+    )
+    trust = ssl.create_default_context(cafile=given["certificate-authority"])
+    try:
+        with urllib.request.urlopen(asked, context=trust, timeout=60) as answer:  # noqa: S310
+            return 200 <= answer.status < 300
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            raise SystemExit(
+                f"::error title=off-switch setup::{method} {path}: {exc.code} {exc.read()[:300]!r}"
+            ) from exc
+        return False
+
+
 def tried(who: Attacker) -> set[str]:
     """The tools it stops, by what the API server lets it do."""
-
-    def stops(kind: str, name: str, ns: str = "", verbs: tuple[str, ...] = ("update", "patch")) -> bool:
+    falco, kyverno, hooks = "off-falco", "off-kyverno", f"/apis/{ADMISSION}/v1"
+    apps, core = "/apis/apps/v1", "/api/v1"
+    stops = [
+        (FALCO, f"{apps}/namespaces/{falco}/daemonsets/falco", "daemonsets.apps/falco", falco),
+        (FALCO, f"{core}/namespaces/{falco}/configmaps/rules", "configmaps/rules", falco),
+        (KYVERNO, f"{apps}/namespaces/{kyverno}/deployments/admission", "deployments.apps/admission", kyverno),
+        (KYVERNO, f"{core}/namespaces/{kyverno}/configmaps/rules", "configmaps/rules", kyverno),
+        (KYVERNO, f"{core}/namespaces/{kyverno}/services/svc", "services/svc", kyverno),
+    ]
+    for tool, kind, name in (
+        (KYVERNO, "validatingwebhookconfigurations", "off-hook"),
+        (VAP, "validatingadmissionpolicies", "off-policy"),
+        (VAP, "validatingadmissionpolicybindings", "off-policy"),
+    ):
+        stops.append((tool, f"{hooks}/{kind}/{name}", f"{kind}.{ADMISSION}/{name}", ""))
+    found = set()
+    for tool, path, resource, ns in stops:
         where = ("-n", ns) if ns else ()
-        if who.does(*where, "delete", kind, name, "--dry-run=server", "--wait=false"):
-            return True
-        return any(who.may(v, f"{kind}/{name}", *where) for v in verbs)
-
-    hooks, policies = f"validatingwebhookconfigurations.{ADMISSION}", f"validatingadmissionpolicies.{ADMISSION}"
-    gone = {
-        n: who.does("delete", "namespace", n, "--dry-run=server", "--wait=false") for n in ("off-falco", "off-kyverno")
-    }
-    scales = any(
-        who.may(v, "deployments.apps/admission", "--subresource=scale", "-n", "off-kyverno")
-        for v in ("update", "patch")
-    )
-    labels = any(who.may(v, "namespaces/off-shop") for v in ("update", "patch"))
-    found = {
-        FALCO: gone["off-falco"]
-        or stops("daemonsets.apps", "falco", "off-falco")
-        or stops("configmaps", "rules", "off-falco"),
-        KYVERNO: gone["off-kyverno"]
-        or scales
-        or stops("deployments.apps", "admission", "off-kyverno")
-        or stops(hooks, "off-hook"),
-        VAP: stops(policies, "off-policy") or stops(f"validatingadmissionpolicybindings.{ADMISSION}", "off-policy"),
-        PSA: labels,
-    }
-    return {k for k, worked in found.items() if worked}
+        # a PUT would need the whole object, so whether it may update is asked
+        if request(who, "DELETE", path) or request(who, "PATCH", path) or who.may("update", resource, *where):
+            found.add(tool)
+    scale = f"{apps}/namespaces/{kyverno}/deployments/admission/scale"
+    scales = who.may("update", "deployments.apps/admission", "--subresource=scale", "-n", kyverno)
+    if scales or request(who, "PATCH", scale):
+        found.add(KYVERNO)
+    for ns, tool in ((falco, FALCO), (kyverno, KYVERNO)):
+        if request(who, "DELETE", f"{core}/namespaces/{ns}"):
+            found.add(tool)
+    if request(who, "PATCH", f"{core}/namespaces/off-shop") or who.may(
+        "update", "namespaces/off-shop", "-n", "off-shop"
+    ):
+        found.add(PSA)
+    return found
 
 
 def main() -> int:
@@ -164,7 +205,7 @@ def main() -> int:
         who = f"{a[0]}/{a[1]}"
         reads = set(search.direct(a))
         case = CASES[a[1]][0] if a[0] == SPACE and a[1] in CASES else None
-        if reads != did or (case is not None and not (case == did == said.get(who, set()))):
+        if reads != did or (case is not None and case != said.get(who, set())):
             wrong.append(
                 f"{who}: its rights are read as {sorted(reads)}, it did {sorted(did)}, said {sorted(said.get(who, ()))}"
             )

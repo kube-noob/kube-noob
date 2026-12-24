@@ -1776,17 +1776,22 @@ kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings -o yam
 kube-noob posture off-switch -f export/
 ```
 
-Add the policies of the tools you run, as for `posture guards`. It finds Falco, Tetragon, KubeArmor, NeuVector, the Red
-Hat ACS collector, Kyverno, Gatekeeper, ValidatingAdmissionPolicy and Pod Security, and names every account, user and
-group that can switch one off, by which right and binding, and through which other accounts. An account whose token is in
-a running pod comes first, because whoever gets into that pod has it.
+Add the policies of the tools you run, as for `posture guards`, and Gatekeeper's `constrainttemplates`. It finds Falco,
+Tetragon, KubeArmor, NeuVector, the Red Hat ACS collector, Kyverno, Gatekeeper, ValidatingAdmissionPolicy and Pod
+Security. For each it asks who may delete or change what the tool stops with: what it runs as, the ConfigMaps and
+Secrets it reads, its policies and their definitions, the webhook it is asked through and the Service behind that, its
+namespace, and the Pod Security label of a namespace.
 
-The tools' own accounts, the control plane and whoever administers the whole cluster are named and not counted. It exits
-0 when nobody else can, 1 when somebody can, 4 when the files hold more than 20,000 objects, and 5 when they do not
-settle it. A deployer that is meant to is kept with `--accept`.
+It names every account, user and group that may, by which right and binding, and through which other accounts. An account
+whose token is in a running pod comes first, because whoever gets into that pod has it. Somebody bound to everything in
+the whole cluster as a user or a group is named and not counted, and so are the control plane and a tool's own accounts,
+for that tool alone. It exits 0 when nobody else can, 1 when somebody can, 4 when the files hold more than 20,000
+objects, and 5 when they do not settle it, such as an engine whose policies or webhook are not in them. A deployer that
+is meant to is kept with `--accept`.
 
-It reads rights, not what was done with them. An exception to a policy, and a right over an operator that installs the
-tool, switch it off as well and are not followed.
+It reads rights, not what was done with them. A tool stops in more ways than these: an exception to a policy, a setting
+in its console, a NetworkPolicy that cuts it off, an operator that installs it. Those are not followed. CI makes the
+objects of the tools on a real cluster and tries each switch with the token of every ServiceAccount in it.
 
 ### Which policy exemptions let through more than anybody meant?
 

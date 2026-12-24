@@ -11,6 +11,7 @@ import pytest
 from kube_noob import offswitch
 from kube_noob.cli import main
 from kube_noob.yamlio import documents_from_objects
+from tests import bounds
 from tests.test_one_node import ALL, RBAC, SOME, account, bound, node, pod, rule, workload
 
 Obj = dict[str, Any]
@@ -138,16 +139,146 @@ def test_people() -> None:
 
 def test_those_who_have_to_are_not_counted() -> None:
     rules = [rule("apps", "daemonsets", "*"), rule(HOOK, "validatingwebhookconfigurations", "*")]
-    own = bound("admission", rules, of="kyverno")
+    own = bound("admission", rules[1:], of="kyverno")
     system = bound("daemon-set-controller", rules, of="kube-system")
     for o in system:
         o["metadata"]["name"] = "system:controller:daemon-set-controller"
     system[1]["roleRef"]["name"] = system[0]["metadata"]["name"]
     r = on(
-        [], "", *own, account("daemon-set-controller", "kube-system"), *system, tied("User", "system:kube-x", "r-a-")
+        [],
+        "",
+        *own,
+        account("daemon-set-controller", "kube-system"),
+        *system,
+        tied("User", "system:kube-scheduler", "r-a-"),
     )
     assert r["findings"] == [] and r["verdict"] == "ok"
     assert "kyverno/admission" in str(r["notes"]) and "daemon-set-controller are the control plane" in str(r["notes"])
+
+
+def killer(name: str = "killer", *rules: Obj) -> Obj:
+    return named(f"{RBAC}/v1", "ClusterRole", name, rules=list(rules) or [rule("apps", "daemonsets", "delete")])
+
+
+def test_only_those_are() -> None:
+    r = on([], "", *bound("admission", [rule("apps", "daemonsets", "delete")], of="kyverno"))
+    assert off(r) == {"kyverno/admission": ["Falco"]}, "one tool's account switches another off"
+    r = on([], "", account("ci", "falco"), pod("p", "ci", "n1", "falco"), *bound("ci", ALL, of="falco"))
+    assert off(r) == {"falco/ci": ["Falco", "Kyverno", "Pod Security"]}, "beside a tool is not part of it"
+    parts = image(workload("Deployment", "reports", "reports", "kyverno"), "ghcr.io/kyverno/reports-controller:v1.19")
+    hooks = bound("reports", [rule(HOOK, "validatingwebhookconfigurations", "delete")], of="kyverno")
+    assert on([], "", account("reports", "kyverno"), parts, *hooks)["findings"] == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "name"),
+    [("Group", "system:bootstrappers:kubeadm:default-node-token"), ("User", "system:kube-ci"), ("Group", "mesh")],
+)
+def test_a_name_that_only_reads_like_the_control_plane(kind: str, name: str) -> None:
+    assert off(on([], "", killer(), tied(kind, name, "killer"))) == {f"{kind.lower()} {name}": ["Falco"]}
+
+
+def test_a_controller_with_one_more_binding_is_judged() -> None:
+    more = bound("job-controller", [rule("apps", "daemonsets", "delete")], of="kube-system")
+    usual = bound("job-controller", [rule("batch", "jobs", "get")], of="kube-system")
+    for o, name in ((more, "system:extra"), (usual, "system:controller:job-controller")):
+        o[0]["metadata"]["name"] = o[1]["metadata"]["name"] = o[1]["roleRef"]["name"] = name
+    assert "kube-system/job-controller" in off(on([], "", account("job-controller", "kube-system"), *more, *usual))
+
+
+def test_a_way_to_the_cluster_is_not_an_administrator() -> None:
+    mesh = killer("mesh", rule(HOOK, "mutatingwebhookconfigurations", "patch", names=["istio"]))
+    r = on([], "", mesh, tied("Group", "mesh-team", "mesh"))
+    assert off(r) == {"group mesh-team": ["Falco", "Kyverno", "Pod Security"]}
+
+
+def test_an_account_bound_as_a_user() -> None:
+    r = on([], "", killer(), tied("User", "system:serviceaccount:ops:deployer", "killer"))
+    assert off(r) == {"ops/deployer": ["Falco"]}
+
+
+def test_nobody_is_not_everybody() -> None:
+    quiet = killer("quiet", rule("", "configmaps", "get"))
+    everybody, anonymous = tied("Group", "system:authenticated", "killer"), tied("User", "system:anonymous", "quiet")
+    r = on([], "", killer(), quiet, everybody, anonymous)
+    assert "user system:anonymous" not in off(r) and "group system:authenticated" in off(r)
+
+
+@pytest.mark.parametrize(("ns", "verb", "tool"), [("shop", "patch", "Pod Security"), ("falco", "delete", "Falco")])
+def test_a_right_over_a_namespace_from_inside_it(ns: str, verb: str, tool: str) -> None:
+    assert off(on([rule("", "namespaces", verb)], ns)) == {"app/a": [tool]}
+
+
+@pytest.mark.parametrize(
+    ("rules", "ns", "said"),
+    [
+        ([rule("apiextensions.k8s.io", "customresourcedefinitions", "delete")], "", "policies.policies.kyverno.io"),
+        ([rule("policies.kyverno.io", "imagevalidatingpolicies", "delete")], "", "ImageValidatingPolicy signed"),
+        ([rule("", "services", "delete")], "kyverno", "Service kyverno/svc"),
+        ([rule("", "configmaps", "update")], "kyverno", "ConfigMap kyverno/filters"),
+        ([rule("", "secrets", "update")], "kyverno", "Secret kyverno/tls"),
+        ([rule("project.openshift.io", "projects", "delete")], "kyverno", "Namespace kyverno"),
+    ],
+)
+def test_the_other_things_a_tool_stops_with(rules: Any, ns: str, said: str) -> None:
+    engine = json.loads(json.dumps(KYVERNO[1]))
+    container = engine["spec"]["template"]["spec"]["containers"][0]
+    container["env"] = [{"name": "INIT_CONFIG", "value": "filters"}]
+    container["envFrom"] = [{"secretRef": {"name": "tls"}}]
+    engine["metadata"]["name"] = "second"
+    more = [engine, named("v1", "ConfigMap", "filters", "kyverno")]
+    more.append(named("policies.kyverno.io/v1", "ImageValidatingPolicy", "signed", spec={}))
+    r = on(rules, ns, *more)
+    assert off(r) == {"app/a": ["Kyverno"]} and said in r["findings"][0]["ways"][0]["how"], r["findings"]
+
+
+def test_a_gatekeeper() -> None:
+    engine = image(workload("Deployment", "gk", "gk", "gatekeeper-system"), "openpolicyagent/gatekeeper:v3.20.0")
+    constraint = named("constraints.gatekeeper.sh/v1beta1", "K8sRequiredLabels", "owner", spec={})
+    hook = named(f"{HOOK}/v1", "ValidatingWebhookConfiguration", "gatekeeper-validating-webhook-configuration")
+    hook["webhooks"] = [{"clientConfig": {"url": "https://gk.gatekeeper-system.svc:443/v1/admit"}}]
+    held = [account("gk", "gatekeeper-system"), engine, constraint, hook]
+    for rules in (
+        [rule("templates.gatekeeper.sh", "constrainttemplates", "delete", names=["k8srequiredlabels"])],
+        [rule("constraints.gatekeeper.sh", "*", "patch")],
+        [rule(HOOK, "validatingwebhookconfigurations", "delete", names=[hook["metadata"]["name"]])],
+    ):
+        assert off(on(rules, "", *held)) == {"app/a": ["Gatekeeper"]}
+    proxy = image(workload("Deployment", "web", "a", "app"), "quay.io/gogatekeeper/gatekeeper:2.9.0")
+    r = on([rule("apps", "daemonsets", "delete")], "falco", proxy)
+    assert off(r) == {"app/a": ["Falco"]} and "Gatekeeper" not in str(r["tools"])
+
+
+def test_a_webhook_beside_a_sensor_is_not_the_sensors() -> None:
+    sensor = image(workload("DaemonSet", "tetragon", "tetragon", "kube-system"), "quay.io/cilium/tetragon:v1.6.0")
+    hook = named(f"{HOOK}/v1", "ValidatingWebhookConfiguration", "vpc-hook")
+    hook["webhooks"] = [{"clientConfig": {"service": {"namespace": "kube-system", "name": "vpc"}}}]
+    held = [account("tetragon", "kube-system"), sensor, hook]
+    hooks = [rule(HOOK, "validatingwebhookconfigurations", "delete", names=["vpc-hook"])]
+    assert on(hooks, "", *held)["findings"] == []
+    assert on([rule("", "namespaces", "delete", names=["kube-system"])], "", *held)["findings"] == []
+
+
+def test_what_was_not_exported_is_asked_for() -> None:
+    def keys(*objects: Obj) -> set[str]:
+        return {x["acceptAs"] for x in ask(*objects)["notDetermined"]}
+
+    assert {"policies:Kyverno", "webhook:Kyverno", "no-Namespace"} <= keys(*KYVERNO[:2])
+    assert "engine:Kyverno" in keys(KYVERNO[2])
+    assert not {k for k in keys(*TOOLS) if "Kyverno" in k or "Namespace" in k}
+
+
+def test_the_evidence_is_the_rule_that_names_it() -> None:
+    kills = [rule("apps", "daemonsets", "delete", names=[n]) for n in ("other", "falco")]
+    assert "rules[1]" in on(kills, "falco")["findings"][0]["ways"][0]["evidence"][0]
+
+
+def test_many_accounts_with_one_right() -> None:
+    objects = []
+    for n in range(300):
+        objects += [account(f"a{n}", "big"), *bound(f"a{n}", [rule("", "pods", "create")], "big", of="big")]
+    with bounds.bounded(bounds.LINEAR, honest_seconds=0.1, guards="300 accounts that can become each other"):
+        assert ask(*objects, *TOOLS)["findings"] == []
 
 
 def test_what_is_not_settled() -> None:
