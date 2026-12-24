@@ -654,8 +654,8 @@ def _after(case: _Case, log: runtime.Log | None, since: dt.datetime | None, foun
         why.append(f"the audit log goes on until {_at(log.last)}, which is less than {_LEAST // 60} minutes after "
                    "that time")  # fmt: skip
     why += case._unseen()
-    if not any(sp.threshold for sp in log.spans):
-        why.append("the audit log holds too few events to tell a silence from a gap")
+    if any(sp.window and sp.window[1] >= since.timestamp() and not sp.threshold for sp in log.spans):
+        why.append("a file of the audit log holds too few events to tell a silence from a gap")
     if why:
         case.out.unknown += [f"whether it is over: {w}" for w in why]
     else:

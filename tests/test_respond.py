@@ -527,3 +527,10 @@ def test_an_account_of_the_control_planes_namespace_is_not_told_apart_from_its_c
     r = respond.respond(_world(pod, _o("ServiceAccount", "web", "kube-system")), "kube-system", "web-1", log, when)
     assert r["after"]["verdict"] == "not-determined"
     assert any("a token of kube-system/web that names no pod" in x for x in r["notDetermined"])
+
+
+def test_a_second_file_with_too_few_events_to_show_a_gap_is_said() -> None:
+    few = [_line("list", "pods", at=at, who="system:x", loose=True) for at in ("10:00:00", "10:24:59")]
+    log = runtime.read(files=[("a", _steady(1500)), ("b", few)])
+    r = respond.respond(_world(_pod()), "shop", "web-1", log, runtime.parse_time("2026-12-24T10:05:00Z"))
+    assert r["after"]["verdict"] == "not-determined" and "too few events" in " ".join(r["notDetermined"])
