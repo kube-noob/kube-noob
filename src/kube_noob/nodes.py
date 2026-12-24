@@ -1,5 +1,8 @@
 """``kube-noob posture nodes``: which nodes run a version without a published fix, or a kubelet anybody can use (G618).
 
+It also says whose operating system gets no more updates (`node_os`), which nodes wait for a configuration that does not
+come (`node_rollout`), and which node to patch first (`node_rank`) (G639).
+
 It reads Node objects and, where given, the kubelet's settings. It reads files only and runs nothing on a node.
 
 What a Node object can and cannot say:
@@ -28,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
+from kube_noob import node_os, node_rank, node_rollout
 from kube_noob.node_fixes import CHECKED, FIXES, FRESH_DAYS, NEWEST, SUPPORT_SOURCE, SUPPORTED_UNTIL, Fix
 from kube_noob.yamlio import Document
 
@@ -43,6 +47,7 @@ _PLAIN = re.compile(r"[a-z0-9][a-z0-9.-]{0,40}\Z")
 _VENDOR_OS = re.compile(r"(?i)red hat|coreos|bottlerocket|container-optimized|amazon linux|flatcar|talos|azure ?linux")
 _RUNTIMES = {"containerd": "containerd", "cri-o": "cri-o"}
 _ORDER = ("critical", "high", "medium", "low")
+_SHOWN = 10
 _KUBELET_KIND = "KubeletConfiguration"
 _KUBELET_DOC = "https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/"
 
@@ -52,7 +57,7 @@ _LIMITS = [
     "CVE-2025-1767 has no fix in any Kubernetes version: a pod with a gitRepo volume can read another pod's git "
     "repository on the same node. Refuse gitRepo volumes by policy.",
     f"The list holds {len(FIXES)} published fixes, not every one there is. The node's kernel and its other packages "
-    "are not judged.",
+    "are not judged: a system that is still supported is not a system with its updates installed.",
 ]
 
 
@@ -74,6 +79,9 @@ class Node:
     runtime_version: Read | None = None
     system: str = ""
     vendor: bool = False
+    image: str = ""
+    kernel: str = ""
+    raw: Obj = field(default_factory=dict)
 
 
 @dataclass
@@ -95,6 +103,8 @@ class _Report:
     #: (why, what `--accept` takes for it, or "" when nothing does) -> the nodes
     unsettled: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     notes: dict[str, list[str]] = field(default_factory=dict)
+    #: (node, severity, what `--accept` takes) of a hole that is not settled
+    doubts: list[tuple[str, str, str]] = field(default_factory=list)
 
     def find(self, key: tuple[str, ...], node: str, make: Finding) -> None:
         self.findings.setdefault(key, make).nodes.append(node)
@@ -188,6 +198,7 @@ def read_nodes(files: Sequence[tuple[str, Sequence[Document]]], out: _Report) ->
                 out.open("the Node has no status.nodeInfo: export it from the cluster, not from Git", name)
                 continue
             found.append(_node(name, where, info, out))
+            found[-1].raw = o
     for twice in sorted(n for n, times in Counter(n.name for n in found).items() if times > 1):
         out.open("two Nodes carry this name: give one export of one cluster", twice)
     return found
@@ -215,8 +226,9 @@ def _node(name: str, where: str, info: Obj, out: _Report) -> Node:
         if n.runtime_version is None:
             out.open(f"the version of {n.runtime} is missing or is not one this can compare", name)
     n.system = _text(info.get("operatingSystem")).lower()
+    n.image, n.kernel = _text(info.get("osImage")).strip(), _text(info.get("kernelVersion"))
     marked = [r for r in (n.kubelet, n.runtime_version) if r is not None and r.vendor]
-    n.vendor = bool(marked) or bool(_VENDOR_OS.search(_text(info.get("osImage"))))
+    n.vendor = bool(marked) or bool(_VENDOR_OS.search(n.image))
     return n
 
 
@@ -239,6 +251,8 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
     if n.kubelet is None:
         return
     major, minor = n.kubelet.key[:2]
+    if major == 1 and minor in node_os.KUBELETS and node_os.is_openshift(n.image):
+        return  # OpenShift's own dates hold for it, and `_judge_system` has them
     until = SUPPORTED_UNTIL.get(minor) if major == 1 else None
     if until is None and (major != 1 or minor > max(SUPPORTED_UNTIL)):
         out.open(f"Kubernetes {major}.{minor} is newer than the support dates this carries", n.name)
@@ -267,6 +281,70 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
         )
 
 
+def _judge_system(n: Node, out: _Report, today: date) -> None:
+    """Whether the node's operating system still gets security updates."""
+    minor = n.kubelet.key[1] if n.kubelet and n.kubelet.key[0] == 1 else None
+    v = node_os.judge(n.image, n.kernel, n.system == "windows", minor, today)
+    if v.unknown or not v.name:
+        what = f"until when {v.name[:80]} gets security updates: {v.unknown}" if v.name else ""
+        out.open(what or "the Node does not name its operating system", n.name, v.key)
+        return
+    if v.ended is None:
+        return
+    out.find(
+        ("os", v.key),
+        n.name,
+        Finding(
+            "os-support-ended",
+            "high",
+            f"{v.name} gets no more security updates",
+            f"They ended {'before' if v.before else 'on'} {v.ended}, so a hole found since is not fixed on the node. "
+            f"{v.longer + ' If you have it, accept this.' if v.longer else ''}".rstrip(),
+            "Move the node to a release that is still supported.",
+            v.source,
+            v.key,
+        ),
+    )
+
+
+def _judge_rollout(files: Sequence[tuple[str, Sequence[Document]]], nodes: list[Node], out: _Report) -> None:
+    """Whether a node waits for a configuration that does not come."""
+    said = node_rollout.read(files, [(n.name, n.raw, node_os.is_openshift(n.image)) for n in nodes]).said
+    for s, who in said.items():
+        for name in who:
+            if s.severity == "note":
+                out.note(s.title, name)
+            elif s.severity:
+                out.find(("rollout", s.key), name, Finding(s.id, s.severity, s.title, s.detail, s.fix, s.source, s.key))
+            else:
+                out.open(s.title, name, s.key)
+
+
+def _first(
+    files: Sequence[tuple[str, Sequence[Document]]],
+    nodes: list[Node],
+    counted: list[Finding],
+    out: _Report,
+    take: set[str],
+) -> tuple[list[Obj], list[str]]:
+    """The nodes something was found on, or could not be settled about, in the order to patch them in."""
+    worst: dict[str, tuple[int, str, bool]] = {}
+    known = {n.name for n in nodes}
+    rows = [(who, f.severity, True) for f in counted for who in f.nodes]
+    rows += [(who, severity, False) for who, severity, key in out.doubts if key not in take]
+    for who, severity, settled in rows:
+        at = (_ORDER.index(severity), severity, settled)
+        held = worst.get(who)
+        if who in known and (held is None or (at[0], not settled) < (held[0], not held[2])):
+            worst[who] = at
+    labels = {n.name: _dict(_dict(n.raw.get("metadata")).get("labels")) for n in nodes}
+    return node_rank.rank(files, worst, labels)
+
+
+def _dict(v: object) -> Obj:
+    return v if isinstance(v, dict) else {}
+
+
 def _judge_fix(n: Node, f: Fix, read: Read, out: _Report, today: date) -> None:
     # A vendor's build and upstream's can print one number, and looking up one says nothing about the other.
     key = f"{f.cve}={read.shown}" + (" (vendor build)" if n.vendor else "")
@@ -285,6 +363,7 @@ def _judge_fix(n: Node, f: Fix, read: Read, out: _Report, today: date) -> None:
             )
         return
     if n.vendor:
+        out.doubts.append((n.name, f.severity, key))
         out.open(
             f"{f.cve} ({f.severity}): {f.component} {read.shown} is below the upstream fix {end}, and this is a "
             "vendor's build, which may carry the fix under the older number. Look it up at the vendor "
@@ -451,6 +530,8 @@ def report(
     nodes = read_nodes(files, out)
     for n in nodes:
         _judge_versions(n, out, today)
+        _judge_system(n, out, today)
+    _judge_rollout(files, nodes, out)
     if files and not nodes:
         out.open("no Node could be read from the files", "-")
     names = {n.name for n in nodes}
@@ -465,10 +546,11 @@ def report(
     if settings:
         for name in sorted(names - judged):
             out.open("no kubelet settings are given for this node", name)
-    age = (today - CHECKED).days
+    checked = min(CHECKED, node_os.CHECKED)
+    age = (today - checked).days
     if nodes and not 0 <= age <= FRESH_DAYS:
         out.open(
-            f"the list of fixes was last checked on {CHECKED}: update kube-noob before relying on a node having "
+            f"the list of fixes was last checked on {checked}: update kube-noob before relying on a node having "
             "nothing against it",
             "-",
         )
@@ -482,6 +564,7 @@ def report(
     rows = sorted(out.findings.values(), key=lambda f: (f.key in take, _ORDER.index(f.severity), f.id, f.title))
     counted = [f for f in rows if f.key not in take]
     left = {k: who for k, who in out.unsettled.items() if k[1] not in take}
+    first, unseen = _first(files, nodes, counted, out, take)
     return {
         "verdict": "at-risk" if counted else "not-determined" if left else "ok",
         "nodes": len(nodes),
@@ -495,7 +578,7 @@ def report(
                 "detail": visible(f.detail),
                 "fix": visible(f.fix),
                 "source": f.source,
-                "nodes": [visible(n) for n in sorted(set(f.nodes))],
+                "nodes": [visible(n) for n in sorted(set(f.nodes)) if n != "-"],
                 "acceptAs": visible(f.key),
                 "accepted": f.key in take,
             }
@@ -504,6 +587,11 @@ def report(
         "notDetermined": _who(left, visible),
         "acceptedUndetermined": _who({k: who for k, who in out.unsettled.items() if k[1] in take}, visible),
         "notes": _who({(what, ""): who for what, who in out.notes.items()}, visible),
+        "patchFirst": [
+            {**row, "node": visible(row["node"]), "reachedPods": [visible(p) for p in row["reachedPods"]]}
+            for row in first
+        ],
+        "patchFirstNotSeen": [visible(x) for x in unseen],
         "limits": [
             *_LIMITS,
             *([] if settings else ["The kubelet's settings are not read: give them with --kubelet-config."]),
@@ -558,7 +646,8 @@ def text(r: dict[str, Any]) -> str:
     for f in r["findings"]:
         mark = "kept" if f["accepted"] else f["severity"].upper()
         lines.append(f"{mark} {f['id']}: {f['title']}")
-        lines.append(f"  nodes: {_names(f['nodes'])}")
+        if f["nodes"]:
+            lines.append(f"  nodes: {_names(f['nodes'])}")
         lines.append(f"  {f['detail']}")
         if f["accepted"]:
             lines.append("  accepted with --accept: not counted")
@@ -566,6 +655,18 @@ def text(r: dict[str, Any]) -> str:
             lines.append(f"  fix: {f['fix']}")
             lines.append(f"  looked into and fine? --accept '{f['acceptAs']}'")
         lines.append(f"  source: {f['source']}")
+    if r["patchFirst"]:
+        lines.append("patch in this order:")
+    for i, x in enumerate(r["patchFirst"][:_SHOWN], 1):
+        role = "control plane, " if x["controlPlane"] else ""
+        doubt = "" if x["settled"] else ", not settled"
+        lines.append(
+            f"  {i}. {x['node']}: {role}{x['reachable']}, worst {x['worst']}{doubt}; {x['podsReached']} of "
+            f"{x['pods']} pod(s) reachable, {x['podsWithAWayOut']} with a way out of the container"
+        )
+    if len(r["patchFirst"]) > _SHOWN:
+        lines.append(f"  and {len(r['patchFirst']) - _SHOWN} more, all in the JSON")
+    lines += [f"  not seen: {x}" for x in r["patchFirstNotSeen"]]
     for title, rows in (
         ("not determined", r["notDetermined"]),
         ("not determined, accepted with --accept and not counted", r["acceptedUndetermined"]),

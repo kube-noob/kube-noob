@@ -634,7 +634,23 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     nodes = tmp_path / "nodes.json"
     info = {"kubeletVersion": "v1.30.0", "containerRuntimeVersion": "containerd://2.1.4", "osImage": HOSTILE}
     node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "status": {"nodeInfo": info}}
-    nodes.write_text(json.dumps(node))
+    # The same name on a node that failed, on a pool two of its nodes wait in, and on a pod that can be reached (G639).
+    mco = "machineconfiguration.openshift.io/"
+    failed = {mco + "state": "Degraded", mco + "reason": HOSTILE, mco + "desiredConfig": HOSTILE}
+    waits = {mco + "currentConfig": HOSTILE, mco + "desiredConfig": HOSTILE, mco + "state": "Done"}
+    pool_spec = {"configuration": {"name": "new"}, "paused": True, "nodeSelector": {"matchLabels": {"a": "b"}}}
+    pool = {"apiVersion": mco + "v1", "kind": "MachineConfigPool", "metadata": {"name": HOSTILE}, "spec": pool_spec}
+    pod_meta = {"name": HOSTILE, "namespace": "a"}
+    port = {"containerPort": 80, "hostPort": 80}
+    pod_spec = {"nodeName": HOSTILE, "containers": [{"name": "c", "image": "x", "ports": [port]}]}
+    export = [
+        node,
+        {**node, "metadata": {"name": HOSTILE + "2", "annotations": failed}},
+        {**node, "metadata": {"name": HOSTILE + "3", "annotations": waits, "labels": {"a": "b"}}},
+        pool,
+        {"apiVersion": "v1", "kind": "Pod", "metadata": pod_meta, "spec": pod_spec},
+    ]
+    nodes.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": export}))
     guarded = tmp_path / "guards.json"
     policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": HOSTILE}}
     guarded.write_text(json.dumps({**policy, "spec": {"rules": [{"name": HOSTILE, "validate": {}}]}}))

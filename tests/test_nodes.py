@@ -19,6 +19,13 @@ TODAY = node_fixes.CHECKED
 CLEAN = {"kubelet": "v1.37.4", "runtime": "containerd://2.3.4"}
 
 
+WINDOWS = {
+    "operatingSystem": "windows",
+    "osImage": "Windows Server 2022 Datacenter",
+    "kernelVersion": "10.0.20348.2113",
+}
+
+
 def node(name: str = "n1", kubelet: Any = CLEAN["kubelet"], runtime: Any = CLEAN["runtime"], **info: Any) -> Any:
     held = {"kubeletVersion": kubelet, "containerRuntimeVersion": runtime, "operatingSystem": "linux"}
     held |= {"osImage": "Debian GNU/Linux 12 (bookworm)", **info}
@@ -191,7 +198,7 @@ def test_the_upgrade_named_really_clears_the_list() -> None:
         to, whole = nodes._clears(component, read.key, windows=True)
         assert whole
         given = {"kubelet": f"v{to}"} if component == "kubelet" else {"runtime": f"{component}://{to}"}
-        assert run(node(**given, operatingSystem="windows"))["verdict"] == "ok", (component, to)
+        assert run(node(**given, **WINDOWS))["verdict"] == "ok", (component, to)
 
 
 @pytest.mark.parametrize("start", ["containerd://1.6.30", "containerd://2.0.5", "cri-o://1.28.0", "cri-o://1.35.1"])
@@ -273,7 +280,7 @@ def test_a_key_written_twice_is_not_read() -> None:
 
 
 def test_accept_shows_and_does_not_count() -> None:
-    held = node(kubelet="v1.35.8", runtime="containerd://2.3.4", operatingSystem="windows")
+    held = node(kubelet="v1.35.8", runtime="containerd://2.3.4", **WINDOWS)
     assert ids(run(held)) == {"CVE-2026-76654"}
     r = run(held, accept=["CVE-2026-76654=v1.35.8"])
     assert r["verdict"] == "ok" and r["findings"][0]["accepted"] and "kept CVE-2026-76654" in nodes.text(r)

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import date
 from typing import Any
 
 from kube_noob import nodes
@@ -65,6 +66,46 @@ def restart(node: str, config: str) -> None:
             return
         time.sleep(2)
     raise SystemExit("::error title=posture nodes setup::the kubelet did not come back")
+
+
+SERVICE = """
+apiVersion: v1
+kind: Service
+metadata: {name: reached, namespace: kube-system}
+spec:
+  type: NodePort
+  selector: {k8s-app: kube-dns}
+  ports: [{port: 9153, targetPort: 9153, protocol: TCP}]
+"""
+
+
+def order(node: str, held: str, expect: Any) -> None:
+    """A pod is reachable from outside exactly when the order says so (G639). No node of a new cluster has anything
+    against it, so the report is made for a day long after every date in the lists."""
+
+    def ranked() -> dict[str, Any]:
+        seen = run(KUBECTL, "get", "pods,services", "-A", "-o", "yaml")
+        files = [("nodes.yaml", load_documents(held)), ("pods.yaml", load_documents(seen))]
+        rows = nodes.report(files, today=date(2045, 1, 1))["patchFirst"]
+        return {r["node"]: r for r in rows}
+
+    def answers(port: str) -> str:
+        ip = "{.status.addresses[?(@.type=='InternalIP')].address}"
+        address = run(KUBECTL, "get", "node", node, "-o", f"jsonpath={ip}").split()[0]
+        for _ in range(30):
+            if (got := status(node, f"http://{address}:{port}/metrics")) != "000":
+                return got
+            time.sleep(1)
+        return "000"
+
+    before = {p for r in ranked().values() for p in r["reachedPods"]}
+    run(KUBECTL, "apply", "-f", "-", stdin=SERVICE)
+    port = run(KUBECTL, "-n", "kube-system", "get", "service", "reached", "-o", "jsonpath={.spec.ports[0].nodePort}")
+    got, after = answers(port), ranked()
+    run(KUBECTL, "-n", "kube-system", "delete", "service", "reached")
+    new = {p for r in after.values() for p in r["reachedPods"]} - before
+    wanted = bool(new) and all(p.startswith("kube-system/coredns-") for p in new)
+    expect("the order sees a pod that can be reached", got == "200" and wanted, f"answered {got}; new: {sorted(new)}")
 
 
 def main() -> int:
@@ -142,6 +183,9 @@ def main() -> int:
     read: Any = (first.kubelet and first.kubelet.shown, first.runtime_version and first.runtime_version.key[:3])
     real = (kubelet and kubelet[0], runtime and tuple(int(x) for x in runtime[1].split(".")))
     expect("versions are the node's own", read == real, f"read {read}; the node says {real}")
+    pretty = re.search(r'^PRETTY_NAME="?([^"\n]*)', on(node, "cat", "/etc/os-release"), re.M)
+    expect("the system is the node's own", bool(pretty) and first.image == pretty[1], f"{first.image!r}")
+    order(node, held, expect)
     whole = nodes.report([("nodes.yaml", documents_from_objects([d.data for d in load_documents(held)]))])
     print(f"::notice title=posture nodes on this cluster::{nodes.text(whole)[:900]}".replace("\n", "%0A"))
     return 1 if failures else 0

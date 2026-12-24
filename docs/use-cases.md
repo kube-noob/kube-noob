@@ -261,13 +261,16 @@ kube-noob posture nodes -f nodes.yaml
 ```
 
 It compares the kubelet, containerd and CRI-O of every node with the published fixes and with upstream's support dates,
-and names the version that has every fix it lists. Each finding links its advisory. It exits 0 when nothing was found,
+and names the version that has every fix it lists. A node whose operating system gets no more security updates is a
+finding too. Each finding links its advisory. It exits 0 when nothing was found,
 1 for at least one finding and 5 when something was not settled:
 
 - **A vendor's build** (OpenShift, EKS, GKE, k3s, or a version with a package suffix) below the upstream fix is not
   determined. Vendors put fixes into older version numbers. A plain number, which some Debian and Ubuntu packages also
   print, is read as upstream's and is a finding.
 - **A version the advisories leave open**, a release line newer than they were read for, or something like `2.3.4-dev`, which may or may not hold 2.3.4's fix.
+- **A system without a date.** Container-Optimized OS does not say its release, and Flatcar and Bottlerocket are updated
+  as a whole. OpenShift's own system is judged by the dates of the OpenShift release that brings its kubelet.
 - **An old list.** 90 days after its last check, a node with nothing against it is not determined.
 
 Looked one up and it is patched? Pass `--accept` with the text the report prints under it, such as
@@ -276,6 +279,36 @@ Looked one up and it is patched? Pass `--accept` with the text the report prints
 A Node object does not carry the version of runc or of the NVIDIA toolkit, and the report says so each time. The list
 holds the fixes that matter most for a node, not every one there is. With more than 1,000 nodes, export them in parts
 with a label selector and give each file with `-f`.
+
+#### Do the nodes run what the cluster wants?
+
+On OpenShift the fixes for a node arrive as a MachineConfig, and in a paused pool every node looks up to date: it is
+never told about the newer one. Give the pools as well:
+
+```bash
+oc get nodes,machineconfigpools -o yaml > nodes.yaml
+kube-noob posture nodes -f nodes.yaml
+```
+
+It holds each node to the configuration its pool wants, and finds nodes that wait in a paused pool, in one that stopped
+at a failed node, or in an update that takes longer than an hour for each node, and nodes that are in two custom pools
+and so get nothing. An update that is still running is not determined: ask again when it is done. With systems built in
+the cluster, add `machineosconfigs`. On Flatcar it finds a node whose update waits for a reboot that somebody paused.
+
+#### Which node first?
+
+```bash
+kubectl get pods,services,ingresses -A -o yaml > pods.yaml
+kube-noob posture nodes -f nodes.yaml -f pods.yaml
+```
+
+A hole in a kubelet or a runtime is used from a pod on that node. So of the nodes with something against them, those with
+a pod that can be reached from the internet come first, then those reachable from the nodes' network, then by how bad
+the finding is, then control-plane nodes. The report prints what the order rests on: how many pods can be reached, and
+how many already have a way out of their container. Add `routes` or your Gateway routes if you use them. It does not read
+NetworkPolicies or cloud firewalls, so a node can be safer than its place says.
+
+#### The kubelet's settings
 
 To judge the kubelet's settings too, save what the running kubelet uses, one file per node:
 
