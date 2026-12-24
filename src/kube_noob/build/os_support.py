@@ -37,20 +37,33 @@ SOURCES = {
     "almalinux": "https://almalinux.org/",
     "fedora": "https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034",
     "ol": "https://www.oracle.com/a/ocom/docs/lifetime-support-policy-operating-system.pdf",
+    "sles": "https://endoflife.date/sles",
+    "sl-micro": "https://endoflife.date/suse-linux-micro",
+    "opensuse-leap": "https://endoflife.date/opensuse",
 }
 _ESM, _ELS = "Ubuntu Pro, paid", "Red Hat's extended life cycle, paid"
+_LTSS = "SUSE's long-term service pack support, paid"
 #: (ID, release) -> its support. The release is VERSION_ID cut to what the family counts in: see `release`.
 SUPPORT: dict[tuple[str, str], Support] = {
+    ("debian", "8"): Support(date(2018, 6, 17), date(2020, 6, 30), _LTS),
     ("debian", "9"): Support(date(2020, 7, 6), date(2022, 6, 30), _LTS),
     ("debian", "10"): Support(date(2022, 6, 30), date(2024, 6, 30), _LTS),
     ("debian", "11"): Support(date(2024, 8, 14), date(2026, 8, 31), _LTS),
     ("debian", "12"): Support(date(2026, 7, 12), date(2028, 6, 30), _LTS),
     ("debian", "13"): Support(date(2028, 8, 9), date(2030, 6, 30), _LTS),
+    ("ubuntu", "14.04"): Support(date(2019, 4, 2), date(2024, 4, 2), _ESM),
+    ("ubuntu", "16.04"): Support(date(2021, 4, 2), date(2026, 4, 2), _ESM),
     ("ubuntu", "18.04"): Support(date(2023, 5, 31), date(2028, 5, 31), _ESM),
     ("ubuntu", "20.04"): Support(date(2025, 5, 31), date(2030, 5, 31), _ESM),
     ("ubuntu", "22.04"): Support(date(2027, 5, 31), date(2032, 5, 31), _ESM),
     ("ubuntu", "24.04"): Support(date(2029, 5, 31), date(2034, 5, 31), _ESM),
     ("ubuntu", "26.04"): Support(date(2031, 4, 30), date(2036, 5, 31), _ESM),
+    ("ubuntu", "20.10"): Support(date(2021, 7, 22)),
+    ("ubuntu", "21.04"): Support(date(2022, 1, 20)),
+    ("ubuntu", "21.10"): Support(date(2022, 7, 14)),
+    ("ubuntu", "22.10"): Support(date(2023, 7, 20)),
+    ("ubuntu", "23.04"): Support(date(2024, 1, 20)),
+    ("ubuntu", "23.10"): Support(date(2024, 7, 12)),
     ("ubuntu", "24.10"): Support(date(2025, 7, 10)),
     ("ubuntu", "25.04"): Support(date(2026, 1, 15)),
     ("ubuntu", "25.10"): Support(date(2026, 7, 9)),
@@ -81,18 +94,46 @@ SUPPORT: dict[tuple[str, str], Support] = {
     ("almalinux", "8"): Support(date(2029, 5, 31)),  # the page gives the year, endoflife.date the day
     ("almalinux", "9"): Support(date(2032, 5, 31)),
     ("almalinux", "10"): Support(date(2035, 5, 31)),
+    ("fedora", "39"): Support(date(2024, 11, 26)),
+    ("fedora", "40"): Support(date(2025, 5, 13)),
     ("fedora", "41"): Support(date(2025, 12, 15)),
     ("fedora", "42"): Support(date(2026, 5, 27)),
     ("fedora", "43"): Support(date(2026, 12, 2)),
+    ("fedora", "44"): Support(date(2027, 6, 2)),
     ("ol", "7"): Support(date(2024, 12, 31), date(2029, 7, 31), "Oracle's extended support, paid"),
     ("ol", "8"): Support(date(2029, 7, 31), date(2032, 7, 31), "Oracle's extended support, paid"),
     ("ol", "9"): Support(date(2032, 6, 30), date(2035, 6, 30), "Oracle's extended support, paid"),
+    ("sles", "12.5"): Support(date(2024, 10, 31), date(2027, 10, 31), _LTSS),
+    ("sles", "15.0"): Support(date(2019, 12, 31), date(2022, 12, 31), _LTSS),
+    ("sles", "15.1"): Support(date(2021, 1, 31), date(2024, 1, 31), _LTSS),
+    ("sles", "15.2"): Support(date(2021, 12, 31), date(2024, 12, 31), _LTSS),
+    ("sles", "15.3"): Support(date(2022, 12, 31), date(2025, 12, 31), _LTSS),
+    ("sles", "15.4"): Support(date(2023, 12, 31), date(2026, 12, 31), _LTSS),
+    ("sles", "15.5"): Support(date(2024, 12, 31), date(2027, 12, 31), _LTSS),
+    ("sles", "15.6"): Support(date(2025, 12, 31), date(2028, 12, 31), _LTSS),
+    ("sles", "15.7"): Support(date(2031, 7, 31), date(2034, 7, 31), _LTSS),
+    ("sles", "16.0"): Support(date(2027, 11, 30), date(2030, 11, 30), _LTSS),
+    ("sles", "16.1"): Support(date(2028, 11, 30), date(2031, 11, 30), _LTSS),
+    ("sl-micro", "5.1"): Support(date(2025, 10, 31)),
+    ("sl-micro", "5.2"): Support(date(2026, 4, 30)),
+    ("sl-micro", "5.3"): Support(date(2026, 10, 30)),
+    ("sl-micro", "5.4"): Support(date(2027, 4, 30)),
+    ("sl-micro", "5.5"): Support(date(2027, 10, 31)),
+    ("sl-micro", "6.0"): Support(date(2028, 6, 30)),
+    ("sl-micro", "6.1"): Support(date(2028, 11, 30)),
+    ("sl-micro", "6.2"): Support(date(2029, 11, 30)),
+    ("opensuse-leap", "15.4"): Support(date(2023, 12, 7)),
+    ("opensuse-leap", "15.5"): Support(date(2024, 12, 31)),
+    ("opensuse-leap", "15.6"): Support(date(2026, 4, 30)),
+    ("opensuse-leap", "16.0"): Support(date(2027, 10, 31)),
+    ("opensuse-leap", "16.1"): Support(date(2028, 11, 30)),
 }
 #: Distributions without releases: they are as current as the image is.
 ROLLING = frozenset({"wolfi", "chainguard", "arch"})
 
 
 def release(family: str, version: str) -> str:
-    """VERSION_ID as the table counts it: Ubuntu whole, Alpine without the patch, every other by its first number."""
+    """VERSION_ID as the table counts it: Ubuntu whole, Alpine and SUSE by two numbers, every other by its first."""
     parts = version.split(".")
-    return version if family == "ubuntu" else ".".join(parts[:2]) if family == "alpine" else parts[0]
+    two = family in ("alpine", "sles", "sl-micro", "opensuse-leap")
+    return version if family == "ubuntu" else ".".join(parts[:2]) if two else parts[0]

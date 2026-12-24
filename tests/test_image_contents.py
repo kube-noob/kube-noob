@@ -354,7 +354,7 @@ def test_longer_support_is_told_and_only_the_free_one_counts(tmp_path: Path) -> 
     assert "Ubuntu Pro, paid, goes on until 2030-05-31" in str(run(tmp_path / "b", system("ubuntu", "20.04")))
 
 
-@pytest.mark.parametrize(("name", "version"), [("debian", "14"), ("debian", ""), ("ubuntu", "24"), ("sles", "15.7")])
+@pytest.mark.parametrize(("name", "version"), [("debian", "14"), ("debian", ""), ("ubuntu", "24"), ("sles", "15.9")])
 def test_a_release_without_a_date_is_not_supported_by_default(tmp_path: Path, name: str, version: str) -> None:
     r = run(tmp_path, system(name, version))
     assert contents.exit_code(r) == 5 and "is not known here" in open_(r)

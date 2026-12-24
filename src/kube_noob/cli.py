@@ -3635,15 +3635,24 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     pnd = posub.add_parser(
         "nodes",
-        help="Which nodes run a kubelet or container runtime without a published fix, or an open kubelet",
-        description="Compares each node's kubelet, containerd and CRI-O version with the published fixes and with "
-        "upstream's support dates, and judges the kubelet's settings where you give them. A vendor's build below the "
-        "upstream fix is not determined: the vendor may have patched it. It says what a Node object cannot show, runc "
-        "among it. Offline: it reads files only and runs nothing on a node. Exit codes: 0 nothing found, 1 at least "
-        "one finding, 2 a usage error, 5 not determined. Example: kubectl get nodes -o yaml > nodes.yaml && kube-noob "
+        help="Which nodes miss a published fix, run a system without updates or wait in a paused rollout, and which to "
+        "patch first",
+        description="Compares each node's kubelet, containerd and CRI-O version with the published fixes, and its "
+        "operating system with the date its updates end. A vendor's build below the upstream fix is not determined: "
+        "the vendor may have patched it. With OpenShift's MachineConfigPools in the files it says which nodes wait for "
+        "a configuration in a paused or stuck pool. With pods and Services in the files it gives the order to patch "
+        "in. It judges the kubelet's settings where you give them. It says what a Node object cannot show, runc among "
+        "it. Offline: it reads files only and runs nothing on a node. Exit codes: 0 nothing found, 1 at least one "
+        "finding, 2 a usage error, 5 not determined. Example: kubectl get nodes -o yaml > nodes.yaml && kube-noob "
         "posture nodes -f nodes.yaml",
     )
-    pnd.add_argument("-f", "--file", action="append", default=[], help="Node objects: file, directory or '-'; repeat")
+    pnd.add_argument(
+        "-f",
+        "--file",
+        action="append",
+        default=[],
+        help="Node objects, and the pools, pods and Services that go with them: file, directory or '-'; repeat",
+    )
     pnd.add_argument(
         "--kubelet-config",
         action="append",
