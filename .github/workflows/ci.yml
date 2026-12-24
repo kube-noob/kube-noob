@@ -1041,7 +1041,7 @@ jobs:
         run: python scripts/pod_security_kind_test.py --out plan-pod-security.json
       - name: A file is applied again, and what it takes back is what was predicted (G632)
         run: python scripts/takes_back_kind_test.py --out plan-takes-back.json
-      - name: Roles and bindings are changed, and what an account may no longer do is what was predicted (G635)
+      - name: Roles and bindings are changed, and what an account may no longer do is what was predicted (G636)
         run: python scripts/rights_kind_test.py --out plan-rights.json
       - name: Every node is drained in turn, and where it stops and what goes dark is what was predicted (G633)
         run: python scripts/rehearse_kind_test.py --image "$NODE_IMAGE" --out rehearse.json

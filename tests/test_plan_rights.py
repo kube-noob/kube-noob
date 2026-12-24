@@ -1,4 +1,4 @@
-"""Who loses access and who gains power by a change to RBAC (G635)."""
+"""Who loses access and who gains power by a change to RBAC (G636)."""
 
 from __future__ import annotations
 

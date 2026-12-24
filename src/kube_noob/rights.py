@@ -1,4 +1,4 @@
-"""Who loses access and who gains power by a change to RBAC, for `kube-noob plan` (G635).
+"""Who loses access and who gains power by a change to RBAC, for `kube-noob plan` (G636).
 
 `kubectl delete rolebinding` and an edited Role report success, and what breaks shows later as a 403 in some
 controller's log. The diff shows rules; what counts is what each account may still do when every other binding it has,

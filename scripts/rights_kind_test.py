@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold what `kube-noob plan` says of a change to RBAC to a real API server (G635).
+"""Hold what `kube-noob plan` says of a change to RBAC to a real API server (G636).
 
 Each case makes an account, a pod that runs as it and what gives it its rights, asks `plan` about a command, and runs
 the command. The API server is asked before and after what the account may do (SubjectAccessReview), over every

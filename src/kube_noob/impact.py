@@ -656,7 +656,7 @@ class _Model:
         self.levels: dict[str, podsecurity.Policy] = {}  # namespaces that get another Pod Security level (G631)
         self.before_that: dict[str, podsecurity.Policy] = {}  # and the one each of them has now
         self.edited: dict[tuple[str, str, str], tuple[Obj | None, Obj]] = {}  # workloads: as they are, as they will be
-        self.unbound: list[Obj] = []  # accounts and the rights they lose (kube_noob.rights, G635)
+        self.unbound: list[Obj] = []  # accounts and the rights they lose (kube_noob.rights, G636)
         self.bound: list[Obj] = []  # and those they gain
         self.closed: list[Obj] = []
         self.wanted: dict[Key, int] = {}  # StatefulSets that get another number of replicas (kube_noob.ordered, G630)
