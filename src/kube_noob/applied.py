@@ -60,6 +60,7 @@ _SPACES = ("mnt", "pid", "net", "ipc", "uts", "user")
 _STARTING = ("runc", "crun", "youki", "conmon", "containerd-shim")
 #: Handlers of a RuntimeClass whose containers are processes of the node's own kernel.
 _ON_THE_NODE = {"runc", "crun", "nvidia", "nvidia-cdi", "nvidia-legacy", "youki"}
+_PODS = "kubepods"  # in the cgroup of every pod, whichever of the two drivers the kubelet uses
 _APPARMOR = "container.apparmor.security.beta.kubernetes.io/"
 _PAGES = (4096, 65536)  # the kernel rounds a limit down to whole pages
 
@@ -666,6 +667,9 @@ FIXES = {
     "read-only-root": "Something remounted it, or the runtime ignored it: look at the node before you restart the pod",
     "read-only-mounts": "Look at what remounted it, on the node, before you restart the pod",
     "memory-limit": "Somebody or something wrote the cgroup after the kubelet did: look for another agent on the node",
+    "no-pod": "Find out who started it, with the runtime's own list on the node: ctr -n k8s.io containers ls, podman "
+    "ps or docker ps. No policy, quota or audit log of the cluster knows of it",
+    "selinux-shared": "Take the level out of the specs that name it, and let OpenShift give each namespace its own",
 }
 
 
@@ -687,7 +691,7 @@ def report(
     if not running:
         unsettled.append(("pods", "no running container is in the files: export the pods with their status "
                           "(kubectl get pods -A -o yaml)"))  # fmt: skip
-    found: dict[tuple[str, str, str, Gap], list[tuple[Container, str]]] = defaultdict(list)
+    found: dict[tuple[str, str, str, Gap], list[tuple[Container | None, str]]] = defaultdict(list)
     adds: Counter[str] = Counter()
     notes: dict[str, list[str]] = defaultdict(list)
     compared: set[str] = set()
@@ -697,15 +701,24 @@ def report(
         host = ev.facts.get("kernel/hostname") or where
         unsettled += [(f"{host}:evidence", f"{host}: {b}") for b in ev.broken]
         of: dict[str, list[Process]] = defaultdict(list)
-        strange: set[str] = set()
+        levels: dict[str, list[Container]] = defaultdict(list)
+        strange: dict[str, list[Process]] = defaultdict(list)
         for p in ev.processes:
             ids = _ID.findall(p.path)
             known = next((i for i in ids if i in by_id), None)
             if known:
                 of[known].append(p)
-            elif ids:
-                strange.add(ids[0])
+            else:
+                strange[ids[0] if ids else p.path].append(p)
         names = {by_id[i].node for i in of}
+        node = _and(sorted(names)) if names else host
+        # The kubelet puts every pod under one cgroup. Where it does here, a container elsewhere is not of a pod.
+        under = any(_PODS in p.path for held in of.values() for p in held)
+        for ident, held in strange.items():
+            if under and not any(_PODS in p.path for p in held):
+                name, g = _without_pod(ident, held)
+                found[(node, "no pod", name, g)].append((None, node))
+                strange[ident] = []
         for ident, held in of.items():
             c = by_id[ident]
             handler = c.pod_spec.get("runtimeClassName")
@@ -716,6 +729,8 @@ def report(
                 continue
             seen = _Compared(c, ev, held)
             compared.add(ident)
+            if (level := _apart(seen, ev)) is not None:
+                levels[level].append(c)
             for g in seen.gaps:
                 found[(c.namespace, c.owner, c.name, g)].append((c, host))
             unsettled += [(f"{_who(c)}:unread", f"{_who(c)}: {u}") for u in seen.unknown]
@@ -723,6 +738,15 @@ def report(
                 adds[x] += 1
             for x in seen.notes:
                 notes[x].append(_who(c))
+        for level, held_by in levels.items():
+            spaces = sorted({c.namespace for c in held_by})
+            if len(spaces) > 1:
+                why = "their specs name it" if all(c.asks("seLinuxOptions") for c in held_by) else ""
+                g = Gap("selinux-shared", "open", "SELinux categories that keep it from other namespaces",
+                        f"{level} for containers of {_listed(spaces)}, so SELinux keeps none of them from the files "
+                        "and processes of another", why)  # fmt: skip
+                for c in held_by:
+                    found[(_and(spaces[:2]), "categories", level, g)].append((c, host))
         for c in running:
             if c.node and c.node in names and c.ident not in of:
                 why = f"{_who(c)} runs on {c.node} by its status, and no process of it is in the evidence: it was "
@@ -733,9 +757,9 @@ def report(
                 f"{host}: no process of a container of these pods is in it. Was it run on the node itself, or in a pod "
             )
             unsettled.append((f"{host}:evidence", why + "with hostPID: true?"))
-        nodes.append({"node": _and(sorted(names)) if names else host, "containers": len(of),
+        nodes.append({"node": node, "containers": len(of),
                       "processes": sum(map(len, of.values())), "kernel": ev.facts.get("kernel/osrelease", ""),
-                      "notInTheFiles": len(strange)})  # fmt: skip
+                      "notInTheFiles": sum(map(bool, strange.values()))})  # fmt: skip
     rows = [_row(ns, owner, name, g, where_) for (ns, owner, name, g), where_ in found.items()]
     return _answer(rows, unsettled, nodes, len(compared), adds, notes, set(accepted), visible)
 
@@ -744,11 +768,32 @@ def _who(c: Container) -> str:
     return f"{c.namespace}/{c.owner}/{c.name}"
 
 
-def _row(ns: str, owner: str, name: str, g: Gap, where: list[tuple[Container, str]]) -> dict[str, Any]:
+def _without_pod(ident: str, held: list[Process]) -> tuple[str, Gap]:
+    """A container that runs on the node and that no kubelet started."""
+    first = min(held, key=lambda p: (p.inner != 1, p.started, p.pid))
+    name = ident[:12] if _ID.fullmatch(ident) else ident.rsplit("/", 1)[-1] or ident
+    more = f" and {len(held) - 1} more" if len(held) > 1 else ""
+    who = "root" if first.uid[1] == 0 else f"user {first.uid[1]}"
+    powers = _powers(_held(first.caps["Bnd"]))
+    return name, Gap("no-pod", "open", "nothing: it is outside the cgroup of all pods, so no manifest asks for it",
+                     f"{_named(first)}{more} in {ident if not _ID.fullmatch(ident) else first.path}, as {who}, may "
+                     f"hold {powers}")  # fmt: skip
+
+
+def _apart(seen: _Compared, ev: Evidence) -> str | None:
+    """The SELinux categories that should keep a container from those of other namespaces, where SELinux does that."""
+    label = seen.first.label.split(":", 3)
+    if ev.facts.get("selinux/enforce") != "1" or seen.c.privileged or len(label) != 4 or label[2] == "spc_t":
+        return None
+    level = _level(label[3])
+    return f"{level[0]}:{','.join(level[1:])}" if any(level[1:]) else None
+
+
+def _row(ns: str, owner: str, name: str, g: Gap, where: list[tuple[Container | None, str]]) -> dict[str, Any]:
     return {
         "id": f"{ns}/{owner}/{name}:{g.check}", "container": f"{ns}/{owner}/{name}", "check": g.check, "way": g.way,
         "asked": g.asked, "applied": g.applied, "why": g.why, "fix": FIXES.get(g.check, ""),
-        "pods": sorted({c.pod for c, _ in where}), "nodes": sorted({c.node or host for c, host in where}),
+        "pods": sorted({c.pod for c, _ in where if c}), "nodes": sorted({(c and c.node) or host for c, host in where}),
     }  # fmt: skip
 
 
@@ -762,7 +807,7 @@ def _answer(
         ("", f"nothing here is accepted as {a}: give it exactly as the report prints it") for a in asked - set(known)
     ]
     take = {known[a] for a in asked & set(known)}
-    order = {"stranger": 0}
+    order = {"stranger": 0, "no-pod": 0}
     rows = [{**r, "accepted": r["id"] in take} for r in rows]
     rows.sort(key=lambda r: (r["accepted"], r["way"] != "open", order.get(r["check"], 1), r["id"], r["applied"]))
     left = [*sorted(unknown), *dict.fromkeys((k, w) for k, w in unsettled if k not in take)]
@@ -807,7 +852,7 @@ def text(r: dict[str, Any]) -> str:
         lines.append(f"  the kernel has: {f['applied']}")
         if f["why"]:
             lines.append(f"  why: {f['why']}")
-        lines.append(f"  in {_listed(f['pods'], 3)} on {_listed(f['nodes'], 3)}")
+        lines.append(f"  {'in ' + _listed(f['pods'], 3) + ' ' if f['pods'] else ''}on {_listed(f['nodes'], 3)}")
         if f["accepted"]:
             lines.append("  accepted with --accept: not counted")
             continue

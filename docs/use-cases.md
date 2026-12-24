@@ -1855,9 +1855,14 @@ protection than was asked, SHORT is something asked for and not given. A process
 said first: those settings only ever get stricter from parent to child, so nothing in the container can have started it.
 What is in place and not asked for is listed too, which settles many a finding of a manifest scanner.
 
+It also names a container on the node that belongs to no pod, such as one somebody started with `ctr` or `podman`. The
+API server has never heard of it, so no policy, quota or audit log shows it. And where SELinux keeps containers apart, it
+names namespaces whose containers have the same categories, since nothing separates those. A container that hides in the
+cgroup of a pod you did not export is only counted: export all namespaces, or a real one is left to you.
+
 It exits 0 when everything is as asked, 1 when something is not and 5 when it could not be told, such as a container in a
 gVisor or Kata sandbox. The node's own kernel is the witness, so this does not prove that a node is clean. CI makes the
-pods, changes three of them on the node, and compares what the script reads with what the kernel says inside.
+pods, changes three of them on the node, starts a container without a pod, and compares what the script reads with what the kernel says inside.
 
 ### If somebody takes one node, what else do they get?
 

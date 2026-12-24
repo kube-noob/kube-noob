@@ -2,9 +2,10 @@
 """Hold `kube-noob posture applied` to a real node (G634).
 
 It makes pods that ask for different things, and changes three of them on the node, behind Kubernetes' back: a root
-filesystem is made writable, a memory limit is taken off, and a shell is put into a container from outside. Then it
-collects with the script a user would run, once on the node and once from a debug pod, and the report must name those
-and the pods whose manifests ask for what the runtime does not give, and no other.
+filesystem is made writable, a memory limit is taken off, and a shell is put into a container from outside. It also
+starts a container with the node's own containerd, which no pod has. Then it collects with the script a user would run,
+once on the node and once from a debug pod, and the report must name those and the pods whose manifests ask for what the
+runtime does not give, and no other.
 
 What the kernel says of a process is asked a second way as well: from inside the container, with `kubectl exec`. The
 two must agree, or the script reads the wrong process.
@@ -35,6 +36,8 @@ Obj = dict[str, Any]
 
 DOCKER = shutil.which("docker") or "docker"
 IMAGE = "registry.k8s.io/e2e-test-images/agnhost:2.47"
+#: the container without a pod, which is made after the first look
+ALONE = "kn-applied-no-pod"
 #: name, and the checks the report must name for it: these and no others.
 CASES: list[tuple[str, set[str]]] = [
     ("applied-strict", set()),
@@ -96,6 +99,8 @@ def tamper(node: str, text: str, ids: dict[str, str]) -> None:
     found = on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids['applied-limit-taken-off']}*").split()
     on(node, "sh", "-c", 'echo max > "$1/memory.max"', "sh", found[0])
     group = on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids['applied-stranger']}*").split()[0]
+    # A container of the node's own containerd that no pod has: the cluster does not know of it.
+    on(node, "ctr", "-n", "k8s.io", "run", "-d", "--null-io", IMAGE, ALONE, "sleep", "3600")
     enter = 'echo $$ > "$1/cgroup.procs"; exec nsenter -t "$2" -m -p -n sleep 3600'
     subprocess.run([DOCKER, "exec", "-d", node, "sh", "-c", enter, "sh", group, pid["applied-stranger"]], check=True,
                    timeout=60)  # fmt: skip
@@ -145,7 +150,7 @@ def from_a_debug_pod(node: str, script: str) -> str:
 
 
 def run() -> dict[str, list[str]]:
-    problems: dict[str, list[str]] = {n: [] for n, _ in CASES}
+    problems: dict[str, list[str]] = {n: [] for n, _ in CASES} | {"applied-no-pod": []}
     kind.kubectl("create", "namespace", NS)
     kind.apply([pod(n) for n, _ in CASES])
     kind.kubectl("-n", NS, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=240s")
@@ -180,6 +185,10 @@ def run() -> dict[str, list[str]]:
                         when = "after" if changed else "before"
                         got = f"{sorted(found[n])}, expected {sorted(want)}"
                         problems[n].append(f"from {way}, {when} the changes: {got}")
+                outside = [f["container"] for f in said["findings"] if f["check"] == "no-pod"]
+                if [x.rsplit("/")[-1] for x in outside] != ([ALONE] if changed else []):
+                    when = "after" if changed else "before"
+                    problems["applied-no-pod"].append(f"from {way}, {when} the changes: {outside}")
                 if said["notDetermined"] or code != 1:
                     left = said["notDetermined"][:3]
                     problems["applied-strict"].append(f"from {way}: exit {code}, not determined {left}")
@@ -195,7 +204,7 @@ def main() -> int:
     try:
         record = run()
     except (RuntimeError, subprocess.SubprocessError, LookupError, ValueError) as exc:
-        record = {n: [f"the case did not run: {exc}"] for n, _ in CASES}
+        record = {n: [f"the case did not run: {exc}"] for n in [*(n for n, _ in CASES), "applied-no-pod"]}
     finally:
         kind.kubectl("delete", "namespace", NS, "--wait=false", check=False)
         for p in kind.items("pods", "default"):
@@ -207,8 +216,8 @@ def main() -> int:
             print(f"::error title=applied {n} on {version}::{wrong}")
     a.out.write_text(json.dumps({"kubernetes": version, "cases": record}, indent=1) + "\n", encoding="utf-8")
     right = sum(not p for p in record.values())
-    print(f"::notice title=posture applied on {version}::{right} of {len(CASES)} pods were read right")
-    return 0 if right == len(CASES) else 1
+    print(f"::notice title=posture applied on {version}::{right} of {len(record)} containers were read right")
+    return 0 if right == len(record) else 1
 
 
 if __name__ == "__main__":

@@ -322,10 +322,12 @@ def _shells() -> list[list[str]]:
 
 
 def _tree(root: Path) -> tuple[Path, Path]:
-    """A /proc and a /sys with one container, one process of the node and one that ended half way."""
+    """A /proc and a /sys with a pod's container, one that ended half way, one without a pod, and what is no container:
+    the first process, a service and conmon, which share the node's process numbers."""
     proc, sys_ = root / "proc", root / "sys"
     for pid, path in (("1", "/init.scope"), ("77", f"/kubepods/pod1/{ID}"), ("78", f"/crio-conmon-{ID}.scope"),
-                      ("79", f"/kubepods/pod1/{ID}")):  # fmt: skip
+                      ("79", f"/kubepods/pod1/{ID}"), ("80", "/default/mine"),
+                      ("81", "/system.slice/ssh.service")):  # fmt: skip
         d = proc / pid
         (d / "ns").mkdir(parents=True)
         (d / "attr").mkdir()
@@ -342,7 +344,10 @@ def _tree(root: Path) -> tuple[Path, Path]:
         (d / "environ").write_text("TOKEN=hunter2")
         (d / "cmdline").write_text("app\0--password=hunter2")
         for n in ("mnt", "pid", "net", "ipc", "uts", "user"):
-            (d / "ns" / n).write_text("")
+            if n == "pid" and pid in {"78", "81"}:
+                (d / "ns" / n).hardlink_to(proc / "1" / "ns" / n)
+            else:
+                (d / "ns" / n).write_text("")
     for name, value in (("osrelease", "6.12"), ("hostname", "n1"), ("cap_last_cap", "40")):
         (proc / "sys" / "kernel").mkdir(parents=True, exist_ok=True)
         (proc / "sys" / "kernel" / name).write_text(value + "\n")
@@ -364,7 +369,8 @@ def test_the_script_reads_what_it_says_and_nothing_else(shell: list[str], tmp_pa
     assert "hunter2" not in done.stdout
     assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before, "it writes nothing"
     ev = applied.read("n1", done.stdout)
-    assert not ev.broken and [p.pid for p in ev.processes] == [77], "conmon and the one that ended are left out"
+    assert not ev.broken and [p.pid for p in ev.processes] == [77, 80], "no service, conmon or one that ended"
+    assert ev.processes[1].path == "/default/mine"
     p = ev.processes[0]
     assert (p.name, p.inner, p.seccomp, p.no_new_privs, p.started) == ("a (b) c", 1, 2, 1, 22)
     assert p.label == "cri-containerd.apparmor.d (enforce)" and ev.facts["kernel/cap_last_cap"] == "40"
@@ -399,3 +405,47 @@ def test_the_script_starts_only_programs_that_read() -> None:
 def test_an_empty_file_is_not_taken_for_a_node_without_containers(text: str) -> None:
     with pytest.raises(applied.NotEvidence, match="is empty: the script did not run"):
         applied.read("NODE.txt", text)
+
+
+def _elsewhere(pid: int, path: str, **rest: Any) -> str:
+    return _process(pid, OTHER, **rest).replace(
+        f"/kubepods.slice/kubepods-pod1.slice/cri-containerd-{OTHER}.scope", path
+    )
+
+
+def test_a_container_that_no_pod_has_is_named() -> None:
+    """Started with the runtime's own tool, it is in no list of the cluster and under no policy of it."""
+    mine = _elsewhere(300, "/default/miner", name="xmrig", uid=0, bnd=ALL, spaces="21 22 23 24 25 6")
+    child = _elsewhere(301, "/default/miner", name="sh", uid=0, bnd=ALL, inner=2, spaces="21 22 23 24 25 6")
+    r = _report(_node(_process(), child, mine), _pod())
+    (f,) = r["findings"]
+    assert (f["id"], f["pods"], f["nodes"], r["verdict"]) == ("n1/no pod/miner:no-pod", [], ["n1"], "not-as-asked")
+    assert f["applied"].startswith(
+        "process 300 of the node (xmrig) and 1 more in /default/miner, as root, may hold every"
+    )
+    assert "OPEN n1/no pod/miner" in applied.text(r) and "\n  on n1\n" in applied.text(r)
+    assert r["nodes"][0]["notInTheFiles"] == 0, "it is a finding and not one that was only not exported"
+    kept = applied.report([("n1", _node(_process(), mine))], [("p", documents_from_objects([_pod()]))], [f["id"]])
+    assert kept["verdict"] == "as-asked"
+
+
+def test_a_container_of_a_pod_that_was_not_exported_is_only_counted() -> None:
+    r = _report(_node(_process(), _process(200, OTHER)), _pod())
+    assert r["verdict"] == "as-asked" and r["nodes"][0]["notInTheFiles"] == 1
+    # Without a pod's cgroup to go by, a kubelet may put its pods anywhere.
+    flat = _process().replace("/kubepods.slice/kubepods-pod1.slice/", "/somewhere/")
+    assert not _report(_node(flat, _elsewhere(300, "/default/x")), _pod())["findings"]
+
+
+def test_two_namespaces_with_the_same_selinux_categories_are_not_kept_apart() -> None:
+    label = "system_u:system_r:container_t:s0:c26,c5"
+    other = _pod(ident=OTHER, meta={"namespace": "bank", "name": "db", "ownerReferences": []})
+    two = _process(label=label), _process(200, OTHER, label=label.replace("c26,c5", "c5,c26"))
+    r = _report(_node(*two, selinux="1"), _pod(), other)
+    (f,) = r["findings"]
+    assert f["check"] == "selinux-shared" and "containers of bank, shop" in f["applied"]
+    assert not _report(_node(*two, selinux="0"), _pod(), other)["findings"], "SELinux keeps nobody apart there"
+    same = _pod(ident=OTHER, meta={"name": "db", "ownerReferences": []})
+    assert not _report(_node(*two, selinux="1"), _pod(), same)["findings"], "one namespace may share"
+    apart = two[0], _process(200, OTHER, label=label.replace("c26", "c27"))
+    assert not _report(_node(*apart, selinux="1"), _pod(), other)["findings"]
