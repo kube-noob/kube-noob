@@ -15,7 +15,7 @@ import io
 import posixpath
 import re
 import tarfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
@@ -356,11 +356,11 @@ class ImageFiles:
     #: The layout directory it was read from: every platform of one layout shares it.
     source: str = ""
     #: The rest is only filled for a reader that asked for it (`filesystems(keep=...)`): USER, PATH and the history of
-    #: the config, (mode, uid, gid) of each file and directory, and what the files it named hold.
+    #: the config, (mode, uid, gid, size) of each file and directory, and what the files it named hold.
     user: str = ""
     path: str = ""
     history: tuple[str, ...] = ()
-    meta: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    meta: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
     kept: dict[str, bytes] = field(default_factory=dict)
 
     @property
@@ -431,7 +431,7 @@ def _leaves(
             out.append((m, (*chain, digest)))
 
 
-def filesystems(layout: Path, keep: Callable[[str], bool] | None = None) -> list[ImageFiles]:
+def filesystems(layout: Path) -> list[ImageFiles]:
     """The final filesystem of every image in an OCI layout (the format `build audit --image-layout` reads), one per
     platform, read offline from its layers in order: a whiteout (`.wh.NAME`) removes NAME and everything under it
     from the layers below, an opaque whiteout (`.wh..wh..opq`) everything below in its directory, and a directory, a
@@ -439,10 +439,22 @@ def filesystems(layout: Path, keep: Callable[[str], bool] | None = None) -> list
     each is read, and the caller picks by the digest a pod ran and the architecture of its node. An attestation, or
     an entry for an unknown or non-Linux platform, is not an image a pod runs and is left out; a layout with nothing
     else is refused. Each layer is checked against its digest; one that does not match, or that cannot be read, is
-    named in ``not_read`` and that view is incomplete. Bounded as :func:`scan` is, and by :data:`MAX_PATHS`.
+    named in ``not_read`` and that view is incomplete. Bounded as :func:`scan` is, and by :data:`MAX_PATHS`."""
+    return list(each(layout))
 
-    With ``keep``, each file's mode and owner are kept too, and the content of the files it says yes to, up to
-    :data:`MAX_KEPT` for the image. A file a later layer deleted stays in ``kept`` and is no longer in ``files``."""
+
+def each(
+    layout: Path,
+    keep: Callable[[str], bool] | None = None,
+    platform: str | None = None,
+    absent: list[str] | None = None,
+) -> Iterator[ImageFiles]:
+    """:func:`filesystems` one image at a time, so that a reader of many holds one.
+
+    With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, up to
+    :data:`MAX_KEPT` for the image. A file a later layer deleted stays in ``kept`` and is no longer in ``files``.
+    ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
+    as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused."""
     root = layout
     if not (root / "oci-layout").is_file() or not (root / "index.json").is_file():
         raise LayoutError(f"{layout} is not an OCI image layout (no oci-layout and index.json)")
@@ -450,7 +462,7 @@ def filesystems(layout: Path, keep: Callable[[str], bool] | None = None) -> list
         raise LayoutError("index.json is too large")
     leaves: list[tuple[dict[str, Any], tuple[str, ...]]] = []
     _leaves(root, _json((root / "index.json").read_bytes(), "index.json"), (), leaves)
-    out: list[ImageFiles] = []
+    found = False
     left_out: list[str] = []
     for desc, chain in leaves:
         raw_notes = desc.get("annotations")
@@ -467,11 +479,18 @@ def filesystems(layout: Path, keep: Callable[[str], bool] | None = None) -> list
         if notes.get("vnd.docker.reference.type") == _ATTESTATION:
             left_out.append(f"{chain[-1]} (an attestation)")
             continue
-        out.append(_filesystem(root, desc, chain, named, str(layout), keep))
-    if not out:
+        if platform and named not in ("", platform) and not named.startswith(f"{platform}/"):
+            left_out.append(f"{chain[-1]} ({named})")
+            continue
+        m = _DIGEST.match(str(desc.get("digest")))
+        if absent is not None and m and not (root / "blobs" / "sha256" / m[1]).exists():
+            absent.append(named or chain[-1])
+            continue
+        found = True
+        yield _filesystem(root, desc, chain, named, str(layout), keep)
+    if not found:
         why = ", ".join(left_out[:5]) or "no manifests"
         raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
-    return out
 
 
 def _filesystem(
@@ -535,7 +554,7 @@ def _apply_layer(
     files: dict[str, bool] = {}
     dirs: set[str] = set()
     links: dict[str, str] = {}
-    meta: dict[str, tuple[int, int, int]] = {}
+    meta: dict[str, tuple[int, int, int, int]] = {}
     kept: dict[str, bytes] = {}
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
@@ -564,7 +583,7 @@ def _apply_layer(
                     files[name] = bool(member.mode & 0o111)
                 if keep is None or not name or member.issym() or base.startswith(".wh."):
                     continue
-                meta[name] = (member.mode, member.uid, member.gid)
+                meta[name] = (member.mode, member.uid, member.gid, member.size)
                 if name not in files or not keep(name):
                     continue
                 if member.islnk():

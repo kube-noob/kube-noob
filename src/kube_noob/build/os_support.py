@@ -10,12 +10,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
+_LTS = "Debian LTS"
+
 
 @dataclass(frozen=True)
 class Support:
     until: date
     extended: date | None = None
     extension: str = ""
+
+    @property
+    def free(self) -> date:
+        """The last day of updates nobody pays for."""
+        return self.extended if self.extended and self.extension == _LTS else self.until
 
 
 SOURCES = {
@@ -25,12 +32,13 @@ SOURCES = {
     "rhel": "https://access.redhat.com/support/policy/updates/ubi",
     "amzn": "https://aws.amazon.com/linux/amazon-linux-2023/faqs/",
     "centos": "https://blog.centos.org/2023/04/end-dates-are-coming-for-centos-stream-8-and-centos-linux-7/",
+    "centos-linux": "https://centos.org/distro-faq/",
     "rocky": "https://docs.rockylinux.org/10/releases/",
     "almalinux": "https://almalinux.org/",
     "fedora": "https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034",
     "ol": "https://www.oracle.com/a/ocom/docs/lifetime-support-policy-operating-system.pdf",
 }
-_LTS, _ESM, _ELS = "Debian LTS", "Ubuntu Pro, paid", "Red Hat's extended life cycle, paid"
+_ESM, _ELS = "Ubuntu Pro, paid", "Red Hat's extended life cycle, paid"
 #: (ID, release) -> its support. The release is VERSION_ID cut to what the family counts in: see `release`.
 SUPPORT: dict[tuple[str, str], Support] = {
     ("debian", "9"): Support(date(2020, 7, 6), date(2022, 6, 30), _LTS),
@@ -64,14 +72,15 @@ SUPPORT: dict[tuple[str, str], Support] = {
     ("amzn", "2"): Support(date(2026, 6, 30)),
     ("amzn", "2023"): Support(date(2029, 6, 30)),
     ("centos", "7"): Support(date(2024, 6, 30)),
-    ("centos", "8"): Support(date(2024, 5, 31)),  # Stream 8; CentOS Linux 8 ended with 2021
+    ("centos", "8"): Support(date(2024, 5, 31)),  # Stream 8
+    ("centos-linux", "8"): Support(date(2021, 12, 31)),
     ("centos", "9"): Support(date(2027, 5, 31)),
     ("rocky", "8"): Support(date(2029, 5, 31)),
     ("rocky", "9"): Support(date(2032, 5, 31)),
     ("rocky", "10"): Support(date(2035, 5, 31)),
-    ("almalinux", "8"): Support(date(2029, 1, 1)),  # the page gives a year
-    ("almalinux", "9"): Support(date(2032, 1, 1)),
-    ("almalinux", "10"): Support(date(2035, 1, 1)),
+    ("almalinux", "8"): Support(date(2029, 5, 31)),  # the page gives the year, endoflife.date the day
+    ("almalinux", "9"): Support(date(2032, 5, 31)),
+    ("almalinux", "10"): Support(date(2035, 5, 31)),
     ("fedora", "41"): Support(date(2025, 12, 15)),
     ("fedora", "42"): Support(date(2026, 5, 27)),
     ("fedora", "43"): Support(date(2026, 12, 2)),
