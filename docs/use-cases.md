@@ -1532,12 +1532,12 @@ names the vulnerability. Look those up at your distribution. What one scanner fo
 or its own analysis, is listed as left out. It also lists what both name and rate differently.
 
 It exits 0 when they name the same vulnerabilities on the same packages, however each rates them, 1 when they differ and
-each difference has its reason, and 5 when one has none or the reports are not known to be of one image. The flags matter. `--list-all-pkgs` and
-`cyclonedx-json` make a report say which packages it read; without them "it did not see it" cannot be told from "it says
-it is fine". `--by-cve` makes Grype write the CVE where it has one, and not only GitHub's id. `--same-image` is your word
-that you scanned one image twice: Trivy and Grype often write no digest in common. It takes the scan formats `vuln report` takes, an
-RHACS image among them. An SBOM that names no vulnerability is refused, because it is not a scan. It decides nothing
-about which scanner is right.
+each difference has its reason, and 5 when one has none or the reports are not known to be of one image. The flags
+matter. `--list-all-pkgs` and `cyclonedx-json` make a report say which packages it read; without them "it did not see
+it" cannot be told from "it says it is fine". `--by-cve` makes Grype write the CVE where it has one, and not only
+GitHub's id. `--same-image` is your word that you scanned one image twice: Trivy and Grype often write no digest in
+common. It takes the scan formats `vuln report` takes, an RHACS image among them. An SBOM that names no vulnerability is
+refused, because it is not a scan. It decides nothing about which scanner is right.
 
 ### Which code findings matter? SAST output, the images that ship it and the pods that run it
 

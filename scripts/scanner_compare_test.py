@@ -2,10 +2,10 @@
 
 Usage (in CI, with both on the PATH): python scripts/scanner_compare_test.py IMAGE...
 
-Each image is scanned and compared with the three commands the documentation gives, and the comparison is held against what must be
-true of any two honest scans of one image: both are read, both name vulnerabilities, they agree on at least half of what
-the shorter one names, every difference has a reason, and a scanner agrees with itself in another format. What they
-disagree about changes with their databases, so it is printed and not asserted.
+Each image is scanned and compared with the three commands the documentation gives, and the comparison is held against
+what must be true of any two honest scans of one image: both are read, both name vulnerabilities, they agree on at least
+half of what the shorter one names, every difference has a reason, and a scanner agrees with itself in another format.
+What they disagree about changes with their databases, so it is printed and not asserted.
 """
 
 from __future__ import annotations

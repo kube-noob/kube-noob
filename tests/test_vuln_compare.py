@@ -349,7 +349,6 @@ def test_a_hole_named_twice_is_not_named_by_both() -> None:
     assert r["both"] == 0
 
 
-@pytest.mark.parametrize(("packages", "of", "shift"), [(500, 20_000, 0), (1, 20_000, 0), (1, 20_000, 50_000)])
 def test_what_explains_many_differences_at_once() -> None:
     first = trivy((A, "linux-libc-dev", "6.1", ""), ("TEMP-1-A", "tar", "1", ""), (B, "tar", "1", ""))
     r = run(first, grype((C, "tar", "1", "")))
@@ -357,6 +356,7 @@ def test_what_explains_many_differences_at_once() -> None:
     assert "headers" not in str(run(trivy((A, "libssl3", "1", "")), grype((B, "libssl3", "1", "")))["notes"])
 
 
+@pytest.mark.parametrize(("packages", "of", "shift"), [(500, 20_000, 0), (1, 20_000, 0), (1, 20_000, 50_000)])
 def test_large_reports_take_time_in_line_with_their_size(packages: int, of: int, shift: int) -> None:
     many, more = ([(f"CVE-2099-{n + s:05}", f"p{n % packages}", "1", "") for n in range(of)] for s in (0, shift))
     start = time.monotonic()
