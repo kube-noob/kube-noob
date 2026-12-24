@@ -95,14 +95,14 @@ def run_case(name: str, policy: str, line: str, stay: list[int], verdict: str, m
     time.sleep(60)
     after = pods(ns)
     same = sorted(n for n, uid in after.items() if before.get(n) == uid)
-    if policy == "Parallel":  # the controller changed in 1.35, and plan says so instead of choosing
-        stay = [0, 1, 2] if minor >= 35 else []
+    if policy == "Parallel":  # it waits in 1.35 and 1.36 and not in others, and plan says so instead of choosing
+        stay = [0, 1, 2] if minor in {35, 36} else []
     if same != stay or (policy == "OrderedReady" and set(after) != set(stay)):
         problems.append(f"after a minute the pods {same} of {sorted(after)} are the same ones, expected {stay}")
     if said["verdict"] != verdict or code != {"allow": 0, "deny": 1}.get(said["verdict"], 5):
         rest = {k: said[k] for k in ("blocks", "breaks", "interrupts", "notDetermined")}
         problems.append(f"plan says {said['verdict']} (exit {code}), expected {verdict}: {rest}")
-    if verdict == "deny" and not any("pod " + ns + "/db-1 is not ready" in b for b in said["blocks"]):
+    if verdict == "deny" and not any(f"pod {ns}/db-1 is not ready" in b for b in said["blocks"]):
         problems.append(f"plan does not name the pod: {said['blocks']}")
     if name == "ordered-fix":
         kind.kubectl("-n", ns, "delete", "pod", "db-1")
