@@ -326,7 +326,7 @@ def _judge_pool(p: _Pool, late: list[str], taken: datetime | None, out: Rollout)
     elif bad := _true(p, "NodeDegraded", "ImageBuildDegraded", "Degraded"):
         said = Said(
             "medium",
-            f"pool {p.name} reports {bad}, and these nodes wait for its configuration",
+            f"pool {p.name} reports {bad}, and these nodes wait for what it wants",
             f"pool-stuck={p.name}@{p.target}",
             f"The pool wants {p.target}. A failed node takes the place of one that could be updated, and after a "
             "failed build there is nothing to update to, so the rest can wait for good.",
