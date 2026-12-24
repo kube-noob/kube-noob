@@ -277,6 +277,20 @@ def test_an_image_that_is_called_like_the_tool_exempts_nobody() -> None:
     assert off(on([rule("apps", "daemonsets", "delete")], "falco", fake)) == {"app/a": ["Falco"]}
 
 
+def test_a_sensors_own_account() -> None:
+    r = on([], "", *bound("falco", [rule("*", "*", "*")], "falco", of="falco"))
+    assert r["findings"] == [] and "falco/falco belong to a tool" in str(r["notes"])
+
+
+def test_an_unknown_role_of_a_tool_is_said_when_somebody_can_become_it() -> None:
+    held = [*KYVERNO, SHIELDED, named("v1", "ConfigMap", "c", "kyverno"), bound("admission", [], of="kyverno")[1]]
+    makes = bound("a", [rule("", "pods", "create")], "kyverno")
+    only = [x for x in held if x is not SHIELDED] + [named("v1", "Namespace", "app")]
+    r = ask(account("a"), pod("w", "a", "n1"), *makes, *only)
+    assert [x["acceptAs"] for x in r["notDetermined"]] == ["kyverno/admission:ClusterRole/r-admission-"]
+    assert offswitch.exit_code(ask(account("a"), pod("w", "a", "n1"), *only)) == 0, "nobody can become it"
+
+
 def test_a_long_way_takes_no_longer_for_each_account() -> None:
     objects = [account("end", "n240"), *bound("end", [rule("apps", "daemonsets", "delete")], "falco", of="n240")]
     for n in range(240):

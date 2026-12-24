@@ -275,7 +275,8 @@ def find_tools(objects: Iterable[Obj]) -> _Tools:
         parts = re.compile(_PARTS[tool])
         for o in objects:
             pod = ap._get(o, "spec", "template", "spec")
-            if pod and ap._ns(o) in true and [i for i in guards._images([o]) if parts.search(i)]:
+            images = [str(ap._get(c, "image")) for c in ap._list(ap._get(pod, "containers"))]
+            if ap._ns(o) in true and [i for i in images if parts.search(i)]:
                 out.own.add((tool, (ap._ns(o), _runs_as(pod))))
         for ns in sorted(spaces) if tool in (guards.KYVERNO, guards.GATEKEEPER) else ():
             if not maps.get(ns):
@@ -385,6 +386,11 @@ class _Search:
                         out[tool] = s, x.grant
         return out
 
+    def reached(self, a: Account) -> bool:
+        """Whether somebody else can become this account."""
+        spaces = [(ns, running) for ns in (a[0], "") for running in (False, True)]
+        return a in self.into or any(x in self.into_all for x in spaces)
+
     def _back(self, tool: str, allow: frozenset[str]) -> dict[Account, tuple[Account, Way] | None]:
         """Everybody who can switch the tool off -> the next account on the shortest way, or None for a holder."""
         limits.check_time("following who can become whom")
@@ -478,7 +484,8 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
         mine = {t for t, b in tools.own if b == a}
         if set(held) & mine:
             own.append(who)
-        if left := every - mine - set(held):  # said here for whoever can become it too
+        left = every - mine - set(held)
+        if left or (every - set(held) and search.reached(a)):  # said here for whoever can become it too
             for g in {(g.binding, g.role_ref): g for g in cluster.of(a)[2]}.values():
                 unsettled.append((f"{who}:{g.role_ref}", f"what {who} may do: {g.reason} ({g.binding})"))
         if _control_plane(a, cluster) or _administers(a, cluster):
