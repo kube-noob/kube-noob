@@ -27,6 +27,7 @@ A running sensor pod is not proof that the sensor sees anything; only a canary i
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -856,7 +857,7 @@ def text(r: dict[str, Any]) -> str:
             lines.append("  accepted with --accept: not counted")
         else:
             more = f" (and one for each of {len(f['acceptAs']) - 1} more)" if len(f["acceptAs"]) > 1 else ""
-            lines += [f"  fix: {f['fix']}", f"  meant to be so? --accept '{f['acceptAs'][0]}'{more}"]
+            lines += [f"  fix: {f['fix']}", f"  meant to be so? --accept {shlex.quote(f['acceptAs'][0])}{more}"]
     for title, blocks in (("blocks", True), ("does not block", False)):
         held = [p for p in r["policies"] if p["blocks"] is blocks]
         if held:
@@ -867,7 +868,7 @@ def text(r: dict[str, Any]) -> str:
         for x in r["notDetermined"]:
             lines.append(f"  - {x['what']}")
             if x["acceptAs"]:
-                lines.append(f"    looked into and fine? --accept '{x['acceptAs']}'")
+                lines.append(f"    looked into and fine? --accept {shlex.quote(x['acceptAs'])}")
     for title, rows in (
         ("not determined, accepted with --accept and not counted", [x["what"] for x in r["acceptedUndetermined"]]),
         ("worth knowing, not counted", r["notes"]),
