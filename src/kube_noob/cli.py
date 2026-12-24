@@ -7693,7 +7693,7 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
 
 
 def _posture_images(a: argparse.Namespace, fmt: str) -> int:
-    """`kube-noob posture images` (G633)."""
+    """`kube-noob posture images` (G635)."""
     from kube_noob import running
     from kube_noob.attack_paths import refuse_if_no_objects
     from kube_noob.yamlio import load_documents

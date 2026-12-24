@@ -1,4 +1,4 @@
-"""``kube-noob posture images``: what each container runs, beside what was asked for (G633).
+"""``kube-noob posture images``: what each container runs, beside what was asked for (G635).
 
 A manifest names an image by a tag, and a tag is a promise somebody else keeps. What was pulled stands in the pod's
 status, on the node's word, and nobody compares the two. This reads exported pods and nodes and says:

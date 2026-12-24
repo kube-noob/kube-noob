@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold what `kube-noob posture images` says of running images to a real cluster (G633).
+"""Hold what `kube-noob posture images` says of running images to a real cluster (G635).
 
 It starts a registry beside a kind cluster, moves a tag there from one image to another between two pods, asks for a
 third by digest and loads a fourth onto the node by hand. The exported pods must say exactly that.

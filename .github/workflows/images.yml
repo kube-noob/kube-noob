@@ -1,6 +1,6 @@
 name: images
 
-# What `posture images` says of running images, on a cluster where a tag was moved and an image loaded by hand (G633).
+# What `posture images` says of running images, on a cluster where a tag was moved and an image loaded by hand (G635).
 # Its own workflow, because it needs a registry beside the cluster, which no job of ci has.
 on:
   push:

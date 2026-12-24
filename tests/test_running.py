@@ -1,4 +1,4 @@
-"""`kube-noob posture images` (G633): what each container runs, beside what was asked for."""
+"""`kube-noob posture images` (G635): what each container runs, beside what was asked for."""
 
 from __future__ import annotations
 
