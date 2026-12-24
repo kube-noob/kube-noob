@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +10,7 @@ import pytest
 
 from kube_noob.cli import main
 from kube_noob.vuln import compare, reports
+from tests import bounds
 
 DIGEST, OTHER = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
@@ -359,9 +359,10 @@ def test_what_explains_many_differences_at_once() -> None:
 @pytest.mark.parametrize(("packages", "of", "shift"), [(500, 20_000, 0), (1, 20_000, 0), (1, 20_000, 50_000)])
 def test_large_reports_take_time_in_line_with_their_size(packages: int, of: int, shift: int) -> None:
     many, more = ([(f"CVE-2099-{n + s:05}", f"p{n % packages}", "1", "") for n in range(of)] for s in (0, shift))
-    start = time.monotonic()
-    r = run(trivy(*many, packages=[(f"p{n}", "1", "") for n in range(packages)]), grype(*more))
-    assert r["both"] == (0 if shift else of) and time.monotonic() - start < 20
+    first, second = trivy(*many, packages=[(f"p{n}", "1", "") for n in range(packages)]), grype(*more)
+    with bounds.bounded(bounds.LINEAR, honest_seconds=1.5, guards="20,000 holes a side, on one package"):
+        r = run(first, second)
+    assert r["both"] == (0 if shift else of)
 
 
 def test_a_file_name_forges_no_line(tmp_path: Path, capsys: Any) -> None:

@@ -150,7 +150,8 @@ class _Side:
             self.versions[key].add(version)
         self.kinds = {k[0] for k in self.versions}
         self.lists = self.report.format != "grype" and bool(self.report.packages) and not self.report.incomplete
-        self.leaves_out_unfixed = len(self.holes) >= 10 and all(h.fixes for h in self.holes.values())
+        unfixed = [h for h in self.holes.values() if not h.fixes]
+        self.leaves_out_unfixed = len(self.holes) >= 10 and not unfixed
 
     def same(self, h: _Hole) -> _Hole | None:
         """The other side's hole, in this report: one of the two is called by the other's own id. An id that is only
