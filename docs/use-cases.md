@@ -1515,6 +1515,26 @@ CycloneDX report's own analysis (`not_affected`, `resolved`) does not clear its 
 `--trust-report-vex`: whoever wrote the report could otherwise empty it. `--product` takes CPE prefixes down to a
 release (`cpe:/o:redhat:enterprise_linux:9`), so RHEL 8 statements never speak for a RHEL 9 image.
 
+### Two scanners disagree. Which one is right?
+
+Usually neither is wrong. One did not see a package, read another version of it, counts the source package where the
+other counts the binary, or leaves out what has no fix. Neither says so:
+
+```bash
+trivy image -f json --list-all-pkgs IMAGE > trivy.json
+grype -o cyclonedx-json IMAGE > grype.json
+kube-noob vuln compare -r trivy.json -r grype.json
+```
+
+Every difference gets the reason the two reports show, and is grouped by it. What is left under "their data disagree" is
+the part worth your time: both read the same package at the same version, and only one names the vulnerability. Look
+those up at your distribution. It also lists what both name and rate differently.
+
+It exits 0 when they agree, 1 when they differ and each difference has its reason, and 5 when one has none or the
+reports are not known to be of one image. Those two flags matter: without them a report does not say which packages it
+read, so "it did not see it" cannot be told from "it says it is fine". It takes the same formats as `vuln report`, an RHACS
+image among them, and decides nothing about which scanner is right.
+
 ### Which code findings matter? SAST output, the images that ship it and the pods that run it
 
 `code report` reads the SARIF your SAST tools already write: Semgrep, Bandit, SpotBugs with FindSecBugs, ESLint and
