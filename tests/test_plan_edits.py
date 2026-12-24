@@ -647,3 +647,12 @@ def test_only_a_planned_apply_sees_what_was_applied_last_and_masked() -> None:
 def test_an_annotation_of_the_last_apply_that_cannot_be_read_is_said(held: object) -> None:
     with pytest.raises(change.NotMerged, match="cannot be read from its annotation"):
         change._last({"metadata": {"annotations": {change.LAST: held}}})
+
+
+@pytest.mark.parametrize("kind", ["Deployment", "StatefulSet", "DaemonSet"])
+def test_a_status_that_is_no_object_is_no_status(kind: str) -> None:
+    app = _app(2, kind, "web")
+    app[0]["status"] = "odd"
+    file = _file(app[0])
+    file["spec"]["strategy" if kind == "Deployment" else "updateStrategy"] = {"type": "OnDelete"}
+    assert _apply(app, file)["verdict"]

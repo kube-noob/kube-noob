@@ -655,7 +655,8 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
 
 def _pending(m: _Model, kind: str, before: Obj) -> str:
     """Why its pods are not all made from the template it has now, or "" when its status or ReplicaSet says they are."""
-    status = _sub(before, "status") or {}
+    held = _sub(before, "status")
+    status = held if isinstance(held, dict) else {}
     if kind == "StatefulSet":
         now, then = status.get("currentRevision"), status.get("updateRevision")
         return "" if now and now == then else "has an update that waits, or does not say that it has none"
@@ -666,7 +667,8 @@ def _pending(m: _Model, kind: str, before: Obj) -> str:
     for r in m.items("replicasets", _ns(before)) or []:
         if impact._owned_by(r, "Deployment", before) and _replicas(r):
             made = change.plain(_sub(r, "spec", "template") or {})
-            made.get("metadata", {}).get("labels", {}).pop("pod-template-hash", None)
+            if isinstance(labels := _sub(made, "metadata", "labels"), dict):
+                labels.pop("pod-template-hash", None)
             if made != wants:
                 return "has pods of an older template"
     return ""
