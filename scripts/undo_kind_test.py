@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -115,7 +116,7 @@ def run_case(name: str, line: str, other: str, says: str, left: tuple[str, Any] 
         filled = (line or f"apply -f {changed.relative_to(Path.cwd())}").replace("@NS@", ns)
         words = [w.replace("@NEW@", str(made.relative_to(Path.cwd()))).replace("@DROP@", drop) for w in filled.split()]
         change = ["kubectl", "-n", ns, *words]
-        kept = tool(home, "plan", "--keep-undo", *change)
+        kept = tool(home, "plan", "--keep-undo", shlex.join(change))
         if "what it takes to undo it is kept" not in kept.stdout:
             return [f"nothing was kept: {kept.stderr.strip()[:400]}"]
         kind.kubectl(*change[1:])
