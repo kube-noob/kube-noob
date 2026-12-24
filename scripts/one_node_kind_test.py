@@ -38,7 +38,7 @@ KINDS = (
     "nodes,pods,daemonsets,deployments,statefulsets,replicasets,jobs,cronjobs,serviceaccounts,roles,rolebindings,"
     "clusterroles,clusterrolebindings"
 )
-CLUSTER, SECRETS, NOTHING = "the cluster", "every Secret", ""
+CLUSTER, READS_ALL, NOTHING = "the cluster", "every Secret", ""
 OPENSSL = shutil.which("openssl") or "openssl"
 DOCKER = shutil.which("docker") or "docker"
 HOOKS = "mutatingwebhookconfigurations"
@@ -127,7 +127,7 @@ CASES: dict[str, tuple[str, str, list[Obj]]] = {
     "shell": (CLUSTER, OTHER, [rule("", "pods/exec", "create"), rule("", "pods", "get")]),
     "shell-by-get": ("before 1.35", OTHER, [rule("", "pods/exec", "get"), rule("", "pods", "get")]),
     "image": (CLUSTER, OTHER, [rule("", "pods", "patch")]),
-    "reads-secrets": (SECRETS, "", [rule("", "secrets", "list")]),
+    "reads-secrets": (READS_ALL, "", [rule("", "secrets", "list")]),
     "reads-one": (NOTHING, "", [rule("", "secrets", "get", names=("one",))]),
     "reads-pods": (NOTHING, "", [rule("", "pods", "get", "list", "watch", "delete"), rule("", "nodes", "get", "list")]),
 }
@@ -269,7 +269,7 @@ class Attacker:
         hooks = f"{HOOKS}.admissionregistration.k8s.io"
         named = {"name": "one-node-probe", "namespace": SYSTEM}
         as_powerful = {"apiVersion": "v1", "kind": "Pod", "metadata": named, "spec": spec(POWERFUL)}
-        secret = {
+        for_token = {
             "apiVersion": "v1",
             "kind": "Secret",
             "type": "kubernetes.io/service-account-token",
@@ -291,7 +291,7 @@ class Attacker:
             "user": self.does("--as=system:kube-controller-manager", "get", "secrets", "-A"),
             "act as account": self.may("escalate", "clusterroles.rbac.authorization.k8s.io", as_controller),
             "token": self.does("-n", SYSTEM, "create", "token", POWERFUL),
-            "token secret": self.does("create", "-f", "-", dry, stdin=secret)
+            "token secret": self.does("create", "-f", "-", dry, stdin=for_token)
             and self.may("get", "secrets", "-n", SYSTEM),
             "pod": self.does("create", "-f", "-", dry, stdin=as_powerful),
             "workload": self.does("-n", SYSTEM, "patch", "daemonset", "kube-proxy", "-p", account, dry),
@@ -368,7 +368,7 @@ def main() -> int:
         who = f"{ns}/{name}"
         finding = said.get(who)
         gives = finding["gives"] if finding else NOTHING
-        did = CLUSTER if worked else SECRETS if reads else NOTHING
+        did = CLUSTER if worked else READS_ALL if reads else NOTHING
         want = CASES[name][0] if ns == SPACE and name in CASES else None
         if want == "before 1.35":
             want = CLUSTER if minor < 35 else NOTHING
