@@ -1931,12 +1931,14 @@ kube-noob --cluster-enabled respond web-7d9f -n shop --audit-log newer.log --aft
 ```
 
 It names anybody who still acts with those tokens. A dead token that is still tried shows the address it comes from. If
-the log ends too early or has a gap, the answer is not determined and never quiet. For a pod that was ended, add
+the log covers less than ten minutes after that time or has a gap, the answer is not determined and never quiet. For a pod that was ended, add
 `--pod-file evidence-shop-web-7d9f-ID/pod.yaml`, which `keep` saved.
 
 It exits 0 when the steps close every way known here, 1 when one stays open or somebody still acts, and 5 when it could
-not be told. It cannot say whether somebody is in the pod: `posture contain` reads the evidence for that. CI cuts off
-pods on a real cluster, tries the usual advice first to see it fail, and checks which tokens the API server still takes.
+not be told. A cluster with Cilium or Calico gets 5 until you have looked at the policies of the plugin's own kind,
+which `respond` names but does not judge. It cannot say whether somebody is in the pod: `posture contain` reads the
+evidence for that. CI cuts off pods on a real cluster, tries the usual advice first to see it fail, and checks which
+tokens the API server still takes.
 
 ### If somebody takes one node, what else do they get?
 
