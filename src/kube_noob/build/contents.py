@@ -16,6 +16,7 @@ It is not a vulnerability scanner and names no CVE. Nothing is extracted, and no
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -59,8 +60,8 @@ _MANY = 20
 _LIMITS = [
     "It names no vulnerability: run a scanner for that. This says whether one had anything to read.",
     "Programs without a package, such as a compiled application, are not judged, and neither are language packages.",
-    "An rpm database in an older format than SQLite is found and not read: its packages are not counted, and setuid "
-    "programs beside it are listed and not judged.",
+    "An rpm database in an older format than SQLite (RHEL 8 and before) is found and not read.",
+    "Records that were cut together with every other trace of a package are not noticed.",
     "What the image says of itself in os-release is believed, except a support date later than the published one.",
 ]
 
@@ -121,6 +122,8 @@ class _Records:
     unnamed: list[str] = field(default_factory=list)
     #: The same by a weaker sign: a licence file in the package's own folder.
     doubtful: list[str] = field(default_factory=list)
+    #: Why they were found and not read.
+    unread: str = ""
 
 
 def _dpkg(fs: oci.ImageFiles) -> _Records | None:
@@ -182,11 +185,12 @@ def _rpm(fs: oci.ImageFiles) -> _Records | None:
             log = _bytes_size(fs, f"{p}-wal")
             read = None if log else rpmdb.packages(held)
             if read is None:
-                return _Records("rpm", None)
+                why = "has changes in a log beside it" if log else "is damaged or is not one rpm wrote"
+                return _Records("rpm", None, unread=f"/{p} {why}")
             return _Records("rpm", len(read), _real(fs, [f for files in read for f in files]))
         # Packages.db (NDB) starts with its name, Packages (Berkeley DB, hash) has its number at byte 12.
         if held.startswith(b"RpmP") or held[12:16] in (b"\x61\x15\x06\x00", b"\x00\x06\x15\x61"):
-            return _Records("rpm", None)
+            return _Records("rpm", None, unread=f"/{p} is in rpm's older format, which this does not read")
     return None
 
 
@@ -214,6 +218,13 @@ _READERS = {"dpkg": _dpkg, "apk": _apk, "rpm": _rpm}
 
 def _some(names: list[str], most: int = 5) -> str:
     return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
+def _named(names: list[str]) -> str:
+    """A list as part of a key: whole when it is short, else its first names and a digest of them all."""
+    if len(names) <= 3:
+        return ", ".join(names)
+    return f"{names[0]} and {len(names) - 1} more ({hashlib.sha256(chr(10).join(names).encode()).hexdigest()[:8]})"
 
 
 def _family(system: dict[str, str]) -> str:
@@ -253,9 +264,14 @@ def _judge_records(fs: oci.ImageFiles, system: dict[str, str], out: _Report) -> 
         )
     if held is None:
         return None
+    if held.unread:
+        out.open(
+            f"records-unread:{subject}",
+            f"{held.unread}: how many packages it names is not known, so neither is whether a scanner sees them all",
+        )
     if held.unnamed:
         out.find(
-            f"records-incomplete:{_some(held.unnamed, 3)}",
+            f"records-incomplete:{_named(held.unnamed)}",
             "high",
             f"the package records leave out {len(held.unnamed)} installed packages",
             f"Files of {_some(held.unnamed)} are in the image and the dpkg status does not name them. A scanner does "
@@ -264,15 +280,15 @@ def _judge_records(fs: oci.ImageFiles, system: dict[str, str], out: _Report) -> 
         )
     if held.doubtful:
         out.open(
-            f"records-doubtful:{_some(held.doubtful, 3)}",
+            f"records-doubtful:{_named(held.doubtful)}",
             f"/usr/share/doc has the licence of {_some(held.doubtful)}, and the package records do not name "
             f"{'it' if len(held.doubtful) == 1 else 'them'}: either it came without a package, or the records were cut",
         )
     if held.owned is None and held.kind == "dpkg" and fs.has_file(_DPKG):
         out.open(
             "records-without-files",
-            "the dpkg records name packages and not their files (info/*.list is gone), so whether the records are "
-            "whole, and which programs belong to a package, is not known",
+            "the dpkg records name packages and do not list their files (there is no info/*.list), so whether the "
+            "records are whole, and which programs belong to a package, is not known",
         )
     return held
 
@@ -359,7 +375,7 @@ def _group(out: _Report, key: str, rows: list[str], severity: str, title: str, d
     """One finding per path, or one for all when there are many."""
     if len(rows) > _MANY:
         shown = f"{_some([f'/{p}' for p in rows])}"
-        out.find(f"{key}:{len(rows)} files", severity, title.format(p=f"{len(rows)} files"), f"{shown}. {detail}", fix)
+        out.find(f"{key}:{_named(rows)}", severity, title.format(p=f"{len(rows)} files"), f"{shown}. {detail}", fix)
         return
     for p in rows:
         out.find(f"{key}:/{p}", severity, title.format(p=f"/{p}"), detail, f"{fix}: /{p}")
@@ -388,7 +404,9 @@ def _judge_files(fs: oci.ImageFiles, held: _Records | None, out: _Report) -> Non
     loose = {p for p, runs in fs.files.items() if (runs or p in starts) and _mode(fs, p) & 0o002}
     why = "Whoever gets a foothold in the container can put their own program in its place."
     fix = "RUN chmod o-w"
-    _group(out, "writable", sorted(loose & set(starts)), "high", "anybody may rewrite {p}, which it starts", why, fix)
+    _group(
+        out, "writable", sorted(loose & set(starts)), "high", "anybody may rewrite {p}, which it starts with", why, fix
+    )
     _group(out, "writable", sorted(loose - set(starts)), "medium", "anybody may rewrite {p}", why, fix)
     above = {d.rsplit("/", n)[0] for d in folders for n in range(d.count("/") + 1)} & fs.dirs
     open_ = sorted(d for d in above if _mode(fs, d) & 0o002)

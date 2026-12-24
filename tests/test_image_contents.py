@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from kube_noob.build import contents, os_support, rpmdb
+from kube_noob.build import contents, oci, os_support, rpmdb
 from kube_noob.cli import main
 
 TODAY = date(2026, 12, 24)
@@ -210,6 +210,7 @@ def test_an_rpm_database_that_cannot_be_read_is_not_counted(tmp_path: Path) -> N
     ):
         r = run(tmp_path / str(n), [RHEL, (f"var/lib/rpm/{name}", held), *more, ("usr/bin/up", "x", 0o4755)])
         assert r["images"][0]["packages"] == {"records": "rpm", "count": None} and not keys(r)
+        assert contents.exit_code(r) == 5 and "how many packages it names is not known" in open_(r)
         assert "is not known: the records do not say" in notes(r)
 
 
@@ -219,6 +220,12 @@ def test_a_hostile_rpm_database_is_refused_and_ends() -> None:
         "CREATE VIEW Packages AS WITH RECURSIVE n(blob) AS (SELECT 1 UNION ALL SELECT blob+1 FROM n) SELECT * FROM n"
     )
     assert rpmdb.packages(db.serialize()) is None
+    for made in ("zeroblob(1000000000)", "zeroblob(9000000)"):
+        db = sqlite3.connect(":memory:")
+        db.execute(f"CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob BLOB AS ({made}) VIRTUAL)")
+        db.executemany("INSERT INTO Packages (hnum) VALUES (?)", [(n,) for n in range(1000)])
+        db.commit()
+        assert rpmdb.packages(db.serialize()) is None, "a value the file does not hold"
     for blob in (b"", b"\xff" * 40, struct.pack(">II", 1, 4) + struct.pack(">IIII", 1000, 6, 99, 1) + b"abcd", "text"):
         db = sqlite3.connect(":memory:")
         db.execute("CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob)")
@@ -247,7 +254,7 @@ def test_alpine_with_the_empty_status_its_dpkg_package_leaves(tmp_path: Path) ->
 def test_records_that_were_cut(tmp_path: Path) -> None:
     cut = ("var/lib/dpkg/status", STANZA.format("libc6"))
     r = run(tmp_path / "a", [DEBIAN, cut])
-    assert contents.exit_code(r) == 5 and "not their files" in open_(r), "with the lists of files gone too"
+    assert contents.exit_code(r) == 5 and "do not list their files" in open_(r), "with the lists of files gone too"
     licence = ("usr/share/doc/util-linux/copyright", "x")
     r = run(tmp_path / "b", [DEBIAN, cut, LISTS[0], licence])
     assert contents.exit_code(r) == 5 and "licence of util-linux" in open_(r)
@@ -467,3 +474,68 @@ def test_hostile_names_stay_on_their_line(tmp_path: Path, capsys: Any) -> None:
     main(["build", "contents", "--image-layout", str(root)])
     said = capsys.readouterr().out
     assert "\x1b" not in said and not [x for x in said.splitlines() if x.strip().startswith("HIGH forged")]
+
+
+def test_two_images_of_one_platform_are_told_apart(tmp_path: Path) -> None:
+    root = image(tmp_path / "img", [DEBIAN])
+    first = json.loads((root / "index.json").read_text())["manifests"]
+    second = json.loads((image(root, [DEBIAN, ("x", "y")]) / "index.json").read_text())["manifests"]
+    (root / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": first + second}))
+    both = keys(contents.report(root, None, (), TODAY))
+    assert len(set(both)) == 2
+    assert contents.exit_code(contents.report(root, None, both[:1], TODAY)) == 1
+
+
+def test_a_platform_docker_did_not_pull_is_said(tmp_path: Path) -> None:
+    root = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/amd64", "linux/arm64"))
+    index = json.loads((root / "index.json").read_text())
+    index["manifests"][1]["digest"] = "sha256:" + "0" * 64
+    (root / "index.json").write_text(json.dumps(index))
+    r = contents.report(root, None, (), TODAY)
+    assert r["notInTheLayout"] == ["linux/arm64"] and "not in the layout, so not read: linux/arm64" in contents.text(r)
+    assert contents.report(root, "linux/amd64", (), TODAY)["verdict"] == "ok"
+    with pytest.raises(oci.LayoutError):
+        contents.report(root, "linux/arm64", (), TODAY)
+
+
+def test_many_files_are_one_finding_accepted_for_those_files_only(tmp_path: Path) -> None:
+    base: list[Entry] = [DEBIAN, STATUS, *LISTS]
+    many: list[Entry] = [(f"opt/f{n:03}", "x", 0o777) for n in range(300)]
+    r = run(tmp_path / "a", [*base, *many])
+    (key,) = keys(r)
+    assert "opt/f000 and 299 more (" in key and len(contents.text(r)) < 5_000
+    assert run(tmp_path / "b", [*base, *many], accept=[key])["verdict"] == "ok"
+    others = [*many[:299], ("usr/bin/su", "x", 0o777)]
+    assert contents.exit_code(run(tmp_path / "c", [*base, *others], accept=[key])) == 1
+
+
+def _database(*statements: str, blob: bytes = b"") -> bytes:
+    db = sqlite3.connect(":memory:")
+    for s in statements:
+        db.execute(s, (blob,) if "?" in s else ())
+    db.commit()
+    return bytes(db.serialize())
+
+
+def test_only_the_table_rpm_makes_is_read() -> None:
+    """The rows are good each time, and the thing that holds them is not what rpm writes."""
+    db = sqlite3.connect(":memory:")
+    db.deserialize(rpm(("a", ["/bin/a"]), wal=False))
+    (good,) = db.execute("SELECT blob FROM Packages").fetchone()
+    into = "INSERT INTO {} (blob) VALUES (?)"
+    table = "CREATE TABLE {} (hnum INTEGER PRIMARY KEY, blob BLOB{})"
+    assert rpmdb.packages(_database(table.format("Packages", ""), into.format("Packages"), blob=good)) == [["/bin/a"]]
+    more = _database(table.format("Packages", ", more"), into.format("Packages"), blob=good)
+    view = "CREATE VIEW Packages AS SELECT hnum, blob FROM t"
+    assert rpmdb.packages(more) is None
+    assert rpmdb.packages(_database(table.format("t", ""), into.format("t"), view, blob=good)) is None
+
+
+def test_a_package_that_points_outside_its_folders_is_refused() -> None:
+    data = b"a\x00" + b"f\x00" + b"/\x00\x00\x00" + struct.pack(">I", 7)
+    rows = ((1000, 6, 0, 1), (1117, 8, 2, 1), (1118, 8, 4, 1), (1116, 4, 8, 1))
+    header = struct.pack(">II", 4, len(data)) + b"".join(struct.pack(">IIII", *r) for r in rows) + data
+    table = "CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob BLOB)"
+    into = "INSERT INTO Packages (blob) VALUES (?)"
+    assert rpmdb.packages(_database(table, into, blob=header)) is None
+    assert rpmdb.packages(_database(table, into, blob=header[:-4] + struct.pack(">I", 0))) == [["/f"]]

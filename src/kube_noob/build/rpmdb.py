@@ -17,6 +17,7 @@ _NAME, _DIRINDEXES, _BASENAMES, _DIRNAMES = 1000, 1116, 1117, 1118
 _INT32, _STRING, _STRING_ARRAY = 4, 6, 8
 MAX_PACKAGES = 50_000
 MAX_ENTRIES = 2_000
+MAX_HEADER = 32 * 1_048_576  # bytes of one value SQLite may make
 _STEPS = 2_000  # times 10,000 instructions of SQLite's machine
 
 
@@ -27,6 +28,8 @@ def packages(data: bytes) -> list[list[str]] | None:
     if plain[18:20] == b"\x02\x02":
         plain[18:20] = b"\x01\x01"
     work = [0]
+    seen = 0
+    out: list[list[str]] = []
 
     def enough() -> int:
         work[0] += 1
@@ -38,11 +41,17 @@ def packages(data: bytes) -> list[list[str]] | None:
         db.execute("PRAGMA trusted_schema = OFF")
         db.execute("PRAGMA query_only = ON")
         db.set_progress_handler(enough, 10_000)
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_HEADER)
         kind = db.execute("SELECT type FROM sqlite_master WHERE name = 'Packages'").fetchone()
-        if kind != ("table",):
+        # The last field of a column is not 0 when its value is computed, which is not what rpm writes.
+        columns = {(row[1], row[6]) for row in db.execute("PRAGMA table_xinfo(Packages)")}
+        if kind != ("table",) or columns != {("hnum", 0), ("blob", 0)}:
             return None
-        rows = db.execute("SELECT blob FROM Packages LIMIT ?", (MAX_PACKAGES + 1,))
-        out = [_files(row[0]) for row in rows]
+        for (blob,) in db.execute("SELECT blob FROM Packages LIMIT ?", (MAX_PACKAGES + 1,)):
+            seen += len(blob) if isinstance(blob, bytes) else 0
+            if seen > len(data):
+                return None  # more than the file can hold
+            out.append(_files(blob))
     except (sqlite3.Error, ValueError, struct.error, MemoryError):
         return None
     finally:
