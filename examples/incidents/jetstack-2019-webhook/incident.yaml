@@ -1,0 +1,20 @@
+title: A policy webhook that did not answer took the cluster with it
+who: Jetstack
+when: 2019-09-05 (the post; the day of the outage is not given)
+source: https://jetstack-website.pages.dev/blog/gke-webhook-outage
+happened: During an upgrade of the control plane of a development cluster the webhook of Open Policy Agent stopped
+  answering. The API server could not write a ConfigMap of its own in kube-system and did not come up. The kubelets
+  could not report either, so the platform took the nodes for dead and made them anew, over and over. Deleting the
+  webhook brought the cluster back. Afterwards it was limited to the namespaces and kinds it was for.
+rebuilt: The post does not show the webhook. This one is for every kind in every namespace, fails closed, and its
+  only pod is not ready. That is our reading of what the post describes.
+ask:
+  tool: outage
+exit: 1
+says:
+- starting its own pods, so it cannot come back by itself
+- node heartbeats, so nodes can go NotReady
+- kubectl delete validatingwebhookconfiguration opa
+sees: part
+misses: That the platform then makes the nodes anew. A webhook that still answers, only slowly, would not be seen.
+proof: start-control

@@ -1,0 +1,22 @@
+title: The old nodes were drained, and the ingress stayed on them
+who: DevOps Hof (a blog about one's own cluster)
+when: '2019'
+source: https://www.devops-hof.de/kubernetes-load-balancer-konfiguration-beware-when-draining-nodes/
+happened: Work was moved to a new pool of nodes by draining the old one. Disruption budgets kept the pods of ingress-nginx
+  where they were. The load balancer had already dropped the old nodes and found no ingress on the new ones, because
+  the Service only sends to nodes that run one. Nothing behind the ingress was reachable until the author deleted
+  the pods by hand.
+rebuilt: One ingress pod with a budget that wants one, on the old pool. The number of pods and the budget are ours;
+  the post says only that budgets blocked it.
+ask:
+  tool: rehearse
+  nodes:
+  - old-1
+  surge: true
+exit: 1
+says:
+- ingress-nginx/ingress-nginx
+- lets no pod go
+sees: part
+misses: What the load balancer does with nodes that take no new pods. That differs between clouds and versions.
+proof: rehearse-budget-full

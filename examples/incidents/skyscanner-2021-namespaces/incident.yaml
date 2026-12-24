@@ -1,0 +1,19 @@
+title: A lost pair of braces deleted every service
+who: Skyscanner
+when: '2021-08-25'
+source: https://medium.com/@SkyscannerEng/how-a-couple-of-characters-brought-down-our-site-356ccaf1fbc3
+happened: 'A change to a template that was thought to do nothing left out the braces, so the file no longer named
+  any valid namespace. Argo CD did what it is for and deleted what was no longer asked for: 478 services, in all
+  namespaces and regions. The site was down for four and a half hours. Putting the file right let each cluster build
+  itself again.'
+rebuilt: Two namespaces with two services each instead of 478, and the deletion as one kubectl command.
+ask:
+  tool: plan
+  command: kubectl delete namespace flights hotels
+exit: 1
+says:
+- namespace flights loses
+- namespace hotels loses
+sees: part
+misses: The template and Argo CD. Somebody has to ask about the deletion, and here a program made it by itself.
+proof: delete-namespace
