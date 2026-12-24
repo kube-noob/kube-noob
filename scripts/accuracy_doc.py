@@ -131,6 +131,11 @@ POD_SECURITY = {
     "pss-scale": "Scale up a Deployment the level refuses: no pod is added",
     "pss-apply": "Apply a privileged template: nothing is replaced",
     "pss-apply-both": "Apply a stricter level and a template that meets it together",
+    "pss-replicaset": "Give a ReplicaSet a template the level refuses, then lose a pod",
+    "pss-on-delete": "The same with a StatefulSet that updates OnDelete",
+    "pss-job": "Delete a pod of a Job the level refuses: no other takes its place",
+    "pss-job-fits": "The same with a Job that meets it",
+    "pss-new-daemonset": "Apply a new DaemonSet the level refuses: it gets no pod",
 }
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",

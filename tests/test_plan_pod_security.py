@@ -132,8 +132,11 @@ def test_what_a_webhook_did_to_the_pod_that_runs() -> None:
     assert _plan("kubectl rollout restart deploy/web", fixed)["verdict"] == "allow"
     file = json.loads(json.dumps({**fixed[1], "metadata": {"name": "web", "namespace": "shop"}}))
     file["spec"]["template"]["spec"]["containers"][0]["image"] = "web:2"
-    r = _plan("kubectl apply -f x", fixed, file)
-    assert r["verdict"] == "not-determined" and "on their way in" in str(r["notDetermined"])
+    assert (
+        _plan("kubectl apply -f x", fixed, file)["verdict"] == "allow"
+    )  # it is broken as before, and mended as before
+    file["spec"]["template"]["spec"]["hostPID"] = True
+    assert "hostPID=true" in str(_plan("kubectl apply -f x", fixed, file)["refuses"])
     worse = _world(_spec(**STRICT), _level("restricted"), running=_spec(privileged=True))
     r = _plan("kubectl rollout restart deploy/web", worse)
     assert r["verdict"] == "not-determined" and "more than its template" in str(r["notDetermined"])
@@ -146,7 +149,15 @@ def test_the_version_decides_and_latest_is_not_read() -> None:
     assert _plan(LABEL, here)["verdict"] == "not-determined"
     pinned = f"{LABEL} {podsecurity.VERSION}="
     assert _plan(pinned + "v1.33", here)["verdict"] == "allow"
-    assert _plan(pinned + "v1.34", here)["verdict"] == "deny"
+    assert _plan(pinned + "v1.34", here)["verdict"] == "not-determined"  # an API server of 1.33 takes its own rules
+    node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n"}, "spec": {},
+            "status": {"nodeInfo": {"kubeletVersion": "v1.34.2+k3s1"}}}  # fmt: skip
+    assert _plan(pinned + "v1.34", [*here, node])["verdict"] == "deny"
+    assert _plan(LABEL, [*here, node])["verdict"] == "deny"
+    old = _spec()
+    old["securityContext"] = {"sysctls": [{"name": "net.ipv4.tcp_keepalive_time", "value": "1"}]}
+    node["status"] = {"nodeInfo": {"kubeletVersion": "v1.28.0"}}
+    assert _plan(LABEL.replace("restricted", "baseline"), [*_world(old), node])["verdict"] == "not-determined"
 
 
 @pytest.mark.parametrize(
@@ -177,3 +188,204 @@ def test_a_cron_job_whose_next_run_is_refused() -> None:
            "spec": {"schedule": "0 1 * * *", "jobTemplate": {"spec": {"template": {"spec": _spec()}}}}}  # fmt: skip
     r = _plan(LABEL, [_world(_spec())[0], job])
     assert "CronJob shop/night: its next run is refused: Pod Security" in r["later"][0]
+
+
+WORSE: Obj = {**_spec(**STRICT), "hostPID": True}
+
+
+def _as_file(o: Obj, spec: Obj, **more: Any) -> Obj:
+    out: Obj = json.loads(json.dumps({**o, "metadata": {"name": o["metadata"]["name"], "namespace": "shop"}}))
+    out.pop("status", None)
+    out["spec"]["template"]["spec"] = spec
+    out["spec"].update(more)
+    return out
+
+
+def test_a_new_daemon_set_gets_no_pod() -> None:
+    here = _world(_spec(**STRICT), _level("restricted"))
+    file = _as_file(_world(_spec(), kind="DaemonSet")[1], _spec())
+    file["metadata"]["name"] = "agent"
+    del file["spec"]["replicas"]
+    r = _plan("kubectl apply -f x", here, file)
+    assert r["verdict"] == "deny" and "DaemonSet shop/agent: it is new, and none of its pods is let in" in str(r)
+    file["spec"]["template"]["spec"] = _spec(**STRICT)
+    assert _plan("kubectl apply -f x", here, file)["verdict"] == "allow"
+
+
+@pytest.mark.parametrize(
+    ("kind", "more", "says"),
+    [
+        ("ReplicaSet", {}, "a pod that is lost is not made again"),
+        ("Deployment", {"paused": True}, "no pod of its template is let in"),
+        ("StatefulSet", {"updateStrategy": {"type": "OnDelete"}}, "a pod that is lost is not made again"),
+        ("StatefulSet", {"updateStrategy": {"rollingUpdate": {"partition": 3}}}, "no pod of its template is let in"),
+        ("DaemonSet", {"updateStrategy": {"type": "OnDelete"}}, "a pod that is lost is not made again"),
+    ],
+)
+def test_a_template_that_shows_only_later(kind: str, more: Obj, says: str) -> None:
+    here = _world(_spec(**STRICT), _level("restricted"), kind)
+    here[1]["spec"].update(more)
+    r = _plan("kubectl apply -f x", here, _as_file(here[1], WORSE, **more))
+    assert r["verdict"] == "deny" and says in r["later"][0] and "hostPID=true" in r["later"][0]
+    again = _plan("kubectl apply -f x", here, _as_file(here[1], _spec("web:2", **STRICT), **more))
+    assert (again["later"], again["notDetermined"]) == ([], [])
+
+
+def test_a_level_and_a_template_are_read_together_whatever_waits() -> None:
+    for spec, then, verdict in ((_spec(**STRICT), WORSE, "deny"), (_spec(), _spec(**STRICT), "allow")):
+        here = _world(spec, kind="ReplicaSet")
+        space = {**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}
+        for files in ([space, _as_file(here[1], then)], [_as_file(here[1], then), space]):
+            assert _plan("kubectl apply -f x", here, *files)["verdict"] == verdict
+
+
+def test_a_pod_older_than_its_template_does_not_speak_for_it() -> None:
+    here = _world(WORSE, _level("restricted"), "StatefulSet", running=_spec(**STRICT))
+    here[1]["spec"]["updateStrategy"] = {"type": "OnDelete"}
+    assert _plan("kubectl delete pod web-0", here)["verdict"] == "not-determined"
+    here[1]["status"] = {"currentRevision": "a", "updateRevision": "b"}
+    for pod in here[2:]:
+        pod["metadata"]["labels"]["controller-revision-hash"] = "a"
+    r = _plan("kubectl delete pod web-0", here)
+    assert r["verdict"] == "deny" and "web-0 is not made again" in r["refuses"][0]
+    # Below the partition a pod is made again as it was.
+    here[1]["spec"]["updateStrategy"] = {"type": "RollingUpdate", "rollingUpdate": {"partition": 2}}
+    assert _plan("kubectl delete pod web-0", here)["verdict"] == "allow"
+    assert _plan("kubectl delete pod web-2", here)["verdict"] == "deny"
+
+
+def test_a_container_that_something_adds_does_not_hide_behind_another() -> None:
+    old = _spec()
+    old["containers"][0]["ports"] = [{"containerPort": 80, "hostPort": 80}]
+    added = {"name": "istio-init", "image": "i", "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}
+    here = _world(old, running={**old, "initContainers": [added]})
+    space = {**here[0], "metadata": {"name": "shop", "labels": _level("baseline")}}
+    r = _plan("kubectl apply -f x", here, space, _as_file(here[1], _spec()))
+    assert r["verdict"] != "allow"
+
+
+def test_openshift_fills_in_what_a_new_pod_does_not_say() -> None:
+    here = _world(_spec(**STRICT), _level("restricted"))
+    here[0]["metadata"]["annotations"] = {"openshift.io/sa.scc.uid-range": "1000/10000"}
+    file = _as_file(_world(_spec())[1], _spec())
+    file["metadata"]["name"] = "new"
+    r = _plan("kubectl apply -f x", here, file)
+    assert r["verdict"] == "not-determined" and "OpenShift fills in" in str(r["notDetermined"])
+    file["spec"]["template"]["spec"] = WORSE
+    assert _plan("kubectl apply -f x", here, file)["verdict"] == "deny"
+
+
+def test_a_webhook_leaves_new_pods_open_when_none_runs_to_show_it() -> None:
+    hook = {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": "inject"}, "webhooks": [{
+                "name": "a.b.c", "failurePolicy": "Ignore", "clientConfig": {"url": "https://h.example"},
+                "rules": [{"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"],
+                           "resources": ["pods"]}]}]}  # fmt: skip
+    here = [*_world(_spec(**STRICT), _level("restricted")), hook]
+    file = _as_file(here[1], _spec(**STRICT))
+    file["metadata"]["name"] = "new"
+    assert "none runs to show it" in str(_plan("kubectl apply -f x", here, file)["notDetermined"])
+
+
+def test_the_pods_of_a_job() -> None:
+    def job(spec: Obj, **status: Any) -> list[Obj]:
+        owner = {"apiVersion": "batch/v1", "kind": "Job", "name": "j", "uid": "j", "controller": True}
+        spec = {**spec, "restartPolicy": "Never"}
+        return [{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "j", "namespace": "shop", "uid": "j"},
+                 "spec": {"completions": 5, "template": {"spec": spec}}, "status": status},
+                {"apiVersion": "v1", "kind": "Pod", "spec": spec, "status": {"phase": "Running"},
+                 "metadata": {"name": "j-x", "namespace": "shop", "ownerReferences": [owner]}}]  # fmt: skip
+
+    space = _world(_spec(), _level("restricted"))[0]
+    r = _plan("kubectl delete pod j-x", [space, *job(_spec())])
+    assert r["verdict"] == "deny" and "shop/j-x is not made again" in r["refuses"][0]
+    assert _plan("kubectl delete pod j-x", [space, *job(_spec(**STRICT))])["refuses"] == []
+    free = _world(_spec())[0]
+    assert "Job shop/j: a pod that is lost" in _plan(LABEL, [free, *job(_spec())])["later"][0]
+    assert _plan(LABEL, [free, *job(_spec(), succeeded=5)])["later"] == []
+
+
+def test_a_cron_job_in_the_files() -> None:
+    job = {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "night", "namespace": "shop"},
+           "spec": {"schedule": "0 1 * * *", "jobTemplate": {"spec": {"template": {"spec": _spec()}}}}}  # fmt: skip
+    here = _world(_spec(**STRICT), _level("restricted"))
+    assert "its next run is refused" in _plan("kubectl apply -f x", here, job)["later"][0]
+
+
+def test_labels_that_could_not_be_read_are_no_pass() -> None:
+    held = _world(_spec())[1:]
+    world = impact.FileWorld(json.dumps({"apiVersion": "v1", "kind": "List", "items": held}))
+    r = impact.plan("kubectl rollout restart deploy/web", lambda _: (world, None, "shop"))
+    assert r["verdict"] == "not-determined" and "whether Pod Security lets new pods in" in str(r["notDetermined"])
+
+
+def test_one_namespace_is_read_when_the_list_is_refused() -> None:
+    from kube_noob.debug.cluster import ClusterAccessError
+
+    class Backend:
+        name = "fake"
+
+        def get(self, resource: str, name: str | None = None, namespace: str | None = None, **_: Any) -> Any:
+            held = [o for o in _world(_spec(), _level("restricted")) if o["kind"] == impact._KIND_OF[resource]]
+            if resource == "namespaces" and name:
+                return held[0]
+            if resource in {"namespaces", "nodes"}:
+                raise ClusterAccessError("forbidden")
+            return {"kind": "List", "items": held}
+
+    world = impact.LiveWorld(Backend())
+    r = impact.plan("kubectl rollout restart deploy/web", lambda _: (world, None, "shop"))
+    assert "Pod Security restricted:latest does not allow them" in str(r["refuses"])
+
+
+C = ("containers", 0, "securityContext")
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("securityContext",), "x"), (C, [1]), ((*C, "capabilities"), "ALL"), ((*C, "capabilities"), {"drop": "ALL"}),
+        ((*C, "capabilities"), {"add": [["x"]], "drop": ["ALL"]}), ((*C, "seccompProfile"), "RuntimeDefault"),
+        ((*C, "seccompProfile"), {"type": ["RuntimeDefault"]}), ((*C, "seLinuxOptions"), {"type": ["a"]}),
+        ((*C, "appArmorProfile"), "x"), ((*C, "windowsOptions"), "x"), ((*C, "procMount"), ["Unmasked"]),
+        ((*C, "allowPrivilegeEscalation"), 0), ((*C, "privileged"), "true"), ((*C, "runAsUser"), "0"),
+        (("volumes",), "data"), (("volumes",), [1]), (("securityContext",), {"sysctls": [1]}), (("os",), "windows"),
+        (("hostPID",), "false"), (("containers", 0, "ports"), [80]), (("containers", 0, "livenessProbe"), "x"),
+        (("containers", 0, "lifecycle"), {"preStop": "x"}), (("containers", 0, "name"), {"a": 1}),
+        (("containers",), []), (("initContainers",), [None]),
+    ],
+)  # fmt: skip
+def test_an_object_of_another_shape_is_not_decided(path: tuple[Any, ...], value: Any) -> None:
+    spec = json.loads(json.dumps(_spec(**STRICT)))
+    at = spec
+    for step in path[:-1]:
+        at = at[step]
+    at[path[-1]] = value
+    strict = podsecurity.Policy("restricted")
+    assert podsecurity.next_pod(strict, {"spec": spec}, None)[0] == "unknown"
+    assert podsecurity.next_pod(strict, {"spec": _spec(**STRICT)}, {"spec": spec})[0] == "unknown"
+    job = {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "night", "namespace": "shop"},
+           "spec": {"schedule": "0 1 * * *", "jobTemplate": {"spec": {"template": {"spec": spec}}}}}  # fmt: skip
+    assert _plan(LABEL, [_world(_spec())[0], job])["verdict"] == "not-determined"
+
+
+def test_the_labels_as_the_api_server_and_kubectl_read_them() -> None:
+    assert podsecurity.policy(_level("restricted", "v1.05"))[0].minor is None
+    assert podsecurity.policy({podsecurity.VERSION: "v1.30"})[0] == podsecurity.Policy()
+    here = _world(_spec())
+    assert _plan(f"kubectl label ns shop {podsecurity.VERSION}=v1.30", here)["verdict"] == "allow"
+    for words in (f"{podsecurity.ENFORCE}=baseline {podsecurity.ENFORCE}-", "a=b=c"):
+        assert _plan(f"kubectl label ns shop {words}", here)["blocks"]
+    assert _plan("kubectl label ns a=b shop", here)["verdict"] == "not-determined"
+
+
+def test_names_are_cut() -> None:
+    spec = _spec()
+    spec["containers"] = [{"name": "c" * 500, "image": "i"}] * 50
+    said = podsecurity.violations("restricted", 35, {}, spec)
+    assert max(map(len, said)) < 500 and "and 45 more" in said[0]
+
+
+def test_a_quota_is_not_blamed_for_what_pod_security_refuses() -> None:
+    r = _plan("kubectl create quota q --hard=pods=1", _world(_spec(), _level("restricted")))
+    assert r["later"] == [] and "Pod Security restricted:latest refuses its next pod" in str(r["notes"])

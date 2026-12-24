@@ -2526,13 +2526,19 @@ cannot be made again once lost:
   - Deployment shop/web: a pod that is lost is not made again: Pod Security restricted:latest does not allow it: runAsNonRoot != true (container "web")
 ```
 
-It is asked for `label namespace`, for namespaces and workloads in the files of an `apply`, and for every command that
-needs new pods: a restart, a scale-up, a deleted pod, a drain. The rules are Kubernetes' own, from v1.0 to v1.37, and
-agree with all 4,241 pods its own tests hold.
+It is asked for `label namespace`, for every workload that `apply`, `patch` or `set image` gives another template, and for
+every command that needs new pods: a restart, a scale-up, a deleted pod, a drain. A template that replaces no pod now
+(`OnDelete`, a paused Deployment, a ReplicaSet, a CronJob) is asked about the pod it makes later. The rules are Kubernetes'
+own, from v1.0 to v1.37, and agree with all 4,241 pods in its tests.
 
-- `latest` is the version of the API server, which is not read. Where the answer goes by it, it is not determined.
-- A webhook may change a pod on its way in. The pod that runs shows what it did; with a new template the answer is not
-  determined where the two disagree.
+- The version of the API server is not read. It is taken to be no older than the newest kubelet, or 1.29 when no node can
+  be read. Where the answer goes by it, it is not determined, also for a version the namespace names: an older API server
+  takes its own.
+- A webhook may change a pod on its way in, and OpenShift fills in what a pod does not say. A pod that runs and was made
+  from the same template shows what was done. Where none does, or it is older, the answer is not determined.
+- The labels of the namespace have to be read. An account of one namespace needs `get` on `namespaces` for it, which the
+  chart's own Role does not give; without it the answer is not determined. With `--complete` files that hold no such
+  namespace, a note says so.
 - An exemption or another default in the API server's own configuration is not seen. `audit` and `warn` refuse nothing.
 
 #### Can a pull request be stopped before it breaks what runs?

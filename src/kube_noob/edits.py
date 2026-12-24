@@ -143,23 +143,27 @@ def label(m: _Model) -> None:
     given = [w for w in m.args.flags.get("--labels", "").split("\n") if w]
     if not given:
         raise impact._NotRead("it sets no label")
+    sets, takes = {w.partition("=")[0] for w in given if "=" in w}, {w[:-1] for w in given if "=" not in w}
+    if [w for w in given if w.count("=") > 1] or sets & takes:
+        m.out.blocks.append("kubectl refuses it: a label has one value, and is set or removed, not both")
+        return
     for plural, kind, name in impact._targets(m.args):
         if kind != "Namespace":
             raise impact._NotRead(f"labelling a {kind} is not modelled")
         for live in m.find(plural, kind, name):
             who, now = f"namespace {_name(live)}", _labels_of(live)
-            after = dict(now)
+            after = {k: v for k, v in now.items() if k not in takes}
             for word in given:
                 key, eq, value = word.partition("=")
                 if not eq:
-                    after.pop(word.removesuffix("-"), None)
                     continue
                 if now.get(key, value) != value and not impact._on(m.args, "--overwrite"):
                     m.out.blocks.append(f"{who} has a label {key[:80]} with another value, and without --overwrite "
                                         "kubectl refuses to change it")  # fmt: skip
-                    return
+                    break  # and goes on with the next namespace
                 after[key] = value
-            _new_labels(m, who, live, after)
+            else:
+                _new_labels(m, who, live, after)
     _next_pods(m)
 
 
@@ -188,36 +192,60 @@ def _new_labels(m: _Model, who: str, live: Obj, after: dict[str, str]) -> None:
     if new.level == "privileged":
         m.out.opens.append(f"{who} enforces no Pod Security level any more: it lets privileged pods in")
         return
-    m.stricter.append((ns, old, new))
+    m.before_that[ns] = old
 
 
 def _next_pods(m: _Model) -> None:
-    """What a namespace with another level does to the pods its workloads make later. Those that the same command
-    changes are asked about as they will be, with the pods they make now."""
-    filed = {(o.get("kind"), str(impact._meta(o).get("namespace") or m.ns), _name(o)) for o in m.documents}
-    for ns, old, new in m.stricter:
-        for kind, owner, template, pods in m._makers(ns):
-            if (kind, ns, _name(owner)) not in m.changed:
-                _next_pod(m, ns, (old, new), kind, owner, template, pods, (kind, ns, _name(owner)) in filed)
+    """The pods that are made later, and not by this command: those of every workload in a namespace that gets another
+    level, and those of each workload that gets another template. What needs new pods at once is asked there."""
+    asked = {(a.kind, _ns(a.workload), _name(a.workload)) for a in m.asks}
+    for ns in sorted({*m.before_that, *(k[1] for k in m.edited)}):
+        own = {k: v for k, v in m.edited.items() if k[1] == ns and k not in asked}
+        new = m._enforced(ns)
+        if new is None and own:
+            m._labels_not_read(ns)
+        if new is None or new.level == "privileged":
+            continue
+        old = m.before_that.get(ns, new)
+        if ns in m.before_that:
+            for kind, owner, _, pods in [*m._makers(ns), *_jobs(m, ns)]:
+                key = (kind, ns, _name(owner))
+                if key not in asked:
+                    before, after = own.pop(key, (owner, owner))
+                    _next_pod(m, old, new, kind, before, after, pods)
+        for (kind, _, name), (before, after) in own.items():
+            if before is None or impact.template_of(before) != impact.template_of(after):
+                _next_pod(m, old, new, kind, before, after, m._running(ns, m._top).get((kind, name), []))
+
+
+def _jobs(m: _Model, ns: str) -> Iterable[tuple[str, Obj, Any, list[Obj]]]:
+    for o in m.need("jobs", ns, "whether a Job that is not done can still make its pods is not known"):
+        if impact._still_wanted(o) != 0 and (impact._controller(o) or {}).get("kind") != "CronJob":
+            yield "Job", o, impact.template_of(o), m._running(ns, m._top).get(("Job", _name(o)), [])
 
 
 def _next_pod(
-    m: _Model, ns: str, levels: tuple[podsecurity.Policy, podsecurity.Policy], kind: str, owner: Obj, template: Any,
-    pods: list[Obj], filed: bool,
+    m: _Model, old: podsecurity.Policy, new: podsecurity.Policy, kind: str, before: Obj | None, after: Obj,
+    pods: list[Obj],
 ) -> None:  # fmt: skip
-    old, new = levels
-    whose, pod = f"{kind} {ns}/{_name(owner)}", pods[0] if pods else None
-    if kind == "CronJob" and filed:
-        m.miss(f"{whose} is in the same files, and whether Pod Security {new} lets its next run in is not judged")
-        return
-    state, why = podsecurity.next_pod(new, template, pod)
+    whose = f"{kind} {_ns(after)}/{_name(after)}"
+    had, has = impact.template_of(before or {}), impact.template_of(after)
+    state, why = m.lets_in(new, kind, after, has, pods, had if had != has else None)
     if state == "fine":
         return
-    says = "its next run is refused" if kind == "CronJob" else "a pod that is lost is not made again"
+    says, held = "a pod that is lost is not made again", _sub(after, "spec", "updateStrategy", "rollingUpdate")
+    if kind == "CronJob":
+        says = "its next run is refused"
+    elif before is None:
+        says = "it is new, and none of its pods is let in"
+    elif not pods or (had != has and (_sub(after, "spec", "paused") is True or (held or {}).get("partition"))):
+        says = "no pod of its template is let in"
     if state == "unknown":
         m.miss(f"whether Pod Security {new} lets the next pod of {whose} in is not known: {why}")
-    elif podsecurity.next_pod(old, template, pod)[0] == "refused":
+    elif before is not None and m.lets_in(old, kind, before, had, pods)[0] == "refused":
         m.out.notes.append(f"{whose}: {says}, before this change as well")
+    elif before is None and kind == "DaemonSet":
+        m.out.refuses.append(f"{whose}: {says}: Pod Security {new} does not allow it: {why}")
     else:
         m.out.later.append(f"{whose}: {says}: Pod Security {new} does not allow it: {why}")
 
@@ -256,6 +284,7 @@ def patch(m: _Model) -> None:
             who = f"{kind} {_ns(live)}/{name}"
             judged.append((who, kind, live, _merged(who, functools.partial(change.patched, live, body, how))))
     _judge(m, judged, by_list=how == "merge")
+    _next_pods(m)
 
 
 def set_image(m: _Model) -> None:
@@ -283,6 +312,7 @@ def set_image(m: _Model) -> None:
             judged.append((f"{kind} {_ns(live)}/{name}", kind, live,
                            {**live, "spec": {**live["spec"], "template": template}}))  # fmt: skip
     _judge(m, judged, by_list=False)
+    _next_pods(m)
 
 
 def _body(text: str | None) -> Any:
@@ -324,6 +354,8 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         if found == {}:
             m.out.notes.append(f"{who} already is as this leaves it")
             continue
+        if kind in {*_ROLLED, "ReplicaSet", "Job", "CronJob"}:
+            m.edited[(kind, _ns(after), _name(after))] = (before, after)
         changing.append((who, kind, before, after, {str(p[0]) for p in found or () if p}))
         m.touched.add(_ns(after))
         if before is not None:
@@ -351,7 +383,7 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         elif kind == "PersistentVolumeClaim":
             _claim(m, who, before, after)
         elif kind == "CronJob":
-            m.out.notes.append(f"{who} is applied: what its next run does is not judged")
+            m.out.notes.append(f"{who} is applied: what its next run does is not judged, only whether it is let in")
     policies = [(who, before, after) for who, kind, before, after, _ in changing if kind == "NetworkPolicy"]
     if policies:
         from kube_noob import paths

@@ -2,8 +2,8 @@
 """Hold what `kube-noob plan` says of Pod Security to a real cluster (G631).
 
 Each case runs three pods, asks `kube-noob plan` about a command, runs the same command and counts the pods that are
-left: how many of the old ones, and how many new ones. A case that only sets a label then loses a pod, because that is
-when it shows.
+left: how many of the old ones, and how many new ones. Where the command itself needs no new pod, the case then loses
+one, because that is when it shows.
 
 Usage: python scripts/pod_security_kind_test.py --out pod-security.json   (needs kubectl on a disposable cluster)
 """
@@ -40,19 +40,35 @@ CASES: list[tuple[str, str, Obj, str, str, Obj, str, int, int, str]] = [
     ("pss-scale", "Deployment", {}, "restricted", "scale deploy/web --replicas=5", {}, "", 3, 0, "deny"),
     ("pss-apply", "Deployment", {}, "baseline", "apply", {"privileged": True}, "baseline", 3, 0, "deny"),
     ("pss-apply-both", "Deployment", {}, "", "apply", STRICT, "restricted", 0, 3, "allow"),
+    ("pss-replicaset", "ReplicaSet", STRICT, "restricted", "apply", {}, "restricted", 2, 0, "deny"),
+    ("pss-on-delete", "StatefulSet/OnDelete", STRICT, "restricted", "apply", {}, "restricted", 2, 0, "deny"),
+    ("pss-job", "Job", {}, "restricted", "delete pod {pod}", {}, "", 2, 0, "deny"),
+    ("pss-job-fits", "Job", STRICT, "restricted", "delete pod {pod}", {}, "", 2, 1, "allow"),
+    ("pss-new-daemonset", "Deployment", STRICT, "restricted", "apply DaemonSet", {}, "restricted", 3, 0, "deny"),
 ]
+#: Those in which nothing asks for a new pod until one is lost.
+LOSES = {"pss-label-strict", "pss-label-fits", "pss-replicaset", "pss-on-delete"}
 
 
 def app(ns: str, what: str, context: Obj, level: str) -> list[Obj]:
-    labels = {"app": "web"}
+    what, _, strategy = what.partition("/")
+    name = "agent" if what == "DaemonSet" else "web"
+    labels = {"app": name}
     box = {"name": "c", "image": kind.IMAGE, "securityContext": context}
     template = {"metadata": {"labels": labels}, "spec": {"terminationGracePeriodSeconds": 0, "containers": [box]}}
-    spec = {"replicas": 3, "selector": {"matchLabels": labels}, "template": template}
+    spec: Obj = {"replicas": 3, "selector": {"matchLabels": labels}, "template": template}
+    if what == "DaemonSet":
+        del spec["replicas"]
+    if what == "Job":
+        spec = {"parallelism": 3, "completions": 6, "template": template}
+        template["spec"] |= {"restartPolicy": "Never"}
+    if what == "StatefulSet":
+        spec |= {"serviceName": "web", **({"updateStrategy": {"type": strategy}} if strategy else {})}
     space = {"name": ns, "labels": {LEVEL: level} if level else {}}
     return [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": space},
-        {"apiVersion": "apps/v1", "kind": what, "metadata": {"name": "web", "namespace": ns},
-         "spec": {**spec, **({"serviceName": "web"} if what == "StatefulSet" else {})}},
+        {"apiVersion": "batch/v1" if what == "Job" else "apps/v1", "kind": what,
+         "metadata": {"name": name, "namespace": ns}, "spec": spec},
     ]  # fmt: skip
 
 
@@ -78,13 +94,15 @@ def run_case(
         kind.apply(app(ns, what, context, level)[:1])
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         path = Path(tmp) / "app.json"
-        files = {"apiVersion": "v1", "kind": "List", "items": app(ns, what, then, new_level)}
+        files = {"apiVersion": "v1", "kind": "List", "items": app(ns, line.partition(" ")[2] or what, then, new_level)}
         path.write_text(json.dumps(files), encoding="utf-8")
-        words = f"apply -f {path.relative_to(Path.cwd())}" if line == "apply" else line.format(ns=ns)
+        words = line.format(ns=ns, pod=sorted(before["uids"].values())[0])
+        if line.startswith("apply"):
+            words = f"apply -f {path.relative_to(Path.cwd())}"
         command = f"kubectl -n {ns} {words}"
         code, said = kind.noob("plan", command)
         kind.kubectl(*command.split()[1:])
-    if line.startswith("label"):
+    if name in LOSES:
         kind.kubectl("-n", ns, "delete", "pod", sorted(before["uids"].values())[0])
 
     def count(s: Obj) -> tuple[int, int]:

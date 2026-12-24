@@ -20,10 +20,10 @@ Obj = dict[str, Any]
 LEVELS = ("privileged", "baseline", "restricted")
 PREFIX = "pod-security.kubernetes.io/"
 ENFORCE, VERSION = f"{PREFIX}enforce", f"{PREFIX}enforce-version"
-#: From these versions on something is decided another way. `latest` is the version of the API server, which is not
-#: read, so it is asked as each of those that are still in use.
+#: From these versions on something is decided another way.
 CHANGES = (0, 8, 19, 22, 23, 25, 27, 29, 31, 32, 34, 35, 37)
-IN_USE = tuple(v for v in CHANGES if v >= 29)
+#: The oldest API server this reckons with when no node says otherwise.
+OLDEST = 29
 
 _CAPABILITIES = frozenset({
     "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "SETFCAP",
@@ -55,6 +55,8 @@ class Policy:
     minor: int | None = None
 
     def __str__(self) -> str:
+        if self.level == "privileged":
+            return self.level
         return f"{self.level}:{'latest' if self.minor is None else f'v1.{self.minor}'}"
 
 
@@ -68,68 +70,167 @@ def policy(labels: dict[str, str]) -> tuple[Policy, list[str]]:
             wrong.append(f"{mode} must be privileged, baseline or restricted, and is {level[:40]!r}")
         if version is not None and version != "latest" and not re.fullmatch(r"v1\.(0|[1-9][0-9]*)", version):
             wrong.append(f'{mode}-version must be "latest" or "v1.x", and is {version[:40]!r}')
-    level, found = labels.get(ENFORCE, "privileged"), re.fullmatch(r"v1\.([0-9]{1,6})", labels.get(VERSION, ""))
+    level = labels.get(ENFORCE, "privileged")
+    if level == "privileged":
+        return Policy(), wrong  # whatever its version
+    found = re.fullmatch(r"v1\.(0|[1-9][0-9]{0,5})", labels.get(VERSION, ""))
     return Policy(level if level in LEVELS else "restricted", int(found[1]) if found else None), wrong
 
 
-def forbidden(p: Policy, metadata: Obj, spec: Obj) -> list[str] | None:
-    """Why the policy refuses a pod, [] when it does not, or None when that goes by the version of the API server."""
-    if p.level == "privileged":
-        return []
-    minors = IN_USE if p.minor is None else (p.minor,)
-    said = [violations(p.level, m, metadata, spec) for m in minors]
-    if len({bool(s) for s in said}) > 1:
-        return None
-    return said[-1]
+def minors(p: Policy, oldest: int = OLDEST) -> list[int]:
+    """The versions the rules may be of. `latest` is the version of the API server, which is not read, and one that is
+    older than the version a namespace names takes its own."""
+    servers = [oldest, *(c for c in CHANGES if c > oldest)]
+    return sorted({v if p.minor is None else min(v, p.minor) for v in servers})
 
 
 def violations(level: str, minor: int, metadata: Obj, spec: Obj) -> list[str]:
     """The rules of one level and version that a pod breaks, in the words the API server uses."""
-    out = []
+    return [*_broken(level, minor, metadata, spec).values()]
+
+
+def _broken(level: str, minor: int, metadata: Obj, spec: Obj) -> dict[str, str]:
+    out = {}
     for name, of, since, until, check in _CHECKS:
         if (of == "baseline" or level == "restricted") and since <= minor < until:
             if of == "baseline" and level == "restricted" and minor >= _OVERRIDDEN.get(name, 10**9):
                 continue
             if why := check(minor, metadata, spec):
-                out.append(why)
+                out[name] = why
     return out
 
 
-def next_pod(p: Policy, template: Any, pod: Obj | None, before: Any = None) -> tuple[str, str]:
+Broken = frozenset[tuple[str, str]]
+#: What a webhook, or the SecurityContextConstraints of OpenShift, fills in where a pod says nothing.
+_FILLED = {"allowPrivilegeEscalation", "capabilities_restricted", "runAsNonRoot", "seccompProfile_restricted"}
+FILLS, ANYTHING = "fills", "anything"
+
+
+def _each(level: str, minor: int, metadata: Obj, spec: Obj) -> Broken:
+    """The rules a pod breaks, each with the container that does, or "" for the pod itself."""
+    bare = {k: v for k, v in spec.items() if k not in _BOXES}
+    own = _broken(level, minor, metadata, bare)
+    out = {(rule, "") for rule in own}
+    for field in _BOXES:
+        for box in spec.get(field) or []:
+            out |= {(rule, str(box.get("name"))) for rule in _broken(level, minor, metadata, {**bare, field: [box]})
+                    if rule not in own}  # fmt: skip
+    return frozenset(out)
+
+
+def next_pod(
+    p: Policy, template: Any, pod: Obj | None, before: Any = None, *, made_so: bool | None = None, altered: str = "",
+    oldest: int = OLDEST,
+) -> tuple[str, str]:  # fmt: skip
     """Whether the next pod of a workload is let in: `fine`, `refused` or `unknown`, and why.
 
-    A webhook may change a pod on its way in, and the one that runs shows what it did. So the template is asked and the
-    pod that runs, and where they differ the pod that runs only settles it while the template stays the same."""
-
-    def ask(of: Any, metadata: Any = None) -> list[str] | None:
-        if not isinstance(of, dict):
-            return []
-        meta = metadata if metadata is not None else of.get("metadata") or {}
-        return forbidden(p, meta, {k: v for k, v in (of.get("spec") or {}).items() if k != "ephemeralContainers"})
-
-    now, then = ask(template), ask(pod)
-    if now is None or then is None:
+    The template is what its controller sends, and something may change that on its way in: the pod that runs shows what
+    was done to the one it was made from. ``before`` is the template that ran until now when the command gives another
+    one, ``made_so`` whether the pod was made from that one, or from ``template`` without it, and None when that is not
+    known. ``altered`` is what there is that changes pods: nothing that was seen, FILLS or ANYTHING."""
+    if p.level == "privileged":
+        return "fine", ""
+    given: list[tuple[Obj, Obj] | None] = []
+    for of, what in ((template, "its template"), (pod, "its pod"), (before, "the template it has now")):
+        if of is None:
+            given.append(None)
+            continue
+        meta, spec = (of.get(k) if isinstance(of, dict) else None for k in ("metadata", "spec"))
+        if isinstance(spec, dict):  # nobody makes the next pod with the ephemeral containers of this one
+            spec = {k: v for k, v in spec.items() if k != "ephemeralContainers"}
+        odd = "" if isinstance(spec, dict) else "spec"
+        if odd := odd or _odd({"metadata": {} if meta is None else meta, "spec": spec}, _SHAPE):
+            return "unknown", f"{what} has a {odd} that is missing or not of its type"
+        given.append((meta or {}, spec or {}))
+    now, then, old = given
+    if now is None and then is None:
+        return "unknown", "neither its template nor one of its pods could be read"
+    said = []
+    for minor in minors(p, oldest):
+        a, b, c = (None if g is None else _each(p.level, minor, *g) for g in (now, then, old))
+        state, why = _settled(a, b, c, made_so, altered)
+        if state == "refused":
+            why = ", ".join(violations(p.level, minor, *(now or then or ({}, {}))))
+        said.append((state, why))
+    if len({state for state, _ in said}) > 1:
         return "unknown", "it goes by the version of the API server"
-    if not isinstance(template, dict):
-        return ("refused", ", ".join(then)) if then else ("fine", "")
-    if pod is None:
-        return ("refused", ", ".join(now)) if now else ("fine", "")
-    if before is None:
-        if not then:
-            return "fine", ""
-        more = f"the pod that runs has more than its template: {', '.join(then)}"
-        return ("refused", ", ".join(then)) if now else ("unknown", more)
-    old = ask(before)
-    if bool(old) != bool(then):
-        return "unknown", "something changes its pods on their way in"
-    return ("refused", ", ".join(now)) if now else ("fine", "")
+    return said[-1]
+
+
+def _settled(
+    now: Broken | None, then: Broken | None, old: Broken | None, made_so: bool | None, altered: str
+) -> tuple[str, str]:
+    """`next_pod` for one version, from what the template, the pod that runs and the template before break."""
+    unseen = "a mutating webhook may change them, and none runs to show it"
+    if now is None:
+        return ("refused", "") if then else ("fine", "")
+    fills = {rule for rule, _ in now} <= _FILLED
+    if then is None:
+        if altered == ANYTHING:
+            return "unknown", unseen
+        if now and altered and fills:
+            return "unknown", "OpenShift fills in what a pod does not say, and none runs to show it"
+        return ("refused", "") if now else ("fine", "")
+    if now & then:
+        return "refused", ""
+    # From here on the pod that runs breaks nothing its new template does.
+    fresh = now - old if old is not None else frozenset() if made_so else now
+    more = then - (now if old is None else old)
+    if fresh and ((old is not None and not {rule for rule, _ in fresh} <= _FILLED) or (
+            not altered and (old is not None or made_so is False))):  # fmt: skip
+        return "refused", ""
+    if fresh:
+        return "unknown", "the pod that runs meets it and its template does not, and what makes the difference " \
+                          "for the next one is not known"  # fmt: skip
+    if more and (made_so is not False or altered):
+        return "unknown", "the pod that runs has more than its template, so something changes its pods on their way in"
+    if now and not made_so:
+        return "unknown", "the pod that runs may be older than its template, so what changes the next one is not known"
+    return "fine", ""
+
+
+_FLAG = {"type": str}
+_CONTEXT: Obj = {
+    "privileged": bool, "allowPrivilegeEscalation": bool, "runAsNonRoot": bool, "runAsUser": int, "procMount": str,
+    "capabilities": {"add": [str], "drop": [str]}, "seLinuxOptions": {"type": str, "user": str, "role": str},
+    "seccompProfile": _FLAG, "appArmorProfile": _FLAG, "windowsOptions": {"hostProcess": bool},
+    "sysctls": [{"name": str}],
+}  # fmt: skip
+_PROBE: Obj = {"httpGet": {"host": str}, "tcpSocket": {"host": str}}
+_BOX: Obj = {
+    "name": str, "securityContext": _CONTEXT, "ports": [{"hostPort": int}], "livenessProbe": _PROBE,
+    "readinessProbe": _PROBE, "startupProbe": _PROBE, "lifecycle": {"postStart": _PROBE, "preStop": _PROBE},
+}  # fmt: skip
+_BOXES = ("initContainers", "containers", "ephemeralContainers")
+#: The fields the rules read, each with its type in the API. A list holds things of the type in it.
+_SHAPE: Obj = {
+    "metadata": {"annotations": {"*": str}},
+    "spec": {**{k: [_BOX] for k in _BOXES}, "securityContext": _CONTEXT, "volumes": [{"name": str}],
+             "hostNetwork": bool, "hostPID": bool, "hostIPC": bool, "hostUsers": bool, "os": {"name": str}},
+}  # fmt: skip
+
+
+def _odd(value: Any, shape: Any, path: str = "") -> str:
+    """The first field that is not of the type the API gives it, or ""."""
+    if isinstance(shape, dict):
+        if not isinstance(value, dict):
+            return path
+        wanted = dict.fromkeys(value, shape["*"]) if "*" in shape else shape
+        return next((found for k, of in wanted.items() if value.get(k) is not None
+                     and (found := _odd(value[k], of, f"{path}.{k}".lstrip(".")[:80]))),
+                    "" if path != "spec" or value.get("containers") else "spec.containers")  # fmt: skip
+    if isinstance(shape, list):
+        if not isinstance(value, list):
+            return path
+        return next((found for x in value if (found := _odd(x, shape[0], path))), "")
+    return "" if isinstance(value, shape) and not (shape is int and isinstance(value, bool)) else path
 
 
 # -- the rules ------------------------------------------------------------------------------------------------------
 
 
 def _boxes(spec: Obj) -> Iterator[Obj]:
-    for field in ("initContainers", "containers", "ephemeralContainers"):
+    for field in _BOXES:
         yield from spec.get(field) or []
 
 
@@ -138,8 +239,13 @@ def _context(of: Obj) -> Obj:
 
 
 def _named(boxes: Iterable[Obj]) -> str:
-    names = [f'"{c.get("name")}"' for c in boxes]
-    return f"container{'s' if len(names) != 1 else ''} {', '.join(names)}"
+    names = [str(c.get("name")) for c in boxes]
+    return f"container{'s' if len(names) != 1 else ''} {_quoted(names)}"
+
+
+def _quoted(names: list[str], mark: str = '"') -> str:
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ", ".join(f"{mark}{n[:63]}{mark}" for n in names[:5]) + more
 
 
 def _windows(spec: Obj) -> bool:
@@ -175,8 +281,8 @@ def _host_namespaces(_: int, __: Obj, spec: Obj) -> str:
 
 
 def _host_path(_: int, __: Obj, spec: Obj) -> str:
-    held = [f'"{v.get("name")}"' for v in spec.get("volumes") or [] if v.get("hostPath") is not None]
-    return f"hostPath volumes ({', '.join(held)})" if held else ""
+    held = [str(v.get("name")) for v in spec.get("volumes") or [] if v.get("hostPath") is not None]
+    return f"hostPath volumes ({_quoted(held)})" if held else ""
 
 
 def _host_ports(_: int, __: Obj, spec: Obj) -> str:
@@ -254,7 +360,7 @@ def _seccomp_restricted(minor: int, metadata: Obj, spec: Obj) -> str:
 def _sysctls(minor: int, _: Obj, spec: Obj) -> str:
     fine = {name for since, names in _SYSCTLS.items() if minor >= since for name in names}
     bad = [str(s.get("name")) for s in _context(spec).get("sysctls") or [] if s.get("name") not in fine]
-    return f"forbidden sysctls ({', '.join(bad)})" if bad else ""
+    return f"forbidden sysctls ({_quoted(bad, '')})" if bad else ""
 
 
 def _windows_host(_: int, __: Obj, spec: Obj) -> str:
@@ -287,8 +393,8 @@ def _volumes(_: int, __: Obj, spec: Obj) -> str:
     # One without a source is made an emptyDir before this is asked.
     held = [(v.get("name"), {k for k, x in v.items() if k != "name" and x is not None})
             for v in spec.get("volumes") or []]  # fmt: skip
-    bad = [f'"{name}"' for name, kinds in held if kinds and not kinds & _VOLUMES]
-    return f"restricted volume types ({', '.join(bad)})" if bad else ""
+    bad = [str(name) for name, kinds in held if kinds and not kinds & _VOLUMES]
+    return f"restricted volume types ({_quoted(bad)})" if bad else ""
 
 
 def _non_root(minor: int, _: Obj, spec: Obj) -> str:
