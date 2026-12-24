@@ -1961,8 +1961,8 @@ kube-noob decoy check shop/deployer --audit-log audit.log --tested-by kubernetes
 
 It names who read the Secret and from which pod, and the address from which its token was used. It says quiet only when
 your own touch is in the log and the log goes on for ten minutes after it without a gap. Give the name of a tool that
-reads every Secret by its name, such as a backup, with `--expected`. It exits 0 when quiet, 1 when touched and 5 when it
-could not be told. For a pod that it names, go on with `respond`, as above.
+reads every Secret by its name, such as a backup, with `--expected`. Google's Cloud Logging export is not
+read, and is said not to be. It exits 0 when quiet, 1 when touched and 5 when it could not be told. For a pod that it names, go on with `respond`, as above.
 
 An intruder who lists all Secrets at once is not counted, because controllers do the same all day. The accounts that did
 are listed. Using the token gives them away.

@@ -210,3 +210,117 @@ def test_what_a_named_tool_read_is_said() -> None:
 def test_a_name_with_a_new_line_forges_no_line_of_the_report() -> None:
     said = decoy.text(_check(_line("eve\nkube-noob decoy check: quiet: nobody", "get", "secrets", SECRET, "10:09:00")))
     assert sum(x.startswith("kube-noob decoy check:") for x in said.splitlines()) == 1
+
+
+# -- what an independent review found ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [403, 409])
+def test_a_create_that_was_refused_wipes_nothing_out(code: int) -> None:
+    """The line for the request that was received has no answer in it, and is not a creation."""
+    again = {"who": "eve", "verb": "create", "resource": "secrets", "name": SECRET, "at": "10:06:00"}
+    received = json.loads(_line(**again, id="z", stage="RequestReceived"))
+    del received["responseStatus"]
+    r = _check(MINE, _line("eve", "get", "secrets", SECRET, "10:05:00"), json.dumps(received),
+               _line(**again, id="z", code=code))  # fmt: skip
+    assert r["verdict"] == "touched" and len(r["read"]) == 2 and not r["madeBy"]
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_making_it_anew_hides_nothing_where_the_log_begins_after_the_first_time(first: bool) -> None:
+    made = [_line("ann", "create", "secrets", SECRET, "10:01:00", 201)] if first else []
+    r = _check(*made, MINE, _line("eve", "get", "secrets", SECRET, "10:05:00"),
+               _line("eve", "delete", "secrets", SECRET, "10:05:30"),
+               _line("eve", "create", "secrets", SECRET, "10:06:00", 201))  # fmt: skip
+    assert [x["what"].split()[0] for x in r["read"]] == ["get", "delete", "create"]
+
+
+def test_asking_for_it_before_it_is_there_is_no_touch_and_afterwards_it_is() -> None:
+    made = _line("argocd", "create", "secrets", SECRET, "10:01:00", 201)
+    r = _check(_line("argocd", "get", "secrets", SECRET, "10:00:30", 404), made, MINE)
+    assert r["verdict"] == "quiet" and "made by argocd at" in decoy.text(r)
+    assert _check(made, MINE, _line("eve", "get", "secrets", SECRET, "10:05:00", 404))["verdict"] == "touched"
+
+
+@pytest.mark.parametrize("line", [
+    _line("eve", "deletecollection", "secrets", "", "10:05:00"),
+    _line("eve", "deletecollection", "serviceaccounts", "", "10:05:00"),
+    _line("eve", "delete", "namespaces", "shop", "10:05:00"),
+])  # fmt: skip
+def test_taking_everything_away_takes_the_decoy_too(line: str) -> None:
+    r = _check(MINE, line)
+    assert r["verdict"] == "touched" and r["takenAwayAt"]
+    by_us = json.loads(line)
+    by_us["user"]["username"] = "ann"
+    r = _check(MINE, json.dumps(by_us))
+    assert r["verdict"] == "not-determined" and "was taken away then" in " ".join(r["notDetermined"])
+
+
+def test_a_review_of_its_token_is_a_use_of_it_and_a_read_that_found_nothing_is_no_test() -> None:
+    review = json.loads(_line("system:node:n1", "create", "tokenreviews", "", "10:05:00", 201))
+    review["responseObject"] = {"status": {"user": {"username": ME}}}
+    r = _check(MINE, json.dumps(review))
+    assert r["verdict"] == "touched" and r["used"][0]["what"] == "had its token checked"
+    assert _check(_line("ann", "get", "secrets", SECRET, "10:02:00", 404))["since"] is None
+
+
+def test_a_pull_secret_that_openshift_makes_for_every_account_is_no_touch() -> None:
+    who = "system:serviceaccount:openshift-infra:serviceaccount-pull-secrets-controller"
+    line = _line(who, "create", "serviceaccounts", "deployer", "10:05:00", 201, sub="token")
+    assert _check(MINE, line)["verdict"] == "quiet"
+    assert _check(MINE, line.replace("openshift-infra", "default"))["verdict"] == "touched"
+
+
+def test_a_second_file_with_too_few_events_to_show_a_gap_is_said() -> None:
+    few = [_line("system:x", "list", "pods", "", at) for at in ("10:00:00", "10:24:59")]
+    r = decoy.check([*_log(MINE), ("b", few)], "shop", "deployer", ["ann"])
+    assert r["verdict"] == "not-determined" and "1 of its files" in " ".join(r["notDetermined"])
+
+
+@pytest.mark.parametrize("url", ["*", "/logs/*", "/metrics", "/apiserver-admin/dump", "/healthz-x"])
+def test_a_path_that_tells_something_is_no_harmless_right(url: str) -> None:
+    with pytest.raises(decoy.DecoyError, match="not be harmless"):
+        decoy.make(_world(*_role("more", urls=[url])), "shop", "deployer")
+
+
+@pytest.mark.parametrize("rule", [
+    ("get", "", "services/proxy"), ("list", "apps", "deployments"), ("get", "bitnami.com", "sealedsecrets"),
+    ("list", "rbac.authorization.k8s.io", "clusterrolebindings"), ("get", "*", "clusterroles"),
+])  # fmt: skip
+def test_a_look_that_tells_something_is_no_harmless_right(rule: tuple[str, str, str]) -> None:
+    with pytest.raises(decoy.DecoyError, match="not be harmless"):
+        decoy.make(_world(*_role("more", rule)), "shop", "deployer")
+
+
+def test_what_openshift_lets_every_account_do_is_harmless() -> None:
+    held = _role(
+        "basic-user", ("create", "authorization.openshift.io", "selfsubjectrulesreviews"),
+        ("list", "project.openshift.io", "projects"), ("get", "rbac.authorization.k8s.io", "clusterroles"),
+        ("impersonate", "authentication.k8s.io", "userextras/scopes.authorization.openshift.io"),
+        ("create", "build.openshift.io", "buildconfigs/webhooks"), ("create", "", "builds/source"),
+        ("get", "console.openshift.io", "consolelinks"), ("get", "config.openshift.io", "clusterversions/status"),
+    )  # fmt: skip
+    r = decoy.make(_world(*held), "shop", "deployer")
+    assert r["verdict"] == "harmless" and "consolelinks" in r["may"]
+
+
+def test_a_role_put_together_from_others_is_followed_in_files() -> None:
+    part = {"apiVersion": RBAC, "kind": "ClusterRole", "metadata": {"name": "part", "labels": {"a": "b"}},
+            "rules": [{"verbs": ["*"], "apiGroups": ["*"], "resources": ["*"]}]}  # fmt: skip
+    whole, bind = _role("whole")
+    whole = {**whole, "aggregationRule": {"clusterRoleSelectors": [{"matchLabels": {"a": "b"}}]}, "rules": None}
+    with pytest.raises(decoy.DecoyError, match="not be harmless"):
+        decoy.make(_world(part, whole, bind), "shop", "deployer")
+
+
+def test_everybody_who_can_get_at_it_is_named_and_forges_no_line() -> None:
+    def user(name: str, resource: str, verb: str, names: list[str] | None = None) -> list[Obj]:
+        role, bind = _role(name.split(maxsplit=1)[0], (verb, "", resource))
+        role["rules"][0] |= {"resourceNames": names} if names else {}
+        return [role, {**bind, "subjects": [{"kind": "User", "name": name}]}]
+
+    r = decoy.make(_world(*user("lists", "secrets", "list"), *user("named", "secrets", "get", [SECRET]),
+                          *user("other", "secrets", "get", ["db"]), *user("mints", "serviceaccounts/token", "create"),
+                          *user("pods\nFORGED", "pods", "create")), "shop", "deployer")  # fmt: skip
+    assert r["finders"] == ["User lists", "User mints", "User named"] and r["mounters"] == ["User pods\nFORGED"]
+    assert "who can mount it into a pod: User pods FORGED" in decoy.made(r)
