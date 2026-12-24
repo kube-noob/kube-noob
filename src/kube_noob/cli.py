@@ -3736,6 +3736,25 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "not counted; repeat",
     )
 
+    pim = posub.add_parser(
+        "images",
+        help="What image each container really runs: tags that stand for several, and images the kubelet did not pull",
+        description="Compares the image each pod asks for with the one its status says it runs. Says which tags stand "
+        "for more than one digest, which images the kubelet did not pull, and what to write to pin the rest. Give the "
+        "Node objects too: they list every name an image has there, and one image can have several. Offline: it reads "
+        "files only. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 4 more objects than it "
+        "reads, 5 not determined. Example: kube-noob posture images -f pods.yaml -f nodes.yaml",
+    )
+    pim.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pim.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it, such as "
+        "'not-pulled:docker.io/library/web:dev#1f3b...': shown and not counted; repeat",
+    )
+
     pos = posub.add_parser(
         "off-switch",
         help="Who can switch your security tools off: which accounts, users and groups, and by which right",
@@ -7940,6 +7959,22 @@ def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
     return applied.exit_code(report)
 
 
+def _posture_images(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture images` (G635)."""
+    from kube_noob import running
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    report = running.report(files, a.accept)
+    if a.format == "text":
+        _tprint(running.text(report))
+    else:
+        _emit(report, fmt)
+    return running.exit_code(report)
+
+
 def _posture_off_switch(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture off-switch` (G624)."""
     from kube_noob import offswitch
@@ -7975,6 +8010,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "one-node": _posture_one_node,
         "off-switch": _posture_off_switch,
         "applied": _posture_applied,
+        "images": _posture_images,
     }
     if run := whole.get(a.posture_cmd):
         with _whole_cluster(f"posture {a.posture_cmd}"):
