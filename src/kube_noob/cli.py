@@ -4728,6 +4728,44 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     st.add_argument("--gate", type=float, help="with --cases: fail (exit 1) when the pass rate is below this, 0-1")
     st.add_argument("--out", help="with --cases: write report.md and report.json to this folder")
+    dc = sub.add_parser(
+        "decoy",
+        help="A credential that opens nothing and gives away whoever touches it, and whether anybody did",
+        description="An intruder looks for credentials first, so this leaves one to be found: a ServiceAccount without "
+        "a right and the Secret with its token. The audit log names whoever reads the Secret, and whoever uses the "
+        "token, with the address. kube-noob creates nothing: make prints the objects.",
+    )
+    dcs = dc.add_subparsers(dest="decoy_cmd", required=True, metavar="COMMAND")
+    dcm = dcs.add_parser(
+        "make",
+        help="Print a decoy, after working out that its token opens nothing and who can find it",
+        description="Prints the two objects as YAML, and on stderr who could find them. Refuses a name that is taken, "
+        "and an account that would have rights through a group that every account is in. Nothing in the objects tells "
+        "what they are. Exit codes: 0 harmless, 1 not harmless and made --anyway, 2 a usage error, 4 refused, 5 the "
+        "cluster's roles could not all be read. Example: kube-noob --cluster-enabled decoy make shop/deployer > d.yaml",
+    )
+    dcm.add_argument("decoy", metavar="NAMESPACE/NAME", help="a name that looks worth stealing")
+    dcm.add_argument("--anyway", action="store_true", help="make it although every account here has the named rights")
+    dcm.add_argument("--context", help="the kubeconfig context to read (default: the current one)")
+    dcm.add_argument(
+        "-f", "--file", action="append", default=[], help="exported objects instead of a cluster, repeat for several"
+    )
+    dcc = dcs.add_parser(
+        "check",
+        help="Whether anybody read the decoy or used its token, by the audit log",
+        description="A silence counts only where the log would have spoken: read the Secret once yourself, name "
+        "yourself with --tested-by, and quiet then means that the log holds your touch and goes on after it without a "
+        "gap. Reading a list that has the Secret in it is said and not counted, since controllers do that. Exit "
+        "codes: 0 quiet, 1 touched, 2 a usage error, 4 refused input, 5 not determined. Example: kube-noob decoy "
+        "check shop/deployer --audit-log audit.log --tested-by kubernetes-admin",
+    )
+    dcc.add_argument("decoy", metavar="NAMESPACE/NAME", help="as it was made")
+    dcc.add_argument("--audit-log", action="append", required=True, metavar="FILE",
+                     help="the API server's audit log (JSON lines); repeat for several files")  # fmt: skip
+    dcc.add_argument("--tested-by", action="append", default=[], metavar="USER",
+                     help="who read the Secret on purpose, as the log names them")  # fmt: skip
+    dcc.add_argument("--expected", action="append", default=[], metavar="USER",
+                     help="a tool of yours that reads every Secret by name, such as a backup")  # fmt: skip
     lb = sub.add_parser(
         "lab",
         help="Public outages rebuilt as small clusters: what happened, and what kube-noob says before it does",
@@ -5848,6 +5886,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _drill_cmd(a, fmt)
     if a.cmd == "hook":
         return _hook_unseen(a, fmt) if a.hook_cmd == "unseen" else _hook_install(a, fmt)
+    if a.cmd == "decoy":
+        return _decoy_cmd(a, s, fmt)
     if a.cmd == "lab":
         from kube_noob import lab
 
@@ -7094,6 +7134,47 @@ def _undo_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     else:
         _emit(result, fmt)
     return undo.exit_code(result)
+
+
+def _decoy_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob decoy` (G646)."""
+    from kube_noob import decoy, impact
+    from kube_noob.yamlio import dump_yaml
+
+    ns, slash, name = a.decoy.partition("/")
+    # The Secret is named after it with `-token`, and a name is at most 253 characters.
+    if not slash or not all(re.match(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z", x) for x in (ns, name)):
+        raise ConfigError("name it as NAMESPACE/NAME, in lower case letters, digits and dashes")
+    if a.decoy_cmd == "check":
+        files = [(f, _read(f).split("\n")) for f in a.audit_log]
+        result = decoy.check(files, ns, name, a.tested_by, a.expected)
+        if a.format == "text":
+            _tprint(decoy.text(result))
+        else:
+            _emit(result, fmt)
+        return decoy.exit_code(result)
+    if a.file and (a.cluster_enabled or a.context):
+        raise ConfigError("pass -f files or a cluster, not both")
+    if not a.file and not s.cluster.enabled:
+        raise ConfigError("whether it is harmless is worked out from the cluster's roles: pass --cluster-enabled "
+                          "(read-only), or -f with the exported roles, bindings and ServiceAccounts")  # fmt: skip
+    with _whole_cluster("decoy"):
+        world: impact.World
+        if a.file:
+            try:
+                world = impact.FileWorld("\n---\n".join(_read(f) for f in a.file))
+            except impact.PlanError as exc:
+                raise ConfigError(str(exc)) from exc
+        else:
+            world = _live_world(s, a.context)[0]
+        result = decoy.make(world, ns, name, a.anyway)
+    if a.format == "text":
+        for i, o in enumerate(result["objects"]):
+            _write_document(("---\n" if i else "") + dump_yaml(o, sort_keys=False))
+        print(decoy.made(result), file=sys.stderr)
+    else:
+        _emit(result, fmt)
+    return decoy.exit_code(result)
 
 
 def _respond_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
