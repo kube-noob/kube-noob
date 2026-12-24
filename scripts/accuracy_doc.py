@@ -29,7 +29,7 @@ RECORD = ROOT / "docs" / "accuracy-record.json"
 PAGE = ROOT / "docs" / "accuracy.md"
 REPO = "kube-noob/kube-noob"
 #: The predictions ran in e2e-kind before they had a job of their own.
-_JOB = re.compile(r"(?:e2e|predict)-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
+_JOB = re.compile(r"(?:e2e|predict|change)-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
 _LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
 
 #: Every prediction there is, by its case in the scripts, and what it asks in words.
@@ -234,7 +234,7 @@ def add(run: str, record: list[dict[str, Any]]) -> int:
     info = json.loads(_gh(f"repos/{REPO}/actions/runs/{run}"))
     jobs = json.loads(_gh(f"repos/{REPO}/actions/runs/{run}/jobs?per_page=100"))["jobs"]
     known = {(r["run"], r["kubernetes"]) for r in record}
-    new = 0
+    new: dict[str, dict[str, Any]] = {}  # one entry for a version, whichever jobs of the run its results come from
     for job in jobs:
         m = _JOB.search(job["name"])
         if m is None or (int(run), m.group(1)) in known:
@@ -243,10 +243,15 @@ def add(run: str, record: list[dict[str, Any]]) -> int:
         if not found:
             print(f"run {run}, Kubernetes {m.group(1)}: no prediction in its log ({job['conclusion']})")
             continue
-        record.append({"run": int(run), "commit": info["head_sha"], "when": job["completed_at"],
-                       "kubernetes": m.group(1), "results": found})  # fmt: skip
-        new += 1
-    return new
+        if m.group(1) in new:
+            held = new[m.group(1)]
+            held["results"] |= found
+            held["when"] = max(held["when"], job["completed_at"])
+            continue
+        new[m.group(1)] = {"run": int(run), "commit": info["head_sha"], "when": job["completed_at"],
+                           "kubernetes": m.group(1), "results": found}  # fmt: skip
+    record += new.values()
+    return len(new)
 
 
 def _version(v: str) -> tuple[int, ...]:

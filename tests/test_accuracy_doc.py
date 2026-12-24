@@ -105,3 +105,31 @@ def test_a_case_that_is_asked_another_way_now_keeps_its_miss_and_leaves_the_coun
 def test_only_a_run_id_is_put_in_a_request() -> None:
     with pytest.raises(SystemExit):
         acc.add("1/../../x", [])
+
+
+def test_two_jobs_of_one_run_are_one_entry_for_a_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = {1: "predict-kind (OpenShift 4.20, Kubernetes 1.33)", 2: "change-kind (OpenShift 4.20, Kubernetes 1.33)"}
+    said = {1: "Z ok   scale-to-zero: as predicted\n", 2: "Z FAIL delete-namespace: 1 pod is left\n"}
+
+    def gh(path: str) -> str:
+        if path.endswith("/logs"):
+            return "2026-12-24T09:20:00.1" + said[int(path.split("/")[-2])]
+        jobs = [{"id": i, "name": n, "completed_at": f"2026-12-24T0{i}:00:00Z", "conclusion": "success"}
+                for i, n in names.items()]  # fmt: skip
+        return json.dumps({"jobs": jobs} if "/jobs" in path else {"head_sha": "c"})
+
+    monkeypatch.setattr(acc, "_gh", gh)
+    record: list[dict[str, Any]] = []
+    assert acc.add("7", record) == 1 and acc.add("7", record) == 0
+    assert record[0]["results"] == {"scale-to-zero": "", "delete-namespace": "1 pod is left"}
+    assert record[0]["when"] == "2026-12-24T02:00:00Z"
+
+
+def test_every_job_that_prints_results_is_read() -> None:
+    import yaml
+
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    for job in jobs.values():
+        runs = " ".join(str(s.get("run", "")) for s in job["steps"])
+        if any(f"{s}_kind_test.py" in runs for s in ("plan", "crowd", "rehearse", "webhook", "drain", "quota")):
+            assert acc._JOB.search(job["name"].replace("${{ matrix.k8s }}", "1.33")), job["name"]
