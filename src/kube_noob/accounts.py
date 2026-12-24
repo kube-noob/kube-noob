@@ -17,6 +17,7 @@ It follows rights with the reader of ``posture one-node``, and reads files only.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -30,13 +31,16 @@ from kube_noob.yamlio import Document
 
 Obj = dict[str, Any]
 _PREFIX, _GROUPS = "system:serviceaccount:", "system:serviceaccounts:"
-#: Whoever can create accounts here runs the cluster already. OpenShift keeps the prefix for itself.
-_SYSTEM = {"kube-system", "kube-public", "kube-node-lease"}
-_SYSTEM_PREFIX = "openshift-"
+#: Namespaces every OpenShift has. There nobody but the platform makes one whose name starts with openshift-.
+_OPENSHIFT = {"openshift", "openshift-config", "openshift-infra"}
 #: OpenShift lets nobody ask for a project whose name starts so.
 _NO_PROJECT = ("openshift-", "kubernetes-", "kube-")
 _LEAST = timedelta(days=1)
-_HOUR = 3600
+_HOUR = timedelta(hours=1)
+#: Events are kept by the ten minutes, so that a log of any length takes little memory
+_STEP = 600
+#: What OpenShift gives every account of a namespace: to pull its images
+_PULLS = "ClusterRole/system:image-puller"
 _ORDER = ("high", "medium", "low")
 
 _LIMITS = [
@@ -55,8 +59,8 @@ def _some(names: list[str]) -> str:
 
 @dataclass
 class _Log:
-    #: hour -> its first and last event
-    hours: dict[int, tuple[datetime, datetime]] = field(default_factory=dict)
+    #: ten minutes -> their first and last event
+    times: dict[int, tuple[datetime, datetime]] = field(default_factory=dict)
     events: int = 0
     unread: int = 0
     #: account -> the pods its requests name; "" for a request that names none
@@ -69,16 +73,13 @@ class _Log:
     notes: set[str] = field(default_factory=set)
 
     def stretches(self) -> list[tuple[datetime, datetime]]:
-        """The times without an hour missing, each as (its first event, its last)."""
+        """The times in which no hour is missing, each as (its first event, its last)."""
         out: list[tuple[datetime, datetime]] = []
-        before = None
-        for h in sorted(self.hours):
-            first, last = self.hours[h]
-            if before == h - 1:
+        for _, (first, last) in sorted(self.times.items()):
+            if out and first - out[-1][1] <= _HOUR:
                 out[-1] = out[-1][0], last
             else:
                 out.append((first, last))
-            before = h
         return out
 
 
@@ -96,7 +97,11 @@ def read_log(lines: Iterable[str]) -> _Log:
             body = sanitize.loads_bounded(text[start:]) if start >= 0 else None
         except (ValueError, RecursionError):
             body = None
-        for item in runtime._unwrapped(body, notes=log.notes):
+        said: set[str] = set()
+        held = runtime._unwrapped(body, notes=said)
+        log.notes |= said
+        partial = runtime._ADMIN_ONLY in said
+        for item in held:
             if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
                 log.unread += 1
                 continue
@@ -108,14 +113,16 @@ def read_log(lines: Iterable[str]) -> _Log:
             if who.startswith(_PREFIX):
                 ns, _, name = who.removeprefix(_PREFIX).partition(":")
                 log.asked[ns, name].add(e.token[1])
-                log.reads = log.reads or e.verb in ("get", "list", "watch")
+                log.reads = log.reads or (e.verb in ("get", "list", "watch") and not partial)
             when = runtime._time(item.get("requestReceivedTimestamp")) or e.when
             if when is None or not 1971 < when.year < 9000:
                 log.unread += 1  # it says who asked and not when
                 continue
-            hour = int(when.timestamp() // _HOUR)
-            first, last = log.hours.get(hour, (when, when))
-            log.hours[hour] = min(first, when), max(last, when)
+            if partial:
+                continue  # it is a use, and no proof that a read would have been written then
+            step = int(when.timestamp() // _STEP)
+            first, last = log.times.get(step, (when, when))
+            log.times[step] = min(first, when), max(last, when)
     return log
 
 
@@ -186,19 +193,20 @@ def _waiting(read: _Reading, cluster: _Cluster, known: _Known, notes: list[str])
     """(what `--accept` takes, the finding), or (the same, {"open": why}) for what the files do not settle."""
     named: dict[Account, dict[str, Obj]] = defaultdict(dict)
     system: set[str] = set()
+    openshift = known.namespaces | set(known.accounts) >= _OPENSHIFT
     for b in [*read.inv.of("ClusterRoleBinding"), *read.inv.of("RoleBinding")]:
         for subject in ap._list(b.get("subjects")):
             a = _names(subject, ap._ns(b) if b.get("kind") == "RoleBinding" else "")
             if a is None or known.missing(*a) == "":
                 continue
-            if a[0] in _SYSTEM or a[0].startswith(_SYSTEM_PREFIX):
+            if a[0] == "kube-system" or (openshift and a[0].startswith("openshift-")):
                 system.add(f"{a[0]}/{a[1] or '*'}")
             else:
                 named[a][ap._ref(b)] = b
     if system:
         notes.append(
-            f"Rights wait for {_some(sorted(system))}, in namespaces where only somebody who runs the cluster should "
-            "be able to create an account. Kubernetes and OpenShift bind such accounts themselves"
+            f"Rights wait for {onenode._some(sorted(system), 20)}, in namespaces where only somebody who runs the "
+            "cluster should be able to create an account. Kubernetes and OpenShift bind such accounts themselves"
         )
     projects = _anybody_makes_namespaces(read.inv)
     unseen: dict[str, set[str]] = defaultdict(set)
@@ -221,6 +229,10 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
+def _rules(rules: Any) -> str:
+    return json.dumps(rules, sort_keys=True, default=str)
+
+
 def _finding(
     ns: str, name: str, bindings: dict[str, Obj], lacks: str, projects: str, cluster: _Cluster
 ) -> tuple[str, Obj]:
@@ -241,8 +253,9 @@ def _finding(
     gives = f"That account {_chain_text(chain)}." if chain else ""
     if gaps and not chain:
         gives = f"What it gives is not in the files: {gaps[0].reason}."
+    given = {x: _rules(cluster.book.get(onenode._role_of(b))) for x, b in bindings.items()}
     refs, roled = sorted(bindings), _some(sorted(set(roles.values())))
-    return f"waiting={ns}/{name or '*'}@{_digest(ns, name, *(f'{x}={roles[x]}' for x in refs))}", {
+    return f"waiting={ns}/{name or '*'}@{_digest(ns, name, gives, *(f'{x}={roles[x]}={given[x]}' for x in refs))}", {
         "id": "rights-waiting",
         "severity": severity,
         "title": f"{who} does not exist, and {len(refs)} binding(s) give it rights ({roled})",
@@ -291,16 +304,23 @@ def _holders(read: _Reading) -> dict[tuple[Account, str], _Holder]:
     return dict(out)
 
 
-def _rights(cluster: _Cluster, a: Account) -> tuple[str, str]:
-    """(severity, what the token is good for). Rights every account has, by a group, make no token worth more than
-    another, unless they take the cluster."""
+def _rights(cluster: _Cluster, a: Account) -> tuple[str, str, str]:
+    """(severity, what the token is good for, a digest of all of it). Rights every account of the cluster has make no
+    token worth more than another, unless they take the cluster."""
     chain, gaps = cluster.takes(a)
-    if chain:
-        return "high", f"The account {_chain_text(chain)}."
     grants, _ = ap.grants_of(cluster.inv, *a)
-    if own := sorted({g.role_ref for g in grants if not g.subject.startswith("subject Group ")}):
-        return "medium", f"The account holds {_some(own)}."
-    return ("low", f"What the account may do is not in the files: {gaps[0].reason}.") if gaps else ("", "")
+    mine = f"subject Group {_GROUPS}{a[0]}"
+    own = [
+        g for g in grants if not g.subject.startswith("subject Group ") or (g.subject == mine and g.role_ref != _PULLS)
+    ]
+    digest = _digest(*sorted(f"{g.role_ref}={g.namespace}={_rules(g.rule)}" for g in own))
+    if chain:
+        return "high", f"The account {_chain_text(chain)}.", digest
+    if own:
+        return "medium", f"The account holds {_some(sorted({g.role_ref for g in own}))}.", digest
+    if gaps:
+        return "low", f"What the account may do is not in the files: {gaps[0].reason}.", digest
+    return "", "", ""
 
 
 def _cannot_say(read: _Reading, log: _Log, holders: Any) -> str:
@@ -308,17 +328,17 @@ def _cannot_say(read: _Reading, log: _Log, holders: Any) -> str:
     if not holders:
         why = "with a token for the API server " if read.live else ""
         return f"no running pod {why}is in the files. Add kubectl get pods -A -o yaml"
-    if not log.hours:
-        return "the audit log holds no event"
     if "page" in log.notes:
         return "the audit log is one page of a longer answer, and the rest is not in it"
-    if log.notes:
+    if not log.times and log.notes:
         return "the audit log is AKS's kube-audit-admin, which leaves out every get and list. Export kube-audit"
+    if not log.times:
+        return "the audit log holds no event"
     if not log.reads:
         return "the audit log holds no read by an account, so its policy may drop them"
     longest = max(end - start for start, end in log.stretches())
     if longest < _LEAST:
-        hours = longest.total_seconds() / _HOUR
+        hours = longest / _HOUR
         return f"the audit log covers {hours:.1f} hours without one missing, and a day is the least"
     return ""
 
@@ -338,7 +358,7 @@ def _unused(read: _Reading, cluster: _Cluster, log: _Log, whole: bool, notes: li
         # A request that names no pod, or one that is gone, can be of any workload of the account.
         if asked & at.pods or any(not p or (a[0], p) not in shown for p in asked):
             continue
-        severity, good = _rights(cluster, a)
+        severity, good, all_of_it = _rights(cluster, a)
         seen = [end - ran for start, end in stretches for began, ran in at.started if start <= began and ran <= end]
         if not severity:
             powerless += 1
@@ -355,7 +375,7 @@ def _unused(read: _Reading, cluster: _Cluster, log: _Log, whole: bool, notes: li
                 "not show the token to something else.",
                 "objects": [owner],
             }
-            rows.append((f"unused={owner}@{a[0]}/{a[1]}@{_digest(owner, *a, good)}", found))
+            rows.append((f"unused={owner}@{a[0]}/{a[1]}@{_digest(owner, *a, good, all_of_it)}", found))
     if rows and not whole:
         why = f"{_some([str(r['objects'][0]) for _, r in rows])}: no request with the token is in the log. Each API "
         why += "server writes its own: give the log of all of them, and say so with --every-api-server"
@@ -366,7 +386,7 @@ def _unused(read: _Reading, cluster: _Cluster, log: _Log, whole: bool, notes: li
         why = f"{owner} sent no request with its token, and the log does not hold a start of it with a day after it: a "
         yield f"unused:{owner}", {"open": why + "program that asks once, at its start, is not seen"}
     if powerless:
-        notes.append(f"{powerless} workload(s) hold a token they did not use, of an account that no binding names")
+        notes.append(f"{powerless} workload(s) hold a token they did not use, of an account with no rights of its own")
     if log.reviewers and (rows or late):
         who = _some(sorted(log.reviewers))
         notes.append(f"{who} asked the API server whose a token is: a pod may show its token there")

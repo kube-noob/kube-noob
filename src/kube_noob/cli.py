@@ -3636,9 +3636,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "create it gets the rights. With the API server's audit log it also finds workloads that hold a token of an "
         "account with rights and sent no request with it, so the token can go. It needs a log of at least a day, and "
         "one from every API server. Offline: it reads files only. Exit codes: 0 nothing found, 1 at least one finding, "
-        "2 a usage error, 4 more than 20,000 objects, 5 not determined. Example: kubectl get serviceaccounts,"
-        "namespaces,pods,clusterroles,roles,clusterrolebindings,rolebindings -A -o yaml > export.yaml && kube-noob "
-        "posture accounts -f export.yaml",
+        "2 a usage error, 4 refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
+        "serviceaccounts,namespaces,nodes,pods,replicasets,deployments,clusterroles,roles,clusterrolebindings,"
+        "rolebindings -A -o yaml > export.yaml && kube-noob posture accounts -f export.yaml",
     )
     pac.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
     pac.add_argument(

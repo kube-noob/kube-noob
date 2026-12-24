@@ -97,6 +97,8 @@ def test_what_is_accepted_is_these_bindings_with_these_roles() -> None:
     for more in (binding("c", "cluster-admin", sa("shop", "gone")), binding("d", "reader", sa("shop", "gone"))):
         r = run(small, more, accept=[f["acceptAs"]])
         assert len(found(r)) == 1 and "nothing here is accepted as" in open_(r)
+    grown = [o for o in BASE if o["metadata"]["name"] != "reader"] + [role("reader", ALL)]
+    assert len(found(run(small, base=grown, accept=[f["acceptAs"]]))) == 1, "the same role gives more"
     other = binding("b", "cluster-admin", sa("shop", "gone"), ns="shop")
     assert len(found(run(other, accept=[f["acceptAs"]]))) == 1
 
@@ -134,11 +136,18 @@ def test_where_everybody_may_make_a_project_they_get_it() -> None:
         assert (f["severity"] == "low") is (name == "kube-old"), "nobody may ask for a project with that prefix"
 
 
-@pytest.mark.parametrize("ns", ["kube-system", "openshift-infra"])
-def test_a_system_namespace_is_a_note(ns: str) -> None:
+OPENSHIFT = [account(n) for n in ("openshift", "openshift-config", "openshift-infra")]
+
+
+def test_a_system_namespace_is_a_note() -> None:
     """Whoever creates accounts there runs the cluster, and Kubernetes and OpenShift bind some that are not there."""
-    r = run(account(ns), binding("b", "cluster-admin", sa(ns, "tiller")))
-    assert r["verdict"] == "ok" and f"Rights wait for {ns}/tiller" in r["notes"][0]
+    r = run(binding("b", "cluster-admin", sa("kube-system", "tiller")))
+    assert r["verdict"] == "ok" and "Rights wait for kube-system/tiller" in r["notes"][0]
+    late = binding("b", "cluster-admin", sa("openshift-infra", "gone"))
+    assert run(*OPENSHIFT, late)["verdict"] == "ok"
+    for ns, more in (("openshift-infra", [account("openshift-infra")]), ("kube-public", [account("kube-public")])):
+        (f,) = found(run(*more, binding("b", "cluster-admin", sa(ns, "gone"))))
+        assert f["severity"] == "high", "the name alone keeps nobody out"
 
 
 def test_a_label_or_a_prefix_hides_nothing() -> None:
@@ -285,6 +294,8 @@ def test_hours_that_are_missing_are_not_observed() -> None:
     late = [event(h, OTHER) for h in (0, *range(20, 60))]
     r = run(pod("web-1", started=60), pod("job-1", started=21 * 60), log=late, every_api_server=True)
     assert [f["objects"] for f in found(r)] == [["ReplicaSet/shop/job"]] and "in 1 day" in found(r)[0]["title"]
+    hidden = [event(h, OTHER) for h in (*range(10), 10.001, 11.999, *range(12, 60))]
+    assert not found(run(pod("web-1", started=10.5 * 60), log=hidden, every_api_server=True)), "nearly two hours"
     far = [*(event(h, OTHER) for h in range(3)), event(5000, OTHER)]
     assert "covers 2.0 hours" in open_(run(pod("web-1"), log=far, every_api_server=True)), "one wrong clock is no span"
 
@@ -309,6 +320,13 @@ def test_a_log_that_cannot_say_it(log: list[str], why: str) -> None:
     assert "acceptAs" not in r["notDetermined"][0], "it is answered by another log, and not by a yes"
 
 
+def test_two_categories_of_aks_in_one_log() -> None:
+    wrap = [json.dumps({"category": "kube-audit", "properties": {"log": e}}) for e in DAYS]
+    use = json.dumps({"category": "kube-audit-admin", "properties": {"log": event(5, of="web-1", verb="create")}})
+    r = run(pod("web-1"), pod("job-1"), log=[*wrap, use], every_api_server=True)
+    assert [f["objects"] for f in found(r)] == [["ReplicaSet/shop/job"]]
+
+
 def test_what_is_accepted_about_the_api_servers_is_these_workloads() -> None:
     said = run(pod("web-1"), log=DAYS)["notDetermined"][0]["acceptAs"]
     assert run(pod("web-1"), log=DAYS, accept=[said])["verdict"] == "ok"
@@ -321,13 +339,17 @@ def test_an_export_without_pods_is_not_ok() -> None:
 
 def test_a_token_that_gives_nothing_is_a_note() -> None:
     r = run(pod("web-1", "default"), log=DAYS, every_api_server=True)
-    assert r["verdict"] == "ok" and "no binding names" in r["notes"][0]
+    assert r["verdict"] == "ok" and "no rights of its own" in r["notes"][0]
     everybody = [
         binding("system:service-account-issuer-discovery", "reader", group("system:serviceaccounts")),
-        binding("system:image-pullers", "reader", group("system:serviceaccounts:shop"), ns="shop"),
+        role("system:image-puller", READ),
+        binding("system:image-pullers", "system:image-puller", group("system:serviceaccounts:shop"), ns="shop"),
         binding("system:discovery", "reader", group("system:authenticated")),
     ]
     assert run(*everybody, pod("web-1", "default"), log=DAYS, every_api_server=True)["verdict"] == "ok"
+    of_shop = binding("all", "reader", group("system:serviceaccounts:shop"), ns="shop")
+    (f,) = found(run(of_shop, pod("web-1", "default"), log=DAYS, every_api_server=True))
+    assert f["severity"] == "medium" and "ClusterRole/reader" in f["detail"]
     whole = binding("oops", "cluster-admin", group("system:serviceaccounts"))
     (f,) = found(run(whole, pod("web-1", "default"), log=DAYS, every_api_server=True))
     assert f["severity"] == "high"

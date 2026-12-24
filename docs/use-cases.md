@@ -1939,11 +1939,11 @@ kube-noob posture accounts -f export.yaml --audit-log audit-1.log --audit-log au
 - A pod can show its token to something else, such as Vault. The log then has a TokenReview by whoever asked, and the
   report names them. Check that before you set `automountServiceAccountToken: false`.
 
-It exits 0 when it finds nothing, 1 for a finding, 4 when the files hold more than 20,000 objects and 5 when they do not
-settle it, such as an export without a namespace's accounts. A binding that waits on purpose, for an operator still to
-be installed, is kept with `--accept`, until a binding or a role of that account changes. Rights that wait in
-`kube-system` or an `openshift-` namespace are a note: whoever can create accounts there runs the cluster already.
-CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
+It exits 0 when it finds nothing, 1 for a finding, 4 when it refuses, such as more than 20,000 objects, and 5 when the
+files do not settle it, such as an export without a namespace's accounts. A binding that waits on purpose, for an
+operator still to be installed, is kept with `--accept`, until a binding or a role of that account changes. Rights that
+wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note: whoever can create accounts there runs
+the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 
 ### Which policy exemptions let through more than anybody meant?
