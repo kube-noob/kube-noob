@@ -40,7 +40,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from kube_noob import __version__, impact, sanitize
+from kube_noob import __version__, change, impact, sanitize
 from kube_noob.errors import ConfigError, KubeNoobError
 from kube_noob.receipt import canonical, digest_of, write_text
 from kube_noob.yamlio import json_document
@@ -136,6 +136,8 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     """What ``plan`` claims, as facts to look up later. Raises when there is nothing that could be checked."""
     if result["blocks"]:
         raise ProofError("nothing to promise: plan says the command itself is refused or hangs")
+    if result["fights"]:
+        raise ProofError("nothing to promise: plan says that something else sets this back")
     if model is None or not model.effects:
         raise ProofError("nothing to promise: the command is not one plan models, or it names nothing that is there")
     if model.refused:
@@ -158,7 +160,10 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
         if how == "restarted":
             seen["was"] = _restarted_at(o)
         if how == "applied":
-            seen["was"] = impact._meta(o).get("generation") or impact._meta(o).get("resourceVersion")
+            # A field that is taken away may be filled in again, so only what is set can be looked for.
+            seen["want"] = [[path, value] for path, value in want if value is not None]
+            if not seen["want"]:
+                raise ProofError(f"nothing to promise: what is taken from {resource} {_path(seen)} leaves no mark")
         if how == "cordoned":
             node = next((n for n in world.items("nodes") or [] if impact._name(n) == seen["name"]), None)
             if node is None:
@@ -329,10 +334,10 @@ class _Look:
                 return f"{what} does not ask for {e['want']} pods"
             elif e["how"] == "restarted" and _restarted_at(now) == e["was"]:
                 return f"{what} was not restarted"
-            elif e["how"] == "applied" and e["was"] == (
-                impact._meta(now).get("generation") or impact._meta(now).get("resourceVersion")
+            elif e["how"] == "applied" and not all(
+                change.holds(impact._sub(now, "spec", *path), value, path[-1]) for path, value in e["want"]
             ):
-                return f"{what} was not changed"
+                return f"{what} does not carry the change"
             elif e["how"] == "cordoned":
                 if impact._sub(now, "spec", "unschedulable") is not True:
                     return f"{what} is not cordoned"

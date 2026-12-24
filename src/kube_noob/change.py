@@ -31,13 +31,29 @@ _KEYS = {
 _JOINED = frozenset({"finalizers"})
 #: What keeps only the fields the change names: another kind of volume does not add to the old one.
 _RETAIN = frozenset({"volumes", "resourceClaims"})
-#: What the API server fills in when a pod template leaves it out, so that leaving it out changes nothing.
-_FILLED: Obj = {
-    "terminationGracePeriodSeconds": 30, "dnsPolicy": "ClusterFirst", "restartPolicy": "Always",
-    "schedulerName": "default-scheduler", "terminationMessagePath": "/dev/termination-log",
-    "terminationMessagePolicy": "File", "protocol": "TCP", "securityContext": {}, "resources": {},
-    "creationTimestamp": None, "enableServiceLinks": True,
+#: What the API server fills in where a field is left out, by the field that holds it ("" is the pod's own spec). Taking
+#: one of these away, or writing it out, changes nothing. Anything else counts as a change.
+_FILLED: dict[str, Obj] = {
+    "pod": {
+        "terminationGracePeriodSeconds": 30, "dnsPolicy": "ClusterFirst", "restartPolicy": "Always",
+        "schedulerName": "default-scheduler", "securityContext": {}, "enableServiceLinks": True,
+    },
+    "container": {"terminationMessagePath": "/dev/termination-log", "terminationMessagePolicy": "File"},
+    "port": {"protocol": "TCP"},
+    "probe": {"timeoutSeconds": 1, "periodSeconds": 10, "successThreshold": 1, "failureThreshold": 3},
+    "httpGet": {"scheme": "HTTP"}, "fieldRef": {"apiVersion": "v1"},
+    "configMap": {"defaultMode": 420}, "secret": {"defaultMode": 420}, "projected": {"defaultMode": 420},
+    "downwardAPI": {"defaultMode": 420}, "claim": {"volumeMode": "Filesystem"},
 }  # fmt: skip
+_WITHIN = {
+    **dict.fromkeys(("containers", "initContainers", "ephemeralContainers"), "container"), "ports": "port",
+    **dict.fromkeys(("livenessProbe", "readinessProbe", "startupProbe"), "probe"), "volumeClaimTemplates": "template",
+}  # fmt: skip
+#: Flags that are left out when they are off, so that off and not there are the same. Others, such as
+#: allowPrivilegeEscalation, tell the two apart.
+_OFF = frozenset({"hostNetwork", "hostPID", "hostIPC", "stdin", "stdinOnce", "tty", "readOnly", "paused"})
+#: Maps that may be empty or not there. An empty one elsewhere can say something: `emptyDir: {}`.
+_EMPTY = frozenset({"limits", "requests", "labels", "annotations", "nodeSelector", "resources", "metadata", "overhead"})
 
 
 class NotMerged(Exception):
@@ -96,19 +112,31 @@ def merge(was: Any, wants: Any, now: Any, name: str = "", *, applied: bool = Tru
         if key is not None:
             olds, news = _by(key, was, name), _by(key, wants, name)
             lives = _by(key, now, name)
-            made = []
+            made: dict[Any, Any] = {}
             for k, item in news.items():
                 live_item = lives.get(k)
                 if name in _RETAIN and applied and live_item is not None:
                     live_item = {f: v for f, v in live_item.items() if f in item}
-                made.append(merge(olds.get(k), item, live_item, applied=applied))
-            kept = [i for k, i in lives.items() if k not in news and not (applied and k in olds)]
-            # The API server keeps what the change does not name behind what it does, and order says nothing here.
-            return made + copy.deepcopy(kept)
+                made[k] = merge(olds.get(k), item, live_item, applied=applied)
+            kept = {k: i for k, i in lives.items() if k not in news and not (applied and k in olds)}
+            return copy.deepcopy(_woven(kept, made, list(lives)))
         if name in _JOINED:
             held = now if isinstance(now, list) else []
             return [*wants, *[v for v in held if v not in wants and not (applied and v in (was or []))]]
     return copy.deepcopy(wants)
+
+
+def _woven(kept: dict[Any, Any], made: dict[Any, Any], order: list[Any]) -> list[Any]:
+    """The two lists as one, each in its own order: what only the cluster has goes before the first item that stood
+    behind it (mergeSortedSlice in strategicpatch/patch.go). The order is part of a pod template."""
+    at = {k: i for i, k in enumerate(order)}
+    left, right, out = list(kept), list(made), []
+    while left and right:
+        if right[0] in at and at[left[0]] < at[right[0]]:
+            out.append(kept[left.pop(0)])
+        else:
+            out.append(made[right.pop(0)])
+    return [*out, *(kept[k] for k in left), *(made[k] for k in right)]
 
 
 def json_merge(now: Any, wants: Any) -> Any:
@@ -145,7 +173,7 @@ def applied(live: Obj, file: Obj) -> Obj:
 
 def patched(live: Obj, patch: Any, how: str) -> Obj:
     """The object after `kubectl patch`, by `strategic` or `merge`."""
-    if not isinstance(patch, dict):
+    if not isinstance(patch, dict) or not isinstance(patch.get("metadata") or {}, dict):
         raise NotMerged("the patch is not an object")
     _directives(patch)
     body = {k: v for k, v in patch.items() if k != "status"}
@@ -164,21 +192,42 @@ def _kept(live: Obj, out: Obj) -> Obj:
 # -- whether two values are the same to the API server ---------------------------------------------------------------
 
 
-def plain(value: Any, name: str = "") -> Any:
-    """A value without what is written differently and means the same."""
+def plain(value: Any, name: str = "", within: str = "") -> Any:
+    """A value without what is written differently and means the same to the API server. ``name`` is the field it is
+    in, and ``within`` what kind of thing it is. Where this is in doubt the two stay different."""
     if isinstance(value, dict):
         if name in {"limits", "requests"}:
-            return {k: _amount(v) for k, v in value.items()}
-        out = {k: plain(v, k) for k, v in value.items() if v is not None}
-        return {k: v for k, v in out.items() if not (k in _FILLED and v == _FILLED[k]) and v not in ({}, [])}
+            return {k: _amount(v) for k, v in value.items() if v is not None}
+        if name == "spec" and "containers" in value:
+            within = "pod"
+        fills = _FILLED.get(within) or _FILLED.get(name) or {}
+        out = {}
+        for k, v in value.items():
+            if v is None or (v is False and k in _OFF) or (v in ("", []) and k != "storageClassName"):
+                continue
+            made = plain(v, str(k), _WITHIN.get(str(k), "claim" if within == "template" and k == "spec" else ""))
+            if (k in fills and made == fills[k]) or (made == {} and k in _EMPTY):
+                continue
+            out[k] = made
+        if within == "template":  # a claim template is stored as an object of its own
+            out = {k: v for k, v in out.items() if k in {"metadata", "spec"}}
+        if within == "container" and out.get("imagePullPolicy") == _pull(out.get("image")):
+            del out["imagePullPolicy"]
+        if within == "pod" and out.get("serviceAccount") == out.get("serviceAccountName"):
+            out.pop("serviceAccount", None)
+        if name == "metadata":
+            out.pop("creationTimestamp", None)
+        return out
     if isinstance(value, list):
-        made = [plain(v) for v in value]
-        key = _key(name, value)
-        if key is None or not all(isinstance(m, dict) and key in m for m in made):
-            return made
-        # In which order named things stand matters to init containers and to env, where one may use another.
-        return made if name in {"initContainers", "env"} else sorted(made, key=lambda m: str(m[key]))
+        return [plain(v, "", within) for v in value]
     return value
+
+
+def _pull(image: Any) -> str:
+    """The pull policy a container gets when it names none."""
+    last = str(image).rpartition("/")[2]
+    tag = "" if "@" in last else last.partition(":")[2] or "latest"
+    return "Always" if tag == "latest" else "IfNotPresent"
 
 
 def _amount(v: Any) -> str:
@@ -188,11 +237,35 @@ def _amount(v: Any) -> str:
         return str(v)
 
 
-def differences(before: Any, after: Any, path: Path = ()) -> Iterator[tuple[Path, Any]]:
+def differences(before: Any, after: Any, path: Path = (), within: str = "") -> Iterator[tuple[Path, Any]]:
     """Where ``after`` says something else, with what it says; None where a field is gone. A list is one value."""
     if isinstance(before, dict) and isinstance(after, dict):
+        name = str(path[-1]) if path else ""
+        within = "pod" if name == "spec" and "containers" in {*before, *after} else within
         for k in sorted({*before, *after}, key=str):
-            if plain({k: before.get(k)}) != plain({k: after.get(k)}):
-                yield from differences(before.get(k), after.get(k), (*path, k))
+            if plain({k: before.get(k)}, name, within) != plain({k: after.get(k)}, name, within):
+                yield from differences(before.get(k), after.get(k), (*path, k), _WITHIN.get(str(k), ""))
     else:
         yield path, after
+
+
+def holds(now: Any, wants: Any, name: str = "") -> bool:
+    """Whether a value carries what was asked for, besides what the API server filled in."""
+    if isinstance(wants, dict):
+        if not isinstance(now, dict):
+            return bool(plain({name: wants}) == {})
+        if name in {"limits", "requests"}:
+            return all(k in now and _amount(now[k]) == _amount(v) for k, v in wants.items())
+        return all(holds(now.get(k), v, str(k)) for k, v in wants.items())
+    if isinstance(wants, list):
+        if not wants:
+            return not now
+        return isinstance(now, list) and len(now) == len(wants) and all(map(holds, now, wants))
+    return bool(now == wants) or (now is None and bool(plain({name: wants}) == {}))
+
+
+def odd_key(value: Any) -> bool:
+    """Whether a map has a key that is no text, which JSON and the API do not know."""
+    if isinstance(value, dict):
+        return any(not isinstance(k, str) or odd_key(v) for k, v in value.items())
+    return isinstance(value, list) and any(map(odd_key, value))

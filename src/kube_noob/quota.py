@@ -208,10 +208,12 @@ class _Quota:
 
 def edited(quota: Obj, hard: dict[str, Any], pods: list[Obj]) -> Obj:
     """The quota with other limits, once its controller has counted. ``pods`` are all those of the namespace: one that
-    is finished still counts as an object. Only what counts pods is kept, since that is what is asked of it."""
+    is finished still counts as an object. A new limit on something else than pods is left out: what counts for it is
+    not here."""
     status = _dict(quota.get("status"), "its status")
-    limits = {k: v for k, v in hard.items() if _of_pods(k)}
-    used = {k: v for k, v in _dict(status.get("used"), "its status").items() if k in limits}
+    counted = _dict(status.get("used"), "its status")
+    limits = {k: v for k, v in hard.items() if _of_pods(k) or k in counted}
+    used = {k: v for k, v in counted.items() if k in limits}
     if fresh := [k for k in limits if k not in used]:
         q = _Quota(_name(quota), _sizes(limits, "its limits"), {}, quota)
         total: Sizes = dict.fromkeys(fresh, Decimal(0))

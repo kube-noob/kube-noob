@@ -586,6 +586,9 @@ class _Model:
         self.relabelled: list[tuple[str, Obj]] = []  # the same, as they will be
         self.leaves: dict[Key, set[Key]] = {}  # running pods each Service has now and not afterwards
         self.joins: dict[Key, set[Key]] = {}  # and the other way round
+        self.gaps: set[Key] = set()  # Services that find none of the pods there are, until new ones are ready
+        self.replaced_by: dict[tuple[str, str, str], Obj] = {}  # quotas and autoscalers as they will be
+        self.masked: set[str] = set()  # objects of the files with a value that is masked before it is compared
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
 
     # reading
@@ -603,7 +606,22 @@ class _Model:
         key = (resource, namespace)
         if key not in self._found:
             self._found[key] = self._items(resource, namespace)
-        return self._found[key]
+        found = self._found[key]
+        then = {k[1:]: o for k, o in self.replaced_by.items() if k[0] == resource and namespace in {None, k[1]}}
+        if not then or found is None:
+            return found
+        return [*[o for o in found if (_ns(o), _name(o)) not in then], *then.values()]
+
+    def mask(self, o: Obj) -> Obj:
+        """An object of the user's as the backend would give it, which masks what looks like a credential."""
+        from kube_noob.debug.cluster import masked
+
+        if not isinstance(self.w, LiveWorld):
+            return o
+        out = masked(o)
+        if out != o:
+            self.masked.add(f"{o.get('kind')} {_ns(o) if _meta(o).get('namespace') else self.ns}/{_name(o)}")
+        return out
 
     def _items(self, resource: str, namespace: str | None) -> list[Obj] | None:
         found = self.w.items(resource, namespace)
@@ -699,6 +717,12 @@ class _Model:
         above = _controller(o)
         if above is not None:
             self.miss(f"{who} is owned by {above.get('kind')} {above.get('name')}, which sets its count back")
+        if want < have and kind == "Deployment":
+            sets = [r for r in self.items("replicasets", _ns(o)) or [] if _owned_by(r, "Deployment", o)]
+            if sum(1 for r in sets if _sub(r, "spec", "replicas")) > 1:
+                self.miss(
+                    f"a rollout of {who} is under way, so whether its ready pods are the ones that go is not known"
+                )
         if want != have:
             plural = next(p for p, k, _ in _KINDS.values() if k == kind)
             self.effects.append(("replicas", plural, o, want))
@@ -1361,19 +1385,20 @@ class _Model:
         made = {"metadata": {"name": pos[1], "namespace": self.ns}, "spec": {"hard": {}, "scopes": scopes}}
         self._edit_quota(made, hard, there=False)
 
-    def _edit_quota(self, o: Obj, hard: dict[str, Any], there: bool) -> None:
+    def _edit_quota(self, o: Obj, hard: dict[str, Any], there: bool) -> Obj | None:
+        """What an edit of a quota does. Returns the quota as it will be, or None when that is not known."""
         who, ns = f"ResourceQuota {_ns(o)}/{_name(o)}", _ns(o)
         found = self.items("resourcequotas", ns)
         if found is None:
-            return
+            return None
         running = self.pods(ns)
         try:
             before = quota.Quotas(found)
-            now = [quota.edited(o, hard, running) if _name(q) == _name(o) else q for q in found]
-            after = quota.Quotas(now if there else [*now, quota.edited(o, hard, running)])
+            then = quota.edited(o, hard, running)
+            after = quota.Quotas([then if _name(q) == _name(o) else q for q in found] + ([] if there else [then]))
         except quota.Unknown as exc:
             self.miss(f"what {who} lets in after this is not known: {exc}")
-            return
+            return None
         self.managed(o, who)
         self.out.notes += [f"{who} is over its own limit then, and nothing is stopped for it: {x}"
                            for x in after.over(_name(o))]  # fmt: skip
@@ -1399,6 +1424,7 @@ class _Model:
                 self.out.notes.append(f"{whose}: {says}, before this change as well: {got.why}")
             else:
                 self.out.later.append(f"{whose}: {says}: {got.why}")
+        return then
 
     def _makers(self, ns: str) -> Iterable[tuple[str, Obj, Any, list[Obj]]]:
         """What makes pods in a namespace, each with its template and its pods. One that runs none makes none again."""
@@ -1481,7 +1507,7 @@ class _Model:
         touched |= {_ns(p) for pods, _, _ in self.less for p in pods} | {
             _ns(p) for pods, _ in self.rolling for p in pods
         }
-        touched |= {k[0] for k in (*self.leaves, *self.joins)}
+        touched |= {k[0] for k in (*self.leaves, *self.joins, *self.gaps)}
         dark: dict[Key, bool] = {}
         for ns in sorted(touched):
             pods = [p for p in self.pods(ns) if _active(p)]
@@ -1518,8 +1544,8 @@ class _Model:
             for x in self.rolling
             if any((_ns(p), _name(p)) in states for p in x[0])
         ]
-        away = self.leaves.get((ns, _name(s)), set())
-        if not deleted and not leaving and not shrinking and not rolling and not away:
+        away, gap = self.leaves.get((ns, _name(s)), set()), (ns, _name(s)) in self.gaps
+        if not deleted and not leaving and not shrinking and not rolling and not away and not gap:
             return None
         if any(v is None for v in states.values()):
             self.miss(f"whether the pods behind {who} are ready is not recorded")
@@ -1536,7 +1562,7 @@ class _Model:
             1 for k, v in states.items() if v and k not in self.stopped and k not in self.stuck and k not in away
         )
         new = self.joins.get((ns, _name(s)), set())
-        after += sum(1 for p in pods if (_ns(p), _name(p)) in new and (any_state or _ready(p)))
+        after += len(new)
         for group, gone, unready_first in shrinking:
             mine = [(_ns(p), _name(p)) for p in group]
             ready = sum(1 for k in mine if states.get(k))
@@ -1544,6 +1570,9 @@ class _Model:
         if after <= 0:
             self.out.breaks.append(f"{who} loses its last ready endpoint ({before} now)")
             return True
+        if gap:
+            self.out.interrupts.append(f"{who} finds none of the pods that run now, until a new one is ready")
+            return False
         steady = sum(1 for k, v in states.items() if v and k not in self.stopped and k not in self.replaced)
         steady -= sum(min(ready, down) for ready, down in rolling)
         if steady <= 0 and (self.replaced or rolling):
@@ -1782,6 +1811,7 @@ def study(
     command: str, open_world: OpenWorld, files: Files | None = None
 ) -> tuple[dict[str, Any], _Model | None]:  # fmt: skip
     """``plan`` with the model behind the answer, or None when the command could not be modelled at all."""
+    from kube_noob.debug.cluster import keeping_applied
     from kube_noob.sanitize import visible
 
     out = Impact()
@@ -1801,9 +1831,10 @@ def study(
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
         model = _Model(world, cmd.args, namespace or "default")
         if cmd.args.verb == "apply":
-            model.documents = _documents(cmd, files)
+            model.documents = [model.mask(o) for o in _documents(cmd, files)]
         out = model.out
-        getattr(model, cmd.args.verb)()
+        with keeping_applied():
+            getattr(model, cmd.args.verb)()
         model.follow()
     except _NotRead as exc:
         out.missing.insert(0, f"this command is not planned: {exc}")

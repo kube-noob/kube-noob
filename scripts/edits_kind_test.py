@@ -43,8 +43,11 @@ CASES: list[tuple[str, str, int, int, bool, str]] = [
     ("edit-service-selector", "", 3, 0, False, "deny"),
     ("edit-pod-labels", "", 0, 3, False, "deny"),
     ("edit-port-name", "", 0, 3, False, "deny"),
-    ("edit-merge-patch", f"patch deploy web --type merge -p '{PATCH}'", 0, 3, True, "deny"),
+    ("edit-merge-patch", f"patch deploy web --type merge -p '{PATCH}'", 0, 3, False, "deny"),
     ("edit-strategic-patch", f"patch deploy web -p '{PATCH}'", 0, 3, True, "allow"),
+    ("edit-labels-and-selector", "", 0, 3, True, "deny"),
+    ("edit-order", "", 0, 3, True, "allow"),
+    ("edit-written-out", "", 3, 0, True, "allow"),
     ("edit-autoscaler-lower", "", 2, 0, True, "allow"),
     ("edit-autoscaler-fights", "scale deploy/web --replicas=6", 3, 1, True, "deny"),
 ]  # fmt: skip
@@ -52,12 +55,13 @@ CASES: list[tuple[str, str, int, int, bool, str]] = [
 
 def app(ns: str) -> list[Obj]:
     labels = {"app": "web", "tier": "a"}
+    # Each object has its own, so that a case which changes the one leaves the other as it is.
     meta = {"name": "web", "namespace": ns}
     boxes = [{"name": "c", "image": kind.IMAGE, "ports": [{"containerPort": 8080, "name": "http"}]},
              {"name": "log", "image": kind.IMAGE}]  # fmt: skip
     template = {"metadata": {"labels": labels}, "spec": {"terminationGracePeriodSeconds": 0, "containers": boxes}}
     spec = {"replicas": 3, "selector": {"matchLabels": {"app": "web"}}, "template": template}
-    front = {"selector": labels, "ports": [{"port": 80, "targetPort": "http"}]}
+    front = {"selector": dict(labels), "ports": [{"port": 80, "targetPort": "http"}]}
     return [
         {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta, "spec": spec},
         {"apiVersion": "v1", "kind": "Service", "metadata": meta, "spec": front},
@@ -83,6 +87,13 @@ def edited(name: str, ns: str) -> list[Obj]:
         service["spec"]["selector"] = {"app": "wbe"}
     elif name == "edit-pod-labels":
         template["metadata"]["labels"]["tier"] = "b"
+    elif name == "edit-labels-and-selector":
+        template["metadata"]["labels"]["tier"] = service["spec"]["selector"]["tier"] = "b"
+    elif name == "edit-order":
+        template["spec"]["containers"].reverse()
+    elif name == "edit-written-out":
+        template["spec"].update(hostNetwork=False, restartPolicy="Always", dnsPolicy="ClusterFirst", volumes=[])
+        template["spec"]["containers"][0].update(imagePullPolicy="IfNotPresent", stdin=False, env=[])
     elif name == "edit-port-name":
         template["spec"]["containers"][0]["ports"][0]["name"] = "web"
     elif name == "edit-autoscaler-lower":
@@ -145,6 +156,8 @@ def run_case(name: str, line: str, old: int, new: int, answers: bool, verdict: s
     if said["verdict"] != verdict or code != {"allow": 0, "deny": 1}.get(said["verdict"], 5):
         rest = {k: said[k] for k in ("breaks", "ends", "refuses", "fights", "interrupts", "notDetermined")}
         problems.append(f"plan says {said['verdict']} (exit {code}), expected {verdict}: {rest}")
+    if (name == "edit-labels-and-selector") != bool(said["interrupts"]):
+        problems.append(f"plan says of a gap: {said['interrupts']}")
     dark = any(r.startswith(f"Service {ns}/web loses its last") for r in said["breaks"])
     if dark == answers:
         problems.append(f"the Service answers: {answers}, and plan says it goes dark: {dark}")
@@ -156,7 +169,7 @@ def run_case(name: str, line: str, old: int, new: int, answers: bool, verdict: s
         code, proved = kind.noob("prove", said["promise"], "--wait", "180")
         if (code, proved["outcome"]) != (0, "held"):
             problems.append(f"prove says {proved['outcome']} (exit {code}), held {proved['held']}: {proved['why']}")
-    elif name not in {"edit-nothing", "edit-autoscaler-fights"}:
+    elif name not in {"edit-nothing", "edit-written-out", "edit-autoscaler-fights"}:
         problems.append("no promise was made")
     return problems
 

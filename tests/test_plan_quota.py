@@ -22,8 +22,9 @@ from tests.test_plan_impact import Cluster, _o, _says
 Obj = dict[str, Any]
 
 
-def _box(name: str = "c", **sizes: Obj) -> Obj:
-    return {"name": name, **({"resources": sizes} if sizes else {})}
+def _box(name: str = "c", **more: Any) -> Obj:
+    sizes = {k: more.pop(k) for k in ("requests", "limits") if k in more}
+    return {"name": name, **more, **({"resources": sizes} if sizes else {})}
 
 
 def _app(

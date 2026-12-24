@@ -86,9 +86,12 @@ def test_what_the_api_server_writes_differently_is_no_change() -> None:
     a = {"containers": [{"name": "c", "resources": {"limits": {"cpu": "0.5", "memory": "1Gi"}}}]}
     b = {"containers": [{"name": "c", "resources": {"limits": {"cpu": "500m", "memory": "1024Mi"}}, "env": []}],
          "restartPolicy": "Always", "terminationGracePeriodSeconds": 30}  # fmt: skip
-    assert change.plain(a) == change.plain(b)
+    assert change.plain({"spec": a}) == change.plain({"spec": b})
     b["terminationGracePeriodSeconds"] = 5
-    assert change.plain(a) != change.plain(b)
+    assert change.plain({"spec": a}) != change.plain({"spec": b})
+    volume = {"name": "v", "emptyDir": {}}
+    assert change.plain([volume]) != change.plain([{"name": "v"}]) == [{"name": "v"}]
+    assert change.plain([volume]) == change.plain([{"name": "v", "emptyDir": {"medium": ""}}])
 
 
 # -- a workload ----------------------------------------------------------------------------------------------------
@@ -187,7 +190,11 @@ def test_new_labels_on_the_pods_leave_the_service_behind() -> None:
     wider = _file(web[-1], selector={"app": "web"})
     assert _apply(web, file, wider)["breaks"], "no file named tier before, so apply leaves it in the selector"
     _known(web[-1], _file(web[-1]))
-    assert _apply(web, file, wider)["breaks"] == [], "the Service changes with them"
+    r = _apply(web, file, wider)
+    assert r["breaks"] == r["interrupts"] == [], "the Service changes with them, and finds the old pods as well"
+    other = _file(web[-1], selector={"app": "web", "tier": "b"})
+    r = _apply(web, file, other)
+    assert r["breaks"] == [] and _says(r["interrupts"], "finds none of the pods that run now"), "it changes at once"
 
 
 def test_a_named_port_that_no_container_has() -> None:
@@ -223,6 +230,37 @@ def test_what_else_a_service_can_lose() -> None:
     )
 
 
+def test_what_a_service_does_with_pods_that_are_not_ready() -> None:
+    web = _served(_app(ready=False), publishNotReadyAddresses=True)
+    assert _says(_apply(web, _file(web[-1], publishNotReadyAddresses=False))["breaks"], "loses its last")
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"ports": [{"port": 80, "targetPort": 9999}]},
+        {"ports": [{"port": 80, "targetPort": 8080, "nodePort": 30081}]},
+        {"externalTrafficPolicy": "Local"},
+        {"selector": {"app": "db"}},
+    ],
+)
+def test_a_service_that_sends_somewhere_else_is_no_allow(spec: Obj) -> None:
+    web = _served(_app(), ports=[{"port": 80, "targetPort": 8080, "protocol": "TCP", "nodePort": 30080}])
+    assert _apply([*_app(name="db"), *web], _file(web[-1], **spec))["verdict"] in {"not-determined", "deny"}
+    udp = _known(web[-1], _file(web[-1])) and _file(
+        web[-1], ports=[{"port": 80, "targetPort": 8080, "protocol": "UDP"}]
+    )
+    assert _says(_apply(web, udp)["breaks"], "no longer has port 80/TCP")
+
+
+def test_a_service_whose_file_does_not_name_its_address() -> None:
+    web = _served(_app(), clusterIP="10.0.0.1", clusterIPs=["10.0.0.1"])
+    _known(web[-1], _file(web[-1]))
+    file = _file(web[-1])
+    del file["spec"]["clusterIP"], file["spec"]["clusterIPs"]
+    assert _apply(web, file)["verdict"] == "allow"
+
+
 # -- an autoscaler -------------------------------------------------------------------------------------------------
 
 
@@ -244,12 +282,160 @@ def test_an_autoscaler_that_changes() -> None:
     assert _says(lower["reduces"], "from 4 to 2 pods") and _says(lower["notes"], "sets Deployment shop/web to 2")
     higher = _apply([*web, _hpa(), _quota({"pods": "4"}, {"pods": "5"})], _file(_hpa(low=7, high=9)))
     assert _says(higher["refuses"], "asks for 7 pods and runs 5")
-    assert _says(_apply([*web, _hpa()], _file(_hpa("second")))["fights"], "both set the size of Deployment shop/web")
+    assert _says(_apply([*web, _hpa()], _file(_hpa("second")))["fights"], "both size Deployment shop/web")
     assert _says(_apply(web, _file(_hpa(low=6)))["blocks"], "minimum of 6 is above its maximum of 5")
     assert _apply([*_app(0), _hpa()], _file(_hpa(high=3)))["verdict"] == "allow"
     rollout = _hpa()
     rollout["spec"]["scaleTargetRef"] = {"kind": "Rollout", "name": "x"}
     assert _says(_apply(web, _file(rollout))["notDetermined"], "scales a Rollout")
+
+
+# -- found by the review -------------------------------------------------------------------------------------------
+
+
+RECREATE: Obj = {"strategy": {"type": "Recreate"}}
+
+
+def test_a_change_that_sets_a_waiting_rollout_going() -> None:
+    web = _app(**RECREATE, paused=True)
+    web[0]["spec"]["template"] = copy.deepcopy(web[0]["spec"]["template"])
+    web[0]["spec"]["template"]["spec"]["containers"][0]["image"] = "new"
+    line = """kubectl patch deploy web -p '{"spec":{"paused":false}}'"""
+    assert _says(_plan(line, web)["notDetermined"], "has pods of an older template", "can set it going")
+    assert _plan(line, _app(**RECREATE, paused=True))["verdict"] == "allow", "nothing waits"
+    db = _app(1, "StatefulSet", "db", updateStrategy={"rollingUpdate": {"partition": 1}})
+    line = """kubectl patch sts db -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'"""
+    db[0]["status"] = {"currentRevision": "a", "updateRevision": "b"}
+    assert _plan(line, db)["verdict"] == "not-determined"
+    db[0]["status"]["updateRevision"] = "a"
+    assert _plan(line, db)["verdict"] == "allow"
+
+
+def test_the_order_of_containers_is_part_of_a_template() -> None:
+    web = _app(boxes=[_box("a"), _box("b")], **RECREATE)
+    _known(web[0], _file(web[0]))
+    file = _file(web[0])
+    file["spec"]["template"]["spec"]["containers"].reverse()
+    assert _says(_apply(web, file)["interrupts"], "Service shop/web")
+    first = _app(pod={"initContainers": [{"name": "i", "image": "x"}]}, **RECREATE)
+    _known(first[0], _file(first[0]))
+    file = _file(first[0])
+    file["spec"]["template"]["spec"]["initContainers"][0]["restartPolicy"] = "Always"
+    assert _apply(first, file)["verdict"] == "deny", "that makes a sidecar of it, and is no default"
+
+
+def test_what_the_api_server_leaves_out_is_no_rollout() -> None:
+    web = _app(**RECREATE)
+    file = _file(web[0])
+    file["spec"]["template"]["spec"]["hostNetwork"] = False
+    file["spec"]["template"]["metadata"]["creationTimestamp"] = None
+    _known(web[0], copy.deepcopy(file))
+    assert _apply(web, file)["verdict"] == "allow"
+    claim = {"metadata": {"name": "d"}, "spec": {"resources": {"requests": {"storage": "1Gi"}}}}
+    db = _app(1, "StatefulSet", "db", volumeClaimTemplates=[claim])
+    file = _file(db[0])
+    _known(db[0], copy.deepcopy(file))
+    stored = {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "status": {"phase": "Pending"},
+              "metadata": {"name": "d", "creationTimestamp": None},
+              "spec": {**claim["spec"], "volumeMode": "Filesystem"}}  # fmt: skip
+    db[0]["spec"]["volumeClaimTemplates"] = [stored]
+    assert _apply(db, file)["verdict"] == "allow"
+
+
+def test_a_daemon_set_leaves_the_nodes_it_no_longer_wants() -> None:
+    nodes = [_o("Node", "n1", None, meta={"labels": {"disk": "ssd"}}, spec={})]
+    agent = _app(2, "DaemonSet", "agent")
+    file = _file(agent[0])
+    file["spec"]["template"]["spec"]["nodeSelector"] = {"disk": "hdd"}
+    r = _apply([*agent, *nodes], file)
+    assert r["verdict"] == "deny" and len(r["stops"]) == 2 and _says(r["breaks"], "Service shop/agent")
+    file["spec"]["template"]["spec"]["nodeSelector"] = {"disk": "ssd"}
+    assert _apply([*agent, *nodes], file)["verdict"] == "not-determined"
+
+
+def test_objects_of_one_command_are_judged_with_each_other() -> None:
+    web = _app(boxes=[_box(image="a")])
+    file = _file(web[0])
+    file["spec"]["template"]["spec"]["containers"][0]["image"] = "b"
+    cut = _file(_quota({"pods": "3"}, {"pods": "3"}))
+    wide = _quota({"pods": "3"}, {"pods": "10"})
+    for order in ([cut, file], [file, cut]):
+        assert _says(_apply([*web, wide], *order)["refuses"], "stops with 3 old and 0 new pods")
+    grown = _file(_quota({"pods": "3"}, {"pods": "9"}))
+    assert _apply([*web, FULL], file, grown)["verdict"] == "allow"
+    four = _app(4)
+    r = _apply([*four, _hpa(high=9)], _file(four[0], replicas=8), _file(_hpa(high=3)))
+    assert _says(r["fights"], "between 2 and 3, so 8 does not last") and r["reduces"] == []
+    assert _says(_apply(four, _file(four[0], replicas=1), _file(_hpa(low=3)))["fights"], "so 1 does not last")
+    assert _apply([*web, FULL], _file(_app(2, name="new")[0]))["verdict"] == "deny"
+    job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "j"},
+           "spec": {"template": {"spec": {"containers": [_box()]}}}}  # fmt: skip
+    assert _says(_apply([*web, FULL], job)["refuses"], "Job shop/j asks for 1 pods and runs 0")
+    assert _apply([*web, FULL], _file(_app(2, "DaemonSet", "ds")[0]))["verdict"] == "not-determined"
+
+
+def test_a_scale_down_in_the_middle_of_a_rollout() -> None:
+    web = _app(2)
+    second = copy.deepcopy(web[1])
+    second["metadata"].update(name="web-2", uid="web-2")
+    r = _plan("kubectl scale deploy/web --replicas=1", [*web, second])
+    assert r["verdict"] == "not-determined" and _says(
+        r["notDetermined"], "a rollout of Deployment shop/web is under way"
+    )
+
+
+def test_more_that_the_api_server_refuses() -> None:
+    web = _app()
+    size: Obj = {"requests": {"storage": "2Gi"}}
+    claim = _o("PersistentVolumeClaim", "d", spec={"storageClassName": "a", "resources": size})
+    small, large = ({"resources": {"requests": {"storage": n}}} for n in ("1Gi", "3Gi"))
+    assert _says(_apply([claim], _file(claim, storageClassName="b"))["blocks"], "storageClassName of a claim")
+    assert _says(_apply([claim], _file(claim, **small))["blocks"], "cannot be made smaller")
+    assert _apply([claim], _file(claim, **large))["verdict"] == "allow"
+    away = _file(web[0])
+    away["metadata"]["namespace"] = "nope"
+    assert _says(_apply(web, away)["blocks"], "no namespace nope")
+    space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "nope"}}
+    assert _apply(web, space, away)["blocks"] == []
+    none = """kubectl patch deploy web -p '{"spec":{"template":{"spec":{"containers":null}}}}'"""
+    assert _says(_plan(none, web)["blocks"], "would have no container")
+    assert _apply(web, {**_file(web[0], replicas=0), "apiVersion": "apps/v1beta1"})["verdict"] == "not-determined"
+    assert _plan("kubectl apply -f x --overwrite=false", web, _file(web[0]))["verdict"] == "not-determined"
+    frozen = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}, "immutable": True}
+    assert _apply(web, frozen)["verdict"] == "not-determined"
+
+
+def test_a_job_that_is_there() -> None:
+    job = _o("Job", "j", api="batch/v1", spec={"parallelism": 1, "template": {"spec": {"containers": [_box()]}}})
+    assert _apply([job], _file(job, parallelism=2))["verdict"] == "not-determined"
+    assert _says(_apply([job], _file(job, completions=2))["blocks"], "completions of a Job cannot be changed")
+
+
+@pytest.mark.parametrize("body", ['{"metadata":5}', '{"metadata":"x"}', '{"metadata":[1]}', '{"spec":{"5":1}}', "[]"])
+def test_a_patch_that_is_no_object_ends_in_no_error(body: str) -> None:
+    assert _plan(f"kubectl patch deploy web -p '{body}'", _app())["verdict"] in {"not-determined", "allow"}
+
+
+def test_no_value_of_a_patch_or_a_file_is_shown() -> None:
+    web = _app()
+    env = {"spec": {"template": {"spec": {"containers": [{"name": "c", "env": [{"name": "X", "value": "hunter2"}]}]}}}}
+    for line in (
+        f"kubectl patch deploy web -p '{json.dumps(env)}'",
+        """kubectl patch cm c --type merge -p '{"data":{"a":"hunter2"}}'""",
+        "kubectl set image deploy/web 'https://user:hunter2@host/x=1'",
+    ):
+        assert "hunter2" not in json.dumps(_plan(line, web)), line
+    odd = _file(_quota({"pods": "3"}, {"pods": "3"}), hard={5: 6})
+    assert _apply(web, odd)["verdict"] == "not-determined"
+
+
+def test_a_masked_value_is_not_taken_for_an_unchanged_one() -> None:
+    boxes = [_box(env=[{"name": "DB_PASSWORD", "value": "***"}])]  # as the backend gives it
+    web = _app(boxes=boxes)
+    file = _file(web[0])
+    file["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = "hunter2"
+    r = _apply(web, file)
+    assert r["replaces"] == [] and _says(r["notDetermined"], "masked as a credential") and "hunter2" not in str(r)
 
 
 # -- what is not judged --------------------------------------------------------------------------------------------
@@ -321,3 +507,17 @@ def test_the_files_are_read_from_the_working_directory_only(
     assert "is left with no pod" in capsys.readouterr().out
     assert main([*line, "kubectl -n shop apply -f ../outside.yaml"]) == 5
     assert main([*line, "kubectl -n shop apply -f missing.yaml"]) == 5
+
+
+def test_only_a_planned_apply_sees_what_was_applied_last_and_masked() -> None:
+    from kube_noob.debug.cluster import _redact_obj, keeping_applied
+
+    last = {"kind": "Deployment", "spec": {"env": [{"name": "TOKEN", "value": "hunter2"}, {"name": "A", "value": "1"}]}}
+    live = {"kind": "Deployment", "metadata": {"annotations": {change.LAST: json.dumps(last)}}}
+    assert _redact_obj(live)["metadata"]["annotations"][change.LAST] == "<redacted>"
+    with keeping_applied():
+        kept = _redact_obj(live)["metadata"]["annotations"][change.LAST]
+        broken = _redact_obj({"metadata": {"annotations": {change.LAST: "{hunter2"}}})
+    assert "hunter2" not in kept and [e["name"] for e in json.loads(kept)["spec"]["env"]] == ["TOKEN", "A"]
+    assert "hunter2" not in str(broken)
+    assert _redact_obj(live)["metadata"]["annotations"][change.LAST] == "<redacted>"
