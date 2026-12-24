@@ -414,3 +414,17 @@ def test_who_made_an_object_is_known_only_when_nothing_else_is_possible() -> Non
     scaled = {**_by("kubectl", "2026-12-20T10:00:00Z", "f:spec", "f:replicas"), "subresource": "scale"}
     live["metadata"]["managedFields"] = [_by("kubectl", "2026-12-01T10:00:00Z", "f:spec", "f:selector"), scaled]
     assert "spec.replicas is overwritten, 6 by 3" in str(_plan(live, file)["undoes"])
+
+
+def test_a_null_the_server_fills_in_is_nobodys_change() -> None:
+    assert _other("Deployment", "apps/v1", {**_pod(), "replicas": None}, _pod())["verdict"] == "allow"
+    raised = {**_pod(), "replicas": 4}
+    assert _other("Deployment", "apps/v1", {**_pod(), "replicas": None}, raised)["undoes"]
+    update = {"type": "RollingUpdate", "rollingUpdate": {"partition": 0, "maxUnavailable": 1}}
+    r = _other("StatefulSet", "apps/v1", {**_pod(), "updateStrategy": None}, {**_pod(), "updateStrategy": update})
+    assert r["undoes"] == []
+    # What the server puts there is not known here, so the managers decide.
+    file = {"ports": [{"port": 80}], "sessionAffinityConfig": None}
+    now = {"ports": [{"port": 80}], "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": 9}}}
+    r = _other("Service", "v1", file, now)
+    assert r["undoes"] == [] and "the file leaves spec.sessionAffinityConfig to the server" in str(r["notDetermined"])

@@ -144,7 +144,7 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
     ]
     if out:
         m.out.notes.append(f"{who}: the file no longer names {_paths(out)}, which apply takes out")
-    setters, strange = change.Setters(live), []
+    setters, strange, left = change.Setters(live), [], []
     for x in back:
         if sized and x.path == ("spec", "replicas"):
             continue
@@ -155,6 +155,8 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
             strange.append(x.path)
         elif x.meant:
             m.out.notes.append(f"{who}: {at} is not what the last apply set{by}, and the file changes it as well")
+        elif x.wants is None and not (setters.of(x.path) or change.known_default(x.path)):
+            left.append(x.path)
         elif x.now is None:
             m.out.undoes.append(f"{who}: {at} was taken out after the last apply, and comes back")
         elif setters.came_with_apply(x.path):
@@ -162,6 +164,9 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
                                "it while it is applied, such as a webhook")  # fmt: skip
         else:
             m.out.undoes.append(f"{who}: {at} goes back{f' from {now} to {wants}' if now and wants else ''}{by}")
+    if left and not setters.managers:
+        m.miss(f"{who}: the file leaves {_paths(left)} to the server, and whether the value there is the server's or "
+               "somebody's is not known")  # fmt: skip
     if strange:
         m.out.notes.append(f"{who}: the API has no field {_paths(strange)}, and does not keep it")
 
