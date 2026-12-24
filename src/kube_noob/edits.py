@@ -155,11 +155,11 @@ def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
             strange.append(x.path)
         elif x.meant:
             m.out.notes.append(f"{who}: {at} is not what the last apply set{by}, and the file changes it as well")
-        elif x.wants is None and not (setters.of(x.path) or change.known_default(x.path)):
+        elif x.wants is None and not (setters.of(x.path) if setters.managers else change.known_default(x.path)):
             left.append(x.path)
         elif x.now is None:
             m.out.undoes.append(f"{who}: {at} was taken out after the last apply, and comes back")
-        elif setters.came_with_apply(x.path):
+        elif x.wants is not None and setters.came_with_apply(x.path):
             m.out.notes.append(f"{who}: {at} is not what the file says, and nobody has set it since: something changes "
                                "it while it is applied, such as a webhook")  # fmt: skip
         else:

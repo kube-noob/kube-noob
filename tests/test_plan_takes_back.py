@@ -428,3 +428,20 @@ def test_a_null_the_server_fills_in_is_nobodys_change() -> None:
     now = {"ports": [{"port": 80}], "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": 9}}}
     r = _other("Service", "v1", file, now)
     assert r["undoes"] == [] and "the file leaves spec.sessionAffinityConfig to the server" in str(r["notDetermined"])
+
+
+@pytest.mark.parametrize(("kind", "field"), [("Deployment", "strategy"), ("StatefulSet", "updateStrategy")])
+def test_a_null_type_means_what_it_means_where_it_stands(kind: str, field: str) -> None:
+    now = {**_pod(), field: {"type": "RollingUpdate"}}
+    assert _other(kind, "apps/v1", {**_pod(), field: {"type": None}}, now)["undoes"] == []
+    now[field]["type"] = "OnDelete"
+    assert _other(kind, "apps/v1", {**_pod(), field: {"type": None}}, now)["undoes"]
+
+
+def test_a_null_that_only_the_apply_holds_is_not_a_webhook() -> None:
+    file = _file()
+    file["spec"]["strategy"] = {"type": None}
+    live = _live(file, [_by(change.APPLIES, "2026-12-01T10:00:00Z", "f:spec", "f:strategy", "f:type")])
+    live["spec"]["strategy"] = {"type": "RollingUpdate"}
+    r = _plan(live, file)
+    assert r["verdict"] == "allow" and "webhook" not in str(r["notes"])

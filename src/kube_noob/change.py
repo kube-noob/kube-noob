@@ -57,13 +57,14 @@ _FILLED: dict[str, Obj] = {
     "claim": {"volumeMode": "Filesystem"},
     "resourceFieldRef": {"divisor": "0"}, "podCondition": {"status": "True"},
 }  # fmt: skip
-#: What the server puts in the place of a null, for the fields that charts leave to it. A row for another value rests on
-#: this or on the managers.
-_NULLS: Obj = {
-    "replicas": 1, "minReplicas": 1, "parallelism": 1, "completions": 1, "backoffLimit": 6, "suspend": False,
-    "completionMode": "NonIndexed", "concurrencyPolicy": "Allow", "successfulJobsHistoryLimit": 3,
-    "failedJobsHistoryLimit": 1, "volumeMode": "Filesystem", "type": "ClusterIP", "ipFamilyPolicy": "SingleStack",
-}  # fmt: skip
+#: What the server puts in the place of a null, by where the field stands: `type` means another thing in every place. A
+#: row for another value rests on this or on the managers.
+_NULLS: dict[Path, Any] = {("spec", *k.split(".")): v for k, v in {
+    "replicas": 1, "minReplicas": 1, "parallelism": 1, "suspend": False, "completionMode": "NonIndexed",
+    "concurrencyPolicy": "Allow", "successfulJobsHistoryLimit": 3, "failedJobsHistoryLimit": 1,
+    "volumeMode": "Filesystem", "type": "ClusterIP", "strategy.type": "RollingUpdate",
+    "updateStrategy.type": "RollingUpdate",
+}.items()}  # fmt: skip
 _ROLLS = {"partition": 0, "maxSurge": 0, "maxUnavailable": 1}
 _WITHIN = {
     **dict.fromkeys(("containers", "initContainers", "ephemeralContainers"), "container"), "ports": "port",
@@ -273,13 +274,13 @@ def _in_version_of(file: Obj, live: Obj) -> Obj:
     return {**live, "apiVersion": "autoscaling/v1", "spec": out}
 
 
-def _is_filled(k: str, live: Any, name: str) -> bool:
+def _is_filled(at: Path, live: Any) -> bool:
     """Whether this is what the server makes of a null."""
-    if name in _SIZES:
+    if len(at) > 1 and at[-2] in _SIZES:
         return _amount(live) == "0"
-    if k == "updateStrategy" and isinstance(live, dict) and live.get("type") == "RollingUpdate":
+    if at == ("spec", "updateStrategy") and isinstance(live, dict) and live.get("type") == "RollingUpdate":
         return all(_ROLLS.get(f) == v for f, v in (live.get("rollingUpdate") or {}).items())
-    return k in _NULLS and bool(_NULLS[k] == live)
+    return at in _NULLS and bool(_NULLS[at] == live)
 
 
 class _Walk:
@@ -303,7 +304,7 @@ class _Walk:
         self.out += [(*path, k) for k in was if k not in wants and not same(k, now.get(k), None)]
         for k, v in wants.items():
             old, live, at = was.get(k), now.get(k), (*path, k)
-            if same(k, live, v) or (v is None and _is_filled(k, live, name)):
+            if same(k, live, v) or (v is None and _is_filled(at, live)):
                 continue
             if v is None:  # apply takes out what is there, and the server puts its own value in its place
                 self.back += [Undone(at, live, None, False)] if old is None else []
@@ -447,8 +448,10 @@ class Setters:
 
 def known_default(path: Path) -> bool:
     """Whether it is known what the server puts in the place of a null here."""
-    return path[-1] in {*_NULLS, "strategy", "updateStrategy", "imagePullPolicy"} or (
-        len(path) > 1 and path[-2] in _SIZES
+    return (
+        path in {*_NULLS, ("spec", "strategy"), ("spec", "updateStrategy")}
+        or path[-1] == "imagePullPolicy"
+        or (len(path) > 1 and path[-2] in _SIZES)
     )
 
 
