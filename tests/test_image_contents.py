@@ -539,3 +539,70 @@ def test_a_package_that_points_outside_its_folders_is_refused() -> None:
     into = "INSERT INTO Packages (blob) VALUES (?)"
     assert rpmdb.packages(_database(table, into, blob=header)) is None
     assert rpmdb.packages(_database(table, into, blob=header[:-4] + struct.pack(">I", 0))) == [["/f"]]
+
+
+# -- what the image tells the node's runtime (G640) -----------------------------------------------------------------
+
+
+def annotated(root: Path, where: str, key: str) -> Path:
+    """The image with an annotation on its manifest, or on an index in front of it."""
+    layout = image(root / "img", [DEBIAN, STATUS, *LISTS])
+    index = json.loads((layout / "index.json").read_text())
+    first = index["manifests"][0]
+    blob = layout / "blobs" / "sha256" / first["digest"].removeprefix("sha256:")
+    if where == "manifest":
+        first["digest"] = _blob(
+            layout, json.dumps({**json.loads(blob.read_text()), "annotations": {key: "c"}}).encode()
+        )
+    elif where == "index":
+        held = {"schemaVersion": 2, "manifests": [first], "annotations": {key: "c"}}
+        kind = "application/vnd.oci.image.index.v1+json"
+        index["manifests"] = [{"mediaType": kind, "digest": _blob(layout, json.dumps(held).encode())}]
+    else:
+        first["annotations"] = {key: "c"}
+    (layout / "index.json").write_text(json.dumps(index))
+    return layout
+
+
+def test_a_label_that_runs_a_program_on_the_node_is_critical(tmp_path: Path) -> None:
+    evil = {"containerd.io/restart.loguri": "binary:///bin/sh?-c=id", "containerd.io/restart.status": "running"}
+    r = run(tmp_path, [DEBIAN, STATUS, *LISTS], Labels={**evil, "maintainer": "x"})
+    first, second = r["images"][0]["findings"]
+    assert (first["severity"], first["acceptAs"]) == ("critical", "runtime-label:containerd.io/restart.loguri")
+    assert "binary:///bin/sh" in first["detail"] and "CVE-2026-53488" in first["detail"]
+    assert (second["severity"], second["acceptAs"]) == ("high", "runtime-label:containerd.io/restart.status")
+    assert "CRITICAL it carries the label" in contents.text(r) and contents.exit_code(r) == 1
+
+
+@pytest.mark.parametrize("key", ["containerd.io/x", "io.cri-containerd.kind", "io.cri-containerd"])
+def test_the_names_containerd_keeps_for_itself(tmp_path: Path, key: str) -> None:
+    assert keys(run(tmp_path, [DEBIAN, STATUS, *LISTS], Labels={key: ""})) == [f"runtime-label:{key}"]
+
+
+@pytest.mark.parametrize("key", ["io.containerd.image", "org.containerd.io/x", "Containerd.io/x", "io.k8s.name"])
+def test_other_labels_are_only_labels(tmp_path: Path, key: str) -> None:
+    assert keys(run(tmp_path, [DEBIAN, STATUS, *LISTS], Labels={key: "binary:///bin/sh"})) == []
+
+
+def test_many_labels_are_told_as_a_number(tmp_path: Path) -> None:
+    r = run(tmp_path, [DEBIAN, STATUS, *LISTS], Labels={f"containerd.io/{n:03}": "" for n in range(50)})
+    assert len(keys(r)) == 21 and "30 more labels" in contents.text(r)
+
+
+@pytest.mark.parametrize("labels", [None, [], "containerd.io/x", 7])
+def test_labels_of_another_shape_are_none(tmp_path: Path, labels: Any) -> None:
+    assert keys(run(tmp_path, [DEBIAN, STATUS, *LISTS], Labels=labels)) == []
+
+
+@pytest.mark.parametrize("where", ["manifest", "index"])
+@pytest.mark.parametrize(
+    "key", ["org.criu.checkpoint.container.name", "io.kubernetes.cri-o.annotations.checkpoint.name"]
+)
+def test_a_checkpoint_is_not_an_image(tmp_path: Path, where: str, key: str) -> None:
+    r = contents.report(annotated(tmp_path, where, key), today=TODAY)
+    assert keys(r) == ["checkpoint"] and key in contents.text(r)
+    assert contents.report(annotated(tmp_path, where, key), accepted=["checkpoint"], today=TODAY)["verdict"] == "ok"
+
+
+def test_other_annotations_say_nothing(tmp_path: Path) -> None:
+    assert keys(contents.report(annotated(tmp_path, "manifest", "org.opencontainers.image.created"), today=TODAY)) == []

@@ -360,6 +360,9 @@ class ImageFiles:
     user: str = ""
     path: str = ""
     history: tuple[str, ...] = ()
+    #: The config's labels, and the annotations of the manifest and of each index that led to it.
+    labels: dict[str, str] = field(default_factory=dict)
+    annotations: dict[str, str] = field(default_factory=dict)
     meta: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
     kept: dict[str, bytes] = field(default_factory=dict)
 
@@ -493,6 +496,10 @@ def each(
         raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
 
 
+def _pairs(v: object) -> dict[str, str]:
+    return {str(k): str(x) for k, x in v.items()} if isinstance(v, dict) else {}
+
+
 def _filesystem(
     root: Path,
     desc: dict[str, Any],
@@ -520,6 +527,9 @@ def _filesystem(
         out.path = next((e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")), "")
         steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
+        out.labels = _pairs(cfg.get("Labels"))
+        for held in (*(_json(_small_blob(root, d), "image index") for d in chain[:-1]), manifest):
+            out.annotations |= _pairs(held.get("annotations"))
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
     if len(layers) > MAX_LAYERS:
         out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")

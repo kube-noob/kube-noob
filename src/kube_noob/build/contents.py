@@ -9,7 +9,9 @@ layout on disk and says:
   places Syft documents), of the kind this system keeps, and naming the packages whose files are there;
 - whether that operating system still gets security updates (`os_support`, or the image's own ``SUPPORT_END``);
 - which programs run with more rights than whoever starts them (setuid and setgid) and belong to no package;
-- which programs, and directories on PATH, anybody in the container may rewrite.
+- which programs, and directories on PATH, anybody in the container may rewrite;
+- whether it carries something the node's runtime acts on: a label in the names containerd keeps for itself, or the
+  annotation of a checkpoint (G640).
 
 It is not a vulnerability scanner and names no CVE. Nothing is extracted, and nothing in the image is run.
 """
@@ -54,6 +56,17 @@ _TOOLS = {
 }
 _PIPED = re.compile(r"\b(?:curl|wget)\b[^|;&\n]{0,500}\|\s{0,20}(?:sudo\s{1,20})?(?:[\w/]{0,40}/)?(?:ba|da|a|z)?sh\b")
 
+#: containerd copied an image's labels onto the container until the fix for CVE-2026-53488, and reads the ones in these
+#: names as its own (pkg/labels/validate.go, IsReserved, containerd 2.3.2).
+_RESERVED = ("containerd.io/", "io.cri-containerd")
+#: The restart monitor's label for where logs go: `binary://` runs a program of the node, `file://` writes to its disk.
+_LOG_URI = "containerd.io/restart.loguri"
+#: What containerd and CRI-O take a checkpoint by, instead of an image.
+_CHECKPOINT = ("org.criu.checkpoint.container.name", "io.kubernetes.cri-o.annotations.checkpoint.name")
+_LABEL_DOC = "https://github.com/containerd/containerd/security/advisories/GHSA-xhf5-7wjv-pqxp"
+_CHECKPOINT_DOC = "https://github.com/containerd/containerd/security/advisories/GHSA-p7v4-vr35-mj6f"
+
+_ORDER = ("critical", "high", "medium")
 #: Paths told one by one; more than this are told as a number.
 _MANY = 20
 
@@ -423,6 +436,37 @@ def _judge_files(fs: oci.ImageFiles, held: _Records | None, out: _Report) -> Non
             out.notes.append(f"/{p}, which it starts, belongs to the user it runs as, who may rewrite it")
 
 
+def _judge_runtime(fs: oci.ImageFiles, out: _Report) -> None:
+    """What in the image is meant for the runtime of the node and not for the program in it."""
+    reserved = sorted((k for k in fs.labels if k.startswith(_RESERVED)), key=lambda k: (k != _LOG_URI, k))
+    for k in reserved[:_MANY]:
+        runs = k == _LOG_URI
+        value = f"Its value is {fs.labels[k][:200]!r}: a program containerd runs on the node, or a file there. "
+        out.find(
+            f"runtime-label:{k}",
+            "critical" if runs else "high",
+            f"it carries the label {k}, which containerd takes for its own",
+            f"{value if runs else ''}containerd before 1.7.33, 2.0.10, 2.1.9, 2.2.5 and 2.3.2 copies it to the "
+            "container and acts on it (CVE-2026-53488), and later ones leave it out. No image needs it. Source: "
+            f"{_LABEL_DOC}",
+            "Do not run the image before you know who put the label there. `kube-noob posture nodes` names the nodes "
+            "whose containerd would act on it.",
+        )
+    if len(reserved) > _MANY:
+        rest = f"it carries {len(reserved) - _MANY} more labels of that kind"
+        out.find("runtime-label:more", "high", rest, "Only the first are told one by one.", "See the ones above.")
+    if named := next((k for k in _CHECKPOINT if k in fs.annotations), ""):
+        out.find(
+            "checkpoint",
+            "high",
+            "it is a checkpoint, a saved running container, and not an image",
+            f"It has the annotation {named}. A runtime that restores it brings back the user, capabilities and seccomp "
+            "filter of the saved process, whatever the pod says (CVE-2026-95837 in containerd, CVE-2026-92574 in "
+            f"CRI-O). Source: {_CHECKPOINT_DOC}",
+            "Run it only if you made it. `kube-noob posture nodes` names the nodes without the fixes.",
+        )
+
+
 def _tools(fs: oci.ImageFiles) -> list[str]:
     folders = _folders(fs)
     out = []
@@ -471,7 +515,9 @@ def report(
                 **facts,
                 "findings": [
                     {**{("acceptAs" if k == "key" else k): v for k, v in f.items()}, "accepted": f["key"] in take}
-                    for f in sorted(out.findings, key=lambda f: (f["key"] in take, f["severity"] != "high", f["key"]))
+                    for f in sorted(
+                        out.findings, key=lambda f: (f["key"] in take, _ORDER.index(f["severity"]), f["key"])
+                    )
                 ],
                 "notDetermined": [
                     {"what": u["what"], "acceptAs": u["key"], "accepted": u["key"] in take} for u in out.unsettled
@@ -507,6 +553,7 @@ def _examine(fs: oci.ImageFiles, out: _Report, today: date) -> dict[str, Any]:
         held = _judge_records(fs, system, out)
     _judge_support(system, held, out, today)
     _judge_files(fs, held, out)
+    _judge_runtime(fs, out)
     if tools := _tools(fs):
         out.notes.append(f"ready for whoever gets in: {'; '.join(tools)}")
     steps = [str(n) for n, h in enumerate(fs.history, 1) if _PIPED.search(h)]
