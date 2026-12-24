@@ -1035,6 +1035,8 @@ jobs:
         run: python scripts/edits_kind_test.py --out plan-edits.json
       - name: Network policies are changed, and which connections stop is what was predicted (G628)
         run: python scripts/paths_kind_test.py --out plan-paths.json
+      - name: A StatefulSet with a broken pod is changed, and what it does not do is what was predicted (G630)
+        run: python scripts/ordered_kind_test.py --out plan-ordered.json
       - name: A webhook is broken on purpose, and what the API server refuses is what was predicted (G613)
         run: python scripts/webhook_kind_test.py --out webhook-outage.json
       - name: A node's kubelet is opened on purpose, and what it then answers is what was said of it (G618)
@@ -1049,6 +1051,7 @@ jobs:
             plan-quotas.json
             plan-edits.json
             plan-paths.json
+            plan-ordered.json
             webhook-outage.json
           if-no-files-found: ignore
 

@@ -320,7 +320,7 @@ def test_a_partition_and_its_share_go_by_all_the_pods_of_the_set() -> None:
     assert _plan(restart, [*third, _quota({"pods": "3"}, {"pods": "1"})])["stops"] == ["shop/db-2"], "rounded down"
     half = _app(4, "StatefulSet", "db", **how(maxUnavailable="50%"))
     r = _plan(restart, [*half, _quota({"pods": "4"}, {"pods": "2"})])
-    assert _says(r["notDetermined"], "Kubernetes before 1.35")
+    assert _says(r["notDetermined"], "only some versions follow")
 
 
 def test_fields_no_api_server_writes_do_not_end_in_an_error() -> None:

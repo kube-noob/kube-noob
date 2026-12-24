@@ -190,15 +190,22 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "": {"metadata.name": str, "metadata.namespace": str, "metadata.labels": dict, "metadata.annotations": dict,
          "metadata.ownerReferences": list, "metadata.ownerReferences[]": dict,
          "metadata.ownerReferences[].kind": str, "metadata.ownerReferences[].name": str},
-    "Pod": {"spec.containers": list, "spec.containers[]": dict, "spec.containers[].ports": list,
+    "Pod": {"spec": dict, "status": dict,
+            "spec.containers": list, "spec.containers[]": dict, "spec.containers[].ports": list,
             "spec.containers[].ports[]": dict, "spec.containers[].env": list, "spec.containers[].env[]": dict,
             "spec.initContainers": list, "spec.initContainers[]": dict, "spec.initContainers[].ports": list,
             "spec.initContainers[].ports[]": dict, "spec.hostNetwork": bool, "status.podIP": str,
+            "status.containerStatuses": list, "status.containerStatuses[]": dict,
+            "status.containerStatuses[].state": dict, "status.containerStatuses[].state.waiting": dict,
+            "status.containerStatuses[].restartCount": int, "status.initContainerStatuses": list,
+            "status.initContainerStatuses[]": dict, "status.initContainerStatuses[].state": dict,
+            "status.initContainerStatuses[].state.waiting": dict, "status.initContainerStatuses[].restartCount": int,
             "status.phase": str, "status.conditions": list, "status.conditions[]": dict, "spec.nodeName": str,
             "spec.volumes": list, "spec.volumes[]": dict, "spec.volumes[].persistentVolumeClaim": dict},
     "Deployment": {"spec": dict, "spec.replicas": int, "spec.strategy": dict, "spec.strategy.type": str,
                    "spec.strategy.rollingUpdate": dict, "spec.paused": bool},
-    "StatefulSet": {"spec": dict, "spec.replicas": int, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
+    "StatefulSet": {"spec": dict, "spec.ordinals": dict, "spec.ordinals.start": int,
+                    "spec.replicas": int, "spec.updateStrategy": dict, "spec.updateStrategy.type": str,
                     "spec.updateStrategy.rollingUpdate": dict, "spec.updateStrategy.rollingUpdate.partition": int,
                     "spec.volumeClaimTemplates": list, "spec.volumeClaimTemplates[]": dict,
                     "spec.persistentVolumeClaimRetentionPolicy": dict},
@@ -217,7 +224,7 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
     "PersistentVolume": {"spec": dict, "spec.persistentVolumeReclaimPolicy": str, "spec.capacity": dict},
     "Node": {"spec": dict, "spec.unschedulable": bool, "spec.taints": list, "spec.taints[]": dict, "status": dict,
-             "status.allocatable": dict},
+             "status.allocatable": dict, "status.conditions": list, "status.conditions[]": dict},
     "HorizontalPodAutoscaler": {"spec": dict, "spec.scaleTargetRef": dict},
     "PodDisruptionBudget": {"spec": dict, "spec.selector": dict, "spec.selector.matchLabels": dict,
                             "spec.selector.matchExpressions": list, "spec.selector.matchExpressions[]": dict,
@@ -603,6 +610,8 @@ class _Model:
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
         # Connections a NetworkPolicy closes or opens (kube_noob.paths, G628): from, to, and the sign of use if any.
         self.closed: list[Obj] = []
+        self.wanted: dict[Key, int] = {}  # StatefulSets that get another number of replicas (kube_noob.ordered, G630)
+        self.waiting: set[Key] = set()  # and those whose controller waits for a pod instead
         self.opened: list[Obj] = []
 
     # reading
@@ -739,6 +748,10 @@ class _Model:
                 self.miss(
                     f"a rollout of {who} is under way, so whether its ready pods are the ones that go is not known"
                 )
+        if kind == "StatefulSet" and want != have:
+            self.wanted[(_ns(o), _name(o))] = want
+            if self._held_up_at(who, o, want, want > have):
+                return
         if want != have:
             plural = next(p for p, k, _ in _KINDS.values() if k == kind)
             self.effects.append(("replicas", plural, o, want))
@@ -760,8 +773,9 @@ class _Model:
             gone = max(0, len(pods) - want)
             self.out.reduces.append(f"{who} goes from {have} to {want} pods")
             if kind == "StatefulSet":
-                # The controller removes the highest ordinals.
-                self.stop(sorted(pods, key=_ordinal, reverse=True)[:gone])
+                from kube_noob import ordered
+
+                self.stop(ordered.split(o, pods, want, _ordinal)[1])
             elif gone:
                 self.less.append((pods, gone, True))
         if kind == "StatefulSet":
@@ -887,14 +901,21 @@ class _Model:
         if named == "OnDelete":
             self.out.notes.append(f"{who} updates OnDelete: its pods keep running until each is deleted")
             return
-        if not pods:
+        if not pods and kind != "StatefulSet":
             return
         rolling = _sub(how, "rollingUpdate") or {}
-        if kind == "StatefulSet" and rolling.get("partition"):
-            held = rolling["partition"]
-            pods = [p for p in pods if _ordinal(p) >= held]
-            self.out.notes.append(f"{who} has partition {held}: pods below that ordinal keep running as they are")
-            if not pods:
+        if kind == "StatefulSet":
+            from kube_noob import ordered
+
+            pods = [p for p in pods if (_ns(p), _name(p)) not in self.stopped]  # those a smaller number takes away
+            if held := rolling.get("partition"):
+                held += ordered.first_ordinal(o)
+                pods = [p for p in pods if _ordinal(p) >= held]
+                self.out.notes.append(f"{who} has a partition: pods below ordinal {held} keep running as they are")
+            wants = self.wanted.get((_ns(o), _name(o)), _sub(o, "spec", "replicas"))
+            if (rolling.get("partition") or 0) >= (1 if wants is None else wants):
+                return  # it reaches none of them
+            if (named != "Recreate" and self._held_up(who, o, rolling)) or not pods:
                 return
         if (kind, _ns(o), _name(o)) not in self.changed:
             self.effects.append(("restarted", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
@@ -928,6 +949,84 @@ class _Model:
         says = f"{who}: {_count(n, 'pod')}, {down or 'none'} of the ready ones down at a time"
         self.out.replaces.append(says)
         self.rollouts[id(asked)] = says
+
+    def _held_up(self, who: str, o: Obj, rolling: Obj) -> bool:
+        """Whether the update of a StatefulSet does not start, because of a pod that is broken already."""
+        from kube_noob import ordered
+
+        key, wants = (_ns(o), _name(o)), _sub(o, "spec", "replicas")
+        if key in self.waiting:  # said already, of the number of replicas
+            return True
+        want = self.wanted.get(key, 1 if wants is None else wants)
+        stay, _ = ordered.split(o, self.pods_of("StatefulSet", o), want, _ordinal)
+        stop = ordered.among_those_that_stay(stay, self._on_dead_node)
+        if stop is None:
+            return False
+        name = f"{_ns(stop.pod)}/{_name(stop.pod)}"
+        if not ordered.in_order(o):
+            most = _share(rolling.get("maxUnavailable"), "1", len(stay), up=False)
+            going = [p for p in stay if _meta(p).get("deletionTimestamp")]
+            if going:
+                name = f"{_ns(going[0])}/{_name(going[0])}"
+                self.miss(f"the update of {who} waits until pod {name} is gone, which is being deleted")
+            elif most is None or sum(not ordered.healthy(p) for p in stay) >= max(1, most):
+                self.miss(f"{who}: pod {name} is not ready, and in Kubernetes 1.35.0 to 1.35.3 its update "
+                          "does not start until it is, even with Parallel")  # fmt: skip
+            return False
+        if not stop.lasts or self._brings_settings():
+            self.miss(f"the update of {who} starts only when pod {name} is ready, which it is not now: {stop.why}")
+            return False
+        held = _ordinal(stop.pod) < ordered.first_ordinal(o) + (rolling.get("partition") or 0)
+        how = "delete it" if not _meta(stop.pod).get("deletionTimestamp") else "remove its node or force its deletion"
+        then = "" if held else f". The new template does not reach that pod either, until you {how} after the change"
+        if then and stop.before is not None:
+            then += f" and pod {_ns(stop.before)}/{_name(stop.before)}, which is not ready now, is"
+        self.out.blocks.append(f"the update of {who} does not start: pod {name} is not ready ({stop.why}), and its "
+                               f"controller waits for that before it replaces any pod{then}")  # fmt: skip
+        return True
+
+    def _held_up_at(self, who: str, o: Obj, want: int, more: bool) -> bool:
+        """The same for another number of replicas. Stops the pods that do go."""
+        from kube_noob import ordered
+
+        if not ordered.in_order(o):
+            return False
+        stay, go = ordered.split(o, self.pods_of("StatefulSet", o), want, _ordinal)
+        if not more and not go:
+            return False  # there is none to remove
+        gone: list[Obj] = []
+        stop = ordered.among_those_that_stay(stay, self._on_dead_node)
+        within = stop is not None
+        if stop is None:
+            gone, stop = ordered.among_those_that_go(go, self._on_dead_node)
+        if stop is None:
+            return False
+        name = f"{_ns(stop.pod)}/{_name(stop.pod)}"
+        does = "adds no pod" if more else f"stops after {_count(len(gone), 'pod')}" if gone else "removes no pod"
+        if not stop.lasts or (within and self._brings_settings()):
+            self.miss(f"{who} {does} until pod {name} is ready or gone, which it is not now: {stop.why}")
+            return False
+        self.touched.add(_ns(o))
+        self.waiting.add((_ns(o), _name(o)))
+        self.stop(gone)
+        going = _meta(stop.pod).get("deletionTimestamp")
+        then = "" if within or going else ". Delete that pod to let it go on"
+        self.out.blocks.append(
+            f"{who} {does}: pod {name} is not ready ({stop.why}), and its controller waits for that{then}"
+        )
+        return True
+
+    def _brings_settings(self) -> bool:
+        """Whether the same files hold what a container may be waiting for."""
+        return any(d.get("kind") in {"ConfigMap", "Secret"} for d in self.documents)
+
+    def _on_dead_node(self, pod: Obj) -> bool:
+        """A pod that is being deleted stays until its node says that it is gone. One whose node was removed is cleared
+        away by the cluster, and files need not hold the nodes, so only a node that is there and not ready counts."""
+        name = _sub(pod, "spec", "nodeName")
+        node = next((n for n in self.items("nodes") or [] if name and _name(n) == name), None)
+        said = [c.get("status") for c in _sub(node, "status", "conditions") or [] if c.get("type") == "Ready"]
+        return bool(said) and "True" not in said
 
     def drain(self) -> None:
         if len(self.args.positional) != 1:

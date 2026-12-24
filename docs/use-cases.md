@@ -2458,6 +2458,7 @@ kube-noob --cluster-enabled plan 'kubectl -n shop set image deploy/web web=regis
 | An autoscaler with other limits, or a size outside them | The pods that go, or that the size does not last |
 | A quota | Which workloads could not replace a pod they lose |
 | A claim, a StatefulSet, a Job | Fields the API server does not let you change |
+| A StatefulSet with a pod that crashes | That nothing happens: by default its controller waits for that pod before it updates, adds or removes any, and a fixed template reaches the pod only once you delete it. `scale` and `rollout restart` say so too |
 
 It works out the merge as kubectl does: the file, what was applied last, and what is there now. The files are read from
 the working directory only. Objects of one command are judged with each other. A value that looks like a credential is

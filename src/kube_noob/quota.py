@@ -596,7 +596,7 @@ def answer(q: Quotas, ask: Ask, like: list[Obj], ready: Callable[[Obj], bool | N
         if everything.n < now and ask.kind == "StatefulSet" and ask.unready:
             raise Unknown("one of its pods is not ready, and a StatefulSet may replace nothing until it is")
         if now - everything.n > 1 and ask.kind == "StatefulSet" and ask.down > 1:
-            raise Unknown("it sets maxUnavailable, which Kubernetes before 1.35 does not follow for a StatefulSet")
+            raise Unknown("it sets maxUnavailable, which only some versions follow for a StatefulSet")
         # A DaemonSet replaces those that are not ready all at once.
         lost = min(now - everything.n, max(ask.down, len(down)))
         at_first = lost == 1 and ask.down == 1 and q.fit(like, [(ask.pods[0], 1)], 1).n < 1

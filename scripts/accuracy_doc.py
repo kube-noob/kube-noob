@@ -115,6 +115,13 @@ PATHS = {
     "path-address": "The same for one address outside the cluster",
     "path-except": "An exception in a range of addresses",
 }
+ORDERED = {
+    "ordered-fix": "Apply a fixed template: the crashing pod never gets it, until it is deleted",
+    "ordered-restart": "Restart it: no pod is replaced",
+    "ordered-scale-up": "Scale it up: no pod is added",
+    "ordered-scale-down": "Scale it down past the crashing pod: that works",
+    "ordered-parallel": "The same fix with Parallel: it depends on the Kubernetes version, and plan says so",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -134,12 +141,13 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
          ("edit", "`kube-noob plan`: what `kubectl apply`, `patch` and `set image` do", EDIT),
          ("path", "`kube-noob plan`: which connections a changed NetworkPolicy stops", PATHS),
+         ("ordered", "`kube-noob plan`: a StatefulSet with a crashing pod", ORDERED),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 
