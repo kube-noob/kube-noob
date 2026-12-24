@@ -266,11 +266,11 @@ class _Case:
                                         "runs from that path is not known")  # fmt: skip
         takes = list(dict.fromkeys(takes))
         if not takes:
-            return {"taken": False, "how": [], "pods": [], "secrets": []}
+            return {"taken": False, "how": [], "pods": [], "mounted": []}
         how = takes
         if not self.node:
             self.out.unknown.append("the pod can take its node over, and which node that is is not in its spec")
-            return {"taken": True, "how": how, "pods": [], "secrets": []}
+            return {"taken": True, "how": how, "pods": [], "mounted": []}
         first = takes[0].partition(" (")[0]
         self.out.ways.append(
             f"the pod can take over the node {self.node} ({first}): treat the node as theirs. Nothing done to the pod "
@@ -279,14 +279,14 @@ class _Case:
         beside = [p for p in self.read("pods", f"what else runs on {self.node} is not known")
                   if impact._active(p) and _sub(p, "spec", "nodeName") == self.node and p is not self.pod
                   and (_ns(p), _name(p)) != (self.ns, self.name)]  # fmt: skip
-        secrets = {(_ns(p), s) for p in beside for s, _ in blast_radius._secret_refs(p.get("spec") or {})}
+        mounted = {(_ns(p), s) for p in beside for s, _ in blast_radius._mounted_names(p.get("spec") or {})}
         return {
             "taken": True, "how": how, "node": self.node,
             "pods": sorted(f"{_ns(p)}/{_name(p)}" for p in beside),
             "accounts": sorted(
                 {str(rights.account_of(p.get("spec"), _ns(p))) for p in beside if rights.holds_token(p)}
             ),
-            "secrets": sorted(f"{ns}/{s}" for ns, s in secrets),
+            "mounted": sorted(f"{ns}/{s}" for ns, s in mounted),
         }  # fmt: skip
 
     def _node_paths(self) -> list[tuple[str, str]]:
@@ -340,9 +340,9 @@ class _Case:
                 self.out.unknown.append(f"{why}: {key[0]} {'/'.join(x for x in key[1:] if x)} cannot be read")
                 continue
             mine = {x for r in rules for x in r.atoms()}
-            self.reads += [r for r in rules if _reads_secrets(r)]
+            self.reads += [r for r in rules if _opens_them(r)]
             if a not in subjects:  # by a group that every account is in, or every one of its namespace
-                if rights.power(mine) or any(_reads_secrets(r) for r in rules):
+                if rights.power(mine) or any(_opens_them(r) for r in rules):
                     atoms |= mine
                     out["bindings"].append({"binding": _label(key), "through": "a group it is in"})
                     self.out.ways.append(f"{_label(key)} gives {a} its rights through a group, so they cannot be taken "
@@ -392,7 +392,7 @@ class _Case:
     # -- what is on record
 
     def did(self, log: runtime.Log | None) -> Obj:
-        out: Obj = {"read": log is not None, "window": None, "wrote": [], "entered": [], "secrets": [], "minted": [],
+        out: Obj = {"read": log is not None, "window": None, "wrote": [], "entered": [], "opened": [], "minted": [],
                     "refused": 0, "elsewhere": []}  # fmt: skip
         self.theirs: set[str] = set()  # accounts it made tokens for
         self.minted_at: list[dt.datetime | None] = []
@@ -416,7 +416,7 @@ class _Case:
         minted: dict[str, runtime.Event] = {}
         for e in done:
             if e.resource == "secrets" and not e.sub and e.verb in _READS:
-                out["secrets"].append(e.what.removeprefix("secrets ") if e.name else f"every Secret of {e.ns or 'all'}")
+                out["opened"].append(e.what.removeprefix("secrets ") if e.name else f"every Secret of {e.ns or 'all'}")
             elif e.resource == "serviceaccounts" and e.sub == "token" and e.verb == "create":
                 minted.setdefault(f"{e.ns}/{e.name}", e)
             elif (inside := runtime._entering(e)) is not None:
@@ -429,9 +429,9 @@ class _Case:
                 row = {"what": f"{e.verb} {e.what}", "at": e.at}
                 out["wrote"].append(row)
                 self._left_behind(e)
-        out["secrets"] = sorted(set(out["secrets"]))
-        if out["secrets"]:
-            self._way(f"it read {_some(out['secrets'])}: what that opens stays open until it is changed there")
+        out["opened"] = sorted(set(out["opened"]))
+        if out["opened"]:
+            self._way(f"it read {_some(out['opened'])}: what that opens stays open until it is changed there")
         self.minted_at = [e.when for e in minted.values()]
         self.theirs = {f"system:serviceaccount:{k.replace('/', ':')}" for k in minted}
         out["minted"] = [{"account": k, "at": e.at} for k, e in sorted(minted.items())]
@@ -514,11 +514,11 @@ class _Case:
     def rotate(self, did: Obj, node: Obj) -> list[Obj]:
         """Which Secrets to change, by how it is known: names, and never a value."""
         rows: dict[str, str] = {}
-        for s in did["secrets"]:
+        for s in did["opened"]:
             rows.setdefault(s, "read with the pod's token, by the audit log")
-        for s, at in blast_radius._secret_refs(self.spec):
+        for s, at in blast_radius._mounted_names(self.spec):
             rows.setdefault(f"{self.ns}/{s}", f"in the pod itself ({at})")
-        for s in node["secrets"]:
+        for s in node["mounted"]:
             rows.setdefault(s, f"in another pod of the node {self.node}")
         for r in self.reads:
             where = r.space or "all namespaces"
@@ -526,7 +526,7 @@ class _Case:
             for n in names:
                 rows.setdefault(n, "its account may read it, and no read is on record" if did["read"] else
                                 "its account may read it")  # fmt: skip
-        return [{"secret": k, "why": v} for k, v in rows.items()]
+        return [{"name": k, "why": v} for k, v in rows.items()]
 
 
 def _dicts(v: Any) -> list[Obj]:
@@ -538,7 +538,7 @@ def _addresses(pod: Obj) -> set[str]:
     return {runtime._address(x) for x in held if isinstance(x, str) and x}
 
 
-def _reads_secrets(r: rights.Rule) -> bool:
+def _opens_them(r: rights.Rule) -> bool:
     return bool(r.verbs & {*_READS, "*"} and r.groups & {"", "*"} and r.resources & {"secrets", "*"})
 
 
@@ -942,7 +942,7 @@ def text(r: Obj) -> str:
         *(["nothing but reads"] if did["read"] and not any(
             did[k] for k in ("wrote", "entered", "minted", "elsewhere", "refused")) else []),
     ])  # fmt: skip
-    part("Secrets to change, the surest first", (f"{x['secret']}: {x['why']}" for x in r["rotate"]))
+    part("Secrets to change, the surest first", (f"{x['name']}: {x['why']}" for x in r["rotate"]))
     part("what the steps take from others", r["breaks"])
     part("worth knowing", r["notes"])
     part("not determined", r["notDetermined"])
