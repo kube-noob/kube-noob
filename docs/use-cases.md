@@ -267,7 +267,7 @@ and names the version that has every fix it lists. Each finding links its adviso
 - **A vendor's build** (OpenShift, EKS, GKE, k3s, or a version with a package suffix) below the upstream fix is not
   determined. Vendors put fixes into older version numbers. A plain number, which some Debian and Ubuntu packages also
   print, is read as upstream's and is a finding.
-- **A version the advisories leave open**, a release line newer than they were read for, or a pre-release of the fix.
+- **A version the advisories leave open**, a release line newer than they were read for, or something like `2.3.4-dev`, which may or may not hold 2.3.4's fix.
 - **An old list.** 90 days after its last check, a node with nothing against it is not determined.
 
 Looked one up and it is patched? Pass `--accept` with the text the report prints under it, such as

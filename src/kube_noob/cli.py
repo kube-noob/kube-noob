@@ -7413,21 +7413,23 @@ def _kubelet_files(values: list[str]) -> list[tuple[str, str]]:
         if not given or "/" in node or Path(value).exists():
             node, path = "", value
         p = Path(path)
-        held = sorted(p.iterdir()) if p.is_dir() else [p]
+        held = [f for f in sorted(p.iterdir()) if not f.name.startswith(".")] if p.is_dir() else [p]
         if p.is_dir() and node:
             raise ConfigError(f"--kubelet-config {value!r}: {path} is a directory, and one node has one file")
         if p.is_dir() and not held:
-            raise ConfigError(f"--kubelet-config {value!r}: the directory is empty")
+            raise ConfigError(f"--kubelet-config {value!r}: the directory holds no settings file")
         for f in held:
-            if p.is_dir() and f.name.startswith("."):
-                continue
             if not node and (f.is_dir() or f.suffix not in ends):
                 raise ConfigError(
                     f"--kubelet-config: {str(f)!r} is not a .json or .yaml file named after its node; "
                     "NODE=FILE takes any"
                 )
             try:
-                out.append((node or f.stem, f.read_text(encoding="utf-8")))
+                with f.open("rb") as held_open:
+                    raw = held_open.read(limits.MAX_REQUEST_CHARS + 1)
+                if len(raw) > limits.MAX_REQUEST_CHARS:
+                    raise ConfigError(f"--kubelet-config: {str(f)!r} is over 1 MB, which no kubelet's settings are")
+                out.append((node or f.stem, raw.decode("utf-8")))
             except UnicodeDecodeError as exc:
                 raise ConfigError(f"--kubelet-config: {str(f)!r} is not UTF-8 text") from exc
     return out

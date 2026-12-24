@@ -122,7 +122,7 @@ def read_version(raw: object) -> Read | None:
     m = _VERSION.match(raw) if isinstance(raw, str) else None
     if m is None:
         return None
-    pre = bool(m[4] and _PRE_LIKE.search(m[4]))
+    pre = bool(m[4] and (m[4][0] == "~" or _PRE_LIKE.search(m[4])))
     return Read((int(m[1]), int(m[2]), int(m[3]), 0 if pre else 1), m[0], bool(m[4]) and not _PRE.match(m[4]))
 
 
@@ -227,9 +227,11 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
         for f in FIXES:
             if f.component == component:
                 _judge_fix(n, f, read, out, today)
-        if component in NEWEST and read.key[:2] > NEWEST[component]:
+        newest = NEWEST.get(component)
+        # The newest line's own pre-releases can be older than the fixes in the lines before it.
+        if newest and (read.key[:2] > newest or read.key == (*newest, 0, 0)):
             out.open(
-                f"{component} {_line(read)} is newer than the release lines the advisories were read for",
+                f"{component} {_line(read)} is newer than the release lines the advisories were read for, or a pre-release of the newest",
                 n.name,
                 f"{component}={read.shown}",
             )
@@ -246,7 +248,7 @@ def _judge_versions(n: Node, out: _Report, today: date) -> None:
                 f"upstream support for Kubernetes 1.{minor} ended {ended}; a vendor may support its own build for "
                 "longer, and this does not carry vendors' dates",
                 n.name,
-                f"unsupported-kubelet=1.{minor}",
+                f"unsupported-kubelet=1.{minor} (vendor build)",
             )
             return
         out.find(

@@ -100,7 +100,14 @@ def test_a_release_line_the_advisory_does_not_mention_is_not_called_safe() -> No
 
 
 @pytest.mark.parametrize(
-    "runtime", ["containerd://2.5.0", "containerd://2.5.0-rc.0", "containerd://9.9.9", "cri-o://1.38.0"]
+    "runtime",
+    [
+        "containerd://2.5.0",
+        "containerd://2.4.0-rc.0",
+        "containerd://2.5.0-rc.0",
+        "containerd://9.9.9",
+        "cri-o://1.38.0",
+    ],
 )
 def test_a_line_newer_than_the_advisories_is_not_called_safe(runtime: str) -> None:
     r = run(node(runtime=runtime))
@@ -109,7 +116,17 @@ def test_a_line_newer_than_the_advisories_is_not_called_safe(runtime: str) -> No
 
 @pytest.mark.parametrize(
     "suffix",
-    ["-rc.1-12-gdeadbeef", "~rc1", "-RC.1", "-rc.1.dirty", "-dev", "-beta.0.5+abc", "-nightly.20261201", "-SNAPSHOT"],
+    [
+        "-rc.1-12-gdeadbeef",
+        "~rc1",
+        "-RC.1",
+        "-rc.1.dirty",
+        "-dev",
+        "-beta.0.5+abc",
+        "-nightly.20261201",
+        "-SNAPSHOT",
+        "~git20260101",
+    ],
 )
 def test_something_like_a_pre_release_of_the_fix_is_not_the_fix(suffix: str) -> None:
     assert "CVE-2026-95837" in open_(run(node(runtime=f"containerd://2.3.4{suffix}"))), suffix
@@ -209,6 +226,12 @@ def test_support_ends_on_the_day_and_a_vendor_may_go_on() -> None:
     assert "unsupported-kubelet" in ids(run(node(kubelet="v1.20.15")))
     r = run(node(kubelet="v1.33.13-eks-1"))
     assert "unsupported-kubelet" not in ids(r) and "vendor may support" in open_(r)
+    both = run(
+        node("a", kubelet="v1.33.13-eks-1"),
+        node("b", kubelet="v1.33.13"),
+        accept=["unsupported-kubelet=1.33 (vendor build)"],
+    )
+    assert nodes.exit_code(both) == 1, "a vendor's longer support says nothing about upstream's build"
     assert "newer than the support dates" in open_(run(node(kubelet="v1.39.0")))
     assert "newer than the support dates" in open_(run(node(kubelet="v2.0.0")))
 
@@ -406,6 +429,10 @@ def test_wrong_use_is_refused(tmp_path: Path, capsys: Any) -> None:
     (tmp_path / "s").mkdir()
     assert main(["posture", "nodes"]) == 2
     assert main(["posture", "nodes", "--kubelet-config", str(tmp_path / "s")]) == 2
+    (tmp_path / "s" / ".gitkeep").write_text("")
+    assert main(["posture", "nodes", "--kubelet-config", str(tmp_path / "s")]) == 2
+    (tmp_path / "big.json").write_text(json.dumps(configz()) + " " * 1_000_000)
+    assert main(["posture", "nodes", "--kubelet-config", str(tmp_path / "big.json")]) == 2
     (tmp_path / "s" / "notes.txt").write_text("x")
     assert main(["posture", "nodes", "--kubelet-config", str(tmp_path / "s")]) == 2
     assert main(["posture", "nodes", "--kubelet-config", f"a={tmp_path / 's'}"]) == 2
