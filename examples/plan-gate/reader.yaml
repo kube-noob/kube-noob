@@ -1,0 +1,34 @@
+# The account the workflow reads with: it may list what `plan` looks at, and nothing else. No Secrets, no ConfigMaps, no
+# write of any kind. What it lists includes the plain environment variables of pods, so keep its token a secret.
+#
+#   kubectl create namespace plan-gate
+#   kubectl apply -f reader.yaml
+#   kubectl -n plan-gate create token reader --duration=2160h
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: reader, namespace: plan-gate}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: plan-gate-reader}
+rules:
+- {apiGroups: [""], verbs: [list], resources: [limitranges, namespaces, nodes, persistentvolumeclaims, persistentvolumes, pods, resourcequotas, services]}
+- {apiGroups: ["admissionregistration.k8s.io"], verbs: [list], resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]}
+- {apiGroups: ["apps"], verbs: [list], resources: [daemonsets, deployments, replicasets, statefulsets]}
+- {apiGroups: ["autoscaling"], verbs: [list], resources: [horizontalpodautoscalers]}
+- {apiGroups: ["batch"], verbs: [list], resources: [cronjobs, jobs]}
+- {apiGroups: ["cilium.io"], verbs: [list], resources: [ciliumclusterwidenetworkpolicies]}
+- {apiGroups: ["crd.projectcalico.org"], verbs: [list], resources: [globalnetworkpolicies]}
+- {apiGroups: ["gateway.networking.k8s.io"], verbs: [list], resources: [httproutes]}
+- {apiGroups: ["networking.k8s.io"], verbs: [list], resources: [ingresses, networkpolicies]}
+- {apiGroups: ["policy"], verbs: [list], resources: [poddisruptionbudgets]}
+- {apiGroups: ["policy.networking.k8s.io"], verbs: [list], resources: [adminnetworkpolicies, baselineadminnetworkpolicies, clusternetworkpolicies]}
+- {apiGroups: ["route.openshift.io"], verbs: [list], resources: [routes]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: plan-gate-reader}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: plan-gate-reader}
+subjects:
+- {kind: ServiceAccount, name: reader, namespace: plan-gate}

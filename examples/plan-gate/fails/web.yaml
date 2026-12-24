@@ -1,0 +1,48 @@
+# The same, and the port of the container has another name. It is valid, and `kubectl diff` shows one harmless word.
+# The Service sends to a port named http, which no pod has any more once the rollout is through.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: registry.example.com/web:1.5.0
+        ports:
+        - name: web
+          containerPort: 8080
+        env:
+        - name: DB_HOST
+          value: db
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: web
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  selector:
+    app: web
+  ports:
+  - port: 80
+    targetPort: http

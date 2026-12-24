@@ -86,8 +86,8 @@ kube-noob --format json audit -f k8s/ --platform openshift --compact
 
 Each rule's constant fields -- title, severity, remediation, citations, controls and the rest -- are collected
 once into a `ruleInfo` map keyed by rule id instead of being repeated on every finding that rule produced. On
-this repository's `examples/` directory that is 122 findings over 21 rules, and the JSON goes from 170 867 to
-92 931 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
+this repository's `examples/` directory that is 200 findings over 23 rules, and the JSON goes from 262 508 to
+119 358 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
 exactly. The MCP and HTTP tool takes the same thing as `compact: true`, off by default so the flat shape stays
 what it was. The exit code is the audit's either way, so a gate reads the same verdict with the flag as without.
 
@@ -2509,6 +2509,11 @@ What to know:
 - Up to 40,000 pairs are asked about; more is not determined.
 - From exported files it needs every namespace: `kubectl get pods,rs,svc,netpol,ns,cronjobs -A -o yaml`, and
   `--complete`.
+
+#### Can a pull request be stopped before it breaks what runs?
+
+[`examples/plan-gate`](../examples/plan-gate/README.md) has a GitHub workflow to copy, the read-only account it needs, and
+two changes to try without a cluster: both are valid and set a new image, and one of them takes the shop offline.
 
 ## Model builders
 
