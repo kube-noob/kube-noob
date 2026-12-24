@@ -227,6 +227,16 @@ class Attacker:
     def may(self, verb: str, resource: str, *more: str) -> bool:
         return self.does("auth", "can-i", verb, resource, *more, "--quiet")
 
+    def signs(self, signer: str) -> bool:
+        """A signer is no resource the server lists, so `kubectl auth can-i` cannot ask about one."""
+        review = {
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SelfSubjectAccessReview",
+            "spec": {"resourceAttributes": {"group": CERTS, "resource": "signers", "verb": "approve", "name": signer}},
+        }
+        said = kubectl(*self.base, "create", "-f", "-", "-o", "jsonpath={.status.allowed}", stdin=review)
+        return said[1].strip() == "true"
+
     def attacks(self) -> list[str]:
         """The attacks that work."""
         dry = "--dry-run=server"
@@ -276,7 +286,7 @@ class Attacker:
             "kubelet": self.does("get", "--raw", f"/api/v1/nodes/{self.node}/proxy/configz"),
             "certificate": self.may("create", approval)
             and self.may("update", approval, "--subresource=approval")
-            and self.may("approve", "signers.certificates.k8s.io/kubernetes.io/kube-apiserver-client"),
+            and self.signs("kubernetes.io/kube-apiserver-client"),
         }
         return [k for k, worked in tried.items() if worked]
 
@@ -369,7 +379,7 @@ def main() -> int:
         wrong.append("a kubelet got a token of a pod that holds none, and the report says it cannot from 1.33 on")
     for w in wrong:
         print(f"::error title=one-node {minor}::{w}")
-    others = {w: f["how"] for w, f in said.items() if not w.startswith(SPACE)}
+    others = {w: f["how"] for w, f in said.items() if not w.startswith((f"{SPACE}/", f"{OTHER}/"))}
     print(f"::notice title=one-node 1.{minor}::{len(accounts)} accounts tried, {len(wrong)} wrong; {others}")
     return 1 if wrong else 0
 

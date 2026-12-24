@@ -12,6 +12,7 @@ import pytest
 from kube_noob import onenode
 from kube_noob.cli import main
 from kube_noob.yamlio import documents_from_objects, load_documents
+from tests import bounds
 
 Obj = dict[str, Any]
 RBAC = "rbac.authorization.k8s.io"
@@ -515,8 +516,8 @@ def test_bindings_in_many_namespaces() -> None:
         role, binding = bound(f"g{n}", [rule("", "pods", "get")], f"ns{n}")
         binding["subjects"] = [{"kind": "Group", "name": "system:serviceaccounts"}]
         objects += [role, binding, pod("p", f"a{n}", "n1", f"ns{n}")]
-    start = time.monotonic()
-    assert ask(*objects)["verdict"] == "ok" and time.monotonic() - start < 20
+    with bounds.bounded(bounds.LINEAR, honest_seconds=1.0, guards="300 accounts, a binding in 300 namespaces"):
+        assert ask(*objects)["verdict"] == "ok"
 
 
 def test_a_whole_cluster_in_one_file(tmp_path: Path, capsys: Any) -> None:

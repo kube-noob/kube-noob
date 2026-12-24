@@ -1760,8 +1760,8 @@ The export has no Secret in it, so an account that may read Secrets beside a pow
 have looked whether one of them is a token. The report prints the command that lists them.
 
 It does not follow what admission decides: whoever may create a pod can try to put a privileged one on another node.
-Neither does it follow rights over an operator's own objects, such as an Argo CD Application. For each right it reports,
-CI makes an account with only that right on Kubernetes 1.33 and 1.37 and tries the attack with its token.
+Neither does it follow rights over an operator's own objects, such as an Argo CD Application. CI makes about 40 accounts
+with one set of rights each, on Kubernetes 1.33 and 1.37, and tries the attacks with their tokens.
 
 ### Which policy exemptions let through more than anybody meant?
 
