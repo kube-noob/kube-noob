@@ -670,6 +670,9 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "subjects": [{"kind": "ServiceAccount", "name": HOSTILE}],
     }
     waits_for.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [default, bound]}))
+    calls = tmp_path / "seccomp.json"
+    rules = [{"names": [HOSTILE, "mount"], "action": "SCMP_ACT_ALLOW"}]
+    calls.write_text(json.dumps({"defaultAction": "SCMP_ACT_ERRNO", "syscalls": rules}))
     lone = tmp_path / "one-node.json"
     spec = {"serviceAccountName": HOSTILE, "containers": [{"name": "c", "image": "x"}]}
     group = "rbac.authorization.k8s.io"
@@ -703,6 +706,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "ND": str(nodes),
         "PD": str(pods),
         "AC": str(waits_for),
+        "SP": str(calls),
         "EV": str(events),
         "DEN": str(denial),
         "OUT": str(tmp_path / "out.json"),
@@ -774,6 +778,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     # M holds no Pod, so this one has its own: one that runs an image with a hostile name, loaded by hand.
     # The hostile name is an account, a namespace, a binding and a role, and the account does not exist.
     "posture accounts": [["-f", "AC"], ["--format", "yaml", "-f", "AC"], ["--format", "json", "-f", "AC"]],
+    # A profile whose call, action and file name are hostile.
+    "posture seccomp": [["-f", "SP"], ["--format", "yaml", "-f", "SP"], ["--format", "json", "-f", "SP"]],
     "posture images": [["-f", "PD"], ["--format", "yaml", "-f", "PD"], ["--format", "json", "-f", "PD"]],
     # A DaemonSet, its account and its binding, all with the hostile name, so each is in the answer.
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],

@@ -3662,6 +3662,29 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "'waiting=shop/deployer@1f0c55ab90de': shown and not counted, until the bindings change; repeat",
     )
 
+    psc = posub.add_parser(
+        "seccomp",
+        help="What a seccomp profile lets through, as containerd and CRI-O read it",
+        description="Reads seccomp profiles, the JSON files a pod names with seccompProfile type Localhost, and says "
+        "which dangerous calls each lets through that the runtime's default refuses. containerd and CRI-O read one "
+        "file differently: Docker's own profile, given to a pod on containerd, allows every container to mount and to "
+        "load kernel modules. Offline: it reads files and applies nothing. Exit codes: 0 nothing found, 1 at least one "
+        "finding, 2 a usage error, 5 not determined. Example: kube-noob posture seccomp -f profiles/app.json",
+    )
+    psc.add_argument(
+        "-f", "--file", action="append", required=True, help="a profile, a directory of *.json files, or '-'; repeat"
+    )
+    psc.add_argument(
+        "--runtime", choices=["containerd", "cri-o"], default=None, help="what the nodes run (default: judged for both)"
+    )
+    psc.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
+    )
+
     pgd = posub.add_parser(
         "guards",
         help="Which security tools are installed and protect nothing: only reporting, missing on nodes, or mute",
@@ -7743,6 +7766,31 @@ def _lines(path: str) -> Iterable[str]:
         yield from f
 
 
+def _posture_seccomp(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture seccomp` (G643)."""
+    from kube_noob import gojson, seccomp
+
+    files: list[tuple[str, Any]] = []
+    for given in a.file:
+        path = Path(given)
+        inside = sorted(p for p in path.rglob("*.json") if p.is_file()) if given != "-" and path.is_dir() else [path]
+        if not inside:
+            raise ConfigError(f"{given} holds no *.json file")
+        for p in inside:
+            name = "stdin" if given == "-" else str(p)
+            try:
+                files.append((name, gojson.loads(_read(given if given == "-" else str(p)))))
+            except (ValueError, RecursionError) as exc:
+                files.append((name, exc))
+    runtime = {"containerd": seccomp.CONTAINERD, "cri-o": seccomp.CRIO}.get(a.runtime or "", "")
+    report = seccomp.report(files, a.accept, runtime)
+    if a.format == "text":
+        _tprint(seccomp.text(report))
+    else:
+        _emit(report, fmt)
+    return seccomp.exit_code(report)
+
+
 def _posture_accounts(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture accounts` (G642)."""
     from kube_noob import accounts
@@ -7814,6 +7862,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "off-switch": _posture_off_switch,
         "images": _posture_images,
         "accounts": _posture_accounts,
+        "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):
         with _whole_cluster(f"posture {a.posture_cmd}"):

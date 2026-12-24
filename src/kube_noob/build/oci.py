@@ -15,13 +15,12 @@ import io
 import posixpath
 import re
 import tarfile
-from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
-from kube_noob import sanitize
+from kube_noob import gojson
 from kube_noob.build import secrets
 
 MAX_MANIFEST = 4_000_000
@@ -125,19 +124,6 @@ def _small_blob(root: Path, digest: Any) -> bytes:
     return data
 
 
-class _Object(dict[str, Any]):
-    """A JSON object that still knows which of its names were written twice."""
-
-    twice: frozenset[str] = frozenset()
-
-
-def _object(pairs: list[tuple[str, Any]]) -> _Object:
-    out = _Object(pairs)
-    if len(out) != len(pairs):
-        out.twice = frozenset(k for k, n in Counter(k for k, _ in pairs).items() if n > 1)
-    return out
-
-
 #: The fields read of each part of an image, as the image specification spells them.
 _FIELDS = {
     "index": ("manifests", "annotations"),
@@ -150,19 +136,14 @@ _FIELDS = {
 
 
 def _odd(o: object, what: str) -> list[str]:
-    """Why a runtime reads ``o`` differently from this. The runtimes are written in Go: its JSON reader takes a field
-    in any spelling of upper and lower case, and joins one that is written twice. So a second `Labels`, or a `labels`,
-    is a way to show a scanner one image and the node another (G641)."""
-    if not isinstance(o, _Object):
-        return []
-    known = {f.casefold(): f for f in _FIELDS[what]}
-    bad = sorted(f for f in {known.get(k.casefold()) for k in o if k not in known.values() or k in o.twice} if f)
+    """Why a runtime reads ``o`` differently from this: see `kube_noob.gojson` (G641)."""
+    bad = gojson.odd(o, _FIELDS[what])
     return [f"the {what} writes {', '.join(bad)} twice or in another spelling, and a runtime reads both"] if bad else []
 
 
 def _json(data: bytes, what: str) -> dict[str, Any]:
     try:
-        doc = sanitize.loads_bounded(data, sanitize.MAX_JSON_DEPTH_FILE, object_pairs_hook=_object)
+        doc = gojson.loads(data)
     except (ValueError, RecursionError) as exc:
         raise LayoutError(f"{what} is not JSON") from exc
     if not isinstance(doc, dict):

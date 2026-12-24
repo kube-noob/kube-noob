@@ -1946,6 +1946,37 @@ wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note
 the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 
+### What does this seccomp profile let through?
+
+A pod can name a profile of its own, and most start as a copy of Docker's. containerd and CRI-O do not read that file
+the same way: in Docker's format a rule can be for a capability, and containerd drops that part. The rule is then for
+every container.
+
+```bash
+kube-noob posture seccomp -f /var/lib/kubelet/seccomp/profiles/ --runtime containerd
+```
+
+```text
+HIGH on containerd it lets through 40 call(s) that it is written to refuse: unshare, clone (user namespace), clone3, bpf, perf_event_open, init_module, finit_module, delete_module and 32 more
+```
+
+- Without `--runtime` each file is judged for both.
+- It compares with what the runtime's own default gives a container without extra capabilities, and groups what is more:
+  user namespaces and io_uring are high, the rest is medium.
+- **A comparison can be stepped around.** The filter compares 64 bits of an argument, and for `socket` the kernel takes
+  the lower 32. A profile that refuses a family with "not equal", "greater" or "less" lets the same number through with
+  a higher bit set. Docker 28's profile and containerd's default up to 2.4.1 refuse AF_VSOCK that way. Name the families
+  the program needs instead.
+- A name that is no system call is a note: `unsahre` refuses nothing.
+- `--accept` keeps one that is meant to be so, until the calls behind it change.
+
+It exits 0 when it finds nothing, 1 for a finding and 5 when the file does not settle it: a field written twice, a rule
+that hands the decision to a program on the node, or conditions that meet in a way whose result was not seen to hold.
+It does not say which pod uses a profile, or whether the file is on the node.
+
+CI puts Docker's profile and five others on a real node, asks the kernel for every one of these calls from a pod, and
+compares the answers.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be
