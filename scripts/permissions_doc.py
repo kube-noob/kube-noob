@@ -291,7 +291,26 @@ def _run_check_traffic(b: RecordingBackend, _: Path) -> Any:
 def _run_plan(b: RecordingBackend, _: Path) -> Any:
     from kube_noob import impact
 
-    lines = (f"kubectl -n {NS} scale deploy web --replicas=0", f"kubectl delete ns {NS}", "kubectl drain n1")
+    # Pods that are ready and on a node: without them it stops before it reads what depends on them.
+    for o in b.fixture.objects:
+        if o["kind"] == "Pod":
+            o["spec"] = {**o["spec"], "nodeName": "n1"}
+            o["status"] = {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+    b.fixture.objects += [
+        _obj("nodes", "n1", None, spec={}),
+        _obj(
+            "resourcequotas",
+            "q",
+            NS,
+            spec={"hard": {"pods": "9"}},
+            status={"hard": {"pods": "9"}, "used": {"pods": "1"}},
+        ),
+    ]
+    shop = f"kubectl -n {NS}"
+    lines = (
+        f"{shop} scale deploy web --replicas=0", f"{shop} scale deploy web --replicas=5", f"kubectl delete ns {NS}",
+        "kubectl drain n1 --ignore-daemonsets", f"{shop} delete netpol default-deny",
+    )  # fmt: skip
     return [impact.plan(line, lambda _: (impact.LiveWorld(b), "here", NS)) for line in lines]
 
 
@@ -387,8 +406,9 @@ RUNNERS: list[tuple[str, str, Any]] = [
     ),
     (
         "`plan`",
-        "what a command names and what depends on it: pods, Services and routes, claims and volumes, disruption "
-        "budgets, autoscalers and admission webhooks",
+        "what a command names and what depends on it: pods, Services and routes, claims and volumes, nodes, disruption "
+        "budgets, quotas, autoscalers, admission webhooks and, when a NetworkPolicy changes, the policies, pods and "
+        "Services of every namespace",
         _run_plan,
     ),
     (
@@ -431,8 +451,6 @@ RUNNERS: list[tuple[str, str, Any]] = [
 #: a capability that starts reading one of these, or one that stops reading something else (G293, review).
 CLUSTER_GET_ONLY: frozenset[Grant] = frozenset(
     {
-        ("", "limitranges"),
-        ("", "resourcequotas"),
         ("config.openshift.io", "apiservers"),
         ("config.openshift.io", "clusteroperators"),
         ("platform.stackrox.io", "centrals"),

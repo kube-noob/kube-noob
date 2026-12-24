@@ -133,6 +133,13 @@ def test_rules_that_the_policy_types_leave_out_do_nothing() -> None:
     assert any("egress rules and its policyTypes leave Egress out" in n for n in r["notes"]) and r["verdict"] == "allow"
 
 
+def test_a_pod_that_names_no_port_is_not_known_and_no_allow() -> None:
+    r = _apply(SHOP, _policy("job", "job", policyTypes=["Ingress"]))
+    assert r["verdict"] == "not-determined"
+    assert r["notDetermined"] == ["StatefulSet shop/job names no port and no Service leads to one, so which "
+                                  "connections to it stop is not known"]  # fmt: skip
+
+
 def test_the_way_through_an_ingress_controller() -> None:
     front = {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "web", "namespace": "shop"},
              "spec": {"rules": [{"host": "x.example", "http": {"paths": [

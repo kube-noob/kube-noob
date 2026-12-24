@@ -222,6 +222,13 @@ class _Paths:
             m.miss(f"{cost} connections would have to be judged, more than the {MAX_PAIRS} this asks about")
             return
         said: dict[tuple[Group, Door], str] = {}
+        known = {g.ref for d in into for g in d.behind}
+        for g in inward:
+            if g.ref not in known and self._isolated(1, g, "Ingress"):
+                m.miss(f"{g.who} names no port and no Service leads to one, so which connections to it stop is not "
+                       "known")  # fmt: skip
+        if inward:
+            m.out.notes.append("a port that neither a pod nor a Service names is not asked about")
         for d in into:
             self._into(d, clients, said)
         for g in outward:
@@ -292,8 +299,8 @@ class _Paths:
         everybody = [(c, g) for g in door.behind if not g.on_host
                      for c in (*clients, _NOBODY) if c.ref != g.ref]  # fmt: skip
         answers = [self._may(a, b, door.port) for a, b in everybody]
-        closed = answers and not any(x != "denied" for _, after in answers for x in after)
-        if closed and any("allowed" in before for before, _ in answers):
+        still = any(x != "denied" for _, after in answers for x in after)
+        if not still and any("allowed" in before for before, _ in answers):
             self.m.out.breaks.append(f"nobody may reach {door.who} any more")
             for k in [k for k in said if k[1] == door]:
                 del said[k]

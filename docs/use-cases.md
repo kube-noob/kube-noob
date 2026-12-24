@@ -2358,7 +2358,7 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
-no other node takes, and the new pods a quota refuses. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+no other node takes, the new pods a quota refuses, and the connections a NetworkPolicy cuts. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
 It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall` and
 `create quota`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
@@ -2466,8 +2466,40 @@ never shown or kept; whether it changes is still seen.
 What is not judged: whether the new pods start (image, command, configuration, admission policies), what a ConfigMap or
 Secret does to the pods that mount it, and most of what the API server's validation refuses (`kubectl apply
 --dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
-a NetworkPolicy, a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
+a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
 that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
+
+#### Which connections does this NetworkPolicy cut?
+
+A policy is applied without a word, and the first sign of a missing rule is a timeout in another namespace. `plan` asks
+for each workload and port whether the connection is allowed before and after the change:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl -n shop apply -f policy.yaml'
+kube-noob --cluster-enabled plan 'kubectl -n shop delete networkpolicy db'
+```
+
+```text
+breaks:
+  - Deployment shop/web may no longer reach Service shop/db:5432, which its variable DB_HOST names
+  - Deployment shop/web may no longer reach the cluster's DNS, so it cannot look up a name
+```
+
+The cluster does not record who uses a connection. So one that closes is said to break something only when there is a
+sign that it is used: nobody at all may reach the Service any more, the pod's own variables or arguments name it, an
+ingress controller sends to it, or it is DNS. Any other connection that closes is named, and the answer is not
+determined. A policy whose removal leaves pods open to anybody is a deny as well. Connections that a rule adds are named
+and stop nothing.
+
+What to know:
+
+- It holds where the network plugin enforces NetworkPolicy. Flannel alone, for example, does not, and then nothing changes.
+- Whether an `ipBlock` matches pods differs between plugins. Where the answer depends on it, it is not determined.
+- AdminNetworkPolicy, BaselineAdminNetworkPolicy and ClusterNetworkPolicy are read with it. Policies of Cilium and Calico
+  are not judged. The cluster-wide ones make the answer not determined; a CiliumNetworkPolicy in a namespace is not read.
+- It asks about pods that run and CronJobs that will. A port that neither a pod nor a Service names is not asked about,
+  and a pod on the host network counts as an address outside the pod network.
+- From exported files it needs every namespace: `kubectl get pods,svc,netpol,ns,cronjobs -A -o yaml`, and `--complete`.
 
 ## Model builders
 

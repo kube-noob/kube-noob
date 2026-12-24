@@ -98,8 +98,8 @@ class Case:
         for who in self.clients:
             ns, name = who.split("/")
             kind.kubectl("-n", ns, "rollout", "status", f"deploy/{name}", "--timeout=240s")
-            self.clients[who] = kind.items("services", ns)[0]["spec"]["clusterIP"] if ns == self.b else next(
-                s["spec"]["clusterIP"] for s in kind.items("services", ns) if s["metadata"]["name"] == name)  # fmt: skip
+            found = {s["metadata"]["name"]: s["spec"]["clusterIP"] for s in kind.items("services", ns)}
+            self.clients[who] = found[name]
 
     def open(self) -> set[Path_]:
         """Every connection that is possible at this moment."""

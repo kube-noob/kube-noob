@@ -1067,6 +1067,7 @@ jobs:
             plan-drains.json
             plan-quotas.json
             plan-edits.json
+            plan-paths.json
             webhook-outage.json
           if-no-files-found: ignore
       - name: Build image and load into kind

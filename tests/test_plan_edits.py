@@ -560,9 +560,9 @@ def test_an_ingress_that_sends_elsewhere_is_no_allow() -> None:
 
 def test_kinds_that_are_not_judged_are_no_allow() -> None:
     web = _app()
-    policy = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "p"}, "spec": {}}
-    r = _apply(web, policy)
-    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "NetworkPolicy shop/p", "not modelled")
+    lease = {"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": "p"}, "spec": {}}
+    r = _apply(web, lease)
+    assert r["verdict"] == "not-determined" and _says(r["notDetermined"], "Lease shop/p", "not modelled")
     knative = {"apiVersion": "serving.knative.dev/v1", "kind": "Service", "metadata": {"name": "web"}, "spec": {}}
     assert _apply(web, knative)["verdict"] == "not-determined"
     config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}, "data": {"a": "secret-value"}}

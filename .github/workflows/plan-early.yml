@@ -50,8 +50,8 @@ jobs:
           node_image: ${{ matrix.node }}
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
-      - run: python scripts/quota_kind_test.py --out plan-quotas.json
-      - run: python scripts/edits_kind_test.py --out plan-edits.json
-        if: always()
       - run: python scripts/paths_kind_test.py --out plan-paths.json
+      - run: python scripts/quota_kind_test.py --out plan-quotas.json
+        if: always()
+      - run: python scripts/edits_kind_test.py --out plan-edits.json
         if: always()
