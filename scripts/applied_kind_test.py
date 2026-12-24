@@ -93,17 +93,38 @@ def first_process(text: str, ident: str) -> applied.Process:
     return min(held, key=lambda p: (p.inner != 1, p.started))
 
 
-def tamper(node: str, text: str, ids: dict[str, str]) -> None:
+def tamper(node: str, text: str, ids: dict[str, str]) -> dict[str, str]:
+    """Four things done behind Kubernetes' back. What could not be done is returned, and does not hide the others."""
     pid = {n: str(first_process(text, ident).pid) for n, ident in ids.items()}
-    on(node, "nsenter", "-t", pid["applied-root-remounted"], "-m", "-p", "mount", "-o", "remount,rw,bind", "/")
-    found = on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids['applied-limit-taken-off']}*").split()
-    on(node, "sh", "-c", 'echo max > "$1/memory.max"', "sh", found[0])
-    group = on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids['applied-stranger']}*").split()[0]
-    # A container of the node's own containerd that no pod has: the cluster does not know of it.
-    on(node, "ctr", "-n", "k8s.io", "run", "-d", "--null-io", IMAGE, ALONE, "sleep", "3600")
-    enter = 'echo $$ > "$1/cgroup.procs"; exec nsenter -t "$2" -m -p -n sleep 3600'
-    subprocess.run([DOCKER, "exec", "-d", node, "sh", "-c", enter, "sh", group, pid["applied-stranger"]], check=True,
-                   timeout=60)  # fmt: skip
+
+    def group(name: str) -> str:
+        return on(node, "find", "/sys/fs/cgroup", "-type", "d", "-name", f"*{ids[name]}*").split()[0]
+
+    def root() -> None:
+        # With a device named, the image's own mount does not look the root up in a list whose line may be too long.
+        on(node, "nsenter", "-t", pid["applied-root-remounted"], "-m", "-p", "mount", "-o", "remount,rw,bind", "none",
+           "/")  # fmt: skip
+
+    def limit() -> None:
+        on(node, "sh", "-c", 'echo max > "$1/memory.max"', "sh", group("applied-limit-taken-off"))
+
+    def alone() -> None:
+        # A container of the node's own containerd that no pod has: the cluster does not know of it.
+        on(node, "ctr", "-n", "k8s.io", "run", "-d", "--null-io", IMAGE, ALONE, "sleep", "3600")
+
+    def stranger() -> None:
+        enter = 'echo $$ > "$1/cgroup.procs"; exec nsenter -t "$2" -m -p -n sleep 3600'
+        subprocess.run([DOCKER, "exec", "-d", node, "sh", "-c", enter, "sh", group("applied-stranger"),
+                        pid["applied-stranger"]], check=True, timeout=60)  # fmt: skip
+
+    failed = {}
+    for name, step in (("applied-root-remounted", root), ("applied-limit-taken-off", limit),
+                       ("applied-no-pod", alone), ("applied-stranger", stranger)):  # fmt: skip
+        try:
+            step()
+        except (RuntimeError, subprocess.SubprocessError, LookupError) as exc:
+            failed[name] = f"it could not be changed: {exc}"
+    return failed
 
 
 def inside(name: str) -> dict[str, str]:
@@ -167,7 +188,8 @@ def run() -> dict[str, list[str]]:
         folder = Path(tmp)
         for changed in (False, True):
             if changed:
-                tamper(node, clean, ids)
+                for n, why in tamper(node, clean, ids).items():
+                    problems[n].append(why)
                 time.sleep(2)
             for way in ("the node", "a debug pod"):
                 for _ in range(8):
