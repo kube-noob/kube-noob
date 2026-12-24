@@ -30,10 +30,10 @@ KUBE_NOOB = shutil.which("kube-noob") or "/usr/local/bin/kube-noob"
 CLUSTER, ACCOUNT = "kn-audit", "system:serviceaccount:agents:coder"
 IMAGE = "registry.k8s.io/pause:3.10"
 LOG = "/var/log/kubernetes/audit.log"
+APART = 4  # seconds between two commands: more than the clocks are allowed to be apart, on both sides
 
 POLICY = """apiVersion: audit.k8s.io/v1
 kind: Policy
-omitStages: [RequestReceived]
 rules: [{level: Metadata}]
 """
 #: kubeadm took a map of arguments up to v1beta3 and takes a list from v1beta4, and which one kind writes goes by the
@@ -88,6 +88,7 @@ def cluster(home: Path, image: str) -> None:
 
 def hooked(command: str, use: str, cwd: Path) -> None:
     """What a coding agent does: the hook before, the command, the hook after in the background."""
+    time.sleep(APART)
     call = {"session_id": "s", "tool_name": "Bash", "tool_use_id": use, "cwd": str(cwd),
             "tool_input": {"command": command}}  # fmt: skip
     noob = [KUBE_NOOB, "--cluster-enabled", "hook"]
@@ -166,6 +167,7 @@ def main() -> int:
         if (code, said["verdict"], said["account"]) != (0, "all-seen", ACCOUNT) or said["counts"]["seen"] < 5:
             problems.append(f"every change was made by a command with the hooks, and it says {said}")
 
+        time.sleep(APART)
         run(KUBECTL, "delete", "configmap", "web")  # another terminal, with the same account
         hooked("python3 change.py", "5", work)
         hooked("kubectl label deploy web a=b", "6", work)

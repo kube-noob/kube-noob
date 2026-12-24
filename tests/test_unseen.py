@@ -225,9 +225,88 @@ def test_commands_to_more_than_one_cluster_need_a_choice() -> None:
         {"names": [{**WEB, "name": ["web"]}]}, {"names": [{**WEB, "asks": 5}]},
     ],
 )  # fmt: skip
-def test_a_record_that_was_tampered_with_is_refused(bad: Obj) -> None:
-    with pytest.raises(ConfigError, match="line 1 "):
-        _parsed([{**_began(0, WEB), **bad}])
+def test_a_line_that_is_not_an_entry_is_no_pass_and_takes_nothing_with_it(bad: Obj) -> None:
+    ran = _parsed([{**_began(0, WEB), **bad}, *_ran(0, 2, WEB, id_="b")])
+    assert (len(ran), ran.unread) == (1, 1)
+    r = unseen.compare(ran, unseen.read([SCALED]), AGENT)
+    assert r["verdict"] == "not-determined" and "not an entry of theirs" in str(r["notDetermined"])
+
+
+def test_a_line_that_was_cut_off_does_not_take_the_next_one_with_it(tmp_path: Path) -> None:
+    unseen.write_down(tmp_path, _began(0, WEB))
+    with (tmp_path / unseen.COMMANDS).open("a", encoding="utf-8") as f:
+        f.write('{"what":"beg')
+    unseen.write_down(tmp_path, _ended(2))
+    ran = unseen.commands(tmp_path)
+    assert (len(ran), ran.unread, ran[0].ended is not None) == (1, 1, True)
+
+
+@pytest.mark.parametrize("client", ["kubectl.exe", "kubectl1.35", "kubectl-1.35", "kubectl_v1.35.0", "KUBECTL.EXE"])
+def test_kubectl_by_another_file_name_is_kubectl(client: str) -> None:
+    write = _event(1, "patch", "deployments/scale", "web", agent=f"{client}/v1.35.0 (windows/amd64)")
+    assert _compare(_ran(0, 2, WEB), write)["verdict"] == "all-seen"
+    other = _event(1, "patch", "deployments/scale", "web", agent="kubectl-neat/v1")
+    assert _compare(_ran(0, 2, WEB), other)["counts"]["kind"] == 1
+
+
+def test_the_stage_before_the_answer_says_less_and_is_the_same_request() -> None:
+    made = _named("configmaps", "c", ("", "create"), ("", "patch"))
+    done = json.loads(_event(1, "create", "configmaps", "c", impersonatedUser={"username": "admin"}))
+    asked = {**done, "stage": "RequestReceived", "objectRef": {**done["objectRef"], "name": ""}}
+    del asked["responseStatus"], asked["impersonatedUser"]
+    for lines in ([asked, done], [done, asked]):
+        r = _compare(_ran(0, 2, made, kind="kubectl apply"), *map(json.dumps, lines))
+        assert (r["verdict"], r["notDetermined"]) == ("all-seen", [])
+
+
+def test_a_refused_request_never_stands_for_one_that_went_through() -> None:
+    both = [_event(900, "delete", "secrets", "db", id="X", code=code) for code in (422, 200)]
+    for events in (both, both[::-1]):
+        assert _compare(_ran(0, 2, WEB), SCALED, *events)["counts"]["unseen"] == 1
+
+
+def test_many_commands_on_one_object_each_account_for_their_own_change() -> None:
+    n = 200
+    ran = [e for i in range(n) for e in _ran(i * 10, i * 10 + 1, WEB, id_=f"c{i}")]
+    events = [_event(i * 10 + 0.5, "patch", "deployments/scale", "web") for i in range(n)]
+    assert _compare(ran, *events)["verdict"] == "all-seen"
+    close = [*_ran(0, 1, WEB, id_="a"), *_ran(5.5, 7, WEB, id_="b")]
+    two = [_event(at, "patch", "deployments/scale", "web") for at in (0.6, 6.5)]
+    assert _compare(close, *two)["verdict"] == "all-seen"
+    assert _compare(close, *two, _event(6.6, "patch", "deployments/scale", "web"))["counts"]["kind"] == 1
+
+
+def test_events_of_another_api_are_changes() -> None:
+    other = _event(900, "create", "events", "x", group="events.example.io")
+    assert _compare(_ran(0, 2, WEB), SCALED, other)["counts"]["unseen"] == 1
+
+
+def test_the_account_is_not_guessed_when_the_agent_may_be_the_one_that_was_refused() -> None:
+    ran = _parsed(_ran(0, 2, WEB))
+    log = unseen.read([_event(1, "patch", "deployments/scale", "web", code=403),
+                       _event(1.2, "patch", "deployments/scale", "web", user="somebody")])  # fmt: skip
+    with pytest.raises(ConfigError, match="name the account"):
+        unseen.the_account(ran, log, 5)
+
+
+def test_picking_the_account_goes_through_the_log_once() -> None:
+    ran = _parsed([e for i in range(500) for e in _ran(i * 10, i * 10 + 1, WEB, id_=str(i))])
+    log = unseen.read(_event(i % 5000, "patch", "deployments", "api", user=f"u{i % 1000}") for i in range(20000))
+    with (
+        bounds.bounded(bounds.LINEAR, honest_seconds=0.2, guards="20,000 changes of 1,000 accounts"),
+        pytest.raises(ConfigError),
+    ):
+        unseen.the_account(ran, log, 5)
+
+
+def test_a_full_disk_costs_the_record_and_not_the_prediction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(*_: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(unseen, "write_down", full)
+    rig = Rig(tmp_path)
+    rig.run(TO_ZERO, "1")
+    assert proof.MADE in [e["outcome"] for e in rig.book.entries()[0]]
 
 
 def test_the_join_does_not_go_through_every_command_for_every_change() -> None:
@@ -305,5 +384,5 @@ def test_from_the_command_line(
     assert "somebody" in err and "system:node:n1" not in err, "a component of the cluster is not offered"
     record = tmp_path / "promises" / unseen.COMMANDS
     record.write_text(record.read_text(encoding="utf-8") + "{}\n", encoding="utf-8")
-    assert main(["hook", "unseen", "--audit-log", str(log), "--account", AGENT]) == 2
-    assert "is not an entry of theirs" in capsys.readouterr().err
+    assert main(["hook", "unseen", "--audit-log", str(log), "--account", AGENT]) == 5
+    assert "not an entry of theirs" in capsys.readouterr().out

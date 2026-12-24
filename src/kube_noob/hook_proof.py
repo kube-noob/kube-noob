@@ -175,13 +175,15 @@ def _began(book: proof.Book, doc: Obj, command: str, since: str, model: impact._
         said["names"] = _objects(model)
         with contextlib.suppress(Exception):  # who the cluster is, when it can be read
             said["cluster"] = proof.cluster_id(model.w) or ""
-    unseen.write_down(book.dir, said)
+    with contextlib.suppress(OSError):  # a full disk must not cost the prediction too
+        unseen.write_down(book.dir, said)
 
 
 def _ended(book: proof.Book, doc: Obj, command: str, failed: bool) -> None:
     now = dt.datetime.now(dt.UTC).isoformat()
     if _runs(command, doc.get("cwd")) is not None:
-        unseen.write_down(book.dir, {"what": unseen.ENDED, "at": now, **_mark(doc, command), "failed": failed})
+        with contextlib.suppress(OSError):
+            unseen.write_down(book.dir, {"what": unseen.ENDED, "at": now, **_mark(doc, command), "failed": failed})
 
 
 def _runs(command: str, cwd: Any) -> str | None:

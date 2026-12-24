@@ -17,6 +17,7 @@ from __future__ import annotations
 import bisect
 import datetime as dt
 import heapq
+import itertools
 import os
 import re
 from collections import Counter
@@ -48,6 +49,11 @@ _ENTERS = frozenset({"exec", "attach", "portforward"})
 #: mint a token do not, so for them it says nothing.
 _DRY = frozenset({"create", "update", "patch"})
 _NEVER_DRY = _ENTERS | {"proxy", "token"}
+_KUBECTL = re.compile(r"kubectl[-_.]?v?[\d.]*\Z")
+#: The groups a component reports its events in. Another API may have a resource of that name.
+_EVENTS = frozenset({"", "events.k8s.io"})
+#: Commands that ask for nothing when the object is already as they want it.
+_MAY_ASK_NOTHING = frozenset({"kubectl apply", "kubectl set image"})
 #: How long a command whose end was never written down may have run.
 UNENDED = dt.timedelta(hours=2)
 #: How far from a command that names the object a write still says that the two clocks disagree.
@@ -64,7 +70,8 @@ def write_down(folder: Path, said: Obj) -> None:
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(folder / COMMANDS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        os.write(fd, (canonical(said) + "\n").encode())
+        # A newline before it too: a line that was cut off, by a full disk say, must not take this one with it.
+        os.write(fd, ("\n" + canonical(said) + "\n").encode())
     finally:
         os.close(fd)
 
@@ -90,21 +97,28 @@ class Command:
         return self.ended or self.began + UNENDED
 
 
-def commands(folder: Path) -> list[Command]:
+class Record(list[Command]):
+    """The commands that were written down, and how many lines were not readable as one."""
+
+    unread: int = 0
+
+
+def commands(folder: Path) -> Record:
     try:
         text = (folder / COMMANDS).read_text(encoding="utf-8")
     except FileNotFoundError:
-        return []
+        return Record()
     except (OSError, UnicodeError) as exc:
         raise ConfigError("what the hooks wrote down could not be read") from exc
     return parse(text)
 
 
-def parse(text: str) -> list[Command]:
-    """The commands of a record. A line that is not one ends in an error: what it hid would not be known."""
+def parse(text: str) -> Record:
+    """The commands of a record. A line that is not an entry is counted, and nothing is a pass while there is one."""
     running: dict[str, Command] = {}
     done: list[Command] = []
-    for n, line in enumerate(text.removesuffix("\n").split("\n") if text else [], 1):
+    unread = 0
+    for line in filter(str.strip, text.split("\n")):
         try:
             e = sanitize.loads_bounded(line, 16)
             at = _when(e["at"])
@@ -120,9 +134,11 @@ def parse(text: str) -> list[Command]:
             elif (c := running.pop(mark, None)) is not None:
                 c.ended, c.failed = max(at, c.began), e["failed"] is True
                 done.append(c)
-        except (ValueError, KeyError, TypeError, OverflowError) as exc:
-            raise ConfigError(f"line {n} of what the hooks wrote down is not an entry of theirs") from exc
-    return sorted([*done, *running.values()], key=lambda c: c.began)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            unread += 1
+    out = Record(sorted([*done, *running.values()], key=lambda c: c.began))
+    out.unread = unread
+    return out
 
 
 def _keys(names: list[Obj]) -> Iterable[Key]:
@@ -177,6 +193,12 @@ class Write:
     def key(self) -> Key:
         return self.group, self.resource, self.sub, self.ns, self.name, self.verb
 
+    @property
+    def tool(self) -> str:
+        """kubectl names itself by the file it was started from: kubectl.exe, kubectl1.35."""
+        name = self.agent.lower().removesuffix(".exe")
+        return "kubectl" if _KUBECTL.match(name) else name
+
 
 @dataclass
 class Log:
@@ -193,7 +215,7 @@ class Log:
 
 
 def _changes(e: Any) -> bool:
-    if e.resource in _QUESTIONS or (e.resource == "events" and e.verb in _DRY):
+    if e.resource in _QUESTIONS or (e.resource == "events" and e.group in _EVENTS and e.verb in _DRY):
         return False
     if e.dry_run and e.verb in _DRY and e.sub not in _NEVER_DRY:
         return False
@@ -209,6 +231,7 @@ def read(lines: Iterable[str]) -> Log:
     log = Log()
     seen: set[Any] = set()
     asked_for: dict[Any, frozenset[str]] = {}
+    answered: set[Any] = set()
     for line in lines:
         text = line.strip()
         if not text:
@@ -234,18 +257,22 @@ def read(lines: Iterable[str]) -> Log:
             if not _changes(e):
                 continue
             users = frozenset({e.authenticated, e.user} - {""})
-            # A client chooses the id of its own requests, so the id alone does not say that two are the same.
-            key = (e.request, e.verb, e.what, users)
+            # Before it is answered a request says neither the name of what it creates nor whom it is done as.
+            asked = (e.request, e.verb, e.group, e.resource, e.sub)
             if item.get("stage") == "RequestReceived":
-                asked_for[key] = users
+                asked_for[asked] = users
                 continue
+            answered.add(asked)
+            # A long request is logged at more than one stage. A client chooses the id of its own requests, so the id
+            # alone does not say that two are the same, and one that was refused never stands for one that was not.
+            key = (e.request, e.verb, e.what, users, e.refused)
             if key in seen:
-                continue  # a long request is logged at more than one stage
+                continue
             seen.add(key)
             agent = str(item.get("userAgent") or "").split("/")[0].split(" ")[0]
             log.writes.append(Write(when, e.verb, e.group, e.resource, e.sub, e.ns, e.name, users, agent, e.refused))
     for key, users in asked_for.items():
-        if key not in seen:
+        if key not in answered:
             log.unanswered.update(users)
     log.writes.sort(key=lambda w: w.when)
     return log
@@ -262,14 +289,59 @@ class _Running:
         self.slack = slack
         self.ends: list[tuple[dt.datetime, int, Command]] = []
         self.tools: Counter[str] = Counter()
+        self.names: Counter[Key] = Counter()
 
     def at(self, when: dt.datetime) -> None:
         while self.left and self.left[-1].began - self.slack <= when:
             c = self.left.pop()
             heapq.heappush(self.ends, (c.until + self.slack, id(c), c))
             self.tools.update(c.tools)
+            self.names.update(c.names)
         while self.ends and self.ends[0][0] < when:
-            self.tools.subtract(heapq.heappop(self.ends)[2].tools)
+            c = heapq.heappop(self.ends)[2]
+            self.tools.subtract(c.tools)
+            self.names.subtract(c.names)
+
+
+class _Asking:
+    """The commands of one tool that ask one thing of one object and are known to have ended.
+
+    Each accounts for one write. Of those a write fits, the one that ends first is taken: any other choice can leave
+    a later write without the only command it fits. Moments only go forward."""
+
+    def __init__(self, slack: dt.timedelta) -> None:
+        self.slack = slack
+        self.left: list[Command] = []  # the latest first, once `sort` ran
+        self.open: list[tuple[dt.datetime, int, Command]] = []
+        self.past: dt.datetime | None = None  # when the last one ended that nothing was found of
+
+    def sort(self) -> None:
+        self.left.sort(key=lambda c: c.began, reverse=True)
+
+    def take(self, when: dt.datetime) -> Command | None:
+        while self.left and self.left[-1].began - self.slack <= when:
+            c = self.left.pop()
+            heapq.heappush(self.open, (c.until, id(c), c))
+        while self.open and self.open[0][0] + self.slack < when:
+            self.past = heapq.heappop(self.open)[0]
+        return heapq.heappop(self.open)[2] if self.open else None
+
+    def off(self, when: dt.datetime) -> dt.timedelta | None:
+        """How far away the nearest one is, when that is near enough to say that two clocks disagree."""
+        far = [when - self.past] if self.past else []
+        far += [self.left[-1].began - when] if self.left else []
+        return min(far) if far and min(far) <= NEAR else None
+
+
+def _asking(ran: list[Command], slack: dt.timedelta) -> dict[tuple[str, Key], _Asking]:
+    out: dict[tuple[str, Key], _Asking] = {}
+    for c in ran:
+        for tool in c.tools if c.ended else ():
+            for key in c.names:
+                out.setdefault((tool, key), _Asking(slack)).left.append(c)
+    for held in out.values():
+        held.sort()
+    return out
 
 
 def compare(ran: list[Command], log: Log, account: str, skew: float = 5.0) -> Obj:
@@ -284,11 +356,7 @@ def compare(ran: list[Command], log: Log, account: str, skew: float = 5.0) -> Ob
     clusters = sorted({c.cluster for c in ran if c.cluster})
     writes = [w for w in log.writes if account in w.users]
     groups: dict[str, list[Write]] = {k: [] for k in ("seen", "kind", "inside", "unseen", "before", "apart", "refused")}
-    by_key: dict[Key, list[Command]] = {}
-    for c in ran:
-        for key in c.names:
-            by_key.setdefault(key, []).append(c)
-    used: set[tuple[int, Key]] = set()
+    asking = _asking(ran, slack)
     running = _Running(ran, slack)
     gap = dt.timedelta(0)
     for w in writes:
@@ -299,26 +367,17 @@ def compare(ran: list[Command], log: Log, account: str, skew: float = 5.0) -> Ob
             groups["before"].append(w)
             continue
         running.at(w.when)
-        named = [c for c in _around(by_key.get(w.key, []), w.when) if w.agent.lower() in c.tools]
-        mine = next(
-            (
-                c
-                for c in named
-                if c.ended and c.began - slack <= w.when <= c.ended + slack and (id(c), w.key) not in used
-            ),
-            None,
-        )
-        if mine is not None:
-            used.add((id(mine), w.key))
+        held = asking.get((w.tool, w.key))
+        if held and (mine := held.take(w.when)):
             mine.found += 1
             groups["seen"].append(w)
-        elif running.tools[w.agent.lower()] > 0:
+        elif running.tools[w.tool] > 0 or running.names[w.key] > 0:
             groups["kind"].append(w)
         elif running.ends:
             groups["inside"].append(w)
-        elif off := [d for c in named if c.ended and (d := _off(c, w)) <= NEAR and (id(c), w.key) not in used]:
+        elif held and (off := held.off(w.when)) is not None:
             groups["apart"].append(w)
-            gap = max(gap, min(off))
+            gap = max(gap, off)
         else:
             groups["unseen"].append(w)
     # A command that went through and left nothing in the log: another cluster, another account or a log with holes.
@@ -326,8 +385,8 @@ def compare(ran: list[Command], log: Log, account: str, skew: float = 5.0) -> Ob
     missing = [
         c
         for c in ran
-        # An apply asks for nothing when the objects are as its files say.
-        if c.names and not c.found and not c.failed and c.ended and first and last and "apply" not in c.kind
+        if c.names and not c.found and not c.failed and c.ended and first and last
+        if not set(c.kind.split(", ")) <= _MAY_ASK_NOTHING
         if first <= c.began and c.ended <= last
     ]
     why = []
@@ -340,6 +399,8 @@ def compare(ran: list[Command], log: Log, account: str, skew: float = 5.0) -> Ob
     if len(clusters) > 1:
         why.append(f"the commands went to {len(clusters)} clusters: say which one wrote this log (--cluster), one of "
                    f"{', '.join(map(sanitize.visible, clusters[:5]))}")  # fmt: skip
+    if n := getattr(ran, "unread", 0):
+        why.append(f"{n} lines of what the hooks wrote down are not an entry of theirs")
     if log.unread:
         why.append(f"{log.unread} lines of the audit log could not be read")
     if n := log.unanswered[account]:
@@ -347,7 +408,9 @@ def compare(ran: list[Command], log: Log, account: str, skew: float = 5.0) -> Ob
     if groups["before"] and ran:
         why.append(f"{len(groups['before'])} writes are older than the first command that was written down")
     if groups["kind"]:
-        why.append(f"{len(groups['kind'])} writes fit a command only by its tool and its time")
+        why.append(
+            f"{len(groups['kind'])} writes fit a command only by its tool and time, or by its object and not its tool"
+        )
     if groups["apart"]:
         far = int(gap.total_seconds())
         why.append(f"{len(groups['apart'])} writes are up to {far} seconds away from the command that names them, so "
@@ -379,26 +442,20 @@ LIMITS = [
     "What the audit policy does not write, and what controllers do because of a change, is not in this.",
     "The record is a plain file on the agent's machine, and a client can name itself as it likes: an agent that sets "
     "out to hide a change here can. The audit log still has it.",
+    "One change to an object while a command that names it runs is taken for the command's. If the command itself "
+    "asked for nothing, somebody else may have made it.",
 ]
 
 
-def _around(held: list[Command], when: dt.datetime) -> list[Command]:
-    """The commands of one object that could have been running at about that time, the latest first."""
-    at = bisect.bisect_right(held, when + NEAR + dt.timedelta(minutes=10), key=lambda c: c.began)
-    return held[max(0, at - 50) : at][::-1]
-
-
-def _off(c: Command, w: Write) -> dt.timedelta:
-    return c.began - w.when if w.when < c.began else w.when - c.until
-
-
-def of_cluster(ran: list[Command], cluster: str | None) -> list[Command]:
+def of_cluster(ran: Record, cluster: str | None) -> Record:
     """The commands that went to one cluster, and those of which it was not written down."""
     if cluster is None:
         return ran
     if cluster not in {c.cluster for c in ran}:
         raise ConfigError(f"no command that was written down went to a cluster {cluster[:80]!r}")
-    return [c for c in ran if c.cluster in {"", cluster}]
+    out = Record(c for c in ran if c.cluster in {"", cluster})
+    out.unread = ran.unread
+    return out
 
 
 def _rows(writes: list[Write]) -> list[Obj]:
@@ -415,17 +472,22 @@ def _rows(writes: list[Write]) -> list[Obj]:
 
 
 def the_account(ran: list[Command], log: Log, skew: float) -> str:
-    """The one account with a write that is of a command, when nobody said which it is."""
-    users = {u for u, n in log.users.items() if n and not re.match(r"system:(?!serviceaccount:(?!kube-system:))", u)}
-    fits = []
-    for u in sorted(users):
-        if compare(ran, Log([w for w in log.writes if u in w.users]), u, skew)["counts"]["seen"]:
-            fits.append(u)
-        for c in ran:
-            c.found = 0
+    """The one account that asked for what a command asks for while it ran, when nobody said which it is."""
+    counted = log.users
+    users = {u for u in counted if not re.match(r"system:(?!serviceaccount:(?!kube-system:))", u)}
+    # For each thing a tool asked: when the commands began, and the latest end among those up to each of them.
+    held = {k: v.left[::-1] for k, v in _asking(ran, dt.timedelta(0)).items()}
+    began = {k: [c.began for c in v] for k, v in held.items()}
+    ends = {k: list(itertools.accumulate((c.until for c in v), max)) for k, v in held.items()}
+    slack = dt.timedelta(seconds=skew)
+    fits: set[str] = set()
+    for w in log.writes:  # one that was refused fits too: it may be the agent that was refused
+        at = bisect.bisect_right(began.get((w.tool, w.key), []), w.when + slack)
+        if at and ends[w.tool, w.key][at - 1] >= w.when - slack:
+            fits |= w.users & users
     if len(fits) == 1:
-        return fits[0]
-    known = ", ".join(sanitize.visible(u) for u in sorted(users, key=lambda u: -log.users[u])[:8]) or "none"
+        return fits.pop()
+    known = ", ".join(sanitize.visible(u) for u in sorted(users, key=lambda u: -counted[u])[:8]) or "none"
     raise ConfigError(f"name the account the agent uses with --account; accounts that wrote in this log: {known}")
 
 
