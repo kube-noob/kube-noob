@@ -481,7 +481,7 @@ def _unplaced_limitation(inv: ap.Inventory) -> str:
     )
 
 
-def _secret_refs(spec: dict[str, Any]) -> list[tuple[str, str]]:
+def _mounted_names(spec: dict[str, Any]) -> list[tuple[str, str]]:
     """(Secret name, field) for every Secret the pod spec reads: a `secret` volume, a projected `secret` source,
     `env[].valueFrom.secretKeyRef` and `envFrom[].secretRef`, in every kind of container."""
     out: list[tuple[str, str]] = []
@@ -694,7 +694,7 @@ def _site_graph(
         # of another type is known not to be one; a token Secret, or one the files do not carry, leaves the leg
         # open. Read live, Secrets are never read, so any Secret reference does (third review, item 5).
         maybe = [
-            (name, at) for name, at in _secret_refs(spec) if inv.live or (r.namespace, name) not in inv.other_secrets
+            (name, at) for name, at in _mounted_names(spec) if inv.live or (r.namespace, name) not in inv.other_secrets
         ]
         if maybe:
             for name, at in maybe[:MAX_NAMED]:

@@ -158,7 +158,7 @@ def test_the_node_counts_as_theirs_where_the_pod_can_take_it() -> None:
     r = _ask(_world(_pod(box={"securityContext": {"privileged": True}}), beside, far))
     assert r["verdict"] == "way-open" and "take over the node n1" in r["waysOpen"][0]
     assert r["onNode"]["pods"] == ["bank/pay-1"] and r["onNode"]["accounts"] == ["ServiceAccount bank/web"]
-    assert {"secret": "bank/card", "why": "in another pod of the node n1"} in r["rotate"]
+    assert {"name": "bank/card", "why": "in another pod of the node n1"} in r["rotate"]
     assert "bank/other" not in json.dumps(r["rotate"]) and "kubectl cordon n1" in respond.script(r, "cut")
 
 
@@ -188,7 +188,7 @@ def test_the_account_leaves_its_bindings_and_nobody_else_does() -> None:
     assert name == "web" and ops[-1]["value"] == [{"kind": "User", "name": "bob"}]
     assert ops[1] == {"op": "test", "path": "/subjects", "value": BIND["subjects"]}, "a later change is not lost"
     assert any("1 other pod of ServiceAccount shop/web will lose" in x for x in r["breaks"])
-    assert any(x["secret"] == "every Secret of shop" for x in r["rotate"])
+    assert any(x["name"] == "every Secret of shop" for x in r["rotate"])
 
 
 def test_rights_that_come_through_a_group_cannot_be_taken_from_one_account() -> None:
@@ -214,8 +214,8 @@ def test_what_its_token_did_is_told_from_what_others_did() -> None:
         _line("list", "configmaps", at="10:06:00", who="system:serviceaccount:shop:ci", loose=True, source="6.6.6.6"),
     )
     did, ways = r["did"], " ".join(r["waysOpen"])
-    assert did["secrets"] == ["shop/stripe"] and did["refused"] == 1
-    assert r["rotate"][0] == {"secret": "shop/stripe", "why": "read with the pod's token, by the audit log"}
+    assert did["opened"] == ["shop/stripe"] and did["refused"] == 1
+    assert r["rotate"][0] == {"name": "shop/stripe", "why": "read with the pod's token, by the audit log"}
     assert "it made cronjobs shop/backup" in ways and "gone-again" not in ways
     assert "it went into the pod shop/db-0" in ways and "a token for the account shop/ci" in ways
     assert did["elsewhere"][0]["from"] == "6.6.6.6" and "selfsubject" not in json.dumps(did["wrote"])
@@ -438,7 +438,7 @@ def test_what_outlives_the_pod_and_shows_in_the_objects_is_said() -> None:
     all_ = _o("RoleBinding", "peek", api=RBAC, roleRef={"kind": "Role", "name": "peek"},
               subjects=[{"kind": "Group", "name": "system:serviceaccounts"}])  # fmt: skip
     r = _ask(_world(_pod(), named, all_))
-    assert r["verdict"] == "way-open" and any(x["secret"] == "shop/admin-token" for x in r["rotate"])
+    assert r["verdict"] == "way-open" and any(x["name"] == "shop/admin-token" for x in r["rotate"])
 
 
 @pytest.mark.parametrize(("path", "read_only", "verdict"), [
