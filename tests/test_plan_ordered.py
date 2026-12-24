@@ -203,3 +203,40 @@ def test_recreate_does_not_wait() -> None:
 def test_a_lower_pod_that_only_starts_comes_first() -> None:
     r = _plan(RESTART, _world({0: {}, 1: CRASH}))
     assert r["blocks"][0].endswith("until you delete it after the change and pod shop/db-0, which is not ready now, is")
+
+
+def test_a_node_that_is_not_there_is_not_a_dead_one() -> None:
+    objects = _world({1: {}})
+    pod = next(o for o in objects if o["metadata"]["name"] == "db-1")
+    pod["metadata"]["deletionTimestamp"] = "2026-12-24T12:00:00Z"
+    pod["spec"]["nodeName"] = "n1"
+    other = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n2"}, "spec": {}}
+    silent = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}, "spec": {}}
+    for nodes in ([], [other], [silent]):
+        assert _plan(RESTART, [*objects, *nodes])["verdict"] == "not-determined"
+    dead = {**silent, "status": {"conditions": [{"type": "Ready", "status": "Unknown"}]}}
+    r = _plan(RESTART, [*objects, dead])
+    assert "until you remove its node or force its deletion after the change" in r["blocks"][0]
+
+
+@pytest.mark.parametrize("above", [{}, CRASH])
+def test_a_pod_above_one_that_only_starts_goes_in_a_moment(above: Obj) -> None:
+    objects = _world({1: {}, 2: above})
+    if not above:
+        objects[-1]["status"] = {"phase": "Failed"}
+    r = _plan("kubectl scale sts/db --replicas=1", objects)
+    assert r["verdict"] == "not-determined" and not r["blocks"]
+
+
+@pytest.mark.parametrize("status", ["x", 5, ["x"], True, {"conditions": 5}, {"containerStatuses": "x"}])
+def test_an_odd_status_is_no_allow_and_no_crash(status: Any) -> None:
+    for at in (0, 1):
+        objects = _world({})
+        objects[-1 - at]["status"] = status
+        for command in (RESTART, "kubectl scale sts/db --replicas=1"):
+            assert _plan(command, objects)["verdict"] != "allow"
+    node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}, "spec": {}, "status": {"conditions": 5}}
+    objects = [*_world({}), node]
+    objects[-2]["metadata"]["deletionTimestamp"] = "2026-12-24T12:00:00Z"
+    objects[-2]["spec"]["nodeName"] = "n1"
+    assert _plan(RESTART, objects)["verdict"] == "not-determined"

@@ -102,9 +102,10 @@ def among_those_that_go(go: list[Obj], on_dead_node: Callable[[Obj], bool]) -> t
         deleting = (p.get("metadata") or {}).get("deletionTimestamp")
         if deleting or (sick and p is not sick[-1] and p in sick):
             stop = _stop(p, on_dead_node)
-            # One that failed is looked at and never replaced here: it is one too many.
+            # It is the lowest one itself once those below it are ready, and then it goes. So it stays in the way only
+            # as long as the lowest does. One that failed is one too many here, and nothing makes it again.
             failed = not deleting and (p.get("status") or {}).get("phase") in {"Failed", "Succeeded"}
-            # Once the lowest has gone or recovered this one is the lowest, but it is asked first.
-            return gone, Stop(p, stop.why, stop.lasts or failed)
+            below = p is sick[-1] or _stop(sick[-1], on_dead_node).lasts
+            return gone, Stop(p, stop.why, (stop.lasts or failed) and below)
         gone.append(p)
     return gone, None

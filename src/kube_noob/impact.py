@@ -190,7 +190,8 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "": {"metadata.name": str, "metadata.namespace": str, "metadata.labels": dict, "metadata.annotations": dict,
          "metadata.ownerReferences": list, "metadata.ownerReferences[]": dict,
          "metadata.ownerReferences[].kind": str, "metadata.ownerReferences[].name": str},
-    "Pod": {"spec": dict, "spec.containers": list, "spec.containers[]": dict, "spec.containers[].ports": list,
+    "Pod": {"spec": dict, "status": dict,
+            "spec.containers": list, "spec.containers[]": dict, "spec.containers[].ports": list,
             "spec.containers[].ports[]": dict, "spec.containers[].env": list, "spec.containers[].env[]": dict,
             "spec.initContainers": list, "spec.initContainers[]": dict, "spec.initContainers[].ports": list,
             "spec.initContainers[].ports[]": dict, "spec.hostNetwork": bool, "status.podIP": str,
@@ -223,7 +224,7 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
     "PersistentVolume": {"spec": dict, "spec.persistentVolumeReclaimPolicy": str, "spec.capacity": dict},
     "Node": {"spec": dict, "spec.unschedulable": bool, "spec.taints": list, "spec.taints[]": dict, "status": dict,
-             "status.allocatable": dict},
+             "status.allocatable": dict, "status.conditions": list, "status.conditions[]": dict},
     "HorizontalPodAutoscaler": {"spec": dict, "spec.scaleTargetRef": dict},
     "PodDisruptionBudget": {"spec": dict, "spec.selector": dict, "spec.selector.matchLabels": dict,
                             "spec.selector.matchExpressions": list, "spec.selector.matchExpressions[]": dict,
@@ -976,7 +977,8 @@ class _Model:
             self.miss(f"the update of {who} starts only when pod {name} is ready, which it is not now: {stop.why}")
             return False
         held = _ordinal(stop.pod) < ordered.first_ordinal(o) + (rolling.get("partition") or 0)
-        then = "" if held else ". The new template does not reach that pod either, until you delete it after the change"
+        how = "delete it" if not _meta(stop.pod).get("deletionTimestamp") else "remove its node or force its deletion"
+        then = "" if held else f". The new template does not reach that pod either, until you {how} after the change"
         if then and stop.before is not None:
             then += f" and pod {_ns(stop.before)}/{_name(stop.before)}, which is not ready now, is"
         self.out.blocks.append(f"the update of {who} does not start: pod {name} is not ready ({stop.why}), and its "
@@ -1007,7 +1009,8 @@ class _Model:
         self.touched.add(_ns(o))
         self.waiting.add((_ns(o), _name(o)))
         self.stop(gone)
-        then = "" if within else ". Delete that pod to let it go on"
+        going = _meta(stop.pod).get("deletionTimestamp")
+        then = "" if within or going else ". Delete that pod to let it go on"
         self.out.blocks.append(
             f"{who} {does}: pod {name} is not ready ({stop.why}), and its controller waits for that{then}"
         )
@@ -1018,14 +1021,12 @@ class _Model:
         return any(d.get("kind") in {"ConfigMap", "Secret"} for d in self.documents)
 
     def _on_dead_node(self, pod: Obj) -> bool:
-        """A pod that is being deleted stays until its node says that it is gone."""
-        nodes, name = self.items("nodes"), _sub(pod, "spec", "nodeName")
-        node = next((n for n in nodes or [] if _name(n) == name), None)
-        if nodes is None or not name:
-            return False
-        said = _sub(node, "status", "conditions") or []
-        ready = [c for c in said if isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"]
-        return not ready
+        """A pod that is being deleted stays until its node says that it is gone. One whose node was removed is cleared
+        away by the cluster, and files need not hold the nodes, so only a node that is there and not ready counts."""
+        name = _sub(pod, "spec", "nodeName")
+        node = next((n for n in self.items("nodes") or [] if name and _name(n) == name), None)
+        said = [c.get("status") for c in _sub(node, "status", "conditions") or [] if c.get("type") == "Ready"]
+        return bool(said) and "True" not in said
 
     def drain(self) -> None:
         if len(self.args.positional) != 1:
