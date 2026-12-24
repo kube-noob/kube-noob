@@ -1569,7 +1569,7 @@ def _hook_proof(a: argparse.Namespace) -> int:
                 raise ConfigError("it reads the cluster (read-only): pass --cluster-enabled")
             book = proof.Book(s.data_dir)
             if a.hook_cmd == "before":
-                hook_proof.before(raw, book, lambda context: _live_world(s, context))
+                hook_proof.before(raw, book, lambda context: _live_world(s, context), _files_of)
             else:
                 said = hook_proof.after(raw, book, lambda context: _live_world(s, context)[0])
     except Exception as exc:  # noqa: BLE001 - it keeps a record and must not disturb the agent's command

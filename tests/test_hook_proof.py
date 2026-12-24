@@ -684,3 +684,25 @@ def test_the_install_command(
     assert main(["hook", "install", "--claude-code", "--prove", "--write"]) == 0
     written = (tmp_path / ".claude" / "settings.json").read_text()
     assert written.count("hook after --cluster-enabled") == 2 and written.count("hook before --cluster-enabled") == 1
+
+
+def test_an_applied_file_is_predicted_from_the_agents_directory(rig: Rig, tmp_path: Path) -> None:
+    from kube_noob.cli import _files_of
+
+    web = next(o for o in rig.world.objects if o["kind"] == "Deployment" and o["metadata"]["name"] == "web")
+    labels = {"app": "web"}
+    template = {"metadata": {"labels": labels}, "spec": {"containers": [{"name": "c"}]}}
+    web["spec"].update(selector={"matchLabels": labels}, template=template)
+    meta = {"name": "web", "namespace": "shop"}
+    file = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta, "spec": {**web["spec"], "replicas": 0}}
+    (tmp_path / "web.yaml").write_text(json.dumps(file), encoding="utf-8")
+
+    def before(command: str, cwd: Path) -> str | None:
+        raw = call("PreToolUse", command, cwd=str(cwd))
+        world = lambda _: (impact.LiveWorld(rig.world), "here", "shop")  # noqa: E731
+        return hook_proof.before(raw, rig.book, world, _files_of)
+
+    ident = before("kubectl apply -f web.yaml", tmp_path)
+    assert ident is not None and rig.book.load(ident)["verdict"] == "deny"
+    (tmp_path / "sub").mkdir()
+    assert before("kubectl apply -f ../web.yaml", tmp_path / "sub") is None, "outside the directory it is not read"
