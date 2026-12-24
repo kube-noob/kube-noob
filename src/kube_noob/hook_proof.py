@@ -64,15 +64,23 @@ def _mark(doc: Obj, command: str) -> Obj:
     }
 
 
-def before(raw: bytes, book: proof.Book, open_world: impact.OpenWorld) -> str | None:
-    """Keep a promise for this command; its id, or None when there is nothing to promise."""
+def before(
+    raw: bytes,
+    book: proof.Book,
+    open_world: impact.OpenWorld,
+    files_of: Callable[[Path], impact.Files] | None = None,
+) -> str | None:
+    """Keep a promise for this command; its id, or None when there is nothing to promise. ``files_of`` reads the files
+    a `kubectl apply -f` names, from the directory the agent runs it in."""
     call = _call(raw, (BEFORE,))
     if call is None:
         return None
     doc, command = call
     # An earlier call with this command was blocked, or it would have been taken: it must not stand in for this one.
     _forget(book, _mark(doc, command)["line"])
-    result, model = impact.study(command, open_world)
+    cwd = doc.get("cwd")
+    files = files_of(Path(cwd)) if files_of and isinstance(cwd, str) and Path(cwd).is_dir() else None
+    result, model = impact.study(command, open_world, files)
     if model is None:
         return None
     made = proof.promise(result, model, by=proof.HOOK)

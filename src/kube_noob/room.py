@@ -36,6 +36,8 @@ _NO_SCHEDULE = frozenset({"NoSchedule", "NoExecute"})
 _NATIVE = ("cpu", "memory", "ephemeral-storage", "pods")
 #: What `spec.resources` of a pod replaces the sum of its containers for.
 _POD_LEVEL = ("cpu", "memory")
+#: The API server holds a quantity in 63 bits. A file may hold any, and one of a million digits takes minutes.
+_MOST_DIGITS = 30
 
 
 class Unknown(Exception):
@@ -94,9 +96,12 @@ def _labels(o: Obj) -> dict[str, str]:
 
 def _sizes(v: Any, what: str) -> Sizes:
     try:
-        return {str(k): parse_quantity(x) for k, x in _dict(v, what).items()}
-    except (ValueError, TypeError):
+        out = {str(k): parse_quantity(x) for k, x in _dict(v, what).items()}
+    except (ValueError, TypeError, ArithmeticError):
         raise Unknown(f"{what} cannot be read") from None
+    if any(not n.is_finite() or n.adjusted() > _MOST_DIGITS for n in out.values()):
+        raise Unknown(f"{what} cannot be read")
+    return out
 
 
 def _add(a: Sizes, b: Sizes) -> Sizes:

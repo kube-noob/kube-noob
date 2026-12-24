@@ -10,7 +10,13 @@ env values and token-like strings in logs are redacted; arguments are validated 
 
 from __future__ import annotations
 
+import hmac
+import json
 import re
+import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -521,6 +527,47 @@ def _mask_header_values(v: Any) -> Any:
     return v
 
 
+#: Set while `kube-noob plan` reads for a `kubectl apply`: which fields the last file named decides what apply takes
+#: away, so that annotation is kept, with its values masked by the rules below. Nobody else gets it. Every masked value
+#: then carries a seal made with a key that lives only as long as the reading, so that a changed credential is seen
+#: to be another one and cannot be read or guessed from it.
+_KEEP_APPLIED: ContextVar[bytes | None] = ContextVar("keep_applied", default=None)
+
+
+@contextmanager
+def keeping_applied() -> Iterator[None]:
+    token = _KEEP_APPLIED.set(secrets.token_bytes(32))
+    try:
+        yield
+    finally:
+        _KEEP_APPLIED.reset(token)
+
+
+def masked(obj: dict[str, Any]) -> dict[str, Any]:
+    """An object from somewhere else, masked as one that was read from the cluster is, so the two can be compared."""
+    return dict(_redact_obj(obj))
+
+
+def _sealed(value: Any, shown: str) -> str:
+    key = _KEEP_APPLIED.get()
+    if key is None or shown == value:
+        return shown
+    return f"{shown}~{hmac.new(key, str(value).encode(), digestmod='sha256').hexdigest()[:24]}"
+
+
+def _applied(text: Any) -> str:
+    """What was applied last, masked like the object itself."""
+    if _KEEP_APPLIED.get() is None or not isinstance(text, str):
+        return "<redacted>"
+    from kube_noob.sanitize import loads_bounded
+
+    try:
+        found = loads_bounded(text)
+    except (ValueError, RecursionError):
+        return "<redacted>"
+    return json.dumps(_redact_obj(found)) if isinstance(found, dict) else "<redacted>"
+
+
 def _redact_obj(obj: Any, kind_hint: str | None = None) -> Any:
     """Redact everything that could carry a credential before it reaches a model: ConfigMap payloads, sensitive env
     values and annotations, last-applied configs, and credential-looking substrings in every other string."""
@@ -538,13 +585,15 @@ def _redact_obj(obj: Any, kind_hint: str | None = None) -> Any:
             if k == "annotations" and isinstance(v, dict):
                 out[k] = {
                     ak: (
-                        "<redacted>"
+                        _applied(av)
+                        if ak == "kubectl.kubernetes.io/last-applied-configuration"
+                        else _sealed(av, "<redacted>")
                         if "last-applied-configuration" in ak
                         or SENSITIVE_ENV.search(str(ak))
                         or (isinstance(av, str) and _SNIPPET_CREDENTIAL.search(av))
                         # haproxy-ingress sets a header from an annotation: its value is the header value.
                         or re.search(r"(?:^|\/)(?:request|response)-set-header$", str(ak)) is not None
-                        else _mask_annotation(redact_text(av))
+                        else _sealed(av, _mask_annotation(redact_text(av)))
                         if isinstance(av, str)
                         else av
                     )
@@ -568,7 +617,7 @@ def _redact_obj(obj: Any, kind_hint: str | None = None) -> Any:
                 continue
             if k == "env" and isinstance(v, list):
                 out[k] = [
-                    {**e, "value": "***"}
+                    {**e, "value": _sealed(e["value"], "***")}
                     if isinstance(e, dict) and "value" in e and SENSITIVE_ENV.search(str(e.get("name", "")))
                     else _redact_obj(e, kind)
                     for e in v
@@ -586,10 +635,10 @@ def _redact_obj(obj: Any, kind_hint: str | None = None) -> Any:
                 and isinstance(out_list[i + 1], str)
                 and _BARE_SECRET_FLAG.match(out_list[i])
             ):
-                out_list[i + 1] = "***"
+                out_list[i + 1] = _sealed(obj[i + 1], "***")
         return out_list
     if isinstance(obj, str):
-        return redact_text(obj)
+        return _sealed(obj, redact_text(obj))
     return obj
 
 

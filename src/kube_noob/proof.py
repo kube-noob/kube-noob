@@ -35,12 +35,13 @@ import datetime as dt
 import importlib
 import os
 import re
+import secrets
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from kube_noob import __version__, impact, sanitize
+from kube_noob import __version__, change, impact, sanitize
 from kube_noob.errors import ConfigError, KubeNoobError
 from kube_noob.receipt import canonical, digest_of, write_text
 from kube_noob.yamlio import json_document
@@ -69,7 +70,7 @@ AGREE = 10.0
 #: How long after the command is first seen to have run something on its way is waited for before what is not as
 #: promised may be a miss.
 MOVING = dt.timedelta(minutes=15)
-CLAIMS = ("stops", "replaced", "back", "stuck", "sized", "dark", "keeps", "lost", "kept")
+CLAIMS = ("stops", "replaced", "back", "stuck", "short", "sized", "dark", "keeps", "lost", "kept")
 
 
 class ProofError(KubeNoobError):
@@ -136,12 +137,14 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     """What ``plan`` claims, as facts to look up later. Raises when there is nothing that could be checked."""
     if result["blocks"]:
         raise ProofError("nothing to promise: plan says the command itself is refused or hangs")
+    if result["fights"]:
+        raise ProofError("nothing to promise: plan says that something else sets this back")
     if model is None or not model.effects:
         raise ProofError("nothing to promise: the command is not one plan models, or it names nothing that is there")
     if model.refused:
         raise ProofError("nothing to promise: a webhook that is down would refuse the new pods, which leaves no mark")
     if model.crowded:
-        raise ProofError("nothing to promise: some of the evicted pods have no room, and which ones is not predicted")
+        raise ProofError("nothing to promise: some of the new pods have no room, and which ones is not predicted")
     world = model.w
     if isinstance(world, impact.FileWorld):
         raise ProofError("a promise is made about a live cluster, and these objects come from files")
@@ -157,6 +160,18 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
             raise ProofError(f"{resource} {_path(seen)} is being deleted already, so whose doing it is cannot be told")
         if how == "restarted":
             seen["was"] = _restarted_at(o)
+        if how == "applied":
+            # A field that is taken away may be filled in again, so only what is set can be looked for.
+            seen["salt"] = secrets.token_hex(8)
+            seen["want"] = [
+                [path, mark]
+                for path, value in want
+                if value is not None
+                and (mark := change.digest(value, tuple(path), seen["salt"]))
+                != change.digest(impact._sub(o, "spec", *path), tuple(path), seen["salt"])
+            ]
+            if not seen["want"]:
+                raise ProofError(f"nothing to promise: what changes of {resource} {_path(seen)} leaves no mark")
         if how == "cordoned":
             node = next((n for n in world.items("nodes") or [] if impact._name(n) == seen["name"]), None)
             if node is None:
@@ -188,6 +203,13 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
             owner = _top_owner(world, p)
             if owner in back and impact._active(p) and impact._ready(p):
                 back[owner] += (impact._ns(p), impact._name(p)) not in model.stuck
+    for owner, left in model.short.items():
+        if owner in back:  # what a quota refuses does not come back
+            back[owner] = min(back[owner], left)
+    for ns, kind, name in model.short:
+        sets = {_above(o) for o in world.items("replicasets", ns) or []}
+        if kind not in {"Deployment", "ReplicaSet", "StatefulSet", "DaemonSet"} and (kind, name) not in sets:
+            raise ProofError(f"nothing to promise: {kind} {ns}/{name} does not say when a quota refuses its pods")
     stuck: dict[tuple[str, str, str], int] = {}
     for p in model.stuck.values():
         owner = _top_owner(world, p)
@@ -198,6 +220,7 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
         "replaced": [_at(p) for p in pods.values()],
         "back": [{"namespace": k[0], "kind": k[1], "name": k[2], "want": n} for k, n in sorted(back.items()) if n],
         "stuck": [{"namespace": k[0], "kind": k[1], "name": k[2], "want": n} for k, n in sorted(stuck.items())],
+        "short": [{"namespace": k[0], "kind": k[1], "name": k[2], "want": n} for k, n in sorted(model.short.items())],
         "sized": [
             {**_at(o), "resource": r, "kind": k, "want": want}
             for r, k, o, want in model.sized
@@ -214,7 +237,9 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
     if not any(claims[k] for k in CLAIMS):
         raise ProofError("nothing to promise: no running pod, answering Service or volume is touched by it")
     # A deny is scored when some of the harm it rests on can be looked up, and an allow when anything can.
-    harm = bool(claims["dark"] or claims["lost"] or claims["stuck"] or (claims["stops"] and result["ends"]))
+    harm = bool(
+        claims["dark"] or claims["lost"] or claims["stuck"] or claims["short"] or (claims["stops"] and result["ends"])
+    )
     scored = result["verdict"] == "allow" or (result["verdict"] == "deny" and harm)
     doc = {
         "schema": SCHEMA,
@@ -242,6 +267,11 @@ def _top_owner(world: World, pod: Obj) -> tuple[str, str, str] | None:
         rs = next((r for r in world.items("replicasets", ns) or [] if impact._name(r) == above.get("name")), None)
         above = (impact._controller(rs) if rs is not None else None) or above
     return ns, str(above.get("kind")), str(above.get("name"))
+
+
+def _above(o: Obj) -> tuple[str, str]:
+    above = impact._controller(o) or {}
+    return str(above.get("kind")), str(above.get("name"))
 
 
 def _restarted_at(o: Obj) -> str | None:
@@ -312,6 +342,11 @@ class _Look:
                 return f"{what} does not ask for {e['want']} pods"
             elif e["how"] == "restarted" and _restarted_at(now) == e["was"]:
                 return f"{what} was not restarted"
+            elif e["how"] == "applied" and not all(
+                change.digest(impact._sub(now, "spec", *path), tuple(path), e["salt"]) == mark
+                for path, mark in e["want"]
+            ):
+                return f"{what} does not carry the change"
             elif e["how"] == "cordoned":
                 if impact._sub(now, "spec", "unschedulable") is not True:
                     return f"{what} is not cordoned"
@@ -349,6 +384,8 @@ class _Look:
             )
             says = f"{b['kind']} {_path(b)} was to have {b['want']} pods no node takes and has {n}"
             self.expect("stuck", n >= b["want"], says)
+        for b in c.get("short", ()):  # a promise made before G625 has none
+            self.short(b)
         for b in c["back"]:
             # An autoscaler or a person may ask for fewer by now, and those are all it owes.
             asked = self.asked(b)
@@ -402,14 +439,57 @@ class _Look:
         self.unread += model.out.missing
         self.expect("sized", n == w["want"], f"{w['kind']} {_path(w)} was to be left with {w['want']} pods and has {n}")
 
+    def short(self, b: Obj) -> None:
+        """A workload a quota keeps from its pods: so many run, none is on its way out, and it is refused more."""
+        owner = (b["namespace"], b["kind"], b["name"])
+        mine = [p for p in (self.by_uid("pods", b["namespace"]) or {}).values() if _top_owner(self.w, p) == owner]
+        n = sum(map(impact._active, mine))
+        leaving = any(impact._meta(p).get("deletionTimestamp") for p in mine)
+        asked = self.asked(b)
+        refused = (asked is not None and n < asked) if b["kind"] == "StatefulSet" else self.failing(b)
+        self.moving |= leaving
+        says = f"{b['kind']} {_path(b)} was to be left with {b['want']} pods by a quota and has {n}"
+        if n == b["want"]:
+            says += ", but a pod is still stopping" if leaving else ", but nothing says that a new one is refused"
+        self.expect("short", n == b["want"] and refused and not leaving, says)
+
+    def failing(self, b: Obj) -> bool:
+        """Whether the workload says itself that it could not make a pod, or a ReplicaSet."""
+        ns = b["namespace"]
+        if b["kind"] == "DaemonSet":  # it has no condition for it: it wants more than it has
+            found = [o for o in self.w.items("daemonsets", ns) or [] if impact._name(o) == b["name"]]
+            return any(
+                (impact._sub(o, "status", "currentNumberScheduled") or 0)
+                < (impact._sub(o, "status", "desiredNumberScheduled") or 0)
+                for o in found
+            )
+        own = [o for o in self.w.items("deployments", ns) or [] if b["kind"] == "Deployment"]
+        own = [o for o in own if impact._name(o) == b["name"]]
+        sets = [
+            o
+            for o in self.w.items("replicasets", ns) or []
+            if (b["kind"], b["name"]) in {("ReplicaSet", impact._name(o)), _above(o)}
+        ]
+        return any(
+            (c.get("type"), c.get("status")) == ("ReplicaFailure", "True") or c.get("reason") == "ReplicaSetCreateError"
+            for o in [*own, *sets]
+            for c in _dicts(impact._sub(o, "status", "conditions"))
+        )
+
     def motion(self) -> None:
         """What the claims depend on and how it stands: the pods they name, the pods behind the Services they name, and
         the pods and the rollout of the workloads. Another pod of the namespace that comes and goes is no motion."""
         c = self.doc["claims"]
         named = {p["uid"] for k in ("stops", "replaced") for p in c[k]}
-        owners = {(x["namespace"], x["kind"], x["name"]) for k in ("back", "stuck", "sized") for x in c.get(k, ())}
+        owners = {
+            (x["namespace"], x["kind"], x["name"]) for k in ("back", "stuck", "short", "sized") for x in c.get(k, ())
+        }
         for ns in sorted(
-            {x["namespace"] for k in ("dark", "keeps", "stops", "replaced", "back", "sized") for x in c[k]}
+            {
+                x["namespace"]
+                for k in ("dark", "keeps", "stops", "replaced", "back", "short", "sized")
+                for x in c.get(k, ())
+            }
         ):
             wanted = {s["name"] for k in ("dark", "keeps") for s in c[k] if s["namespace"] == ns}
             behind = [
@@ -430,7 +510,7 @@ class _Look:
                 self.restarts |= failing
                 self.moving |= leaving or (impact._active(p) and ready is False and not failing)
         for e in self.doc["ran"]:
-            if e["how"] in {"replicas", "restarted"}:
+            if e["how"] in {"replicas", "restarted", "applied"}:
                 o = (self.by_uid(e["resource"], e["namespace"]) or {}).get(e["uid"]) or {}
                 self.moving |= _rolling(o)
 
@@ -548,6 +628,7 @@ def _touches(doc: Obj) -> Obj:
         for x in doc["ran"]
         if x["how"] in {"replicas", "absent"} and x["resource"] in impact._KIND_OF
     }
+    effects |= {f"{x['kind']} {_path(x)}" for x in c.get("short", ())}
     return {"effects": sorted(effects)}
 
 
@@ -829,8 +910,14 @@ _POD_TERMS: Obj = {"requiredDuringSchedulingIgnoredDuringExecution": [{
     "labelSelector": _SELECTOR, "topologyKey": "text", "namespaces": ["text"], "namespaceSelector": _SELECTOR,
 }]}  # fmt: skip
 _CONTAINER: Obj = {
-    "restartPolicy": "enum", "resources": {"requests": "sizes"},
+    "name": "text", "restartPolicy": "enum", "resources": {"requests": "sizes", "limits": "sizes"},
     "ports": [{"hostPort": "port", "protocol": "enum", "hostIP": "text"}],
+}  # fmt: skip
+#: What a pod counts for in a quota (kube_noob.quota).
+_POD_SIZE: Obj = {
+    "containers": [_CONTAINER], "initContainers": [_CONTAINER], "overhead": "sizes", "resources": {"requests": "sizes"},
+    "priorityClassName": "text", "activeDeadlineSeconds": "enum", "runtimeClassName": "text",
+    "affinity": {"podAffinity": _POD_TERMS, "podAntiAffinity": _POD_TERMS},
 }  # fmt: skip
 _FIELDS: Obj = {
     "apiVersion": "enum",
@@ -852,7 +939,13 @@ _FIELDS: Obj = {
             "host": "text", "http": {"paths": [{"backend": _BACKEND}]},
             "backendRefs": [{"name": "text", "namespace": "text", "kind": "enum"}],
         }],
-        "ports": [{"port": "port"}], "template": {"metadata": {"labels": "map"}},
+        "ports": [{"port": "port"}], "template": {"metadata": {"labels": "map"}, "spec": _POD_SIZE},
+        "hard": "sizes", "scopes": ["enum"],
+        "scopeSelector": {"matchExpressions": [{"scopeName": "enum", "operator": "enum", "values": ["text"]}]},
+        "limits": [{
+            "type": "enum", "default": "sizes", "defaultRequest": "sizes", "max": "sizes", "min": "sizes",
+        }],
+        "priorityClassName": "text", "activeDeadlineSeconds": "enum", "ordinals": {"start": "enum"},
         "unschedulable": "enum", "taints": [{"key": "text", "value": "text", "effect": "enum"}],
         "tolerations": [{"key": "text", "operator": "enum", "value": "text", "effect": "enum"}],
         "nodeSelector": "map", "priority": "enum", "preemptionPolicy": "enum", "overhead": "sizes",
@@ -869,12 +962,16 @@ _FIELDS: Obj = {
             "nodeTaintsPolicy": "enum",
         }],
         "volumes": [{"persistentVolumeClaim": {"claimName": "text"}, "emptyDir": "set", "ephemeral": "set"}],
-        "volumeClaimTemplates": [{"metadata": {"name": "text"}}],
+        "volumeClaimTemplates": [{
+            "metadata": {"name": "text"}, "spec": {"storageClassName": "text", "resources": {"requests": "sizes"}},
+        }],
         "persistentVolumeClaimRetentionPolicy": {"whenDeleted": "enum", "whenScaled": "enum"},
     },
     "status": {
         "phase": "enum", "conditions": [{"type": "enum", "status": "enum"}], "disruptionsAllowed": "enum",
         "desiredHealthy": "enum", "currentHealthy": "enum", "allocatable": "sizes", "resize": "enum",
+        "hard": "sizes", "used": "sizes", "qosClass": "enum", "desiredNumberScheduled": "enum",
+        "currentNumberScheduled": "enum",
     },
     "webhooks": [{
         "name": "text", "failurePolicy": "enum", "matchPolicy": "enum", "matchConditions": "set",
@@ -903,6 +1000,8 @@ _API_WORDS = frozenset({
     "secrets", "certificatesigningrequests", "kubernetes.io/metadata.name", "NoSchedule", "NoExecute",
     "PreferNoSchedule", "Equal", "Gt", "Lt", "Never", "PreemptLowerPriority", "Always", "default-scheduler",
     "DoNotSchedule", "ScheduleAnyway", "Honor", "TCP", "UDP", "SCTP", "PodResizePending",
+    "ResourceQuota", "LimitRange", "Container", "BestEffort", "NotBestEffort", "Terminating",
+    "NotTerminating", "PriorityClass", "CrossNamespacePodAffinity", "VolumeAttributesClass", "Burstable", "Guaranteed",
 })  # fmt: skip
 #: The annotations plan reads. Any other may hold anything, and is left out.
 _MARKS = (
@@ -926,6 +1025,13 @@ _PUBLIC = frozenset(
         "node.kubernetes.io/unschedulable",
     }
 )
+#: Names of resources and of what a quota counts that every cluster knows.
+_RESOURCES = frozenset({
+    "cpu", "memory", "storage", "ephemeral-storage", "pods", "count/pods", "requests.cpu", "requests.memory",
+    "requests.storage", "requests.ephemeral-storage", "limits.cpu", "limits.memory", "limits.ephemeral-storage",
+    "persistentvolumeclaims", "count/persistentvolumeclaims", "count/replicasets.apps",
+    "count/controllerrevisions.apps",
+})  # fmt: skip
 _TOKEN = re.compile(r"[^\W_]+")
 _AMOUNT = re.compile(r"\d{1,20}(\.\d{1,9})?([KMGTPE]i|[numkMGTPE])?\Z")
 _ORDINAL = re.compile(r"-\d{1,3}\Z")
@@ -997,13 +1103,16 @@ class _Names:
         """What is asked for or there: the amounts stay, and the name of a resource only one vendor has does not."""
         if not isinstance(value, dict):
             return self._odd(value)
-        plain = {"cpu", "memory", "ephemeral-storage", "pods"}
-        return {
-            k if k in plain or str(k).startswith("hugepages-") else self.text(str(k)): (
-                v if _AMOUNT.match(str(v)) else "x"
-            )
-            for k, v in value.items()
-        }
+        return {self._resource(str(k)): v if _AMOUNT.match(str(v)) else "x" for k, v in value.items()}
+
+    def _resource(self, name: str) -> str:
+        if name in _RESOURCES or name.removeprefix("requests.").startswith("hugepages-"):
+            return name
+        head, by_class, what = name.partition(".storageclass.storage.k8s.io/")
+        if by_class:
+            return f"{self.text(head)}{by_class}{what if what in _RESOURCES else self.text(what)}"
+        kind = name.removeprefix("requests.")
+        return name[: len(name) - len(kind)] + self.text(kind)
 
     @staticmethod
     def _odd(value: Any) -> Any:
@@ -1069,7 +1178,7 @@ def _case(result: Obj, model: impact._Model) -> Obj:
     return {"command": command, "objects": text}
 
 
-_COUNTED = ("ends", "stops", "breaks", "interrupts", "strands", "destroys", "reduces")
+_COUNTED = ("ends", "stops", "breaks", "interrupts", "strands", "destroys", "reduces", "refuses", "fights")
 
 
 def case_text(doc: Obj, entry: Obj) -> str:
@@ -1099,6 +1208,7 @@ def _unnamed(why: str) -> str:
 _SAYS = {
     "stops": "pods stopped", "replaced": "pods replaced", "back": "workloads back to their ready pods",
     "stuck": "workloads with pods no node takes",
+    "short": "workloads a quota keeps from their pods",
     "sized": "workloads at their size",
     "dark": "Services dark as said", "keeps": "Services still answering", "lost": "volumes deleted",
     "kept": "volumes kept",

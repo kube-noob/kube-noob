@@ -1569,7 +1569,7 @@ def _hook_proof(a: argparse.Namespace) -> int:
                 raise ConfigError("it reads the cluster (read-only): pass --cluster-enabled")
             book = proof.Book(s.data_dir)
             if a.hook_cmd == "before":
-                hook_proof.before(raw, book, lambda context: _live_world(s, context))
+                hook_proof.before(raw, book, lambda context: _live_world(s, context), _files_of)
             else:
                 said = hook_proof.after(raw, book, lambda context: _live_world(s, context)[0])
     except Exception as exc:  # noqa: BLE001 - it keeps a record and must not disturb the agent's command
@@ -2572,9 +2572,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pl = sub.add_parser(
         "plan",
         help="What a kubectl command would stop, cut off and destroy, before it runs",
-        description="Reads one kubectl, oc or helm command (scale, delete, rollout restart, drain, helm uninstall) and "
+        description="Reads one kubectl, oc or helm command (apply -f, patch, set image, scale, delete, rollout "
+        "restart, drain, helm uninstall, create quota) and "
         "says what it does to what is running: the pods that stop, the Services left with no ready endpoint, the "
-        "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain. "
+        "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain, "
+        "the new pods a ResourceQuota refuses. "
         "The command is never run, nothing is changed and Secrets are never read. With --cluster-enabled the objects "
         "come from the context the command itself names, read-only; with -f from files you exported. Exit codes: 0 "
         "allow (everything it needed was read and nothing running loses its last pod, endpoint or volume), 1 deny "
@@ -6747,6 +6749,26 @@ def _live_world(s: Settings, context: str | None) -> tuple[Any, str | None, str 
     return impact.LiveWorld(backend), found, namespace
 
 
+def _files_of(cwd: Path) -> Any:
+    """What reads the files a planned command names: `verify`'s own reader, which stays inside the working directory."""
+
+    def read(paths: list[str]) -> list[str]:
+        import shlex
+
+        from kube_noob import verify
+
+        got = verify.plan(shlex.join(["kubectl", "apply", *[w for p in paths for w in ("-f", p)]]), cwd=cwd)
+        bad = [
+            *got.undetermined,
+            *[f"{s.uri}: {s.unreadable or s.skip}" for s in got.sources if s.unreadable or s.skip],
+        ]
+        if bad or not got.sources:
+            raise ValueError(f"its files could not be read: {bad[0] if bad else 'there are none'}")
+        return [s.text for s in got.sources]
+
+    return read
+
+
 def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     """`kube-noob plan` (G607): one command read as text, the objects read from the cluster it names or from files."""
     import shlex
@@ -6772,7 +6794,7 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.promise and a.file:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
-        result, model = impact.study(command, open_world)
+        result, model = impact.study(command, open_world, _files_of(Path.cwd()))
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None

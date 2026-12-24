@@ -1,0 +1,644 @@
+"""What an edited object does to what is running, for `kube-noob plan` (G626).
+
+`plan` reads `kubectl apply -f`, `kubectl patch` and `kubectl set image` as a change from one object to another
+(kube_noob.change) and asks what the controllers do about the difference: a new pod template is a rollout, another
+number of replicas a scale, a Service with other labels sends its traffic elsewhere, and an autoscaler with a lower
+maximum takes pods away. What it does not judge is said, and is no allow.
+"""
+
+from __future__ import annotations
+
+import functools
+import re
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
+
+from kube_noob import change, impact
+from kube_noob.audit.quantity import parse_quantity
+from kube_noob.impact import _count, _name, _ns, _strings, _sub
+
+if TYPE_CHECKING:
+    from kube_noob.impact import _Model
+
+Obj = dict[str, Any]
+
+_SCALED = ("Deployment", "StatefulSet", "ReplicaSet")
+_ROLLED = ("Deployment", "StatefulSet", "DaemonSet")
+#: The versions of each kind this judges. A Knative Service is no Service, and an old version may not be served.
+_VERSIONS = {
+    **dict.fromkeys((*_ROLLED, "ReplicaSet"), ("apps/v1",)), "Service": ("v1",), "ResourceQuota": ("v1",),
+    "HorizontalPodAutoscaler": ("autoscaling/v1", "autoscaling/v2"), "Ingress": ("networking.k8s.io/v1",),
+    "Job": ("batch/v1",), "CronJob": ("batch/v1",), "PersistentVolumeClaim": ("v1",), "ConfigMap": ("v1",),
+}  # fmt: skip
+_MOUNTED = "pods that mount it see the new content, and what they do with it is not judged"
+#: Kinds that stop no pod, take no endpoint and delete no volume by being applied.
+_QUIET = {
+    ("v1", "Secret"): f"{_MOUNTED}. Secrets are not read, so whether it is immutable and refused is not known",
+    ("v1", "ServiceAccount"): "", ("v1", "Namespace"): "its labels can decide which policies apply to new pods",
+    ("policy/v1", "PodDisruptionBudget"): "whether it blocks a drain is not judged",
+}  # fmt: skip
+#: What of a Service can change without anything that answers now going away.
+_HARMLESS = {"sessionAffinity", "sessionAffinityConfig", "clusterIP", "clusterIPs", "ports", "selector", "type",
+             "publishNotReadyAddresses", "allocateLoadBalancerNodePorts", "healthCheckNodePort"}  # fmt: skip
+#: What of a Job can still change.
+_JOB = {"parallelism", "suspend", "activeDeadlineSeconds", "backoffLimit", "ttlSecondsAfterFinished"}
+_CLUSTER_WIDE = {"Namespace"}
+#: What may be changed in the spec of a StatefulSet; the API server refuses the rest.
+_STATEFUL = {"replicas", "ordinals", "template", "updateStrategy", "revisionHistoryLimit", "minReadySeconds",
+             "persistentVolumeClaimRetentionPolicy"}  # fmt: skip
+
+
+def _plural(kind: str) -> str:
+    return next(p for p, k in impact._KIND_OF.items() if k == kind)
+
+
+# -- the three commands ---------------------------------------------------------------------------------------------
+
+
+def apply(m: _Model, documents: list[Obj]) -> None:
+    """`kubectl apply -f`: each object of the files, against the one that is there."""
+    if not documents:
+        raise impact._NotRead("its files hold no Kubernetes object")
+    if m.args.flags.get("--overwrite", "true").lower() in impact._FALSE:
+        raise impact._NotRead("with --overwrite=false kubectl stops where somebody else changed a field")
+    seen = set()
+    pairs = []
+    for o in documents:
+        kind, version, meta = str(o.get("kind")), str(o.get("apiVersion")), o.get("metadata")
+        if not isinstance(meta, dict) or not isinstance(meta.get("name"), str) or change.odd_key(o):
+            raise impact._NotRead(f"a {kind[:40]} in its files has no name, or a key that is no text")
+        ns = "" if kind in _CLUSTER_WIDE else str(meta.get("namespace") or m.ns)
+        who = f"{kind} {f'{ns}/' if ns else ''}{meta['name']}"
+        if (kind, ns, meta["name"]) in seen:
+            raise impact._NotRead(f"its files hold {who} twice")
+        seen.add((kind, ns, meta["name"]))
+        given = m.args.flags.get("--namespace")
+        if given and ns and ns != given:
+            m.out.blocks.append(f"{who} names another namespace than -n {given}, so kubectl refuses it")
+            continue
+        pairs.append((who, kind, version, ns, o))
+    _spaces(m, {ns for *_, ns, _ in pairs if ns} - {n for k, _, n in seen if k == "Namespace"})
+    judged: list[tuple[str, str, Obj | None, Obj]] = []
+    for who, kind, version, ns, wanted in pairs:
+        if (version, kind) in _QUIET:
+            if why := _QUIET[(version, kind)]:
+                m.out.notes.append(f"{who} is applied: {why}")
+        elif version not in _VERSIONS.get(kind, ()):
+            m.miss(f"{who} is applied as {version[:60]}, and what that does is not modelled")
+        elif kind == "ConfigMap":
+            _config(m, who, wanted, ns)
+        else:
+            plural = _plural(kind)
+            found = m.need(plural, ns, f"whether {who} is there already is not known")
+            if m.items(plural, ns) is None:
+                continue
+            live = next((x for x in found if _name(x) == _name(wanted)), None)
+            o = {**wanted, "metadata": {**wanted["metadata"], "namespace": ns}}
+            if live is None and any(who in x for x in m.out.missing):
+                continue  # it is there and could not be read
+            after = o if live is None else _merged(who, functools.partial(change.applied, live, o))
+            judged.append((who, kind, live, after))
+    _judge(m, judged, by_list=False)
+    m.out.notes.append(
+        "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
+    )
+
+
+def _spaces(m: _Model, wanted: set[str]) -> None:
+    there = m.items("namespaces")
+    if there is None:
+        m.miss("the namespaces could not be read, so whether the ones it applies to are there is not known")
+        return
+    for ns in sorted(wanted - {_name(n) for n in there}):
+        m.out.blocks.append(f"there is no namespace {ns}, so what is applied to it is refused")
+
+
+def _config(m: _Model, who: str, wanted: Obj, ns: str) -> None:
+    """A ConfigMap is not read: its content is nobody's business here. Only whether it is frozen is."""
+    m.out.notes.append(f"{who} is applied: {_MOUNTED}")
+    if wanted.get("immutable") is True:
+        m.miss(f"{who} is immutable, and if its content is another one the API server refuses it")
+
+
+def patch(m: _Model) -> None:
+    how = m.args.flags.get("--type", "strategic")
+    if how not in {"strategic", "merge"}:
+        raise impact._NotRead(f"a patch of type {how[:20]} is not modelled")
+    body = m.mask(_body(m.args.flags.get("--patch")))
+    judged = []
+    for plural, kind, name in impact._targets(m.args):
+        if kind not in _VERSIONS or not name:
+            raise impact._NotRead(f"patching a {kind} is not modelled, or it is not named in full")
+        for live in m.find(plural, kind, name):
+            who = f"{kind} {_ns(live)}/{name}"
+            judged.append((who, kind, live, _merged(who, functools.partial(change.patched, live, body, how))))
+    _judge(m, judged, by_list=how == "merge")
+
+
+def set_image(m: _Model) -> None:
+    images = dict(p.partition("=")[::2] for p in m.args.positional if "=" in p)
+    m.args.positional = [p for p in m.args.positional if "=" not in p]
+    if not images or not all(images.values()) or not all(re.match(r"(\*|[a-z0-9-]{1,63})\Z", n) for n in images):
+        raise impact._NotRead("it does not say which container gets which image")
+    judged = []
+    for plural, kind, name in impact._targets(m.args):
+        if kind not in _ROLLED or not name:
+            raise impact._NotRead(f"setting the image of a {kind} is not modelled, or it is not named in full")
+        for live in m.find(plural, kind, name):
+            spec = _sub(live, "spec", "template", "spec") or {}
+            boxes = {k: [dict(c) for c in spec.get(k) or [] if isinstance(c, dict)]
+                     for k in ("containers", "initContainers") if spec.get(k)}  # fmt: skip
+            names = {str(c.get("name")) for held in boxes.values() for c in held}
+            if lost := sorted(set(images) - names - {"*"}):
+                m.out.blocks.append(
+                    f"{kind} {_ns(live)}/{name} has no container named {lost[0]}, so kubectl refuses it"
+                )
+                continue
+            for c in (c for held in boxes.values() for c in held):
+                c["image"] = images.get(str(c.get("name")), images.get("*", c.get("image")))
+            template = {**live["spec"]["template"], "spec": {**spec, **boxes}}
+            judged.append((f"{kind} {_ns(live)}/{name}", kind, live,
+                           {**live, "spec": {**live["spec"], "template": template}}))  # fmt: skip
+    _judge(m, judged, by_list=False)
+
+
+def _body(text: str | None) -> Any:
+    from kube_noob.errors import KubeNoobError
+    from kube_noob.yamlio import load_documents
+
+    try:
+        docs = load_documents(text or "")
+    except KubeNoobError:
+        raise impact._NotRead("its patch cannot be read") from None
+    if len(docs) != 1 or not isinstance(docs[0].data, dict) or change.odd_key(docs[0].data):
+        raise impact._NotRead("its patch is not one object")
+    return docs[0].data
+
+
+def _merged(who: str, merge: Any) -> Obj:
+    try:
+        return dict(merge())
+    except change.NotMerged as exc:
+        raise impact._NotRead(f"what it makes of {who} is not known: {exc}") from None
+
+
+# -- one object -----------------------------------------------------------------------------------------------------
+
+
+def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_list: bool) -> None:
+    changing = []
+    for who, kind, before, after in judged:
+        if bad := impact._malformed(after, kind):
+            raise impact._NotRead(f"{who} would have a {bad} that is missing or not of its type")
+        if kind in {*_ROLLED, "ReplicaSet"} and not _sub(after, "spec", "template", "spec", "containers"):
+            m.out.blocks.append(f"{who} would have no container, so the API server refuses it")
+            continue
+        found = (
+            None
+            if before is None
+            else dict(change.differences(before.get("spec"), after.get("spec"), within="workload"))
+        )
+        if found == {}:
+            m.out.notes.append(f"{who} already is as this leaves it")
+            continue
+        changing.append((who, kind, before, after, {str(p[0]) for p in found or () if p}))
+        m.touched.add(_ns(after))
+        if before is not None:
+            m.effects.append(("applied", _plural(kind), before, _wanted(found or {})))
+    # What one object of the files does goes by the others as they will be. A quota is there first, whatever the order.
+    m.coming = {(_ns(o), _name(o)): o for _, kind, _, o, _ in changing if kind == "Service"}
+    for who, kind, before, after, _ in changing:
+        if kind == "ResourceQuota":
+            _quota(m, who, before, after)
+    for _, kind, _, after, _ in changing:
+        if kind == "HorizontalPodAutoscaler":
+            m.replaced_by[("horizontalpodautoscalers", _ns(after), _name(after))] = after
+    sized = {(kind, _ns(o), _name(o)): _replicas(o) for _, kind, _, o, _ in changing if kind in _SCALED}
+    for who, kind, before, after, changed in changing:
+        if kind in {*_ROLLED, "ReplicaSet"}:
+            _workload(m, who, kind, before, after, changed, by_list)
+        elif kind == "Service":
+            _service(m, who, before, after, changed)
+        elif kind == "HorizontalPodAutoscaler":
+            _autoscaler(m, who, after, sized)
+        elif kind == "Ingress":
+            _ingress(m, who, before, after)
+        elif kind == "Job":
+            _job(m, who, before, after, changed)
+        elif kind == "PersistentVolumeClaim":
+            _claim(m, who, before, after)
+        elif kind == "CronJob":
+            m.out.notes.append(f"{who} is applied: what its next run does is not judged")
+
+
+def _wanted(found: dict[change.Path, Any]) -> list[list[Any]]:
+    """The fields a change sets, for `prove` to look for. Without a number of replicas the API server sets one."""
+    return [[list(p), 1 if p == ("replicas",) and v is None else v] for p, v in found.items()]
+
+
+def _quota(m: _Model, who: str, before: Obj | None, after: Obj) -> None:
+    if before is not None and _scopes(before) != _scopes(after):
+        m.out.blocks.append(f"{who}: its scopes cannot be changed, so the API server refuses it")
+        return
+    then = m._edit_quota(before or {**after, "status": {}}, _sub(after, "spec", "hard") or {}, there=before is not None)
+    if then is not None:
+        m.replaced_by[("resourcequotas", _ns(after), _name(after))] = then
+
+
+def _job(m: _Model, who: str, before: Obj | None, after: Obj, changed: set[str]) -> None:
+    if before is None:
+        at_once = _sub(after, "spec", "parallelism")
+        if at_once is not None and (not isinstance(at_once, int) or isinstance(at_once, bool)):
+            raise impact._NotRead(f"{who} has a parallelism that is no count")
+        if _sub(after, "spec", "suspend") is not True:
+            m._ask("Job", after, "more", [], 1 if at_once is None else at_once)
+        m.out.notes.append(f"{who} is new; what it does is not judged")
+    elif fixed := sorted(changed - _JOB):
+        m.out.blocks.append(f"{who}: {fixed[0]} of a Job cannot be changed, so the API server refuses it")
+    else:
+        m.miss(f"{who} is changed while it may be running, and which of its pods stop is not modelled")
+
+
+def _claim(m: _Model, who: str, before: Obj | None, after: Obj) -> None:
+    if before is None:
+        m.out.notes.append(f"{who} is new; whether it gets a volume and a quota lets it in is not judged")
+        return
+    found = dict(change.differences(before.get("spec"), after.get("spec")))
+    size = found.pop(("resources", "requests", "storage"), None)
+    if found:
+        what = ".".join(map(str, next(iter(found))))
+        m.out.blocks.append(f"{who}: {what} of a claim cannot be changed, so the API server refuses it")
+        return
+    try:
+        old = parse_quantity(_sub(before, "spec", "resources", "requests", "storage"))
+        smaller = size is None or parse_quantity(size) < old
+    except (ValueError, TypeError, ArithmeticError):
+        raise impact._NotRead(f"{who} has a size that is no amount") from None
+    if smaller:
+        m.out.blocks.append(f"{who}: a claim cannot be made smaller, so the API server refuses it")
+    else:
+        m.out.notes.append(f"{who} grows; whether its storage class allows that is not judged")
+
+
+def _scopes(quota: Obj) -> Any:
+    return change.plain([_sub(quota, "spec", "scopes"), _sub(quota, "spec", "scopeSelector")])
+
+
+def _replicas(o: Obj) -> int:
+    n = _sub(o, "spec", "replicas")
+    return 1 if n is None else int(n)
+
+
+def _labels(o: Obj) -> dict[str, str]:
+    return _strings(_sub(o, "spec", "template", "metadata", "labels"))
+
+
+def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, changed: set[str], by_list: bool) -> None:
+    if impact.selects(_sub(after, "spec", "selector"), _labels(after)) is False:
+        m.out.blocks.append(f"{who}: its selector does not match the labels of its pods, so the API server refuses it")
+        return
+    if before is None:
+        if kind == "DaemonSet":
+            if m.need("resourcequotas", _ns(after), "whether a quota refuses the new pods is not known"):
+                m.miss(f"{who} is new, and how many pods it wants from the quota there is not worked out")
+        elif n := _replicas(after):
+            m.started.append(impact._from_template(after))
+            m._ask(kind, after, "more", [], n)
+            m.autoscaled(kind, after, n, n)
+        m.out.notes.append(f"{who} is new; whether its pods find a node and become ready is not judged")
+        return
+    if "selector" in changed:
+        m.out.blocks.append(f"{who}: its selector cannot be changed, so the API server refuses it")
+        return
+    if kind == "StatefulSet" and (fixed := sorted(changed - _STATEFUL)):
+        m.out.blocks.append(f"{who}: {fixed[0]} of a StatefulSet cannot be changed, so the API server refuses it")
+        return
+    m.managed(before, who)
+    have, want = (_replicas(before), _replicas(after)) if kind in _SCALED else (0, 0)
+    base = after if kind == "DaemonSet" else {**after, "spec": {**after["spec"], "replicas": have}}
+    if want != have:
+        if _sub(after, "spec", "replicas") is None:
+            m.out.notes.append(f"{who}: what is applied no longer names replicas, and without it the API server sets 1")
+        m._scale_one(kind, base, want)
+    if want == 0 and kind in _SCALED:
+        return
+    if "template" not in changed:
+        if changed & {"paused", "strategy", "updateStrategy"} and (why := _pending(m, kind, before)):
+            m.miss(
+                f"{who} {why}, and this can set it going: which pods it replaces, and how many at once, is not known"
+            )
+        return
+    old, new = _sub(before, "spec", "template"), _sub(after, "spec", "template")
+    if kind == "ReplicaSet":
+        m.out.notes.append(f"{who}: its pods keep running as they are, and only new ones follow the template")
+        return
+    _taken_out(m, who, old, new, by_list)
+    if kind == "Deployment" and _sub(after, "spec", "paused") is True:
+        m.out.notes.append(f"{who} is paused, so its pods stay as they are until it is resumed")
+        return
+    if kind == "DaemonSet" and not _still_wanted_there(m, who, after, old, new):
+        return
+    m.changed[(kind, _ns(after), _name(after))] = before
+    m._restart_one(kind, base)
+    m.relabelled.append((kind, base))
+    m.out.notes.append(
+        f"whether the new pods of {who} start and become ready (image, command, config, admission) is not judged"
+    )
+
+
+def _pending(m: _Model, kind: str, before: Obj) -> str:
+    """Why its pods are not all made from the template it has now, or "" when its status or ReplicaSet says they are."""
+    status = _sub(before, "status") or {}
+    if kind == "StatefulSet":
+        now, then = status.get("currentRevision"), status.get("updateRevision")
+        return "" if now and now == then else "has an update that waits, or does not say that it has none"
+    if kind == "DaemonSet":
+        done, all_of_them = status.get("updatedNumberScheduled"), status.get("desiredNumberScheduled")
+        return "" if done is not None and done == all_of_them else "has pods of an older template, or does not say"
+    wants = change.plain(_sub(before, "spec", "template"))
+    for r in m.items("replicasets", _ns(before)) or []:
+        if impact._owned_by(r, "Deployment", before) and _replicas(r):
+            made = change.plain(_sub(r, "spec", "template") or {})
+            made.get("metadata", {}).get("labels", {}).pop("pod-template-hash", None)
+            if made != wants:
+                return "has pods of an older template"
+    return ""
+
+
+def _still_wanted_there(m: _Model, who: str, after: Obj, old: Any, new: Any) -> bool:
+    """A DaemonSet takes its pod off every node its template does not go to any more, all at once."""
+    from kube_noob import room
+
+    where = ("nodeSelector", "affinity", "tolerations", "nodeName", "hostNetwork")
+    if all(
+        change.plain({k: _sub(t, "spec", k)}) == change.plain({k: _sub(new, "spec", k)}) for t in (old,) for k in where
+    ):
+        return True
+    if change.plain(_sub(old, "spec", "tolerations")) != change.plain(_sub(new, "spec", "tolerations")):
+        m.miss(f"{who} tolerates other taints then, and from which nodes that takes its pods is not worked out")
+        return False
+    nodes = {_name(n): n for n in m.need("nodes", None, f"which nodes {who} still goes to is not known")}
+    here = [p for p in m.pods_of("DaemonSet", after) if impact._active(p)]
+    lost = []
+    for p in here:
+        node = nodes.get(str(_sub(p, "spec", "nodeName")))
+        try:
+            if node is None or not room._wants_node({"spec": _sub(new, "spec")}, node):
+                lost.append(p)
+        except room.Unknown as exc:
+            m.miss(f"which nodes {who} still goes to is not known: {exc}")
+            return False
+    if lost and nodes:
+        m.stop(lost)
+        m.out.ends.append(
+            f"{who} no longer goes to the nodes of {_count(len(lost), 'pod')}, and they are deleted at once"
+        )
+    m.miss(f"{who} goes to other nodes then, and how its other pods are replaced is not worked out")
+    return False
+
+
+def _taken_out(m: _Model, who: str, old: Any, new: Any, by_list: bool) -> None:
+    for part in ("containers", "initContainers"):
+        had, has = (
+            {str(c.get("name")) for c in _sub(t, "spec", part) or [] if isinstance(c, dict)} for t in (old, new)
+        )
+        if not (gone := sorted(had - has)):
+            continue
+        what = f"{who} loses its {'init ' if part[0] == 'i' else ''}container {', '.join(gone)}"
+        if by_list:
+            m.out.ends.append(f"{what}: a merge patch puts its list in place of the whole list that was there")
+        else:
+            m.out.notes.append(what)
+
+
+def ports(template: Any) -> set[str]:
+    """The names of the ports of a pod's containers, those of init containers that keep running included."""
+    spec = _sub(template, "spec") or {}
+    boxes = [c for c in spec.get("containers") or [] if isinstance(c, dict)]
+    boxes += [c for c in spec.get("initContainers") or [] if isinstance(c, dict) and c.get("restartPolicy") == "Always"]
+    found = [p for c in boxes for p in c.get("ports") or [] if isinstance(p, dict) and p.get("name")]
+    return {f"{p['name']}/{p.get('protocol') or 'TCP'}" for p in found}
+
+
+def _named(service: Obj) -> list[str]:
+    """The container ports a Service asks for by name, as `ports` gives them."""
+    held = [p for p in _sub(service, "spec", "ports") or [] if isinstance(p, dict)]
+    return [f"{p['targetPort']}/{p.get('protocol') or 'TCP'}" for p in held if isinstance(p.get("targetPort"), str)]
+
+
+def reaches(service: Obj, labels: dict[str, str], names: set[str]) -> bool:
+    """Whether a Service sends anything to such a pod: its selector matches, and one of its ports leads somewhere."""
+    selector = _strings(_sub(service, "spec", "selector"))
+    if not selector or not selector.items() <= labels.items():
+        return False
+    held = _sub(service, "spec", "ports") or []
+    return not held or len(_named(service)) < len(held) or bool(set(_named(service)) & names)
+
+
+def _lost_ports(service: Obj, names: set[str]) -> list[str]:
+    return sorted({n.partition("/")[0] for n in _named(service) if n not in names})
+
+
+def reroute(m: _Model) -> None:
+    """Which running pods each Service has now and has no more afterwards, and the other way round. A Service changes at
+    once and pods one after another, so what matters too is whom the new Service finds among the old pods."""
+    after_of: dict[tuple[str, str], tuple[dict[str, str], set[str], str]] = {}
+    spaces = {ns for ns, _ in m.coming}
+    for kind, o in m.relabelled:
+        whose = f"{kind} {_ns(o)}/{_name(o)}"
+        if (_ns(o), kind, _name(o)) in m.short:
+            m.miss(f"the rollout of {whose} stops half way, so which Services keep its old pods is not known")
+            continue
+        spaces.add(_ns(o))
+        for p in m.pods_of(kind, o):
+            names = ports(_sub(o, "spec", "template")) | _injected(m, kind, o, p)
+            after_of[(_ns(p), _name(p))] = (_labels(o), names, whose)
+    for ns in sorted(spaces):
+        # Pods that look the same to every Service are asked about once.
+        alike: dict[Any, list[tuple[str, str]]] = {}
+        for p in m.pods(ns):
+            if impact._active(p):
+                key = (ns, _name(p))
+                now = (_strings(impact._meta(p).get("labels")), ports(p), "")
+                looks = (*now, *after_of.get(key, now), impact._ready(p))
+                same = tuple(tuple(sorted(x.items() if isinstance(x, dict) else x)) if isinstance(x, dict | set) else x
+                             for x in looks)  # fmt: skip
+                alike.setdefault(same, []).append(key)
+        for s in m.need("services", ns, "whether a Service loses its pods is not known"):
+            _follow(m, s, m.coming.get((ns, _name(s)), s), alike)
+
+
+def _follow(m: _Model, old: Obj, new: Obj, alike: dict[Any, list[tuple[str, str]]]) -> None:
+    at = (_ns(old), _name(old))
+    who = f"Service {at[0]}/{at[1]}"
+    had_any = found_at_once = kept = False
+    for looks, keys in alike.items():
+        labels, names, _, labels2, names2, whose, ready = looks
+        now, then = (dict(labels), set(names)), (dict(labels2), set(names2))
+        had = reaches(old, *now) and _counts(old, ready)
+        has = reaches(new, *then) and _counts(new, ready)
+        had_any |= had
+        kept |= had and has
+        found_at_once |= reaches(new, *now) and _counts(new, ready)
+        if had and not has:
+            m.leaves.setdefault(at, set()).update(keys)
+            if whose:
+                bare = {**new, "spec": {**new["spec"], "ports": []}}
+                why = (f"no longer has a port named {', '.join(_lost_ports(new, then[1]))}" if reaches(bare, *then)
+                       else f"no longer has the labels {who} selects")  # fmt: skip
+                m.out.notes.append(f"{who}: a new pod of {whose} {why}")
+        elif has and not had:
+            m.joins.setdefault(at, set()).update(keys)
+        elif has and (lost := set(_lost_ports(new, then[1])) - set(_lost_ports(old, now[1]))):
+            port = ", ".join(sorted(lost))
+            m.out.breaks.append(f"{who} sends to the port named {port}, which the pods behind it no longer have")
+    if had_any and at in m.joins and not kept:
+        m.miss(f"{who} sends to other pods than before, and whether those answer the same is not known")
+    if had_any and not found_at_once:
+        m.gaps.add(at)
+
+
+def _counts(service: Obj, ready: bool | None) -> bool:
+    return ready is not False or _sub(service, "spec", "publishNotReadyAddresses") is True
+
+
+def _injected(m: _Model, kind: str, o: Obj, pod: Obj) -> set[str]:
+    """The names of ports of containers that something puts into the pods and that are in no template."""
+    before = m.changed.get((kind, _ns(o), _name(o)))
+    own = {c.get("name") for part in ("containers", "initContainers")
+           for c in _sub(before, "spec", "template", "spec", part) or [] if isinstance(c, dict)}  # fmt: skip
+    spec = _sub(pod, "spec") or {}
+    rest = {k: [c for c in spec.get(k) or [] if isinstance(c, dict) and c.get("name") not in own]
+            for k in ("containers", "initContainers")}  # fmt: skip
+    return ports({"spec": rest})
+
+
+def _service(m: _Model, who: str, before: Obj | None, after: Obj, changed: set[str]) -> None:
+    if before is None:
+        m.out.notes.append(f"{who} is new; whether a pod answers behind it is not judged")
+        return
+    a, b = _sub(before, "spec", "clusterIP"), _sub(after, "spec", "clusterIP")
+    if a and b and b != a and _sub(after, "spec", "type") != "ExternalName":
+        m.out.blocks.append(f"{who}: its clusterIP cannot be changed, so the API server refuses it")
+        return
+    kinds = [_sub(o, "spec", "type") or "ClusterIP" for o in (before, after)]
+    if "ExternalName" in kinds:
+        m.miss(f"{who} is an ExternalName before or after, and what answers then is not known")
+    if kinds[0] == "LoadBalancer" != kinds[1]:
+        m.out.breaks.append(f"{who} is no LoadBalancer any more, so its outside address goes away")
+    if kinds[0] == "NodePort" and kinds[1] == "ClusterIP":
+        m.out.breaks.append(f"{who} is no NodePort any more, so nothing outside reaches it through a node")
+    if other := sorted(changed - _HARMLESS):
+        m.miss(f"{who} changes its {', '.join(other)}, and who that cuts off is not known")
+    olds, news = _by_port(before), _by_port(after)
+    for port in sorted(set(olds) & set(news)):
+        if moved := [k for k in ("targetPort", "nodePort") if _to(olds[port], k) != _to(news[port], k)]:
+            if moved == ["targetPort"] and isinstance(news[port].get("targetPort"), str):
+                continue  # followed by its name
+            m.miss(f"{who} moves port {port} ({', '.join(moved)}), and whether something listens there is not known")
+    had, has = _service_ports(before), _service_ports(after)
+    if not (gone := had - has) and not (set(olds) - set(news)):
+        return
+    used = False
+    for resource, kind, _, _ in impact._FRONTS:
+        for f in m.items(resource, _ns(before)) or []:
+            if named := sorted(gone & set(_front_ports(f, _name(before)))):
+                used = True
+                m.out.breaks.append(f"{kind} {_ns(f)}/{_name(f)} sends to port {named[0]} of {who}, which goes away")
+    if not used and (lost := sorted(set(olds) - set(news))):
+        m.out.breaks.append(f"{who} no longer has port {', '.join(lost)}, and who uses it is not seen")
+
+
+def _by_port(o: Obj) -> dict[str, Obj]:
+    held = [p for p in _sub(o, "spec", "ports") or [] if isinstance(p, dict)]
+    return {f"{p.get('port')}/{p.get('protocol') or 'TCP'}": p for p in held}
+
+
+def _to(port: Obj, field: str) -> Any:
+    """A Service that names no target sends to the port of the same number, and gets a node port when it needs one."""
+    return port.get(field) if port.get(field) is not None else port.get("port") if field == "targetPort" else None
+
+
+def _service_ports(o: Obj) -> set[str]:
+    held = [p for p in _sub(o, "spec", "ports") or [] if isinstance(p, dict)]
+    return {str(p[k]) for p in held for k in ("port", "name") if p.get(k)}
+
+
+def _front_ports(front: Obj, service: str) -> Iterable[str]:
+    """The ports of a Service an Ingress or HTTPRoute names."""
+
+    def walk(v: Any) -> Iterable[str]:
+        if isinstance(v, dict):
+            inner = v.get("service")
+            if isinstance(inner, dict) and inner.get("name") == service and isinstance(inner.get("port"), dict):
+                yield from (str(x) for x in inner["port"].values())
+            if v.get("name") == service and isinstance(v.get("port"), int):
+                yield str(v["port"])
+            for x in v.values():
+                yield from walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                yield from walk(x)
+
+    return walk(front.get("spec"))
+
+
+def _ingress(m: _Model, who: str, before: Obj | None, after: Obj) -> None:
+    ns = _ns(after)
+    there = {_name(s): s for s in m.need("services", ns, f"whether {who} sends to Services that exist is not known")}
+    there |= {n: o for (space, n), o in m.coming.items() if space == ns}
+    if m.items("services", ns) is not None:
+        for name in sorted(impact._ingress_backends(after)):
+            if name not in there:
+                m.out.breaks.append(f"{who} sends to Service {ns}/{name}, which is not there")
+            elif lost := sorted(set(_front_ports(after, name)) - _service_ports(there[name])):
+                m.out.breaks.append(f"{who} sends to port {lost[0]} of Service {ns}/{name}, which has no such port")
+    if before is None:
+        return
+    olds, news = _by_host(before), _by_host(after)
+    for host in sorted(set(olds) - set(news)):
+        m.out.breaks.append(f"{who} no longer routes {host}")
+    rest = [{k: v for k, v in o["spec"].items() if k != "rules"} for o in (before, after)]
+    if change.plain(rest[0]) != change.plain(rest[1]) or any(olds[h] != news[h] for h in set(olds) & set(news)):
+        m.miss(f"{who} changes its paths, its backends or its class, and who that cuts off is not known")
+
+
+def _by_host(o: Obj) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for r in _sub(o, "spec", "rules") or []:
+        out.setdefault(str(r.get("host") or "any host"), []).append(change.plain(r))
+    return out
+
+
+def _autoscaler(m: _Model, who: str, after: Obj, sized: dict[tuple[str, str, str], int]) -> None:
+    """``sized`` holds the replicas of the workloads that change in the same command."""
+    ns, spec = _ns(after), after["spec"]
+    low, high = spec.get("minReplicas"), spec.get("maxReplicas")
+    low = 1 if low is None else low
+    if not all(isinstance(n, int) and not isinstance(n, bool) for n in (low, high)):
+        raise impact._NotRead(f"{who} has a minimum or maximum that is no count")
+    if low > high:
+        m.out.blocks.append(f"{who}: its minimum of {low} is above its maximum of {high}, so the API server refuses it")
+        return
+    ref = spec.get("scaleTargetRef") or {}
+    kind, name = str(ref.get("kind")), str(ref.get("name"))
+    for h in m.need("horizontalpodautoscalers", ns, "whether another autoscaler has the same target is not known"):
+        other = _sub(h, "spec", "scaleTargetRef") or {}
+        if _name(h) != _name(after) and (other.get("kind"), other.get("name")) == (kind, name):
+            m.out.fights.append(f"{who} and HorizontalPodAutoscaler {ns}/{_name(h)} both size {kind} {ns}/{name}")
+    if kind not in _SCALED:
+        m.miss(f"{who} scales a {kind}, which is not modelled")
+        return
+    target = next((o for o in m.need(_plural(kind), ns, f"the size of its target {name} is not known")
+                   if _name(o) == name), None)  # fmt: skip
+    now = sized.get((kind, ns, name), None if target is None else _replicas(target))
+    if now is None:
+        if m.items(_plural(kind), ns) is not None:
+            m.miss(f"{who} scales {kind} {ns}/{name}, which is not there")
+    elif now == 0:
+        m.out.notes.append(f"{who} does nothing while {kind} {ns}/{name} asks for 0 pods")
+    elif low <= now <= high:
+        m.out.notes.append(f"{who} keeps {kind} {ns}/{name} between {low} and {high}; it asks for {now} now")
+    elif target is not None and _replicas(target) == now:
+        m._scale_one(kind, target, high if now > high else low, by=who)
+    # Otherwise the size in the same files is the one that does not last, and `_Model.autoscaled` said so.

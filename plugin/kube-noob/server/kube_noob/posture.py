@@ -75,7 +75,8 @@ def crypto_posture() -> dict[str, Any]:
         ),
         "algorithms": (
             "SHA-256 (integrity, ids) and PBKDF2-HMAC-SHA256 (sealed Jira snapshot key) through hashlib; "
-            "HMAC constant-time compare of the HTTP bearer token; TLS through Python's ssl module; AES-256-GCM "
+            "HMAC constant-time compare of the HTTP bearer token, and HMAC-SHA256 seals of masked values; "
+            "TLS through Python's ssl module; AES-256-GCM "
             "for sealing a Jira snapshot through the cryptography package, whose wheel carries its own OpenSSL "
             "build; Ed25519 file signatures through the same package (the public key only is shipped); "
             "UUIDv5 (SHA-1, an identifier and not a security use) for OSCAL ids and UUIDv4 for a file "

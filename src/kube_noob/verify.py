@@ -825,9 +825,10 @@ def _redact(cmd: shell.Command) -> str:
         if (
             patch
             and (name in {"-p", "--patch"} or attached)
-            and (secret or "stringData" in (plain if attached else payload))
+            and (secret or _PATCHED_VALUES.search(plain if attached else payload))
         ):
-            # A patch of a Secret is the credential itself, whatever its keys are called.
+            # A patch of a Secret is the credential itself, whatever its keys are called. The content of a ConfigMap,
+            # an env value and an annotation can be one.
             text = "-p..." if attached else name + ("=..." if eq else "")
             skip_next = not eq and not attached and i + 1 < len(words)
         elif name in _CREDENTIAL_FLAGS or (login and name == "-p"):
@@ -856,6 +857,7 @@ def _redact(cmd: shell.Command) -> str:
     return " ".join(out)
 
 
+_PATCHED_VALUES = re.compile(r"\b(data|binaryData|stringData|value|annotations)\b[\"']?\s*:")
 #: An environment variable name that holds a credential, the shape KN-S013 reports for a literal env value.
 _ENV_SECRET = re.compile(
     r"^[A-Za-z_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL)"
