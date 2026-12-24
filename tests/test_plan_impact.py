@@ -38,6 +38,12 @@ def _pod(name: str, owner: Obj | None, labels: Obj, *, ready: bool = True, node:
     )  # fmt: skip
 
 
+def _node(name: str, *, labels: Obj | None = None, taints: list[Obj] | None = None, **allocatable: Any) -> Obj:
+    meta = {"labels": {"kubernetes.io/hostname": name, **(labels or {})}}
+    gives = {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "50Gi", "pods": "110", **allocatable}
+    return _o("Node", name, None, meta=meta, spec={"taints": taints or []}, status={"allocatable": gives})
+
+
 def shop() -> list[Obj]:
     """web (3 pods, Service, Ingress), db (StatefulSet, 2 pods, Service, volumes), worker (no Service), one bare pod."""
     web = _o("Deployment", "web", api="apps/v1", spec={"replicas": 3})
@@ -62,7 +68,7 @@ def shop() -> list[Obj]:
         for i, p in ((0, "Delete"), (1, "Retain"))
     ]
     return [
-        _o("Namespace", "shop", None), web, rs, worker, wrs, db, *claims, *volumes,
+        _o("Namespace", "shop", None), web, rs, worker, wrs, db, *claims, *volumes, *map(_node, ("n1", "n2", "n3")),
         *[_pod(f"web-1-{i}", rs, {"app": "web"}) for i in "abc"],
         _pod("worker-1-a", wrs, {"app": "worker"}),
         *[_pod(f"db-{i}", db, {"app": "db"}, node="n2") for i in (0, 1)],
