@@ -1649,6 +1649,41 @@ platforms call some of their own webhooks by URL, so on those the answer is not 
 it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
 every Kubernetes version kube-noob supports.
 
+### Is that security tool protecting anything?
+
+A tool can be installed and do nothing: every policy only reports, the sensor is not on the control-plane nodes, or its
+alerts go nowhere. Export the objects and ask:
+
+```bash
+kubectl get nodes -o yaml > export/nodes.yaml
+kubectl -n falco get pods,daemonsets,deployments,configmaps -o yaml > export/falco.yaml
+kubectl -n kyverno get deployments -o yaml > export/kyverno.yaml
+kubectl get clusterpolicies,validatingpolicies -A -o yaml > export/policies.yaml
+kube-noob posture guards -f export/
+```
+
+Export the namespace of each tool you run, and its policies: `constraints` for Gatekeeper,
+`validatingadmissionpolicies,validatingadmissionpolicybindings`, `tracingpolicies,tracingpoliciesnamespaced`,
+`kubearmorpolicies`, `nvsecurityrules,nvclustersecurityrules`, and `securedclusters,securitypolicies` for Red Hat ACS. A
+kind your cluster does not have makes `kubectl get` fail, and one file holds up to 1,000 objects. The answer lists:
+
+- **Policies:** which block and which only report, for Kyverno, Gatekeeper, ValidatingAdmissionPolicy, KubeArmor,
+  NeuVector and Red Hat ACS. A tool whose every policy only reports is a finding, except Red Hat ACS, and so is a Tetragon policy written to
+  stop an attack and set to `monitor`. Beside Kyverno 1.20 or later, a ClusterPolicy is one that no longer runs.
+- **Sensors:** the nodes where no pod of Falco, Tetragon, KubeArmor, NeuVector or the Red Hat ACS collector is Ready, and
+  the ones where it was killed for memory. Windows, Fargate and virtual nodes and nodes that are not Ready are named and
+  not counted. A Ready pod is not proof that a sensor sees anything; the canary of
+  `kube-noob posture tripwires` is.
+- **Falco's own settings:** every output off, every rule off, or alerts that only reach the pod's own log.
+
+It exits 0 when nothing was found, 1 when a tool is not protecting and 5 when something was not settled, such as a tool
+with no policy in the files, or a ClusterPolicy without the Deployment that shows which Kyverno runs. Whether the
+admission webhook itself is installed is not judged. Reporting first is often on purpose: `--accept` takes the text the report prints under a
+finding, and for a sensor it takes one node at a time, so a new node without a sensor is still said.
+
+Red Hat ACS keeps its built-in policies in Central, not in the cluster, so its answer is never complete here. CI holds
+what is said of Kyverno and ValidatingAdmissionPolicy to a real API server; the rest rests on each tool's documentation.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be

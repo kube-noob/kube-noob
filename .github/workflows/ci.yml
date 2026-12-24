@@ -1650,6 +1650,9 @@ jobs:
       - name: What an exemption covers, against Kyverno itself (G615)
         if: matrix.engine == 'kyverno'
         run: python scripts/exemption_kind_test.py
+      - name: Which policies block and which only report, against the API server (G619)
+        if: matrix.engine == 'kyverno'
+        run: python scripts/guards_kind_test.py
       - name: Attack-path scan ranks the planted path first, reading no Secrets (R3.2)
         if: matrix.engine == 'vap'
         run: python scripts/posture_kind_test.py
