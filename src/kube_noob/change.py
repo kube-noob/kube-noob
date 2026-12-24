@@ -25,6 +25,8 @@ Path = tuple[str | int, ...]
 #: The manager of what `kubectl apply` sets without --server-side.
 APPLIES = "kubectl-client-side-apply"
 LAST = "kubectl.kubernetes.io/last-applied-configuration"
+#: What kubectl and the Deployment controller write by themselves, which is nobody's change.
+THEIR_NOTES = frozenset({LAST, "deployment.kubernetes.io/revision"})
 #: The key by which the items of a list are told apart. `ports` has one in a container and another in a Service.
 _KEYS = {
     "containers": "name", "initContainers": "name", "ephemeralContainers": "name", "volumes": "name", "env": "name",

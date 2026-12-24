@@ -13,7 +13,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: plan-gate-reader}
 rules:
-- {apiGroups: [""], verbs: [list], resources: [limitranges, namespaces, nodes, persistentvolumeclaims, persistentvolumes, pods, resourcequotas, services]}
+- {apiGroups: [""], verbs: [list], resources: [limitranges, namespaces, nodes, persistentvolumeclaims, persistentvolumes, pods, resourcequotas, serviceaccounts, services]}
 - {apiGroups: ["admissionregistration.k8s.io"], verbs: [list], resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]}
 - {apiGroups: ["apps"], verbs: [list], resources: [daemonsets, deployments, replicasets, statefulsets]}
 - {apiGroups: ["autoscaling"], verbs: [list], resources: [horizontalpodautoscalers]}
@@ -24,7 +24,9 @@ rules:
 - {apiGroups: ["networking.k8s.io"], verbs: [list], resources: [ingresses, networkpolicies]}
 - {apiGroups: ["policy"], verbs: [list], resources: [poddisruptionbudgets]}
 - {apiGroups: ["policy.networking.k8s.io"], verbs: [list], resources: [adminnetworkpolicies, baselineadminnetworkpolicies, clusternetworkpolicies]}
+- {apiGroups: ["rbac.authorization.k8s.io"], verbs: [list], resources: [clusterrolebindings, clusterroles, rolebindings, roles]}
 - {apiGroups: ["route.openshift.io"], verbs: [list], resources: [routes]}
+- {apiGroups: ["scheduling.k8s.io"], verbs: [list], resources: [priorityclasses]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

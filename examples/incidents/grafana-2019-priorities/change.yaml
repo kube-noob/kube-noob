@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingester
+  namespace: customer
+  uid: customer-ingester
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: ingester
+  template:
+    metadata:
+      labels:
+        app: ingester
+    spec:
+      containers:
+      - name: ingester
+        image: registry.example.com/ingester:1.0
+        resources:
+          requests:
+            cpu: '4'
+            memory: 15G

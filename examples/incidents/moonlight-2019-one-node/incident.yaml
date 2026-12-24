@@ -1,0 +1,19 @@
+title: Three copies of the site, all on one node
+who: Moonlight
+when: 2019-01-18 to 2019-01-22
+source: https://updates.moonlightwork.com/outage-post-mortem-87370
+happened: The scheduler sometimes put all three copies of the website on the same node, beside other work that used
+  a lot of CPU. Nodes under full load crashed, the pods moved to the next one together, and that crashed too. In
+  the end every pod that served the web was down. Rules that keep the copies apart fixed the site; why the nodes
+  crashed was still open.
+rebuilt: Three copies on one of three nodes, with nothing that keeps them apart. The names and sizes are ours.
+ask:
+  tool: rehearse
+  nodes: []
+exit: 0
+says:
+- one drain may take all of them
+- Service web/website (3 ready pods)
+sees: part
+misses: 'The crash itself, and it is a warning here and no stop: a drain moves the pods, and a crash does not wait.'
+proof: rehearse-in-turn

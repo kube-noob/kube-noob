@@ -695,7 +695,37 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     label = {"pod-security.kubernetes.io/enforce": "restricted"}
     items.append({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": HOSTILE, "labels": label}})
     lone.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+    pool = tmp_path / "pool.json"
+    mine = {"name": HOSTILE, "namespace": "a", "labels": {"app": HOSTILE}}
+    held = {"nodeName": HOSTILE, "containers": [{"name": "c", "image": "x"}]}
+    budget = {"selector": {"matchLabels": {"app": HOSTILE}}, "minAvailable": 1}
+    counts = {"disruptionsAllowed": 0, "expectedPods": 1, "currentHealthy": 1, "desiredHealthy": 1}
+    ready = {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+    things = [
+        {"apiVersion": "v1", "kind": "Node", "metadata": {"name": HOSTILE}, "spec": {}, "status": {}},
+        {"apiVersion": "v1", "kind": "Pod", "metadata": mine, "spec": held, "status": ready},
+        {"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": mine, "spec": budget, "status": counts},
+    ]
+    pool.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": things}))
+    evidence, asked = tmp_path / "node.txt", tmp_path / "asked.json"
+    ident = "ab" * 32
+    rows = [
+        "kube-noob-node-evidence\t1", f"node\tkernel/hostname\t{plain}", "node\tkernel/cap_last_cap\t40",
+        "node\tnamespaces\t1 2 3 4 5 6", f"process\t9\t/kubepods/{ident}", f"status\tName:\t{plain}",
+        "status\tUid:\t0\t0\t0\t0", "status\tGid:\t0\t0\t0\t0", "status\tCapPrm:\t0", "status\tCapEff:\t0",
+        "status\tCapBnd:\t0", "status\tNoNewPrivs:\t0", "status\tSeccomp:\t0", f"label\t{plain}",
+        "namespaces\t7 8 9 10 11 6", "end\t9", "done\t1",
+    ]  # fmt: skip
+    evidence.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    wants = {"runAsNonRoot": True, "allowPrivilegeEscalation": False}
+    runs = {"name": HOSTILE, "containerID": f"containerd://{ident}", "state": {"running": {}}}
+    pod_spec = {"nodeName": HOSTILE, "containers": [{"name": HOSTILE, "image": "x", "securityContext": wants}]}
+    one = {"apiVersion": "v1", "kind": "Pod", "metadata": mine, "spec": pod_spec}
+    asked.write_text(json.dumps({**one, "status": {"containerStatuses": [runs]}}))
     return {
+        "NE": str(evidence),
+        "AP": str(asked),
+        "RN": str(pool),
         "ON": str(lone),
         "M": str(manifest),
         "A": str(anchored),
@@ -785,6 +815,14 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
+    # A process, its container, pod and node with the hostile name.
+    "posture applied": [
+        ["NE", "-f", "AP"],
+        ["--format", "yaml", "NE", "-f", "AP"],
+        ["--format", "json", "NE", "-f", "AP"],
+    ],
+    # A node, a pod and a budget that lets it not go, all with the hostile name.
+    "rehearse": [["-f", "RN", "--complete"], ["--format", "yaml", "-f", "RN"], ["--format", "json", "-f", "RN"]],
     # Deletes every Deployment of the namespace, so the hostile name is in the answer.
     "plan": [
         ["-f", "M", "--complete", "kubectl -n shop delete deploy --all"],
@@ -811,6 +849,10 @@ NOT_DRIVEN: dict[str, str] = {
         "answer in the agent's hook protocol, before the boundary is in place: nothing, or one JSON document whose "
         "text went through sanitize.one_line and which is ASCII; held in tests/test_hook_proof.py",
     ),
+    "undo": "reads a live cluster and a change kept from one; it writes through _tprint and _emit, and a script whose "
+    "hostile names are quoted for a shell, held in "
+    "tests/test_undo.py::test_the_script_is_one_a_shell_reads_whatever_the_names_hold",
+    "lab": "reads only the outages that ship with it; held in tests/test_lab.py",
     "prove": "reads a live cluster and a promise made on one; hostile text in its record is driven in "
     "tests/test_prove.py::test_hostile_text_in_the_record_reaches_no_terminal",
     "drill": "exits 5 on the shared fixture, which holds no audit log or sensor events to stage a drill on; it "

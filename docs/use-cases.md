@@ -86,8 +86,8 @@ kube-noob --format json audit -f k8s/ --platform openshift --compact
 
 Each rule's constant fields -- title, severity, remediation, citations, controls and the rest -- are collected
 once into a `ruleInfo` map keyed by rule id instead of being repeated on every finding that rule produced. On
-this repository's `examples/` directory that is 200 findings over 23 rules, and the JSON goes from 262 508 to
-119 358 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
+this repository's `examples/` directory that is 683 findings over 26 rules, and the JSON goes from 861 268 to
+314 650 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
 exactly. The MCP and HTTP tool takes the same thing as `compact: true`, off by default so the flat shape stays
 what it was. The exit code is the audit's either way, so a gate reads the same verdict with the flag as without.
 
@@ -1716,6 +1716,33 @@ An entry you wrote or changed yourself is left as it is. To remove them, delete 
 that before you go back to an older kube-noob: one that does not know these commands ends with exit code 2, which an agent
 takes as a block.
 
+### Put it back, and only it
+
+The change was wrong, and since then a colleague has raised a memory limit in the same Deployment. `kubectl rollout undo`
+and applying the old file take both back. This takes back the one:
+
+```bash
+kube-noob --cluster-enabled plan --keep-undo 'kubectl apply -f web.yaml -n shop'
+kubectl apply -f web.yaml -n shop
+kube-noob --cluster-enabled undo
+kube-noob --cluster-enabled undo --script > undo.sh
+```
+
+`plan --keep-undo` keeps on this machine what the command is about to change. `undo` compares that with what is there now.
+A field that still holds what the change put there goes back. One that somebody has set since is left alone and named, with
+who set it where the API server wrote that down, and then nothing of that object is touched. What was deleted is made
+again, and what was made is deleted, if nobody has changed it.
+
+Nothing is run for you. Each command in the script carries the state it was made for, so the API server refuses it when
+somebody comes in between; run `undo` again then.
+
+For an agent, `kube-noob hook install --prove` keeps this by itself around each of its commands. `kube-noob
+--cluster-enabled undo --agent --since 2h` then takes everything it changed in two hours as one change.
+
+Some things do not come back, and it says so: the data of a deleted volume, a deleted namespace, the content of a
+ConfigMap or Secret, and any value that looks like a credential, which is never written down. It exits 0 when all of it can
+be put back or already is, 1 when only part of it can and 5 when that could not be told.
+
 ### Did my agent change something that no command of it explains?
 
 A hook sees the commands an agent runs. It does not see another terminal with the same credential, a process the agent
@@ -1777,6 +1804,31 @@ platforms call some of their own webhooks by URL, so on those the answer is not 
 it to real clusters: it breaks a webhook on purpose and compares what the API server refuses with the prediction, on
 every Kubernetes version kube-noob supports.
 
+### Will this upgrade get to the end?
+
+An upgrade drains every node in turn. One budget that wants every copy running lets no pod go, and the upgrade hangs at
+that node, at night, half done. `kubectl drain --dry-run` looks at one node and does not ask the budgets.
+
+```bash
+kube-noob --cluster-enabled rehearse
+kube-noob --cluster-enabled rehearse -l node-role.kubernetes.io/worker
+kube-noob --cluster-enabled rehearse -l cloud.google.com/gke-nodepool=main --surge
+```
+
+It answers in two parts. What holds in whatever order the nodes go: the budgets that never let a pod go, with the nodes
+they stop the upgrade at, and the copies that the nodes left cannot hold. And what holds as things stand, node by node:
+the pods that wait and why each other node refuses them, the Services that go dark while the node is away, and the pods
+and volumes that are lost. It also names what is slow to stop and what has nothing to keep its copies apart.
+
+Without `--surge` a node comes back when it is done, as with kubeadm and OpenShift. With it a new node of the same shape
+is there first and the old one does not come back, as with most managed pools; a volume that lives on a node is then
+lost and not only away. The exit code is 0 when every node drains and nothing is lost or dark, 1 when something is, and
+5 when it could not be told.
+
+It takes one node at a time and judges each on what runs now. Two nodes at once leave less room, and are not predicted.
+It works on exported objects too (`-f`, with `--complete` when they are all there). CI drains every node of a real
+cluster with a client watching each Service, and compares, on every Kubernetes version kube-noob supports.
+
 ### Is that security tool protecting anything?
 
 A tool can be installed and do nothing: every policy only reports, the sensor is not on the control-plane nodes, or its
@@ -1811,6 +1863,49 @@ finding, and for a sensor it takes one node at a time, so a new node without a s
 
 Red Hat ACS keeps its built-in policies in Central, not in the cluster, so its answer is never complete here. CI holds
 what is said of Kyverno and ValidatingAdmissionPolicy to a real API server; the rest rests on each tool's documentation.
+
+### Did the settings arrive? What the kernel really applies
+
+A scanner reads what a manifest asks for. What a process gets is decided later, on the node, by the runtime, its
+settings, a hook and the kernel, and none of them reports back. A privileged container that also asks for
+`seccompProfile: RuntimeDefault` runs without a filter. `capabilities.add` gives nothing to a process that is not root.
+And whoever has been on the node may have made a read-only root writable, or put a shell into a container.
+
+```bash
+kube-noob posture applied --script > node-evidence.sh
+```
+
+Read it: it is about a hundred lines of shell that read `/proc` and `/sys`, print, and write nothing. It leaves out command
+lines and environments, since those hold passwords. Then run it on a node as root, with `sh node-evidence.sh > NODE.txt`.
+Where you have no shell there, a debug pod does. The first command prints the pod's name, which goes where `POD` is:
+
+```bash
+kubectl debug node/NODE --profile=sysadmin --image=busybox:1.36 -- chroot /host sh -c "$(cat node-evidence.sh)"
+kubectl logs POD > NODE.txt
+kubectl delete pod POD
+```
+
+Take it from the pod's log. In our own checks what `kubectl debug -i` printed did not arrive whole. Then:
+
+```bash
+kubectl get pods -A -o yaml > pods.yaml
+kube-noob posture applied NODE.txt -f pods.yaml
+```
+
+For each container it says what was asked, what the kernel has, and where a reason is known, why: seccomp, capabilities,
+`no_new_privs`, user and groups, read-only root and mounts, AppArmor, SELinux, namespaces and the memory limit. OPEN is less
+protection than was asked, SHORT is something asked for and not given. A process with more than its container was given is
+said first: those settings only ever get stricter from parent to child, so nothing in the container can have started it.
+What is in place and not asked for is listed too, which settles many a finding of a manifest scanner.
+
+It also names a container on the node that belongs to no pod, such as one somebody started with `ctr` or `podman`. The
+API server has never heard of it, so no policy, quota or audit log shows it. And where SELinux keeps containers apart, it
+names namespaces whose containers have the same categories, since nothing separates those. A container that hides in the
+cgroup of a pod you did not export is only counted: export all namespaces, or a real one is left to you.
+
+It exits 0 when everything is as asked, 1 when something is not and 5 when it could not be told, such as a container in a
+gVisor or Kata sandbox. The node's own kernel is the witness, so this does not prove that a node is clean. CI makes the
+pods, changes three of them on the node, starts a container without a pod, and compares what the script reads with what the kernel says inside.
 
 ### If somebody takes one node, what else do they get?
 
@@ -2513,7 +2608,7 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
-no other node takes, the new pods a quota or Pod Security refuses, and the connections a NetworkPolicy cuts. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+no other node takes, the new pods a quota or Pod Security refuses, the connections a NetworkPolicy cuts, and the accounts that lose a right they use. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
 It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`,
 `create quota` and `label namespace`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
@@ -2624,6 +2719,54 @@ Secret does to the pods that mount it, and most of what the API server's validat
 --dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
 a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
 that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
+
+#### Would it have said so in a real outage?
+
+```bash
+kube-noob lab
+kube-noob lab skyscanner-2021-namespaces
+```
+
+`lab` holds six outages that companies wrote about, each rebuilt as a small cluster with the link to what they wrote. It
+asks kube-noob about each as it would have been asked on that day, and says what of it kube-noob does not see. They are
+in [examples/incidents](../examples/incidents), so you can change one and ask again.
+
+#### Whom do the new pods push out?
+
+A new workload with a higher priority on a full cluster makes the scheduler evict other pods, and `kubectl apply` says
+nothing of it. With a default PriorityClass nobody even has to name one. `plan` says it for `apply` and `scale`:
+
+```text
+pushes out pods of a lower priority:
+  - Deployment new/ingester asks for 2 new pods of priority 500, and the nodes have room for 0: the scheduler evicts
+    pods of a lower priority to make more, from among those of shop/ingester
+```
+
+It says that somebody goes and from among whom; which ones is the scheduler's choice. New pods that would only wait are a
+note and no deny, since they hurt nobody and your autoscaler may add a node. It needs the nodes, pods and PriorityClasses.
+
+#### Who loses access when this role or binding goes?
+
+`kubectl delete rolebinding` and an edited Role report success. What breaks shows later, as a 403 in the log of some
+controller. `plan` reads roles, bindings and ServiceAccounts in `delete`, `apply` and `patch`:
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl delete clusterrolebinding metrics-reader'
+```
+
+```text
+takes away access that something running has:
+  - ServiceAccount monitoring/agent may no longer list pods, nodes, and 6 pods run as it (monitoring/agent-2x9kq, ...)
+```
+
+A right counts as lost only when nothing else gives it: every other binding of the account and of its groups is taken
+into account, and so are the ClusterRoles that collect the rules of others by label, such as `admin` and `view`. With
+`--format json` each right is listed under `access`. Where a ServiceAccount is deleted, the tokens of the pods that run
+as it end at once and no pod can be made again.
+
+It is a deny when running pods hold a token of the account, and not determined for people and for accounts no pod runs
+as, since who signs in from outside is not seen. The other way round, a change that gives somebody a right over the whole
+cluster that leads to more is a deny as well: reading every Secret, making pods, a token for any account.
 
 #### Which connections does this NetworkPolicy cut?
 

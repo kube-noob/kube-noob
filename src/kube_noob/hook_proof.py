@@ -28,7 +28,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from kube_noob import impact, proof, sanitize, unseen
+from kube_noob import impact, proof, sanitize, undo, unseen
 from kube_noob.receipt import digest_of, write_text
 
 Obj = dict[str, Any]
@@ -88,6 +88,9 @@ def before(
         _began(book, doc, command, since, model)
     if model is None:
         return None
+    # What it takes to put the command back (kube_noob.undo, G637): kept also where nothing can be promised.
+    with contextlib.suppress(undo.UndoError, OSError):
+        undo.Shelf(book.dir.parent).put(undo.keep(result, model, by=undo.HOOK), last=False)
     made = proof.promise(result, model, by=proof.HOOK)
     book.keep(made, last=False)
     write_text(_waiting(book, made["id"]), json.dumps({"id": made["id"], "made": made["made"], **_mark(doc, command)}))

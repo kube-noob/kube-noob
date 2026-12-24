@@ -1,0 +1,332 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: web
+  labels:
+    kubernetes.io/metadata.name: web
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kube-system
+  labels:
+    kubernetes.io/metadata.name: kube-system
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n1
+  labels:
+    kubernetes.io/hostname: n1
+spec: {}
+status:
+  allocatable:
+    cpu: '8'
+    memory: 32Gi
+    pods: '110'
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n2
+  labels:
+    kubernetes.io/hostname: n2
+spec: {}
+status:
+  allocatable:
+    cpu: '8'
+    memory: 32Gi
+    pods: '110'
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: n3
+  labels:
+    kubernetes.io/hostname: n3
+spec: {}
+status:
+  allocatable:
+    cpu: '8'
+    memory: 32Gi
+    pods: '110'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: website
+  namespace: web
+  uid: web-website
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: website
+  template:
+    metadata:
+      labels:
+        app: website
+    spec:
+      containers:
+      - name: website
+        image: registry.example.com/website:1.0
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: website-7c9
+  namespace: web
+  uid: web-website-7c9
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: website
+    uid: web-website
+    controller: true
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: website
+  template:
+    metadata:
+      labels:
+        app: website
+    spec:
+      containers:
+      - name: website
+        image: registry.example.com/website:1.0
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: website-7c9-a
+  namespace: web
+  uid: web-website-7c9-a
+  labels:
+    app: website
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: website-7c9
+    uid: web-website-7c9
+    controller: true
+spec:
+  containers:
+  - name: website
+    image: registry.example.com/website:1.0
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: website-7c9-b
+  namespace: web
+  uid: web-website-7c9-b
+  labels:
+    app: website
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: website-7c9
+    uid: web-website-7c9
+    controller: true
+spec:
+  containers:
+  - name: website
+    image: registry.example.com/website:1.0
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: website-7c9-c
+  namespace: web
+  uid: web-website-7c9-c
+  labels:
+    app: website
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: website-7c9
+    uid: web-website-7c9
+    controller: true
+spec:
+  containers:
+  - name: website
+    image: registry.example.com/website:1.0
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: website
+  namespace: web
+spec:
+  selector:
+    app: website
+  ports:
+  - port: 80
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: renderer
+  namespace: web
+  uid: web-renderer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: renderer
+  template:
+    metadata:
+      labels:
+        app: renderer
+    spec:
+      containers:
+      - name: renderer
+        image: registry.example.com/renderer:1.0
+        resources:
+          requests:
+            cpu: '4'
+            memory: 2Gi
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: renderer-7c9
+  namespace: web
+  uid: web-renderer-7c9
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: renderer
+    uid: web-renderer
+    controller: true
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: renderer
+  template:
+    metadata:
+      labels:
+        app: renderer
+    spec:
+      containers:
+      - name: renderer
+        image: registry.example.com/renderer:1.0
+        resources:
+          requests:
+            cpu: '4'
+            memory: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: renderer-7c9-a
+  namespace: web
+  uid: web-renderer-7c9-a
+  labels:
+    app: renderer
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: renderer-7c9
+    uid: web-renderer-7c9
+    controller: true
+spec:
+  containers:
+  - name: renderer
+    image: registry.example.com/renderer:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 2Gi
+  nodeName: n1
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: renderer-7c9-b
+  namespace: web
+  uid: web-renderer-7c9-b
+  labels:
+    app: renderer
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: renderer-7c9
+    uid: web-renderer-7c9
+    controller: true
+spec:
+  containers:
+  - name: renderer
+    image: registry.example.com/renderer:1.0
+    resources:
+      requests:
+        cpu: '4'
+        memory: 2Gi
+  nodeName: n2
+  priority: 0
+status:
+  phase: Running
+  conditions:
+  - type: Ready
+    status: 'True'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: renderer
+  namespace: web
+spec:
+  selector:
+    app: renderer
+  ports:
+  - port: 80
