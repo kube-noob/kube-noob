@@ -157,6 +157,8 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
             raise ProofError(f"{resource} {_path(seen)} is being deleted already, so whose doing it is cannot be told")
         if how == "restarted":
             seen["was"] = _restarted_at(o)
+        if how == "applied":
+            seen["was"] = impact._meta(o).get("generation") or impact._meta(o).get("resourceVersion")
         if how == "cordoned":
             node = next((n for n in world.items("nodes") or [] if impact._name(n) == seen["name"]), None)
             if node is None:
@@ -327,6 +329,10 @@ class _Look:
                 return f"{what} does not ask for {e['want']} pods"
             elif e["how"] == "restarted" and _restarted_at(now) == e["was"]:
                 return f"{what} was not restarted"
+            elif e["how"] == "applied" and e["was"] == (
+                impact._meta(now).get("generation") or impact._meta(now).get("resourceVersion")
+            ):
+                return f"{what} was not changed"
             elif e["how"] == "cordoned":
                 if impact._sub(now, "spec", "unschedulable") is not True:
                     return f"{what} is not cordoned"
@@ -490,7 +496,7 @@ class _Look:
                 self.restarts |= failing
                 self.moving |= leaving or (impact._active(p) and ready is False and not failing)
         for e in self.doc["ran"]:
-            if e["how"] in {"replicas", "restarted"}:
+            if e["how"] in {"replicas", "restarted", "applied"}:
                 o = (self.by_uid(e["resource"], e["namespace"]) or {}).get(e["uid"]) or {}
                 self.moving |= _rolling(o)
 
@@ -1158,7 +1164,7 @@ def _case(result: Obj, model: impact._Model) -> Obj:
     return {"command": command, "objects": text}
 
 
-_COUNTED = ("ends", "stops", "breaks", "interrupts", "strands", "destroys", "reduces", "refuses")
+_COUNTED = ("ends", "stops", "breaks", "interrupts", "strands", "destroys", "reduces", "refuses", "fights")
 
 
 def case_text(doc: Obj, entry: Obj) -> str:

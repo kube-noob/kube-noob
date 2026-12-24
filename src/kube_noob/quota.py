@@ -306,10 +306,31 @@ def _same(template: Obj, pod: Obj) -> bool:
     return bool(not wants or wants == _get(pod, "spec", "priorityClassName"))
 
 
-def shapes(template: Any, pods: list[Obj], ranges: Callable[[], list[Obj]]) -> list[Obj]:
+def _with_another(template: Any, before: Any, alive: Obj, ranges: list[Obj]) -> list[Obj]:
+    """The next pod after the template changed: what it gives now, and what was put into the pods that run besides
+    what the old template gave them."""
+    made, old = _from_template(template, ranges), _from_template(before, ranges)
+    if made is None or old is None:
+        raise Unknown("its template could not be read")
+    own = {str(c.get("name")) for c in _containers(old)}
+    spec, has = dict(made["spec"]), _dict(alive.get("spec"), "its spec")
+    for k in ("containers", "initContainers"):
+        extra = [c for c in _dicts(has.get(k), "its containers") if str(c.get("name")) not in own]
+        spec[k] = [*_dicts(spec.get(k), "its containers"), *extra]
+    if not spec.get("priorityClassName") and _get(before, "spec", "priorityClassName") is None:
+        spec["priorityClassName"] = has.get("priorityClassName")
+    bare = _from_template(before, [])
+    if not _same(old, alive) and (bare is None or not _same(bare, alive)):
+        raise Unknown("its pods do not ask for what their template gives, so what the next ones ask for is not known")
+    return [{**made, "spec": spec, "made": "pod"}]
+
+
+def shapes(template: Any, pods: list[Obj], ranges: Callable[[], list[Obj]], before: Any = None) -> list[Obj]:
     """What the next pod may look like: one of the pods that run, the template with its defaults, or either of the two
     when they do not agree (a LimitRange that changed, an autoscaler that sets requests, a pod resized in place)."""
     alive = max(pods, key=lambda p: str(_get(p, "metadata", "creationTimestamp") or ""), default=None)
+    if before is not None and alive is not None:
+        return _with_another(template, before, alive, ranges())
     try:
         made = _from_template(template, ranges())
     except Unknown:
@@ -501,6 +522,7 @@ class Ask:
     count: int
     leaves: list[Obj] = field(default_factory=list)
     template: Any = None
+    before: Any = None  # the template its pods were made from, when the command gives it another one
     down: int = 0
     surge: int = 0
     replicas: int = 0

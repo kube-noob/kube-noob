@@ -6728,6 +6728,26 @@ def _live_world(s: Settings, context: str | None) -> tuple[Any, str | None, str 
     return impact.LiveWorld(backend), found, namespace
 
 
+def _files_of(cwd: Path) -> Any:
+    """What reads the files a planned command names: `verify`'s own reader, which stays inside the working directory."""
+
+    def read(paths: list[str]) -> list[str]:
+        import shlex
+
+        from kube_noob import verify
+
+        got = verify.plan(shlex.join(["kubectl", "apply", *[w for p in paths for w in ("-f", p)]]), cwd=cwd)
+        bad = [
+            *got.undetermined,
+            *[f"{s.uri}: {s.unreadable or s.skip}" for s in got.sources if s.unreadable or s.skip],
+        ]
+        if bad or not got.sources:
+            raise ValueError(f"its files could not be read: {bad[0] if bad else 'there are none'}")
+        return [s.text for s in got.sources]
+
+    return read
+
+
 def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     """`kube-noob plan` (G607): one command read as text, the objects read from the cluster it names or from files."""
     import shlex
@@ -6753,7 +6773,7 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.promise and a.file:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
-        result, model = impact.study(command, open_world)
+        result, model = impact.study(command, open_world, _files_of(Path.cwd()))
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None

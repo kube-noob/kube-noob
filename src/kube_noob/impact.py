@@ -202,7 +202,8 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "LimitRange": {"spec": dict, "spec.limits": list, "spec.limits[]": dict},
     "CronJob": {"spec": dict, "spec.suspend": bool},
     "Job": {"spec": dict, "status": dict, "status.conditions": list},
-    "Service": {"spec": dict, "spec.selector": dict, "spec.type": str, "spec.publishNotReadyAddresses": bool},
+    "Service": {"spec": dict, "spec.selector": dict, "spec.type": str, "spec.publishNotReadyAddresses": bool,
+                "spec.ports": list, "spec.ports[]": dict},
     "PersistentVolumeClaim": {"spec": dict, "spec.volumeName": str},
     "PersistentVolume": {"spec": dict, "spec.persistentVolumeReclaimPolicy": str, "spec.capacity": dict},
     "Node": {"spec": dict, "spec.unschedulable": bool, "spec.taints": list, "spec.taints[]": dict, "status": dict,
@@ -224,6 +225,13 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
                   "spec.rules[]": dict, "spec.rules[].backendRefs": list, "spec.rules[].backendRefs[]": dict,
                   "spec.rules[].backendRefs[].name": str, "spec.rules[].backendRefs[].namespace": str},
 }  # fmt: skip
+for _kind in ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"):
+    _SHAPE[_kind] |= {
+        "spec.template": dict, "spec.template.metadata": dict, "spec.template.metadata.labels": dict,
+        "spec.template.spec": dict, "spec.template.spec.containers": list, "spec.template.spec.containers[]": dict,
+        "spec.template.spec.containers[].ports": list, "spec.template.spec.initContainers": list,
+        "spec.template.spec.initContainers[]": dict, "spec.template.spec.initContainers[].ports": list,
+    }  # fmt: skip
 _SELECTORS = ("namespaceSelector", "objectSelector")
 _WEBHOOK_SHAPE: dict[str, type | tuple[type, ...]] = {
     "webhooks": list, "webhooks[]": dict, "webhooks[].name": str, "webhooks[].failurePolicy": str,
@@ -351,6 +359,7 @@ class _Args:
     verb: str
     positional: list[str] = field(default_factory=list)
     flags: dict[str, str] = field(default_factory=dict)  # the last value given wins, as pflag sets it
+    files: list[str] = field(default_factory=list)  # every -f, in their order
 
 
 #: Flags that change nothing about what is affected, and whether each takes a value.
@@ -365,6 +374,8 @@ _FLAGS: dict[str, dict[str, bool]] = {
     "drain": {"--ignore-daemonsets": False, "--delete-emptydir-data": False, "--delete-local-data": False,
               "--force": False, "--grace-period": True, "--disable-eviction": False},
     "patch": {"--patch": True, "--type": True},
+    "apply": {"--filename": True, "--validate": False, "--overwrite": False, "--record": False},
+    "set_image": {"--record": False},
     "create": {"--hard": True, "--scopes": True, "--save-config": False},
     "uninstall": {"--keep-history": False, "--description": True, "--debug": False, "--no-hooks": False},
 }  # fmt: skip
@@ -378,7 +389,7 @@ class _NotRead(Exception):
 def _parse(verb: str, words: list[str]) -> _Args:
     out = _Args(verb)
     known = _COMMON | _FLAGS[verb]
-    short = _SHORT | ({"p": "--patch"} if verb == "patch" else {})
+    short = _SHORT | {"patch": {"p": "--patch"}, "apply": {"f": "--filename"}}.get(verb, {})
     if verb == "uninstall":
         known = {**known, "--kube-context": True}
     i = 0
@@ -402,6 +413,8 @@ def _parse(verb: str, words: list[str]) -> _Args:
                 raise _NotRead(f"{name} has no value")
             value, i = words[i + 1], i + 1
         out.flags[name] = value if known[name] or eq else "true"
+        if name == "--filename":
+            out.files += value.split(",")
         i += 1
     return out
 
@@ -415,6 +428,7 @@ class _Command:
     args: _Args
     context: str | None
     namespace: str | None
+    stdin: str | None = None  # what `-f -` reads, when the line itself holds it
 
 
 def read_command(text: str) -> _Command:
@@ -432,7 +446,8 @@ def read_command(text: str) -> _Command:
         raise _NotRead(f"it runs through {cmd.via[0][:40]}, which can change the kubeconfig or the identity it uses")
     if cmd.assignments:
         raise _NotRead(f"{cmd.assignments[0][:40]} is set in front of it, which can change the cluster it reaches")
-    if cmd.args_from_stdin or cmd.stdin is not None or cmd.source is not None:
+    here = cmd.stdin if cmd.stdin_kind in {"heredoc", "herestring"} and not cmd.stdin_dynamic else None
+    if cmd.args_from_stdin or (cmd.stdin is not None and here is None) or cmd.source is not None or cmd.cwd != "":
         raise _NotRead("it takes input this does not see")
     run_time = next((w for w in cmd.words if w.dynamic or w.glob), None)
     if run_time is not None:
@@ -462,29 +477,20 @@ def read_command(text: str) -> _Command:
         if then < 0:
             raise _NotRead("of `oc adm` only `oc adm drain` is modelled")
         sub, rest = "drain", rest[:then] + rest[then + 1 :]
+    if sub == "set":
+        then = next((i for i, w in enumerate(rest) if not w.startswith("-") and w == "image"), -1)
+        if then < 0:
+            raise _NotRead("of `set` only `set image` is modelled")
+        sub, rest = "set_image", rest[:then] + rest[then + 1 :]
     if sub not in _FLAGS or sub == "uninstall":
         raise _NotRead(
-            f"`{sub[:30]}` is not modelled (scale, delete, rollout restart, drain, helm uninstall and an edit of a "
-            "ResourceQuota are)"
+            f"`{sub[:30]}` is not modelled (apply, patch, scale, set image, delete, rollout restart, drain, create "
+            "quota and helm uninstall are)"
         )
     args = _parse(sub, rest)
-    return _Command(args, args.flags.get("--context"), args.flags.get("--namespace"))
-
-
-def _hard_of(patch: str | None) -> dict[str, Any]:
-    """What a patch of a ResourceQuota sets its limits to; None takes one away."""
-    from kube_noob.yamlio import load_documents
-
-    try:
-        docs = load_documents(patch or "")
-    except KubeNoobError:
-        raise _NotRead("its patch cannot be read") from None
-    data = docs[0].data if len(docs) == 1 else None
-    spec = data.get("spec") if isinstance(data, dict) and set(data) == {"spec"} else None
-    hard = spec.get("hard") if isinstance(spec, dict) and set(spec) == {"hard"} else None
-    if not isinstance(hard, dict) or any(str(k).startswith("$") for k in hard):
-        raise _NotRead("its patch does something else than set spec.hard")
-    return {str(k): v for k, v in hard.items()}
+    if here is not None and args.files != ["-"]:
+        raise _NotRead("it takes input this does not see")
+    return _Command(args, args.flags.get("--context"), args.flags.get("--namespace"), here)
 
 
 def _targets(args: _Args) -> list[tuple[str, str, str]]:
@@ -534,6 +540,7 @@ class Impact:
     destroys: list[str] = field(default_factory=list)  # volumes whose data is deleted
     blocks: list[str] = field(default_factory=list)  # what makes the command itself fail or hang
     refuses: list[str] = field(default_factory=list)  # new pods a ResourceQuota does not let in
+    fights: list[str] = field(default_factory=list)  # what something else in the cluster sets back
     later: list[str] = field(default_factory=list)  # what runs now and could not be made again
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
     notes: list[str] = field(default_factory=list)
@@ -572,6 +579,13 @@ class _Model:
         self._found: dict[tuple[str, str | None], list[Obj] | None] = {}
         self._sets: dict[str, dict[str, Obj]] = {}  # the ReplicaSets of a namespace by name
         self._owned: dict[str, dict[tuple[str, str], list[Obj]]] = {}
+        # What `apply`, `patch` and `set image` make of objects (kube_noob.edits, G626):
+        self.documents: list[Obj] = []
+        self.coming: dict[Key, Obj] = {}  # Services as they will be
+        self.changed: dict[tuple[str, str, str], Obj] = {}  # workloads with another pod template, as they are now
+        self.relabelled: list[tuple[str, Obj]] = []  # the same, as they will be
+        self.leaves: dict[Key, set[Key]] = {}  # running pods each Service has now and not afterwards
+        self.joins: dict[Key, set[Key]] = {}  # and the other way round
         self.short: dict[tuple[str, str, str], int] = {}  # workloads a quota leaves with fewer pods, and how many
 
     # reading
@@ -670,15 +684,18 @@ class _Model:
             for o in self.find(plural, kind, name):
                 self._scale_one(kind, o, want)
 
-    def _scale_one(self, kind: str, o: Obj, want: int) -> None:
+    def _scale_one(self, kind: str, o: Obj, want: int, by: str = "") -> None:
         who = f"{kind} {_ns(o)}/{_name(o)}"
         have = _sub(o, "spec", "replicas")
         have = 1 if have is None else have
         if not isinstance(have, int) or isinstance(have, bool):
             self.miss(f"{who} has a replica count this cannot read")
             return
-        self.managed(o, who)
-        self.autoscaled(kind, o, want)
+        if by:
+            self.out.notes.append(f"{by} sets {who} to {want}")
+        else:
+            self.managed(o, who)
+            self.autoscaled(kind, o, want, have)
         above = _controller(o)
         if above is not None:
             self.miss(f"{who} is owned by {above.get('kind')} {above.get('name')}, which sets its count back")
@@ -834,7 +851,8 @@ class _Model:
             self.out.notes.append(f"{who} has partition {held}: pods below that ordinal keep running as they are")
             if not pods:
                 return
-        self.effects.append(("restarted", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
+        if (kind, _ns(o), _name(o)) not in self.changed:
+            self.effects.append(("restarted", next(p for p, k, _ in _KINDS.values() if k == kind), o, None))
         self.touched.add(_ns(o))
         self.turned += pods
         n = len(pods)
@@ -1055,10 +1073,18 @@ class _Model:
         elif any(k.endswith("toolkit.fluxcd.io/name") for k in marks):
             self.out.notes.append(f"{who} is managed by Flux, which may put it back")
 
-    def autoscaled(self, kind: str, o: Obj, want: int) -> None:
+    def autoscaled(self, kind: str, o: Obj, want: int, have: int) -> None:
         for h in self.items("horizontalpodautoscalers", _ns(o)) or []:
             ref = _sub(h, "spec", "scaleTargetRef") or {}
             if isinstance(ref, dict) and ref.get("kind") == kind and ref.get("name") == _name(o):
+                low, high = _sub(h, "spec", "minReplicas"), _sub(h, "spec", "maxReplicas")
+                low = 1 if low is None else low
+                if want and isinstance(low, int) and isinstance(high, int) and not low <= want <= high:
+                    self.out.fights.append(
+                        f"HorizontalPodAutoscaler {_ns(h)}/{_name(h)} keeps {kind} {_ns(o)}/{_name(o)} between {low} "
+                        f"and {high}, so {want} does not last"
+                    )
+                    continue
                 does = "stops working while the count is 0" if want == 0 else "sets the count again"
                 self.out.notes.append(f"HorizontalPodAutoscaler {_ns(h)}/{_name(h)} targets it and {does}")
 
@@ -1078,6 +1104,8 @@ class _Model:
     def _ask(self, kind: str, o: Obj, how: str, pods: list[Obj], count: int, **more: Any) -> quota.Ask:
         ask = quota.Ask(f"{kind} {_ns(o)}/{_name(o)}", kind, o, how, pods, count, **more)
         ask.template = ask.template or _sub(o, "spec", "template")
+        if (before := self.changed.get((kind, _ns(o), _name(o)))) is not None and how != "more":
+            ask.before = _sub(before, "spec", "template")
         if count > 0:
             self.asks.append(ask)
         return ask
@@ -1155,14 +1183,14 @@ class _Model:
             if found:
                 self._quota_in(ns, found, [a for a in asks if _ns(a.workload) == ns])
 
-    def _next_pod(self, ns: str, template: Any, pods: list[Obj]) -> list[Obj]:
+    def _next_pod(self, ns: str, template: Any, pods: list[Obj], before: Any = None) -> list[Obj]:
         def ranges() -> list[Obj]:
             got = self.items("limitranges", ns)
             if got is None:
                 raise quota.Unknown(f"the LimitRanges in {ns} could not be read")
             return got
 
-        return quota.shapes(template, pods, ranges)
+        return quota.shapes(template, pods, ranges, before)
 
     def _quota_in(self, ns: str, found: list[Obj], asks: list[quota.Ask]) -> None:
         leaving = [p for p in self.pods(ns) if _meta(p).get("deletionTimestamp")
@@ -1171,7 +1199,7 @@ class _Model:
         try:
             q = quota.Quotas(found, leaving)
             for a in asks:
-                like.append(self._next_pod(ns, a.template, a.pods))
+                like.append(self._next_pod(ns, a.template, a.pods, a.before))
         except quota.Unknown as exc:
             self.miss(f"whether a quota in {ns} lets the new pods in is not known: {exc}")
             return
@@ -1298,19 +1326,22 @@ class _Model:
 
     # an edit of a quota: nothing stops now, and what is lost later may not come back
 
+    def apply(self) -> None:
+        from kube_noob import edits
+
+        if self.args.positional:
+            raise _NotRead("it names something besides its files")
+        edits.apply(self, self.documents)
+
     def patch(self) -> None:
-        targets = _targets(self.args)
-        if any(kind != "ResourceQuota" or not name for _, kind, name in targets):
-            raise _NotRead("of `patch` only a ResourceQuota named in full is modelled")
-        if len(targets) != 1:
-            raise _NotRead("it patches more than one ResourceQuota")
-        if self.args.flags.get("--type", "strategic") not in {"strategic", "merge"}:
-            raise _NotRead(f"a patch of type {self.args.flags['--type'][:20]} is not modelled")
-        change = _hard_of(self.args.flags.get("--patch"))
-        for plural, kind, name in targets:
-            for o in self.find(plural, kind, name):
-                hard = {**(_sub(o, "spec", "hard") or {}), **change}
-                self._edit_quota(o, {k: v for k, v in hard.items() if v is not None}, there=True)
+        from kube_noob import edits
+
+        edits.patch(self)
+
+    def set_image(self) -> None:
+        from kube_noob import edits
+
+        edits.set_image(self)
 
     def create(self) -> None:
         pos = self.args.positional
@@ -1393,6 +1424,10 @@ class _Model:
 
     def follow(self) -> None:
         self._quota()
+        if self.coming or self.relabelled:
+            from kube_noob import edits
+
+            edits.reroute(self)
         self._claims()
         self._services()
         self._floors()
@@ -1446,6 +1481,7 @@ class _Model:
         touched |= {_ns(p) for pods, _, _ in self.less for p in pods} | {
             _ns(p) for pods, _ in self.rolling for p in pods
         }
+        touched |= {k[0] for k in (*self.leaves, *self.joins)}
         dark: dict[Key, bool] = {}
         for ns in sorted(touched):
             pods = [p for p in self.pods(ns) if _active(p)]
@@ -1482,7 +1518,8 @@ class _Model:
             for x in self.rolling
             if any((_ns(p), _name(p)) in states for p in x[0])
         ]
-        if not deleted and not leaving and not shrinking and not rolling:
+        away = self.leaves.get((ns, _name(s)), set())
+        if not deleted and not leaving and not shrinking and not rolling and not away:
             return None
         if any(v is None for v in states.values()):
             self.miss(f"whether the pods behind {who} are ready is not recorded")
@@ -1495,7 +1532,11 @@ class _Model:
             return None
         if not before:
             return None  # it answered nobody before
-        after = sum(1 for k, v in states.items() if v and k not in self.stopped and k not in self.stuck)
+        after = sum(
+            1 for k, v in states.items() if v and k not in self.stopped and k not in self.stuck and k not in away
+        )
+        new = self.joins.get((ns, _name(s)), set())
+        after += sum(1 for p in pods if (_ns(p), _name(p)) in new and (any_state or _ready(p)))
         for group, gone, unready_first in shrinking:
             mine = [(_ns(p), _name(p)) for p in group]
             ready = sum(1 for k in mine if states.get(k))
@@ -1700,16 +1741,46 @@ def _shown(command: str) -> str:
     return " ; ".join(_redact(c) for c in line.commands)[:400]
 
 
+#: The text of the files a command names, or a ValueError that says why one cannot be read.
+Files = Callable[[list[str]], list[str]]
 OpenWorld = Callable[[str | None], tuple[World, str | None, str | None]]
 
 
-def plan(command: str, open_world: OpenWorld) -> dict[str, Any]:
+def plan(command: str, open_world: OpenWorld, files: Files | None = None) -> dict[str, Any]:
     """The answer for one command line. ``open_world`` takes the context the command names (None for the current
     one) and returns the objects, the context they came from and its default namespace."""
-    return study(command, open_world)[0]
+    return study(command, open_world, files)[0]
 
 
-def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model | None]:
+def _documents(cmd: _Command, files: Files | None) -> list[Obj]:
+    from kube_noob.yamlio import load_documents
+
+    if not cmd.args.files:
+        raise _NotRead("it names no file")
+    if cmd.stdin is not None:
+        texts = [cmd.stdin]
+    elif files is None or "-" in cmd.args.files:
+        raise _NotRead("its files are not read here")
+    else:
+        try:
+            texts = files(cmd.args.files)
+        except ValueError as exc:
+            raise _NotRead(str(exc)) from None
+    out = []
+    for text in texts:
+        try:
+            docs = load_documents(text)
+        except KubeNoobError:
+            raise _NotRead("one of its files is not YAML this can read") from None
+        if any(not isinstance(d.data, dict) for d in docs):
+            raise _NotRead("one of its files holds something else than objects")
+        out += [d.data for d in docs]
+    return out
+
+
+def study(
+    command: str, open_world: OpenWorld, files: Files | None = None
+) -> tuple[dict[str, Any], _Model | None]:  # fmt: skip
     """``plan`` with the model behind the answer, or None when the command could not be modelled at all."""
     from kube_noob.sanitize import visible
 
@@ -1729,6 +1800,8 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
         if namespace is None and not cluster_wide:
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
         model = _Model(world, cmd.args, namespace or "default")
+        if cmd.args.verb == "apply":
+            model.documents = _documents(cmd, files)
         out = model.out
         getattr(model, cmd.args.verb)()
         model.follow()
@@ -1744,6 +1817,7 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
         or out.blocks
         or out.refuses
         or out.later
+        or out.fights
     )
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
 
@@ -1770,6 +1844,7 @@ def study(command: str, open_world: OpenWorld) -> tuple[dict[str, Any], _Model |
                 "blocks",
                 "refuses",
                 "later",
+                "fights",
                 "reduces",
                 "notes",
             )
@@ -1800,6 +1875,7 @@ _SECTIONS = (
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
     ("refuses", "refused by a quota"),
     ("later", "cannot be made again once lost"),
+    ("fights", "does not last"),
     ("ends", "stops"),
     ("reduces", "reduces"),
     ("deletes", "deletes"),

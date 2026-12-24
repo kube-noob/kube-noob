@@ -35,6 +35,7 @@ def _app(
     labels = {"app": name}
     top = _o(kind, name, api="apps/v1", spec={
         **({} if kind == "DaemonSet" else {"replicas": n}),
+        "selector": {"matchLabels": labels},
         "template": {"metadata": {"labels": labels}, "spec": pod_spec}, **spec})  # fmt: skip
     if kind == "DaemonSet":
         top["status"] = {"desiredNumberScheduled": n, "currentNumberScheduled": n if run is None else run}
@@ -410,11 +411,9 @@ def test_a_new_quota_is_counted_from_the_pods_there_are() -> None:
     [
         "kubectl create deployment x --image=y",
         "kubectl create quota x --hard=pods",
-        "kubectl patch deploy web -p '{}'",
-        'kubectl patch quota compute -p \'{"spec":{"scopes":[]}}\'',
+        "kubectl patch ns shop -p '{}'",
         "kubectl patch quota compute --type=json -p '[]'",
         "kubectl patch quota compute -p '{'",
-        'kubectl patch quota a b -p \'{"spec":{"hard":{"pods":"1"}}}\'',
     ],
 )
 def test_any_other_create_or_patch_is_not_planned(command: str) -> None:
