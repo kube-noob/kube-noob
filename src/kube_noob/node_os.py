@@ -1,4 +1,4 @@
-"""Whether the operating system a Node names still gets security updates (G639).
+"""Whether the operating system a Node names still gets security updates (G640).
 
 ``status.nodeInfo.osImage`` is the PRETTY_NAME of the node's os-release, so it says which release a node runs and not
 which updates are on it. Three things it cannot say are never guessed:

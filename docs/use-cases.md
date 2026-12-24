@@ -1863,6 +1863,39 @@ It reads rights, not what was done with them. A tool stops in more ways than the
 in its console, a NetworkPolicy that cuts it off, an operator that installs it. Those are not followed. CI makes the
 objects of the tools on a real cluster and tries each switch with the token of every ServiceAccount in it.
 
+### Is what runs the image we asked for?
+
+A manifest names an image by a tag, and somebody can move a tag. A pod started before the move and one started after it
+run different images, and both say `web:1.4`. An image loaded on a node by hand never passed what your cluster checks at
+a pull.
+
+```bash
+kubectl get pods -A -o yaml > export/pods.yaml
+kubectl get nodes -o yaml > export/nodes.yaml
+kube-noob posture images -f export/
+```
+
+```text
+MEDIUM registry.example.com/web:1.4 stands for 2 digests
+  containers: shop/web-7d9-0[web], shop/web-7d9-1[web], shop/web-7d9-2[web]
+```
+
+It compares what each container asks for with the digest in the pod's status and with the names the image has in its
+node's own list. It exits 0 when it finds nothing, 1 for a tag that was given out as several digests or an image the
+kubelet did not pull, 4 when the files hold more than 20,000 objects, and 5 when they do not settle it. For each tag with
+one digest it prints what to write to pin it, and says where to look first. What is meant to be so is kept with `--accept`, for the digests that were
+seen and no others.
+
+- One image can have several digests, so another digest than the one asked for is not determined, and never "wrong
+  image". Two digests for one tag are a finding only when the nodes' lists show that they are not two names of one image.
+- A node lists its fifty largest images with at most five names each. It is up to a
+  minute late, so export the nodes a minute after the pods started. What is not in the list is not determined.
+- Both findings are for nodes that run containerd. CRI-O makes up a digest for an image that was loaded by hand, so there
+  such an image is not found.
+- The status is the node's word. This finds a moved tag, not somebody who controls the node.
+
+CI moves a tag between two pods on a real cluster, loads an image by hand and checks that both are found.
+
 ### Which policy exemptions let through more than anybody meant?
 
 An exemption is approved once and then read by nobody. This reads the ones in your files, so a pull request can be

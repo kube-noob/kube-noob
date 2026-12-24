@@ -1,4 +1,4 @@
-"""`posture nodes` on systems past their end, paused and stuck rollouts, and the order to patch in (G639)."""
+"""`posture nodes` on systems past their end, paused and stuck rollouts, and the order to patch in (G640)."""
 
 from __future__ import annotations
 

@@ -80,7 +80,7 @@ spec:
 
 
 def order(node: str, held: str, expect: Any) -> None:
-    """A pod is reachable from outside exactly when the order says so (G639). No node of a new cluster has anything
+    """A pod is reachable from outside exactly when the order says so (G640). No node of a new cluster has anything
     against it, so the report is made for a day long after every date in the lists."""
 
     def ranked() -> dict[str, Any]:
