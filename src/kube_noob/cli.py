@@ -3524,6 +3524,25 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "your vendor patched: shown and not counted; repeat",
     )
 
+    pgd = posub.add_parser(
+        "guards",
+        help="Which security tools are installed and protect nothing: only reporting, missing on nodes, or mute",
+        description="Reads the objects of the security tools in your cluster: Falco, Tetragon, KubeArmor, NeuVector, "
+        "Red Hat ACS, Kyverno, Gatekeeper and ValidatingAdmissionPolicy. Says which policies block and which only "
+        "report, on which nodes a sensor does not run or ran out of memory, and whether Falco's alerts go anywhere. "
+        "Offline: it reads files only. Exit codes: 0 nothing found, 1 at least one tool is not protecting, 2 a usage "
+        "error, 5 not determined. Example: kube-noob posture guards -f export/",
+    )
+    pgd.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pgd.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it, such as 'Falco:no-sensor@control-plane-1': "
+        "shown and not counted; repeat",
+    )
+
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -7455,6 +7474,22 @@ def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
     return nodes.exit_code(report)
 
 
+def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture guards` (G619)."""
+    from kube_noob import guards
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    report = guards.report(files, a.accept)
+    if a.format == "text":
+        _tprint(guards.text(report))
+    else:
+        _emit(report, fmt)
+    return guards.exit_code(report)
+
+
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import attack_paths as ap
 
@@ -7470,6 +7505,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_netpol(a, fmt)
     if a.posture_cmd == "nodes":
         return _posture_nodes(a, fmt)
+    if a.posture_cmd == "guards":
+        return _posture_guards(a, fmt)
     if a.posture_cmd == "controls":
         from kube_noob import controls
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`kube-noob posture guards` says which security tools are installed and protect nothing (G619).** A policy engine whose every policy only reports, a sensor that is missing from some nodes or was killed for memory, and a Falco that is told to send its alerts nowhere all look installed. It reads the exported objects of Falco, Tetragon, KubeArmor, NeuVector, Red Hat ACS, Kyverno, Gatekeeper and ValidatingAdmissionPolicy, and lists which policies block and which only report. Kyverno 1.20 or later beside a ClusterPolicy is a finding, because that kind no longer runs.
 - **`kube-noob posture nodes` says which nodes run a kubelet or container runtime without a published fix (G618).** It reads exported Node objects and compares the kubelet, containerd and CRI-O with 14 published fixes, holes that lead from a pod to the node among them, and with upstream's support dates. It names the version that has every listed fix. A vendor's build below the upstream fix is not determined, because the vendor may have patched it. With `--kubelet-config` it also says whether the kubelet lets anybody in. It says what a Node object cannot show: runc's version is not in it.
 
 ## 0.18.0 - 2026-12-23
