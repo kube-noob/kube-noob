@@ -1531,8 +1531,8 @@ under "their data disagree" is the part worth your time: both read the same pack
 names the vulnerability. Look those up at your distribution. What one scanner found and left out, by your ignore rules
 or its own analysis, is listed as left out. It also lists what both name and rate differently.
 
-It exits 0 when they agree, 1 when they differ and each difference has its reason, and 5 when one has none or the
-reports are not known to be of one image. Those two flags matter: without them a report does not say which packages it
+It exits 0 when they name the same vulnerabilities on the same packages, however each rates them, 1 when they differ and
+each difference has its reason, and 5 when one has none or the reports are not known to be of one image. Those two flags matter: without them a report does not say which packages it
 read, so "it did not see it" cannot be told from "it says it is fine". It takes the scan formats `vuln report` takes, an
 RHACS image among them. An SBOM that names no vulnerability is refused, because it is not a scan. It decides nothing
 about which scanner is right.

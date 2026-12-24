@@ -10,9 +10,9 @@ A reason is only given when the reports prove it. A Grype report lists only the 
 Trivy report lists its packages only when it was asked to, so "it did not see the package" is then not known.
 
 The same package has several spellings: Maven's and npm's group is in the name for one scanner and beside it for the
-other, Python's names are case-insensitive, and Go's versions come with ``v``, ``go`` or neither. `_package` writes
-them one way, from the package URL where there is one. An advisory can cover several CVEs, so a finding is matched by
-every id its report gives it.
+other, Python's and Go's names are case-insensitive, and Go's versions come with ``v``, ``go`` or neither. `_package`
+writes them one way, from the package URL where there is one. An advisory can cover several CVEs, so `_holes` takes a
+finding apart into one hole for each: two findings that share an advisory are not one hole.
 """
 
 from __future__ import annotations
@@ -36,14 +36,17 @@ _REASONS: dict[str, tuple[bool, str]] = {
     "left out": (True, "{other} found it and left it out, by its own analysis or a rule it was given"),
     "another id": (
         False,
-        "one of the two uses an id that is no CVE, for a hole of the same package: it may be the same",
+        "one of the two uses an id that is no CVE, for a hole of the same package: it may be the same one",
     ),
     "not known": (False, "{other} does not say which packages it read"),
-    "another package": (True, "{other} names the same hole on another package built from the same source"),
+    "another package": (True, "{other} names the same hole on another package of the same source and version"),
 }
 _ORDER = tuple(_REASONS)
 
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
 Key = tuple[str, str]  # ecosystem, name
+Place = tuple[Key, str]  # the package, and its version
 
 
 def _package(p: Package) -> tuple[Key, str]:
@@ -59,57 +62,95 @@ def _package(p: Package) -> tuple[Key, str]:
         name = re.sub(r"[-_.]+", "-", name).lower()
     elif kind in {"nuget", "composer"}:
         name = name.lower()
-    if kind in {"golang", "go", "gomod"}:
+    if kind in {"golang", "go", "gomod"}:  # a package URL has them in lower case, a go.mod as they are written
+        name = name.lower()
         version = re.sub(r"^(?:go|v)(?=\d)", "", version)
     return (p.ecosystem, name), version
 
 
-def _ids(f: Finding) -> frozenset[str]:
-    return frozenset(i.upper() for i in (f.vuln_id, f.cve, *f.aliases) if i)
+@dataclass
+class _Hole:
+    """One vulnerability on one package at one version, from every entry of a report that names it."""
+
+    id: str
+    place: Place
+    source: str  # the source package, where the report states one
+    shown: str  # the id as the report writes it
+    severity: str = "unknown"
+    fixes: set[str] = field(default_factory=set)
+    #: Every id, for a hole without a CVE: an advisory of a distribution has several names.
+    names: set[str] = field(default_factory=set)
+
+    @property
+    def is_cve(self) -> bool:
+        return self.id.startswith("CVE-")
+
+    @property
+    def built_from(self) -> tuple[str, str, str]:
+        (kind, name), version = self.place
+        return kind, self.source or name, version
 
 
-def _is_cve(f: Finding) -> bool:
-    return any(i.startswith("CVE-") for i in _ids(f))
+def _holes(f: Finding) -> tuple[str, ...]:
+    """The CVEs a finding is about, or its own id when the report names none for it."""
+    own = f.vuln_id.upper()
+    if own.startswith("CVE-"):
+        return (own,)
+    return tuple(sorted({i.upper() for i in (f.cve, *f.aliases) if i.upper().startswith("CVE-")})) or (own,)
 
 
 @dataclass
 class _Side:
     name: str
     report: ScanReport
-    findings: list[Finding] = field(default_factory=list)
-    #: (package, version) -> the findings on it
-    at: dict[tuple[Key, str], list[Finding]] = field(default_factory=lambda: defaultdict(list))
+    holes: dict[tuple[Place, str], _Hole] = field(default_factory=dict)
+    #: (the package at its version, an id that is no CVE) -> the hole
+    named: dict[tuple[Place, str], _Hole] = field(default_factory=dict)
     #: package -> the versions it read
     versions: dict[Key, set[str]] = field(default_factory=lambda: defaultdict(set))
-    #: (ecosystem, source package) -> the ids it names on a package built from it
-    by_source: dict[Key, set[str]] = field(default_factory=lambda: defaultdict(set))
-    #: (package, version) -> the ids it found and left out
-    left_out: dict[tuple[Key, str], set[str]] = field(default_factory=lambda: defaultdict(set))
+    #: (what it was built from, id) -> whether a report states that source for one of them
+    by_source: dict[tuple[tuple[str, str, str], str], bool] = field(default_factory=dict)
+    left_out: set[tuple[Place, str]] = field(default_factory=set)
     kinds: set[str] = field(default_factory=set)
     #: Whether the report lists every package it read.
     lists: bool = False
+    #: Nothing it names lacks a fix, over enough holes for that to be a setting and not luck.
+    leaves_out_unfixed: bool = False
 
     def __post_init__(self) -> None:
         ruled_out = {tuple(held["key"]) for held in self.report.own_vex}
         for f in self.report.suppressed:
-            self.left_out[_package(f.package)] |= _ids(f)
+            place = _package(f.package)
+            self.left_out |= {(place, i) for i in _holes(f)}
         for f in self.report.findings:
-            key, version = _package(f.package)
-            self.versions[key].add(version)
+            place = _package(f.package)
+            self.versions[place[0]].add(place[1])
             if f.key in ruled_out:
-                self.left_out[key, version] |= _ids(f)
+                self.left_out |= {(place, i) for i in _holes(f)}
                 continue
-            self.findings.append(f)
-            self.at[key, version].append(f)
-            self.by_source[key[0], f.package.source or f.package.name] |= _ids(f)
+            for i in _holes(f):
+                h = self.holes.setdefault((place, i), _Hole(i, place, "", i if i != f.vuln_id.upper() else f.vuln_id))
+                h.source = h.source or f.package.source
+                h.severity = max(h.severity, f.severity, key=lambda s: SEVERITY_RANK[s])
+                h.fixes |= set(f.fix_versions)
+                h.names |= {i, *(x.upper() for x in f.aliases if x)}
+        for h in self.holes.values():
+            if not h.is_cve:
+                self.named |= {(h.place, n): h for n in h.names}
+            at = (h.built_from, h.id)
+            self.by_source[at] = self.by_source.get(at, False) or bool(h.source)
         for p in self.report.packages:
             key, version = _package(p)
             self.versions[key].add(version)
         self.kinds = {k[0] for k in self.versions}
         self.lists = self.report.format != "grype" and bool(self.report.packages) and not self.report.incomplete
-        named = self.findings
-        #: Nothing it names lacks a fix, over enough holes for that to be a setting and not luck.
-        self.leaves_out_unfixed = len(named) >= 10 and all(f.fix_versions for f in named)
+        self.leaves_out_unfixed = len(self.holes) >= 10 and all(h.fixes for h in self.holes.values())
+
+    def same(self, h: _Hole) -> _Hole | None:
+        """The other side's hole, in this report."""
+        if h.is_cve:
+            return self.holes.get((h.place, h.id))
+        return next((self.named[h.place, n] for n in sorted(h.names) if (h.place, n) in self.named), None)
 
 
 def _same_image(a: ImageInfo, b: ImageInfo) -> str:
@@ -118,59 +159,47 @@ def _same_image(a: ImageInfo, b: ImageInfo) -> str:
     One image has several digests: its index, the manifest of each platform and its config, and two scanners need not
     write the same one. So a digest they share says it is one image, unless the image ids they give beside it differ,
     which is how two platforms of one index look; and digests that differ prove nothing."""
-    da, db = ({d.rpartition("@")[2] for d in i.digests if "sha256:" in d} for i in (a, b))
-    if a.image_id and a.image_id == b.image_id:
+    da, db = ({x for d in i.digests if _DIGEST.match(x := d.rpartition("@")[2])} for i in (a, b))
+    ia, ib = (i.image_id if _DIGEST.match(i.image_id) else "" for i in (a, b))
+    if ia and ia == ib:
         return ""
-    if a.image_id and b.image_id and da & db:
+    if ia and ib and da & db:
         return "they share a digest and give different image ids, as two platforms of one image do"
-    if da & db or a.image_id in db or b.image_id in da:
+    if da & db or ia in db or ib in da:
         return ""
     return "they share no digest and no image id"
 
 
-def _why(f: Finding, other: _Side, loose: dict[tuple[Key, str], list[Finding]]) -> str:
-    """``loose`` is what the other names and this one does not, by package."""
-    key, version = _package(f.package)
-    ids = _ids(f)
-    if ids & other.left_out.get((key, version), set()):
+def _why(h: _Hole, other: _Side, loose: set[tuple[Place, bool]]) -> str:
+    """``loose`` is where the other names a hole this one does not, and whether by a CVE."""
+    key, version = h.place
+    if any((h.place, i) in other.left_out for i in {h.id, *(() if h.is_cve else h.names)}):
         return "left out"
     versions = other.versions.get(key, set())
-    if versions and version not in versions:
-        return "another version"
-    if [g for g in loose.get((key, version), []) if _is_cve(g) is not _is_cve(f)]:
-        return "another id"
-    if versions:
-        if not f.fix_versions and other.leaves_out_unfixed:
-            return "no fix"
+    if version in versions:
         # A Grype report has the package only because it names another hole of it: it read it all the same.
-        return "their data disagree"
-    if ids & other.by_source.get((key[0], f.package.source or f.package.name), set()):
+        if (h.place, not h.is_cve) in loose:
+            return "another id"
+        return "no fix" if not h.fixes and other.leaves_out_unfixed else "their data disagree"
+    at = (h.built_from, h.id)
+    if at in other.by_source and (h.source or other.by_source[at]):
         return "another package"
     if not other.lists:
         return "not known"
+    if versions:
+        return "another version"
     return "not seen" if key[0] in other.kinds else "no such packages"
 
 
-def _unmatched(side: _Side, other: _Side) -> list[Finding]:
-    out = []
-    for f in {(*_package(f.package), _ids(f)): f for f in side.findings}.values():
-        ids = _ids(f)
-        if not [g for g in other.at.get(_package(f.package), []) if ids & _ids(g)]:
-            out.append(f)
-    return out
-
-
-def _rows(mine: list[Finding], theirs: list[Finding], other: _Side) -> list[dict[str, Any]]:
-    loose: dict[tuple[Key, str], list[Finding]] = defaultdict(list)
-    for g in theirs:
-        loose[_package(g.package)].append(g)
-    groups: dict[tuple[str, Key, str], list[Finding]] = defaultdict(list)
-    for f in mine:
-        key, version = _package(f.package)
-        groups[_why(f, other, loose), key, version].append(f)
+def _rows(mine: list[_Hole], theirs: list[_Hole], other: _Side) -> list[dict[str, Any]]:
+    loose = {(g.place, g.is_cve) for g in theirs}
+    groups: dict[tuple[str, Place], list[_Hole]] = defaultdict(list)
+    for h in mine:
+        groups[_why(h, other, loose), h.place].append(h)
     rows: list[dict[str, Any]] = []
-    for (why, (kind, name), version), held in groups.items():
+    for (why, ((kind, name), version)), held in groups.items():
         settled, what = _REASONS[why]
+        others = sorted(other.versions.get((kind, name), set()) - {version})
         rows.append(
             {
                 "reason": why,
@@ -179,9 +208,9 @@ def _rows(mine: list[Finding], theirs: list[Finding], other: _Side) -> list[dict
                 "package": name,
                 "version": version,
                 "ecosystem": kind,
-                "ids": sorted({f.cve for f in held}),
-                "fixes": sorted({v for f in held for v in f.fix_versions}),
-                **({"otherVersions": sorted(other.versions[kind, name])} if why == "another version" else {}),
+                "ids": sorted(h.shown for h in held),
+                "fixes": sorted({v for h in held for v in h.fixes}),
+                **({"otherVersions": others} if others and why in {"another version", "not known"} else {}),
             }
         )
     rows.sort(key=lambda r: (_ORDER.index(str(r["reason"])), -len(r["ids"]), r["package"], r["version"]))
@@ -225,13 +254,11 @@ def compare(given: Iterable[tuple[str, ScanReport]]) -> dict[str, Any]:
                 f"{s.name} does not list the packages it read, so what it did not see is not known"
                 + (f": run it with {how}" if how else "")
             )
-    mine, theirs = _unmatched(a, b), _unmatched(b, a)
+    mine, theirs = ([h for h in x.holes.values() if y.same(h) is None] for x, y in ((a, b), (b, a)))
     only = {a.name: _rows(mine, theirs, b), b.name: _rows(theirs, mine, a)}
-    differ = [r for held in only.values() for r in held if r["reason"] != "another package"]
+    differ = [r for held in only.values() for r in held]
     unsettled = [r for r in differ if not r["settled"]]
-    left = {id(f) for f in mine}
-    both = [f for f in a.findings if id(f) not in left]
-    rated = _ratings(both, a, b)
+    both = [(h, g) for h in a.holes.values() if (g := b.same(h)) is not None]
     return {
         "verdict": "not-determined" if open_ or unsettled else "differ" if differ else "ok",
         "reports": [
@@ -239,27 +266,29 @@ def compare(given: Iterable[tuple[str, ScanReport]]) -> dict[str, Any]:
                 "name": s.name,
                 "format": s.report.format,
                 "image": s.report.image.as_dict(),
-                "ids": len({f.cve for f in s.findings}),
+                "ids": len({h.id for h in s.holes.values()}),
             }
             for s in (a, b)
         ],
-        "both": len({f.cve for f in both}),
+        "both": len({h.id for h, _ in both}),
         "only": only,
-        "severityDiffers": rated,
+        "severityDiffers": _ratings(both, a.name, b.name),
         "notDetermined": open_,
         "notes": notes,
     }
 
 
-def _ratings(both: list[Finding], a: _Side, b: _Side) -> list[dict[str, Any]]:
-    held: dict[str, dict[str, str]] = {}
-    for f in both:
-        for g in b.at.get(_package(f.package), []):
-            if _ids(f) & _ids(g) and f.severity != g.severity:
-                now = held.setdefault(f.cve, {a.name: f.severity, b.name: g.severity})
-                for name, severity in ((a.name, f.severity), (b.name, g.severity)):
-                    now[name] = max(now[name], severity, key=lambda s: SEVERITY_RANK[s])
-    return [{"id": i, "ratings": r} for i, r in sorted(held.items()) if len(set(r.values())) > 1]
+def _ratings(both: list[tuple[_Hole, _Hole]], a: str, b: str) -> list[dict[str, Any]]:
+    """What both name and rate differently on some package, with the highest rating each gives it there."""
+    held: dict[str, tuple[str, str]] = {}
+    for h, g in both:
+        if h.severity != g.severity:
+            x, y = held.get(h.id, (h.severity, g.severity))
+            held[h.id] = (
+                max(x, h.severity, key=lambda s: SEVERITY_RANK[s]),
+                max(y, g.severity, key=lambda s: SEVERITY_RANK[s]),
+            )
+    return [{"id": i, "ratings": {a: x, b: y}} for i, (x, y) in sorted(held.items()) if x != y]
 
 
 def _one_system(a: tuple[str, str], b: tuple[str, str]) -> bool:

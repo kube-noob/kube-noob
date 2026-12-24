@@ -106,8 +106,8 @@ def test_one_that_leaves_out_what_has_no_fix() -> None:
 
 def test_the_same_hole_on_another_package_of_one_source() -> None:
     r = run(trivy((A, "libssl3", "3.0.1", ""), packages=[SSL]), grype((A, "openssl", "3.0.1", ""), source="openssl"))
-    assert r["verdict"] == "ok" and why(r, "grype") == {A: "another package"}
-    assert "openssl 3.0.1" in compare.text(r), "shown, and not counted"
+    assert compare.exit_code(r) == 1 and why(r, "grype") == {A: "another package"}
+    assert "openssl 3.0.1" in compare.text(r)
     listed = trivy((A, "libssl3", "3.0.1", ""), packages=[SSL, ("openssl", "3.0.1", "openssl")])
     r = run(listed, grype((A, "openssl", "3.0.1", ""), source="openssl"))
     assert why(r, "grype") == {A: "their data disagree"} and compare.exit_code(r) == 1
@@ -203,6 +203,7 @@ def language(kind: str, *found: tuple[str, str, str], listed: Any = ()) -> dict[
         ("python-pkg", "ruamel.yaml", "5.3", ("pypi", "", "ruamel-yaml", "5.3")),
         ("gobinary", "stdlib", "v1.21.4", ("golang", "", "stdlib", "1.21.4")),
         ("gobinary", "github.com/x/y", "v1.2.0", ("golang", "github.com/x", "y", "v1.2.0")),
+        ("gobinary", "github.com/Azure/y", "v1.2.0", ("golang", "github.com/azure", "y", "v1.2.0")),
     ],
 )
 def test_one_package_in_two_spellings(kind: str, name: str, version: str, component: Any) -> None:
@@ -253,12 +254,70 @@ def test_entries_that_could_not_be_read_are_not_agreement() -> None:
     assert compare.exit_code(r) == 5 and "could not be read" in str(r["notDetermined"])
 
 
-def test_large_reports_take_time_in_line_with_their_size() -> None:
-    many = [(f"CVE-2099-{n:05}", f"p{n % 500}", "1", "") for n in range(20_000)]
-    more = [(f"CVE-2098-{n:05}", f"p{n % 500}", "1", "") for n in range(20_000)]
+def test_two_holes_of_one_advisory_are_two() -> None:
+    first, second = (trivy((i, "libssl3", "3.0.1", ""), packages=[SSL]) for i in (A, B))
+    for doc in (first, second):
+        doc["Results"][0]["Vulnerabilities"][0]["VendorIDs"] = ["RHSA-2099:1"]
+    r = run(first, second)
+    assert compare.exit_code(r) == 1 and r["both"] == 0 and why(r, "a.json") == {A: "their data disagree"}
+    advisory = grype(("ALAS-2099-1", "libssl3", "3.0.1", ""))
+    advisory["matches"][0]["relatedVulnerabilities"] = [{"id": A}, {"id": B}]
+    r = run(trivy((A, "libssl3", "3.0.1", ""), packages=[SSL]), advisory)
+    assert why(r, "grype") == {B: "their data disagree"} and r["both"] == 1 and compare.exit_code(r) == 1
+    held = trivy(packages=[SSL])
+    gone = {"VulnerabilityID": A, "PkgName": "libssl3", "InstalledVersion": "3.0.1"}
+    held["Results"][0]["ExperimentalModifiedFindings"] = [{"Finding": gone}]
+    assert why(run(held, advisory), "grype") == {A: "left out", B: "their data disagree"}
+
+
+def test_two_names_of_one_advisory_without_a_cve() -> None:
+    first, second = trivy(("DSA-1", "libssl3", "3.0.1", "")), grype(("DLA-2", "libssl3", "3.0.1", ""))
+    assert compare.exit_code(run(first, second)) == 1
+    second["matches"][0]["relatedVulnerabilities"] = [{"id": "dsa-1"}]
+    assert run(first, second)["verdict"] == "ok"
+
+
+def test_another_version_only_of_a_report_that_lists_its_packages() -> None:
+    first = language("node-pkg", (A, "lodash", "3.10.0"))
+    second = grype((B, "lodash", "4.17.20", ""))
+    second["matches"][0]["artifact"]["type"] = "npm"
+    r = run(first, second)
+    assert r["only"]["trivy"][0]["reason"] == "not known" and r["only"]["trivy"][0]["otherVersions"] == ["4.17.20"]
+    assert r["only"]["grype"][0]["reason"] == "another version" and compare.exit_code(r) == 5
+
+
+def test_another_package_needs_a_stated_source_and_one_version() -> None:
+    r = run(trivy((A, "openssl", "1.1.1", "")), grype((A, "libssl3", "3.0.1", ""), source="openssl"))
+    assert "another package" not in {**why(r, "trivy"), **why(r, "grype")}.values()
+
+
+def test_what_names_no_component_is_not_read() -> None:
+    held = cyclonedx([("npm", "", "lodash", "1.0")], (A, 0, ""))
+    first = language("node-pkg", (A, "lodash", "1.0"))
+    assert run(first, held)["verdict"] == "ok"
+    held["vulnerabilities"] += [{"id": B, "affects": [{"ref": "gone"}]}, {"id": C}]
+    r = run(first, held)
+    assert compare.exit_code(r) == 5 and "2 entries" in str(r["notDetermined"])
+
+
+@pytest.mark.parametrize("same", ["unknown", "sha256:", "sha256:" + "z" * 64])
+def test_an_image_id_that_is_no_digest_proves_nothing(same: str) -> None:
+    first, second = (f((A, "libssl3", "3.0.1", ""), digest="") for f in (trivy, grype))
+    first["Metadata"]["ImageID"] = second["source"]["target"]["imageID"] = same
+    assert compare.exit_code(run(first, second)) == 5
+
+
+def test_a_hole_named_twice_is_not_named_by_both() -> None:
+    r = run(trivy(*[(A, "libssl3", "3.0.1", "")] * 2, packages=[SSL]), grype((B, "libssl3", "3.0.1", "")))
+    assert r["both"] == 0
+
+
+@pytest.mark.parametrize(("packages", "of", "shift"), [(500, 20_000, 0), (1, 20_000, 0), (1, 20_000, 50_000)])
+def test_large_reports_take_time_in_line_with_their_size(packages: int, of: int, shift: int) -> None:
+    many, more = ([(f"CVE-2099-{n + s:05}", f"p{n % packages}", "1", "") for n in range(of)] for s in (0, shift))
     start = time.monotonic()
-    r = run(trivy(*many, packages=[(f"p{n}", "1", "") for n in range(500)]), grype(*more))
-    assert r["both"] == 0 and time.monotonic() - start < 20
+    r = run(trivy(*many, packages=[(f"p{n}", "1", "") for n in range(packages)]), grype(*more))
+    assert r["both"] == (0 if shift else of) and time.monotonic() - start < 20
 
 
 def test_a_file_name_forges_no_line(tmp_path: Path, capsys: Any) -> None:

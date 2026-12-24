@@ -749,6 +749,8 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
         analysis = _dict(v.get("analysis"))
         state = _s(analysis.get("state"), 40)
         recs = _RECOMMEND.findall(_s(v.get("recommendation"), 4000))
+        if not _dicts(v.get("affects")):
+            findings.rejected.append(f"{vid[:40]!r}, which names no component")
         for aff in _dicts(v.get("affects")):
             ref = _s(aff.get("ref"), 2000)
             pkg = by_ref.get(ref)
@@ -756,6 +758,7 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 stripped = re.sub(r"[?&]package-id=[^&]*", "", ref)
                 pkg = make_package("", "", "", stripped) if parse_purl(stripped) else None
             if pkg is None or not pkg.name:
+                findings.rejected.append(f"{vid[:40]!r} on {ref[:40]!r}, which is no component of the document")
                 continue
             fixes: list[str] = []
             installed = pkg.version
