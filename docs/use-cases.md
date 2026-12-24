@@ -253,6 +253,44 @@ kube-noob corpus advisories --online --cves CVE-2023-44487
 kube-noob search 'CVE-2023-44487 openshift haproxy router'
 ```
 
+### Which nodes run something with a published hole?
+
+```bash
+kubectl get nodes -o yaml > nodes.yaml
+kube-noob posture nodes -f nodes.yaml
+```
+
+It compares the kubelet, containerd and CRI-O of every node with the published fixes and with upstream's support dates,
+and names the version that has every fix it lists. Each finding links its advisory. It exits 0 when nothing was found,
+1 for at least one finding and 5 when something was not settled:
+
+- **A vendor's build** (OpenShift, EKS, GKE, k3s, or a version with a package suffix) below the upstream fix is not
+  determined. Vendors put fixes into older version numbers. A plain number, which some Debian and Ubuntu packages also
+  print, is read as upstream's and is a finding.
+- **A version the advisories leave open**, a release line newer than they were read for, or something like `2.3.4-dev`, which may or may not hold 2.3.4's fix.
+- **An old list.** 90 days after its last check, a node with nothing against it is not determined.
+
+Looked one up and it is patched? Pass `--accept` with the text the report prints under it, such as
+`--accept 'CVE-2026-53488=1.7.27-k3s1 (vendor build)'`. It covers that CVE in that version only, and stays in the report.
+
+A Node object does not carry the version of runc or of the NVIDIA toolkit, and the report says so each time. The list
+holds the fixes that matter most for a node, not every one there is. With more than 1,000 nodes, export them in parts
+with a label selector and give each file with `-f`.
+
+To judge the kubelet's settings too, save what the running kubelet uses, one file per node:
+
+```bash
+kubectl get --raw /api/v1/nodes/worker-1/proxy/configz > settings/worker-1.json
+kube-noob posture nodes -f nodes.yaml --kubelet-config settings/
+```
+
+It finds a kubelet that allows every request, one that accepts requests without a sign-in, and an open read-only port.
+The file's name is the node's; `--kubelet-config worker-1=saved.txt` names it for any other file.
+kube-noob never makes that request itself: it takes the `nodes/proxy` permission, which also allows running commands in
+every pod of the node. Have an administrator save the file. A `KubeletConfiguration` file works as well, but a flag or
+a drop-in file wins over it, so the answer is not determined until you pass `--no-kubelet-overrides`. CI opens a real
+kubelet on every Kubernetes version kube-noob supports, and compares what it then answers with what was said of it.
+
 ### Is this a known bug?
 
 `known-issues` matches an error or symptom against the issues Red Hat lists in the OpenShift 4.20, 4.21 and 4.22 release
@@ -1533,7 +1571,8 @@ shows how often `plan` was right on each cluster and every miss. A promise is wr
 look that settled nothing, so harm that was undone before anyone looked is there to see too. Each entry carries the
 digest of the one before it, and the last digest is kept beside the record, so taking a miss out shows; that does not stop
 someone from writing a new record or putting an older copy back. The record and the open promises stay in kube-noob's data directory, and nothing
-is sent anywhere.
+is sent anywhere. The command is kept as you typed it; a line that carries a credential, or a flag `plan` does not know,
+is not predicted at all.
 
 Three limits. Some of what `plan` warns of leaves no mark, such as a Service that was dark for a moment or a disruption
 budget that was broken; a "no" that rests only on those is checked and not scored. If someone else broke a Service of

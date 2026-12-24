@@ -3489,6 +3489,41 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="write the files into DIR, which must not exist yet or be empty; nothing is written when no file is "
         "proposed",
     )
+    pnd = posub.add_parser(
+        "nodes",
+        help="Which nodes run a kubelet or container runtime without a published fix, or an open kubelet",
+        description="Compares each node's kubelet, containerd and CRI-O version with the published fixes and with "
+        "upstream's support dates, and judges the kubelet's settings where you give them. A vendor's build below the "
+        "upstream fix is not determined: the vendor may have patched it. It says what a Node object cannot show, runc "
+        "among it. Offline: it reads files only and runs nothing on a node. Exit codes: 0 nothing found, 1 at least "
+        "one finding, 2 a usage error, 5 not determined. Example: kubectl get nodes -o yaml > nodes.yaml && kube-noob "
+        "posture nodes -f nodes.yaml",
+    )
+    pnd.add_argument("-f", "--file", action="append", default=[], help="Node objects: file, directory or '-'; repeat")
+    pnd.add_argument(
+        "--kubelet-config",
+        action="append",
+        default=[],
+        metavar="[NODE=]FILE",
+        help="a kubelet's settings: the saved answer of /api/v1/nodes/NODE/proxy/configz, or a KubeletConfiguration "
+        "file; or a directory with one NODE.json or NODE.yaml per node; repeat for several. Reading /configz takes "
+        "the nodes/proxy permission, which also allows running commands in every pod of the node",
+    )
+    pnd.add_argument(
+        "--no-kubelet-overrides",
+        action="store_true",
+        help="you checked that no kubelet flag and no drop-in file changes what a KubeletConfiguration file says",
+    )
+    pnd.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it, such as "
+        "'CVE-2026-53488=1.7.27-k3s1 (vendor build)' for a version "
+        "your vendor patched: shown and not counted; repeat",
+    )
+
     posub.add_parser(
         "controls",
         help="The catalogue of every security control and check kube-noob runs: the attack each addresses and what "
@@ -7369,6 +7404,57 @@ def _refuse_review_target(
             ) from exc
 
 
+def _kubelet_files(values: list[str]) -> list[tuple[str, str]]:
+    """(node, text) for each `--kubelet-config`: NODE=FILE, FILE (its name is the node's), or a directory of those."""
+    ends = (".json", ".yaml", ".yml")
+    out: list[tuple[str, str]] = []
+    for value in values:
+        node, given, path = value.partition("=")
+        if not given or "/" in node or Path(value).exists():
+            node, path = "", value
+        p = Path(path)
+        held = [f for f in sorted(p.iterdir()) if not f.name.startswith(".")] if p.is_dir() else [p]
+        if p.is_dir() and node:
+            raise ConfigError(f"--kubelet-config {value!r}: {path} is a directory, and one node has one file")
+        if p.is_dir() and not held:
+            raise ConfigError(f"--kubelet-config {value!r}: the directory holds no settings file")
+        for f in held:
+            if not node and (f.is_dir() or f.suffix not in ends):
+                raise ConfigError(
+                    f"--kubelet-config: {str(f)!r} is not a .json or .yaml file named after its node; "
+                    "NODE=FILE takes any"
+                )
+            try:
+                with f.open("rb") as held_open:
+                    raw = held_open.read(limits.MAX_REQUEST_CHARS + 1)
+                if len(raw) > limits.MAX_REQUEST_CHARS:
+                    raise ConfigError(f"--kubelet-config: {str(f)!r} is over 1 MB, which no kubelet's settings are")
+                out.append((node or f.stem, raw.decode("utf-8")))
+            except UnicodeDecodeError as exc:
+                raise ConfigError(f"--kubelet-config: {str(f)!r} is not UTF-8 text") from exc
+    return out
+
+
+def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture nodes` (G618)."""
+    from kube_noob import nodes
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if not a.file and not a.kubelet_config:
+        raise ConfigError("pass Node objects with -f, a kubelet's settings with --kubelet-config, or both")
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    if files:
+        refuse_if_no_objects([d for _, docs in files for d in docs])
+    settings = [(node, load_documents(text)) for node, text in _kubelet_files(a.kubelet_config)]
+    report = nodes.report(files, settings, a.accept, no_overrides=a.no_kubelet_overrides)
+    if a.format == "text":
+        _tprint(nodes.text(report))
+    else:
+        _emit(report, fmt)
+    return nodes.exit_code(report)
+
+
 def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import attack_paths as ap
 
@@ -7382,6 +7468,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_harden(a, fmt)
     if a.posture_cmd == "netpol":
         return _posture_netpol(a, fmt)
+    if a.posture_cmd == "nodes":
+        return _posture_nodes(a, fmt)
     if a.posture_cmd == "controls":
         from kube_noob import controls
 
