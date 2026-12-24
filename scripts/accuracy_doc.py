@@ -96,6 +96,19 @@ EDIT = {
     "edit-autoscaler-lower": "An autoscaler with a lower maximum",
     "edit-autoscaler-fights": "A size above the autoscaler's maximum does not last",
 }
+PATHS = {
+    "path-client-forgotten": "A policy that forgets a client whose own settings name the Service",
+    "path-all-closed": "A policy with no rule: nobody reaches the Service",
+    "path-dns-forgotten": "An egress policy that forgets DNS",
+    "path-dns-allowed": "The same with DNS: only other addresses are cut",
+    "path-delete-the-allow": "Delete the policy that let a client past a default deny",
+    "path-delete-the-only": "Delete the only policy: everything is open",
+    "path-one-more": "One more client in a rule: that one gets in and nothing stops",
+    "path-other-namespace": "A rule for other namespaces is taken out",
+    "path-types-left-out": "Egress rules that the policyTypes of the live policy leave out: nothing changes",
+    "path-wrong-port": "A rule with the port of the Service and not of the pod: nobody gets in",
+    "path-patch": "A merge patch that replaces the rules",
+}
 WEBHOOK = {
     "namespace-label": "A webhook limited by a namespace label",
     "namespace-name": "A webhook limited by a namespace name",
@@ -115,11 +128,12 @@ WEBHOOK = {
 }
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
-WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **WEBHOOK, **RETIRED}
+WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **WEBHOOK, **RETIRED}
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
          ("edit", "`kube-noob plan`: what `kubectl apply`, `patch` and `set image` do", EDIT),
+         ("path", "`kube-noob plan`: which connections a changed NetworkPolicy stops", PATHS),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
 

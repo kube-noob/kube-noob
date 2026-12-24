@@ -145,6 +145,12 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
         raise ProofError("nothing to promise: a webhook that is down would refuse the new pods, which leaves no mark")
     if model.crowded:
         raise ProofError("nothing to promise: some of the new pods have no room, and which ones is not predicted")
+    if any(resource == "networkpolicies" for _, resource, _, _ in model.effects) and (
+        result["breaks"] or result["opens"] or result["notDetermined"]
+    ):
+        raise ProofError(
+            "nothing to promise: plan says which connections change, and the API server shows none of that"
+        )
     world = model.w
     if isinstance(world, impact.FileWorld):
         raise ProofError("a promise is made about a live cluster, and these objects come from files")

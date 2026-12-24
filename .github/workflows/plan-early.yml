@@ -1,7 +1,8 @@
 name: plan-early
 
-# What `kube-noob plan` says of quotas and of edited objects, held to a real cluster on every push that changes it (G625, G626). `ci` runs the same
-# script on every supported version, and only after its tests: this answers in a few minutes instead of an hour.
+# What `kube-noob plan` says of quotas, edited objects and network policies, held to a real cluster on every push that
+# changes it (G625, G626, G628). `ci` runs the same scripts on every supported version, and only after its tests: this
+# answers in a few minutes instead of an hour.
 on:
   push:
     branches-ignore: [main]
@@ -11,6 +12,8 @@ on:
       - "src/kube_noob/edits.py"
       - "scripts/quota_kind_test.py"
       - "scripts/edits_kind_test.py"
+      - "src/kube_noob/paths.py"
+      - "scripts/paths_kind_test.py"
       - ".github/workflows/plan-early.yml"
   workflow_dispatch:
 
@@ -24,7 +27,7 @@ concurrency:
 jobs:
   quotas:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -49,4 +52,6 @@ jobs:
       - run: pip install -e .
       - run: python scripts/quota_kind_test.py --out plan-quotas.json
       - run: python scripts/edits_kind_test.py --out plan-edits.json
+        if: always()
+      - run: python scripts/paths_kind_test.py --out plan-paths.json
         if: always()

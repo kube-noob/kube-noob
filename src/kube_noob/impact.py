@@ -51,6 +51,7 @@ _KINDS: dict[str, tuple[str, str, str]] = {
         ("persistentvolumeclaim persistentvolumeclaims pvc", "persistentvolumeclaims", "PersistentVolumeClaim", ""),
         ("namespace namespaces ns", "namespaces", "Namespace", ""),
         ("resourcequota resourcequotas quota", "resourcequotas", "ResourceQuota", ""),
+        ("networkpolicy networkpolicies netpol", "networkpolicies", "NetworkPolicy", "networking.k8s.io"),
     )
     for spelling in spellings.split()
 }
@@ -58,7 +59,10 @@ _KINDS: dict[str, tuple[str, str, str]] = {
 _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
     "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
-    "nodes": "Node", "limitranges": "LimitRange",
+    "nodes": "Node", "limitranges": "LimitRange", "adminnetworkpolicies": "AdminNetworkPolicy",
+    "baselineadminnetworkpolicies": "BaselineAdminNetworkPolicy", "clusternetworkpolicies": "ClusterNetworkPolicy",
+    "ciliumclusterwidenetworkpolicies": "CiliumClusterwideNetworkPolicy",
+    "globalnetworkpolicies": "GlobalNetworkPolicy",
     "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
     "mutatingwebhookconfigurations": "MutatingWebhookConfiguration",
 }  # fmt: skip
@@ -199,6 +203,8 @@ _SHAPE: dict[str, dict[str, type | tuple[type, ...]]] = {
     "ReplicaSet": {"spec": dict, "spec.replicas": int},
     "ResourceQuota": {"spec": dict, "spec.hard": dict, "spec.scopes": list, "spec.scopes[]": str,
                       "spec.scopeSelector": dict, "status": dict, "status.hard": dict, "status.used": dict},
+    "NetworkPolicy": {"spec": dict, "spec.podSelector": dict, "spec.policyTypes": list, "spec.policyTypes[]": str,
+                      **{f"spec.{way}": list for way in ("ingress", "egress")}},
     "LimitRange": {"spec": dict, "spec.limits": list, "spec.limits[]": dict},
     "CronJob": {"spec": dict, "spec.suspend": bool},
     "Job": {"spec": dict, "status": dict, "status.conditions": list},
@@ -542,6 +548,7 @@ class Impact:
     refuses: list[str] = field(default_factory=list)  # new pods a ResourceQuota does not let in
     fights: list[str] = field(default_factory=list)  # what something else in the cluster sets back
     later: list[str] = field(default_factory=list)  # what runs now and could not be made again
+    opens: list[str] = field(default_factory=list)  # pods no NetworkPolicy holds any more, and what gets in
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
     notes: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)  # what this could not read or does not model
@@ -763,6 +770,11 @@ class _Model:
                     self._namespace(o)
                 else:
                     self._delete_one(kind, o)
+        from kube_noob import paths
+
+        paths.judge(
+            self, [(f"NetworkPolicy {_ns(o)}/{_name(o)}", o, None) for k, o in self.gone if k == "NetworkPolicy"]
+        )
 
     def _delete_one(self, kind: str, o: Obj) -> None:
         who = f"{kind} {_ns(o)}/{_name(o)}"
@@ -1850,6 +1862,7 @@ def study(
         or out.blocks
         or out.refuses
         or out.later
+        or out.opens
         or out.fights
     )
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
@@ -1877,6 +1890,7 @@ def study(
                 "blocks",
                 "refuses",
                 "later",
+                "opens",
                 "fights",
                 "reduces",
                 "notes",
@@ -1908,6 +1922,7 @@ _SECTIONS = (
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
     ("refuses", "refused by a quota"),
     ("later", "cannot be made again once lost"),
+    ("opens", "takes away what holds"),
     ("fights", "does not last"),
     ("ends", "stops"),
     ("reduces", "reduces"),

@@ -29,6 +29,7 @@ _VERSIONS = {
     **dict.fromkeys((*_ROLLED, "ReplicaSet"), ("apps/v1",)), "Service": ("v1",), "ResourceQuota": ("v1",),
     "HorizontalPodAutoscaler": ("autoscaling/v1", "autoscaling/v2"), "Ingress": ("networking.k8s.io/v1",),
     "Job": ("batch/v1",), "CronJob": ("batch/v1",), "PersistentVolumeClaim": ("v1",), "ConfigMap": ("v1",),
+    "NetworkPolicy": ("networking.k8s.io/v1",),
 }  # fmt: skip
 _MOUNTED = "pods that mount it see the new content, and what they do with it is not judged"
 #: Kinds that stop no pod, take no endpoint and delete no volume by being applied.
@@ -229,6 +230,13 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
             _claim(m, who, before, after)
         elif kind == "CronJob":
             m.out.notes.append(f"{who} is applied: what its next run does is not judged")
+    policies = [(who, before, after) for who, kind, before, after, _ in changing if kind == "NetworkPolicy"]
+    if policies:
+        from kube_noob import paths
+
+        paths.judge(m, policies)
+        if m.changed or m.coming:
+            m.miss("the connections are judged by the pods and Services as they are, and this changes some as well")
 
 
 def _wanted(found: dict[change.Path, Any]) -> list[list[Any]]:
