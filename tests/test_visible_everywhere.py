@@ -783,6 +783,14 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
                "mutate": {"patchStrategicMerge": {"metadata": {"annotations": {"note": HOSTILE}}}}}  # fmt: skip
     mutating_from = tmp_path / "legacy-mutate.json"
     mutating_from.write_text(json.dumps({**policy, "spec": {"rules": [changes]}}))
+    signer = {"keys": {"publicKeys": f"-----BEGIN PUBLIC KEY-----\n{HOSTILE}\n-----END PUBLIC KEY-----"}}
+    images_rule = {"name": HOSTILE, "match": held_to["match"],
+                   "verifyImages": [{"imageReferences": ["*"], "mutateDigest": False,
+                                     "attestors": [{"entries": [signer]}]}]}  # fmt: skip
+    verified_from = tmp_path / "verify-images.json"
+    verified_from.write_text(
+        json.dumps({**policy, "spec": {"validationFailureAction": "Enforce", "rules": [images_rule]}})
+    )
     tested = tmp_path / "kyverno-tests"
     tested.mkdir()
     (tested / "policy.yaml").write_text(json.dumps(legacy))
@@ -809,6 +817,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "OUTD": str(tmp_path / "generated"),
         "KP": str(compiled_from),
         "KM": str(mutating_from),
+        "KV": str(verified_from),
         "KT": str(tested),
         "AW": str(down),
         "AL": str(touched),
@@ -853,6 +862,11 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--format", "json", "-p", "KM", "-f", "M"],
         ["-p", "KM", "-f", "M", "--diff"],
         ["-p", "KM", "-f", "M", "-o", "OUTY"],
+    ],
+    "policy verify-images": [
+        ["-p", "KV", "-f", "M"],
+        ["--format", "json", "-p", "KV", "-f", "M"],
+        ["-p", "KV", "-f", "M", "-o", "OUTY"],
     ],
     "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
     "policy materialize": [

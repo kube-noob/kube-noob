@@ -319,6 +319,15 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   a cluster, where it would take a controller with rights to change other objects; `policy mutate` only reads it
   against the files given and prints what it would change. Trust boundary: the files given; the defaults an API
   server fills in are not, and neither are the objects of a cluster that are not among the files.
+- `policy verify-images` (CLI; `kube_noob.kyverno_images`, `kube_noob.cosign_verify`, `kube_noob.x509`,
+  `kube_noob.sigcrypto`, `kube_noob.kyverno_vars`) reads policies, manifests, a trusted root file and a directory of
+  OCI layouts that `cosign save` wrote. It opens no socket: the registry and the transparency log are never asked,
+  and what only they know is `not determined`. A layout is read inside the directory given; a link out of it is not
+  followed, a blob that does not have the digest it is stored under makes its layout unread, and one blob is at
+  most 16 MiB. Signatures are verified with the standard library alone; the code is for verifying public data and
+  is not constant-time. It holds and prints no key: a public key or a certificate of a policy is read and never
+  shown. `-o` writes admission policies to the file named and applies nothing. Trust boundary: the files given,
+  and the roots and log keys the user chose to trust.
 - `policy migrate-check` (CLI and the read-only `policy_migrate_check` tool; `kube_noob.kyverno_migrate`) reads legacy
   Kyverno policies as bounded YAML (the `yamlio` caps, Secret documents skipped unread) and rewrites, applies and
   fetches nothing. Its verdicts come from mapping tables pinned to kyverno/website and kyverno/kyverno commits; a draft
