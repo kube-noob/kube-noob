@@ -726,6 +726,13 @@ class _Run:
         except _NotFound:
             return None
 
+    def part(self, node: Node, value: Any) -> Any:
+        """As `quiet`, for a value that is only looked into or counted next: it may be one that is partly known."""
+        try:
+            return self.step(node, value)
+        except _NotFound:
+            return None
+
     def spend(self, n: int) -> None:
         self.work += n
         if self.work > MAX_WORK:
@@ -782,14 +789,24 @@ class _Run:
                 return None
             a, b = float(left), float(right)
             return {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[node.value]
+        if kind == "function" and node.value in {"length", "type"} and len(node.children) == 1:
+            counted = self.part(node.children[0], value)
+            if type(counted) is Partial and node.value == "length":
+                raise _whole_use(counted)
+            if _partial(counted):
+                listed = type(counted) is PartialList
+                return float(len(counted)) if node.value == "length" else "array" if listed else "object"
+            return self.call(str(node.value), [counted])
         if kind == "function":
             return self.call(str(node.value), [self.quiet(arg, value) for arg in node.children])
         if kind == "expref":
             self.odd = True
             return _ExpRef(node.children[0])
         if kind == "or":
-            matched = self.quiet(node.children[0], value)
-            return self.quiet(node.children[1], value) if _is_false(matched) else matched
+            matched = self.part(node.children[0], value)
+            if type(matched) is Partial and not matched:
+                raise _whole_use(matched)  # nothing of it is known, not even whether there is anything
+            return self.part(node.children[1], value) if _is_false(matched) else matched
         if kind == "and":
             matched = self.quiet(node.children[0], value)
             return matched if _is_false(matched) else self.walk(node.children[1], value)
@@ -797,7 +814,7 @@ class _Run:
             return _is_false(self.quiet(node.children[0], value))
         if kind == "pipe":
             for child in node.children:
-                value = self.quiet(child, value)
+                value = self.part(child, value)
             return value
         if kind == "multilist":
             if value is None:
@@ -869,11 +886,14 @@ class _Run:
         raise NotFollowed(f"the JMESPath node {kind}")
 
     def each(self, items: list[Any], right: Node) -> list[Any]:
-        made = [v for v in (self.quiet(right, e) for e in items) if v is not None]
+        made = [v for v in (self.part(right, e) for e in items) if v is not None]
         self.spend(len(items))
+        known = next((v for v in made if _partial(v)), None)
         if type(items) is _Unordered and len(made) > 1:
+            if known is not None:
+                raise _whole_use(known)
             return _Unordered(made)
-        return made
+        return made if known is None else PartialList(made)
 
     @staticmethod
     def slice(items: list[Any], parts: tuple[int | None, int | None, int | None]) -> list[Any]:
@@ -1442,15 +1462,16 @@ def _ceil_floor(args: list[Any], how: Callable[[float], int]) -> float:
 # -- the two functions -------------------------------------------------------------------------------------------------
 
 
-def evaluate(tree: Node, context: Any, now: str | None = None) -> Any:
+def evaluate(tree: Node, context: Any, now: str | None = None, partly: bool = False) -> Any:
     """What Kyverno's ``Search`` answers for the parsed expression over the context.
 
     The context is JSON as `read` gives it. ``now`` is the time of the run for ``time_now_utc()``, as RFC 3339;
     without it that function is `NotFollowed`. A field missing at the top of the expression is `KyvernoError`.
-    ``sort_by`` sorts the list it is given inside the context, as Kyverno does."""
+    ``sort_by`` sorts the list it is given inside the context, as Kyverno does. ``partly``: the answer may be one of
+    which Kyverno holds more than is known here, a `Partial` or a `PartialList`, for a caller that keeps it as such."""
     run = _Run(now)
     try:
-        value = run.walk(tree, context)
+        value = run.step(tree, context) if partly else run.walk(tree, context)
     except RecursionError as exc:
         raise NotFollowed("an expression or a value nested too deeply to follow") from exc
     if run.odd:
@@ -1523,7 +1544,7 @@ def with_element(context: Any, element: Any, index: int) -> Any:
     return Partial({**context, **entry}, hidden, "the context")
 
 
-def search(text: str, context: Any, now: str | None = None) -> Any:
+def search(text: str, context: Any, now: str | None = None, partly: bool = False) -> Any:
     """`evaluate` of a text: Kyverno's ``context.Query``. A text that is no JMESPath is an error of Kyverno's."""
     if isinstance(context, Deferred):
         context = context.ready(text)
@@ -1536,7 +1557,7 @@ def search(text: str, context: Any, now: str | None = None) -> Any:
         raise KyvernoError(f"incorrect query {text[:80]}: {exc}") from exc
     except RecursionError as exc:
         raise NotFollowed("an expression nested too deeply to follow") from exc
-    return evaluate(tree, context, now)
+    return evaluate(tree, context, now, partly)
 
 
 #: What Go's ``strings.TrimSpace`` takes off (``unicode.IsSpace``), which is not what Python's ``strip`` takes off.

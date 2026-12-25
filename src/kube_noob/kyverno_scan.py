@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import cel, vap
@@ -130,7 +130,11 @@ class _Reading:
                 return _Answer("skip", "preconditions not met")
         except kv.KyvernoError as exc:
             return _Answer("error", f"failed to evaluate preconditions: {exc}")
-        for e in kexc.for_rule(self.options.exceptions, self.policy, str(rule.get("name"))):
+        try:
+            mine = kexc.for_rule(self.options.exceptions, self.policy, str(rule.get("name")))
+        except kc.Refused as exc:
+            raise Unsettled(str(exc)) from exc
+        for e in mine:
             if self.excepts(e):
                 return _Answer("skip", f"rule is skipped due to policy exceptions {kexc.called(e)}")
         validate = rule["validate"]
@@ -142,7 +146,7 @@ class _Reading:
             match, conditions = kexc._checked(e)
         except kc.Refused as exc:
             raise Unsettled(str(exc)) from exc
-        if not matches({"match": match}, self.o, self.source, "", f"the exception {kexc.called(e)}"):
+        if not matches({"match": match}, self.o, self.source, "", f"the exception {kexc.called(e)}", excepting=True):
             return False
         try:
             return kv.holds(conditions, self.names, "CREATE", self.options.now, all_first=True)
@@ -263,10 +267,11 @@ def unknown(value: Any) -> Any:
     return [unknown(v) for v in value] if isinstance(value, list) else value
 
 
-def matches(rule: Obj, o: Obj, source: kg.Source, namespace: str = "", about: str = "a match") -> bool:
+def matches(rule: Obj, o: Obj, source: kg.Source, namespace: str = "", about: str = "a match",
+            excepting: bool = False) -> bool:  # fmt: skip
     """``MatchesResourceDescription`` for an object that is there, asked as a request to create it."""
     try:
-        expression = kc.match_expression(rule, kc._asked_of(rule, {}), namespace)
+        expression = kc.match_expression(rule, replace(kc._asked_of(rule, {}), excepting=excepting), namespace)
     except kc.Refused as exc:
         raise Unsettled(f"{about} with {exc}") from exc
     if expression in {"true", "false"}:
@@ -312,19 +317,30 @@ class _Rule:
     #: The rule as Kyverno asks it, one it wrote for a controller among them, and what it compiled to.
     rule: Obj
     compiled: kc.Compiled
-    notes: list[str] = field(default_factory=list)
+    #: Why no object is held to the rule at all.
+    lost: str = ""
 
 
 def _rules(policies: Iterable[Any], options: Options, config_maps: Mapping[tuple[str, str], Obj]) -> list[_Rule]:
     out: list[_Rule] = []
-    for policy in policies:
-        if not kc.is_legacy(policy):
+    for given in policies:
+        if not kc.is_legacy(given):
             continue
+        policy, lost = given, ""
+        try:
+            policy = kc.placed(given, options.cli)
+        except kc.Refused as exc:
+            lost = str(exc)
         written = {str(r.get("name")): r for r, _ in kc.autogen_rules(policy, options.cli) if r.get("validate")}
         made = kc.compile_policy(policy, cli=options.cli, config_maps=config_maps, exceptions=options.exceptions)
         for c in made:
             if c.rule in written:
-                out.append(_Rule(policy, written[c.rule], c))
+                out.append(_Rule(policy, written[c.rule], c, lost))
+        for rule in (policy.get("spec") or {}).get("rules") or []:
+            if isinstance(rule, dict) and rule.get("verifyImages") and not isinstance(rule.get("validate"), dict):
+                name = str(rule.get("name"))
+                c = kc.Compiled(str((policy.get("metadata") or {}).get("name")), name, name, "verifyImages")
+                out.append(_Rule(policy, rule, c, "it checks the signatures of images, which this does not"))
     return out
 
 
@@ -375,6 +391,10 @@ def scan(policies: Iterable[Any], source: kg.Source, options: Options | None = N
         if r.compiled.refused:
             row["notCompiled"] = r.compiled.refused
         listed.append(row)
+        if r.lost:
+            unread.append(f"{name} / {r.compiled.rule}: {r.lost}")
+            row["notRead"] = r.lost
+            continue
         try:
             objects = source.triggers(kc._kinds(r.rule))
         except kg.Unread as exc:

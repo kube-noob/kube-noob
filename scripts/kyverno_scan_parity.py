@@ -67,6 +67,16 @@ def policy_of(name: str, rule: Obj) -> Obj:
             "spec": {"validationFailureAction": "Enforce", "background": False, "rules": [rule]}}  # fmt: skip
 
 
+#: What Kyverno said, for a test to replay: the objects of a round, its exceptions, and each rule with the answers.
+RECORD: list[Obj] = []
+
+
+def recorded(what: str, objects: list[Obj], exceptions: list[Obj]) -> list[Obj]:
+    rules: list[Obj] = []
+    RECORD.append({"what": what, "objects": objects, "exceptions": exceptions, "rules": rules})
+    return rules
+
+
 def hold(policy: Obj, o: Obj, theirs: str, source: kg.Source, options: ks.Options, t: Counter[str],
          listed: list[Any], where: str) -> None:  # fmt: skip
     rule = policy["spec"]["rules"][0]
@@ -96,6 +106,7 @@ def by_hand(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: list[
         exceptions = [make.exception(x["metadata"]["name"], x["spec"]["rules"][0]) for x in policies] if n % 2 else []
         source = kg.FileSource(objects, "default")
         options = ks.Options(cli=True, exceptions=tuple(exceptions))
+        kept = recorded("by hand", objects, exceptions)
         for policy in policies:
             with tempfile.TemporaryDirectory() as tmp:
                 pp, rp, ep = (Path(tmp) / x for x in ("policy.yaml", "objects.yaml", "exceptions.yaml"))
@@ -107,8 +118,10 @@ def by_hand(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: list[
                 t["rules Kyverno gave no report for"] += 1
                 continue
             name, rule = policy["metadata"]["name"], policy["spec"]["rules"][0]["name"]
+            kept.append({"policy": policy, "answers": []})
             for o in objects:
                 theirs = told.get((name, rule, "Probe", "default", o["metadata"]["name"]), "not matched")
+                kept[-1]["answers"].append(theirs)
                 hold(policy, o, theirs, source, options, t, listed, f"seed {seed + n}")
 
 
@@ -169,6 +182,7 @@ class Rules:
         path = f"{base}/{plural}" if roll < 0.5 else f"{base}/namespaces/{space}/{plural}"
         if r.random() < 0.25:
             path += "?labelSelector=" + r.choice(["app=x", "app%3Dx", "app", "!app", "app!=x", "app=x,tier=y", "app==y",
+                                                  "app%20in%20(x,y)", "tier%20notin%20(one),app", "app%20in%20(one)",
                                                   "app={{ request.object.metadata.labels.app }}"])  # fmt: skip
         elif r.random() < 0.1:
             path += "?fieldSelector=metadata.name=" + r.choice(["one", "{{ request.object.metadata.name }}"])
@@ -332,6 +346,7 @@ def config_maps(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: l
         objects = list({(o["kind"], o["metadata"]["namespace"], o["metadata"]["name"]): o for o in objects}.values())
         source = kg.FileSource(objects)
         options = ks.Options(complete=True, cli=True)
+        kept = recorded("ConfigMaps", source.objects, [])
         for i in range(24):
             policy = policy_of(f"scan-{seed + n}-{i}", make.rule(i))
             kind = policy["spec"]["rules"][0]["match"]["any"][0]["resources"]["kinds"][0].rpartition("/")[2]
@@ -340,9 +355,11 @@ def config_maps(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: l
                 t["rules Kyverno gave no report for"] += 1
                 t[f"no report: {told[-90:]}"] += 1
                 continue
+            kept.append({"policy": policy, "answers": []})
             for o in source.objects:
                 if o["kind"] == kind:
                     theirs = told[o["metadata"]["namespace"], o["metadata"]["name"]]
+                    kept[-1]["answers"].append(theirs)
                     hold(policy, o, theirs, source, options, t, listed, f"seed {seed + n}")
 
 
@@ -365,6 +382,7 @@ def lookups(kyverno: str, binary: str, rounds: int, seed: int, t: Counter[str], 
                 there += [{"apiVersion": api, "kind": kind, **o} for o in json.loads(out)["items"]]
             source = kg.FileSource(there)
             options = ks.Options(complete=True, cli=True)
+            kept = recorded("lookups", source.objects, [])
             policies = [policy_of(f"scan-{seed + n}-{i}", make.rule(i)) for i in range(24)]
             for policy in policies:
                 told = told_by(kyverno, [policy])
@@ -374,11 +392,13 @@ def lookups(kyverno: str, binary: str, rounds: int, seed: int, t: Counter[str], 
                     continue
                 name, rule = policy["metadata"]["name"], policy["spec"]["rules"][0]
                 wanted = rule["match"]["any"][0]["resources"]["kinds"][0].rpartition("/")[2]
+                kept.append({"policy": policy, "answers": []})
                 for o in source.objects:
                     meta = o["metadata"]
                     if o["kind"] != wanted or not str(meta.get("namespace") or "").startswith("scan-"):
                         continue
                     theirs = told.get((name, rule["name"], o["kind"], meta["namespace"], meta["name"]), "not matched")
+                    kept[-1]["answers"].append(theirs)
                     hold(policy, o, theirs, source, options, t, listed, f"seed {seed + n}")
         finally:
             for plural in KINDS.values():
@@ -399,6 +419,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--least-decided", type=float, default=0.6)
     ap.add_argument("--json", type=Path, help="write every count and every difference to this file")
+    ap.add_argument("--record", type=Path, help="write what Kyverno said, for tests to replay")
     a = ap.parse_args()
     failed = False
     every: Obj = {}
@@ -430,6 +451,10 @@ def main() -> int:
         ap.error("--by-hand, --config-maps or --lookups is needed")
     if a.json:
         a.json.write_text(json.dumps(every, indent=1) + "\n", encoding="utf-8")
+    if a.record and not failed:
+        about = {"kyverno": subprocess.run([a.kyverno, "version"], capture_output=True, text=True, timeout=60,
+                                           check=True).stdout.split()[1], "rounds": RECORD}  # fmt: skip
+        a.record.write_text(json.dumps(about, separators=(",", ":")) + "\n", encoding="utf-8")
     return 1 if failed else 0
 
 

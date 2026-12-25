@@ -725,11 +725,13 @@ def test_a_mask_of_the_read_of_a_cluster_is_no_value_and_what_holds_one_is_not_u
         f"to_string({containers}[0].env)",
         "to_string(request.object.spec)",
         f"{containers}[*].args[]",
-        f"length({containers}[0].env)",
+        f"length({containers}[0].args)",
     ):
         row = reads(hidden)
         assert row.outcome == "refused" and row.objects == [], (hidden, row)
         assert "***" not in repr(row.objects)
+    counted = reads(f"to_string(length({containers}[0].env))")  # a mask takes the place of a value and not of an entry
+    assert counted.objects[0]["metadata"]["annotations"]["v"] == "2"
     assert reads(f"{containers}[0].image").objects[0]["metadata"]["annotations"] == {"v": "nginx"}
     assert reads(f"{containers}[0].env[1].value").objects[0]["metadata"]["annotations"] == {"v": "visible"}
     assert reads(f"{containers}[*].image | [0]").objects[0]["metadata"]["annotations"] == {"v": "nginx"}

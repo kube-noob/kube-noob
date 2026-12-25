@@ -34,6 +34,10 @@ _PATH = re.compile(
     r"/(?:api/(?P<core>[^/]+)|apis/(?P<group>[^/]+)/(?P<version>[^/]+))"
     r"(?:/namespaces/(?P<space>[^/]+)(?=/[^/]))?/(?P<plural>[^/]+)(?:/(?P<name>[^/]+))?(?P<more>/.*)?"
 )
+_VALUE = r"[A-Za-z0-9][-A-Za-z0-9_.]*"
+#: A term of a selector that names a set, with one value or more: ``tier in (one, two)``.
+_AMONG = re.compile(rf"\s*([^\s!=,()]+)\s+(in|notin)\s*\(\s*({_VALUE}(?:\s*,\s*{_VALUE})*)\s*\)\s*")
+_TERMS = re.compile(r",(?![^()]*\))")
 _LABEL = re.compile(r"\s*(?:(!)\s*([^\s!=,()]+)|([^\s!=,()]+)\s*(?:(==|=|!=)\s*([^\s!=,()]*))?)\s*")
 
 
@@ -231,13 +235,18 @@ def _plurals(kind: str) -> set[str]:
 
 
 def _labelled(o: Obj, selector: str | None) -> bool:
-    """A label selector of the API: names, equalities and what is not there. A set (``in (a, b)``) is not followed."""
+    """A label selector of the API: names, equalities, sets of values and what is not there."""
     if not selector:
         return True
     labels = kg._meta(o).get("labels")
     labels = labels if isinstance(labels, dict) else {}
-    for term in selector.split(","):
-        m = _LABEL.fullmatch(term)
+    for term in _TERMS.split(selector):  # at the commas outside brackets
+        m, listed = _LABEL.fullmatch(term), _AMONG.fullmatch(term)
+        if listed is not None:
+            met = (labels.get(listed.group(1)) in re.split(r"\s*,\s*", listed.group(3))) == (listed.group(2) == "in")
+            if not met:
+                return False
+            continue
         if m is None:
             raise kv.NotFollowed(f"the label selector {selector[:80]}")
         if m.group(1):
@@ -382,7 +391,7 @@ class Names(kv.Deferred):
         value = kv.substitute(kv.read(e.said["value"]), below, "CREATE", now) if given else below
         if path:
             try:
-                found = kv.search(path, value, now)
+                found = kv.search(path, value, now, partly=True)
                 # Nothing found in a value given is nothing; nothing found in the request leaves the default.
                 output = found if given or found is not None else default
             except kv.KyvernoError:
@@ -412,4 +421,4 @@ class Names(kv.Deferred):
                 raise
             return through_json(kv.read(default))  # as it is written: Kyverno puts no variable into it
         path = self._text(e, below, "jmesPath")
-        return through_json(kv.search(path, found, self.lookup.now)) if path else found
+        return through_json(kv.search(path, found, self.lookup.now, partly=True)) if path else found
