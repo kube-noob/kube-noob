@@ -2174,6 +2174,41 @@ wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note
 the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 
+### What does this node's kubelet really run with?
+
+The benchmark read `/var/lib/kubelet/config.yaml` and was happy. A flag in a systemd file sets the read-only port, a
+drop-in file turns seccomp off again, and a third one ends in `.yaml` and was never read. The kubelet adds its settings
+up from its file, the `.conf` files of a drop-in directory and its flags, and the last one wins.
+
+Copy them from the node and ask:
+
+```bash
+kubectl debug node/worker-1 -it --image=busybox -- chroot /host sh   # or ssh
+cat /proc/$(pidof kubelet)/cmdline > /tmp/cmdline                     # as it is; and the files that --config and --config-dir name
+kubectl get --raw /api/v1/nodes/worker-1/proxy/configz > configz.json
+
+kube-noob posture kubelet --cmdline cmdline --kubelet-config config.yaml --drop-ins kubelet.conf.d/ --configz configz.json
+```
+
+```text
+MEDIUM config.yaml sets readOnlyPort to 0, and that does not count
+  --read-only-port comes after it: the kubelet takes 10255, which is weaker.
+MEDIUM the kubelet does not read 10-pids.yaml
+```
+
+- It lists each setting with its value and the source it comes from, and what each later source undoes.
+- A kubelet that is started without `--config` takes the defaults of the command line, and those let anybody run commands
+  in its pods. Drop-in files do not change that unless they set it.
+- With `--configz` it compares that with what runs. The kubelet reads its files when it starts, so a change that nobody
+  started it for is in the file and nowhere else. Without `--configz` the answer is not determined. Reading it takes the
+  `nodes/proxy` permission, which also allows running commands in every pod of the node.
+- `--declared` takes what was meant for the node: the MachineConfig that its annotation
+  `machineconfiguration.openshift.io/currentConfig` names, kubeadm's ConfigMap `kubelet-config`, or a
+  `KubeletConfiguration` from your repository.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when a source is missing or cannot be read. CI gives a real
+kubelet different files, drop-in files and flags, and holds the answer to what the kubelet then says it uses.
+
 ### Does this image have what the pod asks it to run?
 
 The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
