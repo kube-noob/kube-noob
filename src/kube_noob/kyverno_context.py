@@ -74,7 +74,7 @@ def load(
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise Unwritten("a context that is no list of entries")
     called = [str(e.get("name") or "") for e in entries]
-    for i, (name, entry) in enumerate(zip(called, entries, strict=True)):
+    for name, entry in zip(called, entries, strict=True):
         if not _NAME.match(name) or name in _RESERVED or name.startswith("element"):
             raise Unwritten(f"a context entry of the name {name[:40]!r}")
         if name in world.bound or called.count(name) > 1:
@@ -86,10 +86,6 @@ def load(
             kept = first.world.bound[name]
             out.world = replace(out.world, bound={**out.world.bound, name: kept}, entries=(*out.world.entries, name))
             continue
-        said = list(_queries(kinds[0], entry[kinds[0]]))
-        for later in called[i:]:
-            if any(kj.mentions(text, later) for text in said):
-                raise Unwritten(f"the context entry {name}, which reads itself or one after it")
         try:
             val = _entry(name, kinds[0], entry[kinds[0]], out, names, delete, namespace, values or {})
         except NotTaken:

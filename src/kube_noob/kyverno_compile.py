@@ -28,7 +28,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import cel, re2, vap
@@ -950,6 +950,9 @@ class _Where:
     operation: str | None = None
     #: Kyverno holds the old object to the rule as a user nobody is.
     nobody: bool = False
+    #: Whether the rule names a subresource, and what the API server calls the resources of kinds it is told about.
+    parts: bool = False
+    plurals: Mapping[str, str] = field(default_factory=dict)
 
 
 def _labels(root: str, tag: str = "labels") -> str:
@@ -999,12 +1002,43 @@ def _selector(selector: Any, labels: str) -> str:
     return " && ".join(terms) or "true"
 
 
-def _kind_term(text: str) -> str:
+def _plural(kind: str, group: str, plurals: Mapping[str, str]) -> list[str]:
+    """What the API server calls the resources of a kind, where that is known."""
+    if kind in plurals:
+        return [plurals[kind]]
+    return sorted({r for (g, k), (r, _, _) in vap.BUILT_IN.items() if k == kind and group in {"*", g}})
+
+
+def _part_term(text: str, plurals: Mapping[str, str]) -> str:
+    """A kind with a subresource (``Pod/exec``, ``Deployment/scale``). What is sent there is of a kind of its own, and
+    Kyverno goes by the kind of the resource it is a part of."""
+    group, version, kind, wanted = parse_kind(text)
+    asked = 'request.?subResource.orValue("")'
+    terms = [] if wanted == "*" else [wildcard(wanted, asked)]
+    if kind != "*":
+        found = _plural(kind, group, plurals)
+        if found and "*" not in kind and "?" not in kind:
+            terms.insert(0, " || ".join(f"request.resource.resource == {q(r)}" for r in found))
+            terms[0] = f"({terms[0]})" if len(found) > 1 else terms[0]
+        elif wanted == "status":  # the one part of a resource that is sent as the whole of it
+            terms.insert(0, wildcard(kind, "request.kind.kind"))
+        else:
+            raise Refused(f"the kind {text!r}: it is not known what the API server calls a {kind}; name its plural")
+    if group != "*":
+        terms.append(wildcard(group, "request.resource.group"))
+    if version != "*":
+        terms.append(wildcard(version, "request.resource.version"))
+    return " && ".join(t for t in terms if t != "true") or "true"
+
+
+def _kind_term(text: str, parts: bool = False, plurals: Mapping[str, str] | None = None) -> str:
+    """Whether a request is about a kind. ``parts``: the rule also names a subresource, so that the policy is shown
+    requests for one that this kind is not meant by."""
     group, version, kind, wanted = parse_kind(text)
     if not kind:
         raise Refused(f"the kind {text!r}, which Kyverno cannot read")
     if wanted:
-        raise Refused(f"the kind {text!r}: a subresource is not compiled")
+        return _part_term(text, plurals or {})
     terms = [wildcard(kind, "request.kind.kind")]
     if group != "*":
         terms.append(wildcard(group, "request.kind.group"))
@@ -1014,7 +1048,10 @@ def _kind_term(text: str) -> str:
         # A rule for pods is also held to a pod whose ephemeral containers are being set, and to no other part of it.
         # Nothing else of any kind reaches the policy: its match constraints name no other subresource.
         pod = 'request.kind.group == "" && request.kind.version == "v1" && request.kind.kind == "Pod"'
+        pod += ' && request.subResource == "ephemeralcontainers"' if parts else ""
         terms.append(f"(!has(request.subResource) || ({pod}))")
+    elif parts:
+        terms.append("!has(request.subResource)")
     return " && ".join(t for t in terms if t != "true") or "true"
 
 
@@ -1042,7 +1079,7 @@ def _block(block: Any, w: _Where, is_exclude: bool) -> str:
             terms.append("request.operation in [" + ", ".join(q(str(o)) for o in operations) + "]")
     kinds = resources.get("kinds") or []
     if kinds:
-        each = [_kind_term(str(k)) for k in kinds]
+        each = [_kind_term(str(k), w.parts, w.plurals) for k in kinds]
         if "true" not in each:
             terms.append(
                 each[0] if len(each) == 1 else "(" + " || ".join(f"({t})" if " && " in t else t for t in each) + ")"
@@ -1164,6 +1201,11 @@ def match_expression(rule: Obj, w: _Where, policy_namespace: str = "") -> str:
     return " && ".join(f"({t})" if " || " in t else t for t in terms) or "true"
 
 
+def _asked_of(rule: Obj, plurals: Mapping[str, str]) -> _Where:
+    """The request itself, for the kinds a rule names."""
+    return _Where(parts=any(parse_kind(k)[3] for k in _kinds(rule)), plurals=plurals)
+
+
 def _kinds(rule: Obj) -> list[str]:
     out: list[str] = []
     for part in (rule.get("match") or {},):
@@ -1177,13 +1219,17 @@ def resource_rules(rule: Obj, operations: list[str], plurals: Mapping[str, str])
     rules: list[Obj] = []
     notes: list[str] = []
     for text in dict.fromkeys(_kinds(rule)):
-        group, version, kind, _ = parse_kind(text)
+        group, version, kind, part = parse_kind(text)
         groups = ["*"] if "*" in group or "?" in group else [group]
         versions = ["*"] if "*" in version or "?" in version else [version]
-        found = sorted({r for (g, k), (r, _, _) in vap.BUILT_IN.items() if k == kind and (group in {"*", g})})
-        if kind in plurals:
-            found = [plurals[kind]]
-        if "*" in kind or "?" in kind or not found:
+        found = _plural(kind, group, plurals)
+        doing = operations
+        if part:
+            wild = "*" in part or "?" in part
+            of = found if found and "*" not in kind and "?" not in kind else ["*"]
+            resources = [f"{r}/{'*' if wild else part}" for r in of] + (of if part == "*" else [])
+            doing = [*operations, *(o for o in ["CONNECT"] if o not in operations)]
+        elif "*" in kind or "?" in kind or not found:
             resources = ["*"]
             if not ("*" in kind or "?" in kind):
                 notes.append(
@@ -1192,9 +1238,9 @@ def resource_rules(rule: Obj, operations: list[str], plurals: Mapping[str, str])
                 )
         else:
             resources = found
-        if kind in {"Pod", "*"} and group in {"*", ""} and version in {"*", "v1"}:
+        if not part and kind in {"Pod", "*"} and group in {"*", ""} and version in {"*", "v1"}:
             resources = [*resources, "pods/ephemeralcontainers"]
-        one = {"apiGroups": groups, "apiVersions": versions, "operations": operations, "resources": resources}
+        one = {"apiGroups": groups, "apiVersions": versions, "operations": doing, "resources": resources}
         if one not in rules:
             rules.append(one)
     if not rules:
@@ -1543,7 +1589,8 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
         return kpat.status(which, body, root, _Names(), cli, quirks=quirks)[0]
 
     namespace = str((policy.get("metadata") or {}).get("namespace") or "") if policy.get("kind") == "Policy" else ""
-    matched = match_expression(rule, _Where(), namespace)
+    asked_of = _asked_of(rule, plurals)
+    matched = match_expression(rule, replace(asked_of, root="object"), namespace)
     # Kyverno does not hold a pattern to an object that is being deleted.
     rules, notes = resource_rules(rule, ["CREATE", "UPDATE"], plurals)
     c.notes += notes
@@ -1554,7 +1601,7 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     allow_existing = validate.get("allowExistingViolations", True) is not False
     if c.action == "Enforce" and allow_existing:
         # An update of an object that already failed the rule is let through, if the old object fails it as a new one.
-        before = match_expression(rule, _Where("oldObject", "CREATE", nobody=True), namespace)
+        before = match_expression(rule, replace(asked_of, root="oldObject", operation="CREATE", nobody=True), namespace)
         if before != "false":
             variables.append({"name": "before", "expression": status("oldObject")})
             # ...unless the old object holds the words Kyverno tells a skip by, where the pattern looks: to Kyverno
@@ -1718,7 +1765,8 @@ def _compile_conditional(
         )
 
     root = "(object != null ? object : oldObject)"
-    matched = match_expression(rule, _Where(root), namespace)
+    asked_of = _asked_of(rule, plurals)
+    matched = match_expression(rule, replace(asked_of, root=root), namespace)
     if matched == "false":
         raise Refused("a match that no request can meet")
     # A pattern is not held to an object that is deleted, but its preconditions are read, and can fail to be. Where they
@@ -1728,7 +1776,7 @@ def _compile_conditional(
     rules, notes = resource_rules(rule, operations, plurals)
     c.notes += notes
     if not deletes:
-        matched = match_expression(rule, _Where(), namespace)
+        matched = match_expression(rule, replace(asked_of, root="object"), namespace)
     whole = now if gone == now or not deletes else f'(request.operation == "DELETE" ? {gone} : {now})'
     variables = [*({"name": n, "expression": e} for n, e in asked), {"name": "status", "expression": whole}]
     told = len(variables)
@@ -1746,7 +1794,7 @@ def _compile_conditional(
     elif c.action == "Enforce" and allow_existing:
         # Kyverno reads the rule again for the object as it was, as if it were made now and by nobody. If that fails
         # too, the update is let through.
-        before = match_expression(rule, _Where("oldObject", "CREATE", nobody=True), namespace)
+        before = match_expression(rule, replace(asked_of, root="oldObject", operation="CREATE", nobody=True), namespace)
         try:
             then = operation if said is not None else 'dyn("CREATE")'
             world = kjmes.World(
@@ -1828,7 +1876,8 @@ def _compile_cel(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str]
     namespace = str((policy.get("metadata") or {}).get("namespace") or "") if policy.get("kind") == "Policy" else ""
     # On a delete there is no object, and Kyverno holds the rule to the object that goes.
     root = "(object != null ? object : oldObject)"
-    matched = match_expression(rule, _Where(root), namespace)
+    asked_of = _asked_of(rule, plurals)
+    matched = match_expression(rule, replace(asked_of, root=root), namespace)
     if matched == "false":
         raise Refused("a match that no request can meet")
     rules, notes = resource_rules(rule, ["CREATE", "UPDATE", "DELETE", "CONNECT"], plurals)

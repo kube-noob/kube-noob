@@ -635,8 +635,7 @@ class Writer:
     def write(self, node: Node, cur: Val) -> Val:
         made = getattr(self, "_" + node.kind, None)
         if made is None:
-            words = {"valueprojection": "a projection over the values of a map, whose order Kyverno leaves to chance",
-                     "slice": "a slice", "expref": "an expression handed to a function"}  # fmt: skip
+            words = {"slice": "a slice", "expref": "an expression handed to a function"}  # fmt: skip
             raise Unwritten(words.get(node.kind, node.kind))
         return made(node, cur)  # type: ignore[no-any-return]
 
@@ -985,9 +984,28 @@ class Writer:
         return val.cel if val.miss else f"[{val.cel}]"
 
     def _projection(self, node: Node, cur: Val) -> Val:
-        left = self.write(node.children[0], cur)
+        return self._projected(self.write(node.children[0], cur), node.children[1])
+
+    def _valueprojection(self, node: Node, cur: Val) -> Val:
+        """``a.*``: over the values of a map. An error on the left is null here, and Kyverno goes through as many nulls
+        before the values as there are (``make([]interface{}, n)`` and then ``append``)."""
+        left, right = self.write(node.children[0], cur), node.children[1]
+        k = self.names.new("k")
+        plain = right
+        while plain.kind == "sub":
+            plain = plain.children[0]
+        nulls = "" if plain.kind in {"identity", "field"} else "{v}.map({k}, dyn(null)) + "
+
+        def listed(v: str) -> str:
+            before = nulls.replace("{v}", v).replace("{k}", k)
+            return f"(type({v}) == map ? dyn({before}{v}.map({k}, dyn({v}[{k}]))) : dyn(null))"
+
+        values = Val(self.let(self.swallowed(left), listed), objnum=left.objnum, unordered=True)
+        return self._projected(values, right)
+
+    def _projected(self, left: Val, right: Node) -> Val:
         e = self.names.new("e")
-        made = self.write(node.children[1], Val(e, objnum=left.objnum))
+        made = self.write(right, Val(e, objnum=left.objnum))
         objnum = left.objnum or made.objnum
         if (left.errs or made.errs) and not left.where and not made.where:
             cel = self._gathered(left, False, e, self._listed(made))
