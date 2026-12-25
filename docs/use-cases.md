@@ -2359,6 +2359,36 @@ kube-noob build diff --before old --after new --base debian/            # and wh
 It exits 0 when there is nothing to look at, 1 for a finding and 5 when something was not settled. CI holds the packages it
 reads and the order of their versions to dpkg, apk and rpm in real images.
 
+### What does this release bring, when all I have is its SBOM?
+
+A vendor ships version 2.4 with a list of its packages. The release notes say "security fixes". The list says that OpenSSL
+went back a version, and that one npm package has the same version as before and another content.
+
+```bash
+kube-noob vuln sbom-diff shop-2.3.cdx.json shop-2.4.cdx.json
+```
+
+```text
+  < deb openssl 3.0.15-1~deb12u1 -> 3.0.13-1~deb12u1
+HIGH 1 package with the same version and another content
+MEDIUM 1 package went back to an older version
+```
+
+- **It reads** CycloneDX and SPDX 2 in JSON. Make both with the same tool, because tools name packages differently: with
+  two of them the answer is not determined until you accept that.
+- **Several versions beside each other** are common in npm. A copy that left is held to one that came in its own release
+  line. Where the lists do not say which became which and the newest may have gone back, the answer is not determined. An
+  older copy that came beside a newer one is shown, and not asked about.
+- **Another content under one version** shows only for packages whose digest is in both lists. The report says for how
+  many that is. `npm sbom` writes one for nearly every package, and image scanners for few.
+- **A shorter list is no clean-up.** Where the new one names no package of a kind the old one had, lost most of them (from four
+  on), or is declared incomplete, the answer is not determined.
+- It does not say whether a version has a hole: scan the new image for that. With both images at hand, `build diff` also
+  sees changed files, new programs and new rights.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI compares SBOMs that Trivy
+writes of real Debian, Python, Alpine and Red Hat images with what the package manager inside each of them lists.
+
 ### Does this image have what the pod asks it to run?
 
 The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
@@ -2496,7 +2526,7 @@ CronJobs out of a rule for pods. So are preconditions, `deny` conditions, `forea
 operators in them. A rule that calls the API server or an image registry while the request waits, or reads the roles of
 whoever asks, cannot be an admission policy: it is listed with the reason, and the exit code is 1 while one is left. Of
 the 443 validate rules in the files of Kyverno's own policy library, 381 compile today; many are there more than once, and
-of the 296 different ones it is 236.
+of the 296 different ones it is 236. An API server of Kubernetes 1.33 and one of 1.35 take all 1,428 objects they make.
 
 A rule that reads a ConfigMap can do it two ways:
 

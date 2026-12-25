@@ -219,6 +219,26 @@ PROBES = {
 }  # fmt: skip
 
 
+def as_stored(policy: Obj) -> dict[str, Any]:
+    """The rules with a pattern that has a null in it, compiled as `kubectl apply` stores them: without those keys. The
+    compiled rule holds an object to both readings, so where it refuses more than Kyverno does, this one must not."""
+    from kube_noob.kyverno_patterns import _null_keys, _without_nulls
+
+    def plain(part: Any) -> Any:
+        if not isinstance(part, dict):
+            return part
+        out = {k: _without_nulls(v) if k in {"pattern", "anyPattern"} else v for k, v in part.items()}
+        if isinstance(part.get("foreach"), list):
+            out["foreach"] = [plain(loop) for loop in part["foreach"]]
+        return out
+
+    rules = [{**r, "validate": plain(r.get("validate"))} for r in policy["spec"]["rules"] if _null_keys(r["validate"])]
+    if not rules:
+        return {}
+    other = {**policy, "spec": {**policy["spec"], "rules": rules}}
+    return {c.rule: c for c in kc.compile_policy(other, plurals={"Probe": "probes"}) if c.objects}
+
+
 def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
     """Made-up rules on made-up objects, decided by Kyverno's webhook: here a whole number is an integer, which
     Kyverno's command line never shows. A refusal names every rule that failed, so each rule can be compared."""
@@ -248,6 +268,7 @@ def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
                     **{k: make.value(1) for k in make.r.sample(parity.KEYS, make.r.randint(0, 4))}}
                    for i in range(40)]  # fmt: skip
         compiled = {c.rule: c for c in kc.compile_policy(policy, plurals={"Probe": "probes"})}
+        stored = as_stored(policy)
         code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps(policy))
         if code:
             t["made-up policies Kyverno did not take"] += 1
@@ -282,6 +303,8 @@ def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
                     listed.append(["LET THROUGH", *row])
                 elif "cannot tell" in why or "conversion error" in why or "overflow" in why:
                     t["made-up pairs refused because a value cannot be told"] += 1
+                elif rule in stored and kc.status(stored[rule], vap.Request(o))[0] not in {"fail", "error"}:
+                    t["made-up pairs refused by a key that is null, which kubectl apply left out"] += 1
                 else:
                     t["made-up pairs refused where Kyverno lets through"] += 1
                     listed.append(["REFUSED MORE", *row])
@@ -334,7 +357,9 @@ def made_up_conditions(rounds: int, seed: int, t: Counter[str], listed: list[Any
             requests += [("UPDATE", old, old), ("UPDATE", {**other, "metadata": old["metadata"]}, old)]
             requests += [("DELETE", None, old)]
         taken: dict[str, Any] = {}
+        stored: dict[str, Any] = {}
         for policy in policies:
+            stored.update(as_stored(policy))
             name = policy["metadata"]["name"]
             code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps(policy))
             if code:
@@ -389,6 +414,8 @@ def made_up_conditions(rounds: int, seed: int, t: Counter[str], listed: list[Any
                 elif "cannot tell" in why or (operation == "UPDATE" and "anchor" in json.dumps(was)):
                     # The second: an old object with the words Kyverno tells a skip by is taken not to have failed.
                     t["made-up condition pairs refused because a value cannot be told"] += 1
+                elif rule in stored and not answered(stored[rule], vap.Request(new, old=was, operation=operation))[2]:
+                    t["made-up condition pairs refused by a key that is null, which kubectl apply left out"] += 1
                 else:
                     t["made-up pairs refused where Kyverno lets through"] += 1
                     listed.append(["REFUSED MORE", *row])

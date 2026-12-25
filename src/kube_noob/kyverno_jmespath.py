@@ -484,6 +484,9 @@ def is_number(v: str) -> str:
     return f"(type({v}) == int || type({v}) == double)"
 
 
+#: How many lists in a list are followed one by one, and what stands between the texts of more of them.
+MAX_LISTS = 32
+_CUT = "\ue002"
 #: The functions written here, by how many arguments they take.
 _ON_TEXTS = {"to_upper": 1, "to_lower": 1, "equal_fold": 2, "starts_with": 2, "ends_with": 2, "split": 2,
              "replace_all": 3, "trim_prefix": 2}  # fmt: skip
@@ -1056,12 +1059,24 @@ class Writer:
 
     def _flatten(self, node: Node, cur: Val) -> Val:
         inner = self.write(node.children[0], cur)
-        e = self.names.new("e")
-        cel = self.let(
-            self.swallowed(inner),
-            lambda v: f"(type({v}) == list ? dyn({v}.map({e}, type({e}) == list ? {e} : [{e}]).flatten()) : dyn(null))",
-        )
+        told = len(node.children[0].children) if node.children[0].kind == "multilist" else None
+        cel = self.let(self.swallowed(inner), lambda v: f"(type({v}) == list ? {self._flat(v, told)} : dyn(null))")
         return Val(cel, objnum=inner.objnum, unordered=inner.unordered, fails=inner.fails)
+
+    def _flat(self, v: str, told: int | None) -> str:
+        """The elements of a list, those of a list in it one by one. ``flatten()`` does that, and an API server takes
+        it in a new policy from Kubernetes 1.35 on only, so the lists are added up one after another: as many as there
+        are where that is ``told``, else up to ``MAX_LISTS``. More are followed where they hold nothing but texts."""
+        if told is not None:
+            return " + ".join(f"(type({v}[{i}]) == list ? dyn({v}[{i}]) : dyn([{v}[{i}]]))" for i in range(told))
+        e, x, s, cut = self.names.new("e"), self.names.new("e"), self.names.new("s"), _q(_CUT)
+        added = " + ".join(f"(size({s}) > {i} ? dyn({s}[{i}]) : dyn([]))" for i in range(MAX_LISTS))
+        texts = f"{s}.all({e}, {e}.all({x}, type({x}) == string && !{x}.contains({cut})))"
+        full = f"{s}.filter({e}, size({e}) > 0)"
+        joined = f"({full}.size() > 0 ? dyn({full}.map({e}, {e}.join({cut})).join({cut}).split({cut})) : dyn([]))"
+        many = f"(size({s}) <= {MAX_LISTS} ? {added} : ({texts} ? {joined} : dyn({UNDECIDED})))"
+        made = f"[{v}.map({e}, type({e}) == list ? {e} : [{e}])].map({s}, {many})[0]"
+        return f"({v}.exists({e}, type({e}) == list) ? {made} : dyn({v}))"
 
     def _each(self, source: str, e: str, made: Val, keep: str = "") -> str:
         """Every element's value, those that are null or not there left out, as a projection gathers them."""
