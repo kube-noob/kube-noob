@@ -37,6 +37,8 @@ from kube_noob import kyverno_vars as kv
 GO_SOURCE = r"""
 // Kyverno 1.19.2's own JMESPath (pkg/engine/jmespath over go-jmespath 95e59c1) and variables.SubstituteAll.
 //   {"q": "<expression>", "d": <data>}                -> one JMESPath search
+//   {"c": <conditions>, "d": <context>}              -> EvaluateConditionsWithContext, true or false
+//   "k": true reads the data as Kubernetes decodes an object: whole numbers are int64
 //   {"s": <document>, "d": <context>, "op": "DELETE"} -> SubstituteAll of the document
 // Prints {"ok":true,"t":"<Go type>","v":<value>} or {"ok":false,"e":"..."}; "nf" for go-jmespath's NotFoundError.
 package main
@@ -50,15 +52,19 @@ import (
 
 	"github.com/go-logr/logr"
 	gojmespath "github.com/kyverno/go-jmespath"
+	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"github.com/kyverno/kyverno/pkg/engine/variables"
+	kjson "k8s.io/apimachinery/pkg/util/json"
 )
 
 type in struct {
 	Q  *string         `json:"q"`
 	S  json.RawMessage `json:"s"`
+	C  json.RawMessage `json:"c"`
 	D  json.RawMessage `json:"d"`
 	Op string          `json:"op"`
+	K  bool            `json:"k"`
 }
 
 type ctx struct {
@@ -107,6 +113,22 @@ func emit(w *bufio.Writer, v interface{}, err error) {
 	w.WriteByte('\n')
 }
 
+// ConditionsWrapper.UnmarshalJSON (api/kyverno/v1) then utils.TransformConditions
+func conditions(data json.RawMessage) (interface{}, error) {
+	if string(data) == "null" {
+		return kyvernov1.AnyAllConditions{}, nil
+	}
+	var old []kyvernov1.Condition
+	if err := json.Unmarshal(data, &old); err == nil {
+		return old, nil
+	}
+	var anyAll kyvernov1.AnyAllConditions
+	if err := json.Unmarshal(data, &anyAll); err == nil {
+		return anyAll, nil
+	}
+	return nil, fmt.Errorf("failed to unmarshal Conditions")
+}
+
 func run(jp jmespath.Interface, w *bufio.Writer, line []byte) {
 	var i in
 	if err := json.Unmarshal(line, &i); err != nil {
@@ -115,7 +137,13 @@ func run(jp jmespath.Interface, w *bufio.Writer, line []byte) {
 	}
 	var data interface{}
 	if len(i.D) > 0 {
-		if err := json.Unmarshal(i.D, &data); err != nil {
+		var err error
+		if i.K {
+			err = kjson.Unmarshal(i.D, &data)
+		} else {
+			err = json.Unmarshal(i.D, &data)
+		}
+		if err != nil {
 			emit(w, nil, fmt.Errorf("bad input: %v", err))
 			return
 		}
@@ -128,6 +156,21 @@ func run(jp jmespath.Interface, w *bufio.Writer, line []byte) {
 		}
 		v, err := q.Search(data)
 		emit(w, v, err)
+		return
+	}
+	if len(i.C) > 0 {
+		c := &ctx{jp: jp, jsonRaw: data, operation: i.Op}
+		typed, err := conditions(i.C)
+		if err != nil {
+			emit(w, nil, fmt.Errorf("SHAPE %v", err))
+			return
+		}
+		ok, _, err := variables.EvaluateConditionsWithContext(logr.Discard(), c, typed, "preconditions")
+		if err != nil {
+			emit(w, nil, err)
+			return
+		}
+		emit(w, ok, nil)
 		return
 	}
 	var doc interface{}
@@ -187,6 +230,9 @@ FUNCS: dict[str, list[str]] = {
     "time_before": ["t", "t"], "time_after": ["t", "t"], "time_between": ["t", "t", "t"],
     "time_truncate": ["t", "d"], "nosuch": ["*"],
 }  # fmt: skip
+OPERATORS = ["Equals", "NotEquals", "Equal", "NotEqual", "GreaterThan", "GreaterThanOrEquals", "LessThan",
+             "LessThanOrEquals", "Equals", "NotEquals", "GreaterThan", "In", "AnyIn", "AllNotIn", "DurationGreaterThan",
+             "equals", "Nope"]  # fmt: skip
 REGEXES = ["a", "^a", "b$", "[0-9]+", "a|b", "(a)(b)", ".", "", "x*", "[", "a{2}", "\\d", "-"]
 TIMES = [t for t in TEXTS if t[:2] == "20"] + ["2023-01-01T00:00:00+05:30", "1999-12-31T23:59:59Z", "nope"]
 DURATIONS = ["1h", "30s", "1h30m", "500ms", "-5m", "0", "1.5h", "24h", "7", "x"]
@@ -307,6 +353,37 @@ class Maker:
             return self.literal()
         return f"{self.path()} | {self.expression(depth + 1)}"
 
+    def side(self) -> Any:
+        r = self.r
+        roll = r.random()
+        if roll < 0.45:
+            inner = self.expression(2) if r.random() < 0.4 else self.path()
+            return "{{ " + inner + " }}" if r.random() < 0.85 else "x{{ " + inner + " }}"
+        if roll < 0.7:
+            return r.choice(TEXTS + DURATIONS + ["1.2.3", "100m", "1Gi", "1024Mi", "2", "2.0", "+3"])
+        if roll < 0.85:
+            return r.choice(NUMBERS)
+        return r.choice([True, False, None, [], [1], ["a"], {}, {"a": 1}, [1, "a"]])
+
+    def condition(self) -> Any:
+        r = self.r
+        made = {"key": self.side(), "operator": r.choice(OPERATORS), "value": self.side()}
+        if r.random() < 0.03:
+            del made[r.choice(["key", "value", "operator"])]
+        return made
+
+    def conditions(self) -> Any:
+        r = self.r
+        roll = r.random()
+        if roll < 0.25:
+            return [self.condition() for _ in range(r.randint(0, 3))]
+        block = {}
+        if roll < 0.8:
+            block["all"] = [self.condition() for _ in range(r.randint(0, 3))]
+        if roll > 0.5:
+            block["any"] = [self.condition() for _ in range(r.randint(0, 3))]
+        return block
+
     def document(self, depth: int = 0) -> Any:
         r = self.r
         roll = r.random()
@@ -337,6 +414,8 @@ def tag(v: Any) -> str:
         return "bool"
     if type(v) is kv._GoInt:
         return "int"
+    if type(v) is kv.Int64:
+        return "int64"
     if isinstance(v, int | float):
         return "float64"
     if isinstance(v, str):
@@ -376,7 +455,9 @@ def has_nan(v: Any) -> bool:
 def mine(case: dict[str, Any]) -> dict[str, Any]:
     """What kyverno_vars says, in the oracle's words."""
     try:
-        data = kv.read(case["d"])
+        data = kv.read(case["d"], whole=bool(case.get("k")))
+        if "c" in case:
+            return {"ok": True, "t": "bool", "v": kv.holds(case["c"], data, case.get("op", ""))}
         if "q" in case:
             try:
                 tree = kv.parse(case["q"])
@@ -399,6 +480,8 @@ def agree(case: dict[str, Any], got: dict[str, Any], want: dict[str, Any]) -> st
     if "panic" in want:
         return "Kyverno panics and a value or an error was answered"
     if not want["ok"]:
+        if want.get("e", "").startswith("SHAPE"):
+            return "Kyverno does not take conditions of this shape, and they were answered"
         if got.get("ok"):
             return "Kyverno has an error and a value was answered"
         if "q" in case:
@@ -439,6 +522,9 @@ def ask_kyverno(binary: str, cases: list[dict[str, Any]]) -> list[dict[str, Any]
             data.write_text(json.dumps(case["d"]), encoding="utf-8")
             p = subprocess.run([binary, "jp", "query", "-i", str(data), case["q"]], capture_output=True, text=True,
                                timeout=60, check=False)  # fmt: skip
+            if p.returncode != 0 and "error marshalling result to JSON" in p.stderr:
+                out.append({"ok": True, "t": None, "unmarshalable": p.stderr[-80:]})  # a NaN it cannot print
+                continue
             if p.returncode != 0:
                 syntax = "SyntaxError" in p.stderr or "failed to compile" in p.stderr.lower()
                 out.append({"ok": False, "e": ("SYNTAX " if syntax else "") + p.stderr[-200:],
@@ -477,7 +563,9 @@ def main() -> int:
     cases: list[dict[str, Any]] = []
     for i in range(args.cases):
         data = {k: maker.value(1) for k in rnd.sample(KEYS, rnd.randint(2, 7))}
-        if i % 4 == 3 and args.oracle:
+        if i % 8 == 5 and args.oracle:
+            cases.append({"c": maker.conditions(), "d": data})
+        elif i % 4 == 3 and args.oracle:
             case = {"s": maker.document(), "d": data}
             if rnd.random() < 0.1:
                 case["op"] = "DELETE"
@@ -485,6 +573,8 @@ def main() -> int:
             cases.append(case)
         else:
             cases.append({"q": maker.expression(), "d": data})
+        if args.oracle and rnd.random() < 0.3:
+            cases[-1]["k"] = True
     wanted: list[Any] = ask_oracle(args.oracle, cases) if args.oracle else ask_kyverno(args.kyverno, cases)
     counts: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
@@ -495,7 +585,7 @@ def main() -> int:
             counts["the oracle said nothing readable"] += 1
             continue
         got = mine(case)
-        kind = "expression" if "q" in case else "document"
+        kind = "expression" if "q" in case else "conditions" if "c" in case else "document"
         if "nf_here" in got:
             counts[f"{kind}: not followed"] += 1
             reasons[got["nf_here"][:70]] += 1

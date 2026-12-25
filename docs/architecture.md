@@ -293,6 +293,16 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`
   reads the files a test names only inside one directory (`--root`). Every name printed is one line. Trust boundary:
   the files given; what a policy reads that only a cluster knows is never filled in.
+- `policy materialize` and `policy cleanup` (CLI; `kube_noob.kyverno_generate`, `kube_noob.kyverno_cleanup`,
+  `kube_noob.kyverno_vars`) work out what Kyverno's generate rules create and what its cleanup policies would delete.
+  They read policies and manifests as bounded YAML, or the cluster through the read-only allowlist: only the kinds the
+  policies name, never a Secret, and what that read masks is marked as held back and never used as a value.
+  `kyverno_vars` works out Kyverno's JMESPath over the tree `kyverno_jmespath` parses; it stops an expression after
+  two million values and a document at Kyverno's own limits (5,000 substitutions, 10 MiB). One trigger makes at most
+  2,000 resources. With `-o` the CLI writes only new files under the given directory, from names cut down to letters,
+  digits, dot, dash and underscore, refuses to overwrite and does not write through a link. Nothing is applied and
+  nothing is deleted. Trust boundary: the files given; what a rule reads that only a cluster or a request knows is
+  not filled in.
 - `policy migrate-check` (CLI and the read-only `policy_migrate_check` tool; `kube_noob.kyverno_migrate`) reads legacy
   Kyverno policies as bounded YAML (the `yamlio` caps, Secret documents skipped unread) and rewrites, applies and
   fetches nothing. Its verdicts come from mapping tables pinned to kyverno/website and kyverno/kyverno commits; a draft

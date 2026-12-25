@@ -17,6 +17,7 @@ The interface is two functions and two errors::
 
     evaluate(tree, context, now=None)   one parsed expression over one context
     substitute(value, context, operation="", now=None)   every {{ }} in a JSON document
+    holds(conditions, context, operation="", now=None)   a block of preconditions, with Kyverno's operators
     KyvernoError   Kyverno 1.19 has an error here, and the rule ends in one
     NotFollowed    Kyverno has an answer and this module does not follow it there
 
@@ -31,6 +32,7 @@ import binascii
 import hashlib
 import json
 import math
+import operator
 import re
 import struct
 from collections.abc import Callable, Mapping
@@ -40,7 +42,18 @@ from typing import Any
 from kube_noob import cel, re2
 from kube_noob.kyverno_jmespath import JmesSyntaxError, Node, parse
 
-__all__ = ["KyvernoError", "NotFollowed", "evaluate", "plain", "read", "search", "substitute"]
+__all__ = [
+    "Int64",
+    "KyvernoError",
+    "NotFollowed",
+    "Partial",
+    "evaluate",
+    "holds",
+    "plain",
+    "read",
+    "search",
+    "substitute",
+]
 
 #: ``maxTotalSubstitutions`` and ``maxSubstitutedOutputBytes`` of vars.go: over one document, not one text.
 MAX_SUBSTITUTIONS = 5_000
@@ -68,6 +81,24 @@ class _GoInt(int):
     """A Go ``int``, which ``compare`` answers: no ``float64``, so it equals no number and is no number."""
 
 
+class Int64(int):
+    """A whole number as Kubernetes decodes an object (``int64``): to Kyverno's JMESPath it is no number at all.
+
+    The object of a request that Kyverno holds for a background rule was decoded by Kubernetes, so ``replicas: 3``
+    is an ``int64`` there: it is written as ``3``, and it is neither greater than ``2`` nor equal to ``3``."""
+
+
+class Partial(dict):  # type: ignore[type-arg]
+    """A map of which Kyverno holds more than is known here: ``request`` without who asked, an object from a file
+    without what the API server adds. A field it has is read; a field named in ``hidden`` is `NotFollowed` with the
+    reason given there, any other is simply not there; and the map as a whole is no value that can be used."""
+
+    def __init__(self, known: Mapping[str, Any], hidden: Mapping[str, str], what: str = "a map") -> None:
+        super().__init__(known)
+        self.hidden = dict(hidden)
+        self.what = what
+
+
 class _Maps(list):  # type: ignore[type-arg]
     """A ``[]map[string]interface{}``, which ``items`` answers: a list to the walk, and no array to most functions."""
 
@@ -83,9 +114,12 @@ class _ExpRef:
         self.node = node
 
 
-def read(value: Any) -> Any:
-    """The value as Kyverno holds it after reading JSON: every number a float64, a map's keys texts."""
-    if isinstance(value, bool) or value is None:
+def read(value: Any, whole: bool = False) -> Any:
+    """The value as Kyverno holds it after reading JSON: every number a float64, a map's keys texts.
+
+    With ``whole``, as Kubernetes decodes an object: a number written without a point or an exponent that fits 64
+    bits is an `Int64`, and only the rest are floats."""
+    if isinstance(value, bool) or value is None or type(value) is Int64:
         return value
     if isinstance(value, str):
         if not value.isascii():
@@ -95,16 +129,20 @@ def read(value: Any) -> Any:
                 raise NotFollowed("a text with half of a surrogate pair, which Go reads as another character") from exc
         return value
     if isinstance(value, int):
+        if whole and _INT_MIN <= value <= _INT_MAX:
+            return Int64(value)
         try:
             return float(value)
         except OverflowError as exc:
             raise NotFollowed("a whole number too large for a float64") from exc
     if isinstance(value, float):
         return value
+    if isinstance(value, Partial):
+        return Partial({_key(k): read(v, whole) for k, v in value.items()}, value.hidden, value.what)
     if isinstance(value, Mapping):
-        return {_key(k): read(v) for k, v in value.items()}
+        return {_key(k): read(v, whole) for k, v in value.items()}
     if isinstance(value, list | tuple):
-        return [read(v) for v in value]
+        return [read(v, whole) for v in value]
     raise NotFollowed(f"a {type(value).__name__}, which JSON does not hold")
 
 
@@ -163,8 +201,8 @@ def _deep_equal(a: Any, b: Any) -> bool:
         return _is_number(b) and float(a) == float(b)
     if a is None or isinstance(a, bool | str):
         return type(a) is type(b) and bool(a == b)
-    if type(a) is _GoInt:
-        return type(b) is _GoInt and int(a) == int(b)
+    if type(a) is _GoInt or type(a) is Int64:
+        return type(b) is type(a) and int(a) == int(b)
     if isinstance(a, dict):
         return isinstance(b, dict) and a.keys() == b.keys() and all(_deep_equal(v, b[k]) for k, v in a.items())
     if isinstance(a, list):
@@ -235,7 +273,7 @@ def _go_json(v: Any, std: bool) -> str:
         return "true" if v else "false"
     if isinstance(v, str):
         return _text_json(v, _STD_ESCAPES if std else _ITER_ESCAPES)
-    if type(v) is _GoInt:
+    if type(v) is _GoInt or type(v) is Int64:
         return str(int(v))
     if _is_number(v):
         return _float_text(float(v), std)
@@ -657,16 +695,27 @@ class _Run:
             raise NotFollowed("an expression that makes more values than are followed here")
 
     def walk(self, node: Node, value: Any) -> Any:
+        found = self.step(node, value)
+        if type(found) is Partial:
+            raise NotFollowed(f"{found.what} used as a whole, of which Kyverno holds more than is known here")
+        return found
+
+    def step(self, node: Node, value: Any) -> Any:
         kind = node.kind
         if kind == "field":
             name = node.value[0]
             if isinstance(value, dict):
                 if name in value:
                     return value[name]
+                if type(value) is Partial and name in value.hidden:
+                    raise NotFollowed(value.hidden[name])
                 raise _NotFound(f'Unknown key "{name}" in path')
             return None
         if kind in {"sub", "indexexpr"}:
-            return self.walk(node.children[1], self.walk(node.children[0], value))
+            left = self.step(node.children[0], value)
+            if type(left) is Partial and node.children[1].kind != "field":
+                raise NotFollowed(f"{left.what} used as a whole, of which Kyverno holds more than is known here")
+            return self.step(node.children[1], left)
         if kind in {"identity", "current"}:
             return value
         if kind == "literal":
@@ -1048,16 +1097,37 @@ def _sum(args: list[Any]) -> Any:
     return total
 
 
+def _pow10(power: int) -> float:
+    """Go's ``math.Pow(10, n)`` for a whole n of zero or more: by squaring, so not always the nearest float."""
+    mantissa, exponent = 1.0, 0
+    x1, xe = math.frexp(10.0)
+    i = power
+    while i:
+        if xe < -(1 << 12) or xe > 1 << 12:
+            exponent += xe
+            break
+        if i & 1:
+            mantissa *= x1
+            exponent += xe
+        x1 *= x1
+        xe <<= 1
+        if x1 < 0.5:
+            x1 += x1
+            xe -= 1
+        i >>= 1
+    try:
+        return math.ldexp(mantissa, exponent)
+    except OverflowError:
+        return math.inf
+
+
 def _round_to(args: list[Any]) -> Any:
     places = _int_number(float(args[1]))
     if places is None:
         raise KyvernoError("round(): the number of places is no whole number")
     if places < 0:
         raise KyvernoError("round(): the number of places is below zero")
-    try:
-        shift = math.pow(10.0, float(places))
-    except OverflowError:
-        shift = math.inf
+    shift = _pow10(places)
     scaled = float(args[0]) * shift
     return _round(scaled) / shift
 
@@ -1503,3 +1573,230 @@ def substitute(value: Any, context: Any, operation: str = "", now: str | None = 
         return _Substitution(context, operation, now).document(value)
     except RecursionError as exc:
         raise NotFollowed("a document nested too deeply to follow") from exc
+
+
+# -- conditions (pkg/engine/variables/evaluate.go and operator/) ------------------------------------------------------
+
+_WHOLE_NUMBER = re.compile(r"[+-]?[0-9]+\Z", re.ASCII)
+_SEMVER_LIKE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+", re.ASCII)
+_ORDER: dict[str, Callable[[float, float], bool]] = {
+    "greaterthan": operator.gt,
+    "greaterthanorequals": operator.ge,
+    "lessthan": operator.lt,
+    "lessthanorequals": operator.le,
+}
+_SETS = ("in", "anyin", "allin", "notin", "anynotin", "allnotin")
+_OLD_DURATIONS = ("durationgreaterthan", "durationgreaterthanorequals", "durationlessthan",
+                  "durationlessthanorequals")  # fmt: skip
+
+
+def _is_whole(v: Any) -> bool:
+    return type(v) is Int64 or type(v) is _GoInt
+
+
+def _quantity(text: str) -> cel.Quantity | None:
+    try:
+        return cel.Quantity(text)
+    except cel.CelError:
+        return None
+    except cel.Unsupported as exc:
+        raise NotFollowed("a quantity whose exponent is past what is followed here") from exc
+
+
+def _durations(key: Any, value: Any) -> tuple[float, float] | None:
+    """``parseDuration``: both sides in seconds where at least one is a duration and the other one or a number."""
+
+    def text(v: Any) -> int | None:
+        return _duration(v) if isinstance(v, str) and v != "0" else None
+
+    def number(v: Any) -> int | None:
+        if _is_whole(v):
+            return _wrap(int(v) * 1_000_000_000)
+        if type(v) is float:
+            return _wrap(_go_int(v, "a number compared with a duration") * 1_000_000_000)
+        return None
+
+    left, right = text(key), text(value)
+    if left is None and right is None:
+        return None
+    left = number(key) if left is None else left
+    right = number(value) if right is None else right
+    if left is None or right is None:
+        return None
+    return _seconds(left), _seconds(right)
+
+
+def _wildcard(pattern: str, text: str) -> bool:
+    if pattern == "":
+        return text == ""
+    try:
+        return re2.glob([-2 if c == "*" else -1 if c == "?" else ord(c) for c in pattern], text, re2.Meter())
+    except re2.Re2Unsupported as exc:
+        raise NotFollowed("a wildcard and a text too long to follow") from exc
+
+
+def _parsed_float(text: str) -> float | None:
+    try:
+        return cel._go_float(text)
+    except cel.CelError:
+        return None
+
+
+def _parsed_int(text: str) -> int | None:
+    if _WHOLE_NUMBER.match(text) and _INT_MIN <= int(text) <= _INT_MAX:
+        return int(text)
+    return None
+
+
+def _equal(key: Any, value: Any) -> tuple[bool, bool]:
+    """(Equals, NotEquals): the two are written apart in Kyverno, and are not each other's opposite everywhere."""
+    if isinstance(key, bool):
+        return (key == value, key != value) if isinstance(value, bool) else (False, True)
+    if _is_whole(key):
+        if _is_whole(value):
+            same = int(key) == int(value)
+        elif type(value) is float:
+            if value != math.trunc(value):
+                return False, True
+            same = _go_int(value, "a number compared with a whole number") == int(key)
+        elif isinstance(value, str):
+            parsed = _parsed_int(value)
+            if parsed is None:
+                return False, True
+            same = parsed == int(key)
+        else:
+            return False, True
+        return same, not same
+    if type(key) is float:
+        if _is_whole(value):
+            if key != math.trunc(key):
+                return False, True
+            same = _go_int(key, "a number compared with a whole number") == int(value)
+        elif type(value) is float:
+            return key == value, key != value
+        elif isinstance(value, str):
+            found = _parsed_float(value)
+            if found is None:
+                return False, True
+            return found == key, found != key
+        else:
+            return False, True
+        return same, not same
+    if isinstance(key, str):
+        both = _durations(key, value)
+        if both is not None:
+            return both[0] == both[1], both[0] != both[1]
+        amount = _quantity(key)
+        if amount is not None and isinstance(value, str):
+            other = _quantity(value)
+            if value == "":
+                # NotEquals asks the wildcard for an empty value; Equals says no, since nothing is no quantity.
+                return False, not _wildcard(value, key)
+            if other is None:
+                return False, True
+            return amount == other, amount != other
+        if isinstance(value, str):
+            same = _wildcard(value, key)
+            return same, not same
+        return False, True
+    if isinstance(key, dict):
+        if not isinstance(value, dict):
+            return False, True
+        same = _deep_equal(key, value)
+        return same, not same
+    if type(key) is list:
+        if type(value) is not list:
+            return False, True
+        same = _deep_equal(key, value)
+        return same, not same
+    return False, False  # null, and what is no JSON: neither operator says yes
+
+
+def _ordered(word: str, key: Any, value: Any) -> bool:
+    """``NumericOperatorHandler``: numbers, durations, quantities."""
+    compare = _ORDER[word]
+    if isinstance(key, bool):
+        return False
+    if isinstance(key, str):
+        both = _durations(key, value)
+        if both is not None:
+            return bool(compare(both[0], both[1]))
+        if isinstance(value, str):
+            mine, theirs = _quantity(key), None
+            if mine is not None:
+                theirs = _quantity(value)
+            if mine is not None and theirs is not None:
+                order = (mine.amount > theirs.amount) - (mine.amount < theirs.amount)
+                return bool(compare(float(order), 0.0))
+        as_float = _parsed_float(key)
+        if as_float is None:
+            if _SEMVER_LIKE.match(key):
+                raise NotFollowed("an order of two versions (semver)")
+            return False
+        key = as_float
+    if not _is_whole(key) and type(key) is not float:
+        return False
+    if _is_whole(value) or type(value) is float:
+        return bool(compare(float(key), float(value)))
+    if isinstance(value, str):
+        both = _durations(key, value)
+        if both is not None:
+            return bool(compare(both[0], both[1]))
+        found = _parsed_float(value)
+        if found is None:
+            whole = _parsed_int(value)
+            if whole is None:
+                return False
+            found = float(whole)
+        return bool(compare(float(key), found))
+    return False
+
+
+def _one_condition(condition: Any, sub: Callable[[Any], Any]) -> bool:
+    if not isinstance(condition, dict):
+        raise NotFollowed("a condition that is no map of key, operator and value")
+    key, value = sub(read(condition.get("key"))), sub(read(condition.get("value")))
+    word = str(condition.get("operator") or "").lower()
+    for side in (key, value):
+        _presentable(side)
+    if word in {"equal", "equals"}:
+        return _equal(key, value)[0]
+    if word in {"notequal", "notequals"}:
+        return _equal(key, value)[1]
+    if word in _ORDER:
+        return _ordered(word, key, value)
+    if word in _SETS or word in _OLD_DURATIONS:
+        raise NotFollowed(f"the operator {condition.get('operator')}")
+    raise KyvernoError(f"failed to create handler for condition operator {str(condition.get('operator'))[:40]!r}")
+
+
+def holds(conditions: Any, context: Any, operation: str = "", now: str | None = None, all_first: bool = False) -> bool:
+    """Whether a block of Kyverno's conditions holds over the context: preconditions, or a cleanup's conditions.
+
+    The block is a list of conditions, or a map of ``any`` and ``all``; none at all holds. Key and value are
+    substituted as `substitute` does, and compared by Kyverno's operator in Kyverno's order, so an ``any`` that has
+    held does not ask the condition after it. An error in a variable is `KyvernoError`: the rule ends in one.
+    Equals, NotEquals and the four orders are followed; the set operators (In, AnyIn, ...) are `NotFollowed`.
+    ``all_first`` is the order of a cleanup policy, which asks ``all`` before ``any`` and takes an empty ``any``
+    for none."""
+
+    def sub(value: Any) -> Any:
+        return substitute(value, context, operation, now)
+
+    if conditions is None:
+        return True
+    if isinstance(conditions, list):
+        return all(_one_condition(c, sub) for c in conditions)
+    if not isinstance(conditions, dict) or set(conditions) - {"any", "all"}:
+        raise NotFollowed("conditions that are neither a list nor a map of any and all")
+    some, every = conditions.get("any"), conditions.get("all")
+    if not isinstance(some, list | None) or not isinstance(every, list | None):
+        raise NotFollowed("conditions whose any or all is no list")
+    if all_first:
+        if not all(_one_condition(c, sub) for c in every or []):
+            return False
+        return not some or any(_one_condition(c, sub) for c in some)
+    if some is not None and not some:
+        raise NotFollowed("an empty any, which Kyverno reads as never or as always by how the policy reached it")
+    met = True if some is None else any(_one_condition(c, sub) for c in some)
+    return all(_one_condition(c, sub) for c in every or []) and met

@@ -29,7 +29,9 @@ def _same(a: Any, b: Any) -> bool:
 
 
 def _ask(case: dict[str, Any]) -> Any:
-    data = kv.read(case["d"])
+    data = kv.read(case["d"], whole=bool(case.get("k")))
+    if "c" in case:
+        return kv.holds(case["c"], data, case.get("op", ""))
     if "q" in case:
         return kv.evaluate(parse(case["q"]), data)
     return kv.substitute(kv.read(case["s"]), data, case.get("op", ""))
@@ -239,3 +241,79 @@ def test_cut_is_by_characters_as_the_released_kyverno_cuts() -> None:
     assert q("truncate('abc', `-1`)") == ""
     assert q("truncate('abc', `1.9`)") == "a"
     assert q("truncate('abc', `9`)") == "abc"
+
+
+def test_a_whole_number_of_a_kubernetes_object_is_no_number_to_kyverno() -> None:
+    data = kv.read({"spec": {"replicas": 3, "ratio": 1.5}}, whole=True)
+    assert kv.search("spec.replicas > `2`", data) is None
+    assert kv.search("spec.replicas == `3`", data) is False
+    assert kv.search("spec.ratio > `1`", data) is True
+    assert kv.substitute("n={{ spec.replicas }}", data) == "n=3"
+    assert kv.plain(kv.substitute("{{ spec.replicas }}", data)) == 3
+    with pytest.raises(kv.KyvernoError):
+        kv.search("add(spec.replicas, `1`)", data)
+
+
+def holds(conditions: Any, data: Any = None, **more: Any) -> bool:
+    return kv.holds(conditions, kv.read(data if data is not None else {}), **more)
+
+
+def one(key: Any, operator: str, value: Any) -> dict[str, Any]:
+    return {"all": [{"key": key, "operator": operator, "value": value}]}
+
+
+def test_a_condition_compares_by_the_kind_of_what_its_key_holds() -> None:
+    assert holds(one("{{ a }}", "Equals", 1), {"a": 1})
+    assert holds(one("{{ a }}", "Equals", "1"), {"a": 1})  # a number against a text reads the text as a number
+    assert holds(one("web-7", "Equals", "web-*"))  # two texts: the value is a wildcard
+    assert not holds(one("web-*", "Equals", "web-7"))  # and only the value is
+    assert holds(one("1h", "Equals", "60m")) and holds(one("1Gi", "Equals", "1024Mi"))
+    assert holds(one("{{ a }}", "Equals", []), {"a": []}) and not holds(one("{{ a }}", "Equals", []), {"a": [1]})
+    assert holds(one("1h", "GreaterThan", "30m")) and holds(one("{{ a }}", "LessThanOrEquals", "2"), {"a": 2})
+    assert holds(one("2Gi", "GreaterThan", "500Mi")) and not holds(one("abc", "GreaterThan", 1))
+
+
+def test_not_equals_is_not_the_opposite_of_equals_everywhere() -> None:
+    assert not holds(one(None, "Equals", "x")) and not holds(one(None, "NotEquals", "x"))
+
+
+def test_any_is_asked_first_and_stops_at_the_first_that_holds() -> None:
+    fails = {"key": "{{ nope }}", "operator": "Equals", "value": 1}
+    yes = {"key": 1, "operator": "Equals", "value": 1}
+    assert holds({"any": [yes, fails]})
+    with pytest.raises(kv.KyvernoError):
+        holds({"any": [fails, yes]})
+    with pytest.raises(kv.KyvernoError):
+        holds({"any": [yes], "all": [fails]})
+    assert holds(None) and holds([]) and holds([yes, yes]) and not holds({"any": [{**yes, "value": 2}]})
+
+
+def test_a_cleanup_policy_asks_all_before_any() -> None:
+    fails = {"key": "{{ nope }}", "operator": "Equals", "value": 1}
+    no = {"key": 1, "operator": "Equals", "value": 2}
+    assert holds({"all": [no], "any": [fails]}, all_first=True) is False
+    assert holds({"all": [], "any": []}, all_first=True) is True
+
+
+def test_an_operator_that_is_not_followed_and_one_that_does_not_exist_are_told_apart() -> None:
+    with pytest.raises(kv.NotFollowed):
+        holds(one("a", "AnyIn", ["a"]))
+    with pytest.raises(kv.KyvernoError):
+        holds(one("a", "Resembles", "a"))
+    with pytest.raises(kv.NotFollowed):
+        holds({"any": []})  # read as never or as always by how the policy reached Kyverno
+    with pytest.raises(kv.NotFollowed):
+        holds(one("1.2.3", "GreaterThan", "1.2.0"))
+
+
+def test_a_map_of_which_kyverno_holds_more_is_read_field_by_field_and_never_as_a_whole() -> None:
+    request = kv.Partial({"namespace": "shop"}, {"userInfo": "who asked is not in a file"}, "request")
+    context = kv.Partial({"request": request}, {}, "the context")
+    assert kv.search("request.namespace", context) == "shop"
+    with pytest.raises(kv.NotFollowed, match="who asked"):
+        kv.search("request.userInfo.username", context)
+    with pytest.raises(kv.KyvernoError):
+        kv.search("request.nosuch", context)
+    for whole in ("request", "to_string(request)", "@", "request.* | [0]", "[request]"):
+        with pytest.raises(kv.NotFollowed):
+            kv.search(whole, context)
