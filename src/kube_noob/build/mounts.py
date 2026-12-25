@@ -36,11 +36,14 @@ _TOKEN_TYPE = "kubernetes.io/service-account-token"  # noqa: S105 - the name of 
 #: What stands in the name of a label or annotation when a controller fills a ConfigMap or Secret
 _FILLED = ("inject", "cert-manager.io/", "replicate", "reflect")
 _MOST_SOURCES = 100  # of a projected volume, that are looked at
+_MOST_PARTS = 100  # of the path of an item
 #: The files of /proc that runc lets a volume cover (checkProcMount)
 _PROC = {
     "proc/cpuinfo", "proc/diskstats", "proc/meminfo", "proc/stat", "proc/swaps", "proc/uptime", "proc/loadavg",
     "proc/slabinfo", "proc/sys/kernel/ns_last_pid", "proc/sys/crypto/fips_enabled", "proc/net/dev",
 }  # fmt: skip
+#: What is there in /sys on every node
+_SYSFS = {"sys", "sys/fs", "sys/fs/cgroup", "sys/kernel"}
 #: Directories no program does without
 _SYSTEM = {"etc", "usr", "bin", "sbin", "lib", "lib64", "usr/bin", "usr/sbin", "usr/lib", "usr/lib64"}
 
@@ -171,6 +174,16 @@ def _clean(path: object) -> str:
     return posixpath.normpath(text).strip("/") if len(text) < PATH_MAX else ""
 
 
+@dataclass
+class _Known:
+    """What was found out about one volume."""
+
+    held: Held | None = None
+    odd: list[str] = field(default_factory=list)  # sources with a mode that is no plain number
+    lacks: list[tuple[str, str]] = field(default_factory=list)  # (source, a key that is not there)
+    guesses: list[tuple[str, str]] = field(default_factory=list)  # (source, a key that may be there)
+
+
 class Volumes:
     """The volumes of one pod, for all of its containers."""
 
@@ -179,7 +192,8 @@ class Volumes:
         self.named = {str(v.get("name")): v for v in _list(pod.get("volumes")) if isinstance(v, dict)}
         group = _dict(pod.get("securityContext")).get("fsGroup")
         self.group = group if isinstance(group, int) and not isinstance(group, bool) else None
-        self.known: dict[str, tuple[Held | None, list[str], list[tuple[str, str]]]] = {}
+        self.known: dict[str, _Known] = {}
+        self.now = _Known()
         self.users: dict[str, int] = {}
         self.filled: set[str] = set()  # those an init container has
         for part in ("initContainers", "containers", "ephemeralContainers"):
@@ -189,14 +203,11 @@ class Volumes:
                     self.users[name] = self.users.get(name, 0) + 1
                     self.filled |= {name} if part == "initContainers" else set()
 
-    def held(self, name: str, kind: str, spec: Obj) -> tuple[Held | None, list[str], list[tuple[str, str]]]:
-        """What a volume holds, those of its sources with a mode that is no plain number, and (source, key) for a key
-        that is not there."""
+    def held(self, name: str, kind: str, spec: Obj) -> _Known:
+        """What a volume holds, and what there is to say of its sources."""
         if name not in self.known:
-            self.odd: list[str] = []
-            self.lacks: list[tuple[str, str]] = []
-            parts = self._parts(kind, spec, _mode(spec.get("defaultMode"), 0o644))
-            self.known[name] = Held(parts), self.odd, self.lacks
+            self.now = self.known[name] = _Known()
+            self.now.held = Held(self._parts(kind, spec, _mode(spec.get("defaultMode"), 0o644)))
         return self.known[name]
 
     def _parts(self, kind: str, spec: Obj, mode: int | None) -> list[_Part]:
@@ -235,7 +246,7 @@ class Volumes:
             return self._unknown()
         if not items and have is not None:
             if mode is None:
-                self.odd.append(f"{kind} {name}")
+                self.now.odd.append(f"{kind} {name}")
                 return self._unknown()
             return _Part(have.keys, self._right(mode), self.group or 0, have.whole)
         there: list[tuple[Obj, bytes | None]] = []
@@ -245,9 +256,10 @@ class Volumes:
             if have is None or key in have.keys:
                 there.append((i, have.keys[key] if have else None))
             elif not have.whole:
+                self.now.guesses.append((f"{kind} {name}", key))
                 whole = False
             elif not optional:
-                self.lacks.append((f"{kind} {name}", key))
+                self.now.lacks.append((f"{kind} {name}", key))
                 whole = False
         out = self._items(there, f"{kind} {name}", mode)
         out.whole &= whole
@@ -258,8 +270,8 @@ class Volumes:
         for i, facts in items:
             path, own = _clean(i.get("path")), _mode(i.get("mode"), mode)
             if own is None:
-                self.odd.append(what)
-            if own is None or not path:
+                self.now.odd.append(what)
+            if own is None or not path or path.count("/") > _MOST_PARTS:
                 out.whole = False
                 continue
             out.keys[path], out.modes[path] = facts, self._right(own)
@@ -284,9 +296,12 @@ class Volumes:
             out.fresh = self.users.get(name, 0) < 2
             out.files = Held([]) if out.fresh else None
         elif kind in _FIXED:
-            out.files, odd, lacks = self.held(name, kind, spec)
-            told.odd |= dict.fromkeys(odd)
+            known = self.held(name, kind, spec)
+            out.files, lacks = known.held, known.lacks
+            told.odd |= dict.fromkeys(known.odd)
             told.lacks |= dict.fromkeys(lacks)
+            for what, key in known.guesses:
+                told.guess(f"{what} is held to have a key that the files do not show", key)
         elif kind == "hostPath":
             sort = spec.get("type")
             out.folder = False if sort in _FILE_TYPES else True if sort else None
@@ -582,18 +597,20 @@ def _declared(view: View, m: Mount, told: Told) -> None:
     CRI-O only makes the directory. That changes nothing until it meets a volume of the pod, or cannot be done."""
     way = view.walk(m.path)
     under = view.top(way.at)
-    seen = f"/{m.path}" + (f", which is /{way.at} in the image," if way.links else "")
+    seen = f"/{m.path}" + (f" (/{way.at} in the image)" if way.links and way.how != "loop" else "")
     stops = (
         "is a file" if way.how == "file" else "is below a file" if way.how == "blocked" else
         "is a link that leads in a circle" if way.how == "loop" else "is the root" if not way.at else
         "is in /proc" if way.at.split("/")[0] == "proc" else
-        "is in /sys" if way.at.split("/")[0] == "sys" and under and under.own else ""
+        "is in /sys, where nothing can be made"
+        if way.at.split("/")[0] == "sys" and under and under.own and way.at not in _SYSFS else ""
     )  # fmt: skip
+    unless = f", unless the node has /{way.at}" if "/sys" in stops else ""
     if stops:
         told.open.append((
             "image-volume",
-            f"whether it starts: the image has a VOLUME at {seen} and that {stops}. containerd wants to mount a "
-            "directory there and does not start the container. What CRI-O does was not tried",
+            f"whether it starts: the image has a VOLUME at {seen}, and that {stops}. containerd wants to mount a "
+            f"directory there and does not start the container{unless}. What CRI-O does was not tried",
         ))  # fmt: skip
         return
     hidden = [x for x in view.below(way.at) if x.name]

@@ -486,7 +486,8 @@ def test_what_a_controller_fills_in_may_have_more_keys(tmp_path: Path, kind: str
     field = "configMap" if kind == "ConfigMap" else "secret"
     items = [{"key": "ca.crt", "path": "tls.pem"}]
     volume: Obj = {"name": "v", field: {**source, "items": items}}
-    assert go(tmp_path, with_volumes(["web"], at("/ca"), volumes=[volume]), given=given)["verdict"] == "fits"
+    r = go(tmp_path, with_volumes(["web"], at("/ca"), volumes=[volume]), given=given)
+    assert r["verdict"] == "fits" and "is held to have a key that the files do not show: ca.crt" in notes(r)
     part = with_volumes(["web"], at("/etc/ca.crt", subPath="ca.crt"), volumes=[{"name": "v", field: source}])
     r = go(tmp_path, part, given=given)
     assert r["verdict"] == "fits" and "is held to have what is mounted of it" in notes(r)
@@ -499,6 +500,7 @@ def test_two_of_one_name_leave_what_both_say(tmp_path: Path) -> None:
     dev, prod = held(**{"a.conf": "1", "same": "3"}), held(**{"b.conf": "2", "same": "3"})
     first, second = go(tmp_path, o, given=(dev, prod)), go(tmp_path, o, given=(prod, dev))
     assert (ids(first), opened(first)) == ([], ["command"]) and said(first) == said(second)
+    assert "ConfigMap conf is held to have a key that the files do not show: a.conf" in notes(first)
     assert ids(go(tmp_path, o, given=(prod, prod))) == ["mount-no-such-key"], "the same one twice"
 
 
@@ -542,3 +544,19 @@ def test_guesses_are_told_once(tmp_path: Path) -> None:
             "volume v is held to have what is mounted of it, from an init container: a, b, c, d, e and 2 more",
         ],
     }
+
+
+def test_a_declared_volume_the_node_has(tmp_path: Path) -> None:
+    """`VOLUME /sys/fs/cgroup` is what images with systemd say, and they start."""
+    declared: Any = {"Volumes": {"/sys/fs/cgroup": {}}}
+    assert go(tmp_path, with_volumes(["web"], volumes=[]), **declared)["verdict"] == "fits"
+    declared = {"Volumes": {"/sys/fs/bpf": {}}}
+    r = go(tmp_path, with_volumes(["web"], volumes=[]), **declared)
+    assert opened(r) == ["image-volume"] and "unless the node has /sys/fs/bpf" in said(r)
+
+
+def test_an_item_with_a_very_deep_path_is_open(tmp_path: Path) -> None:
+    items = [{"key": "run", "path": "a/" * 500 + "x"}]
+    volume: Obj = {"name": "v", "configMap": {"name": "conf", "items": items}}
+    r = go(tmp_path, with_volumes(["/s/run"], at("/s"), volumes=[volume]), given=(held(run=SCRIPT),))
+    assert opened(r) == ["command"]
