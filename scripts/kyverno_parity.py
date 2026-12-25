@@ -866,6 +866,8 @@ REASON_OF = {
     "unrestricted capabilities": ["capabilitiesRestricted"], "runAsNonRoot != true": ["runAsNonRoot"],
     "runAsUser=0": ["runAsUser"],
 }  # fmt: skip
+#: A record keeps one letter for what Kyverno said of an object, and a point where it was not asked.
+WORDS = {"pass": "p", "fail": "f", "skip": "s", "error": "e", "not matched": "n", None: "."}
 IMAGES = ["nginx", "nginx:1.27", "ghcr.io/x/app:1", "redis:7", "busybox", "docker.io/library/redis"]
 PATTERNS_OF_IMAGES = ["nginx*", "nginx", "*", "redis*", "*/x/*", "busybox", "*redis:?", "none", "ghcr.io/x/app:1"]
 
@@ -1240,7 +1242,8 @@ def fuzz_standards(
                         reasons_of(
                             rule, why_not.get(ident, ""), next(w for w in whole if w.rule == c.rule), req, totals
                         )
-            kept.append({"action": policy["spec"]["validationFailureAction"], "rule": rule, "kyverno": rows})
+            short = {op: "".join(WORDS[word] for word in row) for op, row in rows.items()}
+            kept.append({"action": policy["spec"]["validationFailureAction"], "rule": rule, "kyverno": short})
         if record is not None:
             record.append({"seed": seed + n, "rules": kept, "objects": objects})
 
