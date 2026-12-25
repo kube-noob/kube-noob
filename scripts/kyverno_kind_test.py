@@ -284,12 +284,92 @@ def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
         kubectl("delete", "clusterpolicy", name, "--ignore-not-found", "--wait=true")
 
 
+def made_up_conditions(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
+    """Made-up rules with preconditions and deny conditions, decided by Kyverno's webhook.
+
+    Two rules to a policy, so that half of them are not the first rule of theirs: by Kyverno's source the webhook
+    holds the numbers of an object differently for a first rule and for the ones after it. A policy Kyverno's own
+    check does not take is counted and left out, with both of its rules."""
+    import importlib.util
+    import re
+
+    spec = importlib.util.spec_from_file_location("kyverno_parity", Path(__file__).with_name("kyverno_parity.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("scripts/kyverno_parity.py is not beside this script")
+    parity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity)
+    kubectl("apply", "-f", "-", stdin=json.dumps(PROBES))
+    kubectl("wait", "--for=condition=Established", "crd/probes.kn.test", "--timeout=60s")
+    for n in range(rounds):
+        make, patterns = parity.Conditions(seed + n), parity.Maker(seed + n, "=,X,<,(),^,plain")
+        rules = [make.rule(f"r{i}", patterns) for i in range(16)]
+        policies: list[Obj] = [{"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy",
+                     "metadata": {"name": f"made-up-c{seed + n}-{i // 2}"},
+                     "spec": {"validationFailureAction": "Enforce", "background": False, "rules": rules[i : i + 2]}}
+                    for i in range(0, len(rules), 2)]  # fmt: skip
+        objects: list[Obj] = [
+            {
+                "apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                **{k: patterns.value(1) for k in patterns.r.sample(parity.KEYS, patterns.r.randint(0, 4))},
+            }
+            for i in range(40)
+        ]  # fmt: skip
+        taken: dict[str, Any] = {}
+        for policy in policies:
+            name = policy["metadata"]["name"]
+            code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps(policy))
+            if code:
+                t["made-up policies with conditions Kyverno did not take"] += 1
+                continue
+            for c in kc.compile_policy(policy, plurals={"Probe": "probes"}):
+                taken[c.rule] = (c, next(r for r in policy["spec"]["rules"] if r["name"] == c.rule))
+            kubectl("wait", "--for=condition=Ready", f"clusterpolicy/{name}", "--timeout=120s")
+        time.sleep(3)
+        for o in objects:
+            code, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=json.dumps(o))
+            if code and "denied the request" not in err:
+                t["made-up objects the API server does not take at all"] += 1
+                continue
+            refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+            for rule, (c, written) in taken.items():
+                if not c.objects:
+                    continue
+                word, why = kc.status(c, vap.Request(o))
+                mine = word in {"fail", "error"}
+                t["made-up condition pairs against Kyverno in the cluster"] += 1
+                t[
+                    "made-up condition pairs Kyverno in the cluster "
+                    + ("refused" if rule in refused else "let through")
+                ] += 1
+                shown = {k: written[k] for k in ("preconditions", "validate") if k in written}
+                row = [f"seed {seed + n}", rule, json.dumps(shown),
+                       json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
+                       "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                if word == "undetermined":
+                    t["made-up condition pairs kube-noob's reader does not follow"] += 1
+                    listed.append(["NOT FOLLOWED", *row])
+                elif mine == (rule in refused):
+                    t["made-up condition pairs the same as Kyverno in the cluster"] += 1
+                elif rule in refused:
+                    t["LET THROUGH where Kyverno refuses"] += 1
+                    listed.append(["LET THROUGH", *row])
+                elif "cannot tell" in why or "conversion error" in why or "overflow" in why:
+                    t["made-up condition pairs refused because a value cannot be told"] += 1
+                else:
+                    t["made-up pairs refused where Kyverno lets through"] += 1
+                    listed.append(["REFUSED MORE", *row])
+        for policy in policies:
+            kubectl("delete", "clusterpolicy", policy["metadata"]["name"], "--ignore-not-found", "--wait=true")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--library", required=True, type=Path)
     ap.add_argument("--only", action="append", default=[], help="only policies whose path has this text (repeatable)")
     ap.add_argument("--kyverno", action="store_true", help="Kyverno 1.19 runs in the cluster: ask it too")
     ap.add_argument("--made-up", type=int, default=0, help="with --kyverno: rounds of 16 made-up rules on 40 objects")
+    ap.add_argument("--made-up-conditions", type=int, default=0,
+                    help="with --kyverno: rounds of 16 made-up rules with conditions on 40 objects")  # fmt: skip
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
@@ -308,6 +388,8 @@ def main() -> int:
         print(f"  {test.parent.parent.name}: {dict(t)}", file=sys.stderr, flush=True)
     if args.kyverno and args.made_up:
         made_up(args.made_up, args.seed, t, listed)
+    if args.kyverno and args.made_up_conditions:
+        made_up_conditions(args.made_up_conditions, args.seed, t, listed)
     for k in sorted(t):
         print(f"{t[k]:7d}  {k}")
     for row in listed[:60]:
@@ -322,6 +404,9 @@ def main() -> int:
         needed += ["pairs Kyverno in the cluster refused", "pairs Kyverno in the cluster let through"]
     if args.kyverno and args.made_up:
         needed += ["made-up pairs Kyverno in the cluster refused", "made-up pairs Kyverno in the cluster let through"]
+    if args.kyverno and args.made_up_conditions:
+        needed += ["made-up condition pairs Kyverno in the cluster refused",
+                   "made-up condition pairs Kyverno in the cluster let through"]  # fmt: skip
     empty = [k for k in needed if t[k] == 0]
     for k in empty:
         print(f"NOTHING COMPARED: 0 {k}")
