@@ -83,7 +83,9 @@ def test_what_kyverno_fails_or_ends_in_an_error_is_never_let_through() -> None:
                 # The compiled rule refuses where it cannot tell how Kyverno reads a value, and says so.
                 assert mine in {"fail", "error"} and "cannot tell" in why, (made, fields, theirs, mine, why)
                 refused_more += 1
-    assert compiled > 130 and same > 8000 and refused_more < 120, (compiled, same, refused_more)
+    # 180 at the time of the record: numbers Kyverno reads one way as a key and another as a value, and texts
+    # with the words it reads its own errors by.
+    assert compiled > 150 and same > 9500 and refused_more < 220, (compiled, same, refused_more)
 
 
 # -- variables ---------------------------------------------------------------------------------------------------------
