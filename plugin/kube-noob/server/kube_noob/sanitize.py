@@ -170,17 +170,20 @@ def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def loads_bounded(
-    data: str | bytes, limit: int = MAX_JSON_DEPTH, object_pairs_hook: Any = None, parse_constant: Any = None
-) -> Any:
+    data: str | bytes, limit: int = MAX_JSON_DEPTH, object_pairs_hook: Any = None, parse_constant: Any = None,
+    parse_number: Any = None,
+) -> Any:  # fmt: skip
     """``json.loads`` with the bracket depth counted first, so every reader refuses a nesting bomb identically.
 
     Raises ``JsonTooDeep`` (a ``ValueError``) rather than letting the interpreter decide, and otherwise behaves
-    exactly like ``json.loads`` (``object_pairs_hook`` is passed through, for a reader that must see repeated keys, and
-    ``parse_constant``, for one that must refuse NaN and Infinity).
+    exactly like ``json.loads`` (``object_pairs_hook`` is passed through, for a reader that must see repeated keys,
+    ``parse_constant``, for one that must refuse NaN and Infinity, and ``parse_number``, for one that reads whole
+    numbers and others in one way).
     """
     if not json_nesting_ok(data, limit):
         raise JsonTooDeep(f"JSON nested too deeply (more than {limit} levels)")
-    return json.loads(data, object_pairs_hook=object_pairs_hook, parse_constant=parse_constant)
+    return json.loads(data, object_pairs_hook=object_pairs_hook, parse_constant=parse_constant,
+                      parse_int=parse_number, parse_float=parse_number)  # fmt: skip
 
 
 def loads_all_bounded(data: str, limit: int = MAX_JSON_DEPTH) -> list[Any]:

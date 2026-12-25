@@ -292,7 +292,9 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   `kube_noob.vap`, `kube_noob.cel`, `kube_noob.re2`) read policies, ConfigMaps and manifests as bounded YAML and apply nothing. What a
   rule would look up in a cluster is not looked up: a ConfigMap comes from the file named with `--config-map` or stays
   the cluster's, and a call of the API server is refused with its address. A Kyverno PolicyException
-  (`kube_noob.kyverno_exceptions`) is followed only from a file named with `--exception`. `cel` is a reader for
+  (`kube_noob.kyverno_exceptions`) is followed only from a file named with `--exception`. A policy and an exception are
+  held to Kyverno's own schema first (`kube_noob.kyverno_shape`, over `data/kyverno_shapes.json`, which
+  `scripts/kyverno_shapes.py` writes from its CustomResourceDefinitions). `cel` is a reader for
   CEL with no dependency: it stops an expression after a fixed number of steps, and a text or a list past four million
   items is not followed. `re2` reads regular expressions as Go does and matches them without going back, so a pattern
   cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`

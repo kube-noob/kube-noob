@@ -2633,10 +2633,11 @@ kube-noob policy admit -p policies/ -f k8s/ --exception exceptions.yaml
 
 Each PolicyException is written into the policies of the rules it names, with its match block and its conditions. One
 that lies among the policy files is named and not used, because it takes a guard away. If one cannot be followed, its
-rule is not compiled and the reason is given. kube-noob also says what an exception does not reach: a rule name that
-matches nothing, and the `autogen-` rules Kyverno writes for Deployments and CronJobs, which an exception has to name
-too. On 28,320 pairs of a made-up rule with an exception and an object, none that Kyverno fails is let through.
-`policy mutate` takes `--exception` as well.
+rule is not compiled and the reason is given. A file whose shape Kyverno's own schema does not take, such as
+`names: "a*"` where a list is wanted, is a usage error. kube-noob also says what an exception does not reach: a rule
+name that matches nothing, and the `autogen-` rules Kyverno writes for Deployments and CronJobs, which an exception has
+to name too. `operations` in an exception have no effect, as in Kyverno. On 44,700 pairs of a made-up rule with an
+exception and an object, none that Kyverno fails is let through. `policy mutate` takes `--exception` as well.
 
 Your tests still run. Kyverno's command line from 1.20 on refuses a legacy policy, and with it every
 `kyverno-test.yaml` written for one:
@@ -2648,7 +2649,9 @@ kube-noob policy test -f policies/
 Each expected result is `ok`, `differs`, or `not determined` with the reason, and the exit code is 0, 1 or 5. A test
 names its policies and resources by path. They are read only inside the directory you gave with `-f` (for one test
 file, the directory above the one it is in), and `--root` names another. A test that names a file outside it, or
-that has no expected result in it, is `not determined`.
+that has no expected result in it, is `not determined`. As in Kyverno, the mutate rules of the test come first and the
+validate rules see what they leave. In one thing the answer is another on purpose: where no rule looks at the object a
+result names, `kyverno test` passes whatever is expected, and kube-noob takes that for `skip`.
 
 ### Keep what Kyverno generated, without Kyverno
 
@@ -2812,12 +2815,16 @@ object the one before it left; a patch worked out from the object as it came giv
 element changes a place of its own. Three shapes are sure of that: a `patchesJson6902` whose path goes through
 `{{elementIndex}}`; a `patchStrategicMerge` that is one element of one list with
 `name: "{{ element.name }}"` or `(name): "{{ element.name }}"`, and beside it whatever is the same for every element; and
-one text under a key with the element's name in it, as an annotation for each container. A `remove` at the index itself
+one text under a key with the element's name in it, as an annotation for each container. With the plain `name:` the
+list and the elements that are not there are made; with `(name):` nothing is. A `remove` at the index itself
 needs `order: Descending`. Any other `foreach` is refused when compiling, with the reason. Where a rule asks about what
 its own patches change, its entries become one patch if none reads what one before it changes, and else it is refused.
 
 Not compiled, and listed with the reason: `targets` (12 rules of the library), a lookup in an image registry or of the
-API server while the request waits (7), and five rules with one construct each.
+API server while the request waits (7), and five rules with one construct each. `generate` and `verifyImages` rules are
+listed too, since the output is then not all of the policy. A `Policy` has to name its namespace in the file: it holds
+in that one and in no other. And a `patchStrategicMerge` for every kind (`kinds: ["*"]`) is refused, because the merge
+is another one for each schema: name the kinds.
 
 A rule with `targets` changes objects that are already there. No admission policy of Kubernetes does that, and in a
 cluster it takes a controller: `policy compile` says so by name and writes nothing for it. From files, `policy mutate`
@@ -2834,7 +2841,7 @@ The claim is that a compiled rule leaves the object Kyverno 1.19 left, so that i
 - The library's rules on their own test objects and on copies of them with parts changed, against Kyverno's command
   line: 370 pairs, 354 the same object, 16 refused on purpose, none different.
 - Made-up policies on made-up objects, against the same, with contexts, variables, `foreach`, `images` and `targets`
-  among them: 14,432 pairs, 12,983 the same, 1,449 refused on purpose, none different.
+  among them: 19,808 pairs, 17,896 the same, 1,912 refused on purpose, none different.
 - The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,026 pairs, objects made
   and objects changed, the same on each. The server takes all 100 objects that the library compiles to.
 
@@ -2864,7 +2871,9 @@ kube-noob policy admit -p policies/ -f k8s/
 ```
 
 `-p` takes ValidatingAdmissionPolicies with their bindings, and legacy Kyverno policies, which are compiled first. Each
-object in `-f` is decided as a request to create it: allowed, denied, warned or audited. For a Deployment it also
+object in `-f` is decided as a request to create it: allowed, denied, warned or audited. An object is `undetermined`
+where a rule for its kind could not be compiled. The mutate rules of the policies are not asked, and a note says so
+where there are any, because Kyverno and the API server ask those first. For a Deployment it also
 asks about the pod the Deployment would make, since a policy for pods is shown that pod and never the Deployment. A
 Deployment that is taken and whose pods are then refused is the failure this finds.
 
