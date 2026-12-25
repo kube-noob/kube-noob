@@ -45,6 +45,7 @@ UNDECIDED = '{}["kube-noob cannot tell how Kyverno 1.19 reads this value, so it 
 MATCH = "kube-noob.kyverno.io/match"
 PRECONDITION = "kube-noob.kyverno.io/precondition"
 ADMISSION = "admissionregistration.k8s.io/v1"
+AUTOGEN = "pod-policies.kyverno.io/autogen-controllers"
 CONTROLLERS = ("DaemonSet", "Deployment", "Job", "StatefulSet", "ReplicaSet", "ReplicationController", "CronJob")
 _POD_GVK = {
     "DaemonSet": "apps/v1/DaemonSet", "Deployment": "apps/v1/Deployment", "Job": "batch/v1/Job", "Pod": "v1/Pod",
@@ -1280,8 +1281,9 @@ def _kind_only(text: str) -> str:
     return parts[-1].split(".")[0]
 
 
-def autogen_controllers(policy: Obj) -> list[str]:
-    """``CanAutoGen`` and the annotation: the controllers the rules for pods are written again for."""
+def autogen_controllers(policy: Obj, validate: bool = False, cli: bool = False) -> list[str]:
+    """``CanAutoGen`` and the annotation: the controllers the rules for pods are written again for. ``validate``: the
+    rules are validate rules, which Kyverno's engine writes otherwise; ``cli``: as its command line has them."""
     spec = policy.get("spec") or {}
     needed = False
     for rule in spec.get("rules") or []:
@@ -1298,10 +1300,22 @@ def autogen_controllers(policy: Obj) -> list[str]:
             needed = needed or any(k in {"Pod", *CONTROLLERS} for k in kinds)
     if not needed:
         return []
-    said = ((policy.get("metadata") or {}).get("annotations") or {}).get("pod-policies.kyverno.io/autogen-controllers")
-    if said is None or said == "all":
+    said = ((policy.get("metadata") or {}).get("annotations") or {}).get(AUTOGEN)
+    if said is None:
         return list(CONTROLLERS)
-    return [c for c in str(said).split(",") if c in CONTROLLERS]
+    # It is cut at the commas and nothing is trimmed. Where none of the names is of a controller Kubernetes has, they
+    # are taken as they are: `Rollout`. Where one is, Kyverno's webhook is not set up for the others, and only its
+    # command line reads them. A validate rule is written for the kind of the object at hand, which has to be one of
+    # the names. Any other rule for CronJobs is written where the text has the word in it anywhere, or `all`.
+    text = str(said)
+    parts = dict.fromkeys(text.split(","))
+    if set(parts) <= {"none"} or not text:
+        return []
+    known = [c for c in parts if c in CONTROLLERS and c != "CronJob"]
+    others = [c for c in parts if c not in CONTROLLERS and re.fullmatch(r"[A-Za-z0-9]+", c)]
+    named = known + others if cli and validate else known or others
+    cron = "CronJob" in parts if validate else "CronJob" in text or "all" in text
+    return named + (["CronJob"] if cron else [])
 
 
 def _for_kinds(rule: Obj, kinds: list[str], every_block: bool) -> None:
@@ -1355,12 +1369,12 @@ def _once_json(rule: Obj) -> Obj:
     return rule
 
 
-def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
+def autogen_rules(policy: Obj, cli: bool = False) -> list[tuple[Obj, str]]:
     """``computeRules``: the rules as written, then those Kyverno writes for the controllers, each with its source."""
     spec = policy.get("spec") or {}
     rules = [r for r in spec.get("rules") or [] if isinstance(r, dict)]
     out = [(r, str(r.get("name"))) for r in rules]
-    controllers = autogen_controllers(policy)
+    controllers = autogen_controllers(policy, validate=True, cli=cli)
     if not controllers:
         return out
     made: list[tuple[Obj, str]] = []
@@ -1374,7 +1388,7 @@ def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
             continue
         is_cel = (rule.get("validate") or {}).get("cel") is not None
         prefix = "" if is_cel else "request."
-        others = sorted(c for c in controllers if c != "CronJob" and c in CONTROLLERS)
+        others = sorted(c for c in controllers if c != "CronJob")
         # The rule for the controllers is written even where CronJob is the only one named: Kyverno makes the rule
         # for CronJobs out of it (generateCronJobRule), and so a CronJob alone still gets its rule.
         written: Obj = _once_json(copy.deepcopy(rule))
@@ -1460,6 +1474,8 @@ def _kyverno_takes(policy: Obj, rule: Obj) -> None:
     """What Kyverno's own check of a policy refuses, so that no cluster ever ran it (pkg/validation/policy,
     api/kyverno/v1). Not all of that check is here; what is here was met by asking Kyverno."""
     spec, validate = policy.get("spec") or {}, rule.get("validate") or {}
+    if ((policy.get("metadata") or {}).get("annotations") or {}).get(AUTOGEN) == "all":
+        raise Refused(f"the annotation {AUTOGEN}: all, which Kyverno does not take any more")
     for part in ("match", "exclude"):
         for d in _descriptions(rule.get(part)):
             if not isinstance(d, dict):
@@ -1964,7 +1980,7 @@ def compile_policy(
         _kind_only(str(k)) for r in written_rules for d in _descriptions(r.get("match")) for k in d.get("kinds") or []
     ]
     only_pods = all(k == "Pod" for k in kinds)
-    for rule, source in autogen_rules(policy):
+    for rule, source in autogen_rules(policy, cli):
         validate = rule.get("validate")
         if not isinstance(validate, dict):
             continue
