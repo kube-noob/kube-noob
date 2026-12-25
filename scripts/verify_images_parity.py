@@ -592,7 +592,7 @@ def bundles(rnd: random.Random, lab: Lab, score: Score) -> None:
     except cv.Unreadable as exc:
         mine, why = "trusted root not read", str(exc)
     else:
-        asked = {"key": A.pem} if keyed else {"subject": WHO, "issuer": ISSUER}
+        asked: Obj = {"key": A.pem} if keyed else {"subject": WHO, "issuer": ISSUER}
         found = cv.Evidence(lab.saved.root).get(repository, digest)
         got = cv.verify_signatures(found, digest, cv.Options(bundle=True, trust=trust, now=NOW, **asked))
         mine, why = got.status, got.detail
