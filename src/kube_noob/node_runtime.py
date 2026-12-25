@@ -1042,6 +1042,11 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
         part("policy", policy, lambda: _signatures(st, policy[0], policy[1], given.images, search))
     elif given.images and given.crio is None:
         st.open("policy", f"whether CRI-O asks for a signature: give {_POLICY_FILE} with --signature-policy")
+    return settled(st, accepted, _LIMITS)
+
+
+def settled(st: _Report, accepted: Iterable[str], limits: list[str]) -> Obj:
+    """What was found, less what is accepted, as every report of this shape gives it."""
     asked = {str(a) for a in accepted}
     unsettled = list({u["key"]: u for u in st.unsettled}.values())
     keys = {x["key"] for x in (*st.findings, *unsettled)}
@@ -1061,7 +1066,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
         "notDetermined": [{"what": u["what"], "acceptAs": u["key"], "accepted": taken(u)} for u in unsettled],
         "notAccepted": [f"nothing here is accepted as {a}: give it exactly as the report prints it" for a in strays],
         "notes": st.notes,
-        "limits": _LIMITS,
+        "limits": limits,
     }
 
     def clean(v: Any) -> Any:
@@ -1079,8 +1084,8 @@ def exit_code(r: Obj) -> int:
     return {"ok": 0, "at-risk": 1}.get(str(r["verdict"]), 5)
 
 
-def text(r: Obj) -> str:
-    lines = [f"kube-noob posture runtime: {r['verdict']}"]
+def text(r: Obj, command: str = "runtime") -> str:
+    lines = [f"kube-noob posture {command}: {r['verdict']}"]
     for f in r["findings"]:
         lines += [f"{'kept' if f['accepted'] else f['severity'].upper()} {f['title']}", f"  {f['detail']}"]
         if f["accepted"]:
