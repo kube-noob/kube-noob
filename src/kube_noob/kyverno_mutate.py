@@ -55,7 +55,7 @@ MATCH = "kube-noob.kyverno.io/shown"
 #: How Kyverno's reading of an overlay against an object ends: merged, ended by a conditional or by a global anchor
 #: (both leave the object as it is), or an error of the rule.
 _OK, _COND, _ERROR, _GLOBAL = 0, 1, 2, 3
-#: A rule whose kinds fit more schemas than this is not written out for the rest: an object of one of those fails.
+#: A rule whose kinds fit more schemas than this is refused: the expression has one merge for each.
 MAX_SCHEMAS = 8
 UNDECIDED = kc.UNDECIDED
 FAILS = kj.FAILS
@@ -869,7 +869,8 @@ class _Overlay:
             if copies and keys != ("name",):
                 raise _Undecided("an element with an anchor in a list that is not merged by name")
         except _Undecided:
-            return UNDECIDED if value else "[]"
+            if value:
+                return UNDECIDED
         if not value:
             # An empty list changes nothing of a list that is merged, and is put where there is none.
             return f"({there} ? (type({v}) == list ? [] : {wrong}) : {added})"
@@ -1092,7 +1093,14 @@ class _Overlay:
         for gvk, root in sorted(ROOTS.items()):
             kind = gvk.rpartition("/")[2]
             if not kinds or any(kc._wildcard_matches(k, kind) for k in kinds):
-                by_text.setdefault(made(root) if len(by_text) < MAX_SCHEMAS else UNDECIDED, []).append(gvk)
+                text = made(root)
+                if text not in by_text and len(by_text) == MAX_SCHEMAS:
+                    named = ", ".join(kinds[:3]) or "every kind"
+                    raise Refused(
+                        f"a patchStrategicMerge for {named}, which kustomize merges by more than {MAX_SCHEMAS} "
+                        "schemas: name the kinds it is for"
+                    )
+                by_text.setdefault(text, []).append(gvk)
         by_text.pop(out, None)
         for text, gvks in by_text.items():
             listed = "[" + ", ".join(kc.q(g) for g in gvks) + "]"
@@ -1223,7 +1231,7 @@ def _operation(kind: str, tokens: list[_Token], value: str, names: kc._Names, ow
 
     ``own`` is where the path has the index of a foreach's element. Up to there the object is shared by the elements,
     and an ``add`` that would make something there is not followed: the next element would find it made."""
-    escaped = any("~" in t.raw for t in tokens)
+    escaped = any("~" in t.raw for t in tokens[:-1])
 
     def write(word: str, upto: int, what: str) -> str:
         path = _path_of(tokens[:upto])
@@ -1255,7 +1263,8 @@ def _operation(kind: str, tokens: list[_Token], value: str, names: kc._Names, ow
         below = kc.let(n, f"{cur}[{token.text}]", level(n, i + 1))
         shared = i <= own
         if kind == "add":
-            # A path that ends in nothing, or in a null, is made. Kyverno 1.19 fails to make one written with ~.
+            # A path that ends in nothing, or in a null, is made. Kyverno 1.19 fails to make a part of the way that is
+            # written with ~, and makes the last part.
             nothing = UNDECIDED if escaped or shared else write("add", i + 1, _made(tokens[i + 1 :], value))
         else:
             nothing = missing
@@ -1391,6 +1400,8 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
             )
         if "" in keys:
             raise Refused(f"the path {restored(written)[:60]!r}: an empty key")
+        if any(re.match(r"\+[0-9]|0[0-9]", k) for k in keys):
+            raise Refused(f"the path {restored(written)[:60]!r}: a number written as no index is, which Kyverno takes")
         out.append((str(kind), tokens, value(op.get("value")) if kind != "remove" else ""))
     return out
 
@@ -1632,12 +1643,12 @@ class _OwnElement(_Overlay):
             at = at.setdefault(own[0], {})
             chain.append(own[0])
             node = node[own[0]]
-        for key in reversed(chain):  # the maps on the way that hold nothing else
+        for n in reversed(range(len(chain))):  # the maps on the way that hold nothing else
             parent = beside
-            for step in chain[: chain.index(key)]:
+            for step in chain[:n]:
                 parent = parent[step]
-            if not parent[key]:
-                del parent[key]
+            if not parent[chain[n]]:
+                del parent[chain[n]]
         if _anchored(beside):
             raise Refused(self._SHAPE)
         if not isinstance(node, list) or len(node) != 1 or not isinstance(node[0], dict) or not chain:
@@ -1659,6 +1670,7 @@ class _OwnElement(_Overlay):
         self.vars.every(marked)
         names = self.names
         processed = names.new("pr")
+        picks = "(name)" in marked  # a condition nothing meets; a plain name is a merge, which makes what is not there
 
         def one(root: int | None) -> str:
             ctx: Context = root
@@ -1675,8 +1687,32 @@ class _OwnElement(_Overlay):
                 body = self._rows(marked, v, here, _below(("", found[1], None)) if found else None, processed, rows)
             else:
                 # Without a merge by name the patch's list takes the place of the object's, which is not followed.
-                body = f"(size({v}) > 0 ? {UNDECIDED} : [])"
-            # The way to the list: a part that is not there, or is no map, leaves the patch with nothing to do.
+                empty = "[]" if picks else UNDECIDED
+                body = f"(size({v}) > 0 ? {UNDECIDED} : {empty})"
+            nothing = "[]" if picks else ""
+            if not nothing and keyed:
+                try:
+                    new = self.clean(marked, _below(("", found[1], None)) if found else None)[0]
+                    nothing = f"{processed}.map({self.i}, {new}).reverse()"
+                except _Undecided:
+                    pass
+
+            def missing(level: int) -> str:
+                """What is made where the way to the list ends in nothing, at this step of it."""
+                if picks:
+                    return "[]"
+                if not nothing or (beside and level < len(chain) - 1):
+                    return UNDECIDED  # what stands beside it would make the same map
+                value = nothing
+                for key in reversed(chain[level + 1 :]):
+                    value = f"{{{kc.q(key)}: dyn({value})}}"
+                put = _Path()
+                for key in chain[: level + 1]:
+                    put = put.key(key)
+                apart = f"{processed}.map({self.i}, {self.items}[{self.i}].name).distinct().size() == size({processed})"
+                plain = f"{processed}.all({self.i}, {self._plain_name(self.items + f'[{self.i}].name')})"
+                return f"({plain} && {apart} ? [{_add(put, value)}] : {UNDECIDED})"
+
             cur = self.root
             steps = []
             for key in chain[:-1]:
@@ -1685,17 +1721,26 @@ class _OwnElement(_Overlay):
             last = chain[-1]
             inner = (
                 f"({_there(cur, last)} ? (type({kc.at(cur, last)}) == list ? "
-                f"{kc.let(v, kc.at(cur, last), body)} : {FAILS}) : [])"
+                f"{kc.let(v, kc.at(cur, last), body)} : {FAILS}) : {missing(len(chain) - 1)})"
             )
-            for d, key in reversed(steps):
-                inner = f"({_there(d, key)} && type({kc.at(d, key)}) == map ? {inner} : [])"
+            for level, (d, key) in reversed(list(enumerate(steps))):
+                # A condition looks for nothing in what is no map, and a merge cannot be made there.
+                wrong = "[]" if picks else FAILS
+                inner = f"({_there(d, key)} ? (type({kc.at(d, key)}) == map ? {inner} : {wrong}) : {missing(level)})"
             return self.as_it_is(root, inner)
 
         made = self.by_schema(one, self.kinds)
         if beside:
             made = f"dyn({made}) + dyn({_Overlay(names, self.vars, self.root).patch(beside, self.kinds)})"
+        # Every variable is read for every element before a patch is made of it, also where that has nothing to do.
+        read = f"{processed}.map({self.i}, {self.vars.first('0')})"
+        made = kc.let(names.new("z"), read, f"dyn({made})")
         # Where no element is patched Kyverno does not touch the object at all.
         return kc.let(processed, taken, f"(size({processed}) == 0 ? [] : {made})")
+
+    @staticmethod
+    def _plain_name(name: str) -> str:
+        return f"type({name}) == string && {name}.matches({kc.q(_PLAIN_WORD)})"
 
     def _rows(self, marked: Obj, v: str, here: _Path, below: Context, processed: str, rows: str) -> str:
         names, i = self.names, self.i
@@ -1706,9 +1751,15 @@ class _OwnElement(_Overlay):
         )
         name, j, r = names.new("nm"), names.new("j"), names.new("r")
         rest = {k: val for k, val in marked.items() if k not in {"(name)", "name"}}
-        # An element of a condition that nothing meets is left out; one of a merge that is not there is added, which
-        # is not followed: the next element's patch would find it.
-        other = "[dyn(-1), dyn([])]" if "(name)" in marked else UNDECIDED
+        # An element of a condition that nothing meets is left out (-1); one of a merge that is not there is new (-2)
+        # and is put in front, as one that is merged is.
+        out = "[dyn(-1), dyn([]), dyn(null)]"
+        other = out
+        if "(name)" not in marked:
+            try:
+                other = f"[dyn(-2), dyn([]), dyn({self.clean(marked, below)[0]})]"
+            except _Undecided:
+                other = UNDECIDED
         content = {k: val for k, val in rest.items() if _tag(k)[0] == "" and k != "name"}
         plus: dict[tuple[str, ...], str] = {}
         self._flags(content, (), r, plus)
@@ -1724,28 +1775,34 @@ class _OwnElement(_Overlay):
             kept = "true"
         ended = self.ends(rest, r)
         inside = self.merge(content, r, here.index(j), below, state)
-        hit = f"[dyn({j}), dyn({inside})]"
+        hit = f"[dyn({j}), dyn({inside}), dyn(null)]"
         if kept != "true":
-            hit = f"({kept} ? {hit} : [dyn(-1), dyn([])])"
+            hit = f"({kept} ? {hit} : {out})"
         if order:
             hit = kc.let(flags, "[" + ", ".join(plus[a] for a in order) + "]", hit)
         s = names.new("s")
-        held = kc.let(s, ended, f"({s} == {_ERROR} ? {FAILS} : {s} == 0 ? {hit} : [dyn(-1), dyn([])])")
+        held = kc.let(s, ended, f"({s} == {_ERROR} ? {FAILS} : {s} == 0 ? {hit} : {out})")
         held = kc.let(r, f"{v}[{j}]", held)
         where = f"lists.range(size({v})).filter(x, {v}[x].name == {name})"
         row = kc.let(j, f"[{where}].map(f, size(f) > 0 ? f[0] : -1)[0]", f"({j} >= 0 ? {held} : {other})")
         # The name is a pattern to Kyverno once it is put in: a plain word is a pattern for itself and no other.
-        plain = f"type({name}) == string && {name}.matches({kc.q(_PLAIN_WORD)})"
+        plain = self._plain_name(name)
         row = kc.let(name, f"dyn({self.vars.value('element.name')})", f"({plain} ? {row} : {UNDECIDED})")
-        row = self.vars.first(row)
         front = names.new("ff")
-        behind = f"lists.range(size({front})).filter(u, u > t && {front}[u] > {front}[t]).size()"
-        moves = (
-            f'lists.range(size({front})).map(q, size({front}) - 1 - q).map(t, JSONPatch{{op: "move", '
-            f'from: {here.cel()} + "/" + string({front}[t] + {behind}), path: {here.cel()} + "/0"}})'
+        spot = f"int({front}[t][0])"
+        behind = (
+            f"lists.range(size({front})).filter(u, u > t && (int({front}[u][0]) == -2 || int({front}[u][0]) > {spot}))"
+            ".size()"
         )
+        move = (
+            f'JSONPatch{{op: "move", from: {here.cel()} + "/" + string({spot} + {behind}), path: {here.cel()} + "/0"}}'
+        )
+        if "(name)" not in marked:
+            put = f'JSONPatch{{op: "add", path: {here.cel()} + "/0", value: {front}[t][2]}}'
+            move = f"({spot} == -2 ? {put} : {move})"
+        moves = f"lists.range(size({front})).map(q, size({front}) - 1 - q).map(t, {move})"
         # Each element that is merged goes to the front of the list, so the last one Kyverno takes ends up first.
-        moved = kc.let(front, f"{rows}.filter(w, w[0] >= 0).map(w, w[0]).reverse()", moves)
+        moved = kc.let(front, f"{rows}.filter(w, w[0] != -1).reverse()", moves)
         apart = f"{processed}.map({i}, {self.items}[{i}].name).distinct().size() == size({processed})"
         body = kc.let(rows, f"{processed}.map({i}, {row})", f"dyn({rows}.map(w, w[1]).flatten() + {moved})")
         return f"({sure} && {apart} ? {body} : {UNDECIDED})"
@@ -2078,6 +2135,8 @@ def _in_one(loops: list[Any], made: list[str], known: Mapping[str, Places], sure
         own = {k: frozenset() if k in sure else v for k, v in known.items()}
         if n and _touch(before, frozenset().union(*_all_of(loop, own))):
             return ""
+        if loop.get("patchStrategicMerge") is not None and any(map(_into_lists, loops[:n])):
+            return ""  # kustomize walks the lists of the whole object, and these are not yet as it would find them
         for a in before:
             for b in changed[n]:
                 if _same_place(a, b):
@@ -2092,6 +2151,38 @@ def _in_one(loops: list[Any], made: list[str], known: Mapping[str, Places], sure
                     terms.append(f"{kc.has(above, key)} && type({cur}) == map")
     whole = " + ".join(f"dyn({m})" for m in made)
     return f"({' && '.join(dict.fromkeys(terms))} ? dyn({whole}) : {UNDECIDED})" if terms else f"dyn({whole})"
+
+
+def _into_lists(loop: Any) -> bool:
+    """Whether the JSON patches of an entry change something in a list, or put a list or a map in: two elements of
+    one name that come of it are one after the next patchStrategicMerge, whatever that is about."""
+    if any(_into_lists(within) for within in loop.get("foreach") or []):
+        return True
+    text = loop.get("patchesJson6902")
+    if not text:
+        return False
+    return any("*" in place for place in _operated(text)) or _puts_more(text)
+
+
+def _puts_more(text: Any) -> bool:
+    import yaml
+
+    from kube_noob.goyaml import GoLoader
+
+    try:
+        loader = GoLoader(kj._MARKED.sub("0", kj.template(str(text))[0]))
+        try:
+            operations = loader.get_single_data()
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, kj.Unwritten):
+        return True
+    for op in operations or []:
+        if not isinstance(op, dict) or isinstance(op.get("value"), dict | list):
+            return True
+        if op.get("op") == "add" and _INDEX.match(str(op.get("path")).rpartition("/")[2]):
+            return True
+    return False
 
 
 def _all_of(loop: Any, known: Mapping[str, Places], depth: int = 0) -> list[Places]:
@@ -2234,7 +2325,8 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
     if excepted:
         c.exceptions, c.as_sent = [kexc.called(e) for e in mine], kexc.match_reads(mine)
         conditions = [(e.get("spec") or {}).get("conditions") for e in mine]
-        asked = asked.union(c.as_sent, *_reads(_looked_up(conditions), known))
+        read, pictures = _reads(_looked_up(conditions), known)
+        asked, c.images = asked.union(c.as_sent, read, pictures), c.images | pictures
     always = [pre]
     if isinstance(pre, dict):
         some = pre.get("any")
@@ -2267,6 +2359,14 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
         c.expressions.append(whole)
 
 
+def _placed(policy: Obj, cli: bool) -> tuple[Obj, str]:
+    """The policy in its namespace, or why it is in none that is known (`kyverno_compile.placed`)."""
+    try:
+        return kc.placed(policy, cli), ""
+    except kc.Refused as exc:
+        return policy, str(exc)
+
+
 def compile_policy(
     policy: Obj, plurals: Mapping[str, str] | None = None, cli: bool = False, version: str = "v1",
     config_maps: Mapping[tuple[str, str], Obj] | None = None, exceptions: Iterable[Obj] = (),
@@ -2279,6 +2379,7 @@ def compile_policy(
     is every rule after it: Kyverno would have handed those the object the missing rule left."""
     if version not in VERSIONS:
         raise Refused(f"the API version {version!r}: a MutatingAdmissionPolicy is v1 or v1beta1")
+    policy, nowhere = _placed(policy, cli)
     meta = policy.get("metadata") or {}
     out = CompiledPolicy(str(meta.get("name") or ""))
     exceptions = list(exceptions)
@@ -2300,6 +2401,8 @@ def compile_policy(
             broken.append((c.rule, mine))
             continue
         try:
+            if nowhere:
+                raise Refused(nowhere)
             _compile_rule(c, policy, rule, plurals or {}, cli, config_maps, exceptions)
             if any(_may_share(kinds, mine) and _touch(places, c.as_sent) for kinds, places in changed):
                 raise Refused(
@@ -2431,6 +2534,7 @@ def compile_existing(policy: Obj, cli: bool = False, exceptions: Iterable[Obj] =
     Kyverno reads such a rule when an object is admitted, with that object as ``request.object``. It looks up the
     objects each target names, holds each to the target's preconditions as ``target``, and patches each on its own.
     """
+    policy, nowhere = _placed(policy, cli)
     meta = policy.get("metadata") or {}
     space = str(meta.get("namespace") or "") if policy.get("kind") == "Policy" else ""
     out: list[Existing] = []
@@ -2443,6 +2547,8 @@ def compile_existing(policy: Obj, cli: bool = False, exceptions: Iterable[Obj] =
         e.kinds = [kc._kind_only(k) for k in kc._kinds(rule)]
         out.append(e)
         try:
+            if nowhere:
+                raise Refused(nowhere)
             _refusals(policy, {**rule, "mutate": {k: v for k, v in mutate.items() if k != "targets"}})
             if rule.get("context"):
                 raise Refused("a context in a rule with targets, which is loaded again for each target")
@@ -2526,6 +2632,9 @@ def existing(rules: Iterable[Existing], trigger: Obj, others: Iterable[Obj], nam
         if e.refused:
             continue
         try:
+            said = [e.met, e.excepted, *e.patches, *(x for t in e.targets for x in (t.namespace, t.name, t.met))]
+            if "variables" not in names and any("variables.images" in x for x in said):
+                names = {**names, "variables": {kimg.NAME: cel.evaluate(kimg.table(), names)}}
             if cel.evaluate(e.matched, names) is not True:
                 continue
             ended = cel.evaluate(e.met, names)
@@ -2680,16 +2789,17 @@ def report(
     }  # fmt: skip
 
 
-def rule_status(made: CompiledPolicy, rule: str, o: Obj, namespace: Obj | None = None) -> tuple[str, str, Obj]:
+def rule_status(made: CompiledPolicy, rule: str, o: Obj, namespace: Obj | None = None, operation: str = "CREATE"
+                ) -> tuple[str, str, Obj]:  # fmt: skip
     """Kyverno's word for what a compiled mutate rule makes of an object, why, and the object the whole policy
     leaves: ``pass`` where the rule changed it, ``skip`` where it did not, ``error``, or ``undetermined``."""
-    from kube_noob import mutating, vap
+    from kube_noob import mutating
 
     mine = [c for c in made.rules if rule in {c.rule, c.source}]
     refused = next((c.refused for c in mine if c.refused), "")
     if refused or not made.objects:
         return "undetermined", f"not compiled: {refused or 'no rule of the policy is'}", o
-    got = mutating.mutate(made.objects[0], made.objects[1:], vap.Request(o, namespace=namespace))
+    got = mutating.mutate(made.objects[0], made.objects[1:], kc.test_request(o, operation, namespace))
     if got.outcome == "refused":
         why = "; ".join(got.why)
         if "has an error here" in why:
@@ -2706,60 +2816,113 @@ def rule_status(made: CompiledPolicy, rule: str, o: Obj, namespace: Obj | None =
     return ("pass" if changed else "skip"), "", got.object
 
 
+class InTurn:
+    """The mutate policies of a ``kyverno-test.yaml`` as Kyverno's command line asks them: one after the other, each
+    about the object the one before it left, and all of them before a validate rule sees the object."""
+
+    def __init__(self, policies: Iterable[Any], values: Obj | None = None, exceptions: Iterable[Obj] = ()) -> None:
+        self.values, exceptions = values, list(exceptions)
+        listed = (values or {}).get("namespaceSelector") or []
+        self.labels = {str(n.get("name")): dict(n.get("labels") or {}) for n in listed}
+        self.made: list[tuple[set[str], CompiledPolicy]] = []
+        for p in policies:
+            if kc.is_legacy(p) and autogen_rules(p):
+                meta = p.get("metadata") or {}
+                called = {str(meta.get("name"))} | (
+                    {f"{meta['namespace']}/{meta.get('name')}"} if meta.get("namespace") else set()
+                )
+                self.made.append((called, compile_policy(p, cli=True, exceptions=exceptions)))
+
+    def of(self, policy: str) -> CompiledPolicy | None:
+        return next((made for called, made in self.made if policy in called), None)
+
+    def has(self, result: Any) -> bool:
+        """Whether a result of the test is about a mutate rule."""
+        made = self.of(str(result.get("policy"))) if isinstance(result, dict) else None
+        return made is not None and any(str(result.get("rule")) in {c.rule, c.source} for c in made.rules)
+
+    def space(self, o: Obj) -> Obj | None:
+        name = str(o["metadata"].get("namespace") or "")
+        about = {"name": name, "labels": self.labels.get(name, {})}
+        return {"apiVersion": "v1", "kind": "Namespace", "metadata": about} if name else None
+
+    def request(self, made: CompiledPolicy, o: Obj, entry: str, rules: Iterable[Compiled]) -> tuple[str, str]:
+        """The operation these rules are asked with, or what of the request is set and not followed."""
+        asked = {"CREATE"}
+        for c in rules:
+            name = str(o["metadata"].get("name"))
+            operation, says, told, others = kc.test_operation(self.values, made.policy, c.rule, name, entry)
+            if says is not None or told or others:
+                named = ", ".join([*others, *told]) or "request.operation"
+                return "", f"the values file sets {named}, which is not followed here"
+            asked = {operation}
+        operation = asked.pop()
+        return (operation, "") if operation != "DELETE" else ("", "a mutate rule asked about an object that is deleted")
+
+    def left(self, o: Obj, entry: str = "", until: CompiledPolicy | None = None) -> tuple[Obj | None, str]:
+        """The object as these policies leave it (those before ``until``), or nothing and why it is not known."""
+        from kube_noob import mutating
+
+        kind = str(o.get("kind"))
+        for _, made in self.made:
+            if made is until:
+                break
+            mine = [c for c in made.rules if c.how != "targets" and _may_share(c.kinds, [kind])]
+            if not mine:
+                continue
+            missing = next((c for c in mine if c.refused), None)
+            if missing is not None:
+                rule = f"{made.policy} / {missing.rule}"
+                return None, f"{rule} may change it first and is not compiled: {missing.refused}"
+            operation, why = self.request(made, o, entry, mine)
+            if why:
+                return None, f"{made.policy} may change it first: {why}"
+            got = mutating.mutate(made.objects[0], made.objects[1:], kc.test_request(o, operation, self.space(o)))
+            if got.outcome in {"refused", "undetermined"}:
+                return None, f"{made.policy} may change it first: {'; '.join(got.why)}"
+            o = got.object
+        return o, ""
+
+
 def run_test(
     spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patched: Any, values: Obj | None = None,
-    exceptions: Iterable[Obj] = (),
+    exceptions: Iterable[Obj] = (), turn: InTurn | None = None,
 ) -> list[dict[str, Any]]:  # fmt: skip
     """The results of a ``kyverno-test.yaml`` that are about mutate rules, against the compiled policies.
 
     ``patched`` reads the objects of a file the test names under ``patchedResources``, and ``values`` is the file it
     names under ``variables``: the labels of the namespaces are taken from it. A result is ``ok`` where the
-    rule changed the object and the policy left the object in that file, or where a ``skip`` was expected and the rule
-    changed nothing; ``differs``; or ``not determined`` with the reason."""
-    labels = {str(n.get("name")): dict(n.get("labels") or {}) for n in (values or {}).get("namespaceSelector") or []}
-    exceptions = list(exceptions)
-    compiled: dict[str, CompiledPolicy] = {}
-    for p in policies:
-        if kc.is_legacy(p) and any(isinstance(r, dict) and isinstance(r.get("mutate"), dict)
-                                   for r in (p.get("spec") or {}).get("rules") or []):  # fmt: skip
-            meta = p.get("metadata") or {}
-            made = compile_policy(p, cli=True, exceptions=exceptions)
-            compiled[str(meta.get("name"))] = made
-            if meta.get("namespace"):
-                compiled[f"{meta['namespace']}/{meta.get('name')}"] = made
+    rule ended as expected and the policy left the object in that file; ``differs``; or ``not determined`` with the
+    reason. One that names no object is held to each the rule is for."""
+    turn = turn or InTurn(policies, values, exceptions)
     objects = [
         _as_loaded(o) for o in resources
         if isinstance(o, dict) and o.get("kind") and isinstance(o.get("metadata"), dict)
     ]  # fmt: skip
     rows: list[dict[str, Any]] = []
     for r in spec.get("results") or []:
-        if not isinstance(r, dict):
+        made_for = turn.of(str(r.get("policy"))) if turn.has(r) else None
+        if made_for is None:
             continue
-        made_for = compiled.get(str(r.get("policy")))
-        if made_for is None or not any(str(r.get("rule")) in {c.rule, c.source} for c in made_for.rules):
-            continue
-        for name in r.get("resources") or ([r["resource"]] if r.get("resource") else []):
+        mine = [c for c in made_for.rules if str(r.get("rule")) in {c.rule, c.source}]
+        for name, found in kc.test_objects(r, objects):
             row: dict[str, Any] = {"policy": str(r.get("policy")), "rule": str(r.get("rule")), "kind": r.get("kind"),
-                                   "resource": str(name), "expected": str(r.get("result"))}  # fmt: skip
+                                   "resource": name, "expected": str(r.get("result"))}  # fmt: skip
             rows.append(row)
-            space, _, short = str(name).rpartition("/")
-            found = [
-                o for o in objects
-                if str(o["metadata"].get("name")) == short and (not r.get("kind") or o.get("kind") == r.get("kind"))
-                and (not space or str(o["metadata"].get("namespace") or "") == space)
-            ]  # fmt: skip
             if len(found) != 1:
                 row.update(outcome="not determined", why=f"{len(found)} objects of that kind and name among the files")
                 continue
-            o = found[0]
-            ns = str(o["metadata"].get("namespace") or "")
-            about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": labels.get(ns, {})}}
-            asked, says, told, others = kc.test_operation(values, row["policy"], row["rule"], short)
-            if asked != "CREATE" or says is not None or told or others:
-                named = ", ".join([*others, *told]) or "request.operation"
-                row.update(outcome="not determined", why=f"the values file sets {named}, which is not followed here")
+            o, short, entry = found[0], name.rpartition("/")[2], str(r.get("operation") or "")
+            row["kind"] = o.get("kind")
+            if not kc.test_names(r) and not any(_may_share(c.kinds, [str(o.get("kind"))]) for c in mine):
+                rows.pop()  # nothing was said about an object the rule is not for
                 continue
-            word, why, left = rule_status(made_for, row["rule"], o, about if ns else None)
+            operation, unsaid = turn.request(made_for, o, entry, mine)
+            handed, first = turn.left(o, entry, made_for) if not unsaid else (None, unsaid)
+            if handed is None:
+                row.update(outcome="not determined", why=first)
+                continue
+            word, why, left = rule_status(made_for, row["rule"], handed, turn.space(o), operation)
             row["got"] = word
             if word == "undetermined":
                 row.update(outcome="not determined", why=why)
@@ -2777,10 +2940,11 @@ def run_test(
                     row.update(outcome="not determined", why="the file of the patched object does not hold just it")
                     continue
                 wanted = _as_loaded(same_name[0])
-            if word == "pass" and wanted is not None and not mutating_same(_tidy(left), _tidy(wanted)):
-                row["got"] = word = "fail"
-                why = "the object the policy leaves is not the one the test expects"
-            if word == row["expected"]:
+            # The object is compared whatever word is expected, as long as the rule said anything of it.
+            if word != "error" and wanted is not None and not mutating_same(_tidy(left), _tidy(wanted)):
+                row.update(outcome="differs", why="the object the policy leaves is not the one the test expects")
+                row["got"] = "another object"
+            elif word == row["expected"]:
                 row["outcome"] = "ok"
             else:
                 row.update(outcome="differs", why=why or f"the rule ends as {word}")

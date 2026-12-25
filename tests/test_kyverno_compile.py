@@ -902,7 +902,8 @@ def test_a_policy_is_read_with_the_types_kyverno_reads(tmp_path: Path, capsys: p
     head += "    match: {any: [{resources: {kinds: [ConfigMap]}}]}\n"
     for written, good, bad in (("1e3", "1000", "1e4"), ("0o17", "15", "0o17"), ("1:30", "1:30", "90"),
                                ('"1e3"', "1000", "1e4")):  # fmt: skip
-        (tmp_path / "p.yaml").write_text(head + f"    validate: {{message: no, pattern: {{data: {{a: {written}}}}}}}\n")
+        rule = f"    validate: {{message: 'no', pattern: {{data: {{a: {written}}}}}}}\n"
+        (tmp_path / "p.yaml").write_text(head + rule)
         meta = [{"name": n, "namespace": "default"} for n in ("good", "bad")]
         maps = [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": m, "data": {"a": v}}
                 for m, v in zip(meta, (good, bad), strict=True)]  # fmt: skip

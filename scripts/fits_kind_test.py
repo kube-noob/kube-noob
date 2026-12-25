@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold `kube-noob build fits` to a real node (G650).
+"""Hold `kube-noob build fits` to a real node (G650, G668).
 
 It builds a few images, asks the command about pods that use them, and then starts the same pods on a kind cluster. What
 it says does not fit must not run there, and what it says fits must.
@@ -37,6 +37,9 @@ RUN adduser -D -u 1000 app && addgroup -g 2000 more && addgroup app more \\
 RUN cd /srv/bin && for f in low later far raw; do cp static caps-$f; done \
  && ./give caps-low 1 10 && ./give caps-later 0 10 && ./give caps-far 1 14 && ./give caps-raw 1 13 \
  && ln caps-low caps-twin && rm give
+RUN echo image > /etc/app.conf && mkdir -p /etc/app.d /srv/data /srv/app/data && echo x > /etc/app.d/x \
+ && ln -s /srv/data /moved && ln -s /srv/app/data /moved-in && ln -s /nowhere /hollow && ln -s /nofile /hollow-file \
+ && ln -s none.conf /etc/linked.conf && ln -s /proc/sys /state && ln -s /round /round && ln -s /srv /srv/back
 ENV PATH=/srv/bin:/bin:/usr/bin
 WORKDIR /srv
 """
@@ -61,11 +64,24 @@ IMAGES = {
     "large": "USER 3000000000\n",
     "nopath": "ENV PATH=\n",
     "silent": "CMD []\n",
+    "volume": "RUN mkdir -p /kept/in /srv/deep && cp /app/static /kept/in/ && ln -s /srv/data /srv/deep/link\n"
+    "VOLUME /kept/in /srv/deep/link\n",
     "entry": 'ENTRYPOINT ["ok"]\nCMD ["x"]\n',
 }
 WAITS = ["sleep", "600"]
 #: What containerd, which kind has, and CRI-O do differently, and whether it runs here: the answer is not determined
-EITHER = {"cap-of-one-runtime": True, "cap-prefixed": False}
+EITHER = {
+    "cap-of-one-runtime": True, "cap-prefixed": False, "mount-to-nothing": True, "mount-in-proc": False,
+    "mount-fixed-over-etc": False, "mount-filled-by-another": True,
+    "volume-in-fixed": False, "volume-over-the-program": True, "volume-behind-a-link": False,
+    "mount-part-of-proc": False, "mount-last-words-in-fixed": False, "mount-written-by-init": True,
+    "mount-relative-link": True, "mount-without-a-slash": False,
+}  # fmt: skip
+HOST = {"net": "/proc/sys/net", "proc": "/proc", "bpf": "/sys/fs/bpf"}
+CONF = {
+    "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "conf", "namespace": SPACE},
+    "data": {"app.conf": "mounted\n", "run": "#!/bin/sh\nexit 0\n"},
+}  # fmt: skip
 
 
 def run(*words: str, cwd: Path | None = None, stdin: str | None = None) -> str:
@@ -201,9 +217,107 @@ def cases() -> dict[str, tuple[str, Obj]]:
     return out
 
 
+def mount_cases() -> dict[str, tuple[str, Obj]]:
+    """Pods with volumes. Where a container starts and finds no file, its command says so."""
+
+    def case(
+        command: Any, *mounts: tuple[str, str], mode: int | None = None, image: str = "base", ends: str = "", **pod: Any
+    ) -> tuple[str, Obj]:
+        """Each mount is (the volume, or volume:subPath, and where)."""
+        words = command if isinstance(command, list) else ["sh", "-c", command]
+        conf: Obj = {"name": "conf", **({"defaultMode": mode} if mode is not None else {})}
+        held = [
+            {"name": "conf", "configMap": conf},
+            {"name": "empty", "emptyDir": {}},
+            {"name": "more", "emptyDir": {}},
+        ]
+        rows = []
+        for what, where in mounts:
+            name, _, part = what.partition(":")
+            rows.append({"name": name, "mountPath": where, **({"subPath": part} if part else {})})
+        held += [{"name": n, "hostPath": {"path": p}} for n, p in HOST.items()]
+        lacks: Obj = {"name": "conf", "items": [{"key": "gone", "path": "x"}]}
+        held += [{"name": "lost", "configMap": lacks}, {"name": "may", "configMap": {**lacks, "optional": True}}]
+        deep: Obj = {"name": "conf", "items": [{"key": "run", "path": "a/run", "mode": 0o755}]}
+        held += [{"name": "deep", "configMap": deep}]
+        last = {"terminationMessagePath": ends} if ends else {}
+        used = {r["name"] for r in rows} | ({"empty"} if pod.get("initContainers") else set())
+        volumes = [v for v in held if v["name"] in used]
+        return image, {"command": words, "volumeMounts": rows, "pod": {"volumes": volumes, **pod}, **last}
+
+    copy: Obj = {"name": "copy", "image": f"{NAME}:base", "imagePullPolicy": "Never"}
+    copy |= {"command": ["cp", "/app/static", "/to"], "volumeMounts": [{"name": "empty", "mountPath": "/to"}]}
+    render = {**copy, "command": ["sh", "-c", "echo mounted > /to/app.conf"]}
+    return {
+        "volume-alone": case(["/kept/in/static"], image="volume"),
+        "volume-in-fixed": case(["ok"], ("conf", "/kept"), image="volume"),
+        "volume-in-empty": case(["ok"], ("empty", "/kept"), image="volume"),
+        "volume-over-the-program": case(["/kept/in/static"], ("empty", "/kept"), image="volume"),
+        "volume-behind-a-link": case("test -f /srv/data/app.conf", ("conf", "/srv/data"), image="volume"),
+        "mount-no-such-key": case(WAITS, ("lost", "/x")),
+        "mount-no-such-key-but-optional": case(["ok"], ("may", "/x")),
+        "mount-part-of-proc": case(["ok"], ("net", "/proc/sys/net")),
+        "mount-proc": case(["ok"], ("proc", "/proc")),
+        "mount-bpf": case(["ok"], ("bpf", "/sys/fs/bpf")),
+        "mount-on-a-file-of-proc": case(["ok"], ("empty", "/proc/cpuinfo")),
+        "mount-last-words-on-a-folder": case(["ok"], ends="/srv"),
+        "mount-last-words-in-fixed": case(["ok"], ("conf", "/conf"), ends="/conf/term"),
+        "mount-written-by-init": case(
+            "grep -q mounted /etc/app.conf", ("empty:app.conf", "/etc/app.conf"), initContainers=[render]
+        ),
+        "mount-relative-link": case("test -f /etc/none.conf", ("conf:app.conf", "/etc/linked.conf")),
+        "mount-all-on-a-file": case(["ok"], ("conf", "/etc/app.conf")),
+        "mount-key-on-a-file": case("grep -q mounted /etc/app.conf", ("conf:app.conf", "/etc/app.conf")),
+        "mount-no-key-on-a-file": case(["ok"], ("conf:gone", "/etc/app.conf")),
+        "mount-no-key": case("test -f /new.conf", ("conf:gone", "/new.conf")),
+        "mount-key-on-a-folder": case(["ok"], ("conf:app.conf", "/etc/app.d")),
+        "mount-below-a-file": case(["ok"], ("empty", "/etc/app.conf/x")),
+        "mount-moved": case("test -f /srv/data/app.conf", ("conf", "/moved")),
+        "mount-moved-below": case("test -f /srv/data/new/app.conf", ("conf", "/moved/new")),
+        "mount-to-nothing": case("test -f /nowhere/app.conf", ("conf", "/hollow")),
+        "mount-key-to-nothing": case("test -f /nofile", ("conf:app.conf", "/hollow-file")),
+        "mount-in-proc": case(["ok"], ("empty", "/state")),
+        "mount-in-a-circle": case(["ok"], ("empty", "/round")),
+        "mount-on-root": case(["ok"], ("empty", "/")),
+        "mount-inside-fixed": case(["ok"], ("conf", "/conf"), ("empty", "/conf/cache")),
+        "mount-key-inside-fixed": case(WAITS, ("conf", "/conf"), ("conf:app.conf", "/conf/extra.conf")),
+        "mount-key-over-a-key": case(WAITS, ("conf", "/conf"), ("conf:run", "/conf/app.conf")),
+        "mount-empty-over-a-key": case(WAITS, ("conf", "/conf"), ("empty", "/conf/app.conf")),
+        "mount-the-key-over-itself": case(
+            "test -f /conf/app.conf", ("conf", "/conf"), ("conf:app.conf", "/conf/app.conf")
+        ),
+        "mount-below-a-key": case(WAITS, ("conf:run/x", "/x")),
+        "mount-without-a-slash": case(WAITS, ("conf", "conf"), ("empty", "/conf/cache")),
+        "mount-beside-a-deep-key": case(["/conf/a/run"], ("deep", "/conf"), ("empty", "/conf/a/c")),
+        "mount-of-a-deep-key": case(["/conf/a/run"], ("deep", "/conf"), ("empty", "/conf/b/c")),
+        "mount-deep-inside-fixed": case(["ok"], ("conf", "/conf"), ("empty", "/conf/a/b"), ("more", "/conf/a/b/c")),
+        "mount-inside-empty": case("test -f /work/conf/app.conf", ("conf", "/work/conf"), ("empty", "/work")),
+        "mount-fixed-over-etc": case(["ok"], ("conf", "/etc")),
+        "mount-empty-over-etc": case("test -f /etc/hosts", ("empty", "/etc")),
+        "mount-hidden": case("test -f /srv/app/data/app.conf", ("conf", "/moved-in"), ("empty", "/srv/app")),
+        "mount-not-hidden": case("test -f /srv/app/data/app.conf", ("conf", "/srv/app/data"), ("empty", "/srv/app")),
+        "mount-twice": case("test -f /twice/app.conf", ("conf", "/twice"), ("empty", "/twice/")),
+        "mount-over-its-link": case("test -f /srv/back/app.conf", ("conf", "/srv/back")),
+        "mount-over-the-program": case(["/app/static"], ("empty", "/app")),
+        "mount-filled-by-another": case(["/app/static"], ("empty", "/app"), initContainers=[copy]),
+        "mount-over-the-shell": case(["/srv/bin/ok"], ("empty", "/bin")),
+        "script-of-a-map": case(["/scripts/run"], ("conf", "/scripts")),
+        "script-of-a-map-allowed": case(["/scripts/run"], ("conf", "/scripts"), mode=0o755),
+        "script-of-a-map-read": case(["sh", "/scripts/run"], ("conf", "/scripts")),
+        "script-of-a-map-roots": case(
+            ["/scripts/run"], ("conf", "/scripts"), mode=0o550, securityContext={"runAsUser": 1001, "runAsGroup": 1001}
+        ),
+        "script-of-a-map-groups": case(
+            ["/scripts/run"], ("conf", "/scripts"), mode=0o550, securityContext={"runAsUser": 1001, "fsGroup": 2000}
+        ),
+    }
+
+
 def pod(name: str, image: str, more: Obj) -> Obj:
+    more = dict(more)
+    outer = more.pop("pod", {})
     box = {"name": "c", "image": f"{NAME}:{image}", "imagePullPolicy": "Never", **more}
-    spec = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 0, "containers": [box]}
+    spec = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 0, "containers": [box], **outer}
     return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": SPACE}, "spec": spec}
 
 
@@ -233,17 +347,22 @@ def main() -> int:
         with tarfile.open(home / f"{tag}.tar") as tar:
             tar.extractall(home / tag, filter="data")
     run("kind", "load", "docker-image", *(f"{NAME}:{t}" for t in IMAGES), "--name", cluster)
-    pods = {k: pod(k, image, more) for k, (image, more) in cases().items()}
-    said = {k: fits.report(home / image, [pods[k]], [f"{NAME}:{image}"]) for k, (image, _) in cases().items()}
+    asked = cases() | mount_cases()
+    pods = {k: pod(k, image, more) for k, (image, more) in asked.items()}
+    said = {k: fits.report(home / image, [pods[k], CONF], [f"{NAME}:{image}"]) for k, (image, _) in asked.items()}
     run("kubectl", "create", "namespace", SPACE)
     for _ in range(60):  # its default account follows the namespace
         if "default" in run("kubectl", "-n", SPACE, "get", "serviceaccounts", "-o", "name"):
             break
         time.sleep(1)
     run(
-        "kubectl", "apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": [*pods.values()]})
+        "kubectl",
+        "apply",
+        "-f",
+        "-",
+        stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": [CONF, *pods.values()]}),
     )
-    waits = {k for k, (_, more) in cases().items() if more.get("command") == WAITS}
+    waits = {k for k, (_, more) in asked.items() if more.get("command") == WAITS}
     got: dict[str, bool | None] = {}
     first = 0.0
     while len(got) < len(pods):

@@ -600,6 +600,10 @@ class Conditions:
                 about["annotations"] = {r.choice(["x.io/a", "x.io/*", "y"]): r.choice(["a", "a*", "?*"])}
             if r.random() < 0.3:
                 about["selector"] = {"matchLabels": {r.choice(["x.io/a", "y"]): r.choice(["a", "b", "true"])}}
+            if r.random() < 0.15:  # Kyverno reads these of a rule, and not of an exception
+                about["operations"] = r.choice([["UPDATE"], ["CREATE"], ["DELETE", "CONNECT"]])
+            if r.random() < 0.1:
+                about["namespaceSelector"] = {"matchLabels": {"y": "a"}}
             return {"resources": about}
 
         some = [block() for _ in range(r.choice([1, 1, 2]))]

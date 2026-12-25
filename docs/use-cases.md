@@ -2418,14 +2418,35 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
 - A capability is written without `CAP_`. containerd takes `CAP_IPC_LOCK` for a name it does not know and adds nothing,
   and dropping such a name drops nothing. CRI-O understands it.
 - Of a `sh -c` line it looks for the program only when the line is one plain command.
-- Where a volume is mounted over the place, or the image was not read whole, the answer is not determined.
+- **Mounts and the image have to go together.** The usual mistakes are a whole ConfigMap mounted at a file, and a
+  `subPath` that is no key of it, for which the kubelet makes a directory. Give the ConfigMap with `-f`, and its keys are
+  known. One that a controller fills in, such as OpenShift's bundle of certificates, or that is there twice with another
+  content, may have more keys than the file shows, and then a missing one is not called missing.
+- A volume hides what the image has in that directory, and Kubernetes copies nothing into it, unlike Docker. An
+  `emptyDir` over the program is a finding when no other container could have filled it. For another volume over it the
+  answer is not determined. What else is hidden is only told.
+- **A `VOLUME` in the image can take data away from yours.** With a claim at `/var/lib/postgresql` and an image that has
+  `VOLUME /var/lib/postgresql/data`, containerd mounts a directory of its own over `data`. What the database writes is
+  then not in the claim and is gone with the container. Mount the claim at the `VOLUME` itself.
+- A script from a ConfigMap has the mode 0644 unless `defaultMode` says otherwise, and then nobody may start it.
+- The runtime follows the links in the image. With `/data -> /srv/data` a volume at `/data` lies at `/srv/data`, and
+  another one at `/srv` is mounted later and hides it.
+- Inside the volume of a ConfigMap or Secret the kubelet makes a directory for whatever is mounted there. A whole volume
+  can be mounted in it, and one file with `subPath` cannot: add that file to the volume with `projected` instead.
+- runc, which containerd uses, and crun, which CRI-O mostly uses, do not agree on everything. A volume inside
+  another read-only one, such as a claim, or one at a link into `/proc`, starts with crun only; a directory at a link to
+  nothing with runc only.
+  Then the answer is not determined, and it says which of them refuses.
+- What a Secret holds is not used, only the names of its keys. Where the image was not read whole, the answer is
+  not determined.
 - A ConfigMap that is taken whole with `envFrom` could set `PATH`. Give it with `-f` and it is looked at; otherwise the
   image's own `PATH` is used and the report says so.
 
 It exits 0 when everything is there, 1 when something is missing and 5 when the files do not settle it. An OpenShift SCC
 or an admission webhook can change the user, and this does not see that.
 
-CI starts the same pods on a real node, and what is said not to fit must fail there.
+CI starts the same pods on a real node, and what is said not to fit must fail there. It also mounts volumes at random
+into random images with runc and crun themselves, and compares.
 
 ### What does this seccomp profile let through?
 

@@ -11,15 +11,17 @@ reads the image from an OCI layout on disk, the pods from manifests, and says fo
 - whether the container may hold every capability that the program's file asks for (G652): the kernel does not start
   one that asks for more;
 - the same for the programs of its exec probes and lifecycle hooks, and for the one program that a ``sh -c`` line runs;
-- whether the user it runs as exists, and whether ``runAsNonRoot`` can be shown for it as the kubelet asks.
+- whether the user it runs as exists, and whether ``runAsNonRoot`` can be shown for it as the kubelet asks;
+- whether its mounts and the image go together, and what they hide (G668, ``mounts.py``).
 
-A program can also come from a volume, so nothing is said to be missing where one is mounted. Nothing is run.
+A program can also come from a volume, so nothing is said to be missing where one is mounted that nobody knows. Nothing
+is run.
 """
 
 from __future__ import annotations
 
 import hashlib
-import posixpath
+import io
 import re
 import shlex
 import struct
@@ -28,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-from kube_noob.build import filecaps, oci
+from kube_noob.build import filecaps, mounts, oci
 
 Obj = dict[str, Any]
 
@@ -67,7 +69,10 @@ _BY_CONFIG = ("user-not-shown", "user-root", "no-command")
 _LIMITS = [
     "It says whether the programs can start, and not whether they do their work.",
     "A ConfigMap or Secret that is taken whole with envFrom is held to set no PATH, unless it is in the files.",
-    "A program that a volume brings is not seen: where one is mounted over the place, the answer is not determined.",
+    "Of a volume it knows what a ConfigMap or Secret of the files holds, and that an emptyDir is empty when the only "
+    "container that has it starts. A program that another volume may bring is not determined.",
+    "How a runtime mounts was tried with runc 1.5 and crun 1.14, and other versions may differ. The order of the "
+    "mounts is containerd's; that of CRI-O was not tried.",
     "An admission webhook or OpenShift's SCC can change the pod. OpenShift gives it a user of its own and may drop its "
     "capabilities, and what is said of them here then does not hold.",
     "Only the first program of a sh -c line is looked for, and only where the line is one plain command.",
@@ -99,7 +104,9 @@ class _Box:
     spec: Obj
     pod: Obj
     space: str
-    given: dict[tuple[str, str, str], set[str]]  # the names in each ConfigMap and Secret of the files
+    given: mounts.Given  # what each ConfigMap and Secret of the files holds
+    volumes: mounts.Volumes
+    init: bool = False
     findings: list[Obj] = field(default_factory=list)
     unsettled: list[Obj] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -174,10 +181,12 @@ def _name_of(image: object) -> str:
 @dataclass
 class _Look:
     """What became of looking for one path: "there", "gone", "denied" (this user may not run it), "covered" (a volume is
-    mounted on the way) or "dot" (PATH leads to it by a relative directory), and the file it came to."""
+    mounted on the way, and nobody knows what it holds) or "dot" (PATH leads to it by a relative directory), the file
+    it came to, and the volume that hides the one of the image."""
 
     how: str
     file: str = ""
+    by: str = ""
 
 
 @dataclass
@@ -191,7 +200,8 @@ class _Image:
     """What every container that uses the image shares: its directories and its accounts, read once."""
 
     def __init__(self, fs: oci.ImageFiles) -> None:
-        self.fs = fs
+        self.fs, self.names = fs, sorted(fs.files)
+        self.work = [mounts.MOST_STEPS]
         #: Every directory, those that no layer names included
         self.tree = {p[:i] for held in (fs.files, fs.links, fs.dirs) for p in held for i in _slashes(p)} | set(fs.dirs)
         self.users, self.odd = self._users()
@@ -235,77 +245,101 @@ def _slashes(path: str) -> list[int]:
 class _Files:
     """The image as one container sees it."""
 
-    def __init__(self, image: _Image, mounts: list[str], user: _User) -> None:
-        self.image, self.fs, self.user = image, image.fs, user
-        #: Where the runtime mounts: the path as it is written and as the image's links lead. Its own three as well.
-        self.mounts = {"proc", "sys", "dev"}
-        for m in mounts:
-            clean = posixpath.normpath("/" + m).strip("/")
-            self.mounts |= {clean, self.fs.resolve(clean) or clean}
-
-    def _covered(self, path: str) -> bool:
-        return "" in self.mounts or any(path[:i] in self.mounts for i in [*_slashes(path), len(path)])
+    def __init__(self, image: _Image, view: mounts.View, user: _User) -> None:
+        self.image, self.fs, self.view, self.user = image, image.fs, view, user
 
     def may(self, path: str, bit: int) -> bool:
         """Whether the user may run (1) or read (4) a file, or go through a directory (1). Unknown counts as yes."""
-        uid, held = self.user.uid, self.fs.meta.get(path)
-        if held is None or uid is None:
+        brought = self.view.file(path)
+        if brought is None and self.view.top(path) is not None:
+            return True  # a directory of a volume, or one nobody knows
+        uid = self.user.uid
+        held = (brought.mode, 0, brought.group) if brought else self.fs.meta.get(path, (None,))[:3]
+        if len(held) != 3 or uid is None:
             return True
-        mode, owner, group, _ = held
-        folder = path in self.image.tree
+        mode, owner, group = held
+        folder = brought is None and path in self.image.tree
         if self.user.powerful or (self.user.reads and (bit == 4 or folder)):
             return bit == 4 or folder or bool(mode & 0o111)
         if owner != uid and uid and not self.user.sure and group not in self.user.groups:
             return bool(mode & mode >> 3 & bit)  # it may be in the file's group, and then only that group's bits count
         return bool(mode >> (6 if owner == uid else 3 if group in self.user.groups else 0) & bit)
 
+    def runs(self, path: str) -> bool:
+        """Whether anybody may run a file."""
+        brought = self.view.file(path)
+        return bool(brought.mode & 0o111) if brought else bool(self.fs.files.get(path))
+
+    def facts(self, path: str) -> bytes | None:
+        brought = self.view.file(path)
+        return brought.facts if brought else self.fs.kept.get(path)
+
+    def capabilities(self, path: str) -> tuple[bool, bytes | None]:
+        """Whether a file has capabilities, and what is written there. A volume's file made by the kubelet has none."""
+        if self.view.file(path) or path not in self.fs.caps:
+            return False, None
+        return True, self.fs.caps[path]
+
+    def _gone(self, path: str, here: str, file: str = "") -> _Look:
+        """Nothing is there; and whether it is only hidden."""
+        m = self.view.top(here)
+        hidden = m is not None and not m.own and self.fs.resolve(path) in self.fs.files
+        return _Look("gone", file, m.name if m and hidden else "")
+
     def look(self, path: str) -> _Look:
         """Follow ``path`` as the kernel does, link by link."""
+        if len(path) >= mounts.PATH_MAX:
+            return _Look("gone")
         parts = [p for p in path.split("/") if p not in ("", ".")]
         folder = path.endswith(("/", "/."))
         done: list[str] = []
-        hops, denied = 0, False
+        hops, denied, what = 0, False, "dir"
         while parts:
+            self.view.pay(done, parts)
             part = parts.pop(0)
             if part == "..":
-                done = done[:-1]
+                done, what = done[:-1], "dir"
                 continue
             here = "/".join([*done, part])
-            if self._covered(here):
+            what = self.view.what(here)
+            if what == "unknown":
                 return _Look("covered")
-            target = self.fs.links.get(here)
-            if target is not None:
+            if what == "link":
+                target = self.fs.links[here]
                 hops += 1
                 if hops > oci.MAX_HOPS:
                     return _Look("gone")
                 done = [] if target.startswith("/") else done
                 parts = [p for p in target.split("/") if p not in ("", ".")] + parts
+                what = "dir"
                 continue
             done.append(part)
             if not parts:
                 break
-            if here not in self.image.tree:
-                # A volume may be mounted below a directory the image does not have.
-                rest = posixpath.normpath("/" + "/".join([here, *parts])).strip("/")
-                return _Look("covered" if self._covered(rest) else "gone")
+            if what != "dir":
+                return self._gone(path, here)
             denied |= not self.may(here, 1)
         found = "/".join(done)
-        if found not in self.fs.files or folder:
-            return _Look("gone", found)
-        return _Look("denied" if denied or not self.fs.files[found] or not self.may(found, 1) else "there", found)
+        if what != "file" or folder:
+            return self._gone(path, found, found)
+        m = self.view.top(found)
+        if m is not None and self.view.known(m) is None:
+            return _Look("covered")
+        return _Look("denied" if denied or not self.runs(found) or not self.may(found, 1) else "there", found)
 
     def search(self, name: str, path: str, cwd: str, shell: bool = False) -> _Look:
         """A program by the name a command gives it, as Go's exec.LookPath finds it, or as a shell does."""
         if "/" in name:
             return self.look(name if name.startswith("/") else f"{cwd}/{name}")
-        best = _Look("gone")
+        best, by = _Look("gone"), ""
         for folder in path.split(":") if path or shell else []:
             got = self.look(f"{folder}/{name}" if folder.startswith("/") else f"{cwd}/{folder}/{name}")
             if got.how == "there":
                 return got if shell or folder.startswith("/") else _Look("dot", got.file)
+            by = by or got.by
             if got.how == "covered" or (got.how == "denied" and best.how == "gone"):
                 best = got if best.how != "covered" else best
-        return best
+        return _Look("gone", "", by) if best.how == "gone" else best
 
 
 def _interpreter(line: bytes) -> tuple[str, str] | None:
@@ -344,10 +378,9 @@ class _Judge:
         self.env = _list(box.spec.get("env"))
         #: The capabilities it may ever have on containerd, and on CRI-O
         self.bounds = filecaps.bounding(box.spec), filecaps.bounding(box.spec, True)
-        mounts = [m.get("mountPath") for m in _list(box.spec.get("volumeMounts")) if isinstance(m, dict)]
         self.user = _User()
         self._who()
-        self.files = _Files(image, [m for m in mounts if isinstance(m, str) and m], self.user)
+        self.files = _Files(image, mounts.View(self.fs, image.tree, image.names, image.work), self.user)
         cwd = box.spec.get("workingDir") or self.fs.cwd or "/"
         self.cwd = str(cwd) if str(cwd).startswith("/") else f"/{cwd}"
         self.path, self.path_known = self._path()
@@ -393,7 +426,9 @@ class _Judge:
                 kind = "ConfigMap" if "configMapRef" in e else "Secret"
                 name = str(_dict(e.get("configMapRef") or e.get("secretRef")).get("name"))
                 held = self.box.given.get((kind, self.box.space, name))
-                out.append((f"{kind} {name}", None if held is None else "PATH"[len(prefix) :] in held))
+                key = "PATH"[len(prefix) :]
+                sure = held is not None and (held.whole or key in held.keys)
+                out.append((f"{kind} {name}", held is not None and key in held.keys if sure else None))
         return out
 
     def _who(self) -> None:
@@ -479,6 +514,16 @@ class _Judge:
                 "with it nothing is added or dropped there"
             )
 
+    def _mounts(self) -> None:
+        box = self.box
+        laid, told = mounts.of(box.spec, box.volumes, self.fs.volumes, box.init)
+        mounts.lay(self.files.view, laid, told)
+        for row in told.findings:
+            self.find(*row)
+        for id_, why in told.open:
+            self.open(id_, why)
+        box.notes += told.told()
+
     # -- its programs --
 
     def programs(self) -> None:
@@ -486,6 +531,7 @@ class _Judge:
             why = "a layer was not read, and it can replace, add or delete any file"
             self.open("image", f"whether the image is as it is said to be here: {why}")
         self._prefixed()
+        self._mounts()
         command, args = self.box.spec.get("command"), self.box.spec.get("args")
         words = [str(w) for w in _list(command)]
         if not words:
@@ -523,6 +569,7 @@ class _Judge:
     def program(self, what: str, then: str, severity: str, words: list[str]) -> None:
         """One program that is started without a shell."""
         self.passed: set[tuple[str, str]] = set()
+        self.files.view.first = what == "command"
         name = words[0]
         self._later(what, words[1:])
         if "$" in name:
@@ -564,6 +611,8 @@ class _Judge:
             self.open(what, f"{what}: whether {name} is there, because a volume is mounted where it would be")
         elif got.how != "there" and not self.fs.complete:
             self.open(what, f"{what}: whether {name} is there, because the image was not read whole")
+        elif got.how == "gone" and got.by:
+            self._hidden(what, then, severity, said, got.by)
         elif got.how == "gone":
             where = "" if "/" in name else f" in any directory of PATH ({self.path or 'which is empty'})"
             self.find(
@@ -589,14 +638,29 @@ class _Judge:
         names = {e.get("name") for e in self.env if isinstance(e, dict)} | self.fs.env
         return not shell or not names & {"BASH_ENV", "ENV"}
 
+    def _hidden(self, what: str, then: str, severity: str, said: str, by: str) -> None:
+        self.find(
+            f"{what}-hidden", severity, f"{said}, and {by} is mounted over it: {then}",
+            "The image has the file, and the volume hides the directory it is in and has no such file itself.",
+            "Mount the volume at a directory of its own, or have an init container copy the files into it.",
+        )  # fmt: skip
+
     def _refuses(self, what: str, then: str, severity: str, file: str, said: str) -> None:
         if self.user.uid and not self.user.sure:
             why = "because the image's accounts were not read, and one of its groups may"
             self.open(what, f"{what}: whether user {self.user.uid} may run /{file}, {why}")
             return
-        if self.fs.files.get(file) and self._root_differs(what, file):
+        if self.files.runs(file) and self._root_differs(what, file):
             return
-        whom = f"user {self.user.uid} may not run it" if self.fs.files.get(file) else "nobody may run it"
+        whom = f"user {self.user.uid} may not run it" if self.files.runs(file) else "nobody may run it"
+        volume = self.files.view.top(file)
+        if volume is not None and (brought := self.files.view.file(file)):
+            self.find(
+                f"{what}-denied", severity, f"{said}, a file of {volume.name}, and {whom}: {then}",
+                f"The volume gives /{file} the mode {brought.mode:04o}: permission denied.",
+                "Set defaultMode: 0755 on the volume, or start the interpreter with the file as its argument.",
+            )  # fmt: skip
+            return
         self.find(
             f"{what}-denied", severity, f"{said}, and {whom}: {then}",
             f"/{file}, or a directory on the way to it, gives no right to run it.",
@@ -605,7 +669,7 @@ class _Judge:
 
     def _starts(self, what: str, then: str, severity: str, file: str, said: str, shell: bool, depth: int) -> None:
         """Whether the kernel can start a file that is there. A shell reads what the kernel does not know itself."""
-        facts = self.fs.kept.get(file)
+        facts = self.files.facts(file)
         if facts is None:
             self.open(what, f"{what}: what /{file} needs to start, because it was not read")
         elif facts[:4] == b"\x7fELF":
@@ -665,7 +729,7 @@ class _Judge:
         words = [re.sub(r"\$\(([\w.-]{1,200})\)", lambda m: str(given.get(m[1]) or m[0]), w) for w in words]
         for name in dict.fromkeys(w for word in words for w in re.split(r"[\s;|&()<>`\"'{}]+", word) if w):
             got = self.files.search(name, self.path, self.cwd, True)
-            caps = filecaps.decode(self.fs.caps.get(got.file) or b"") if got.how == "there" else None
+            caps = filecaps.decode(self.files.capabilities(got.file)[1] or b"") if got.how == "there" else None
             if caps is None or caps.root or not caps.effective:
                 continue
             here, there = self._lacks(caps.permitted)
@@ -679,9 +743,9 @@ class _Judge:
 
     def _capabilities(self, what: str, then: str, severity: str, file: str, said: str) -> None:
         """Whether the kernel starts a program whose file has capabilities (``bprm_caps_from_vfs_caps``)."""
-        if file not in self.fs.caps:
+        has, raw = self.files.capabilities(file)
+        if not has:
             return
-        raw = self.fs.caps[file]
         caps = filecaps.decode(raw) if raw is not None else None
         if caps is None or (caps.root and self.box.pod.get("hostUsers") is False):
             why = (
@@ -752,6 +816,8 @@ class _Judge:
             return got.file
         if got.how == "covered" or not self.fs.complete:
             self.open(what, f"{what}: whether {path}, which /{file} needs, is there")
+        elif got.how == "gone" and got.by:
+            self._hidden(what, then, severity, f"{said}, which needs {path}", got.by)
         elif got.how == "gone":
             self.find(
                 f"{what}-needs", severity, f"{said}, which needs {path}, and the image has none: {then}",
@@ -784,6 +850,8 @@ class _Judge:
             self.open(what, f"{what}: whether {name}, which /{file} needs, is there")
         elif got.how == "denied":
             self._refuses(what, then, severity, got.file, f"{said}, which needs {name}")
+        elif got.by:
+            self._hidden(what, then, severity, f"{said}, which needs {name}", got.by)
         else:
             one = " env takes the whole line as one name." if " " in name else ""
             self.find(
@@ -816,12 +884,10 @@ def _shell_line(words: list[str]) -> tuple[str | None, bool]:
 def _boxes(objects: Sequence[Obj], left_out: list[str]) -> Iterator[_Box]:
     from kube_noob.attack_paths import _pod_spec
 
-    given = {}
+    given: mounts.Given = {}
     for o in objects:
         if o.get("kind") in ("ConfigMap", "Secret"):
-            meta = _dict(o.get("metadata"))
-            names = {str(k) for part in ("data", "stringData") for k in _dict(o.get(part))}
-            given[(str(o["kind"]), str(meta.get("namespace") or "default"), str(meta.get("name")))] = names
+            mounts.add(given, o, lambda data: _facts(io.BytesIO(data)))
     for o in objects:
         spec = _pod_spec(o)
         if o.get("kind") == "PodTemplate":
@@ -832,13 +898,15 @@ def _boxes(objects: Sequence[Obj], left_out: list[str]) -> Iterator[_Box]:
         name = meta.get("name") or meta.get("generateName") or "?"
         space = str(meta.get("namespace") or "default")
         who = f"{o.get('kind')} {space}/{name}"
+        volumes = mounts.Volumes(spec, space, given)
         for kind in ("initContainers", "containers", "ephemeralContainers"):
             for c in _list(spec.get(kind)):
                 if isinstance(c, dict):
                     if _dict(spec.get("os")).get("name") == "windows":
                         left_out.append(who)
                         continue
-                    yield _Box(f"{who} container {c.get('name')}", c, spec, space, given)
+                    init = kind == "initContainers"
+                    yield _Box(f"{who} container {c.get('name')}", c, spec, space, given, volumes, init)
 
 
 def report(
@@ -872,7 +940,7 @@ def report(
             continue
         seen += 1
         for held in mine:
-            one = _Box(box.where, box.spec, box.pod, box.space, box.given)
+            one = _Box(box.where, box.spec, box.pod, box.space, box.given, box.volumes, box.init)
             _Judge(one, held).programs()
             rows.append(
                 {"container": box.where, "image": image, "platform": held.fs.platform, "box": one, "fs": held.fs}

@@ -1120,8 +1120,10 @@ def test_a_kyverno_test_of_a_mutate_rule_takes_the_labels_of_the_values_file_and
 
     assert outcome({"namespaceSelector": [{"name": "default", "labels": {"a": "b"}}]})[0] == "ok"
     assert outcome(None)[0] == "differs"
-    other = {"policies": [{"name": "p", "resources": [{"name": "o", "values": {"request.operation": "UPDATE"}}]}]}
-    assert outcome(other) == ("not determined", "the values file sets request.operation, which is not followed here")
+    labels = {"namespaceSelector": [{"name": "default", "labels": {"a": "b"}}]}
+    for operation, said in (("UPDATE", "ok"), ("DELETE", "not determined")):
+        of = {"name": "o", "values": {"request.operation": operation}}
+        assert outcome({**labels, "policies": [{"name": "p", "resources": [of]}]})[0] == said
 
 
 def test_a_mutating_policy_with_a_parameter_brings_the_one_that_keeps_the_api_server_watching() -> None:
@@ -1134,3 +1136,198 @@ def test_a_mutating_policy_with_a_parameter_brings_the_one_that_keeps_the_api_se
     assert mutating.mutate(kept, [binding], vap.Request(_pod({"containers": []}))).changed == []
     without = km.report([_policy({"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}})])["objects"]
     assert len(without) == 2
+
+
+# -- found by a review that asked Kyverno's command line about shapes the made-up rounds never made --------------------
+
+CONTAINERS = [{"name": "c", "image": "nginx"}, {"name": "d", "image": "x"}]
+
+
+def _merging(patch: Obj, over: str = "request.object.spec.containers", **more: Any) -> Obj:
+    return {"foreach": [{"list": over, "patchStrategicMerge": patch, **more}]}
+
+
+def test_a_foreach_that_merges_by_name_makes_the_list_and_the_elements_that_are_not_there() -> None:
+    scratch = {"spec": {"volumes": [{"name": "{{ element.name }}", "hostPath": {"path": "/{{ element.image }}"}}]}}
+    c, d = ({"name": n, "hostPath": {"path": p}} for n, p in (("c", "/nginx"), ("d", "/x")))
+    other, empty = {"name": "v", "emptyDir": {}}, {"name": "d", "emptyDir": {}}
+    for volumes, left in (
+        (None, [c, d]), ([], [c, d]), ([other], [c, d, other]), ([other, empty], [c, {**empty, **d}, other]),
+    ):  # fmt: skip
+        assert _left(_policy(_merging(scratch)), _pod({"containers": CONTAINERS, "volumes": volumes}))[1]["spec"] == {
+            "containers": CONTAINERS, "volumes": left}  # fmt: skip
+    absent = _left(_policy(_merging(scratch)), _pod({"containers": CONTAINERS}))[1]
+    assert absent["spec"]["volumes"] == [c, d]
+    upwards = _left(_policy(_merging(scratch, order="Ascending")), _pod({"containers": CONTAINERS}))[1]
+    assert upwards["spec"]["volumes"] == [d, c]
+    assert "has an error here" in _left(_policy(_merging(scratch)), _pod({"containers": CONTAINERS, "volumes": "x"}))[1]
+    twice = _pod({"containers": [CONTAINERS[0], CONTAINERS[0]]})
+    assert "cannot tell how Kyverno" in _left(_policy(_merging(scratch)), twice)[1]
+
+
+def test_a_foreach_makes_the_whole_way_to_a_list_that_is_not_there() -> None:
+    def deployment(**spec: Any) -> Obj:
+        meta = {"name": "o", "namespace": "default"}
+        return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta, "spec": {"l": CONTAINERS, **spec}}
+
+    def patch(key: str) -> Obj:
+        volumes = [{key: "{{ element.name }}", "hostPath": {"path": "/s"}}]
+        return _merging({"spec": {"template": {"spec": {"volumes": volumes}}}}, "request.object.spec.l")
+
+    made = {"spec": {"volumes": [{"name": n, "hostPath": {"path": "/s"}} for n in "cd"]}}
+    for spec in ({}, {"template": None}):
+        left = _left(_policy(patch("name"), kinds=("Deployment",)), deployment(**spec))[1]
+        assert left["spec"]["template"] == made
+    kept = _left(_policy(patch("name"), kinds=("Deployment",)), deployment(template={"metadata": {}}))[1]
+    assert kept["spec"]["template"] == {"metadata": {}, **made}
+    assert "has an error here" in _left(_policy(patch("name"), kinds=("Deployment",)), deployment(template="t"))[1]
+    # A condition looks for an element and makes none.
+    for spec in ({}, {"template": None}, {"template": "t"}, {"template": {"metadata": {}}}):
+        assert _left(_policy(patch("(name)"), kinds=("Deployment",)), deployment(**spec))[0] == "unchanged"
+
+
+def test_a_variable_that_names_nothing_is_an_error_also_where_the_patched_list_is_missing() -> None:
+    lost = {"spec": {"initContainers": [{"(name)": "{{ element.name }}", "image": "{{ element.nothere }}"}]}}
+    outcome, why = _left(_policy(_merging(lost)), _pod({"containers": CONTAINERS}))
+    assert outcome == "refused" and "has an error here" in why
+
+
+def test_an_element_more_in_a_list_and_a_merge_after_it_are_not_joined_to_one_patch() -> None:
+    """Kyverno's second entry merges what the first one left, and makes one of two variables of one name."""
+    add = {"op": "add", "path": "/spec/containers/{{elementIndex}}/env/-", "value": {"name": "P", "value": "new"}}
+    first = {"list": "request.object.spec.containers", "patchesJson6902": json.dumps([add])}
+    second = {"list": "request.object.spec.volumes",
+              "patchStrategicMerge": {"metadata": {"annotations": {"{{ element.name }}": "seen"}}}}  # fmt: skip
+    policy = _policy({"foreach": [first, second]})
+    policy["spec"]["rules"][0]["match"]["any"][0]["resources"]["selector"] = {"matchLabels": {"a": "b"}}
+    assert "several entries in one foreach" in km.compile_policy(policy).rules[0].refused
+    policy["spec"]["rules"][0]["mutate"]["foreach"] = [second, second]
+    assert km.compile_policy(policy).rules[0].refused  # both write one place
+    label = {**second, "patchStrategicMerge": {"metadata": {"labels": {"{{ element.name }}": "seen"}}}}
+    policy["spec"]["rules"][0]["mutate"]["foreach"] = [label, second]
+    assert len(km.compile_policy(policy).rules[0].expressions) == 1  # neither reads or writes what the other does
+
+
+def test_an_empty_list_with_two_merge_keys_is_put_where_there_is_none() -> None:
+    service = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "o", "namespace": "default"}}
+    policy = _policy({"patchStrategicMerge": {"spec": {"ports": []}}}, kinds=("Service",))
+    assert _left(policy, {**service, "spec": {"type": "x"}})[1]["spec"] == {"type": "x", "ports": []}
+    assert _left(policy, {**service, "spec": {"ports": [{"port": 1}]}})[0] == "unchanged"
+    assert "has an error here" in _left(policy, {**service, "spec": {"ports": "80"}})[1]
+
+
+def test_a_merge_for_every_kind_is_refused_when_it_is_compiled_and_not_when_a_pod_is_made() -> None:
+    labels = {"patchStrategicMerge": {"metadata": {"labels": {"+(team)": "x"}}}}
+    every = _policy(labels, kinds=("*",))
+    every["spec"]["background"] = False
+    assert "by more than 8 schemas: name the kinds it is for" in km.compile_policy(every).rules[0].refused
+    named = km.compile_policy(_policy(labels, kinds=("Pod", "ConfigMap", "Secret", "Service", "Namespace")))
+    assert named.rules[0].expressions
+
+
+def test_a_json_patch_makes_the_way_to_a_key_with_a_slash_in_it() -> None:
+    def add(path: str) -> Obj:
+        return {"patchesJson6902": json.dumps([{"op": "add", "path": path, "value": "x"}])}
+
+    left = _left(_policy(add("/metadata/annotations/example.com~1owner")), _pod())[1]
+    assert left["metadata"]["annotations"] == {"example.com/owner": "x"}
+    assert "cannot tell how Kyverno" in _left(_policy(add("/spec/a~1b/c")), _pod())[1]
+    for index in ("00", "+0"):  # an index to Kyverno, and a key to the rest of the world
+        assert "a number written as no index is" in _refused(add(f"/spec/containers/{index}/x"))
+
+
+def test_a_rule_with_targets_reads_the_images_of_the_object_that_sets_it_off() -> None:
+    target = {"apiVersion": "v1", "kind": "ConfigMap", "name": "t", "namespace": "default"}
+    label = {"metadata": {"labels": {"tag": "v{{ images.containers.a.tag }}"}}}
+    policy = _policy({"targets": [target], "patchStrategicMerge": label})
+    held = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "t", "namespace": "default"}}
+    o = _pod({"containers": [{"name": "a", "image": "x:1"}]})
+    row = km.existing(km.compile_existing(policy), o, [held])[0]
+    assert row["outcome"] == "mutated" and row["left"]["metadata"]["labels"] == {"tag": "v1"}
+
+
+def test_a_policy_whose_file_names_no_namespace_is_not_compiled_for_the_whole_cluster() -> None:
+    policy = {**_policy({"patchStrategicMerge": {"metadata": {"labels": {"q": "v"}}}}), "kind": "Policy"}
+    made = km.compile_policy(policy)
+    assert not made.objects and "a Policy without a namespace" in made.rules[0].refused
+    policy["spec"]["rules"][0]["mutate"]["targets"] = [{"apiVersion": "v1", "kind": "ConfigMap", "name": "t"}]
+    assert "a Policy without a namespace" in km.compile_existing(policy)[0].refused
+    del policy["spec"]["rules"][0]["mutate"]["targets"]
+    asked = km.compile_policy(policy, cli=True)  # Kyverno's command line reads it as one of `default`
+    assert km.rule_status(asked, "r0", _pod())[0] == "pass"
+    assert km.rule_status(asked, "r0", _pod(namespace="other"))[0] == "skip"
+
+
+def _tested(tmp_path: Path, results: list[Obj], policies: list[Obj], objects: list[Obj], **files: Obj) -> int:
+    spec = {"apiVersion": "cli.kyverno.io/v1alpha1", "kind": "Test", "metadata": {"name": "t"},
+            "policies": ["policy.yaml"], "resources": ["resources.yaml"], "results": results}  # fmt: skip
+    if "exception" in files:
+        spec["exceptions"] = ["exception.yaml"]
+    held = {"kyverno-test": [spec], "policy": policies, "resources": objects, **{k: [v] for k, v in files.items()}}
+    for name, docs in held.items():
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump_all(docs))
+    return main(["policy", "test", "-f", str(tmp_path)])
+
+
+def test_a_kyverno_test_is_judged_as_kyverno_judges_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def pod(name: str, **meta: Any) -> Obj:
+        return _pod(**{"name": name, **meta})
+
+    label = {"patchStrategicMerge": {"metadata": {"labels": {"q": "v"}}}}
+    policy = _policy(label)
+    checks = _policy()
+    checks["metadata"]["name"] = "p2"
+    needs = {"message": "no", "pattern": {"metadata": {"labels": {"q": "v"}}}}
+    checks["spec"]["rules"] = [{"name": "v", "match": {"any": [{"resources": {"kinds": ["Pod"]}}]}, "validate": needs}]
+    objects = [pod("a"), pod("b"), {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "m"}}]
+    mine = {"policy": "p", "rule": "r0", "kind": "Pod", "resources": ["a"]}
+
+    # The operation of a result about a mutate rule.
+    asks = {"all": [{"key": "{{ request.operation }}", "operator": "Equals", "value": "UPDATE"}]}
+    updates = _policy(label, preconditions=asks)
+    for operation, result, code in ((None, "skip", 0), ("UPDATE", "pass", 0), ("UPDATE", "skip", 1),
+                                    ("DELETE", "pass", 5)):  # fmt: skip
+        entry = {**mine, "result": result, **({"operation": operation} if operation else {})}
+        assert _tested(tmp_path, [entry], [updates], objects) == code, (operation, result)
+
+    # A validate rule is asked about what the mutate rules of every policy of the test left.
+    held = {"policy": "p2", "rule": "v", "kind": "Pod", "resources": ["a"]}
+    for policies, result, code in (([policy, checks], "pass", 0), ([policy, checks], "fail", 1), ([checks], "fail", 0),
+                                   ([checks, policy], "pass", 0)):  # fmt: skip
+        assert _tested(tmp_path, [{**held, "result": result}], policies, objects) == code
+    unknown = _policy({"patchStrategicMerge": {"kind": "x"}})
+    assert _tested(tmp_path, [{**held, "result": "pass"}], [unknown, checks], objects) == 5
+    assert "may change it first and is not compiled" in capsys.readouterr().out
+
+    # A result that names no object is about each the rule is for.
+    everything = {"policy": "p", "rule": "r0", "result": "pass"}
+    assert _tested(tmp_path, [everything], [policy], objects) == 0
+    assert "2 expected results met" in capsys.readouterr().out
+    assert _tested(tmp_path, [{**everything, "result": "fail"}], [policy], objects) == 1
+    assert _tested(tmp_path, [{"policy": "p2", "rule": "v", "result": "fail"}], [checks], objects) == 0
+    assert "2 expected results met" in capsys.readouterr().out
+
+    # The patched object is compared whatever word is expected.
+    meta = {"name": "e", "namespace": "default"}
+    about = {"any": [{"resources": {"kinds": ["Pod"], "names": ["a"]}}]}
+    exception = {"apiVersion": "kyverno.io/v2", "kind": "PolicyException", "metadata": meta,
+                 "spec": {"exceptions": [{"policyName": "p", "ruleNames": ["r0"]}], "match": about}}  # fmt: skip
+    entry = {**mine, "result": "skip", "patchedResources": "patched.yaml"}
+    assert _tested(tmp_path, [entry], [policy], objects, exception=exception, patched=pod("a")) == 0
+    changed = pod("a", labels={"q": "v"})
+    assert _tested(tmp_path, [entry], [policy], objects, exception=exception, patched=changed) == 1
+    broken = {**exception, "spec": {**exception["spec"], "exceptions": {}}}
+    assert _tested(tmp_path, [entry], [policy], objects, exception=broken, patched=changed) == 5
+
+    # What a policy that is not scored finds is a warning.
+    checks["metadata"]["annotations"] = {"policies.kyverno.io/scored": "false"}
+    assert _tested(tmp_path, [{**held, "result": "warn"}], [checks], objects) == 0
+
+
+def test_one_policy_is_asked_about_what_the_one_before_it_left(tmp_path: Path) -> None:
+    second = _policy({"patchStrategicMerge": {"metadata": {"labels": {"(q)": "v", "seen": "yes"}}}})
+    second["metadata"]["name"] = "p2"
+    first = _policy({"patchStrategicMerge": {"metadata": {"labels": {"q": "v"}}}})
+    entry = {"policy": "p2", "rule": "r0", "kind": "Pod", "resources": ["o"], "result": "pass"}
+    assert _tested(tmp_path, [entry], [first, second], [_pod()]) == 0
+    assert _tested(tmp_path, [entry], [second, first], [_pod()]) == 1

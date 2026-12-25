@@ -201,10 +201,17 @@ def test_an_empty_any_of_an_exception_holds_and_one_of_a_rule_does_not() -> None
 @pytest.mark.parametrize(
     ("spec", "why"),
     [
-        ({"match": {"resources": {"kinds": ["Pod"]}}}, "whose match is not one of any and all"),
+        ({"match": {"resources": {"kinds": ["Pod"]}}}, "spec.match.resources is a field Kyverno does not know"),
         ({"match": {"any": [{"subjects": [{"kind": "User", "name": "u"}]}]}}, "says nothing of background: false"),
-        ({"conditions": [{"key": "a", "operator": "Equals", "value": "a"}]}, "whose conditions are not any and all"),
-        ({"conditions": {"all": [{"key": "a", "operator": "In", "value": ["a"]}]}}, "with the operator 'In'"),
+        ({"conditions": [{"key": "a", "operator": "Equals", "value": "a"}]}, "spec.conditions is a list, where a map"),
+        ({"conditions": {"all": [{"key": "a", "operator": "In", "value": ["a"]}]}}, "operator is 'In', which is none"),
+        ({"match": {"any": [{"resources": {"kinds": ["Pod"], "names": "a*"}}]}}, "names is a text, where a list"),
+        ({"match": {"any": [{"resources": {"kinds": ["Pod"], "name": "a", "names": ["a"]}}]}}, "both name and names"),
+        ({"match": {"any": [{"resources": {"kinds": ["Pod"]}, "clusterRoles": ["admin"]}]}, "background": False},
+         "a match on roles or clusterRoles"),
+        ({"exceptions": [{"policyName": "p", "ruleNames": "r"}]}, "ruleNames is a text, where a list is wanted"),
+        ({"exceptions": {"policyName": "p", "ruleNames": ["r"]}}, "spec.exceptions is a map, where a list is wanted"),
+        ({"reason": "x"}, "spec.reason is a field Kyverno does not know"),
         ({"conditions": {"all": [{"key": "{{ time_now_utc() }}", "operator": "Equals", "value": "a"}]}},
          "whose conditions have"),
     ],
@@ -364,3 +371,90 @@ def test_a_pod_security_rule_asks_its_exceptions_about_the_object_as_it_was_and_
         assert vap.decide(c.objects[0], c.objects[1:], same).outcome == "allowed"
         back = vap.Request(make("o", excepted), old=make("o", plain), operation="UPDATE")
         assert vap.decide(c.objects[0], c.objects[1:], back).outcome == "allowed"
+
+
+# -- found by a review that asked Kyverno's command line about shapes the made-up rounds never made --------------------
+
+
+def test_what_kyverno_reads_of_a_rules_match_and_not_of_an_exceptions() -> None:
+    """``checkResourceDescription`` has no operations, and it passes a Namespace whatever its selector says. A rule
+    with such a selector is for no Namespace at all."""
+    update = {"any": [{"resources": {"kinds": ["Pod"], "operations": ["UPDATE"]}}]}
+    assert _says(NO_HOST, _exception(update), _pod(hostPID=True)) == "skip"
+    assert _left(_policy(LABEL), _exception(update), _pod()).outcome == "unchanged"
+    space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "n"}}
+    about = {"any": [{"resources": {"kinds": ["Namespace"]}}]}
+    chosen = {"any": [{"resources": {"kinds": ["Namespace"], "namespaceSelector": {"matchLabels": {"team": "x"}}}}]}
+    owner: Obj = {"name": "r", "match": about, "validate": {"message": "no", "pattern": {
+        "metadata": {"labels": {"o": "*"}}}}}  # fmt: skip
+    assert _says(owner, _exception(PODS), space) == "fail" and _says(owner, _exception(chosen), space) == "skip"
+    assert _left(_policy({**LABEL, "match": about}), _exception(chosen), space).outcome == "unchanged"
+    assert _says({**owner, "match": chosen}, _exception(PODS), space) == "not matched"
+
+
+def test_an_exception_that_reads_the_images_has_them_whatever_the_rule_is_made_of() -> None:
+    asks = {"all": [{"key": "{{ images.containers.c.registry }}", "operator": "Equals", "value": "ghcr.io"}]}
+    pods = {"name": "r", "match": PODS}
+    pattern = {"message": "no", "pattern": {"spec": {"=(hostPID)": False}}}
+    cel = {"cel": {"expressions": [{"expression": "!has(object.spec.hostPID)", "message": "no"}]}}
+    some = {"message": "no", "anyPattern": [{"spec": {"=(hostPID)": False}}]}
+    for validate in (pattern, some, cel):
+        for image, said in (("ghcr.io/a", "skip"), ("nginx", "fail")):
+            o = _pod(hostPID=True, containers=[{"name": "c", "image": image}])
+            assert _says({**pods, "validate": validate}, _exception(conditions=asks), o) == said, (validate, image)
+        c = kc.compile_policy(_policy({**pods, "validate": validate}), exceptions=[_exception(conditions=asks)])[0]
+        names = [v["name"] for v in c.objects[0]["spec"]["variables"]]
+        assert names[0] == "images" and names.count("images") == 1
+        assert any("docker.io" in n for n in c.notes)
+
+
+def test_an_exception_that_reads_the_images_an_earlier_rule_wrote_leaves_the_rule_out() -> None:
+    """Kyverno has the images as they were sent. Read as they are by then, the exception would be for every pod."""
+    image = {"spec": {"containers": [{"(name)": "{{ element.name }}", "image": "my.reg/{{ element.image }}"}]}}
+    each = {"list": "request.object.spec.containers", "patchStrategicMerge": image}
+    rewrite = {"name": "registry", "match": PODS, "mutate": {"foreach": [each]}}
+    asks = {"all": [{"key": "{{ images.containers.c.registry }}", "operator": "Equals", "value": "my.reg"}]}
+    guard = {**LABEL, "mutate": {"patchStrategicMerge": {"spec": {"hostNetwork": False}}}}
+    first, second = km.compile_policy(_policy(rewrite, guard), exceptions=[_exception(conditions=asks)]).rules[:2]
+    assert first.expressions and "images after a rule that changes them" in second.refused
+    alone = km.compile_policy(_policy(guard), exceptions=[_exception(conditions=asks)])
+    assert alone.rules[0].expressions
+
+
+def test_a_file_of_another_shape_is_no_exception_and_the_command_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, held in (("p", _policy(NO_HOST, LABEL)), ("o", _pod(hostPID=True))):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(held))
+    p, o, e = (str(tmp_path / f"{n}.yaml") for n in "poe")
+    broken = [
+        ({"match": {"any": [{"resources": {"kinds": ["Pod"], "names": "a*"}}]}}, "names is a text, where a list"),
+        ({"exceptions": [{"policyName": "p", "ruleNames": "r"}]}, "ruleNames is a text, where a list is wanted"),
+        ({"exceptions": {"policyName": "p", "ruleNames": ["r"]}}, "spec.exceptions is a map, where a list"),
+        ({"match": 3}, "spec.match is a whole number, where a map is wanted"),
+    ]
+    for spec, why in broken:
+        exception = _exception()
+        exception["spec"].update(spec)
+        Path(e).write_text(yaml.safe_dump(exception))
+        for command in (["compile", "-f", p], ["admit", "-p", p, "-f", o], ["mutate", "-p", p, "-f", o]):
+            assert cli.main(["policy", *command, "--exception", e]) == 2
+            assert why in capsys.readouterr().err
+
+
+def test_an_object_whose_rule_an_exception_kept_from_being_compiled_is_not_called_allowed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    admins = {"any": [{"resources": {"kinds": ["Pod"], "names": ["zzz"]}, "clusterRoles": ["admin"]}]}
+    named = {**NO_HOST, "name": "other", "validate": {"message": "no", "pattern": {"metadata": {"name": "?*"}}}}
+    held = {"p": _policy(NO_HOST, named), "o": _pod(hostPID=True), "e": _exception(admins, background=False)}
+    for name, one in held.items():
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(one))
+    p, o, e = (str(tmp_path / f"{n}.yaml") for n in "poe")
+    assert cli.main(["policy", "admit", "-p", p, "-f", o, "--exception", e]) == 5
+    said = capsys.readouterr().out
+    assert "undetermined: Pod/o" in said and "the exception sec/e: a match on roles or clusterRoles" in said
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(_policy(NO_HOST)))
+    assert cli.main(["policy", "admit", "-p", p, "-f", o, "--exception", e]) == 5  # also where it is the only rule
+    assert "undetermined: Pod/o" in capsys.readouterr().out
+    assert cli.main(["policy", "admit", "-p", p, "-f", o]) == 1

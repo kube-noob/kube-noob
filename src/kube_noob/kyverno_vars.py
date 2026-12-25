@@ -30,7 +30,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import json
 import math
 import operator
 import re
@@ -39,7 +38,7 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any
 
-from kube_noob import cel, re2
+from kube_noob import cel, re2, sanitize
 from kube_noob.kyverno_jmespath import JmesSyntaxError, Node, parse
 
 __all__ = [
@@ -1221,11 +1220,11 @@ def _parse_json(args: list[Any]) -> Any:
         return dict(found)
 
     try:
-        made = json.loads(text, parse_constant=constant, parse_float=number, parse_int=number, object_pairs_hook=pairs)
+        made = sanitize.loads_bounded(text, parse_constant=constant, parse_number=number, object_pairs_hook=pairs)
+    except sanitize.JsonTooDeep as exc:
+        raise NotFollowed("parse_json() of a text nested very deeply") from exc
     except ValueError as exc:
         raise KyvernoError("parse_json(): the text is no JSON") from exc
-    except RecursionError as exc:
-        raise NotFollowed("parse_json() of a text nested very deeply") from exc
     return read(made)
 
 

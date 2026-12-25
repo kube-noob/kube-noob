@@ -14,10 +14,11 @@ merge keys (none for a list of plain values). A kind or a field that is not here
 
 from __future__ import annotations
 
-import json
 from importlib import resources
 
-_TABLE = json.loads(
+from kube_noob import sanitize
+
+_TABLE = sanitize.loads_bounded(
     resources.files("kube_noob").joinpath("data", "kyverno_merge_keys.json").read_text(encoding="utf-8")
 )
 
