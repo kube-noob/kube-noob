@@ -8275,7 +8275,7 @@ def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
 
 def _drop_ins(folder: str) -> list[tuple[str, Any]]:
     """Every file under a copy of the kubelet's drop-in directory, in the order the kubelet walks it: by name, a folder
-    in the place of its name. A link is not followed, and what is no YAML counts only where the kubelet reads it."""
+    in the place of its name. What is no YAML counts only where the kubelet reads it."""
     from kube_noob.errors import InputTooLarge, ManifestError
     from kube_noob.yamlio import load_documents
 
@@ -8293,9 +8293,12 @@ def _drop_ins(folder: str) -> list[tuple[str, Any]]:
             raise ConfigError(f"{folder} holds more than 1000 files")
         name = at.relative_to(root).as_posix() if at != root else at.name
         docs = None
-        if at.is_file() and not at.is_symlink():
+        # A link inside the directory is read, as in one that is made of a ConfigMap; one that leads out is not.
+        if at.is_file() and at.resolve().is_relative_to(root.resolve()):
             try:
-                docs = load_documents(_read(str(at)))
+                held = _read(str(at))
+                if at.name.endswith(".conf") or "KubeletConfiguration" in held:
+                    docs = load_documents(held)
             except (ManifestError, UnicodeDecodeError) as exc:
                 if at.name.endswith(".conf") or isinstance(exc, InputTooLarge):
                     raise
@@ -8313,14 +8316,22 @@ def _posture_kubelet(a: argparse.Namespace, fmt: str) -> int:
             "give the kubelet's command line with --cmdline, its file with --kubelet-config, its drop-in directory "
             "with --drop-ins, or several of them"
         )
-    given = kubelet.Sources(
-        cmdline=_read(a.cmdline) if a.cmdline else None,
-        config=(a.kubelet_config, load_documents(_read(a.kubelet_config))) if a.kubelet_config else None,
-        dropins=_drop_ins(a.drop_ins) if a.drop_ins else None,
-        running=(a.configz, load_documents(_read(a.configz))) if a.configz else None,
-        wanted=[(f, load_documents(_read(f))) for f in a.declared],
-    )
-    report = kubelet.report(given, a.accept)
+    from kube_noob.containment import budget
+
+    fewer = "give the files of one kubelet"
+    advice = dict.fromkeys(("object", "YAML node", "byte", "time"), fewer)
+    with budget.applied(2_000, 60, owner="posture kubelet", advice=advice, max_bytes=16_000_000):
+        line = None
+        if a.cmdline:  # its bytes may be no text
+            line = _read("-") if a.cmdline == "-" else Path(a.cmdline).read_bytes().decode("utf-8", "surrogateescape")
+        given = kubelet.Sources(
+            cmdline=line,
+            config=(a.kubelet_config, load_documents(_read(a.kubelet_config))) if a.kubelet_config else None,
+            dropins=_drop_ins(a.drop_ins) if a.drop_ins else None,
+            running=(a.configz, load_documents(_read(a.configz))) if a.configz else None,
+            wanted=[(f, load_documents(_read(f))) for f in a.declared],
+        )
+        report = kubelet.report(given, a.accept)
     if a.format == "text":
         _tprint(kubelet.text(report))
     else:

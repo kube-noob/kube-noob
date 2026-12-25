@@ -25,6 +25,7 @@ import csv
 import gzip
 import hashlib
 import io
+import posixpath
 import re
 import shlex
 from collections.abc import Callable, Iterable, Sequence
@@ -47,11 +48,14 @@ _DEFAULTED = (_DEFAULT, _OPEN_DEFAULT)
 _OPENSHIFT = "/etc/kubernetes/kubelet.conf"
 _LARGEST = 1 << 20
 #: Settings that are a path, which a file may write from its own directory
-_PLACES = {"staticPodPath", "clientCAFile", "tlsCertFile", "tlsPrivateKeyFile", "resolvConf", "podLogsDir"}
+_PLACES = {
+    "staticPodPath", "clientCAFile", "tlsCertFile", "tlsPrivateKeyFile", "resolvConf", "podLogsDir", "volumePluginDir",
+}  # fmt: skip
 
 _LIMITS = [
-    "The three sources are read as Kubernetes 1.30 and later do. Before that a drop-in directory was not read, or only "
-    "with an environment variable.",
+    "The three sources are read as Kubernetes 1.32 and later do. In 1.30 and 1.31 an empty value in a drop-in file is "
+    "not the default, and before that a drop-in directory was not read, or only with an environment variable.",
+    "If the directory that --config-dir names is itself a link, the kubelet reads nothing in it. A copy hides that.",
     "It knows the settings and flags of Kubernetes 1.35. A distribution can add its own.",
     "It says what the copies say: whether they are the files the kubelet is started with is up to you.",
     "Whether a value is one the kubelet accepts is not checked, except for the settings that are judged.",
@@ -84,6 +88,7 @@ _EMPTY: dict[Path, Any] = {
     ("runtimeRequestTimeout",): "2m0s", ("hairpinMode",): "promiscuous-bridge", ("maxPods",): 110,
     ("maxOpenFiles",): 1000000, ("contentType",): "application/vnd.kubernetes.protobuf", ("kubeAPIBurst",): 100,
     ("evictionPressureTransitionPeriod",): "5m0s", ("containerLogMaxSize",): "10Mi",
+    ("logging", "format"): "text", ("logging", "flushFrequency"): "5s",
     ("configMapAndSecretChangeDetectionStrategy",): "Watch", ("podLogsDir",): "/var/log/pods",
     ("containerRuntimeEndpoint",): "unix:///run/containerd/containerd.sock",
     ("volumePluginDir",): "/usr/libexec/kubernetes/kubelet-plugins/volume/exec/",
@@ -109,7 +114,7 @@ _WEAKER: dict[Path, Callable[[Any, Any], bool]] = {
     ("protectKernelDefaults",): lambda a, b: bool(a) and not b,
     ("makeIPTablesUtilChains",): lambda a, b: bool(a) and not b,
     ("rotateCertificates",): lambda a, b: bool(a) and not b,
-    ("podPidsLimit",): lambda a, b: isinstance(a, int) and isinstance(b, int) and a > 0 and (b < 0 or b > a),
+    ("podPidsLimit",): lambda a, b: isinstance(a, int) and isinstance(b, int) and a > 0 and (b <= 0 or b > a),
     ("tlsMinVersion",): lambda a, b: _tls(b) < _tls(a),
     ("allowedUnsafeSysctls",): lambda a, b: bool(set(map(str, b or [])) - set(map(str, a or []))),
     ("staticPodURL",): lambda a, b: bool(b) and a != b,
@@ -126,6 +131,7 @@ _NESTED: dict[Path, tuple[str, ...]] = {
     ("authorization", "webhook"): ("cacheAuthorizedTTL", "cacheUnauthorizedTTL"),
     ("memorySwap",): ("swapBehavior",),
     ("crashLoopBackOff",): ("maxContainerRestartPeriod",),
+    ("logging",): ("format", "flushFrequency", "verbosity", "vmodule", "options"),
 }
 _FIELDS = tuple(
     str.split("""
@@ -177,8 +183,10 @@ _FLAGS: dict[str, tuple[Path, str]] = {
         "max-pods=maxPods pod-max-pids=podPidsLimit container-log-max-files=containerLogMaxFiles "
         "node-status-max-images=nodeStatusMaxImages max-open-files=maxOpenFiles kube-api-qps=kubeAPIQPS "
         "kube-api-burst=kubeAPIBurst eviction-max-pod-grace-period=evictionMaxPodGracePeriod "
+        "v=logging.verbosity "
         "pods-per-core=podsPerCore iptables-masquerade-bit=iptablesMasqueradeBit iptables-drop-bit=iptablesDropBit",
-        "text": "pod-manifest-path=staticPodPath sync-frequency=syncFrequency "
+        "text": "logging-format=logging.format log-flush-frequency=logging.flushFrequency "
+        "pod-manifest-path=staticPodPath sync-frequency=syncFrequency "
         "file-check-frequency=fileCheckFrequency http-check-frequency=httpCheckFrequency manifest-url=staticPodURL "
         "address=address container-runtime-endpoint=containerRuntimeEndpoint "
         "image-service-endpoint=imageServiceEndpoint "
@@ -207,7 +215,7 @@ _FLAGS: dict[str, tuple[Path, str]] = {
         "one": "cpu-manager-policy-options=cpuManagerPolicyOptions",
         "less": "eviction-hard=evictionHard eviction-soft=evictionSoft",
         "gates": "feature-gates=featureGates",
-        "opaque": "manifest-url-header=staticPodURLHeader reserved-memory=reservedMemory "
+        "opaque": "vmodule=logging.vmodule manifest-url-header=staticPodURLHeader reserved-memory=reservedMemory "
         "register-with-taints=registerWithTaints",
     }.items()
     for name, _, path in (pair.partition("=") for pair in held.split())
@@ -219,11 +227,11 @@ _OTHERS = {
         config config-dir kubeconfig bootstrap-kubeconfig hostname-override node-ip cert-dir cloud-provider
         cloud-config root-dir node-labels lock-file minimum-container-ttl-duration
         maximum-dead-containers-per-container maximum-dead-containers experimental-mounter-path runtime-cgroups
-        pod-infra-container-image image-credential-provider-config image-credential-provider-bin-dir v vmodule
+        pod-infra-container-image image-credential-provider-config image-credential-provider-bin-dir
         housekeeping-interval application-metrics-count-limit boot-id-file container-hints containerd
         event-storage-age-limit event-storage-event-limit global-housekeeping-interval machine-id-file
         storage-driver-user storage-driver-password storage-driver-host storage-driver-db storage-driver-table
-        storage-driver-buffer-duration containerd-namespace log-flush-frequency logging-format
+        storage-driver-buffer-duration containerd-namespace
         container-runtime
         """),
         True,
@@ -291,8 +299,8 @@ def _duration(v: object) -> float | None:
 
 def _plain(path: Path, v: Any) -> Any:
     """A value in one form: an empty one is the same as none, and a time is the same however it is written."""
-    if path == ("podPidsLimit",) and (v is None or (isinstance(v, int) and v < 0)):
-        return -1
+    if path == ("podPidsLimit",) and (v is None or (isinstance(v, int) and v <= 0)):
+        return -1  # the kubelet sets a limit only above 0
     if isinstance(v, str) and (t := _duration(v)) is not None:
         v = t
     return None if v in (False, 0, "", [], {}) else v
@@ -305,14 +313,14 @@ def _same(path: Path, a: Any, b: Any, part: bool = False) -> bool:
         held = {k: v for k, v in a.items() if path[0] != "logging" or _plain(path, v) is not None}
         return all(_same((*path, str(k)), v, b.get(k), True) for k, v in held.items())
     a, b = _plain(path, a), _plain(path, b)
-    if isinstance(a, str) and isinstance(b, str) and b.startswith("/") and a[:1] != "/" and path[-1] in _PLACES:
-        return b.endswith("/" + a.removeprefix("./"))  # written from the directory of the file
     return isinstance(a, bool) == isinstance(b, bool) and bool(a == b)
 
 
 def _shown(path: Path, v: Any) -> str:
     if path == ("staticPodURLHeader",):
         return "(not shown)"
+    if path == ("staticPodURL",) and isinstance(v, str):
+        v = re.sub(r"//[^/]*@", "//(not shown)@", v)
     text = "none" if v in (None, "", [], {}) else str(v).lower() if isinstance(v, bool) else str(v)
     return text if len(text) <= 120 else text[:117] + "..."
 
@@ -331,25 +339,43 @@ def _name(path: Path) -> str:
 
 def words(text: str) -> list[str]:
     """The arguments of the kubelet as they were saved: ``/proc/PID/cmdline`` as it is, or with its zero bytes turned
-    into line ends, or one line as ``ps`` prints it."""
+    into line ends, or one line as ``ps`` prints it, which puts one space between them and quotes nothing."""
+    unclear = "the command line can be read in more than one way: save /proc/PID/cmdline as it is"
     if "\0" in text:
         held = text.split("\0")
+        held = held[:-1] if not held[-1] else held
+    elif "\r" in text:
+        raise NotRead(unclear)
     elif len(lines := [x for x in text.split("\n") if x.strip()]) > 1:
+        if any(x.endswith("\\") or re.search(r"\s-", x) for x in lines):
+            raise NotRead(unclear)
         held = lines
     else:
-        try:
-            held = shlex.split(text)
-        except ValueError as exc:
-            raise NotRead("the command line has a quote that is not closed") from exc
-    held = held[:-1] if held and not held[-1] else held
+        if re.search(r"[\\'\"]", text):
+            raise NotRead(unclear)
+        held = text.split()
     if not held:
         raise NotRead("the command line is empty")
     if held[0].startswith("-"):
         return held
-    first = held[0].rpartition("/")[2]
-    if "kubelet" not in first:
+    first = held.pop(0).rpartition("/")[2]
+    if first == "hyperkube" and held and held[0] == "kubelet":
+        return held[1:]
+    if not re.fullmatch(r"kubelet(?:[-_.]v?[0-9][\w.+-]{0,40})?", first, re.ASCII):
         raise NotRead(f"the command line starts {first}, which is not the kubelet's own program")
-    return held[1:]
+    return held
+
+
+_INTEGER = re.compile(r"([+-]?)(?:(0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[1-9][0-9]*|0)|0([0-7]+))\Z", re.ASCII)
+
+
+def _integer(text: str, name: str) -> int:
+    """As Go's ParseInt with base 0 reads it: a 0 in front is octal."""
+    found = _INTEGER.match(text) if len(text) < 80 else None
+    value = 0 if found is None else int(found[2], 0) if found[2] else int(found[3], 8)
+    if found is None or value >= 2 ** (63 if name in ("pod-max-pids", "max-open-files") else 31):
+        raise NotRead(f"--{name} has a value that is no number it takes")
+    return -value if found[1] == "-" else value
 
 
 def _bool(text: str) -> bool:
@@ -372,10 +398,9 @@ def parse_flags(args: Sequence[str]) -> tuple[dict[str, list[str]], list[str]]:
         if not word.startswith("-") or word in ("-", "--"):
             raise NotRead(f"{word!r} on the command line belongs to no flag, and a kubelet does not start with that")
         if not word.startswith("--"):
-            if word[1] != "v":
-                raise NotRead(f"the short flag {word!r} is not known here")
-            if word == "-v" and rest:
-                rest.pop(0)
+            if word[1] != "v" or (word == "-v" and not rest):
+                raise NotRead(f"the short flag {word!r} is not known here, or has no value")
+            out.setdefault("v", []).append(rest.pop(0) if word == "-v" else word[2:].removeprefix("="))
             continue
         name, given, value = word[2:].partition("=")
         name = name.replace("_", "-")
@@ -402,7 +427,7 @@ def _flag_value(name: str, given: list[str], file: Any) -> Any:
         if kind == "bool":
             return _bool(given[-1])
         if kind == "int":
-            return int(given[-1], 0)
+            return _integer(given[-1], name)
         if kind == "text":
             return given[-1]
         if kind == "list":
@@ -415,8 +440,8 @@ def _flag_value(name: str, given: list[str], file: Any) -> Any:
                 raise NotRead(f"--{name} has a part without a value: {pair!r}")
             held[key.strip()] = _bool(value.strip()) if kind == "gates" else value.strip()
         return {**(file if kind == "gates" and isinstance(file, dict) else {}), **held}
-    except ValueError as exc:
-        raise NotRead(f"--{name} has the value {given[-1]!r}, which is not one it takes") from exc
+    except (ValueError, csv.Error) as exc:
+        raise NotRead(f"--{name} has the value {given[-1]!r}, which is not one it takes"[:300]) from exc
 
 
 # -- the files ---------------------------------------------------------------------------------------------------------
@@ -428,6 +453,9 @@ def _one(name: str, docs: Sequence[Document]) -> Obj:
         raise NotRead(f"{name} holds {len(held)} documents, not one")
     if held[0].duplicate_keys:
         raise NotRead(f"{name} writes a key twice, and which one counts is not settled")
+    if any("<<" in path for path in held[0].lines):
+        # The kubelet's YAML reader takes the merged value where the key comes after a setting, and others the setting.
+        raise NotRead(f"{name} merges one mapping into another (<<), and what the kubelet makes of that is not settled")
     o = held[0].data
     if not isinstance(o, dict) or o.get("kind") != "KubeletConfiguration":
         raise NotRead(f"{name} is not a KubeletConfiguration")
@@ -464,36 +492,46 @@ def _spelled(path: Path) -> Path | None:
     return out
 
 
-def _base(st: _State, name: str, o: Obj) -> None:
+def _placed(path: Path, value: Any, folder: str | None) -> Any:
+    """A path that the --config file writes from its own directory, as the kubelet makes it whole."""
+    if folder and path[-1] in _PLACES and isinstance(value, str) and value and not value.startswith("/"):
+        return posixpath.normpath(f"{folder}/{value}")
+    return value
+
+
+def _base(st: _State, name: str, o: Obj, folder: str | None) -> None:
     """The file of --config. What it writes with other capitals is passed over there (the strict reading fails, and the
     lenient one after it ignores the name)."""
     for path, value in _leaves(o):
         if not _is_setting(path):
             meant = _spelled(path)
             more = f": it is written {_name(meant)}" if meant else ""
-            st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here{more}")
+            key = f"name:{name}:{_name(path)}@{_digest(value)}"
+            st.open(key, f"{name}: {_name(path)} is no setting that is known here{more}")
         elif value is None or (path in _DERIVED and _plain(path, value) is None):
             continue
         elif path in _NESTED:
             raise NotRead(f"{name}: {_name(path)} is not a mapping")
         else:
-            st.put(path, _filled(path, value), name)
+            st.put(path, _placed(path, _filled(path, value), folder), name)
 
 
 def _drop_in(st: _State, name: str, o: Obj) -> None:
     for path, value in _leaves(o):
         meant = path if _is_setting(path) else _spelled(path)
+        key = f"name:{name}:{_name(path)}@{_digest(value)}"
         if meant is None:
-            st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here")
+            st.open(key, f"{name}: {_name(path)} is no setting that is known here")
         elif meant != path:
             # The merged files are read by another decoder, for which capitals do not count (encoding/json).
             what = f"{name}: {_name(path)} is written {_name(meant)}, and a drop-in file can count with either"
-            st.open(f"name:{name}:{_name(path)}", what)
-            st.held[meant] = _Value(None, name, False)
+            st.open(key, what)
+            st.held[meant] = _Value(value, name, False)
         elif value is None:
             what = f"{name} sets {_name(path)} to null: the kubelet takes the default from 1.32 on, and keeps it before"
-            st.open(f"null:{name}:{_name(path)}", what)
-            st.held[path] = _Value(None, name, False)
+            was = st.held.get(path)
+            st.open(f"null:{name}:{_name(path)}@{_digest(was and was.value)}", what)
+            st.held[path] = _Value(was and was.value, name, False)
         elif path in _NESTED:
             raise NotRead(f"{name}: {_name(path)} is not a mapping")
         elif path in _DERIVED and _plain(path, value) is None:
@@ -593,6 +631,16 @@ class Sources:
     wanted: Sequence[tuple[str, Sequence[Document]]] = ()
 
 
+def _folder(given: Sources) -> str | None:
+    """The directory of the file that --config names, None when it is not known."""
+    try:
+        flags, _ = parse_flags(words(given.cmdline or ""))
+    except NotRead:
+        return None
+    file = flags.get("config", [""])[-1]
+    return posixpath.dirname(file) if file.startswith("/") else None
+
+
 def _add_up(given: Sources, st: _State) -> bool:
     """Fill ``st.held`` from the sources, and say whether they were all there and read."""
     whole = True
@@ -605,15 +653,15 @@ def _add_up(given: Sources, st: _State) -> bool:
     flags: dict[str, list[str]] = {}
     named: dict[str, str | None] = {"config": None, "config-dir": None}  # None: not known
     if given.cmdline is None:
-        missing("flags", "whether a flag changes any of this: give the kubelet's command line with --cmdline")
+        missing("no-cmdline", "whether a flag changes any of this: give the kubelet's command line with --cmdline")
     else:
         try:
             flags, odd = parse_flags(words(given.cmdline))
             named = {k: flags.get(k, [""])[-1] for k in named}
             for name in sorted(set(odd)):
-                missing(f"flag:{name}", f"what the flag --{name} does is not known here")
+                missing(f"flag:{name}@{_digest(flags.get(name))}", f"what the flag --{name} does is not known here")
         except NotRead as exc:
-            missing("flags", str(exc))
+            missing(f"flags@{_digest(given.cmdline)}", str(exc))
     file, folder = named["config"], named["config-dir"]
     defaults = {**_DEFAULTS, **(_OPEN if file == "" else {})}
     for path, value in defaults.items():
@@ -632,13 +680,13 @@ def _add_up(given: Sources, st: _State) -> bool:
             )  # fmt: skip
     elif given.config is None:
         forget()
-        missing("config", f"what its file says{f' ({file})' if file else ''}: give a copy with --kubelet-config")
+        missing("no-config", f"what its file says{f' ({file})' if file else ''}: give a copy with --kubelet-config")
     else:
         try:
-            _base(st, given.config[0], _one(*given.config))
+            _base(st, given.config[0], _one(*given.config), _folder(given))
         except NotRead as exc:
             forget()
-            missing("config", str(exc))
+            missing(f"config@{_digest([d.data for d in given.config[1]])}", str(exc))
     if folder == "":
         if given.dropins:
             st.find(
@@ -649,7 +697,7 @@ def _add_up(given: Sources, st: _State) -> bool:
     elif given.dropins is None:
         if folder:
             forget()
-            missing("config-dir", f"what the drop-in files in {folder} say: give a copy with --drop-ins")
+            missing(f"no-drop-ins@{folder}", f"what the drop-in files in {folder} say: give a copy with --drop-ins")
         elif given.cmdline is None and given.config is not None:
             st.notes.append("a drop-in directory would be on the command line, as --config-dir")
     else:
@@ -664,8 +712,8 @@ def _add_up(given: Sources, st: _State) -> bool:
         try:
             value = None if kind == "opaque" else _flag_value(name, values, was.value if was else None)
         except NotRead as exc:
-            missing(f"flag:{name}", str(exc))
-            st.held[path] = _Value(None, f"--{name}", False)
+            missing(f"flag:{name}@{_digest(values)}", str(exc))
+            st.held[path] = _Value(was and was.value, f"--{name}", False)
             continue
         whole_map = kind != "gates" or was is None or was.known
         st.put(path, value, f"--{name}", kind != "opaque" and whole_map)
@@ -673,7 +721,7 @@ def _add_up(given: Sources, st: _State) -> bool:
         try:
             on = _bool(flags["seccomp-default"][-1])
         except NotRead as exc:
-            missing("flag:seccomp-default", str(exc))
+            missing(f"flag:seccomp-default@{_digest(flags['seccomp-default'])}", str(exc))
         else:
             if on:
                 st.held[_SECCOMP] = _Value(True, "--seccomp-default")
@@ -699,7 +747,7 @@ def _one_drop_in(
     except NotRead as exc:
         if counts:
             forget()
-            missing(f"drop-in:{name}", str(exc))
+            missing(f"drop-in:{name}@{_digest([d.data for d in docs or ()])}", str(exc))
         return
     if not counts:
         said = [_name(p) for p, _ in _leaves(o)]
@@ -729,7 +777,7 @@ def _judge(st: _State, o: Obj, when: str, said: Callable[[Path], str]) -> None:
             continue
         st.find(f"{f.id}@{values}", f.severity, f.title, f"{f.detail} {when}: {where}.", f.fix, f.source)
     for why in unsettled:
-        st.open(f"value:{when}:{why[:40]}", f"{when}: {why}")
+        st.open(f"value:{why.partition(' ')[0]}@{_digest([when, why, o])}", f"{when}: {why}")
     st.notes += [f"{when}: {n}" for n in notes if n not in " ".join(st.notes)]
 
 
@@ -757,7 +805,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
                 raise NotRead(f"{given.running[0]} is not the answer of /configz, which starts with kubeletconfig")
             running = held
         except (nodes._Unreadable, NotRead) as exc:
-            st.open("running", str(exc))
+            st.open(f"running@{_digest([d.data for d in given.running[1]])}", str(exc))
     elif sources:
         st.open(
             "running",
@@ -775,9 +823,9 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
         _compare_running(st, running, whole)
     for name, docs in given.wanted:
         try:
-            _compare_wanted(st, *_declared(name, docs), running, sources)
+            _compare_wanted(st, *_declared(name, docs), running, sources, _folder(given))
         except NotRead as exc:
-            st.open(f"wanted:{name}", str(exc))
+            st.open(f"wanted:{name}@{_digest([d.data for d in docs])}", str(exc))
     for path, value, source, winner in st.lost:
         now = st.held[path]
         if now.known and _grade(path, value, now.value) == "high":
@@ -792,17 +840,20 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
 
 
 def _judge_sources(st: _State) -> None:
+    """What is not settled is judged by what was read of it: an open setting stays a finding until it is closed."""
     o: Obj = {}
+    why = _digest(sorted(u["key"] for u in st.unsettled))
     for path in (_AUTH, _MODE, _PORT, _SECCOMP, ("podPidsLimit",), ("address",)):
         v = st.held[path]
-        if v.known:
-            _set(o, path, v.value)
-        elif path in (_AUTH, _MODE, _PORT):
-            _set(o, path, _DEFAULTS[path])
-            st.open(f"value:{_name(path)}", f"what {_name(path)} is after the kubelet's next start")
-        else:
-            _set(o, path, True if path == _SECCOMP else _DEFAULTS[path] if path != ("podPidsLimit",) else 1)
-    _judge(st, o, "After its next start", lambda p: f"by {st.held[p].source}")
+        _set(o, path, v.value)
+        if not v.known and path in (_AUTH, _MODE, _PORT):
+            st.open(f"value:{_name(path)}@{why}", f"what {_name(path)} is after the kubelet's next start")
+
+    def said(path: Path) -> str:
+        v = st.held[path]
+        return f"by {v.source}" + ("" if v.known else ", unless what was not read changes it")
+
+    _judge(st, o, "After its next start", said)
 
 
 def _compare_running(st: _State, running: Obj, whole: bool) -> None:
@@ -823,21 +874,28 @@ def _compare_running(st: _State, running: Obj, whole: bool) -> None:
         )  # fmt: skip
 
 
-def _compare_wanted(st: _State, name: str, o: Obj, running: Obj | None, sources: bool) -> None:
+def _compare_wanted(st: _State, name: str, o: Obj, running: Obj | None, sources: bool, folder: str | None) -> None:
     for path, declared in _leaves(o):
         if not _is_setting(path):
-            st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here")
+            key = f"name:{name}:{_name(path)}@{_digest(declared)}"
+            st.open(key, f"{name}: {_name(path)} is no setting that is known here")
             continue
         if declared is None or path in _CHANGED_LATER or (path in _DERIVED and _plain(path, declared) is None):
             continue
-        value = _filled(path, declared)
+        value = _placed(path, _filled(path, declared), folder)
         held = st.held.get(path)
         by = f", by {held.source}" if held is not None else ""
         if running is not None:
             used = _get(running, path)
         elif sources and held is not None and held.known:
             used = held.value
-        elif sources and held is None and not any(u["key"] in ("config", "config-dir") for u in st.unsettled):
+        elif (
+            sources
+            and held is None
+            and not any(
+                u["key"].startswith(("no-config", "config@", "no-drop-ins", "drop-in:", "flags@")) for u in st.unsettled
+            )
+        ):
             used, by = None, ", as none of its files and flags names it"
         else:
             st.open(f"wanted:{name}:{_name(path)}", f"whether the node uses {_name(path)} as {name} declares it")

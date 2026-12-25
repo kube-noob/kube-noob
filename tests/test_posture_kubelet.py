@@ -59,7 +59,7 @@ def keys(r: Obj) -> list[str]:
 
 
 def open_(r: Obj) -> list[str]:
-    return [u["acceptAs"] for u in r["notDetermined"] if not u["accepted"]]
+    return [u["acceptAs"].partition("@")[0] for u in r["notDetermined"] if not u["accepted"]]
 
 
 def value(r: Obj, name: str) -> tuple[str, str]:
@@ -133,9 +133,9 @@ def test_an_empty_value_in_a_file_is_the_default_and_in_a_flag_is_not() -> None:
         eventRecordQPS=0, nodeStatusReportFrequency="5m0s", logging={"flushFrequency": "5s", "verbosity": 3}
     )
     assert ask(config=config, running=running)["verdict"] == "ok"
-    assert keys(ask(config=config, running=configz(eventRecordQPS=50, logging={"verbosity": 3}))) == [
-        "running:eventRecordQPS"
-    ]
+    assert keys(
+        ask(config=config, running=configz(eventRecordQPS=50, logging={"verbosity": 3, "flushFrequency": "5s"}))
+    ) == ["running:eventRecordQPS"]
     r = ask(f"{FLAGS} --config-dir=/d", {"maxPods": 50}, [("a.conf", {"maxPods": 0})])
     assert value(r, "maxPods") == ("110", "a.conf")
     assert value(ask(f"{FLAGS} --streaming-connection-idle-timeout=0", {}), "streamingConnectionIdleTimeout")[0] == "0"
@@ -153,11 +153,11 @@ def test_files_the_kubelet_never_reads() -> None:
 
 
 def test_what_was_not_given_is_open() -> None:
-    assert open_(ask(FLAGS))[0] == "config"
+    assert open_(ask(FLAGS))[0] == "no-config"
     r = ask(FLAGS)
     assert r["verdict"] == "not-determined" and value(r, "authorization.mode")[0] == "not known"
-    assert open_(ask(f"{FLAGS} --config-dir=/d", {}))[0] == "config-dir"
-    assert open_(ask(None, {}))[0] == "flags"
+    assert open_(ask(f"{FLAGS} --config-dir=/d", {}))[0] == "no-drop-ins"
+    assert open_(ask(None, {}))[0] == "no-cmdline"
     assert open_(ask(f"{FLAGS} --config-dir=/d", {}, [("a.conf", None)]))[0] == "drop-in:a.conf"
     r = ask(f"{FLAGS} --config-dir=/d --anonymous-auth=false", {})
     assert value(r, "authentication.anonymous.enabled") == ("false", "--anonymous-auth")
@@ -188,7 +188,7 @@ def test_a_command_line_that_is_not_settled(flags: str, key: str) -> None:
     [
         "/usr/bin/kubelet\0--config=/c.yaml\0--max_pods\0{}\0",
         "kubelet\n--config=/c.yaml\n--max-pods\n{}\n",
-        "kubelet --config=/c.yaml -v=2 -v 4 --max-pods '{}'",
+        "kubelet --config=/c.yaml -v=2 -v 4 --max-pods {}",
         "--config=/c.yaml --max-pods {}",
     ],
 )
@@ -229,7 +229,8 @@ def test_a_kubelet_that_was_not_started_since() -> None:
 def test_times_and_empty_values_are_the_same_in_any_form() -> None:
     config = {"streamingConnectionIdleTimeout": "90m", "allowedUnsafeSysctls": [], "staticPodPath": "manifests"}
     running = configz(streamingConnectionIdleTimeout="1h30m0s", staticPodPath="/etc/kubernetes/manifests")
-    assert ask(config=config, running=running)["verdict"] == "ok"
+    assert ask("kubelet --config=/etc/kubernetes/k.yaml", config, running=running)["verdict"] == "ok"
+    assert keys(ask("kubelet --config=/k.yaml", config, running=running)) == ["running:staticPodPath"]
     assert keys(ask(config={"podPidsLimit": 1}, running=configz(podPidsLimit=-1))) == ["running:podPidsLimit"]
     assert keys(ask(config={"port": True}, running=configz(port=1))) == ["running:port"]
 
@@ -321,3 +322,97 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     assert main([*given, "--accept", "running"]) == 0
     assert "kube-noob posture kubelet: ok" in capsys.readouterr().out
     assert main(["posture", "kubelet", "--configz", config]) == 2
+
+
+# -- what a review found -----------------------------------------------------------------------------------------------
+
+OPEN_FLAGS = "--anonymous-auth=true --authorization-mode=AlwaysAllow --read-only-port=10255"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"/usr/bin/kubelet {OPEN_FLAGS}\n--config=/c.yaml\n--kubeconfig=/k\n",
+        f"/usr/bin/kubelet \\\n{OPEN_FLAGS.replace(' ', chr(10))}\n--config=/c.yaml",
+        f"kubelet {OPEN_FLAGS}\r--config=/c.yaml",
+        "kubelet --config=/c.yaml --cert-dir=x\\ --read-only-port=10255",
+        "kubelet --config=/c.yaml --cert-dir=' --read-only-port=10255 --root-dir='",
+        "/usr/bin/kubelet-exporter --config=/c.yaml",
+        "kubelet --config=/c.yaml -v --read-only-port=10255",
+        "kubelet --config=/c.yaml --read-only-port=\uff10",
+        "kubelet\0--config=/c.yaml\0--read-only-port= 0 \0",
+        "kubelet\0--config=/c.yaml\0--tls-cipher-suites=" + "A" * 140_000 + "\0",
+        "kubelet --config=/c.yaml --max-pods=99999999999",
+    ],
+)
+def test_a_command_line_that_could_mean_something_else(line: str) -> None:
+    r = ask(line, {}, running=configz())
+    assert r["verdict"] == "not-determined" and keys(r) == [], r
+
+
+def test_numbers_as_go_reads_them() -> None:
+    for text, port in (("0x2710", "10000"), ("010", "8"), ("0b11", "3"), ("+5", "5"), ("0", "0")):
+        assert value(ask(f"{FLAGS} --read-only-port={text}", {}), "readOnlyPort")[0] == port
+    assert value(ask("hyperkube kubelet --config=/c.yaml --max-pods 3", {}), "maxPods")[0] == "3"
+    assert value(ask("/opt/kubelet-v1.33.1 --config=/c.yaml --max-pods 3", {}), "maxPods")[0] == "3"
+
+
+def test_a_mapping_that_is_merged_into_another_is_open() -> None:
+    from kube_noob.yamlio import load_documents
+
+    head = "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nauthentication:\n"
+    text = head + "  webhook: &on\n    enabled: true\n  anonymous:\n    enabled: false\n    <<: *on\n"
+    r = kubelet.report(kubelet.Sources(FLAGS, ("c.yaml", load_documents(text)), running=configz()))
+    assert r["verdict"] == "not-determined" and open_(r)[0] == "config"
+
+
+def test_what_was_accepted_as_open_was_that() -> None:
+    def left(first: Any, then: Any) -> Obj:
+        flags = f"{FLAGS} --config-dir=/d"
+        done = [u["acceptAs"] for u in ask(flags, *first, running=configz())["notDetermined"]]
+        assert ask(flags, *first, running=configz(), accept=done)["verdict"] == "ok"
+        return ask(flags, *then, running=configz(), accept=done)
+
+    shut, held = {"ReadOnlyPort": 0}, {"ReadOnlyPort": 10255}
+    r = left(({}, [("a.conf", shut)]), ({}, [("a.conf", held)]))
+    assert r["verdict"] == "at-risk" and "unless what was not read changes it" in str(r["findings"])
+    assert "name:a.conf:ReadOnlyPort" in open_(r)
+    r = left(({}, [("a.conf", None)]), (OPEN_DEFAULTS, [("a.conf", None)]))
+    assert keys(r) == ["kubelet-open", "kubelet-read-only-port"]
+    done = [u["acceptAs"] for u in ask(None, {}, running=configz())["notDetermined"]]
+    assert ask(None, {}, running=configz(), accept=done)["verdict"] == "ok"
+    assert ask("kubelet 'x", {}, running=configz(), accept=done)["verdict"] == "not-determined"
+
+
+def test_no_limit_of_processes_is_the_weaker_one() -> None:
+    r = ask(f"{FLAGS} --pod-max-pids=0", {"podPidsLimit": 4096}, running=configz())
+    assert keys(r) == ["overruled:podPidsLimit"] and "podPidsLimit is not set" in str(r["notes"])
+
+
+def test_the_flags_of_the_log() -> None:
+    log = {"verbosity": 2, "format": "json", "flushFrequency": "9s"}
+    flags = f"{FLAGS} --v=2 --logging-format=json --log-flush-frequency=9s"
+    r = ask(flags, {"logging": {"verbosity": 4}}, running=configz(logging=log))
+    assert r["verdict"] == "ok" and value(r, "logging.verbosity") == ("2", "--v")
+
+
+def test_a_password_in_an_address_is_not_shown() -> None:
+    r = ask(FLAGS, {"staticPodURL": "https://user:S3cr3t@h/x"}, running=configz(staticPodURL="https://user:S3cr3t@h/y"))
+    assert "S3cr3t" not in kubelet.text(r) + json.dumps(r) and "https://(not shown)@h/x" in kubelet.text(r)
+
+
+def test_the_directory_as_the_command_reads_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    held = tmp_path / "d"
+    (held / "..data").mkdir(parents=True)
+    text = json.dumps({**HEAD, "maxPods": 7})
+    (held / "..data" / "x.conf").write_text(text)
+    (held / "10.conf").symlink_to(held / "..data" / "x.conf")
+    (tmp_path / "out.conf").write_text(text)
+    line = tmp_path / "cmdline"
+    line.write_bytes(b"/usr/bin/kubelet\0--config-dir=/d\0--node-labels=\xff\0--anonymous-auth=0\0")
+    given = ["--format", "json", "posture", "kubelet", "--cmdline", str(line), "--drop-ins", str(held)]
+    main(given)
+    assert value(json.loads(capsys.readouterr().out), "maxPods") == ("7", "10.conf")
+    (held / "20.conf").symlink_to(tmp_path / "out.conf")
+    main(given)
+    assert "drop-in:20.conf" in open_(json.loads(capsys.readouterr().out))

@@ -2184,7 +2184,7 @@ Copy them from the node and ask:
 
 ```bash
 kubectl debug node/worker-1 -it --image=busybox -- chroot /host sh   # or ssh
-cat /proc/$(pidof kubelet)/cmdline > /tmp/cmdline                     # and the files that --config and --config-dir name
+cat /proc/$(pidof kubelet)/cmdline > /tmp/cmdline                     # as it is; and the files that --config and --config-dir name
 kubectl get --raw /api/v1/nodes/worker-1/proxy/configz > configz.json
 
 kube-noob posture kubelet --cmdline cmdline --kubelet-config config.yaml --drop-ins kubelet.conf.d/ --configz configz.json
