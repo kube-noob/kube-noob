@@ -3586,20 +3586,27 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=[],
         metavar="NS",
         help="a namespace the policies are not asked about; repeat. Kyverno's default installation skips kyverno, "
-        "kube-system, kube-public and kube-node-lease, which no policy says: --exclude-namespace kyverno-defaults "
-        "names those four",
+        "kube-system, kube-public and kube-node-lease, and in every namespace Events, Nodes, ReplicaSets, bindings, "
+        "API services and the access and token reviews, which no policy says: --exclude-namespace kyverno-defaults "
+        "leaves out those namespaces and those kinds",
     )
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
         description="Kyverno's command line from 1.20 on no longer runs the tests of a legacy ClusterPolicy. This "
         "runs them: each policy is compiled, each object of the test is decided from the files, and each expected "
-        "result is ok, differs, or is not determined (a rule that is not compiled, a lookup only a cluster answers). "
+        "result is ok, differs, or is not determined (a rule that is not compiled, a lookup only a cluster answers, "
+        "a test file with no expected result in it, a file named outside --root). "
         "Exit codes: 0 every expected result is met, 1 one differs, 5 none differs and one is not determined, 2 a "
         "usage error. Example: kube-noob policy test -f policies/",
     )
     pte.add_argument(
         "-f", "--file", action="append", required=True, help="a kyverno-test.yaml or a directory to search; repeat"
+    )
+    pte.add_argument(
+        "--root",
+        help="the directory a test may name files in (default: the directory given with -f, or for one test file "
+        "the directory above the one it is in). A test that names a file outside it is not determined",
     )
     pad = psub.add_parser(
         "admit",
@@ -3852,6 +3859,52 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--no-kubelet-overrides",
         action="store_true",
         help="you checked that no kubelet flag and no drop-in file changes what a KubeletConfiguration file says",
+    )
+    pku = posub.add_parser(
+        "kubelet",
+        help="What a node's kubelet really runs with: its file, drop-in files and flags added up, and held to what "
+        "runs and what was declared",
+        description="A kubelet's settings come from the file its --config names, the .conf files under its "
+        "--config-dir and its flags, and the last one wins. This adds copies of them up as the kubelet does. It says "
+        "where each setting comes from, which ones do not count, which files are never read, and whether that leaves "
+        "the node open. With --configz it says whether the running kubelet uses it, and with --declared whether it is "
+        "what OpenShift's MachineConfig or kubeadm's ConfigMap asks for. Offline: it reads files only and runs nothing "
+        "on a node. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 5 not determined. Example: "
+        "kube-noob posture kubelet --cmdline cmdline --kubelet-config config.yaml --drop-ins kubelet.conf.d/ "
+        "--configz configz.json",
+    )
+    pku.add_argument(
+        "--cmdline",
+        default=None,
+        metavar="FILE",
+        help="the kubelet's command line, on the node: cat /proc/$(pidof kubelet)/cmdline",
+    )
+    pku.add_argument(
+        "--kubelet-config", default=None, metavar="FILE", help="a copy of the file the kubelet's --config names"
+    )
+    pku.add_argument(
+        "--drop-ins", default=None, metavar="DIR", help="a copy of the directory the kubelet's --config-dir names"
+    )
+    pku.add_argument(
+        "--configz",
+        default=None,
+        metavar="FILE",
+        help="what the running kubelet uses: the saved answer of /api/v1/nodes/NODE/proxy/configz",
+    )
+    pku.add_argument(
+        "--declared",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="what was declared for the node: the MachineConfig its annotation currentConfig names, kubeadm's "
+        "ConfigMap kubelet-config, or a KubeletConfiguration; repeat",
+    )
+    pku.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
     )
     pnd.add_argument(
         "--accept",
@@ -6695,7 +6748,10 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
         ]
         action = None if a.action == "as-written" else a.action
-        rep = kc.report(_objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped)
+        defaults = "kyverno-defaults" in a.exclude_namespaces
+        rep = kc.report(
+            _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults
+        )
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]
@@ -6713,37 +6769,52 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         say = print if a.output else (lambda line: print(line, file=sys.stderr))
         say(f"{summary['compiled']} of {summary['rules']} validate rules compiled to {summary['objects']} objects")
         for reason, count in summary["reasons"].items():
-            say(f"  not compiled ({count}): {reason}")
+            say("  " + sanitize.one_line(f"not compiled ({count}): {reason}"))
         for row in rep["rules"]:
             for note in row.get("notes", []):
-                say(f"  {row['policy']} / {row['rule']}: {note}")
+                say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']}: {note}"))
         if a.output:
             say(f"wrote {a.output}; nothing is applied")
     return 1 if summary["notCompiled"] else 0
+
+
+class _OutsideRoot(Exception):
+    """A test names a file outside the directory it may read in."""
 
 
 def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
     from kube_noob.yamlio import load_documents
 
-    tests: list[Path] = []
+    tests: list[tuple[Path, Path]] = []
     for f in a.file:
         p = Path(f)
-        tests += sorted(p.rglob("kyverno-test.yaml")) if p.is_dir() else [p]
+        # A test names its policies and resources by path, and the library keeps them one directory up. What a
+        # test may reach is the directory the caller named, so a test cannot have another file of the disk read.
+        root = Path(a.root) if a.root else p if p.is_dir() else p.resolve().parent.parent
+        tests += [(t, root) for t in (sorted(p.rglob("kyverno-test.yaml")) if p.is_dir() else [p])]
     if not tests:
         raise ConfigError("no kyverno-test.yaml among the paths")
     files: list[dict[str, Any]] = []
-    for test in tests:
+    for test, root in tests:
         try:
             spec = next(
                 (d.data for d in load_documents(test.read_text(encoding="utf-8")) if isinstance(d.data, dict)), {}
             )
 
-            def beside(names: Any, here: Path = test.parent) -> list[Any]:
-                return _objects_of(_yaml_files([str(here / str(n)) for n in names or []]))
+            def beside(names: Any, here: Path = test.parent, root: Path = root) -> list[Any]:
+                named = [here / str(n) for n in (names if isinstance(names, list) else [])]
+                for path in named:
+                    if not path.resolve().is_relative_to(root.resolve()):
+                        raise _OutsideRoot(f"it names a file outside {root} (--root says where a test may read)")
+                return _objects_of(_yaml_files([str(path) for path in named]))
 
             values = beside([spec["variables"]])[:1] if spec.get("variables") else []
             rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), *values)
+            if not rows:
+                rows = [{"outcome": "not determined", "why": "no expected result in it, so nothing was held to a rule"}]
+        except _OutsideRoot as exc:
+            rows = [{"outcome": "not determined", "why": str(exc)}]
         except (OSError, ManifestError) as exc:
             rows = [{"outcome": "not determined", "why": f"the test could not be read: {exc}"}]
         files.append({"file": str(test), "results": rows})
@@ -6754,10 +6825,12 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     else:
         for f in files:
             for r in f["results"]:
-                if r["outcome"] != "ok":
+                if r["outcome"] != "ok" and "rule" not in r:  # about the file, not about one result in it
+                    _tprint(sanitize.one_line(f"{r['outcome']}: {f['file']}: {r.get('why', '')}"))
+                elif r["outcome"] != "ok":
                     where = f"{r.get('policy')} / {r.get('rule')} on {r.get('kind')}/{r.get('resource')}"
-                    _tprint(f"{r['outcome']}: {f['file']}: {where}: expected {r.get('expected')}, "
-                            f"got {r.get('got', 'nothing')} ({r.get('why', '')})")  # fmt: skip
+                    _tprint(sanitize.one_line(f"{r['outcome']}: {f['file']}: {where}: expected {r.get('expected')}, "
+                                              f"got {r.get('got', 'nothing')} ({r.get('why', '')})"))  # fmt: skip
         _tprint(f"{counts['ok']} expected results met, {counts['differs']} differ, "
                 f"{counts['not determined']} not determined, in {len(files)} test files")  # fmt: skip
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
@@ -6790,20 +6863,21 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
     body = {"summary": {"objects": len(rows), "policies": len(policies), "bindings": len(bindings), **counts},
             "objects": rows, "notes": notes,
-            "limits": ["decided on each object as written: the API server fills in defaults before it asks a policy",
+            "limits": ["decided on each object as written: the API server fills in defaults and writes some values "
+                       "its own way (a memory of 1024Mi becomes 1Gi) before it asks a policy",
                        "each object is a request to create it: an update or a delete is not asked about"]}  # fmt: skip
     if a.format != "text":
         _emit(body, fmt)
     else:
         for r in rows:
             name = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
-            _tprint(f"{r['outcome']}: {name}" + (f" ({r['of']})" if r.get("of") else ""))
+            _tprint(sanitize.one_line(f"{r['outcome']}: {name}" + (f" ({r['of']})" if r.get("of") else "")))
             for v in r.get("refusedBy", []):
-                _tprint(f"    {v['policy']}: {v['message']}")
+                _tprint("    " + sanitize.one_line(f"{v['policy']}: {v['message']}"))
             for why in r.get("notDetermined", []):
-                _tprint(f"    not determined: {why}")
+                _tprint("    " + sanitize.one_line(f"not determined: {why}"))
         for line in [*notes, *body["limits"]]:
-            _tprint(f"note: {line}")
+            _tprint(sanitize.one_line(f"note: {line}"))
     return 1 if counts.get("denied") else 5 if counts.get("undetermined") else 0
 
 
@@ -8430,6 +8504,75 @@ def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
     return nodes.exit_code(report)
 
 
+def _drop_ins(folder: str) -> list[tuple[str, Any]]:
+    """Every file under a copy of the kubelet's drop-in directory, in the order the kubelet walks it: by name, a folder
+    in the place of its name. What is no YAML counts only where the kubelet reads it."""
+    from kube_noob.errors import InputTooLarge, ManifestError
+    from kube_noob.yamlio import load_documents
+
+    root = Path(folder)
+    if not root.is_dir():
+        raise ConfigError(f"{folder} is not a directory")
+    out: list[tuple[str, Any]] = []
+    linked: set[Path] = set()  # files that are read by the name of a link to them
+    waiting = [root]
+    while waiting:
+        at = waiting.pop()
+        if at.is_dir() and not at.is_symlink():
+            waiting += sorted(at.iterdir(), key=lambda p: os.fsencode(p.name), reverse=True)
+            continue
+        if len(out) >= 1000:
+            raise ConfigError(f"{folder} holds more than 1000 files")
+        name = at.relative_to(root).as_posix() if at != root else at.name
+        docs = None
+        # A link inside the directory is read, as in one that is made of a ConfigMap; one that leads out is not.
+        if at.is_file() and at.resolve().is_relative_to(root.resolve()):
+            if at.is_symlink() and at.name.endswith(".conf"):
+                linked.add(at.resolve())
+            try:
+                held = _read(str(at))
+                if at.name.endswith(".conf") or "KubeletConfiguration" in held:
+                    docs = load_documents(held)
+            except (ManifestError, UnicodeDecodeError) as exc:
+                if at.name.endswith(".conf") or isinstance(exc, InputTooLarge):
+                    raise
+        out.append((name, docs))
+    return [(n, d) for n, d in out if n.endswith(".conf") or not linked or (root / n).resolve() not in linked]
+
+
+def _posture_kubelet(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture kubelet` (G653)."""
+    from kube_noob import kubelet
+    from kube_noob.yamlio import load_documents
+
+    if not (a.cmdline or a.kubelet_config or a.drop_ins):
+        raise ConfigError(
+            "give the kubelet's command line with --cmdline, its file with --kubelet-config, its drop-in directory "
+            "with --drop-ins, or several of them"
+        )
+    from kube_noob.containment import budget
+
+    fewer = "give the files of one kubelet"
+    advice = dict.fromkeys(("object", "YAML node", "byte", "time"), fewer)
+    with budget.applied(2_000, 60, owner="posture kubelet", advice=advice, max_bytes=16_000_000):
+        line = None
+        if a.cmdline:  # its bytes may be no text
+            line = _read("-") if a.cmdline == "-" else Path(a.cmdline).read_bytes().decode("utf-8", "surrogateescape")
+        given = kubelet.Sources(
+            cmdline=line,
+            config=(a.kubelet_config, load_documents(_read(a.kubelet_config))) if a.kubelet_config else None,
+            dropins=_drop_ins(a.drop_ins) if a.drop_ins else None,
+            running=(a.configz, load_documents(_read(a.configz))) if a.configz else None,
+            wanted=[(f, load_documents(_read(f))) for f in a.declared],
+        )
+        report = kubelet.report(given, a.accept)
+    if a.format == "text":
+        _tprint(kubelet.text(report))
+    else:
+        _emit(report, fmt)
+    return kubelet.exit_code(report)
+
+
 def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture guards` (G619)."""
     from kube_noob import guards
@@ -8631,6 +8774,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_netpol(a, fmt)
     whole = {
         "nodes": _posture_nodes,
+        "kubelet": _posture_kubelet,
         "guards": _posture_guards,
         "lowered": _posture_lowered,
         "one-node": _posture_one_node,

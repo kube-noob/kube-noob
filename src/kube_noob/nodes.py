@@ -505,7 +505,7 @@ def judge_settings(o: Obj, live: bool) -> tuple[list[Finding], list[str], list[s
     if _at(o, "seccompDefault") is not True:
         notes.append("seccompDefault is not on: a pod that names no seccomp profile runs without one")
     limit = _at(o, "podPidsLimit")
-    if limit is None or limit == -1:
+    if limit is None or (isinstance(limit, int) and limit <= 0):
         notes.append("podPidsLimit is not set: one pod can use up the node's process numbers")
     return found, unsettled, notes
 

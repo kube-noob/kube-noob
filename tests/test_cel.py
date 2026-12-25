@@ -36,7 +36,7 @@ RECORD = json.loads((DATA / "cel_server_answers.json").read_text(encoding="utf-8
 ANSWERS: list[tuple[str, Any]] = [(e, a) for e, a in RECORD["answers"]]
 #: Expressions kube-noob does not answer: other libraries of the API server (addresses, versions, bytes, time zones),
 #: who may do what, and three ways of writing that Python has no equal for.
-CANNOT_SAY = 19
+CANNOT_SAY = 27
 
 
 def test_the_record_is_of_the_corpus_as_it_stands() -> None:
@@ -230,9 +230,64 @@ def test_a_parameter_that_is_not_given_is_not_assumed() -> None:
     limits = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "limits", "namespace": "shop"},
               "data": {"max": 0}}  # fmt: skip
     assert vap.decide(p, [b], vap.Request(POD), [limits]).outcome == "denied"
-    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "denied"  # named, absent, and the binding says Deny
+    # Files are not the cluster: a parameter that is not among them may be there, and nothing is decided.
+    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "undetermined"
+    # Where the parameters given are all there are, a missing one is missing: Deny refuses and Allow skips.
+    assert vap.decide(p, [b], vap.Request(POD), [], complete=True).outcome == "denied"
     b["spec"]["paramRef"]["parameterNotFoundAction"] = "Allow"
-    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "not-matched"
+    assert vap.decide(p, [b], vap.Request(POD), [], complete=True).outcome == "not-matched"
+    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "undetermined"
+    # A parameter written without a namespace is one of `default`, and not of whichever namespace asks.
+    stray = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "limits"}, "data": {"max": 0}}
+    del b["spec"]["paramRef"]["namespace"]
+    assert vap.decide(p, [b], vap.Request(POD), [stray]).outcome == "undetermined"
+
+
+def test_every_namespace_has_the_label_of_its_own_name() -> None:
+    """The API server sets ``kubernetes.io/metadata.name`` on every namespace, and nobody writes it in a file. A
+    binding that selects a namespace by name selects by it, as every compiled Kyverno ``Policy`` does."""
+    by_name = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "shop"}}}
+    p = _policy("false")
+    assert vap.decide(p, [_binding(matchResources=by_name)], vap.Request(POD, namespace=SHOP)).outcome == "denied"
+    other = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other"}}
+    assert vap.decide(p, [_binding(matchResources=by_name)], vap.Request(POD, namespace=other)).outcome == "not-matched"
+    reads = _policy('namespaceObject.metadata.labels["kubernetes.io/metadata.name"] != "shop"')
+    assert vap.decide(reads, [_binding()], vap.Request(POD, namespace=SHOP)).outcome == "denied"
+
+
+def test_a_policy_for_another_version_of_the_kind_is_not_said_to_look_away() -> None:
+    """``matchPolicy: Equivalent`` is the default: a rule for autoscaling/v2 is asked about a v1 autoscaler too, of
+    the object as converted. What that object holds is not in the file, so nothing is decided."""
+    hpa = {"apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+           "metadata": {"name": "h", "namespace": "shop"}, "spec": {"maxReplicas": 10}}  # fmt: skip
+    p = _policy("object.spec.maxReplicas <= 5")
+    rule = p["spec"]["matchConstraints"]["resourceRules"][0]
+    rule.update(apiGroups=["autoscaling"], apiVersions=["v2"], resources=["horizontalpodautoscalers"])
+    told = vap.decide(p, [_binding()], vap.Request(hpa))
+    assert told.outcome == "undetermined" and "another version" in told.unknown[0]
+    p["spec"]["matchConstraints"]["matchPolicy"] = "Exact"
+    assert vap.decide(p, [_binding()], vap.Request(hpa)).outcome == "not-matched"
+
+
+def test_a_kind_that_is_not_kubernetes_own_and_names_no_namespace_is_not_taken_for_cluster_wide() -> None:
+    widget = {"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "w"}}
+    p = _policy("false")
+    p["spec"]["matchConstraints"]["resourceRules"][0].update(apiGroups=["example.com"], resources=["widgets"])
+    chosen = {"namespaceSelector": {"matchLabels": {"env": "prod"}}}
+    told = vap.decide(p, [_binding(matchResources=chosen)], vap.Request(widget))
+    assert told.outcome == "undetermined" and "lives in a namespace" in told.unknown[0]
+
+
+def test_a_match_condition_that_is_false_wins_over_one_that_failed() -> None:
+    failing, false = {"name": "a", "expression": 'object.spec.nope == "x"'}, {"name": "b", "expression": "false"}
+    assert vap.decide(_policy("false", matchConditions=[failing, false]), [_binding()], vap.Request(POD)).outcome == (
+        "not-matched"
+    )
+    assert vap.decide(_policy("false", matchConditions=[false, failing]), [_binding()], vap.Request(POD)).outcome == (
+        "not-matched"
+    )
+    alone = vap.decide(_policy("true", matchConditions=[failing]), [_binding()], vap.Request(POD))
+    assert alone.outcome == "denied" and "match condition failed" in alone.violations[0].message
 
 
 def test_a_kind_that_is_not_built_in_is_a_guess_and_is_said_to_be() -> None:
@@ -251,3 +306,56 @@ def test_every_policy_on_one_request() -> None:
     bq["spec"]["policyName"], bq["metadata"]["name"] = "q", "bq"
     total = vap.decide_all([a, b], [_binding(), bq], vap.Request(POD))
     assert total.outcome == "denied" and total.matched == ["p", "q"] and len(total.violations) == 1
+
+
+# -- found by an independent review ------------------------------------------------------------------------------------
+
+
+def _says(expression: str, **spec: object) -> object:
+    try:
+        return cel.evaluate(expression, {"object": {"spec": spec}})
+    except cel.Unsupported as exc:
+        return f"cannot say: {exc}"
+    except cel.CelError as exc:
+        return f"error: {exc}"
+
+
+def test_a_pattern_that_python_would_never_finish_is_answered() -> None:
+    assert _says("object.spec.a.matches('^(a+)+$')", a="a" * 71 + "!") is False
+    assert _says("object.spec.a.matches('^(a|aa)+$')", a="a" * 71 + "!") is False
+
+
+def test_what_would_fill_the_memory_is_not_said() -> None:
+    assert str(_says("lists.range(3000000000).size() > 0")).startswith("cannot say")
+    grown = "object.spec.a" + '.replace("a", "aaaaaaaaaa")' * 9
+    assert str(_says(grown, a="aaaaaaaaaa")).startswith("cannot say")
+    assert str(_says("(object.spec.a + object.spec.a).size() > 0", a="a" * 2_500_000)).startswith("cannot say")
+    assert _says('object.spec.a.replace("a", "bb") == "bbbb"', a="aa") is True
+
+
+def test_pythons_own_failures_are_not_the_servers_answers() -> None:
+    assert _says('object.spec.a.split("", 2) == ["a", "bc"]', a="abc") is True
+    assert str(_says("int(object.spec.a) > 0", a="9" * 5000)).startswith("error")  # past 64 bits, as Go says
+    assert str(_says("uint(object.spec.a) > 0u", a="١٢٣")).startswith("error")  # digits, not ASCII's
+    assert str(_says("quantity(object.spec.a).isGreaterThan(quantity('1'))", a="9" * 1_000_000))[:6] in {
+        "cannot",
+        "True",
+    }
+    with pytest.raises(cel.CelSyntaxError):
+        cel.evaluate('"\\UFFFFFFFF" == "x"'.replace("\\\\", "\\"), {})
+
+
+def test_small_things_go_does_its_own_way() -> None:
+    assert str(_says("object.spec.min % object.spec.m1 == 0", min=-(2**63), m1=-1)).startswith("error")
+    assert _says('object.spec.a.trim() == "a"', a="\x1fa") is False  # a control character is no white space to Go
+    assert _says('object.spec.a.trim() == "a"', a="\u00a0a\t") is True
+    assert _says("bool(object.spec.a)", a="T") is True
+    assert _says("int(timestamp(object.spec.a)) == -1", a="1969-12-31T23:59:59.5Z") is True
+    assert _says('string(timestamp(object.spec.a)) == "2024-01-01T00:00:00.5Z"', a="2024-01-01T00:00:00.5Z") is True
+    assert _says('dyn({true: "x"}) == dyn({1: "x"})') is False
+    finer = "timestamp(object.spec.a) == timestamp(object.spec.b)"
+    assert str(_says(finer, a="2024-01-01T00:00:00.0000001Z", b="2024-01-01T00:00:00.0000002Z")).startswith("cannot")
+    assert str(_says('"%.2f".format([object.spec.f]) == "2.68"', f=2.675)).startswith("cannot say")
+    assert _says('"%.2f".format([object.spec.f]) == "2.50"', f=2.5) is True
+    assert str(_says('object.spec.a.reverse() == "cba"', a="abc")).startswith("error")
+    assert _says('object.spec.a.findAll("a*") == ["", "aa", ""]', a="baac") is True

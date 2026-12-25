@@ -191,6 +191,8 @@ PATTERNS: list[Any] = [
     "!1h", "true", "false", "!true", "null", "1 | 2", "> 1", ">= 1Gi", "<2 | >8", "1.0", "01", "+1", "-1", ">-1",
     "m", "Ki", "*1", "1*", "?", "??", "1?", "0x10", "1_000", "inf", "!", ">", "<", "-", "a-b", "1-", "1-b", "2-1",
     0, 1, 2, -1, 10, 1.5, 0.5, True, False, None, 1000, 1e21,
+    # a quantity past what Kubernetes' reader holds, which Kyverno then compares as a text
+    "!1e4001", ">1e4001", "1e4001", "<1E-4001", "1e400", "<=1e400", "!1e-400",
 ]  # fmt: skip
 VALUES: list[Any] = [
     "", "a", "b", "c", "abc", "abcabc", "ac", "a\nc", "1", "0", "2", "5", "6", "10", "-1", "+1", "01", "1.0", "1.5",
@@ -198,6 +200,9 @@ VALUES: list[Any] = [
     "0s", "1h30m", "1.5h", "0x10", "1_000", "1_0", "inf", "nan", " 1", "1 ", "true", "false", "null", "1e400", ".5",
     "1.", "5.", "m", "Ki", "1m", "1u", "1n", "0.0000000001", "1e-10", "9223372036854775807", "9223372036854775808",
     0, 1, 2, 5, 10, -1, 1000, 1024, 1.5, 0.5, 2.5, 0.0000001, 1e21, 1234567.5, 0.25, True, False, None,
+    # Kyverno tells a skip from a failure by the words of the error, and the error quotes the value
+    "conditional anchor mismatch", "x global anchor mismatch y", "negation anchor matched in resource",
+    "1e4001", "1E-4001", "1e4000",
 ]  # fmt: skip
 KEYS = ["a", "b", "c", "d"]
 
@@ -233,6 +238,8 @@ class Maker:
                     key = f"({k})"
                 if anchor == "^":
                     out[key] = [{j: self.pattern(depth + 2) for j in self.r.sample(KEYS, self.r.randint(1, 2))}]
+                    if self.r.random() < 0.15:  # an item that is no map, which Kyverno answers with an error
+                        out[key].insert(self.r.randint(0, 1), self.r.choice(PATTERNS))
                 else:
                     out[key] = self.pattern(depth + 1)
             return out
@@ -301,7 +308,11 @@ def fuzz(
                 if mine == theirs:
                     continue
                 row = [f"seed {seed + n}", json.dumps(rule["validate"]), json.dumps(o), theirs, mine, why[:200]]
-                if theirs in {"fail", "error"} and mine not in {"fail"}:
+                if mine == "undetermined":
+                    # kube-noob's own reader does not follow what the API server does with this value. That is said
+                    # as "not determined", never as a pass; the cluster job asks a real API server about the same.
+                    kind = "cannot say"
+                elif theirs in {"fail", "error"} and mine not in {"fail", "error"}:
                     kind = "LET THROUGH"
                 elif mine == "fail":
                     kind = "refused more"

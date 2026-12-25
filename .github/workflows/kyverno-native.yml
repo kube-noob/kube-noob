@@ -9,6 +9,8 @@ on:
       - "src/kube_noob/cel.py"
       - "src/kube_noob/vap.py"
       - "src/kube_noob/kyverno_compile.py"
+      - "src/kube_noob/re2.py"
+      - "scripts/regexp_parity.py"
       - "scripts/cel_kind_test.py"
       - "scripts/kyverno_parity.py"
       - "scripts/kyverno_kind_test.py"
@@ -64,6 +66,23 @@ jobs:
       - run: pip install -e .
       - name: The same expressions, asked of the API server and of kube-noob
         run: python scripts/cel_kind_test.py
+
+  regexp:
+    name: regular expressions against Go's own
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Made-up patterns on made-up texts, answered by Go's regexp and by kube-noob
+        run: |
+          go version
+          python scripts/regexp_parity.py --rounds 8000 --seed "${GITHUB_RUN_NUMBER}"
 
   command-line:
     name: against Kyverno's command line

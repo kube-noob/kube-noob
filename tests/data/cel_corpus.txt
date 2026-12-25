@@ -813,3 +813,55 @@ type(object.spec.labels) == map && object.spec.labels.all(k, type(object.spec.la
 (object.spec.i == 1 ? 0 : 1) == 0
 [1, 2, 3][object.spec.i] == 2
 {"a": 1}[object.spec.s] == 1
+# what an independent review found: Go's regular expressions are not Python's, and other places Python has its own mind
+object.spec.rt.kelvin.matches(object.spec.rt.re_si)
+object.spec.rt.one.matches(object.spec.rt.re_N)
+object.spec.rt.A.matches(object.spec.rt.re_u)
+object.spec.rt.a.matches(object.spec.rt.re_a)
+object.spec.rt.a.matches(object.spec.rt.re_c)
+object.spec.rt.lit.matches(object.spec.rt.re_c)
+object.spec.rt.a.matches(object.spec.rt.re_oct)
+object.spec.rt.a.matches(object.spec.rt.re_x)
+object.spec.rt.x.matches(object.spec.rt.re_rep)
+object.spec.rt.x.matches(object.spec.rt.re_brace)
+object.spec.rt.bs.matches(object.spec.rt.re_10)
+object.spec.rt.long.matches(object.spec.rt.re_redos)
+object.spec.rt.long.matches(object.spec.rt.re_alt)
+object.spec.rt.baac.findAll(object.spec.rt.re_star) == ["", "aa", ""]
+object.spec.rt.baac.findAll(object.spec.rt.re_star).size() == 4
+object.spec.rt.baac.find(object.spec.rt.re_lazy) == "a"
+object.spec.rt.baac.findAll(object.spec.rt.re_U) == ["a", "a"]
+object.spec.rt.a.matches(object.spec.rt.re_dup)
+object.spec.rt.a.find(object.spec.rt.re_named) == "aa"
+object.spec.rt.abc.matches(object.spec.rt.re_q)
+object.spec.rt.a.matches(object.spec.rt.re_nest)
+object.spec.rt.ts1.find(object.spec.rt.re_class) == "2024-01-01"
+object.spec.rt.lines.matches(object.spec.rt.re_m)
+object.spec.rt.lines.matches(object.spec.rt.re_end)
+object.spec.rt.eacute.matches(object.spec.rt.re_w)
+object.spec.rt.eacute.matches(object.spec.rt.re_b)
+object.spec.rt.min % object.spec.rt.m1 == 0
+object.spec.rt.min / object.spec.rt.m1 == 0
+object.spec.rt.ctl.trim() == "a"
+"%.2f".format([object.spec.rt.f]) == "2.68"
+"%.2f".format([object.spec.rt.f]) == "2.67"
+"%.1f".format([object.spec.f]) == "1.5"
+uint(object.spec.rt.arab) == uint(123)
+int(object.spec.rt.arab) == 123
+bool(object.spec.rt.T)
+timestamp(object.spec.rt.ts1) == timestamp(object.spec.rt.ts2)
+int(timestamp(object.spec.rt.tsneg)) == -1
+int(timestamp(object.spec.rt.tsneg)) == 0
+string(timestamp(object.spec.rt.tshalf)) == "2024-01-01T00:00:00.5Z"
+dyn({true: "x"}) == dyn({1: "x"})
+object.spec.rt.abc.split("", 2) == ["a", "bc"]
+object.spec.rt.abc.split("", 1) == ["abc"]
+object.spec.rt.abc.split("", 0).size() == 0
+object.spec.rt.abc.split("", 7) == ["a", "b", "c"]
+object.spec.rt.abc.indexOf("b", 10) == -1
+object.spec.rt.abc.lastIndexOf("c", 1) == -1
+object.spec.rt.abc.lastIndexOf("c", 10) == -1
+object.spec.rt.abc.indexOf("", 3) == 3
+object.spec.rt.abc.indexOf("", 9) == 9
+object.spec.rt.abc.indexOf("c", 3) == -1
+dyn(object.spec.rt.abc).reverse() == "cba"

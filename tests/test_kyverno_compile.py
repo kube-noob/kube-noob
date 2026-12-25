@@ -9,6 +9,7 @@ was already wrong, and to what the admission webhook does differently from the c
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from kube_noob.cli import main
 Obj = dict[str, Any]
 RECORD = json.loads((Path(__file__).parent / "data" / "kyverno_cli_answers.json").read_text(encoding="utf-8"))
 PROBE = {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]}
+_PODS = {"any": [{"resources": {"kinds": ["Pod"]}}]}
 
 
 def _policy(*rules: Obj, action: str = "Enforce", **more: Any) -> Obj:
@@ -210,7 +212,12 @@ def test_match_and_exclude() -> None:
     assert _looks({"any": [{"resources": {"kinds": ["Pod"], "namespaces": ["sh*"]}}]}, _pod()) == "fail"
     assert _looks({"any": [{"resources": {"kinds": ["Pod"], "namespaces": ["prod-*"]}}]}, _pod()) == "not matched"
     assert _looks({"any": [{"resources": {"kinds": ["Pod"], "names": ["db-*", "we?"]}}]}, _pod()) == "fail"
-    assert _looks({"all": [{"resources": {"kinds": ["Pod"]}}, {"resources": {"name": "db"}}]}, _pod()) == "not matched"
+    both = {"all": [{"resources": {"kinds": ["Pod"]}}, {"resources": {"kinds": ["Pod"], "name": "db"}}]}
+    assert _looks(both, _pod()) == "not matched"
+    assert (
+        _looks({"all": [{"resources": {"kinds": ["Pod"]}}, {"resources": {"kinds": ["Pod"], "name": "w*"}}]}, _pod())
+        == "fail"
+    )
     labelled = {"any": [{"resources": {"kinds": ["Pod"], "selector": {"matchLabels": {"app": "w*"}}}}]}
     assert _looks(labelled, _pod(labels={"app": "web"})) == "fail"
     assert _looks(labelled, _pod()) == "not matched"
@@ -382,6 +389,7 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
         (_rule({"pattern": {"a": 2**60}}), "past what a float holds"),
         # Kyverno's own check of a policy refuses these two, so no cluster ever ran them (validate_pattern.go).
         (_rule({"pattern": {"spec": {"^(containers)": []}}}), "existence anchor"),
+        (_rule({"pattern": {"a": "x"}, "deny": {}}), "pattern and deny in one rule"),
         (_rule({"pattern": {"spec": {"^(containers)": {"image": "x"}}}}), "existence anchor"),
     ],
 )
@@ -535,3 +543,279 @@ def test_a_key_is_read_as_go_reads_it() -> None:
     assert kc._operator("1-5") == "-" and kc._operator("\u0661-\u0665") == ""
     assert kc._operator("1-5\n") == ""
     assert kc.parse_kind("v1/Pod") == kc.parse_kind("v1/Pod") and kc._VERSION.match("v\u0661") is None
+
+
+# -- found by an independent review, each reproduced against Kyverno or an API server ----------------------------------
+
+
+def test_an_old_object_with_kyvernos_skip_words_does_not_let_an_update_through() -> None:
+    """Kyverno tells a skip by the text of its error, and the error holds the value that failed. An old object whose
+    value is ``conditional anchor mismatch`` therefore skipped the rule, to Kyverno: it did not fail it, and an
+    update that fails is refused."""
+    c = kc.compile_policy(_policy(_rule({"pattern": {"data": {"mode": "good"}}})))[0]
+    new = _probe(data={"mode": "evil"})
+
+    def update(old_mode: Any) -> str:
+        old = _probe(data={"mode": old_mode})
+        return vap.decide(c.objects[0], c.objects[1:2], vap.Request(new, old=old, operation="UPDATE")).outcome
+
+    assert update("bad") == "allowed"  # an object that already failed: let through, as Kyverno lets it
+    assert update("conditional anchor mismatch") == "denied"
+    assert update("x global anchor mismatch x") == "denied"
+    assert update(["a", {"b": "negation anchor matched in resource"}]) == "denied"
+    assert update("good") == "denied"  # it did not fail before
+
+
+def test_a_quantity_this_reader_does_not_hold_is_not_compared_as_a_text() -> None:
+    c = kc.compile_policy(_policy(_rule({"pattern": {"data": {"limit": "!1e4001"}}})))[0]
+    assert not c.objects and "exponent" in c.refused
+
+
+def test_a_cronjob_alone_among_the_controllers_still_gets_its_rule() -> None:
+    policy = _policy(_rule({"pattern": {"spec": {"containers": [{"image": "!*:latest"}]}}}, _PODS, name="tag"))
+    policy["metadata"]["annotations"] = {"pod-policies.kyverno.io/autogen-controllers": "CronJob"}
+    assert [c.rule for c in kc.compile_policy(policy)] == ["tag", "autogen-cronjob-tag"]
+    policy["metadata"]["annotations"] = {"pod-policies.kyverno.io/autogen-controllers": "Deployment"}
+    assert [c.rule for c in kc.compile_policy(policy)] == ["tag", "autogen-tag"]
+
+
+def test_what_the_policy_says_of_its_webhook_comes_before_what_it_says_of_itself() -> None:
+    errs = _rule({"pattern": {"spec": {"^(containers)": [{"(stdin)": True}]}}})
+    pod = _probe(spec={"containers": [{"name": "c"}]})
+
+    def decided(**spec: Any) -> str:
+        c = kc.compile_policy(_policy(errs, spec=spec))[0]
+        return vap.decide(c.objects[0], c.objects[1:2], vap.Request(pod)).outcome
+
+    assert decided() == "denied" and decided(failurePolicy="Ignore") == "allowed"
+    assert decided(failurePolicy="Ignore", webhookConfiguration={"failurePolicy": "Fail"}) == "denied"
+    assert decided(failurePolicy="Fail", webhookConfiguration={"failurePolicy": "Ignore"}) == "allowed"
+
+
+def test_every_name_is_one_the_api_server_takes_and_no_two_rules_share_one() -> None:
+    dns = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z")
+    for rule_name in ("[sec] no stdin", "one stdin?", "Check_Mode", "-x-", "..", "ünï", "a" * 300):
+        errs = _rule({"pattern": {"spec": {"^(containers)": [{"(stdin)": True}]}}}, name=rule_name)
+        c = kc.compile_policy(_policy(errs, action="Audit"))[0]
+        names = [o["metadata"]["name"] for o in c.objects]
+        assert len(names) == 4 and all(dns.match(n) and len(n) <= 253 for n in names), names
+    first, second = (
+        _policy(_rule({"pattern": {"a": "x"}}, name="c")),
+        _policy(_rule({"pattern": {"a": "x"}}, name="b.c")),
+    )
+    first["metadata"]["name"], second["metadata"]["name"] = "a.b", "a"
+    assert kc.compile_policy(first)[0].name != kc.compile_policy(second)[0].name
+
+
+@pytest.mark.parametrize(
+    ("rule", "policy_more", "why"),
+    [
+        (_rule({"pattern": {"metadata": {"name": "?*"}}}, {"any": [{"resources": {"kinds": ["*", "Job"]}}]}), {}, "*"),
+        (
+            _rule({"pattern": {"spec": {"a": "x"}}}, {"any": [{"resources": {"kinds": ["*"]}}]}),
+            {"background": False},
+            "looks past metadata",
+        ),
+        (
+            _rule({"pattern": {"metadata": {"name": "?*"}}}, {"any": [{"resources": {"kinds": ["*"]}}]}),
+            {},
+            "runs in the background",
+        ),
+        (
+            _rule(
+                {"pattern": {"a": "x"}}, {"resources": {"kinds": ["Pod"]}}, exclude={"resources": {"kinds": ["Pod"]}}
+            ),
+            {},
+            "takes away all",
+        ),
+        (
+            _rule(
+                {"pattern": {"a": "x"}},
+                {
+                    "any": [
+                        {
+                            "resources": {
+                                "kinds": ["Pod"],
+                                "selector": {"matchExpressions": [{"key": "skip-*", "operator": "DoesNotExist"}]},
+                            }
+                        }
+                    ]
+                },
+            ),
+            {},
+            "Kubernetes does not take",
+        ),
+        (
+            _rule(
+                {"pattern": {"a": "x"}},
+                {
+                    "any": [
+                        {
+                            "resources": {
+                                "kinds": ["Pod"],
+                                "selector": {
+                                    "matchExpressions": [
+                                        {"key": "team", "operator": "NotIn", "values": ["Platform Team"]}
+                                    ]
+                                },
+                            }
+                        }
+                    ]
+                },
+            ),
+            {},
+            "Kubernetes does not take",
+        ),
+        (
+            _rule(
+                {"pattern": {"a": "x"}},
+                {"any": [{"resources": {"kinds": ["Pod"], "selector": {"matchLabels": {"app*": "x", "app1": "y"}}}}]},
+            ),
+            {},
+            "fits another of its labels",
+        ),
+        (_rule({"assert": {"object": {}}}), {}, "an assert"),
+    ],
+)
+def test_what_kyverno_itself_does_not_take_is_not_compiled(rule: Obj, policy_more: Obj, why: str) -> None:
+    c = kc.compile_policy(_policy(rule, spec=policy_more))[0]
+    assert not c.objects and why in c.refused, c.refused
+
+
+def test_a_policy_of_one_namespace_names_no_namespaces() -> None:
+    policy = _policy(_rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Pod"], "namespaces": ["x"]}}]}))
+    policy["kind"], policy["metadata"]["namespace"] = "Policy", "team-a"
+    c = kc.compile_policy(policy)[0]
+    assert not c.objects and "policy of one namespace" in c.refused
+
+
+def test_a_long_pattern_on_a_very_long_text_is_past_where_kyverno_gives_up() -> None:
+    """Kyverno's wildcard matcher stops after 2^27 steps and says no match. A regular expression does not stop."""
+    pattern = "*" + "a" * 300 + "b"
+    c = kc.compile_policy(_policy(_rule({"pattern": {"a": pattern}})))[0]
+    assert kc.status(c, vap.Request(_probe(a="a" * 600 + "b")))[0] == "pass"
+    word, why = kc.status(c, vap.Request(_probe(a="a" * 600_000 + "b")))
+    assert word == "fail" and "cannot tell" in why
+    assert "size(" not in json.dumps(kc.compile_policy(_policy(_rule({"pattern": {"a": "nginx:*"}})))[0].objects)
+
+
+def test_the_old_object_is_matched_as_the_user_kyverno_makes_up_for_it() -> None:
+    """An exclude on a subject whose wildcard fits Kyverno's made-up user leaves the old object out, so that it did
+    not fail before, to Kyverno, and the update is refused."""
+    by_user = {"any": [{"subjects": [{"kind": "User", "name": "kyverno:*"}]}]}
+    rule = _rule({"pattern": {"a": "x"}}, exclude=by_user)
+    c = kc.compile_policy(_policy(rule))[0]
+    update = vap.Request(_probe(a="y"), old=_probe(a="z"), operation="UPDATE", user={"username": "jo"})
+    assert vap.decide(c.objects[0], c.objects[1:2], update).outcome == "denied"
+    other = kc.compile_policy(
+        _policy(_rule({"pattern": {"a": "x"}}, exclude={"any": [{"subjects": [{"kind": "User", "name": "admin"}]}]}))
+    )[0]
+    assert vap.decide(other.objects[0], other.objects[1:2], update).outcome == "allowed"
+
+
+def test_a_match_block_with_no_kind_is_one_kyverno_does_not_take() -> None:
+    for match in (
+        {"all": [{"resources": {"kinds": ["Pod"]}}, {"resources": {"name": "db"}}]},
+        {"any": [{"resources": {}}, {"resources": {"kinds": ["Pod"]}}]},
+        {"any": [{"resources": {"kinds": ["Pod"]}}], "resources": {"kinds": ["Pod"]}},
+        {"resources": {"namespaces": ["shop"]}},
+    ):
+        c = kc.compile_policy(_policy(_rule({"pattern": {"metadata": {"name": "x"}}}, match)))[0]
+        assert not c.objects and "Kyverno does not take" in c.refused, c.refused
+
+
+def test_kyvernos_default_installation_is_never_asked_about_some_kinds() -> None:
+    everything = _policy(_rule({"pattern": {"metadata": {"labels": {"team": "?*"}}}}, {"resources": {"kinds": ["*"]}}))
+    everything["spec"]["background"] = False
+    rep = kc.report([everything], exclude_namespaces=kc.KYVERNO_SKIPS, kyverno_kinds=True)
+    policy, binding = rep["objects"][0], rep["objects"][1]
+    left_out = policy["spec"]["matchConstraints"]["excludeResourceRules"]
+    assert {"apiGroups": [""], "apiVersions": ["*"], "operations": ["*"],
+            "resources": ["events", "nodes", "nodes/*", "bindings", "pods/binding"]} in left_out  # fmt: skip
+    assert any(r["apiGroups"] == ["apps"] and "replicasets" in r["resources"] for r in left_out)
+    event = {"apiVersion": "v1", "kind": "Event", "metadata": {"name": "e", "namespace": "default"}}
+    plain = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "default"}}
+    space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "default"}}
+    assert vap.decide(policy, [binding], vap.Request(event, namespace=space)).outcome == "not-matched"
+    assert vap.decide(policy, [binding], vap.Request(plain, namespace=space)).outcome == "denied"
+    assert "excludeResourceRules" not in kc.report([everything])["objects"][0]["spec"]["matchConstraints"]
+
+
+def test_a_wildcard_of_the_policys_own_is_walked_without_going_back_for_ever() -> None:
+    assert kc._wildcard_matches("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", "a" * 3000) is False
+    assert kc._wildcard_matches("w*-?", "web-1") and not kc._wildcard_matches("", "x") and kc._wildcard_matches("", "")
+    with pytest.raises(kc.Refused, match="too long"):
+        kc._wildcard_matches("*a?" * 2000, "a" * 5000)
+    slow = _one(_policy(_rule({"pattern": {"a": "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"}})))
+    assert kc.status(slow, vap.Request(_probe(a="a" * 3000)))[0] == "fail"
+
+
+def test_a_test_may_not_have_a_file_read_from_outside_its_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "tests" / "one").mkdir(parents=True)
+    here = _test_files(tmp_path / "tests" / "one")
+    (tmp_path / "secret.yaml").write_text("TOP SECRET\nline two: [unclosed\n", encoding="utf-8")
+    spec = {**TEST, "policies": ["policy.yaml", "../../secret.yaml"], "results": TEST["results"][:1]}
+    (here / "kyverno-test.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
+    assert main(["policy", "test", "-f", str(here)]) == 5
+    said = capsys.readouterr().out
+    assert "names a file outside" in said and "SECRET" not in said and "0 expected results met" in said
+    for outside in ("/etc/hostname", "../../.."):
+        (here / "kyverno-test.yaml").write_text(yaml.safe_dump({**spec, "policies": [outside]}), encoding="utf-8")
+        assert main(["policy", "test", "-f", str(here)]) == 5
+        assert "names a file outside" in capsys.readouterr().out
+    # the library keeps a policy one directory above its test, and that is inside the directory that was named
+    (here / "kyverno-test.yaml").write_text(
+        yaml.safe_dump({**TEST, "policies": ["../one/policy.yaml"], "results": TEST["results"][:3]}), encoding="utf-8"
+    )
+    assert main(["policy", "test", "-f", str(tmp_path / "tests")]) == 0
+    assert main(["policy", "test", "-f", str(here), "--root", str(here / "nowhere")]) == 5
+
+
+def test_a_test_that_holds_nothing_to_a_rule_is_not_a_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    here = _test_files(tmp_path)
+    for body in (yaml.safe_dump({**TEST, "results": []}), "just: a map\n", "- a\n", ""):
+        (here / "kyverno-test.yaml").write_text(body, encoding="utf-8")
+        assert main(["policy", "test", "-f", str(here)]) == 5
+        assert "no expected result in it" in capsys.readouterr().out
+
+
+def test_a_name_cannot_write_a_line_of_its_own(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    policy = _policy(_rule({"pattern": {"data": {"mode": "good"}}}, {"any": [{"resources": {"kinds": ["ConfigMap"]}}]}))
+    forged = {"apiVersion": "v1", "kind": "ConfigMap", "data": {"mode": "evil"},
+              "metadata": {"name": "x\nallowed: ConfigMap/everything in default\nsummary: 0 denied",
+                           "namespace": "default"}}  # fmt: skip
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(policy), encoding="utf-8")
+    (tmp_path / "m.yaml").write_text(yaml.safe_dump(forged), encoding="utf-8")
+    assert main(["policy", "admit", "-p", str(tmp_path / "p.yaml"), "-f", str(tmp_path / "m.yaml")]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("denied: ConfigMap/x allowed: ConfigMap/everything")
+    assert not [ln for ln in lines if ln.startswith(("allowed:", "summary:"))]
+    odd = _policy(_rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Pod"], "annotations": {"k": 1}}}]},
+                        name="r1\n9 of 9 validate rules compiled"))  # fmt: skip
+    (tmp_path / "odd.yaml").write_text(yaml.safe_dump(odd), encoding="utf-8")
+    main(["policy", "compile", "-f", str(tmp_path / "odd.yaml"), "-o", str(tmp_path / "out.yaml")])
+    said = capsys.readouterr()
+    assert not [ln for ln in (said.out + said.err).splitlines() if ln.startswith("9 of 9")]
+
+
+def test_a_new_object_with_the_words_kyverno_reads_its_errors_by_is_refused_on_purpose() -> None:
+    # Kyverno 1.19.2's command line says "skip" of the first three: its error quotes the value, and it reads the error.
+    plain = _one(_policy(_rule({"pattern": {"a": "x"}})))
+    for value in ("conditional anchor mismatch", "a global anchor mismatch here", ["conditional", "anchor mismatch"],
+                  {"anchor": 1}, [[[["deep"]]]]):  # fmt: skip
+        word, why = kc.status(plain, vap.Request(_probe(a=value)))
+        assert word == "fail" and "cannot tell" in why, (value, word, why)
+    for value in ("y", "an anchor", ["a", "b"], {"k": "v"}, 7, None):
+        word, why = kc.status(plain, vap.Request(_probe(a=value)))
+        assert word == "fail" and "cannot tell" not in why, (value, word, why)
+    assert kc.status(plain, vap.Request(_probe(a="x")))[0] == "pass"
+    # Beneath a conditional anchor Kyverno gives the error its kind, and what it quotes is read by nobody.
+    beneath = _one(_policy(_rule({"pattern": {"(a)": "x", "b": "y"}})))
+    assert kc.status(beneath, vap.Request(_probe(a="conditional anchor mismatch", b="y")))[0] == "skip"
+    # A value that passes is quoted nowhere.
+    assert (
+        kc.status(_one(_policy(_rule({"pattern": {"a": "*anchor*"}}))), vap.Request(_probe(a="anchor mismatch")))[0]
+        == "pass"
+    )

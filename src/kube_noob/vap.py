@@ -129,6 +129,16 @@ def labels(o: Mapping[str, Any] | None) -> dict[str, str]:
     return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
 
 
+def space_labels(namespace: Mapping[str, Any] | None) -> dict[str, str]:
+    """A namespace's labels as the API server holds them: with the one it sets itself on every namespace, whatever
+    the file says. A binding that selects a namespace by its name selects by this label."""
+    have = labels(namespace)
+    name = meta(namespace).get("name")
+    if name:
+        have["kubernetes.io/metadata.name"] = str(name)
+    return have
+
+
 def resource_of(o: Mapping[str, Any]) -> tuple[str, str, str, bool, bool]:
     """(group, version, resource, namespaced, known). A kind that is not built in gets the usual plural, said as a
     guess."""
@@ -182,14 +192,24 @@ def _in(values: Any, value: str) -> bool:
     return isinstance(values, list) and ("*" in values or value in values)
 
 
-def _rule(rule: Any, req: Request, where: tuple[str, str, str, bool, bool]) -> bool | None:
+#: A rule that names this kind in another version. The API server converts the object and asks the policy all the
+#: same (matchPolicy: Equivalent, the default); what the converted object holds is not known here.
+OTHER_VERSION = "another version"
+
+
+def _rule(
+    rule: Any, req: Request, where: tuple[str, str, str, bool, bool], equivalent: bool = False
+) -> bool | str | None:
     """Whether one resource rule names the request. None where the kind's resource name was a guess and missed."""
     if not isinstance(rule, dict):
         return False
     group, version, resource, namespaced, known = where
     if not _in(rule.get("operations") or ["*"], req.operation):
         return False
-    if not _in(rule.get("apiGroups"), group) or not _in(rule.get("apiVersions"), version):
+    if not _in(rule.get("apiGroups"), group):
+        return False
+    other_version = not _in(rule.get("apiVersions"), version)
+    if other_version and not equivalent:
         return False
     scope = rule.get("scope") or "*"
     listed = rule.get("resources")
@@ -207,7 +227,9 @@ def _rule(rule: Any, req: Request, where: tuple[str, str, str, bool, bool]) -> b
     if scope != "*" and known and (scope == "Namespaced") != namespaced:
         return False
     names = rule.get("resourceNames")
-    return not names or str(meta(req.target).get("name") or "") in names
+    if names and str(meta(req.target).get("name") or "") not in names:
+        return False
+    return OTHER_VERSION if other_version else True
 
 
 def _constraints(spec: Any, req: Request, where: tuple[str, str, str, bool, bool], out: list[str]) -> bool | None:
@@ -218,18 +240,27 @@ def _constraints(spec: Any, req: Request, where: tuple[str, str, str, bool, bool
         return False
     rules = spec.get("resourceRules")
     unknown = False
+    equivalent = (spec.get("matchPolicy") or "Equivalent") != "Exact"
     if rules is not None:
-        got = [_rule(r, req, where) for r in rules] if isinstance(rules, list) else []
-        if not any(got):
-            if any(g is None for g in got):
+        got = [_rule(r, req, where, equivalent) for r in rules] if isinstance(rules, list) else []
+        if True not in got:
+            if OTHER_VERSION in got:
+                out.append(f"the policy names {req.target.get('kind')} in another version than the file's: the API "
+                           "server converts the object first, and what it then holds is not known here")  # fmt: skip
+                unknown = True
+            elif any(g is None for g in got):
                 out.append(f"the kind {req.target.get('kind')} is not one this knows the resource name of, and the "
                            "policy names its resources")  # fmt: skip
                 unknown = True
             else:
                 return False
     for r in spec.get("excludeResourceRules") or []:
-        if _rule(r, req, where):
+        excluded = _rule(r, req, where, equivalent)
+        if excluded is True:
             return False
+        if excluded == OTHER_VERSION:
+            out.append("the policy leaves out this kind in another version than the file's")
+            unknown = True
     own = selects(spec.get("objectSelector"), labels(req.object))
     old = selects(spec.get("objectSelector"), labels(req.old)) if req.old is not None else False
     if own is None:
@@ -240,13 +271,16 @@ def _constraints(spec: Any, req: Request, where: tuple[str, str, str, bool, bool
     wanted = spec.get("namespaceSelector")
     if wanted:
         if where[2] == "namespaces" and not where[0]:
-            space: Mapping[str, str] | None = labels(req.target)
+            space: Mapping[str, str] | None = space_labels(req.target)
         elif not where[3]:
-            space = None if where[4] else {}  # a cluster-wide object is matched whatever the selector says
-            if where[4]:
-                return None if unknown else True
+            if not where[4]:
+                # Whether a kind that is not Kubernetes' own lives in a namespace is not in its manifest.
+                out.append(f"whether {req.target.get('kind')} lives in a namespace: the file names none, and the "
+                           "policy selects by the namespace's labels")  # fmt: skip
+                return None
+            return None if unknown else True  # a cluster-wide object is matched whatever the selector says
         elif req.namespace is not None:
-            space = labels(req.namespace)
+            space = space_labels(req.namespace)
         else:
             space = None
         if space is None:
@@ -303,6 +337,8 @@ def _names(req: Request, where: tuple[str, str, str, bool, bool], params: Any, d
     space: Any = req.namespace
     if space is None:
         space = cel.Unknown("the namespace object, which is not in the files") if where[3] else None
+    elif isinstance(space, dict) and meta(space).get("name"):
+        space = {**space, "metadata": {**meta(space), "labels": space_labels(space)}}
     names = {
         "object": req.object, "oldObject": req.old, "request": asked, "namespaceObject": space,
         "authorizer": cel.Unknown("what the requester may do (authorizer)"),
@@ -312,8 +348,13 @@ def _names(req: Request, where: tuple[str, str, str, bool, bool], params: Any, d
     return names
 
 
-def decide(policy: Obj, bindings: Sequence[Obj], req: Request, params: Iterable[Obj] | None = None) -> Decision:
-    """What one policy does with one request, through each of its bindings."""
+def decide(
+    policy: Obj, bindings: Sequence[Obj], req: Request, params: Iterable[Obj] | None = None, complete: bool = False
+) -> Decision:
+    """What one policy does with one request, through each of its bindings.
+
+    ``complete`` says that ``params`` are all the parameter objects there are, as when a cluster was read: a
+    parameter that is not among them is then missing, and not merely unknown."""
     out = Decision()
     name = str(meta(policy).get("name") or "")
     spec = policy.get("spec")
@@ -342,7 +383,7 @@ def decide(policy: Obj, bindings: Sequence[Obj], req: Request, params: Iterable[
             out.unknown += [f"{name}: {r}" for r in reasons]
             worst.append("undetermined")
             continue
-        chosen, missing = _params(spec, bspec, req, params)
+        chosen, missing = _params(spec, bspec, req, params, complete)
         if missing == "skip":
             continue
         if missing:
@@ -373,19 +414,25 @@ def _action(bspec: Obj) -> str:
     return "denied" if "Deny" in actions else "warned" if "Warn" in actions else "audited"
 
 
-def _params(spec: Obj, bspec: Obj, req: Request, given: Iterable[Obj] | None) -> tuple[list[Any], str]:
+def _params(
+    spec: Obj, bspec: Obj, req: Request, given: Iterable[Obj] | None, complete: bool = False
+) -> tuple[list[Any], str]:
     """The parameter objects of a binding, and "" or why there is none: "skip", "deny", or a sentence."""
     kind, ref = spec.get("paramKind"), bspec.get("paramRef")
     if not isinstance(kind, dict) or not isinstance(ref, dict):
         return [None], ""
     if given is None:
         return [], f"the {kind.get('kind')} that the binding names as its parameter was not given"
-    space = ref.get("namespace") or (meta(req.target).get("namespace") if resource_of(req.target)[3] else None)
+    space = ref.get("namespace") or (
+        (meta(req.target).get("namespace") or "default") if resource_of(req.target)[3] else None
+    )
     found = []
     for o in given:
         if o.get("kind") != kind.get("kind") or str(o.get("apiVersion")) != str(kind.get("apiVersion")):
             continue
-        if space and meta(o).get("namespace") and meta(o).get("namespace") != space:
+        # A parameter written without a namespace is one of `default`, as it would be applied.
+        own = meta(o).get("namespace") or ("default" if resource_of(o)[3] or not resource_of(o)[4] else None)
+        if space and own and own != space:
             continue
         if ref.get("name"):
             if meta(o).get("name") == ref["name"]:
@@ -394,6 +441,10 @@ def _params(spec: Obj, bspec: Obj, req: Request, given: Iterable[Obj] | None) ->
             found.append(o)
     if found:
         return found, ""
+    if not complete:
+        # Files are not the cluster: a parameter that is not among them may well be there.
+        named = ref.get("name") or "the binding selects"
+        return [], f"the {kind.get('kind')} {named} that the binding takes as its parameter is not among the files"
     return [], "skip" if ref.get("parameterNotFoundAction") == "Allow" else "deny"
 
 
@@ -415,20 +466,30 @@ def _one(
         out.unknown.append(f"{name}: {why}")
         return "undetermined"
 
+    # Every condition is asked: one that is false means the policy does not look, whatever else failed or could not
+    # be told. Only where none is false does a failure count, and then by the failure policy.
+    broke: tuple[str, str] | None = None
+    untold_condition = ""
     for c in spec.get("matchConditions") or []:
         expression = str(c.get("expression") if isinstance(c, dict) else c)
         try:
             got = cel.evaluate(expression, names)
         except cel.Unsupported as exc:
-            return unknown(str(exc))
+            untold_condition = untold_condition or str(exc)
+            continue
         except cel.CelError as exc:
-            if not fail_closed:
-                return "not-matched"
-            out.violations.append(Violation(name, bname, f"a match condition failed: {exc}", actions, expression, True))
-            return verdict
+            broke = broke or (expression, str(exc))
+            continue
         if got is not True:
             out.unmet.append(str(c.get("name") if isinstance(c, dict) else ""))
             return "not-matched"
+    if untold_condition:
+        return unknown(untold_condition)
+    if broke is not None:
+        if not fail_closed:
+            return "not-matched"
+        out.violations.append(Violation(name, bname, f"a match condition failed: {broke[1]}", actions, broke[0], True))
+        return verdict
     failed = untold = False
     for v in spec.get("validations") or []:
         if not isinstance(v, dict):

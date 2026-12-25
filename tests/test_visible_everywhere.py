@@ -663,6 +663,9 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         {"apiVersion": "v1", "kind": "Pod", "metadata": pod_meta, "spec": pod_spec},
     ]
     nodes.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": export}))
+    kubelet = tmp_path / "kubelet.json"
+    asked = {"apiVersion": "kubelet.config.k8s.io/v1beta1", "kind": "KubeletConfiguration", HOSTILE: 1}
+    kubelet.write_text(json.dumps({**asked, "clusterDomain": HOSTILE, "readOnlyPort": 1}))
     pods = tmp_path / "pods.json"
     ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64, "containerID": "containerd://1"}]
     pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": HOSTILE}, "status": {"containerStatuses": ran}}
@@ -775,6 +778,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "CO": str(compliance),
         "GD": str(guarded),
         "ND": str(nodes),
+        "KU": str(kubelet),
         "PD": str(pods),
         "AC": str(waits_for),
         "SP": str(calls),
@@ -861,6 +865,12 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
+    # A setting with the hostile name, and one with it as its value.
+    "posture kubelet": [
+        ["--kubelet-config", "KU"],
+        ["--format", "yaml", "--kubelet-config", "KU"],
+        ["--format", "json", "--kubelet-config", "KU"],
+    ],
     # A process, its container, pod and node with the hostile name.
     "posture applied": [
         ["NE", "-f", "AP"],
