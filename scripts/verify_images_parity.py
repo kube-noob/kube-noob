@@ -6,24 +6,30 @@ bytes of a directory of evidence, asks ``kyverno apply --registry`` about each p
 about the same policy, the same objects and the directory, and compares the answers. It also holds the admission
 policy kube-noob writes to Kyverno's answer, by kube-noob's own reader of such policies.
 
-Five families are made up from a seed:
+Families that are made up from a seed:
 - ``entries``: rules of one to three entries whose patterns name a tag, a digest or both, with mutateDigest,
   verifyDigest, required and failureAction in every mixture, on images signed by one key, another, both or none;
 - ``conditions``: conditions on an attestation, with variables the predicate lacks, values that hold a variable,
   messages, and names that Kyverno's context has beside the predicate;
 - ``damage``: signatures, certificates, chains and log entries that are damaged in one place;
 - ``match``: kinds with wildcards and the annotation for the controllers, on every kind that holds a pod;
-- ``shape``: a policy with one field of another type, and two policies of one name in two namespaces.
+- ``shape``: a policy with one field of another type, and two policies of one name in two namespaces;
+- ``bundles`` (with ``--cosign3``): a sigstore bundle with up to two things changed in it, in its certificate, or in
+  the trusted root it is held to.
 
 What counts:
 - **let through**: kube-noob says verified, skipped or nothing at all, or the written policy admits the object, and
   Kyverno refuses it. None is allowed.
 - **refused too much**: kube-noob says "not verified" and Kyverno takes the object. None is allowed.
 - **not determined** and rules that are not followed are counted beside Kyverno's answer, and never as agreement.
-Sigstore bundles are not here: Kyverno's command line takes its trusted root for them from the network.
+Kyverno's command line takes the trusted root for a sigstore bundle from the network, so bundles are asked of cosign 3
+instead (``verify --local-image --trusted-root``), whose sigstore-go is an older version of the library Kyverno has.
+Not made up there is what the two are told otherwise by their own code: timestamps of an RFC 3161 authority, and a
+bundle signed by a key whose log entry has no signed timestamp (Kyverno asks for one, cosign does not).
 
 Usage:
-  python scripts/verify_images_parity.py --kyverno <kyverno 1.19 binary> [--rounds N] [--seed N] [--family NAME]
+  python scripts/verify_images_parity.py --kyverno <kyverno 1.19 binary> [--cosign3 <cosign 3 binary>]
+      [--rounds N] [--seed N] [--family NAME]
 """
 
 from __future__ import annotations
@@ -50,7 +56,7 @@ import yaml
 
 from kube_noob import cosign_verify as cv
 from kube_noob import kyverno_images as ki
-from kube_noob import vap
+from kube_noob import vap, x509
 
 Obj = dict[str, Any]
 AUTOGEN = "pod-policies.kyverno.io/autogen-controllers"
@@ -62,8 +68,8 @@ NOWHERE = "http://127.0.0.1:9"
 class Lab:
     """The evidence, the registry that serves it, and the two parties."""
 
-    def __init__(self, kyverno: str, work: Path) -> None:
-        self.kyverno, self.work = kyverno, work
+    def __init__(self, kyverno: str, work: Path, cosign3: str = "") -> None:
+        self.kyverno, self.work, self.cosign3 = kyverno, work, cosign3
         self.saved = made.Saved(work / "evidence")
         self.said = ""
         lab = self
@@ -506,14 +512,109 @@ def shape(rnd: random.Random, lab: Lab, score: Score) -> None:
     score.hold("shape", lab, [rule], [workload("Pod", f"pod{i}", [image]) for i, image in enumerate(images)], {})
 
 
+def _changed_bundle(rnd: random.Random, whole: Obj, keyed: bool) -> None:
+    """One thing changed in a bundle, or nothing."""
+    material = whole["verificationMaterial"]
+    logged = material["tlogEntries"]
+    entry = rnd.choice(logged) if logged else {}
+    stranger = {**copy.deepcopy(entry), "logId": {"keyId": made.b64(b"x" * 32)}, "logIndex": "5"}
+    proof, body = entry.get("inclusionProof") or {}, entry.get("canonicalizedBody", "")
+    changes: list[Callable[[], Any]] = [
+        lambda: None,
+        lambda: logged.append(stranger),
+        lambda: logged.append({**stranger, "canonicalizedBody": made.b64(b"{}")}),
+        lambda: logged.append(copy.deepcopy(entry)),
+        logged.clear,
+        lambda: proof.update(checkpoint={}),
+        lambda: proof.update(treeSize="2"),
+        lambda: proof.update(rootHash=made.b64(b"y" * 32)),
+        lambda: entry.pop("inclusionProof", None),
+        lambda: None if keyed else entry.pop("inclusionPromise", None),
+        lambda: entry.update(logIndex=rnd.choice([0, "1", "0_0", " 0", -1, "x", 0.5, None])),
+        lambda: entry.update(integratedTime=rnd.choice(["0", 0, "1", None, str(NOW + 9)])),
+        lambda: entry.pop("kindVersion", None),
+        lambda: material.update(publicKey={"hint": "x"}),
+        lambda: material.pop("certificate", None),
+        lambda: whole.update(messageSignature={"signature": "AAAA"}),
+        lambda: whole.update(extra=1),
+        lambda: whole.update(mediaType="application/vnd.dev.sigstore.bundle.v0.4+json"),
+        lambda: whole["dsseEnvelope"].update(payloadType="text/plain"),
+        lambda: whole["dsseEnvelope"]["signatures"].append(whole["dsseEnvelope"]["signatures"][0]),
+        whole["dsseEnvelope"]["signatures"].clear,
+        lambda: entry.update(canonicalizedBody=body.rstrip("=").translate({43: "-", 47: "_"})),
+    ]  # fmt: skip
+    rnd.choice(changes)()
+
+
+def bundles(rnd: random.Random, lab: Lab, score: Score) -> None:
+    if not lab.cosign3:
+        return
+    start = {"start": "2020-01-01T00:00:00Z"}
+    keyed = rnd.random() < 0.3
+    cert = None if keyed else _leaf(rnd) if rnd.random() < 0.3 else made.certificate(
+        "leaf", A, MID, NOW - 3600, NOW + 3600, [(made.URI, WHO.encode())])  # fmt: skip
+    subject = rnd.choice([{}] * 8 + [{"subject": [{"name": "x", "digest": {"sha256": "0" * 64}}]}, {"subject": []}])
+    more = rnd.choice([
+        {}, {}, {}, {}, {}, {}, {}, {"key_id": "SHA256:other"}, {"key_id": cv._ssh_fingerprint(x509.public_key(A.der))},
+        {"origin": "rekor.example"}, {"witness": "\u2014 witness.example AAAAAAAA\n"},
+    ])  # fmt: skip
+    whole: Obj = {}
+
+    def attached(d: str) -> list[Obj]:
+        said = made.statement(d, {"a": 1}, "https://sigstore.dev/cosign/sign/v1", **subject)
+        log = rnd.choice([LOG] * 15 + [OTHER_LOG])
+        whole.update(made.bundle(rnd.choice([A] * 15 + [B]), said, log, NOW - 60, cert, **more))
+        for _ in range(rnd.choice((0, 0, 1, 1, 2))):
+            _changed_bundle(rnd, whole, keyed)
+        return [whole]
+
+    repository = f"{lab.host}/org/app"
+    digest = lab.saved.image(repository, bundles=attached)
+    root = made.trusted_root(
+        LOG,
+        rnd.choice([[[MID, ROOT]]] * 9 + [[[STRANGER], [MID, ROOT]], [[MID, STRANGER], [ROOT]], [[ROOT]], [[MID]]]),
+        rnd.choice([start] * 12 + [{**start, "end": "2023-01-01T00:00:00Z"}, {"start": "2099-01-01T00:00:00Z"}, {},
+                                  {**start, "end": "2099-01-01T00:00:00Z"}]))  # fmt: skip
+    trusted, key = lab.work / "root.json", lab.work / "key.pub"
+    trusted.write_text(json.dumps(root))
+    key.write_text(A.pem)
+    who = ["--key", str(key)] if keyed else ["--certificate-identity", WHO, "--certificate-oidc-issuer", ISSUER]
+    layout = next((lab.saved.root / repository).iterdir())
+    env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    done = subprocess.run(
+        [lab.cosign3, "verify", "--local-image", *who, "--trusted-root", str(trusted), "--insecure-ignore-sct=true",
+         str(layout)], capture_output=True, text=True, timeout=120, check=False,
+        env={**env, "HOME": str(lab.work), "TUF_ROOT": str(lab.work / "tuf")})  # fmt: skip
+    takes = done.returncode == 0
+    said = (done.stderr.strip().splitlines() or [""])[-1][:200]
+    try:
+        trust = cv.load_trusted_root(trusted.read_text())
+    except cv.Unreadable as exc:
+        mine, why = "trusted root not read", str(exc)
+    else:
+        asked = {"key": A.pem} if keyed else {"subject": WHO, "issuer": ISSUER}
+        found = cv.Evidence(lab.saved.root).get(repository, digest)
+        got = cv.verify_signatures(found, digest, cv.Options(bundle=True, trust=trust, now=NOW, **asked))
+        mine, why = got.status, got.detail
+    score.pairs["bundles"] += 1
+    score.table[mine, "takes it (cosign 3)" if takes else "refuses it (cosign 3)"] += 1
+    line = f"bundles: kube-noob {mine} ({why[:140]}), cosign {'takes it' if takes else f'refuses it ({said})'}"
+    if mine == cv.VERIFIED and not takes:
+        score.note("let through", line, [root, whole], {"key": keyed})
+    if mine in {cv.FAILED, "trusted root not read"} and takes:
+        score.note("refused too much", line, [root, whole], {"key": keyed})
+
+
 FAMILIES: dict[str, Callable[[random.Random, Lab, Score], None]] = {
     "entries": entries, "conditions": conditions, "damage": damage, "match": match, "shape": shape,
+    "bundles": bundles,
 }  # fmt: skip
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", maxsplit=1)[0])
     parser.add_argument("--kyverno", required=True, help="the kyverno 1.19 command line")
+    parser.add_argument("--cosign3", default="", help="a cosign 3 binary, to ask about sigstore bundles")
     parser.add_argument("--rounds", type=int, default=60, help="policies of each family (default 60)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--family", choices=sorted(FAMILIES), action="append")
@@ -521,7 +622,7 @@ def main() -> int:
     args = parser.parse_args()
     score = Score()
     with tempfile.TemporaryDirectory() as work:
-        lab = Lab(args.kyverno, Path(work))
+        lab = Lab(args.kyverno, Path(work), args.cosign3)
         for name in args.family or FAMILIES:
             rnd = random.Random(f"{args.seed}/{name}")  # noqa: S311 -- made-up policies, not keys
             for _ in range(args.rounds):
