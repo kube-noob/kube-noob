@@ -7159,7 +7159,8 @@ def _decoy_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
 
     ns, slash, name = a.decoy.partition("/")
     # The Secret is named after it with `-token`, and a name is at most 253 characters.
-    if not slash or not all(re.match(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z", x) for x in (ns, name)):
+    word = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+    if not slash or not word.match(ns) or not word.match(name):
         raise ConfigError("name it as NAMESPACE/NAME, in lower case letters, digits and dashes")
     if a.decoy_cmd == "check":
         files = [(f, _read(f).split("\n")) for f in a.audit_log]
