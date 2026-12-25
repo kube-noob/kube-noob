@@ -288,8 +288,8 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   the package's.
 - `policy compile`, `policy test` and `policy admit` (CLI; `kube_noob.kyverno_compile`, `kube_noob.kyverno_patterns`,
   `kube_noob.kyverno_conditions`, `kube_noob.kyverno_jmespath`, `kube_noob.kyverno_foreach`,
-  `kube_noob.kyverno_context`, `kube_noob.kyverno_image_parts`, `kube_noob.goyaml`, `kube_noob.vap`,
-  `kube_noob.cel`, `kube_noob.re2`) read policies, ConfigMaps and manifests as bounded YAML and apply nothing. What a
+  `kube_noob.kyverno_context`, `kube_noob.kyverno_image_parts`, `kube_noob.kyverno_podsecurity`, `kube_noob.goyaml`,
+  `kube_noob.vap`, `kube_noob.cel`, `kube_noob.re2`) read policies, ConfigMaps and manifests as bounded YAML and apply nothing. What a
   rule would look up in a cluster is not looked up: a ConfigMap comes from the file named with `--config-map` or stays
   the cluster's, and a call of the API server is refused with its address. A Kyverno PolicyException
   (`kube_noob.kyverno_exceptions`) is followed only from a file named with `--exception`. `cel` is a reader for
