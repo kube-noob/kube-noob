@@ -1,0 +1,9 @@
+{"m": {"x": {"y": 1}, "a": 1, "b": "two", "empty": {}, "nul": null},
+ "l": ["a", "b", "c"], "nums": [3, 1, 2], "mixed": [1, "a", true, null, 1.5], "nolist": [], "dups": ["a", "b", "a"],
+ "nested": [[1, 2], [3]], "objs": [{"name": "a", "v": 1, "on": true}, {"name": "b", "v": 2}, {"name": "c", "v": 3, "on": false}],
+ "n": null, "s": "abc", "empty": "", "i": 1, "zero": 0, "neg": -7, "f": 1.5, "b": true, "no": false,
+ "big": 5000000000, "max": 9223372036854775807, "whole": 3.0, "tiny": 1e-07, "huge": 1e+21, "million": 1000000.5,
+ "q": "1Gi", "cpu": "250m", "dur": "1h30m", "ts": "2026-12-25T02:30:00Z", "url": "https://user@example.com:8443/a%20b/c?x=1&y=2",
+ "image": "registry.io/team/app:1.2.3", "multi": "line one\nline two", "uni": "héllo wörld ✓", "spaces": "  padded  ",
+ "numstr": "42", "floatstr": "4.5", "hex": "0x1F", "exp": "1e400", "upper": "MiXeD", "csv": "a,b,,c",
+ "labels": {"app": "web", "tier": "front", "app.kubernetes.io/name": "shop"}}

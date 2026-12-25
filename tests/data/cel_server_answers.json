@@ -1,0 +1,3177 @@
+{
+ "kubernetes": "v1.35.0",
+ "answers": [
+  [
+   "1 + 2 == 3",
+   true
+  ],
+  [
+   "7 / 2 == 3",
+   true
+  ],
+  [
+   "-7 / 2 == -3",
+   true
+  ],
+  [
+   "7 % 3 == 1",
+   true
+  ],
+  [
+   "-7 % 3 == -1",
+   true
+  ],
+  [
+   "object.spec.i / object.spec.zero == 0",
+   "error: division by zero"
+  ],
+  [
+   "object.spec.i % object.spec.zero == 0",
+   "error: modulus by zero"
+  ],
+  [
+   "object.spec.max + object.spec.i > 0",
+   "error: integer overflow"
+  ],
+  [
+   "object.spec.max * 2 > 0",
+   "error: integer overflow"
+  ],
+  [
+   "-object.spec.max - 2 < 0",
+   "error: integer overflow"
+  ],
+  [
+   "object.spec.f / 0.0 > 1.0",
+   true
+  ],
+  [
+   "1.5 + 1.5 == 3.0",
+   true
+  ],
+  [
+   "2 * 3.0 == 6.0",
+   "refused: spec.validations[1].expression: Invalid value: \"2 * 3.0 == 6.0\": compilation failed: ERROR: <input>:1:3: found no matching overload for '_*_' applied to '(int, double)' | 2 * 3.0 == 6.0 | ..^"
+  ],
+  [
+   "object.spec.i + object.spec.f == 2.5",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.i + 1 == 2",
+   true
+  ],
+  [
+   "1u + 2u == 3u",
+   true
+  ],
+  [
+   "1u - 2u == 0u",
+   "error: unsigned integer overflow"
+  ],
+  [
+   "object.spec.i == 1u",
+   true
+  ],
+  [
+   "object.spec.i < 2u",
+   true
+  ],
+  [
+   "object.spec.f < 2",
+   true
+  ],
+  [
+   "object.spec.f > 1u",
+   true
+  ],
+  [
+   "object.spec.i == 1.0",
+   true
+  ],
+  [
+   "object.spec.whole == 3",
+   true
+  ],
+  [
+   "object.spec.big > 2147483647",
+   true
+  ],
+  [
+   "\"a\" + \"b\" == \"ab\"",
+   true
+  ],
+  [
+   "[1] + [2] == [1, 2]",
+   true
+  ],
+  [
+   "object.spec.s + 1 == \"abc1\"",
+   "refused: spec.validations[3].expression: Invalid value: \"object.spec.s + 1 == \\\"abc1\\\"\": compilation failed: ERROR: <input>:1:19: found no matching overload for '_==_' applied to '(int, string)' | object.spec.s + 1 == \"abc1\" | ..................^ * spec.validations[4].expression: Invalid value: \"object.spec."
+  ],
+  [
+   "object.spec.s * 2 == \"abcabc\"",
+   "refused: spec.validations[4].expression: Invalid value: \"object.spec.s * 2 == \\\"abcabc\\\"\": compilation failed: ERROR: <input>:1:19: found no matching overload for '_==_' applied to '(int, string)' | object.spec.s * 2 == \"abcabc\" | ..................^ * spec.validations[8].expression: Invalid value: \"!!object"
+  ],
+  [
+   "-object.spec.s == \"x\"",
+   "error: no such overload"
+  ],
+  [
+   "!object.spec.i",
+   "error: no such overload"
+  ],
+  [
+   "!object.spec.b == false",
+   true
+  ],
+  [
+   "!!object.spec.b",
+   "refused: spec.validations[8].expression: Invalid value: \"!!object.spec.b\": must evaluate to bool but got dyn"
+  ],
+  [
+   "object.spec.s == \"abc\"",
+   true
+  ],
+  [
+   "object.spec.s != \"abc\"",
+   false
+  ],
+  [
+   "object.spec.s == 1",
+   false
+  ],
+  [
+   "object.spec.s != 1",
+   true
+  ],
+  [
+   "object.spec.n == null",
+   true
+  ],
+  [
+   "object.spec.s == null",
+   false
+  ],
+  [
+   "object.spec.n != null",
+   false
+  ],
+  [
+   "object.spec.m == {\"x\": {\"y\": 1}, \"a\": 1, \"b\": \"two\", \"empty\": {}, \"nul\": null}",
+   "refused: spec.validations[4].expression: Invalid value: \"object.spec.m == {\\\"x\\\": {\\\"y\\\": 1}, \\\"a\\\": 1, \\\"b\\\": \\\"two\\\", \\\"empty\\\": {}, \\\"nul\\\": null}\": compilation failed: ERROR: <input>:1:39: expected type 'map(string, int)' but found 'int' | object.spec.m == {\"x\": {\"y\": 1}, \"a\": 1, \"b\": \"two\", \"empty\": {},"
+  ],
+  [
+   "object.spec.l == [\"a\", \"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.l == [\"c\", \"b\", \"a\"]",
+   false
+  ],
+  [
+   "object.spec.nums == [3, 1, 2]",
+   true
+  ],
+  [
+   "object.spec.nums == [3.0, 1.0, 2.0]",
+   true
+  ],
+  [
+   "object.spec.b == true",
+   true
+  ],
+  [
+   "object.spec.b == \"true\"",
+   false
+  ],
+  [
+   "object.spec.i == true",
+   false
+  ],
+  [
+   "object.spec.s < \"abd\"",
+   true
+  ],
+  [
+   "object.spec.s < \"ab\"",
+   false
+  ],
+  [
+   "object.spec.s < 5",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.b < true",
+   false
+  ],
+  [
+   "object.spec.no < object.spec.b",
+   true
+  ],
+  [
+   "object.spec.l < object.spec.l",
+   "error: no such overload: _<_"
+  ],
+  [
+   "object.spec.n < 1",
+   "error: no such overload: _<_"
+  ],
+  [
+   "object.spec.i <= 1",
+   true
+  ],
+  [
+   "object.spec.i >= 2",
+   false
+  ],
+  [
+   "\"a\" < \"B\"",
+   false
+  ],
+  [
+   "\"é\" > \"z\"",
+   true
+  ],
+  [
+   "true || object.spec.nope",
+   true
+  ],
+  [
+   "object.spec.nope || true",
+   true
+  ],
+  [
+   "false || object.spec.nope",
+   "error: no such key: nope"
+  ],
+  [
+   "false && object.spec.nope",
+   false
+  ],
+  [
+   "object.spec.nope && false",
+   false
+  ],
+  [
+   "true && object.spec.nope",
+   "error: no such key: nope"
+  ],
+  [
+   "object.spec.nope == 1 || object.spec.i == 1",
+   true
+  ],
+  [
+   "object.spec.nope == 1 && object.spec.i == 2",
+   false
+  ],
+  [
+   "object.spec.b ? true : object.spec.nope",
+   "refused: spec.validations[7].expression: Invalid value: \"object.spec.b ? true : object.spec.nope\": must evaluate to bool but got dyn * spec.validations[8].expression: Invalid value: \"object.spec.no ? object.spec.nope : true\": must evaluate to bool but got dyn * spec.validations[12].expression: Invalid value:"
+  ],
+  [
+   "object.spec.no ? object.spec.nope : true",
+   "refused: spec.validations[8].expression: Invalid value: \"object.spec.no ? object.spec.nope : true\": must evaluate to bool but got dyn * spec.validations[12].expression: Invalid value: \"(object.spec.b ? 1 : \\\"a\\\") == 1\": compilation failed: ERROR: <input>:1:16: found no matching overload for '_?_:_' applied t"
+  ],
+  [
+   "object.spec.nope ? true : true",
+   "error: no such key: nope"
+  ],
+  [
+   "object.spec.i ? true : false",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.b ? 1 == 1 : \"a\" == \"a\"",
+   true
+  ],
+  [
+   "(object.spec.b ? 1 : \"a\") == 1",
+   "refused: spec.validations[12].expression: Invalid value: \"(object.spec.b ? 1 : \\\"a\\\") == 1\": compilation failed: ERROR: <input>:1:16: found no matching overload for '_?_:_' applied to '(dyn, int, string)' | (object.spec.b ? 1 : \"a\") == 1 | ...............^"
+  ],
+  [
+   "(object.spec.no ? 1 : \"a\") == \"a\"",
+   "refused: spec.validations[1].expression: Invalid value: \"(object.spec.no ? 1 : \\\"a\\\") == \\\"a\\\"\": compilation failed: ERROR: <input>:1:17: found no matching overload for '_?_:_' applied to '(dyn, int, string)' | (object.spec.no ? 1 : \"a\") == \"a\" | ................^"
+  ],
+  [
+   "has(object.spec.s)",
+   true
+  ],
+  [
+   "has(object.spec.nope)",
+   false
+  ],
+  [
+   "has(object.spec.n)",
+   true
+  ],
+  [
+   "has(object.spec.m.x)",
+   true
+  ],
+  [
+   "has(object.spec.m.x.y)",
+   true
+  ],
+  [
+   "has(object.spec.m.zz)",
+   false
+  ],
+  [
+   "has(object.spec.m.nul)",
+   true
+  ],
+  [
+   "has(object.spec.nope.deeper)",
+   "error: no such key: nope"
+  ],
+  [
+   "has(object.spec.s.field)",
+   false
+  ],
+  [
+   "has(object.spec.l.field)",
+   "error: unsupported index type 'string' in list"
+  ],
+  [
+   "has(object.spec.i.field)",
+   false
+  ],
+  [
+   "has(object.spec.n.field)",
+   false
+  ],
+  [
+   "!has(object.spec.nope) || object.spec.nope == 1",
+   true
+  ],
+  [
+   "has(object.spec.labels.app)",
+   true
+  ],
+  [
+   "has(object.metadata.name)",
+   true
+  ],
+  [
+   "has(object.metadata.labels)",
+   false
+  ],
+  [
+   "has(object.status)",
+   false
+  ],
+  [
+   "object.spec.m.x.y == 1",
+   true
+  ],
+  [
+   "object.spec.m[\"x\"][\"y\"] == 1",
+   true
+  ],
+  [
+   "object.spec.m[\"zz\"] == 1",
+   "error: no such key: zz"
+  ],
+  [
+   "object.spec.m.zz == 1",
+   "error: no such key: zz"
+  ],
+  [
+   "object.spec.l[0] == \"a\"",
+   true
+  ],
+  [
+   "object.spec.l[2] == \"c\"",
+   true
+  ],
+  [
+   "object.spec.l[3] == \"c\"",
+   "error: index out of bounds: 3"
+  ],
+  [
+   "object.spec.l[-1] == \"c\"",
+   "error: index out of bounds: -1"
+  ],
+  [
+   "object.spec.l[1.0] == \"b\"",
+   true
+  ],
+  [
+   "object.spec.l[\"0\"] == \"a\"",
+   "error: unsupported index type 'string' in list"
+  ],
+  [
+   "object.spec.l[1u] == \"b\"",
+   true
+  ],
+  [
+   "object.spec.m[1] == 1",
+   "error: no such key: 1"
+  ],
+  [
+   "object.spec.s[0] == \"a\"",
+   "error: no such key: 0"
+  ],
+  [
+   "object.spec.n.x == 1",
+   "error: no such key: x"
+  ],
+  [
+   "object.spec.i.x == 1",
+   "error: no such key: x"
+  ],
+  [
+   "object.spec.labels[\"app.kubernetes.io/name\"] == \"shop\"",
+   true
+  ],
+  [
+   "object.spec.objs[1].name == \"b\"",
+   true
+  ],
+  [
+   "object.spec.objs[1].on == true",
+   "error: no such key: on"
+  ],
+  [
+   "object.spec.nested[1][0] == 3",
+   true
+  ],
+  [
+   "\"a\" in object.spec.l",
+   true
+  ],
+  [
+   "\"z\" in object.spec.l",
+   false
+  ],
+  [
+   "1 in object.spec.nums",
+   true
+  ],
+  [
+   "1.0 in object.spec.nums",
+   true
+  ],
+  [
+   "\"1\" in object.spec.nums",
+   false
+  ],
+  [
+   "null in object.spec.mixed",
+   true
+  ],
+  [
+   "\"x\" in object.spec.m",
+   true
+  ],
+  [
+   "\"y\" in object.spec.m",
+   false
+  ],
+  [
+   "1 in object.spec.m",
+   false
+  ],
+  [
+   "\"a\" in object.spec.s",
+   "error: no such overload"
+  ],
+  [
+   "\"a\" in object.spec.n",
+   "error: no such overload"
+  ],
+  [
+   "\"a\" in object.spec.nolist",
+   false
+  ],
+  [
+   "size(object.spec.l) == 3",
+   true
+  ],
+  [
+   "object.spec.l.size() == 3",
+   true
+  ],
+  [
+   "size(object.spec.s) == 3",
+   true
+  ],
+  [
+   "size(object.spec.uni) == 13",
+   true
+  ],
+  [
+   "size(object.spec.m) == 5",
+   true
+  ],
+  [
+   "size(object.spec.nolist) == 0",
+   true
+  ],
+  [
+   "size(object.spec.i) == 1",
+   "error: no such overload: size"
+  ],
+  [
+   "size(object.spec.n) == 0",
+   "error: no such overload: size"
+  ],
+  [
+   "size(object.spec.empty) == 0",
+   true
+  ],
+  [
+   "object.spec.l.all(x, x != \"z\")",
+   true
+  ],
+  [
+   "object.spec.l.all(x, x == \"a\")",
+   false
+  ],
+  [
+   "object.spec.nolist.all(x, x == \"a\")",
+   true
+  ],
+  [
+   "object.spec.l.exists(x, x == \"b\")",
+   true
+  ],
+  [
+   "object.spec.l.exists(x, x == \"z\")",
+   false
+  ],
+  [
+   "object.spec.nolist.exists(x, true)",
+   false
+  ],
+  [
+   "object.spec.l.exists_one(x, x == \"b\")",
+   true
+  ],
+  [
+   "object.spec.dups.exists_one(x, x == \"a\")",
+   false
+  ],
+  [
+   "object.spec.l.existsOne(x, x == \"b\")",
+   "refused: spec.validations[7].expression: Invalid value: \"object.spec.l.existsOne(x, x == \\\"b\\\")\": compilation failed: ERROR: <input>:1:24: undeclared reference to 'existsOne' (in container '') | object.spec.l.existsOne(x, x == \"b\") | .......................^ ERROR: <input>:1:25: undeclared reference to 'x' ("
+  ],
+  [
+   "object.spec.l.map(x, x + \"!\") == [\"a!\", \"b!\", \"c!\"]",
+   true
+  ],
+  [
+   "object.spec.nums.map(x, x > 1, x * 10) == [30, 20]",
+   true
+  ],
+  [
+   "object.spec.nums.filter(x, x > 1) == [3, 2]",
+   true
+  ],
+  [
+   "object.spec.m.all(k, k != \"\")",
+   true
+  ],
+  [
+   "object.spec.m.exists(k, k == \"a\")",
+   true
+  ],
+  [
+   "object.spec.m.map(k, k).size() == 5",
+   true
+  ],
+  [
+   "object.spec.m.filter(k, k == \"a\") == [\"a\"]",
+   true
+  ],
+  [
+   "object.spec.labels.all(k, object.spec.labels[k] != \"\")",
+   true
+  ],
+  [
+   "object.spec.mixed.all(x, x == 1)",
+   false
+  ],
+  [
+   "object.spec.mixed.exists(x, x == 1.5)",
+   true
+  ],
+  [
+   "object.spec.mixed.all(x, x > 0)",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.mixed.exists(x, x > 1)",
+   true
+  ],
+  [
+   "object.spec.mixed.exists(x, x.startsWith(\"a\"))",
+   true
+  ],
+  [
+   "object.spec.mixed.all(x, x.startsWith(\"a\"))",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.mixed.exists_one(x, x == 1)",
+   true
+  ],
+  [
+   "object.spec.mixed.exists_one(x, x > 0)",
+   "error: no such overload: _>_"
+  ],
+  [
+   "object.spec.mixed.map(x, type(x) == int).size() == 5",
+   true
+  ],
+  [
+   "object.spec.mixed.filter(x, x > 0).size() == 2",
+   "error: no such overload: _>_"
+  ],
+  [
+   "object.spec.objs.all(o, has(o.name))",
+   true
+  ],
+  [
+   "object.spec.objs.all(o, has(o.on))",
+   false
+  ],
+  [
+   "object.spec.objs.all(o, o.on)",
+   false
+  ],
+  [
+   "object.spec.objs.exists(o, o.on)",
+   true
+  ],
+  [
+   "object.spec.objs.all(o, !has(o.on) || o.on)",
+   false
+  ],
+  [
+   "object.spec.objs.filter(o, has(o.on)).map(o, o.name) == [\"a\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.objs.map(o, o.v).exists(v, v == 3)",
+   true
+  ],
+  [
+   "object.spec.nested.all(inner, inner.all(x, x > 0))",
+   true
+  ],
+  [
+   "object.spec.nested.map(inner, inner.size()) == [2, 1]",
+   true
+  ],
+  [
+   "object.spec.s.all(c, c == \"a\")",
+   "error: got 'types.String', expected iterable type"
+  ],
+  [
+   "object.spec.i.all(c, c == 1)",
+   "error: got 'types.Int', expected iterable type"
+  ],
+  [
+   "object.spec.n.all(c, c == 1)",
+   "error: got 'types.Null', expected iterable type"
+  ],
+  [
+   "object.spec.l.all(x, y, x >= 0 && y != \"\")",
+   true
+  ],
+  [
+   "object.spec.l.exists(i, v, i == 2 && v == \"c\")",
+   true
+  ],
+  [
+   "object.spec.m.all(k, v, k != \"\" && v != \"zz\")",
+   true
+  ],
+  [
+   "object.spec.l.transformList(i, v, v + string(i)) == [\"a0\", \"b1\", \"c2\"]",
+   true
+  ],
+  [
+   "object.spec.l.transformList(i, v, i > 0, v) == [\"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.labels.transformMap(k, v, v + \"!\")[\"app\"] == \"web!\"",
+   true
+  ],
+  [
+   "object.spec.l.transformMap(i, v, v)[0] == \"a\"",
+   true
+  ],
+  [
+   "object.spec.labels.transformMapEntry(k, v, {v: k})[\"web\"] == \"app\"",
+   true
+  ],
+  [
+   "[1, 2, 3].all(x, x > 0)",
+   true
+  ],
+  [
+   "[1, 2, 3].exists(x, x / 0 == 1 || x == 2)",
+   true
+  ],
+  [
+   "[1, 2, 3].all(x, x / 0 == 1 && x == 5)",
+   false
+  ],
+  [
+   "[1, 2, 3].exists(x, x / (x - 1) == 2)",
+   true
+  ],
+  [
+   "[1, 2, 3].all(x, x / (x - 1) > 0)",
+   "error: division by zero"
+  ],
+  [
+   "[1, 2, 3].exists_one(x, x / (x - 1) == 2)",
+   "error: division by zero"
+  ],
+  [
+   "type(object.spec.i) == int",
+   true
+  ],
+  [
+   "type(object.spec.f) == double",
+   true
+  ],
+  [
+   "type(object.spec.whole) == double",
+   false
+  ],
+  [
+   "type(object.spec.s) == string",
+   true
+  ],
+  [
+   "type(object.spec.b) == bool",
+   true
+  ],
+  [
+   "type(object.spec.n) == null_type",
+   true
+  ],
+  [
+   "type(object.spec.l) == list",
+   true
+  ],
+  [
+   "type(object.spec.m) == map",
+   true
+  ],
+  [
+   "type(object.spec.big) == int",
+   true
+  ],
+  [
+   "type(1u) == uint",
+   true
+  ],
+  [
+   "type(type(1)) == type",
+   true
+  ],
+  [
+   "type(object.spec.i) == type(object.spec.big)",
+   true
+  ],
+  [
+   "type(object.spec.i) == type(object.spec.f)",
+   false
+  ],
+  [
+   "type(object.spec.i) == \"int\"",
+   "refused: spec.validations[5].expression: Invalid value: \"type(object.spec.i) == \\\"int\\\"\": compilation failed: ERROR: <input>:1:21: found no matching overload for '_==_' applied to '(type(dyn), string)' | type(object.spec.i) == \"int\" | ....................^ * spec.validations[6].expression: Invalid value: \"st"
+  ],
+  [
+   "string(type(object.spec.i)) == \"int\"",
+   "refused: spec.validations[6].expression: Invalid value: \"string(type(object.spec.i)) == \\\"int\\\"\": compilation failed: ERROR: <input>:1:7: found no matching overload for 'string' applied to '(type(dyn))' | string(type(object.spec.i)) == \"int\" | ......^"
+  ],
+  [
+   "type(object) == map",
+   true
+  ],
+  [
+   "type(duration(\"1s\")) == google.protobuf.Duration",
+   true
+  ],
+  [
+   "type(timestamp(\"2026-01-01T00:00:00Z\")) == google.protobuf.Timestamp",
+   true
+  ],
+  [
+   "type(optional.none()) == optional_type",
+   true
+  ],
+  [
+   "type(quantity(\"1\")) == type(quantity(\"2\"))",
+   true
+  ],
+  [
+   "int(\"42\") == 42",
+   true
+  ],
+  [
+   "int(object.spec.numstr) == 42",
+   true
+  ],
+  [
+   "int(\" 42\") == 42",
+   "refused: spec.validations[2].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[3].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[4].expression: Internal error: pr"
+  ],
+  [
+   "int(\"4.5\") == 4",
+   "refused: spec.validations[3].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[4].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[7].expression: Internal error: pr"
+  ],
+  [
+   "int(\"0x1F\") == 31",
+   "refused: spec.validations[4].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[7].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[10].expression: Internal error: p"
+  ],
+  [
+   "int(\"+5\") == 5",
+   true
+  ],
+  [
+   "int(\"-5\") == -5",
+   true
+  ],
+  [
+   "int(\"\") == 0",
+   "refused: spec.validations[7].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[10].expression: Internal error: program instantiation failed: integer overflow"
+  ],
+  [
+   "int(object.spec.f) == 1",
+   true
+  ],
+  [
+   "int(-1.5) == -1",
+   true
+  ],
+  [
+   "int(1e30) == 0",
+   "refused: spec.validations[10].expression: Internal error: program instantiation failed: integer overflow"
+  ],
+  [
+   "int(object.spec.b) == 1",
+   "error: no such overload: int(bool)"
+  ],
+  [
+   "int(object.spec.n) == 0",
+   "error: no such overload: int(null_type)"
+  ],
+  [
+   "int(1u) == 1",
+   true
+  ],
+  [
+   "int(timestamp(\"1970-01-01T00:01:00Z\")) == 60",
+   true
+  ],
+  [
+   "uint(5) == 5u",
+   true
+  ],
+  [
+   "uint(-5) == 5u",
+   "refused: spec.validations[4].expression: Internal error: program instantiation failed: unsigned integer overflow * spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[9].expression: Internal error: program instantiat"
+  ],
+  [
+   "uint(\"7\") == 7u",
+   true
+  ],
+  [
+   "double(\"4.5\") == 4.5",
+   true
+  ],
+  [
+   "double(object.spec.floatstr) == 4.5",
+   true
+  ],
+  [
+   "double(\"1e400\") > 1.0",
+   "refused: spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[9].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"abc\") == 0.0",
+   "refused: spec.validations[9].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"inf\") > 1.0",
+   true
+  ],
+  [
+   "double(\"NaN\") == double(\"NaN\")",
+   false
+  ],
+  [
+   "double(\"NaN\") != double(\"NaN\")",
+   true
+  ],
+  [
+   "double(\"0x1p4\") == 16.0",
+   true
+  ],
+  [
+   "double(\" 1\") == 1.0",
+   "refused: spec.validations[2].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"1_000\") == 1000.0",
+   true
+  ],
+  [
+   "double(\"1.\") == 1.0",
+   true
+  ],
+  [
+   "double(\".5\") == 0.5",
+   true
+  ],
+  [
+   "double(\"+.5e1\") == 5.0",
+   true
+  ],
+  [
+   "double(1) == 1.0",
+   true
+  ],
+  [
+   "double(1u) == 1.0",
+   true
+  ],
+  [
+   "double(object.spec.b) == 1.0",
+   "error: no such overload: double(bool)"
+  ],
+  [
+   "string(1) == \"1\"",
+   true
+  ],
+  [
+   "string(-7) == \"-7\"",
+   true
+  ],
+  [
+   "string(1.5) == \"1.5\"",
+   true
+  ],
+  [
+   "string(object.spec.whole) == \"3\"",
+   true
+  ],
+  [
+   "string(object.spec.tiny) == \"1e-07\"",
+   true
+  ],
+  [
+   "string(object.spec.huge) == \"1e+21\"",
+   true
+  ],
+  [
+   "string(object.spec.million) == \"1.0000005e+06\"",
+   true
+  ],
+  [
+   "string(100000.0) == \"100000\"",
+   true
+  ],
+  [
+   "string(1000000.0) == \"1e+06\"",
+   true
+  ],
+  [
+   "string(123456.75) == \"123456.75\"",
+   true
+  ],
+  [
+   "string(0.0001) == \"0.0001\"",
+   true
+  ],
+  [
+   "string(0.00001) == \"1e-05\"",
+   true
+  ],
+  [
+   "string(-0.5) == \"-0.5\"",
+   true
+  ],
+  [
+   "string(1e100) == \"1e+100\"",
+   true
+  ],
+  [
+   "string(0.1 + 0.2) == \"0.30000000000000004\"",
+   true
+  ],
+  [
+   "string(true) == \"true\"",
+   true
+  ],
+  [
+   "string(object.spec.n) == \"null\"",
+   "error: no such overload: string(null_type)"
+  ],
+  [
+   "string(1u) == \"1\"",
+   true
+  ],
+  [
+   "string(\"x\") == \"x\"",
+   true
+  ],
+  [
+   "string(object.spec.l) == \"x\"",
+   "error: no such overload: string(list)"
+  ],
+  [
+   "string(duration(\"90s\")) == \"90s\"",
+   true
+  ],
+  [
+   "string(duration(\"1h30m\")) == \"5400s\"",
+   true
+  ],
+  [
+   "string(duration(\"1500ms\")) == \"1.5s\"",
+   true
+  ],
+  [
+   "string(timestamp(\"2026-12-25T02:30:00Z\")) == \"2026-12-25T02:30:00Z\"",
+   true
+  ],
+  [
+   "bool(\"true\") == true",
+   true
+  ],
+  [
+   "bool(\"TRUE\") == true",
+   true
+  ],
+  [
+   "bool(\"True\") == true",
+   true
+  ],
+  [
+   "bool(\"t\") == true",
+   true
+  ],
+  [
+   "bool(\"1\") == true",
+   true
+  ],
+  [
+   "bool(\"yes\") == true",
+   "refused: spec.validations[3].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'bool' * spec.validations[6].expression: Invalid value: \"bool(1)\": compilation failed: ERROR: <input>:1:5: found no matching overload for 'bool' applied to '(int)' | bool(1) | ....^"
+  ],
+  [
+   "bool(\"false\") == false",
+   true
+  ],
+  [
+   "bool(object.spec.b)",
+   true
+  ],
+  [
+   "bool(1)",
+   "refused: spec.validations[6].expression: Invalid value: \"bool(1)\": compilation failed: ERROR: <input>:1:5: found no matching overload for 'bool' applied to '(int)' | bool(1) | ....^"
+  ],
+  [
+   "dyn(object.spec.i) == 1",
+   true
+  ],
+  [
+   "dyn(object.spec.s) < 5",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.s.contains(\"b\")",
+   true
+  ],
+  [
+   "object.spec.s.contains(\"\")",
+   true
+  ],
+  [
+   "object.spec.s.startsWith(\"ab\")",
+   true
+  ],
+  [
+   "object.spec.s.endsWith(\"bc\")",
+   true
+  ],
+  [
+   "object.spec.i.startsWith(\"1\")",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.n.startsWith(\"1\")",
+   "error: no such overload"
+  ],
+  [
+   "object.spec.s.startsWith(1)",
+   "refused: spec.validations[3].expression: Invalid value: \"object.spec.s.startsWith(1)\": compilation failed: ERROR: <input>:1:25: found no matching overload for 'startsWith' applied to 'dyn.(int)' | object.spec.s.startsWith(1) | ........................^ * spec.validations[8].expression: Invalid value: \"object"
+  ],
+  [
+   "object.spec.s.matches(\"^a.c$\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"b\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"^b\")",
+   false
+  ],
+  [
+   "object.spec.s.matches(\"\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"[\")",
+   "refused: spec.validations[8].expression: Invalid value: \"object.spec.s.matches(\\\"[\\\")\": compilation failed: ERROR: <input>:1:23: invalid matches argument | object.spec.s.matches(\"[\") | ......................^"
+  ],
+  [
+   "object.spec.s.matches(\"(?i)ABC\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"^line one$\")",
+   false
+  ],
+  [
+   "object.spec.multi.matches(\"(?m)^line one$\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"one.line\")",
+   false
+  ],
+  [
+   "object.spec.multi.matches(\"(?s)one.line\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"two$\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"^line\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"\\\\s\")",
+   true
+  ],
+  [
+   "object.spec.uni.matches(\"^h.llo\")",
+   true
+  ],
+  [
+   "object.spec.uni.matches(\"\\\\w+ \\\\w+\")",
+   true
+  ],
+  [
+   "object.spec.uni.matches(\"^\\\\w+ \")",
+   false
+  ],
+  [
+   "object.spec.uni.matches(\"h\\\\wllo\")",
+   false
+  ],
+  [
+   "object.spec.uni.matches(\"\\\\bllo\\\\b\")",
+   true
+  ],
+  [
+   "object.spec.uni.matches(\"[[:alpha:]]+\")",
+   true
+  ],
+  [
+   "object.spec.uni.matches(\"\\\\pL+ \\\\pL+\")",
+   true
+  ],
+  [
+   "object.spec.image.matches(\"^[a-z0-9.]+/[a-z]+/[a-z]+:[0-9.]+$\")",
+   true
+  ],
+  [
+   "object.spec.image.matches(\"^(registry\\\\.io|docker\\\\.io)/\")",
+   true
+  ],
+  [
+   "object.spec.image.matches(\":latest$|:[^:]*$\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"a{1,2}b+c?\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"(?P<first>a)bc\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"(a)\\\\1\")",
+   "refused: spec.validations[5].expression: Invalid value: \"object.spec.s.matches(\\\"(a)\\\\\\\\1\\\")\": compilation failed: ERROR: <input>:1:23: invalid matches argument | object.spec.s.matches(\"(a)\\\\1\") | ......................^ * spec.validations[6].expression: Invalid value: \"object.spec.s.matches(\\\"a(?=b)\\\")\": co"
+  ],
+  [
+   "object.spec.s.matches(\"a(?=b)\")",
+   "refused: spec.validations[6].expression: Invalid value: \"object.spec.s.matches(\\\"a(?=b)\\\")\": compilation failed: ERROR: <input>:1:23: invalid matches argument | object.spec.s.matches(\"a(?=b)\") | ......................^ * spec.validations[8].expression: Invalid value: \"object.spec.s.matches(\\\"\\\\\\\\Aabc\\\\\\\\Z\\\")"
+  ],
+  [
+   "object.spec.s.matches(\"\\\\Aabc\\\\z\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"\\\\Aabc\\\\Z\")",
+   "refused: spec.validations[8].expression: Invalid value: \"object.spec.s.matches(\\\"\\\\\\\\Aabc\\\\\\\\Z\\\")\": compilation failed: ERROR: <input>:1:23: invalid matches argument | object.spec.s.matches(\"\\\\Aabc\\\\Z\") | ......................^"
+  ],
+  [
+   "object.spec.s.matches(\"^\\\\x61bc$\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"^[\\\\d\\\\D]+$\")",
+   true
+  ],
+  [
+   "object.spec.numstr.matches(\"^\\\\d+$\")",
+   true
+  ],
+  [
+   "object.spec.s.matches(\"a.c\") && matches(object.spec.s, \"a.c\")",
+   true
+  ],
+  [
+   "object.spec.s.find(\"b.\") == \"bc\"",
+   true
+  ],
+  [
+   "object.spec.s.find(\"z\") == \"\"",
+   true
+  ],
+  [
+   "object.spec.csv.findAll(\"[a-z]\") == [\"a\", \"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.csv.findAll(\"[a-z]\", 2) == [\"a\", \"b\"]",
+   true
+  ],
+  [
+   "object.spec.csv.split(\",\") == [\"a\", \"b\", \"\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.csv.split(\",\", 2) == [\"a\", \"b,,c\"]",
+   true
+  ],
+  [
+   "object.spec.csv.split(\",\", 0) == []",
+   true
+  ],
+  [
+   "object.spec.csv.split(\",\", -1).size() == 4",
+   true
+  ],
+  [
+   "object.spec.s.split(\"\") == [\"a\", \"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.image.split(\"/\")[0] == \"registry.io\"",
+   true
+  ],
+  [
+   "object.spec.image.split(\":\")[1] == \"1.2.3\"",
+   true
+  ],
+  [
+   "object.spec.l.join(\",\") == \"a,b,c\"",
+   true
+  ],
+  [
+   "object.spec.l.join() == \"abc\"",
+   true
+  ],
+  [
+   "object.spec.nums.join(\",\") == \"3,1,2\"",
+   "error: no such overload: join(list, string)"
+  ],
+  [
+   "object.spec.s.indexOf(\"c\") == 2",
+   true
+  ],
+  [
+   "object.spec.s.indexOf(\"z\") == -1",
+   true
+  ],
+  [
+   "object.spec.s.indexOf(\"a\", 1) == -1",
+   true
+  ],
+  [
+   "object.spec.s.indexOf(\"\") == 0",
+   true
+  ],
+  [
+   "object.spec.dups.join(\"\").lastIndexOf(\"a\") == 2",
+   true
+  ],
+  [
+   "object.spec.uni.indexOf(\"w\") == 6",
+   true
+  ],
+  [
+   "object.spec.s.charAt(1) == \"b\"",
+   true
+  ],
+  [
+   "object.spec.s.charAt(3) == \"\"",
+   true
+  ],
+  [
+   "object.spec.s.charAt(4) == \"\"",
+   "error: index out of range: 4"
+  ],
+  [
+   "object.spec.s.substring(1) == \"bc\"",
+   true
+  ],
+  [
+   "object.spec.s.substring(1, 2) == \"b\"",
+   true
+  ],
+  [
+   "object.spec.s.substring(2, 1) == \"\"",
+   "error: invalid substring range. start: 2, end: 1"
+  ],
+  [
+   "object.spec.s.substring(0, 9) == \"abc\"",
+   "error: index out of range: 9"
+  ],
+  [
+   "object.spec.uni.substring(1, 5) == \"éllo\"",
+   true
+  ],
+  [
+   "object.spec.upper.lowerAscii() == \"mixed\"",
+   true
+  ],
+  [
+   "object.spec.upper.upperAscii() == \"MIXED\"",
+   true
+  ],
+  [
+   "object.spec.uni.upperAscii() == \"HéLLO WöRLD ✓\"",
+   true
+  ],
+  [
+   "object.spec.spaces.trim() == \"padded\"",
+   true
+  ],
+  [
+   "object.spec.s.replace(\"b\", \"XX\") == \"aXXc\"",
+   true
+  ],
+  [
+   "object.spec.dups.join(\"\").replace(\"a\", \"z\", 1) == \"zba\"",
+   true
+  ],
+  [
+   "object.spec.s.replace(\"\", \"-\") == \"-a-b-c-\"",
+   true
+  ],
+  [
+   "object.spec.s.reverse() == \"cba\"",
+   "refused: spec.validations[12].expression: Invalid value: \"object.spec.s.reverse() == \\\"cba\\\"\": compilation failed: ERROR: <input>:1:25: found no matching overload for '_==_' applied to '(list(dyn), string)' | object.spec.s.reverse() == \"cba\" | ........................^"
+  ],
+  [
+   "strings.quote(object.spec.multi) == \"\\\"line one\\\\nline two\\\"\"",
+   true
+  ],
+  [
+   "\"%s is %d\".format([object.spec.s, object.spec.i]) == \"abc is 1\"",
+   true
+  ],
+  [
+   "\"%.2f\".format([object.spec.f]) == \"1.50\"",
+   true
+  ],
+  [
+   "\"%f\".format([object.spec.f]) == \"1.500000\"",
+   true
+  ],
+  [
+   "\"%f\".format([object.spec.tiny]) == \"0.000000\"",
+   true
+  ],
+  [
+   "\"%e\".format([object.spec.f]) == \"1.500000e+00\"",
+   false
+  ],
+  [
+   "\"%s\".format([object.spec.l]) == \"[a, b, c]\"",
+   false
+  ],
+  [
+   "\"%s\".format([object.spec.f]) == \"1.5\"",
+   true
+  ],
+  [
+   "\"%s\".format([object.spec.n]) == \"null\"",
+   true
+  ],
+  [
+   "\"%d\".format([object.spec.s]) == \"abc\"",
+   "error: error during formatting: decimal clause can only be used on integers, was given string"
+  ],
+  [
+   "\"%x\".format([255]) == \"ff\"",
+   true
+  ],
+  [
+   "\"%b\".format([5]) == \"101\"",
+   true
+  ],
+  [
+   "\"%5d\".format([5]) == \"    5\"",
+   "refused: spec.validations[1].expression: Invalid value: \"\\\"%5d\\\".format([5]) == \\\" 5\\\"\": compilation failed: ERROR: <input>:1:13: could not parse formatting clause: unrecognized formatting clause \"5\" | \"%5d\".format([5]) == \" 5\" | ............^ * spec.validations[3].expression: Invalid value: \"\\\"%s %s\\\".forma"
+  ],
+  [
+   "\"%%\".format([]) == \"%\"",
+   true
+  ],
+  [
+   "\"%s %s\".format([1]) == \"1\"",
+   "refused: spec.validations[3].expression: Invalid value: \"\\\"%s %s\\\".format([1]) == \\\"1\\\"\": compilation failed: ERROR: <input>:1:15: index 1 out of range | \"%s %s\".format([1]) == \"1\" | ..............^"
+  ],
+  [
+   "object.spec.nums.sort() == [1, 2, 3]",
+   true
+  ],
+  [
+   "object.spec.l.sort() == [\"a\", \"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.mixed.sort().size() == 5",
+   "error: list elements must have the same type"
+  ],
+  [
+   "object.spec.objs.sortBy(o, o.v).map(o, o.name) == [\"a\", \"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.nums.isSorted()",
+   false
+  ],
+  [
+   "[1, 2, 2].isSorted()",
+   true
+  ],
+  [
+   "object.spec.nums.min() == 1",
+   true
+  ],
+  [
+   "object.spec.nums.max() == 3",
+   true
+  ],
+  [
+   "object.spec.nums.sum() == 6",
+   true
+  ],
+  [
+   "object.spec.nolist.sum() == 0",
+   true
+  ],
+  [
+   "object.spec.nolist.min() == 0",
+   "error: min called on empty list"
+  ],
+  [
+   "object.spec.l.indexOf(\"b\") == 1",
+   true
+  ],
+  [
+   "object.spec.dups.lastIndexOf(\"a\") == 2",
+   true
+  ],
+  [
+   "object.spec.l.reverse() == [\"c\", \"b\", \"a\"]",
+   true
+  ],
+  [
+   "object.spec.dups.distinct() == [\"a\", \"b\"]",
+   true
+  ],
+  [
+   "object.spec.nested.flatten() == [1, 2, 3]",
+   true
+  ],
+  [
+   "object.spec.l.slice(1, 3) == [\"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.l.slice(2, 1) == []",
+   "error: cannot slice(2, 1), start index must be less than or equal to end index"
+  ],
+  [
+   "object.spec.l.slice(0, 9) == [\"a\"]",
+   "error: cannot slice(0, 9), list is length 3"
+  ],
+  [
+   "object.spec.l.first().value() == \"a\"",
+   true
+  ],
+  [
+   "object.spec.nolist.first().hasValue()",
+   false
+  ],
+  [
+   "object.spec.l.last().value() == \"c\"",
+   true
+  ],
+  [
+   "lists.range(3) == [0, 1, 2]",
+   true
+  ],
+  [
+   "sets.contains(object.spec.l, [\"a\", \"c\"])",
+   true
+  ],
+  [
+   "sets.contains(object.spec.l, [\"a\", \"z\"])",
+   false
+  ],
+  [
+   "sets.intersects(object.spec.l, [\"z\", \"c\"])",
+   true
+  ],
+  [
+   "sets.equivalent(object.spec.dups, [\"b\", \"a\"])",
+   true
+  ],
+  [
+   "math.greatest(1, 2.5, 2) == 2.5",
+   "refused: spec.validations[7].expression: Invalid value: \"math.greatest(1, 2.5, 2) == 2.5\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.greatest(1, 2.5, 2) == 2.5 | ^ ERROR: <input>:1:14: undeclared reference to 'greatest' (in container '') | math.greatest(1"
+  ],
+  [
+   "math.least([3, 1, 2]) == 1",
+   "refused: spec.validations[8].expression: Invalid value: \"math.least([3, 1, 2]) == 1\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.least([3, 1, 2]) == 1 | ^ ERROR: <input>:1:11: undeclared reference to 'least' (in container '') | math.least([3, 1, 2]) == 1 |"
+  ],
+  [
+   "math.greatest(object.spec.nums) == 3",
+   "refused: spec.validations[9].expression: Invalid value: \"math.greatest(object.spec.nums) == 3\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.greatest(object.spec.nums) == 3 | ^ ERROR: <input>:1:14: undeclared reference to 'greatest' (in container '') | math."
+  ],
+  [
+   "math.ceil(1.2) == 2.0",
+   "refused: spec.validations[10].expression: Invalid value: \"math.ceil(1.2) == 2.0\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.ceil(1.2) == 2.0 | ^ ERROR: <input>:1:10: undeclared reference to 'ceil' (in container '') | math.ceil(1.2) == 2.0 | .........^ * s"
+  ],
+  [
+   "math.floor(1.8) == 1.0",
+   "refused: spec.validations[11].expression: Invalid value: \"math.floor(1.8) == 1.0\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.floor(1.8) == 1.0 | ^ ERROR: <input>:1:11: undeclared reference to 'floor' (in container '') | math.floor(1.8) == 1.0 | .........."
+  ],
+  [
+   "math.round(2.5) == 3.0",
+   "refused: spec.validations[12].expression: Invalid value: \"math.round(2.5) == 3.0\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.round(2.5) == 3.0 | ^ ERROR: <input>:1:11: undeclared reference to 'round' (in container '') | math.round(2.5) == 3.0 | .........."
+  ],
+  [
+   "math.abs(-3) == 3",
+   "refused: spec.validations[1].expression: Invalid value: \"math.abs(-3) == 3\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.abs(-3) == 3 | ^ ERROR: <input>:1:9: undeclared reference to 'abs' (in container '') | math.abs(-3) == 3 | ........^ * spec.validations["
+  ],
+  [
+   "math.sign(-2.5) == -1.0",
+   "refused: spec.validations[2].expression: Invalid value: \"math.sign(-2.5) == -1.0\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.sign(-2.5) == -1.0 | ^ ERROR: <input>:1:10: found no matching overload for 'sign' applied to '!error!.(double)' | math.sign(-2.5) "
+  ],
+  [
+   "math.isNaN(0.0 / 0.0)",
+   "refused: spec.validations[3].expression: Invalid value: \"math.isNaN(0.0 / 0.0)\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.isNaN(0.0 / 0.0) | ^ ERROR: <input>:1:11: undeclared reference to 'isNaN' (in container '') | math.isNaN(0.0 / 0.0) | ..........^ * "
+  ],
+  [
+   "math.bitAnd(6, 3) == 2",
+   "refused: spec.validations[4].expression: Invalid value: \"math.bitAnd(6, 3) == 2\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'math' (in container '') | math.bitAnd(6, 3) == 2 | ^ ERROR: <input>:1:12: undeclared reference to 'bitAnd' (in container '') | math.bitAnd(6, 3) == 2 | .........."
+  ],
+  [
+   "object.spec.?s.orValue(\"d\") == \"abc\"",
+   true
+  ],
+  [
+   "object.spec.?nope.orValue(\"d\") == \"d\"",
+   true
+  ],
+  [
+   "object.spec.?nope.?deeper.orValue(\"d\") == \"d\"",
+   true
+  ],
+  [
+   "object.spec.?m.?zz.orValue(\"d\") == \"d\"",
+   true
+  ],
+  [
+   "object.spec.?m.x.y.orValue(0) == 1",
+   true
+  ],
+  [
+   "object.spec.?nope.deeper.orValue(0) == 0",
+   true
+  ],
+  [
+   "object.spec.?n.orValue(\"d\") == \"d\"",
+   false
+  ],
+  [
+   "object.spec.?n.orValue(\"d\") == null",
+   true
+  ],
+  [
+   "object.spec.?n.?deeper.orValue(\"d\") == \"d\"",
+   true
+  ],
+  [
+   "object.spec.?s.hasValue()",
+   true
+  ],
+  [
+   "object.spec.?nope.hasValue()",
+   false
+  ],
+  [
+   "object.spec.?n.hasValue()",
+   true
+  ],
+  [
+   "object.spec.?s.value() == \"abc\"",
+   true
+  ],
+  [
+   "object.spec.?nope.value() == \"abc\"",
+   "error: optional.none() dereference"
+  ],
+  [
+   "object.spec.l[?0].orValue(\"z\") == \"a\"",
+   true
+  ],
+  [
+   "object.spec.l[?9].orValue(\"z\") == \"z\"",
+   true
+  ],
+  [
+   "object.spec.m[?\"zz\"].orValue(\"z\") == \"z\"",
+   true
+  ],
+  [
+   "object.spec.m[?\"b\"].orValue(\"z\") == \"two\"",
+   true
+  ],
+  [
+   "object.spec.?l[0].orValue(\"z\") == \"a\"",
+   true
+  ],
+  [
+   "object.spec.?l[9].orValue(\"z\") == \"z\"",
+   true
+  ],
+  [
+   "object.spec.?nope[0].orValue(\"z\") == \"z\"",
+   true
+  ],
+  [
+   "optional.of(1).hasValue()",
+   true
+  ],
+  [
+   "optional.none().hasValue()",
+   false
+  ],
+  [
+   "optional.ofNonZeroValue(\"\").hasValue()",
+   false
+  ],
+  [
+   "optional.ofNonZeroValue(object.spec.zero).hasValue()",
+   false
+  ],
+  [
+   "optional.ofNonZeroValue(object.spec.nolist).hasValue()",
+   false
+  ],
+  [
+   "optional.ofNonZeroValue(object.spec.n).hasValue()",
+   false
+  ],
+  [
+   "optional.ofNonZeroValue(object.spec.s).hasValue()",
+   true
+  ],
+  [
+   "optional.of(1).or(optional.of(2)).value() == 1",
+   true
+  ],
+  [
+   "optional.none().or(optional.of(2)).value() == 2",
+   true
+  ],
+  [
+   "optional.none().orValue(3) == 3",
+   true
+  ],
+  [
+   "object.spec.?s.optMap(v, v + \"!\").orValue(\"\") == \"abc!\"",
+   true
+  ],
+  [
+   "object.spec.?nope.optMap(v, v + \"!\").orValue(\"none\") == \"none\"",
+   true
+  ],
+  [
+   "object.spec.?s.optFlatMap(v, optional.of(v.size())).value() == 3",
+   true
+  ],
+  [
+   "[object.spec.?s, object.spec.?nope].size() == 2",
+   true
+  ],
+  [
+   "[?object.spec.?s, ?object.spec.?nope].size() == 1",
+   true
+  ],
+  [
+   "{?\"k\": object.spec.?nope}.size() == 0",
+   true
+  ],
+  [
+   "{?\"k\": object.spec.?s}[\"k\"] == \"abc\"",
+   true
+  ],
+  [
+   "object.spec.?s == optional.of(\"abc\")",
+   true
+  ],
+  [
+   "object.spec.?nope == optional.none()",
+   true
+  ],
+  [
+   "has(object.spec.?s)",
+   "refused: spec.validations[9].expression: Invalid value: \"has(object.spec.?s)\": compilation failed: ERROR: <input>:1:16: invalid argument to has() macro | has(object.spec.?s) | ...............^"
+  ],
+  [
+   "object.spec.?labels.?app.orValue(\"\") == \"web\"",
+   true
+  ],
+  [
+   "object.metadata.?annotations[?\"x\"].orValue(\"none\") == \"none\"",
+   true
+  ],
+  [
+   "object.metadata.?labels.orValue({}).size() == 0",
+   true
+  ],
+  [
+   "isQuantity(object.spec.q)",
+   true
+  ],
+  [
+   "isQuantity(object.spec.s)",
+   false
+  ],
+  [
+   "isQuantity(object.spec.cpu)",
+   true
+  ],
+  [
+   "isQuantity(\"1.5\")",
+   true
+  ],
+  [
+   "isQuantity(\"1e3\")",
+   true
+  ],
+  [
+   "isQuantity(\"1E3\")",
+   true
+  ],
+  [
+   "isQuantity(\"1e+21\")",
+   true
+  ],
+  [
+   "isQuantity(\"1e-07\")",
+   true
+  ],
+  [
+   "isQuantity(\"-1\")",
+   true
+  ],
+  [
+   "isQuantity(\"+1\")",
+   true
+  ],
+  [
+   "isQuantity(\"\")",
+   false
+  ],
+  [
+   "isQuantity(\" 1\")",
+   false
+  ],
+  [
+   "isQuantity(\"1 \")",
+   false
+  ],
+  [
+   "isQuantity(\"1.\")",
+   true
+  ],
+  [
+   "isQuantity(\".5\")",
+   true
+  ],
+  [
+   "isQuantity(\"1m\")",
+   true
+  ],
+  [
+   "isQuantity(\"1M\")",
+   true
+  ],
+  [
+   "isQuantity(\"1Mi\")",
+   true
+  ],
+  [
+   "isQuantity(\"1mi\")",
+   false
+  ],
+  [
+   "isQuantity(\"1k\")",
+   true
+  ],
+  [
+   "isQuantity(\"1K\")",
+   false
+  ],
+  [
+   "isQuantity(\"1Ki\")",
+   true
+  ],
+  [
+   "isQuantity(\"1ki\")",
+   false
+  ],
+  [
+   "isQuantity(\"1G\")",
+   true
+  ],
+  [
+   "isQuantity(\"1T\")",
+   true
+  ],
+  [
+   "isQuantity(\"1P\")",
+   true
+  ],
+  [
+   "isQuantity(\"1E\")",
+   true
+  ],
+  [
+   "isQuantity(\"1Ei\")",
+   true
+  ],
+  [
+   "isQuantity(\"1n\")",
+   true
+  ],
+  [
+   "isQuantity(\"1u\")",
+   true
+  ],
+  [
+   "isQuantity(\"1µ\")",
+   false
+  ],
+  [
+   "isQuantity(\"0.000000\")",
+   true
+  ],
+  [
+   "isQuantity(\"1000000000000000000000.000000\")",
+   true
+  ],
+  [
+   "isQuantity(\"0x10\")",
+   false
+  ],
+  [
+   "isQuantity(\"1,000\")",
+   false
+  ],
+  [
+   "isQuantity(\"1_000\")",
+   false
+  ],
+  [
+   "isQuantity(\"1e\")",
+   false
+  ],
+  [
+   "isQuantity(\"1Gi5\")",
+   false
+  ],
+  [
+   "isQuantity(\"12e6\")",
+   true
+  ],
+  [
+   "isQuantity(\"1.5.2\")",
+   false
+  ],
+  [
+   "isQuantity(\"--1\")",
+   false
+  ],
+  [
+   "isQuantity(\"1e3Ki\")",
+   false
+  ],
+  [
+   "isQuantity(\"100e-3m\")",
+   false
+  ],
+  [
+   "isQuantity(object.spec.i)",
+   "error: no such overload: isQuantity(int)"
+  ],
+  [
+   "quantity(object.spec.q).isGreaterThan(quantity(\"1G\"))",
+   true
+  ],
+  [
+   "quantity(object.spec.q).isLessThan(quantity(\"1G\"))",
+   false
+  ],
+  [
+   "quantity(object.spec.cpu).isLessThan(quantity(\"1\"))",
+   true
+  ],
+  [
+   "quantity(\"1\").compareTo(quantity(\"1000m\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1.5\").compareTo(quantity(\"1\")) == 1",
+   true
+  ],
+  [
+   "quantity(\"0\").compareTo(quantity(\"1\")) == -1",
+   true
+  ],
+  [
+   "quantity(\"1Ki\") == quantity(\"1024\")",
+   true
+  ],
+  [
+   "quantity(\"1Ki\").compareTo(quantity(\"1024\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1e3\") == quantity(\"1k\")",
+   true
+  ],
+  [
+   "quantity(\"1e-07\").compareTo(quantity(\"0\")) == 1",
+   true
+  ],
+  [
+   "quantity(\"0.0000000001\").compareTo(quantity(\"1n\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"-0.0000000001\").compareTo(quantity(\"0\")) == 0",
+   false
+  ],
+  [
+   "quantity(\"1\").add(quantity(\"500m\")).compareTo(quantity(\"1500m\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1\").add(1).compareTo(quantity(\"2\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1\").sub(quantity(\"500m\")).isLessThan(quantity(\"1\"))",
+   true
+  ],
+  [
+   "quantity(\"1500m\").asInteger() == 2",
+   "error: cannot convert value to integer"
+  ],
+  [
+   "quantity(\"1500m\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"2\").isInteger()",
+   true
+  ],
+  [
+   "quantity(\"2\").asInteger() == 2",
+   true
+  ],
+  [
+   "quantity(\"1500m\").asApproximateFloat() == 1.5",
+   true
+  ],
+  [
+   "quantity(\"-1\").sign() == -1",
+   "refused: spec.validations[5].expression: Invalid value: \"quantity(\\\"-1\\\").sign() == -1\": compilation failed: ERROR: <input>:1:20: found no matching overload for 'sign' applied to 'kubernetes.Quantity.()' | quantity(\"-1\").sign() == -1 | ...................^ * spec.validations[6].expression: Invalid value: \"qu"
+  ],
+  [
+   "quantity(\"abc\").sign() == 0",
+   "refused: spec.validations[6].expression: Invalid value: \"quantity(\\\"abc\\\").sign() == 0\": compilation failed: ERROR: <input>:1:21: found no matching overload for 'sign' applied to 'kubernetes.Quantity.()' | quantity(\"abc\").sign() == 0 | ....................^"
+  ],
+  [
+   "quantity(object.spec.s).isLessThan(quantity(\"1\"))",
+   "error: quantities must match the regular expression '^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$'"
+  ],
+  [
+   "quantity(string(object.spec.i)).isLessThan(quantity(\"2\"))",
+   true
+  ],
+  [
+   "quantity(\"9223372036854775807\").asInteger() > 0",
+   "error: cannot convert value to integer"
+  ],
+  [
+   "quantity(\"9223372036854775808\").asInteger() > 0",
+   "error: cannot convert value to integer"
+  ],
+  [
+   "quantity(\"1Ei\").isGreaterThan(quantity(\"1E\"))",
+   true
+  ],
+  [
+   "quantity(\"1000000000000000000000.000000\").isGreaterThan(quantity(\"1E\"))",
+   true
+  ],
+  [
+   "quantity(\"1.0000005e+06\").compareTo(quantity(\"1000000500m\")) == 0",
+   true
+  ],
+  [
+   "duration(object.spec.dur) == duration(\"90m\")",
+   true
+  ],
+  [
+   "duration(\"1h30m\") > duration(\"5s\")",
+   true
+  ],
+  [
+   "duration(\"0\") == duration(\"0s\")",
+   true
+  ],
+  [
+   "duration(\"+0\") == duration(\"0s\")",
+   true
+  ],
+  [
+   "duration(\"-1.5h\") < duration(\"0s\")",
+   true
+  ],
+  [
+   "duration(\"1.h\") == duration(\"1h\")",
+   true
+  ],
+  [
+   "duration(\".5s\") == duration(\"500ms\")",
+   true
+  ],
+  [
+   "duration(\"1µs\") == duration(\"1us\")",
+   true
+  ],
+  [
+   "duration(\"1μs\") == duration(\"1000ns\")",
+   true
+  ],
+  [
+   "duration(\"5\") == duration(\"5s\")",
+   "refused: spec.validations[11].expression: Invalid value: \"duration(\\\"5\\\") == duration(\\\"5s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"5\") == duration(\"5s\") | .........^ * spec.validations[12].expression: Invalid value: \"duration(\\\"1d\\\") == duration(\\\"24h\\\")\": compilat"
+  ],
+  [
+   "duration(\"1d\") == duration(\"24h\")",
+   "refused: spec.validations[12].expression: Invalid value: \"duration(\\\"1d\\\") == duration(\\\"24h\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"1d\") == duration(\"24h\") | .........^"
+  ],
+  [
+   "duration(\"\") == duration(\"0s\")",
+   "refused: spec.validations[1].expression: Invalid value: \"duration(\\\"\\\") == duration(\\\"0s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"\") == duration(\"0s\") | .........^ * spec.validations[2].expression: Invalid value: \"duration(\\\" 1s\\\") == duration(\\\"1s\\\")\": compilation "
+  ],
+  [
+   "duration(\" 1s\") == duration(\"1s\")",
+   "refused: spec.validations[2].expression: Invalid value: \"duration(\\\" 1s\\\") == duration(\\\"1s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\" 1s\") == duration(\"1s\") | .........^ * spec.validations[3].expression: Invalid value: \"duration(\\\"1s \\\") == duration(\\\"1s\\\")\": compil"
+  ],
+  [
+   "duration(\"1s \") == duration(\"1s\")",
+   "refused: spec.validations[3].expression: Invalid value: \"duration(\\\"1s \\\") == duration(\\\"1s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"1s \") == duration(\"1s\") | .........^ * spec.validations[4].expression: Invalid value: \"duration(\\\"1h1\\\") == duration(\\\"1h\\\")\": compil"
+  ],
+  [
+   "duration(\"1h1\") == duration(\"1h\")",
+   "refused: spec.validations[4].expression: Invalid value: \"duration(\\\"1h1\\\") == duration(\\\"1h\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"1h1\") == duration(\"1h\") | .........^ * spec.validations[5].expression: Invalid value: \"duration(\\\".\\\") == duration(\\\"0s\\\")\": compilat"
+  ],
+  [
+   "duration(\".\") == duration(\"0s\")",
+   "refused: spec.validations[5].expression: Invalid value: \"duration(\\\".\\\") == duration(\\\"0s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\".\") == duration(\"0s\") | .........^ * spec.validations[6].expression: Invalid value: \"duration(\\\"s\\\") == duration(\\\"0s\\\")\": compilation "
+  ],
+  [
+   "duration(\"s\") == duration(\"0s\")",
+   "refused: spec.validations[6].expression: Invalid value: \"duration(\\\"s\\\") == duration(\\\"0s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"s\") == duration(\"0s\") | .........^ * spec.validations[7].expression: Invalid value: \"duration(\\\"1e3s\\\") == duration(\\\"1000s\\\")\": compil"
+  ],
+  [
+   "duration(\"1e3s\") == duration(\"1000s\")",
+   "refused: spec.validations[7].expression: Invalid value: \"duration(\\\"1e3s\\\") == duration(\\\"1000s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"1e3s\") == duration(\"1000s\") | .........^ * spec.validations[9].expression: Invalid value: \"duration(\\\"9223372037s\\\") > duration(\\"
+  ],
+  [
+   "duration(\"9223372036s\") > duration(\"0s\")",
+   true
+  ],
+  [
+   "duration(\"9223372037s\") > duration(\"0s\")",
+   "refused: spec.validations[9].expression: Invalid value: \"duration(\\\"9223372037s\\\") > duration(\\\"0s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"9223372037s\") > duration(\"0s\") | .........^ * spec.validations[11].expression: Invalid value: \"duration(\\\"2562048h\\\") > durati"
+  ],
+  [
+   "duration(\"2540400h\") > duration(\"0s\")",
+   true
+  ],
+  [
+   "duration(\"2562048h\") > duration(\"0s\")",
+   "refused: spec.validations[11].expression: Invalid value: \"duration(\\\"2562048h\\\") > duration(\\\"0s\\\")\": compilation failed: ERROR: <input>:1:10: invalid duration argument | duration(\"2562048h\") > duration(\"0s\") | .........^"
+  ],
+  [
+   "duration(object.spec.i) == duration(\"1s\")",
+   "error: type conversion error from 'int' to 'google.protobuf.Duration'"
+  ],
+  [
+   "duration(\"1h\").getHours() == 1",
+   true
+  ],
+  [
+   "duration(\"90m\").getMinutes() == 90",
+   true
+  ],
+  [
+   "duration(\"1500ms\").getSeconds() == 1",
+   true
+  ],
+  [
+   "duration(\"1500ms\").getMilliseconds() == 500",
+   false
+  ],
+  [
+   "duration(\"1h\") + duration(\"30m\") == duration(\"90m\")",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts) > timestamp(\"2026-01-01T00:00:00Z\")",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getFullYear() == 2026",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getMonth() == 11",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getDayOfMonth() == 24",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getDate() == 25",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getDayOfWeek() == 5",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getHours() == 2",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts).getHours(\"America/New_York\") == 21",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts) + duration(\"1h\") == timestamp(\"2026-12-25T03:30:00Z\")",
+   true
+  ],
+  [
+   "timestamp(object.spec.ts) - timestamp(\"2026-12-25T00:00:00Z\") == duration(\"2h30m\")",
+   true
+  ],
+  [
+   "timestamp(\"2026-12-25\") > timestamp(\"2026-01-01T00:00:00Z\")",
+   "refused: spec.validations[4].expression: Invalid value: \"timestamp(\\\"2026-12-25\\\") > timestamp(\\\"2026-01-01T00:00:00Z\\\")\": compilation failed: ERROR: <input>:1:11: invalid timestamp argument | timestamp(\"2026-12-25\") > timestamp(\"2026-01-01T00:00:00Z\") | ..........^"
+  ],
+  [
+   "timestamp(\"2026-12-25T02:30:00+05:30\") < timestamp(object.spec.ts)",
+   true
+  ],
+  [
+   "timestamp(\"2026-12-25T02:30:00.5Z\") > timestamp(object.spec.ts)",
+   true
+  ],
+  [
+   "timestamp(object.spec.s) > timestamp(\"2026-01-01T00:00:00Z\")",
+   "error: type conversion error from 'string' to 'google.protobuf.Timestamp'"
+  ],
+  [
+   "isURL(object.spec.url)",
+   true
+  ],
+  [
+   "isURL(object.spec.s)",
+   false
+  ],
+  [
+   "isURL(\"/relative/path\")",
+   true
+  ],
+  [
+   "isURL(\"https://\")",
+   true
+  ],
+  [
+   "isURL(\"example.com/x\")",
+   false
+  ],
+  [
+   "isURL(\"mailto:a@b.c\")",
+   true
+  ],
+  [
+   "url(object.spec.url).getScheme() == \"https\"",
+   true
+  ],
+  [
+   "url(object.spec.url).getHost() == \"example.com:8443\"",
+   true
+  ],
+  [
+   "url(object.spec.url).getHostname() == \"example.com\"",
+   true
+  ],
+  [
+   "url(object.spec.url).getPort() == \"8443\"",
+   true
+  ],
+  [
+   "url(object.spec.url).getEscapedPath() == \"/a%20b/c\"",
+   true
+  ],
+  [
+   "url(object.spec.url).getQuery() == {\"x\": [\"1\"], \"y\": [\"2\"]}",
+   true
+  ],
+  [
+   "url(\"https://[::1]:80/\").getHostname() == \"::1\"",
+   true
+  ],
+  [
+   "url(\"https://example.com\").getPort() == \"\"",
+   true
+  ],
+  [
+   "isIP(\"10.0.0.1\")",
+   true
+  ],
+  [
+   "isIP(\"10.0.0.256\")",
+   false
+  ],
+  [
+   "ip(\"10.0.0.1\").family() == 4",
+   true
+  ],
+  [
+   "isCIDR(\"10.0.0.0/8\")",
+   true
+  ],
+  [
+   "cidr(\"10.0.0.0/8\").containsIP(\"10.1.2.3\")",
+   true
+  ],
+  [
+   "semver(\"1.2.3\").isGreaterThan(semver(\"1.2.0\"))",
+   true
+  ],
+  [
+   "isSemver(\"1.2\")",
+   false
+  ],
+  [
+   "\"aGVsbG8=\".size() == 8",
+   true
+  ],
+  [
+   "base64.decode(\"aGVsbG8=\") == b\"hello\"",
+   "refused: spec.validations[6].expression: Invalid value: \"base64.decode(\\\"aGVsbG8=\\\") == b\\\"hello\\\"\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'base64' (in container '') | base64.decode(\"aGVsbG8=\") == b\"hello\" | ^ ERROR: <input>:1:14: undeclared reference to 'decode' (in container '') |"
+  ],
+  [
+   "b\"abc\".size() == 3",
+   true
+  ],
+  [
+   "bytes(\"abc\") == b\"abc\"",
+   true
+  ],
+  [
+   "string(b\"abc\") == \"abc\"",
+   true
+  ],
+  [
+   "object.kind == \"Probe\"",
+   true
+  ],
+  [
+   "object.apiVersion == \"kn.test/v1\"",
+   true
+  ],
+  [
+   "object.metadata.name.startsWith(\"p\")",
+   true
+  ],
+  [
+   "object.metadata.namespace == \"default\"",
+   true
+  ],
+  [
+   "oldObject == null",
+   true
+  ],
+  [
+   "has(oldObject.spec)",
+   false
+  ],
+  [
+   "request.operation == \"CREATE\"",
+   true
+  ],
+  [
+   "request.kind.kind == \"Probe\"",
+   true
+  ],
+  [
+   "request.kind.group == \"kn.test\"",
+   true
+  ],
+  [
+   "request.resource.resource == \"probes\"",
+   true
+  ],
+  [
+   "request.namespace == \"default\"",
+   true
+  ],
+  [
+   "request.name.startsWith(\"p\")",
+   true
+  ],
+  [
+   "request.dryRun == true",
+   true
+  ],
+  [
+   "request.subResource == \"\"",
+   "error: no such key: subResource"
+  ],
+  [
+   "has(request.subResource)",
+   false
+  ],
+  [
+   "has(request.oldObject)",
+   "refused: spec.validations[1].expression: Invalid value: \"has(request.oldObject)\": compilation failed: ERROR: <input>:1:4: undefined field 'oldObject' | has(request.oldObject) | ...^ * spec.validations[6].expression: Invalid value: \"params == null\": compilation failed: ERROR: <input>:1:1: undeclared reference"
+  ],
+  [
+   "request.userInfo.username != \"\"",
+   true
+  ],
+  [
+   "namespaceObject.metadata.name == \"default\"",
+   true
+  ],
+  [
+   "has(namespaceObject.metadata.labels)",
+   true
+  ],
+  [
+   "namespaceObject.metadata.labels[\"kubernetes.io/metadata.name\"] == \"default\"",
+   true
+  ],
+  [
+   "params == null",
+   "refused: spec.validations[6].expression: Invalid value: \"params == null\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'params' (in container '') | params == null | ^ * spec.validations[7].expression: Invalid value: \"variables.nope == 1\": compilation failed: ERROR: <input>:1:1: undeclared "
+  ],
+  [
+   "variables.nope == 1",
+   "refused: spec.validations[7].expression: Invalid value: \"variables.nope == 1\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'variables' (in container '') | variables.nope == 1 | ^"
+  ],
+  [
+   "authorizer.group(\"\").resource(\"pods\").namespace(\"default\").check(\"get\").allowed()",
+   true
+  ],
+  [
+   "[object.spec.i].map(x, x + 1)[0] == 2",
+   true
+  ],
+  [
+   "[object.spec.?nope.orValue(null)].map(v, v == null ? 0 : 1)[0] == 0",
+   true
+  ],
+  [
+   "[1, 2, 3].map(x, x == 2 ? 1 : 0).sum() == 1",
+   true
+  ],
+  [
+   "[0, 2, 3].map(x, x).max() == 3",
+   true
+  ],
+  [
+   "[[1, 2], [3]].map(p, p.size()).sum() == 3",
+   true
+  ],
+  [
+   "[object.spec.l].map(v, type(v) == list ? v.map(e, e == \"a\" ? 0 : 1) : [1])[0] == [0, 1, 1]",
+   true
+  ],
+  [
+   "{}[\"kube-noob cannot decide this value\"] == true",
+   "error: no such key: kube-noob cannot decide this value"
+  ],
+  [
+   "[object.spec.s].map(v, v == \"abc\" ? {}[\"undecided\"] : 0)[0] == 0",
+   "error: no such key: undecided"
+  ],
+  [
+   "[object.spec.s].map(v, v == \"zzz\" ? {}[\"undecided\"] : 0)[0] == 0",
+   true
+  ],
+  [
+   "object.spec.l.map(e, e == \"b\" ? {}[\"undecided\"] : 0).sum() == 0",
+   "error: no such key: undecided"
+  ],
+  [
+   "(object.spec.b ? 0 : {}[\"undecided\"]) == 0",
+   true
+  ],
+  [
+   "(object.spec.no ? 0 : {}[\"undecided\"]) == 0",
+   "error: no such key: undecided"
+  ],
+  [
+   "(type(object.spec.i) == int || type(object.spec.i) == double) ? object.spec.i == 1 : false",
+   true
+  ],
+  [
+   "(type(object.spec.s) == int || type(object.spec.s) == double) ? object.spec.s == 1 : false",
+   false
+  ],
+  [
+   "type(object.spec.numstr) == string && object.spec.numstr.matches(\"^[+-]?[0-9]{1,18}$\") ? int(object.spec.numstr) == 42 : false",
+   true
+  ],
+  [
+   "\"labels\" in object.metadata",
+   false
+  ],
+  [
+   "\"zz\" in object.spec && object.spec.zz == 1",
+   false
+  ],
+  [
+   "\"m\" in object.spec && type(object.spec.m) == map && \"x\" in object.spec.m",
+   true
+  ],
+  [
+   "object.spec.s.size() >= 2 && object.spec.s.startsWith(\"a\") && object.spec.s.endsWith(\"c\")",
+   true
+  ],
+  [
+   "object.spec.uni.matches(\"^(?s:h.llo.*)$\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"^(?s:line.*two)$\")",
+   true
+  ],
+  [
+   "object.spec.multi.matches(\"^(?s:line.*one)$\")",
+   false
+  ],
+  [
+   "string(123456789.0) == \"1.23456789e+08\"",
+   true
+  ],
+  [
+   "string(1234567.0) == \"1.234567e+06\"",
+   true
+  ],
+  [
+   "string(999999.5) == \"999999.5\"",
+   true
+  ],
+  [
+   "string(5e-324) == \"5e-324\"",
+   true
+  ],
+  [
+   "string(-0.0) == \"-0\"",
+   true
+  ],
+  [
+   "string(duration(\"1ns\")) == \"0.000000001s\"",
+   true
+  ],
+  [
+   "string(duration(\"-1.5h\")) == \"-5400s\"",
+   true
+  ],
+  [
+   "string(duration(\"1h0m0.000000001s\")) == \"3600.000000001s\"",
+   true
+  ],
+  [
+   "duration(\"1500ms\").getMilliseconds() == 1500",
+   true
+  ],
+  [
+   "duration(\"-90m\").getHours() == -1",
+   true
+  ],
+  [
+   "\"%.0f\".format([2.5]) == \"2\"",
+   true
+  ],
+  [
+   "\"%.0f\".format([3.5]) == \"4\"",
+   true
+  ],
+  [
+   "\"%.1f\".format([0.25]) == \"0.2\"",
+   true
+  ],
+  [
+   "\"%.2f\".format([1.005]) == \"1.00\"",
+   true
+  ],
+  [
+   "\"%e\".format([1.5]) == \"1.500000e+00\"",
+   false
+  ],
+  [
+   "\"%s\".format([[\"a\", \"b\"]]) == \"[a, b]\"",
+   false
+  ],
+  [
+   "isURL(\"mailto:\")",
+   true
+  ],
+  [
+   "isURL(\":\")",
+   false
+  ],
+  [
+   "isURL(\"http:\")",
+   true
+  ],
+  [
+   "isURL(\"HTTP://HOST\")",
+   true
+  ],
+  [
+   "isURL(\"1http://host\")",
+   false
+  ],
+  [
+   "isURL(\"*\")",
+   true
+  ],
+  [
+   "isURL(\"?q\")",
+   false
+  ],
+  [
+   "isURL(\"#f\")",
+   false
+  ],
+  [
+   "isURL(\"/a#f\")",
+   true
+  ],
+  [
+   "isURL(\"http://h/%zz\")",
+   false
+  ],
+  [
+   "isURL(\"http://h/a b\")",
+   true
+  ],
+  [
+   "isURL(\"/a b\")",
+   true
+  ],
+  [
+   "isURL(\"h-t+t.p://x\")",
+   true
+  ],
+  [
+   "isURL(\"ht_tp://x\")",
+   false
+  ],
+  [
+   "isURL(\"http://user:pa ss@h/\")",
+   false
+  ],
+  [
+   "isURL(\"http://h:65536/\")",
+   true
+  ],
+  [
+   "isURL(\"http://h:/\")",
+   true
+  ],
+  [
+   "isURL(\"http://h:-1/\")",
+   false
+  ],
+  [
+   "isURL(\"http:///path\")",
+   true
+  ],
+  [
+   "isURL(\"http://a b\")",
+   false
+  ],
+  [
+   "isURL(\"http://[::1\")",
+   false
+  ],
+  [
+   "isURL(\"http://host:port/\")",
+   false
+  ],
+  [
+   "isURL(\"//host/path\")",
+   true
+  ],
+  [
+   "isURL(\"urn:isbn:123\")",
+   true
+  ],
+  [
+   "url(\"HTTP://HOST/x\").getScheme() == \"http\"",
+   true
+  ],
+  [
+   "url(\"HTTP://HOST/x\").getHost() == \"HOST\"",
+   true
+  ],
+  [
+   "url(\"/just/a/path\").getHost() == \"\"",
+   true
+  ],
+  [
+   "url(\"mailto:a@b.c\").getEscapedPath() == \"\"",
+   true
+  ],
+  [
+   "quantity(\"1e3\").asInteger() == 1000",
+   true
+  ],
+  [
+   "quantity(\"1.0\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"1000m\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"1e18\").asInteger() == 1000000000000000000",
+   true
+  ],
+  [
+   "quantity(\"1e19\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"123456789012345678\").asInteger() == 123456789012345678",
+   true
+  ],
+  [
+   "quantity(\"1234567890123456789\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"8Ei\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"7Ei\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"1Ki\").asInteger() == 1024",
+   true
+  ],
+  [
+   "quantity(\"0.5Gi\").isInteger()",
+   false
+  ],
+  [
+   "quantity(\"1\").add(quantity(\"1\")).asInteger() == 2",
+   true
+  ],
+  [
+   "quantity(\"1\").add(quantity(\"500m\")).isInteger()",
+   false
+  ],
+  [
+   "quantity(\"1500m\").add(quantity(\"500m\")).isInteger()",
+   false
+  ],
+  [
+   "quantity(\"1500m\").add(quantity(\"500m\")).compareTo(quantity(\"2\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"2\").sub(quantity(\"2\")).isInteger()",
+   true
+  ],
+  [
+   "quantity(\"2\").sub(1).asInteger() == 1",
+   true
+  ],
+  [
+   "quantity(\"100000000000000000000Ki\").compareTo(quantity(\"8Ei\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"9Ei\").compareTo(quantity(\"8Ei\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1e30\").compareTo(quantity(\"9Ei\")) == 1",
+   true
+  ],
+  [
+   "quantity(\"0.0000000004\").compareTo(quantity(\"1n\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1.0000000001\").compareTo(quantity(\"1000000001n\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1.5n\").compareTo(quantity(\"2n\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"0.0000000001Ki\").compareTo(quantity(\"103n\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"-1e-10\").compareTo(quantity(\"-1n\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"1.0000000000000000001\").compareTo(quantity(\"1\")) == 1",
+   true
+  ],
+  [
+   "quantity(\"123456789012345678901234567890\").compareTo(quantity(\"1e29\")) == 1",
+   true
+  ],
+  [
+   "quantity(\"Ki\").compareTo(quantity(\"0\")) == 0",
+   true
+  ],
+  [
+   "quantity(\"-0\").compareTo(quantity(\"0\")) == 0",
+   true
+  ],
+  [
+   "isQuantity(\"+\")",
+   true
+  ],
+  [
+   "isQuantity(\"-\")",
+   true
+  ],
+  [
+   "isQuantity(\".\")",
+   true
+  ],
+  [
+   "isQuantity(\"-.5\")",
+   true
+  ],
+  [
+   "isQuantity(\"1e+\")",
+   false
+  ],
+  [
+   "isQuantity(\"1ee3\")",
+   false
+  ],
+  [
+   "isQuantity(\"1Ee3\")",
+   false
+  ],
+  [
+   "isQuantity(\"1Mi3\")",
+   false
+  ],
+  [
+   "isQuantity(\"1E+3\")",
+   true
+  ],
+  [
+   "isQuantity(\"1nm\")",
+   false
+  ],
+  [
+   "isQuantity(\"0000\")",
+   true
+  ],
+  [
+   "isQuantity(\"00.00\")",
+   true
+  ],
+  [
+   "isQuantity(\"1.G\")",
+   true
+  ],
+  [
+   "isQuantity(\"1e9223372036854775808\")",
+   false
+  ],
+  [
+   "isQuantity(\"e3\")",
+   true
+  ],
+  [
+   "isQuantity(\"Ki\")",
+   true
+  ],
+  [
+   "isQuantity(\"１\")",
+   false
+  ],
+  [
+   "isQuantity(\"1\\n\")",
+   false
+  ],
+  [
+   "isQuantity(\"0.000000001234567890123456789\")",
+   true
+  ],
+  [
+   "double(\"1e-400\") == 0.0",
+   true
+  ],
+  [
+   "double(\"Infinity\") > 1.0",
+   true
+  ],
+  [
+   "double(\"-inf\") < 1.0",
+   true
+  ],
+  [
+   "double(\"+Inf\") > 1.0",
+   true
+  ],
+  [
+   "double(\"iNf\") > 1.0",
+   true
+  ],
+  [
+   "double(\"infinit\") > 1.0",
+   "refused: spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[9].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[11].expression: Internal er"
+  ],
+  [
+   "double(\"+nan\") > 1.0",
+   "refused: spec.validations[9].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[11].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[12].expression: Internal e"
+  ],
+  [
+   "double(\"0x_1p4\") == 16.0",
+   true
+  ],
+  [
+   "double(\"0x1p\") == 1.0",
+   "refused: spec.validations[11].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[12].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"0x1\") == 1.0",
+   "refused: spec.validations[12].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"0X1P4\") == 16.0",
+   true
+  ],
+  [
+   "double(\"0x1.8p1\") == 3.0",
+   true
+  ],
+  [
+   "double(\"2.4e-324\") == 0.0",
+   true
+  ],
+  [
+   "double(\"1e309\") > 1.0",
+   "refused: spec.validations[4].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[5].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[6].expression: Internal err"
+  ],
+  [
+   "double(\"1__0\") == 10.0",
+   "refused: spec.validations[5].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[6].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[7].expression: Internal err"
+  ],
+  [
+   "double(\"_1\") == 1.0",
+   "refused: spec.validations[6].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[7].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[8].expression: Internal err"
+  ],
+  [
+   "double(\"1_\") == 1.0",
+   "refused: spec.validations[7].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[10].expression: Internal er"
+  ],
+  [
+   "double(\"1_.5\") == 1.5",
+   "refused: spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[10].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[12].expression: Internal e"
+  ],
+  [
+   "double(\"1e1_0\") == 1e10",
+   true
+  ],
+  [
+   "double(\"1_e5\") == 1e5",
+   "refused: spec.validations[10].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[12].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"017\") == 17.0",
+   true
+  ],
+  [
+   "double(\".e1\") == 0.0",
+   "refused: spec.validations[12].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double'"
+  ],
+  [
+   "double(\"1e\") == 1.0",
+   "refused: spec.validations[1].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[2].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[3].expression: Internal err"
+  ],
+  [
+   "double(\"+\") == 0.0",
+   "refused: spec.validations[2].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[3].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[6].expression: Internal err"
+  ],
+  [
+   "double(\"\") == 0.0",
+   "refused: spec.validations[3].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'double' * spec.validations[6].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[8].expression: Internal error:"
+  ],
+  [
+   "int(\"00012\") == 12",
+   true
+  ],
+  [
+   "int(\"9223372036854775807\") > 0",
+   true
+  ],
+  [
+   "int(\"9223372036854775808\") > 0",
+   "refused: spec.validations[6].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[9].expression: Internal error: pr"
+  ],
+  [
+   "int(\"-9223372036854775808\") < 0",
+   true
+  ],
+  [
+   "int(\"1_0\") == 10",
+   "refused: spec.validations[8].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[9].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[10].expression: Internal error: p"
+  ],
+  [
+   "int(\"１２\") == 12",
+   "refused: spec.validations[9].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[10].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[11].expression: Internal error: "
+  ],
+  [
+   "int(\"+\") == 0",
+   "refused: spec.validations[10].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'int' * spec.validations[11].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'uint' * spec.validations[12].expression: Internal error"
+  ],
+  [
+   "uint(\"+7\") == 7u",
+   "refused: spec.validations[11].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'uint' * spec.validations[12].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'uint'"
+  ],
+  [
+   "uint(\"-0\") == 0u",
+   "refused: spec.validations[12].expression: Internal error: program instantiation failed: type conversion error from 'string' to 'uint'"
+  ],
+  [
+   "object.spec.mixed.map(v, type(v) == bool ? (v == true ? 0 : 1) : 1) == [1, 1, 0, 1, 1]",
+   true
+  ],
+  [
+   "object.spec.mixed.map(v, (type(v) == int || type(v) == double) ? (v == 1 ? 0 : 1) : 1) == [0, 1, 1, 1, 1]",
+   true
+  ],
+  [
+   "object.spec.mixed.map(v, v == null || v == 0 || v == \"\" || v == false ? 0 : 1) == [1, 1, 1, 0, 1]",
+   true
+  ],
+  [
+   "[object.spec.zero, object.spec.empty, object.spec.no, object.spec.n, 0.0].map(v, v == null || v == 0 || v == \"\" || v == false ? 0 : 1).sum() == 0",
+   "refused: spec.validations[4].expression: Invalid value: \"[object.spec.zero, object.spec.empty, object.spec.no, object.spec.n, 0.0].map(v, v == null || v == 0 || v == \\\"\\\" || v == false ? 0 : 1).sum() == 0\": compilation failed: ERROR: <input>:1:70: expected type 'dyn' but found 'double' | [object.spec.zero, o"
+  ],
+  [
+   "[object.spec.nolist, object.spec.m].map(v, v == null || v == 0 || v == \"\" || v == false ? 0 : 1).sum() == 2",
+   true
+  ],
+  [
+   "[object.spec.numstr, \"42x\", \"4_2\", \"0x2A\", \" 42\", \"+42\", \"4.2e1\", \"42.\"].map(v, v.matches(\"^[+-]?[0-9]{1,18}$\") ? (int(v) == 42 ? 0 : 1) : 1) == [0, 1, 1, 1, 1, 0, 1, 1]",
+   "refused: spec.validations[6].expression: Invalid value: \"[object.spec.numstr, \\\"42x\\\", \\\"4_2\\\", \\\"0x2A\\\", \\\" 42\\\", \\\"+42\\\", \\\"4.2e1\\\", \\\"42.\\\"].map(v, v.matches(\\\"^[+-]?[0-9]{1,18}$\\\") ? (int(v) == 42 ? 0 : 1) : 1) == [0, 1, 1, 1, 1, 0, 1, 1]\": compilation failed: ERROR: <input>:1:22: expected type 'dyn' but"
+  ],
+  [
+   "[\"42\", \"4.2e1\", \"42.\", \".42e2\", \"+42.0\", \"4_2\", \"0x2A\", \"inf\", \" 42\", \"42 \", \"1e400\", \"abc\", \"\"].map(v, v.matches(\"^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$\") ? 0 : 1) == [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1]",
+   true
+  ],
+  [
+   "[\"42\", \"4.2e1\", \"42.\", \".42e2\", \"+42.0\"].all(v, double(v) == 42.0)",
+   true
+  ],
+  [
+   "[\"1h\", \"90m\", \"1h30m\", \"0\", \"+0\", \"-0\", \"1.5h\", \".5s\", \"1.h\", \"1us\", \"1µs\", \"1μs\", \"1ns\", \"100ms\"].all(v, v.matches(\"^[+-]?(0|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$\"))",
+   true
+  ],
+  [
+   "[\"\", \"1\", \"1d\", \"h\", \".s\", \" 1s\", \"1s \", \"1e3s\", \"1 h\", \"00\", \"0.0\", \"1hh\"].exists(v, v.matches(\"^[+-]?(0|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$\"))",
+   false
+  ],
+  [
+   "[\"1h\", \"90m\", \"1h30m\", \"0\", \"+0\", \"-0\", \"1.5h\", \".5s\", \"1.h\", \"1us\", \"1µs\", \"1μs\", \"1ns\", \"100ms\"].map(v, duration(v) > duration(\"1m\") ? 1 : 0) == [1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0]",
+   true
+  ],
+  [
+   "[1, 1000, 0, -5].map(v, quantity(string(v)).compareTo(quantity(\"1\")) ) == [0, 1, -1, -1]",
+   true
+  ],
+  [
+   "[1.5, 0.25, 123456.789, 0.000001].map(v, string(v).matches(\"^-?[0-9]+([.][0-9]{1,6})?$\") ? quantity(string(v)).compareTo(quantity(\"1\")) : 9) == [1, -1, 1, -1]",
+   false
+  ],
+  [
+   "[0.0000001, 1e21, 1234567.5].map(v, string(v).matches(\"^-?[0-9]+([.][0-9]{1,6})?$\") ? 0 : 9) == [9, 9, 9]",
+   true
+  ],
+  [
+   "[2.0, -3.0, 1e15].map(v, double(int(v)) == v ? quantity(string(int(v))).compareTo(quantity(\"1\")) : 9) == [1, -1, 1]",
+   true
+  ],
+  [
+   "[1e19, 2.5].map(v, double(int(v)) == v ? 0 : 9) == [9, 9]",
+   "error: integer overflow"
+  ],
+  [
+   "[\"1Gi\", \"500Mi\", \"1\", \"x\"].map(v, isQuantity(v) ? quantity(v).compareTo(quantity(\"1Gi\")) : 9) == [0, -1, -1, 9]",
+   true
+  ],
+  [
+   "[\"nginx:latest\", \"nginx\", \"a:b:latest\", \"latest\"].map(v, v.endsWith(\":latest\") ? 1 : 0) == [1, 0, 1, 0]",
+   true
+  ],
+  [
+   "[\"registry.io/a\", \"registry.io/\", \"x/registry.io/a\"].map(v, v.size() >= 12 && v.startsWith(\"registry.io/\") ? 1 : 0) == [1, 1, 0]",
+   true
+  ],
+  [
+   "[\"abc\", \"a\\nc\", \"ac\", \"abbc\", \"xabc\"].map(v, v.matches(\"^(?s:a.c)$\") ? 1 : 0) == [1, 1, 0, 0, 0]",
+   true
+  ],
+  [
+   "[\"abc\", \"a\\nb\\nc\", \"ac\", \"abc\\n\"].map(v, v.matches(\"^(?s:a.*c)$\") ? 1 : 0) == [1, 1, 1, 0]",
+   true
+  ],
+  [
+   "[\"a.c\", \"abc\", \"a+c\"].map(v, v.matches(\"^(?s:a\\\\.c)$\") ? 1 : 0) == [1, 0, 0]",
+   true
+  ],
+  [
+   "[\"a[c\", \"a]c\", \"a^c\", \"a$c\", \"a{c\", \"a|c\", \"a(c\", \"a\\\\c\"].all(v, v.matches(\"^(?s:a[\\\\[\\\\]^$\\\\{|(\\\\\\\\]c)$\"))",
+   true
+  ],
+  [
+   "[\"héllo\", \"h✓llo\", \"hllo\", \"heello\"].map(v, v.matches(\"^(?s:h.llo)$\") ? 1 : 0) == [1, 1, 0, 0]",
+   true
+  ],
+  [
+   "\"metadata\" in object && type(object.metadata) == map && \"name\" in object.metadata",
+   true
+  ],
+  [
+   "[object.spec].map(m, \"s\" in m ? m[\"s\"] : null)[0] == \"abc\"",
+   true
+  ],
+  [
+   "[object.spec].map(m, \"nope\" in m ? m[\"nope\"] : null)[0] == null",
+   true
+  ],
+  [
+   "[object.spec.l].map(v, type(v) == list ? (v.map(e, e == \"a\" ? 0 : 1).max()) : 1)[0] == 1",
+   true
+  ],
+  [
+   "[object.spec.nolist].map(v, type(v) == list ? (v.size() == 0 ? 0 : v.map(e, 1).max()) : 1)[0] == 0",
+   true
+  ],
+  [
+   "object.spec.nolist.map(e, 1).max() == 0",
+   "error: max called on empty list"
+  ],
+  [
+   "[[0, 0], [0, 2], [2, 2], [1, 2], []].map(r, 1 in r ? 1 : (r.size() > 0 && !(0 in r) ? 3 : 0)) == [0, 0, 3, 1, 0]",
+   true
+  ],
+  [
+   "object.spec.labels.map(k, k).filter(k, k.matches(\"^(?s:app.*)$\")).size() == 2",
+   true
+  ],
+  [
+   "object.spec.labels.map(k, k).filter(k, k.matches(\"^(?s:app.*)$\")).map(k, object.spec.labels[k] == \"web\" ? 0 : 1).max() == 1",
+   true
+  ],
+  [
+   "type(object.spec.labels) == map && object.spec.labels.all(k, type(object.spec.labels[k]) == string)",
+   true
+  ],
+  [
+   "(object.spec.i == 1 ? 0 : 1) == 0",
+   true
+  ],
+  [
+   "[1, 2, 3][object.spec.i] == 2",
+   true
+  ],
+  [
+   "{\"a\": 1}[object.spec.s] == 1",
+   "error: no such key: abc"
+  ]
+ ]
+}
