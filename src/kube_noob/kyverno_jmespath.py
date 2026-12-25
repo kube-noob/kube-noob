@@ -394,6 +394,8 @@ class World:
     old_missing: bool = False
     #: What `kyverno apply` and `kyverno test` see, and not the webhook.
     cli: bool = False
+    #: What a values file of theirs says ``request.namespace`` is.
+    namespace: str | None = None
     #: What else has a name beside ``request``: the element of a foreach, the entries of a context.
     bound: Mapping[str, Val] = field(default_factory=dict)
     #: Which of them are entries of a context: see `Writer.query`.
@@ -713,6 +715,9 @@ class Writer:
         """What else the webhook puts in ``request``: the AdmissionRequest, in which an empty text is left out."""
         if self.world.cli:
             # The command line has an object, its namespace and the operation, and nobody who asks.
+            w_namespace = self.world.namespace
+            if name == "namespace" and w_namespace is not None:
+                return Val(f"dyn({_q(w_namespace)})", texts=(w_namespace,), kind="string", lit=(w_namespace,))
             if name == "namespace":
                 about = "(object != null ? object : oldObject).metadata"
                 return Val(f'dyn(has({about}.namespace) ? {about}.namespace : "")', kind="string")

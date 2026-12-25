@@ -127,7 +127,8 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                 listed["no report"].append([str(policy_path), told])
                 continue
             sources = {c.source for c in compiled}
-            told_so: dict[str, dict[str, kc.Compiled]] = {}
+            contexts = {str(r.get("name")): r.get("context") for r in policy["spec"].get("rules") or []}
+            told_so: dict[tuple[str | None, str, str], kc.Compiled] = {}
             for o in objects:
                 ident = (str(o["kind"]), space_of(o), str(o["metadata"]["name"]))
                 if seen[ident] > 1:
@@ -138,20 +139,29 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                     # Kyverno's command line puts an object of a kind it does not know in "default".
                     theirs = told.get((name, c.rule, *ident)) or told.get((name, c.rule, ident[0], "default", ident[2]))
                     theirs = theirs or "not matched"
-                    if not c.objects:
-                        totals["pairs of a rule that is not compiled"] += 1
-                        said_here[c.source].append("not compiled")
-                        continue
-                    operation, says, others = kc.test_operation(values, name, c.rule, ident[2])
+                    operation, says, given, others = kc.test_operation(values, name, c.rule, ident[2])
                     if others and c.conditional:
                         totals["pairs where a values file sets what is not followed"] += 1
                         continue
                     asked = c
-                    if says is not None and c.conditional:
-                        if says not in told_so:
-                            told_so[says] = {x.rule: x for x in kc.compile_policy(policy, cli=True, operation=says)}
-                        asked = told_so[says][c.rule]
-                    mine, why = kc.status(asked, request(o, labels, operation))
+                    if (says is not None and c.conditional) or given:
+                        about = (says, c.rule, json.dumps(given, default=str))
+                        if about not in told_so:
+                            values_of = {c.rule: given} if given else None
+                            made = kc.compile_policy(policy, cli=True, operation=says, values=values_of)
+                            told_so[about] = next(x for x in made if x.rule == c.rule)
+                        asked = told_so[about]
+                    if not asked.objects:
+                        totals["pairs of a rule that is not compiled"] += 1
+                        said_here[c.source].append("not compiled")
+                        continue
+                    mine, why = kc.status(asked, request(o, labels, operation), objects)
+                    if given and any(isinstance(e, dict) and e.get("apiCall") for e in contexts.get(c.source) or []):
+                        # `kyverno test` takes what the values file says. `kyverno apply`, asked here, has a cluster
+                        # of its own made of the objects in the file, and asks that.
+                        totals["pairs only `kyverno test` can answer"] += 1
+                        said_here[c.source].append(mine)
+                        continue
                     totals["pairs compared"] += 1
                     totals[f"pairs where Kyverno said {theirs}"] += 1
                     row = [name, c.rule, "/".join(ident), theirs, mine, why[:300]]
@@ -179,7 +189,7 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                     looked = [w for w in words if w != "not matched"] or ["not matched"]
                     if "not compiled" in looked:
                         totals["expected results of rules not compiled"] += 1
-                    elif looked == [wanted]:
+                    elif looked == [wanted] or (wanted == "skip" and looked == ["not matched"]):
                         totals["expected results met"] += 1
                     else:
                         totals["expected results not met"] += 1
@@ -210,6 +220,8 @@ VALUES: list[Any] = [
     # Kyverno tells a skip from a failure by the words of the error, and the error quotes the value
     "conditional anchor mismatch", "x global anchor mismatch y", "negation anchor matched in resource",
     "1e4001", "1E-4001", "1e4000",
+    # a list of texts written as JSON, as a ConfigMap holds one
+    '["a","b"]', '["1"]', "[]", ' [ "abc" , "a" ] ', '["a*"]', '["a",1]',
 ]  # fmt: skip
 KEYS = ["a", "b", "c", "d"]
 

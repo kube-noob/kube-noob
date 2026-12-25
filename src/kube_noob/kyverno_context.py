@@ -237,11 +237,12 @@ def _variable(entry: Any, world: World, names: Any, delete: bool) -> Val:
     path, value, default = entry.get("jmesPath"), entry.get("value"), entry.get("default")
     if path is not None and (not isinstance(path, str) or not path.strip()):
         raise NotTaken("a context variable with a jmesPath that is no text")
+    if path is None and (value is None or default is not None):
+        raise NotTaken("a context variable without a jmesPath, with a default or without a value")
     given = _said(value, world, names, delete) if value is not None else None
     spare = _said(default, world, names, delete) if default is not None else None
     if path is None:
-        if given is None or spare is not None:
-            raise NotTaken("a context variable without a jmesPath, with a default or without a value")
+        assert given is not None  # noqa: S101 -- by the test above
         return given if given.lit is not None else _entered(given, _not_null(_ok(given, names), names), [given])
     if default is not None and value is None and any(kj.mentions(path, n) for n in world.fragile()):
         # Its error is hidden by the default, and Kyverno does not try that other entry a second time.

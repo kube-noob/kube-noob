@@ -22,6 +22,7 @@ ways it happened, and each is a test in ``tests/test_kyverno_compile.py`` now.
 from __future__ import annotations
 
 import copy
+import csv
 import hashlib
 import json
 import math
@@ -1630,6 +1631,7 @@ def _compile_conditional(
     ints = "float" if cli or first else "either"
     may_error = [pattern_errors]
     operation = f"dyn({q(said)})" if said is not None else "dyn(request.operation)"
+    space = (values or {}).get("request", {}).get("namespace")
     # Each condition is a variable of the policy: the API server limits the length of one expression, not their number.
     asked: list[tuple[str, str]] = []
     quirks: list[str] = []
@@ -1691,7 +1693,7 @@ def _compile_conditional(
         p = names.new("p")
         return f"[{met}].map({p}, {p} == {kcond.ERROR} ? {ERROR} : ({p} == {kcond.FALSE} ? {SKIPPED} : {ends}))[0]"
 
-    now = status(kjmes.World(ints=ints, old_missing=cli, cli=cli, operation=operation), False)
+    now = status(kjmes.World(ints=ints, old_missing=cli, cli=cli, operation=operation, namespace=space), False)
     if (
         rule.get("context")
         or kcond.reads_object(pre)
@@ -1699,7 +1701,10 @@ def _compile_conditional(
         or which != "deny"
     ):
         gone = status(
-            kjmes.World(obj_null=True, old_null=False, ints=ints, old_missing=cli, cli=cli, operation=operation), True
+            kjmes.World(
+                obj_null=True, old_null=False, ints=ints, old_missing=cli, cli=cli, operation=operation, namespace=space
+            ),
+            True,
         )
     else:
         gone = now
@@ -1744,7 +1749,9 @@ def _compile_conditional(
         before = match_expression(rule, _Where("oldObject", "CREATE", nobody=True), namespace)
         try:
             then = operation if said is not None else 'dyn("CREATE")'
-            world = kjmes.World(obj="oldObject", old=None, operation=then, ints="float" if cli else "int", cli=cli)
+            world = kjmes.World(
+                obj="oldObject", old=None, operation=then, ints="float" if cli else "int", cli=cli, namespace=space
+            )
             earlier = status(world, False)
         except Refused as exc:
             earlier = ""
@@ -2095,11 +2102,15 @@ def report(
     }  # fmt: skip
 
 
+_OF_THE_REQUEST = {"request", "serviceAccountName", "serviceAccountNamespace", "images", "element"}
+
+
 def test_operation(
     values: Obj | None, policy: str, rule: str, resource: str, entry: str = ""
-) -> tuple[str, str | None, list[str]]:
+) -> tuple[str, str | None, dict[str, Any], list[str]]:
     """What a Kyverno values file, or the entry of a test, makes of the request for one rule and one object: its
-    operation, what ``{{ request.operation }}`` says where that is something else, and what else the file sets.
+    operation, what ``{{ request.operation }}`` says where that is something else, the entries of a context it gives a
+    value to, and what else of the request it sets.
 
     ``globalValues``, those of a resource and an entry's ``operation`` make the request. A rule's own values are
     variables alone: the request stays what it was."""
@@ -2111,16 +2122,34 @@ def test_operation(
             if not isinstance(p, dict) or str(p.get("name")) != policy:
                 continue
             for part, name, into in (("resources", resource, whole), ("rules", rule, own)):
-                for given in p.get(part) or []:
-                    if isinstance(given, dict) and str(given.get("name")) == name:
-                        into.update(given.get("values") or {})
+                for one in p.get(part) or []:
+                    if isinstance(one, dict) and str(one.get("name")) == name:
+                        into.update(one.get("values") or {})
     if entry:
         whole["request.operation"] = entry
     asked = whole.get("request.operation", "CREATE")
     operation = str(asked) if asked in ("UPDATE", "DELETE") else "CREATE"
     says = str(own.get("request.operation", asked))
-    others = sorted({str(k) for k in (*whole, *own)} - {"request.operation"})
-    return operation, None if says == operation else says, others
+    others: list[str] = []
+    given: Obj = {}
+    for key, value in [*whole.items(), *own.items()]:
+        if key == "request.operation":
+            continue
+        try:
+            names = next(csv.reader([str(key)], delimiter="."))
+        except (csv.Error, StopIteration):
+            names = []
+        known = names == ["request", "namespace"] and isinstance(value, str)
+        if not names or (names[0] in _OF_THE_REQUEST and not known):
+            others.append(str(key))
+            continue
+        at_ = given
+        for name in names[:-1]:
+            if not isinstance(at_.get(name), dict):
+                at_[name] = {}
+            at_ = at_[name]
+        at_[names[-1]] = copy.deepcopy(value)
+    return operation, None if says == operation else says, given, sorted(set(others))
 
 
 def test_request(o: Obj, operation: str, namespace: Obj | None) -> vap.Request:
@@ -2145,12 +2174,16 @@ def run_test(
             written[str(meta.get("name"))] = p
             if meta.get("namespace"):
                 written[f"{meta['namespace']}/{meta.get('name')}"] = p
-    held: dict[tuple[str, str | None], list[Compiled]] = {}
+    held: dict[tuple[str, str | None, str], list[Compiled]] = {}
 
-    def compiled(policy: str, says: str | None = None) -> list[Compiled]:
-        if (policy, says) not in held:
-            held[policy, says] = compile_policy(written[policy], cli=True, operation=says) if policy in written else []
-        return held[policy, says]
+    def compiled(policy: str, says: str | None = None, rule: str = "", given: Obj | None = None) -> list[Compiled]:
+        key = (policy, says, json.dumps([rule, given], default=str) if given else "")
+        if key not in held:
+            told = {rule: given} if given else None
+            held[key] = (
+                compile_policy(written[policy], cli=True, operation=says, values=told) if policy in written else []
+            )
+        return held[key]
 
     objects = [o for o in resources if isinstance(o, dict) and o.get("kind") and isinstance(o.get("metadata"), dict)]
     labels = {str(n.get("name")): dict(n.get("labels") or {}) for n in (values or {}).get("namespaceSelector") or []}
@@ -2186,14 +2219,14 @@ def run_test(
             said = []
             for c in rules:
                 about_rule = (row["policy"].rpartition("/")[2], c.rule, short, str(r.get("operation") or ""))
-                operation, says, others = test_operation(values, *about_rule)
+                operation, says, given, others = test_operation(values, *about_rule)
                 if others and c.conditional and c.objects:
                     said.append(("undetermined", f"the values file sets {others[0]}, which is not followed"))
                     continue
                 asked = c
-                if says is not None and c.conditional:
-                    asked = next(x for x in compiled(row["policy"], says) if x.rule == c.rule)
-                said.append(status(asked, test_request(o, operation, about if ns else None)))
+                if (says is not None and c.conditional) or (given and c.how != "cel"):
+                    asked = next(x for x in compiled(row["policy"], says, c.rule, given) if x.rule == c.rule)
+                said.append(status(asked, test_request(o, operation, about if ns else None), objects))
             looked = [(word, why) for word, why in said if word != "not matched"]
             told = [w for w, _ in looked if w in {"pass", "fail", "skip", "error"}]
             if len(told) == 0 and [c for c in rules if not c.objects]:

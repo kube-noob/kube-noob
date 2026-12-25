@@ -439,14 +439,14 @@ class _Operators:
                 return found(guard(f"({wild} ? {UNDECIDED} : {there})"))
             if not value.known:
                 # A text of the object as the value: a pattern, a range or JSON to Kyverno, none of which CEL can run.
-                in_range = kc.q(kc._IN_RANGE.pattern.replace(chr(92) + "Z", "$"))
-                unsure = (
-                    f'{v}.contains("*") || {v}.contains("?") || {v}.matches({kc.q(_MAYBE_JSON)}) || '
-                    f"{v}.matches({in_range})"
-                )
+                # But a list of texts written as JSON, which is what a ConfigMap holds, is taken apart.
+                unsure = self._unsure_text(v)
+                listed = f'({_wild_text(v)} && {text}.startsWith("[") ? {UNDECIDED} : {text} in {_items(v)})'
                 if old:
-                    return f"({text} == {v} ? 2 : ({unsure} ? {UNDECIDED} : 0))"
-                return found(f"({text} == {v} ? true : ({unsure} ? {UNDECIDED} : false))")
+                    in_it = f"({v}.matches({kc.q(_TEXTS)}) ? ({listed} ? 2 : 1) : ({unsure} ? {UNDECIDED} : 0))"
+                    return f"({text} == {v} ? 2 : {in_it})"
+                rest = f"({v}.matches({kc.q(_TEXTS)}) ? {listed} : ({unsure} ? {UNDECIDED} : false))"
+                return found(f"({text} == {v} ? true : {rest})")
             raw = str(value.lit)
             first = kc.wildcard(raw, text)
             if kc._operator(raw) == "-" and not old:
@@ -481,7 +481,13 @@ class _Operators:
                 return "false"
             if not value.known:
                 if vk == "string":
-                    return UNDECIDED
+                    first = f"{k}[0]"
+                    one = f"size({k}) == 1 && {self._comparable(first)} && {self._text_of(first, key.objnum)} == {v}"
+                    items = self.names.new("i")
+                    inside = f"[{_items(v)}].map({items}, {ask(f'{self._comparable(e)} && {text} in {items}')})[0]"
+                    listed = f"({_wild_text(v)} ? {UNDECIDED} : {inside})"
+                    plain = f"({self._unsure_text(v)} ? {UNDECIDED} : {ask(f'{self._comparable(e)} && {text} == {v}')})"
+                    return f"({one} ? {alone_in} : ({v}.matches({kc.q(_TEXTS)}) ? {listed} : {plain}))"
                 if vk == "list":
                     f = self.names.new("e")
                     wild = f'{v}.exists({f}, type({f}) == string && ({f}.contains("*") || {f}.contains("?")))'
@@ -518,6 +524,12 @@ class _Operators:
             return made
 
         return _dispatch(value, cell)
+
+    @staticmethod
+    def _unsure_text(v: str) -> str:
+        """Whether a text is a pattern, a range or JSON to Kyverno, and not just itself."""
+        in_range = kc.q(kc._IN_RANGE.pattern.replace(chr(92) + "Z", "$"))
+        return f"({_wild_text(v)} || {v}.matches({kc.q(_MAYBE_JSON)}) || {v}.matches({in_range}))"
 
     def _glob(self, pattern: str, text: str) -> str:
         """Kyverno's wildcard match for a pattern known only when the rule runs: CEL has none, but a pattern with one
@@ -668,6 +680,20 @@ def _text_is(side: Operand, what: str) -> str:
 
 def _matches(pattern: str, text: str) -> bool:
     return re.search(pattern.replace("$", "\\Z"), text) is not None
+
+
+#: A list of texts written as JSON, none with an escape in it.
+_BLANK, _ONE_TEXT = "[ \\t\\r\\n]*", '"[^"\\\\[:cntrl:]]*"'
+_TEXTS = rf"^{_BLANK}\[{_BLANK}({_ONE_TEXT}{_BLANK}(,{_BLANK}{_ONE_TEXT}{_BLANK})*)?\]{_BLANK}$"
+
+
+def _wild_text(v: str) -> str:
+    return f'({v}.contains("*") || {v}.contains("?"))'
+
+
+def _items(v: str) -> str:
+    """The texts in a text that is such a list."""
+    return f"{v}.findAll({kc.q(chr(34) + '[^' + chr(34) + ']*' + chr(34))}).map(s, s.substring(1, s.size() - 1))"
 
 
 def _no_constant(text: str) -> Any:
