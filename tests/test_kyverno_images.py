@@ -1177,6 +1177,7 @@ def test_a_policy_kyverno_does_not_take_is_followed_for_nothing() -> None:
     resources = ("spec", "rules", 0, "match", "any", 0, "resources")
     for path, value, why in (
         ((*resources, "kinds"), ["*"], "the kind *"),
+        (("metadata", "name"), "", "without a name"),
         (("spec", "background"), {}, "background"),
         (("spec", "admission"), False, "admission: false"),
         (("spec", "failurePolicy"), "ignore", "failurePolicy"),

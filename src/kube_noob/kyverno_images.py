@@ -548,7 +548,8 @@ def _loadable(policy: Obj) -> None:
     meta, spec = policy.get("metadata"), _fields(policy.get("spec"), _SPEC, "a policy's spec")
     if not isinstance(meta, dict):
         raise kc.Refused("a policy without metadata")
-    _text(meta, "name")
+    if not _text(meta, "name"):
+        raise kc.Refused("a policy without a name")
     _text(meta, "namespace")
     _text_map(meta, "annotations")
     for name, words in (
