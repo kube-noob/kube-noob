@@ -2264,7 +2264,8 @@ validate rules in Kyverno's own policy library, 262 compile today.
 
 The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured. The library's rules on
 their own test objects: 9,559 pairs, no difference. Made-up patterns on made-up objects, against Kyverno's command
-line: 185,460 pairs, and none that Kyverno fails is let through. In 225 the compiled rule refuses where Kyverno does
+line: 185,460 pairs, and none that Kyverno fails is let through. The compiled policies on a Kubernetes 1.35 API
+server against `policy admit` from files: 9,157 pairs, the same on each once the object is the one the server stored. In 225 the compiled rule refuses where Kyverno does
 not. Those are values Kyverno reads in a way CEL cannot follow, such as a float with more than six places against a
 quantity; the expression fails on purpose there and the message says why. CI runs the same against Kyverno's webhook
 in a cluster.
