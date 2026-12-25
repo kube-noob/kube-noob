@@ -450,8 +450,14 @@ def test_the_keys_of_a_map_are_not_held_to_a_list_in_an_order() -> None:
     for asked in ("keys(request.object.a)", "[keys(request.object.a)]", "values(request.object.a)"):
         c = kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "Equals", ["a", "b"]))))[0]
         assert "order Kyverno leaves to chance" in str(c.refused), asked
-        by_place = kc.compile_policy(_policy(_rule(_one("{{ " + asked + "[0] }}", "Equals", "a"))))[0]
-        assert "whose order is left to chance" in str(by_place.refused), asked
+        # One of them by its place is followed where they are all the same, and refused where they are not.
+        by_place = kc.compile_policy(_policy(_rule(_one("{{ values(request.object.a)[0] }}", "Equals", "x"))))[0]
+        says = [
+            kc.status(by_place, vap.Request(_probe(a=a)))
+            for a in ({"p": "x"}, {"p": "x", "q": "x"}, {"p": "x", "q": "y"})
+        ]
+        assert [w for w, _ in says] == ["fail"] * 3 and "cannot tell" in says[2][1]
+        assert not any("cannot tell" in why for _, why in says[:2])
         assert kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "Equals", []))))[0].objects
         assert kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "AnyIn", ["a", "b"]))))[0].objects
 

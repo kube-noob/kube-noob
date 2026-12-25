@@ -189,6 +189,18 @@ CASES: dict[str, tuple[Obj, Obj, str, str]] = {
         "CREATE",
         "error",
     ),
+    "a list from the object is read as it is": (
+        _deny("{{ request.object.a }}", "AnyIn", ["x"]),
+        {"a": ["x", "y"]},
+        "CREATE",
+        "fail",
+    ),
+    "an empty name is a field and not an empty text": (
+        _deny('{{ request.object.a || "" }}', "Equals", ""),
+        {},
+        "CREATE",
+        "pass",
+    ),
     # -- a pattern with variables --
     "a pattern takes a value of the object": (
         _pattern({"a": "{{ request.object.b }}"}),
@@ -265,12 +277,56 @@ def test_a_configmap_is_the_parameter_of_the_policy_and_nothing_passes_while_the
     policy, binding = c.objects[0]["spec"], c.objects[1]["spec"]
     assert policy["paramKind"] == {"apiVersion": "v1", "kind": "ConfigMap"}
     assert binding["paramRef"] == {"name": "teams", "namespace": "platform", "parameterNotFoundAction": "Deny"}
-    assert any("platform/teams" in n and "refused" in n for n in c.notes)
+    assert any("platform/teams" in n and "refuses every request" in n for n in c.notes)
     teams = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "teams", "namespace": "platform"}}
     held = {**teams, "data": {"names": LIST}}
     assert kc.status(c, vap.Request(_probe(a="prod")), [held])[0] == "pass"
     assert kc.status(c, vap.Request(_probe(a="test")), [held])[0] == "fail"
     assert kc.status(c, vap.Request(_probe(a="prod")), [teams])[0] == "error"  # no such key
+
+
+def test_a_configmap_from_a_file_is_written_into_the_policy() -> None:
+    entry = {"name": "allowed", "configMap": {"name": "teams", "namespace": "platform"}}
+    rule = {
+        "name": "r",
+        "match": PROBE,
+        **_deny("{{ request.object.a }}", "AnyNotIn", "{{ allowed.data.names }}", context=[entry]),
+    }
+    teams = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "teams"}, "data": {"names": LIST}}
+    c = kc.compile_policy(_policy(rule), config_maps={("platform", "teams"): teams})[0]
+    assert "paramKind" not in c.objects[0]["spec"] and "paramRef" not in c.objects[1]["spec"]
+    assert [kc.status(c, vap.Request(_probe(a=a)))[0] for a in ("prod", "test")] == ["pass", "fail"]
+    assert any("compile again when it changes" in n for n in c.notes)
+    other = kc.compile_policy(_policy(rule), config_maps={("default", "teams"): teams})[0]  # one of another namespace
+    assert "paramKind" in other.objects[0]["spec"]
+
+
+def test_a_policy_with_a_parameter_brings_the_one_that_keeps_the_api_server_watching() -> None:
+    """Kubernetes stops watching ConfigMaps for policies when the last one that has one goes, and cannot begin again:
+    seen on 1.35, where a policy made again was held to the old ConfigMap for as long as the server ran."""
+    entry = {"name": "allowed", "configMap": {"name": "teams"}}
+    rule = {"name": "r", "match": PROBE, **_deny("{{ allowed.data.a }}", "Equals", "x", context=[entry])}
+    policy, binding = kc.report([_policy(rule)])["objects"][-2:]
+    assert policy["metadata"]["name"] == binding["spec"]["policyName"] == "kube-noob-keeps-configmap-parameters"
+    assert policy["spec"]["paramKind"] == {"apiVersion": "v1", "kind": "ConfigMap"} and "paramRef" in binding["spec"]
+    asked = vap.decide(policy, [binding], vap.Request(_probe()))
+    assert asked.outcome == "not-matched"
+    without = kc.report([_policy({"name": "r", "match": PROBE, **_pattern({"a": "x"})})])["objects"]
+    assert len(without) == 2
+    crd = {"spec": {"paramKind": {"apiVersion": "x.test/v1", "kind": "Limit"}}}
+    assert kc.keepers([crd]) == []  # one of a CustomResourceDefinition is watched in another way
+
+
+@pytest.mark.parametrize("sent", ["{{ request.object.metadata.name }}", "{{ nothing }}", "x \\{{ a }}"])
+def test_a_variable_the_object_carries_itself_is_not_followed(sent: str) -> None:
+    """Kyverno looks for variables in a list or a map it has just put in place of one, and so into what the sender of
+    the object wrote there: it finds another value than the one that is stored, or an error."""
+    c = _made(_deny("{{ request.object.a }}", "AnyIn", ["o"]))
+    for a in ([sent], {"k": sent}, [{"k": [sent]}]):
+        word, why = kc.status(c, vap.Request(_probe(a=a)))
+        assert word == "fail" and "cannot tell" in why
+    assert kc.status(c, vap.Request(_probe(a=sent)))[0] == "pass"  # a text alone is not looked into
+    assert kc.status(c, vap.Request(_probe(a=["{ a }"])))[0] == "pass"
 
 
 def test_the_namespace_of_a_configmap_can_be_that_of_the_request() -> None:
