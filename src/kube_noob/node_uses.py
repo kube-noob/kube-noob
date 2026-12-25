@@ -32,7 +32,8 @@ OFF_FROM, GONE_FROM = 33, 36
 
 #: What git takes for the address of another machine: a scheme it fetches with, or [user@]host:path
 _ADDRESS = re.compile(r"(?i)(?:https?|ssh|git|ftps?)://.|(?!file:)(?:[\w.-]{1,64}@)?[a-z0-9.-]{2,253}:[^:]")
-_CUT = 120
+_CUT, _NAMES = 120, 300
+_SELF = re.compile(r"(?i)(?:[a-z]+://)?(?:[^/@]*@)?(?:localhost|127(?:\.[0-9]{1,3}){3}|\[::1\])(?:[:/]|\Z)")
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,7 @@ class Pod:
 
     def local(self) -> str:
         """A repository of it that is no address of another machine: a path of the node, or something else git takes."""
-        return next((x[:_CUT] for x in self.repositories if x and not _ADDRESS.match(x)), "")
+        return next((x[:_CUT] for x in self.repositories if x and (_SELF.match(x) or not _ADDRESS.match(x))), "")
 
     def unread(self) -> bool:
         return "" in self.repositories
@@ -90,8 +91,10 @@ def _started(status: Obj) -> bool:
 def _owner(meta: Obj, own: str) -> str:
     refs = meta.get("ownerReferences")
     for o in refs if isinstance(refs, list) else []:
-        if isinstance(o, dict) and o.get("controller") is True and o.get("kind") != "Node":
-            return f"{meta.get('namespace') or 'default'}/{o.get('kind')}/{o.get('name')}"
+        if not isinstance(o, dict) or o.get("controller") is not True or o.get("kind") == "Node":
+            continue
+        if isinstance(kind := o.get("kind"), str) and isinstance(name := o.get("name"), str):
+            return f"{meta.get('namespace') or 'default'}/{kind}/{name}"[:_NAMES]
     return own
 
 
@@ -110,11 +113,12 @@ def read(files: Sequence[tuple[str, Sequence[Document]]]) -> Placed:
             o = _dict(d.data)
             spec, meta, status = (_dict(o.get(k)) for k in ("spec", "metadata", "status"))
             node = spec.get("nodeName")
-            if o.get("kind") != "Pod" or not isinstance(node, str) or not node:
+            ref = f"{meta.get('namespace') or 'default'}/{meta.get('name')}"[:_NAMES]
+            # Before anything is taken from it: the key that is there twice may be the kind, or hold the node's name.
+            if d.duplicate_keys and (o.get("kind") == "Pod" or any(path == ("kind",) for path, _ in d.duplicate_keys)):
+                out.twice.append((node if isinstance(node, str) else "", ref))
                 continue
-            ref = f"{meta.get('namespace') or 'default'}/{meta.get('name')}"
-            if d.duplicate_keys:
-                out.twice.append((node, ref))
+            if o.get("kind") != "Pod" or not isinstance(node, str) or not node:
                 continue
             if status.get("phase") in ("Succeeded", "Failed"):
                 continue
@@ -149,5 +153,6 @@ def driver(version: tuple[int, int, int, int], pod: Pod, gates: Mapping[str, obj
     if gates is None or gates.get("AllAlpha") or gates.get("AllBeta"):  # these two may switch it on
         said = None if gates is None else gates.get("GitRepoVolumeDriver")
         return said if isinstance(said, bool) else None
-    said = gates.get("GitRepoVolumeDriver", False)
+    # When the 1.33 pre-releases switched it off is not known here.
+    said = gates.get("GitRepoVolumeDriver", False if (minor, patch, final) != (OFF_FROM, 0, 0) else None)
     return said if isinstance(said, bool) else None

@@ -415,7 +415,9 @@ def _some(rows: Sequence[str]) -> str:
 def _judge_git(n: Node, gates: dict[str, Obj], out: _Report) -> None:
     """CVE-2025-1767, which no version of the kubelet closes: only the pods say whether it is open."""
     if n.kubelet is None or n.kubelet.key[0] != 1:
-        _not_judged(n.name, n.pods, "its kubelet's version is not one this can compare", out)
+        _not_judged(
+            n.name, [p for p in n.pods if p.repositories], "its kubelet's version is not one this can compare", out
+        )
         return
     for p in n.pods:
         if not p.repositories:
@@ -626,7 +628,7 @@ def report(
     for who in sorted(set(placed.using) - names):
         _not_judged(who, placed.using[who], "the files hold no Node of that name that could be read", out)
     for who, ref in placed.twice:
-        out.open(f"pod {ref} writes a key twice, and which one counts depends on the reader", who)
+        out.open(f"pod {ref} writes a key twice, and which one counts depends on the reader", who or "-")
     judged: set[str] = set()
     for name, docs in settings:
         if name in judged:
@@ -694,10 +696,7 @@ def report(
             *(
                 []
                 if placed.nodes & names or not nodes
-                else [
-                    "No pod that runs on a node is in the files, so whether one uses what a hole takes was not "
-                    "looked at."
-                ]
+                else ["No pod that runs on one of these nodes is in the files, so whether one uses what a looked at."]
             ),
         ],
     }

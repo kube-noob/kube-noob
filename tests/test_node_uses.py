@@ -104,6 +104,7 @@ def test_the_running_kubelets_gate_settles_it() -> None:
 @pytest.mark.parametrize(("repository", "severity"), [
     (PATH, "high"), ("../../x", "high"), ("./x", "high"), ("repo.git", "high"), (" /var/x", "high"),
     ("file:///var/x", "high"), ("FILE:///var/x", "high"), ("ext::sh -c id", "high"), ("~/x", "high"),
+    ("localhost:/var/x", "high"), ("ssh://git@127.0.0.1/x", "high"), ("https://localhost.example.com/x", "medium"),
     (ADDRESS, "medium"), ("ssh://git@h/x", "medium"), ("git@github.com:a/b.git", "medium"), ("HTTPS://h/x", "medium"),
 ])  # fmt: skip
 def test_what_is_no_address_of_another_machine_is_worse(repository: str, severity: str) -> None:
@@ -167,10 +168,18 @@ def test_one_name_in_two_files_counts_with_all_that_either_says() -> None:
         assert by_id(r)["CVE-2025-1767"]["severity"] == "high"
 
 
-@pytest.mark.parametrize("twice", ["volumes: [{name: a, gitRepo: {repository: /x}}]\n  volumes: []",
-                                   "volumes: [{name: a, gitRepo: {repository: /x}, gitRepo: null}]"])  # fmt: skip
-def test_a_key_written_twice_in_a_pod_settles_nothing(twice: str) -> None:
-    text = f"apiVersion: v1\nkind: Pod\nmetadata: {{name: web}}\nspec:\n  nodeName: n1\n  {twice}\n"
+@pytest.mark.parametrize("text", [
+    "kind: Pod\nspec: {nodeName: n1, volumes: [{name: a, gitRepo: {repository: /x}}], volumes: []}",
+    "kind: Pod\nspec: {nodeName: n1, volumes: [{name: a, gitRepo: {repository: /x}, gitRepo: null}]}",
+    "kind: Pod\nspec: {nodeName: n1, volumes: [{name: a, gitRepo: {repository: /x}}]}\nspec: {}",
+    "kind: Pod\nspec: {nodeName: n1, nodeName: '', volumes: [{name: a, gitRepo: {repository: /x}}]}",
+    "kind: Pod\nspec: {nodeName: n1, volumes: [{name: a, gitRepo: {repository: /x}}]}\nkind: ConfigMap",
+])  # fmt: skip
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_key_written_twice_in_a_pod_settles_nothing(text: str, listed: bool) -> None:
+    text = f"apiVersion: v1\nmetadata: {{name: web}}\n{text}\n"
+    if listed:
+        text = "apiVersion: v1\nkind: List\nitems:\n- " + text.strip().replace("\n", "\n  ")
     files = [("a", documents_from_objects([node(kubelet="v1.35.9")])), ("b", load_documents(text))]
     r = nodes.report(files, today=node_fixes.CHECKED)
     assert any("default/web writes a key twice" in x["what"] for x in r["notDetermined"]) and r["verdict"] != "ok"
