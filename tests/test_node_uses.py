@@ -105,7 +105,8 @@ def test_the_running_kubelets_gate_settles_it() -> None:
     (PATH, "high"), ("../../x", "high"), ("./x", "high"), ("repo.git", "high"), (" /var/x", "high"),
     ("file:///var/x", "high"), ("FILE:///var/x", "high"), ("ext::sh -c id", "high"), ("~/x", "high"),
     ("localhost:/var/x", "high"), ("ssh://git@127.0.0.1/x", "high"), ("https://localhost.example.com/x", "medium"),
-    (ADDRESS, "medium"), ("ssh://git@h/x", "medium"), ("git@git.example.com:a/b.git", "medium"), ("HTTPS://h/x", "medium"),
+    (ADDRESS, "medium"), ("ssh://git@h/x", "medium"), ("git@git.example.com:a/b.git", "medium"),
+    ("HTTPS://h/x", "medium"),
 ])  # fmt: skip
 def test_what_is_no_address_of_another_machine_is_worse(repository: str, severity: str) -> None:
     held = by_id(run(node(kubelet="v1.32.9"), pod(git={"repository": repository})))["CVE-2025-1767"]
