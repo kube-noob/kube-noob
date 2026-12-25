@@ -351,6 +351,7 @@ def _scan_layer(
 MAX_PATHS = 500_000
 #: Symbolic links followed while resolving one path, as the kernel's own limit (path_resolution(7): 40).
 MAX_HOPS = 40
+MAX_UNPACK_HOPS = 255  # the same while a layer is unpacked (containerd/continuity, fs/path.go)
 #: Bytes of the files a reader asks for by name, for one image.
 MAX_KEPT = 64 * 1_048_576
 #: Where a shell lives in an image that has one. An image with none of them is distroless for this purpose.
@@ -432,7 +433,7 @@ class ImageFiles:
         return any(self.has_file(p) for p in SHELL_PATHS)
 
 
-def _follow(path: str, link: Callable[[str], str | None]) -> str | None:
+def _follow(path: str, link: Callable[[str], str | None], most: int = 0) -> str | None:
     parts = [p for p in path.split("/") if p not in {"", "."}]
     done: list[str] = []
     hops = 0
@@ -447,7 +448,7 @@ def _follow(path: str, link: Callable[[str], str | None]) -> str | None:
             done.append(part)
             continue
         hops += 1
-        if hops > MAX_HOPS:
+        if hops > (most or MAX_HOPS):
             return None
         if target.startswith("/"):
             done = []
@@ -673,6 +674,7 @@ def _apply_layer(
     shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
+    lost: list[str] = []  # what a runtime would refuse, or do in an order this does not follow
     placed: dict[str, str] = {}  # a folder as a member names it -> where it is, until a link comes or goes
 
     def link(p: str) -> str | None:
@@ -690,9 +692,14 @@ def _apply_layer(
         """Where a member goes: every runtime follows the links in its folder first (containerd, pkg/archive/tar.go),
         so bin/su in a layer over bin -> usr/bin writes usr/bin/su."""
         folder, _, last = p.rpartition("/")
-        if folder and folder not in placed:
-            placed[folder] = _follow(folder, link) or folder
-        return f"{placed[folder]}/{last}" if folder and placed[folder] else last if folder else p
+        if not folder:
+            return p
+        if folder not in placed:
+            at = _follow(folder, link, MAX_UNPACK_HOPS)
+            if at is None:
+                lost.append(f"layer {li}: the links in the folder of /{p} have no end")
+            placed[folder] = folder if at is None else at
+        return f"{placed[folder]}/{last}".lstrip("/")
 
     with path.open("rb") as fh:
         counted = _Counting(fh)
@@ -715,11 +722,17 @@ def _apply_layer(
                 elif not name:
                     continue  # the root itself
                 elif member.isdir():
+                    links.pop(name, None)
+                    files.pop(name, None)
                     dirs.add(name)
                 elif member.issym():
+                    files.pop(name, None)
                     links[name] = member.linkname
                 elif member.isfile() or member.islnk():
+                    links.pop(name, None)
                     files[name] = bool(member.mode & 0o111)
+                if name in dirs and not member.isdir():
+                    lost.append(f"layer {li}: /{name} is a folder in it and then something else")
                 if keep is None or not name or member.issym() or base.startswith(".wh."):
                     continue
                 meta[name] = (member.mode, member.uid, member.gid, member.size)
@@ -806,6 +819,7 @@ def _apply_layer(
     out.not_read += [
         f"layer {li}: /{p} was not read: too large, or a link to a file that was not" for p in too_large[:10]
     ]
+    out.not_read += dict.fromkeys(lost[:10])
     out.dirs |= dirs
     if len(out.files) + len(out.links) + len(out.dirs) > MAX_PATHS:
         raise LayoutError(f"the image holds more than {MAX_PATHS} paths; the rest were not kept")

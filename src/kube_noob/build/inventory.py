@@ -35,6 +35,8 @@ class Inventory:
     owner: dict[str, Package] | None
     #: The packages of dpkg whose files are named nowhere: each has a list, an empty package too
     silent: list[str] = field(default_factory=list)
+    #: Each file as the records name it -> its package. The folder may be a link in the image, and another one later.
+    recorded: dict[str, Package] = field(default_factory=dict)
 
     def named(self) -> dict[tuple[str, str], list[Package]]:
         """By name and architecture. Several versions of one package may be installed beside each other with rpm."""
@@ -78,6 +80,10 @@ def _owners(
     return out
 
 
+def _recorded(rows: list[tuple[Package, list[str]]]) -> dict[str, Package]:
+    return {at: p for p, paths in rows for x in paths if (at := x.strip("/")) not in ("", ".")}
+
+
 def _dpkg(fs: oci.ImageFiles) -> Inventory | None:
     status = contents._read(fs, contents._DPKG)
     parts = sorted(p for p in fs.kept if p.startswith(contents._DPKG_D) and p in fs.files)
@@ -109,7 +115,7 @@ def _dpkg(fs: oci.ImageFiles) -> Inventory | None:
         rows = [(p, [away[f][0] if f in away and away[f][1] != p.name else f for f in files]) for p, files in rows]
     silent = sorted({p.name for p, files in rows if not any(files)})
     named = [r for r in rows if any(r[1])]
-    return Inventory("dpkg", [p for p, _ in rows], _owners(fs, named) if named else None, silent)
+    return Inventory("dpkg", [p for p, _ in rows], _owners(fs, named) if named else None, silent, _recorded(rows))
 
 
 def _apk(fs: oci.ImageFiles) -> Inventory | None:
@@ -130,7 +136,7 @@ def _apk(fs: oci.ImageFiles) -> Inventory | None:
                 held.setdefault(key, value)
         if held.get("P:"):
             rows.append((Package(held["P:"], held.get("V:", ""), held.get("A:", ""), held.get("o:", "")), files))
-    return Inventory("apk", [p for p, _ in rows], _owners(fs, rows))
+    return Inventory("apk", [p for p, _ in rows], _owners(fs, rows), [], _recorded(rows))
 
 
 def _rpm(fs: oci.ImageFiles) -> Inventory | None:
@@ -146,7 +152,7 @@ def _rpm(fs: oci.ImageFiles) -> Inventory | None:
                      re.sub(r"-[^-]+-[^-]+\.src\.rpm$", "", h.source)), h.files)
             for h in headers if h.name != "gpg-pubkey"  # a key, which rpm keeps as if it were a package
         ]  # fmt: skip
-        return Inventory("rpm", [p for p, _ in rows], _owners(fs, rows))
+        return Inventory("rpm", [p for p, _ in rows], _owners(fs, rows), [], _recorded(rows))
     return None
 
 

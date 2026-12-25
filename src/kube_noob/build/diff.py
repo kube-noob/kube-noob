@@ -220,6 +220,20 @@ def _runs(fs: oci.ImageFiles, path: str) -> bool:
     return at is not None and fs.files.get(at, False)
 
 
+class _Places:
+    """Where a file is that the records name: its folder may be a link."""
+
+    def __init__(self, fs: oci.ImageFiles) -> None:
+        self.fs, self.folders = fs, dict[str, str | None]()
+
+    def of(self, path: str) -> str:
+        folder, _, name = path.rpartition("/")
+        if folder not in self.folders:
+            self.folders[folder] = self.fs.resolve(folder)
+        at = self.folders[folder]
+        return path if at is None else f"{at}/{name}".lstrip("/")
+
+
 def _changed_files(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
     """Files that their package did not change. The version is the same, so the content has to be."""
     was, now = old.packages, new.packages
@@ -234,13 +248,15 @@ def _changed_files(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
     if was.owner is None or now.owner is None:
         return
     held, gone, unread = [], 0, []
-    for path, package in now.owner.items():
-        if was.owner.get(path) != package or path.startswith("etc/"):
+    a_place, b_place = _Places(old.fs), _Places(new.fs)
+    for named, package in now.recorded.items():
+        if was.recorded.get(named) != package or named.startswith("etc/"):
             continue
-        x, y = _held(old.fs, path), _held(new.fs, path)
+        before, path = a_place.of(named), b_place.of(named)
+        x, y = _held(old.fs, before), _held(new.fs, path)
         if x == y and x != "?":
             continue
-        if not (_library(path) or _runs(old.fs, path) or _runs(new.fs, path)):
+        if not (_library(named) or _runs(old.fs, before) or _runs(new.fs, path)):
             continue
         if x is None:
             continue

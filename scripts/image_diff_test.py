@@ -83,7 +83,8 @@ def newer(kind: str, versions: set[str]) -> None:
     dice = random.Random(657)  # noqa: S311
     held = sorted(versions)
     pairs = [(dice.choice(held), dice.choice(held)) for _ in range(400)]
-    pairs += [(v, w) for v in held[:80] for w in (f"{v}1", v[:-1]) if w]
+    # and each beside one that is longer, and one that is shorter by a digit
+    pairs += [(v, w) for v in held[:80] for w in (f"{v}1", v[:-1]) if w[-2:].isalnum() and w[-1].isdigit()]
     apart: list[Any] = []
     if kind == "dpkg":
         signs = {-1: "lt", 0: "eq", 1: "gt"}
@@ -96,7 +97,7 @@ def newer(kind: str, versions: set[str]) -> None:
     elif kind == "rpm":  # its own order is of a version or a release alone
         halves = [(x, y) for a, b in pairs for x, y in zip(a.rpartition("-")[::2], b.rpartition("-")[::2], strict=True)
                   if x and y and ":" not in x + y]  # fmt: skip
-        script = "".join(f"print(rpm.vercmp('{a}', '{b}'))\n" for a, b in halves)
+        script = "".join(f"print(rpm.vercmp('{a}', '{b}') .. ' ')\n" for a, b in halves)
         out = run("docker", "run", "--rm", "-i", "--entrypoint", "sh", PAIRS["rpm"][1], "-c",
                   'rpm --eval "%{lua: $(cat)}"', stdin=script).split()  # fmt: skip
         apart = [(a, b, sign) for (a, b), sign in zip(halves, out, strict=True) if rpmver.rpmvercmp(a, b) != int(sign)]

@@ -112,7 +112,26 @@ def test_a_member_goes_where_the_links_of_its_folder_lead(tmp_path: Path) -> Non
     fs = next(oci.each(image(tmp_path / "3", first, [(".wh.bin", ""), ("bin/a", "new", 0o755)]), lambda p: True))
     assert {"bin/a", "usr/bin/a"} <= set(fs.files)
     loop: list[Entry] = [("a", "-> b"), ("b", "-> a"), ("a/x", "x")]
-    assert "a/x" in next(oci.each(image(tmp_path / "4", loop), lambda p: True)).files
+    assert "have no end" in str(next(oci.each(image(tmp_path / "4", loop), lambda p: True)).not_read)
+    # A runtime follows more links while it unpacks than the kernel does later.
+    chain: list[Entry] = [(f"c{n}", f"-> c{n + 1}") for n in range(60)]
+    long: list[Entry] = [*chain, ("c60", "-> usr/bin"), ("c0/a", "new", 0o755)]
+    assert next(oci.each(image(tmp_path / "5", first, long), lambda p: True)).kept["usr/bin/a"] == b"new"
+    rooted: list[Entry] = [("r", "-> /"), ("r/.wh.usr", ""), ("r/x", "x")]
+    assert set(next(oci.each(image(tmp_path / "6", first, rooted), lambda p: True)).files) == {"x"}
+    # One name for two things in one layer: the last one counts, and what was under a folder is not followed.
+    fs = next(oci.each(image(tmp_path / "7", first, [("x", "-> /usr/bin"), ("x", None), ("x/a", "x")]), lambda p: True))
+    assert "x/a" in fs.files and fs.kept["usr/bin/a"] == b"old" and not fs.not_read
+    fs = next(oci.each(image(tmp_path / "8", first, [("x", None), ("x", "-> /usr/bin")]), lambda p: True))
+    assert "then something else" in str(fs.not_read)
+
+
+def test_a_folder_that_now_leads_elsewhere(tmp_path: Path) -> None:
+    for n, (folder, name) in enumerate((("usr/lib", "libssl.so.3"), ("usr/bin", "curl"))):
+        moved: list[Entry] = [(f"opt/e/{name}", "bad", 0o755), (folder, "-> /opt/e")]
+        assert keys(ask(tmp_path / str(n), [BASE], [BASE, moved])) == ["changed"]
+    same: list[Entry] = [("opt/e/libssl.so.3", "ssl"), ("usr/lib", "-> /opt/e")]
+    assert ask(tmp_path / "same", [BASE], [BASE, same])["verdict"] == "ok"
 
 
 def test_a_link_has_the_content_of_its_file(tmp_path: Path) -> None:
