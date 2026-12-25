@@ -1,0 +1,176 @@
+"""Hold `kube-noob posture runtime` to real container runtimes (G654).
+
+Usage (in CI): python scripts/runtime_node_test.py kind | crio | policy
+
+kind: on a node of a kind cluster it reads what containerd prints of itself and what `crictl info` says of the running
+one. Then it changes the settings and asks again before and after containerd is started: the command has to notice both,
+and what it says is open has to be so from the outside.
+crio: the same for a CRI-O that runs on this machine.
+policy: signature policies, each held to what `skopeo copy --policy` does with the image.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from kube_noob import node_runtime
+
+Obj = dict[str, Any]
+ANY, NO = [{"type": "insecureAcceptAnything"}], [{"type": "reject"}]
+CONFIG = "/etc/containerd/config.toml"
+MIRROR = "mirror.gcr.io/library/busybox"
+BAD: list[str] = []
+
+
+def run(*args: str, check: bool = True, stdin: str | None = None) -> str:
+    done = subprocess.run([shutil.which(args[0]) or args[0], *args[1:]], input=stdin, capture_output=True, text=True,
+                          timeout=300, check=False)  # fmt: skip
+    if check and done.returncode:
+        raise SystemExit(f"::error title=posture runtime setup::{' '.join(args)[:200]}: {done.stderr[-800:]}")
+    return done.stdout if check else f"{done.returncode} {done.stdout}{done.stderr}"
+
+
+def expect(title: str, ok: bool, detail: object) -> None:
+    if not ok:
+        BAD.append(title)
+    print(
+        f"::{'notice' if ok else 'error'} title=posture runtime {title}::{'ok' if ok else 'FAIL'} {str(detail)[:900]}"
+    )
+
+
+def said(r: Obj) -> tuple[set[str], set[str]]:
+    return ({f["acceptAs"].partition("@")[0] for f in r["findings"]},
+            {u["acceptAs"].partition("@")[0] for u in r["notDetermined"]})  # fmt: skip
+
+
+def kind() -> None:
+    node = run("kubectl", "get", "nodes", "-o", "jsonpath={.items[0].metadata.name}")
+    address = run("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", node).strip()
+
+    def on(script: str, stdin: str | None = None, check: bool = True) -> str:
+        return run("docker", "exec", *(["-i"] if stdin else []), node, "sh", "-c", script, stdin=stdin, check=check)
+
+    def ask() -> Obj:
+        dump, info = on("containerd config dump 2>/dev/null"), on("crictl info 2>/dev/null")
+        hosts = [(f"{d}/hosts.toml", on(f"cat /etc/containerd/certs.d/{d}/hosts.toml"))
+                 for d in on("cd /etc/containerd/certs.d 2>/dev/null && ls || true").split()]  # fmt: skip
+        return node_runtime.report(node_runtime.Sources(("dump", dump), ("info", info), hosts=hosts))
+
+    def pod(name: str) -> str:
+        """Whether an ordinary pod may make a cgroup."""
+        spec = {"restartPolicy": "Never", "containers": [{"name": "c", "image": f"{MIRROR}:1.36", "command": [
+            "sh", "-c", "mkdir /sys/fs/cgroup/kn && echo made || echo refused"]}]}  # fmt: skip
+        held = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name}, "spec": spec}
+        run("kubectl", "apply", "-f", "-", stdin=json.dumps(held))
+        for _ in range(90):
+            if run("kubectl", "get", "pod", name, "-o", "jsonpath={.status.phase}") in ("Succeeded", "Failed"):
+                return run("kubectl", "logs", name).split()[-1]
+            time.sleep(1)
+        return "never ran"
+
+    def reaches() -> bool:
+        try:
+            with socket.create_connection((address, 2375), 5):
+                return True
+        except OSError:
+            return False
+
+    first = ask()
+    found, open_ = said(first)
+    version = on("containerd --version").split()[2]
+    expect(
+        "as kind made it",
+        "containerd:running" not in found and not open_,
+        f"{version}: {found} {open_} {first['notes']}",
+    )
+    expect("a pod's cgroups", pod("before") == "refused" and "containerd:cgroups:runc" not in found, "refused")
+    before = on(f"cat {CONFIG}")
+    on("mkdir -p /etc/containerd/kn /etc/containerd/certs.d/q.example_5000_")
+    on("cat > /etc/containerd/certs.d/q.example_5000_/hosts.toml", 'server = "http://q.example:5000"\n')
+    two = 'plugins."io.containerd.cri.v1.runtime"' in on("containerd config dump 2>/dev/null").replace("'", '"')
+    plugin = "io.containerd.cri.v1.runtime" if two else "io.containerd.grpc.v1.cri"
+    more = f'[grpc]\ntcp_address = "0.0.0.0:2375"\n[plugins."{plugin}".containerd.runtimes.runc]\n'
+    more += "cgroup_writable = true\n" if two else ""
+    on("cat > /etc/containerd/kn/more.toml", f"version = {3 if two else 2}\n{more}")
+    on(f"cat > {CONFIG}", f'imports = ["/etc/containerd/kn/*.toml"]\n{before}')
+    found, open_ = said(ask())
+    want = {"containerd:tcp", "containerd:http:q.example:5000"} | ({"containerd:cgroups:runc"} if two else set())
+    started = {"containerd:running"} if two else set()  # the TCP address is not in what crictl shows
+    expect("changed and not started", want | started <= found and not reaches(), f"{version}: {found} {open_}")
+    on("systemctl restart containerd")
+    time.sleep(10)
+    found, open_ = said(ask())
+    expect("changed and started", want <= found and "containerd:running" not in found and reaches(), f"{found} {open_}")
+    if two:
+        expect("a pod that may write to its cgroups", (got := pod("after")) == "made", got)
+
+
+def crio() -> None:
+    def ask() -> Obj:
+        text = run("sudo", "crio", "status", "config")
+        conf = Path("/etc/containers/registries.conf")
+        registries = [("registries.conf", conf.read_text() if conf.exists() else "")]
+        return node_runtime.report(node_runtime.Sources(crio=("crio", text), registries=registries))
+
+    r = ask()
+    found, open_ = said(r)
+    expect(
+        "CRI-O as it comes",
+        not found and not open_,
+        f"{run('crio', '--version').split()[2]}: {found} {open_} {r['notes']}",
+    )
+    more = (
+        '[crio.runtime]\ndefault_capabilities = ["CHOWN", "SYS_ADMIN", "NET_RAW"]\nadditional_devices = ["/dev/null"]\n'
+        'add_inheritable_capabilities = true\n[crio.image]\ninsecure_registries = ["r.example:5000"]\n'
+    )
+    run("sudo", "tee", "/etc/crio/crio.conf.d/99-kn.conf", stdin=more)
+    expect("changed and not started", not said(ask())[0], said(ask())[0])
+    run("sudo", "systemctl", "restart", "crio")
+    time.sleep(5)
+    want = {"crio:capabilities", "crio:devices", "crio:inheritable", "crio:unchecked:r.example:5000"}
+    found, open_ = said(ask())
+    expect("changed and started", found == want and not open_, f"{found} {open_}")
+
+
+def policy() -> None:
+    """What the command calls accepted, against whether skopeo copies the image."""
+    tag = f"{MIRROR}:1.36"
+    digest = json.loads(run("skopeo", "inspect", f"docker://{tag}"))["Digest"]
+    signed = [{"type": "sigstoreSigned", "keyPath": "/nowhere.pub"}]
+    cases: dict[str, tuple[str, Any, Obj]] = {
+        "default": (tag, ANY, {}), "default refuses": (tag, NO, {}), "every registry": (tag, NO, {"": ANY}),
+        "host": (tag, NO, {"mirror.gcr.io": ANY}), "another host": (tag, NO, {"gcr.io": ANY}),
+        "wildcard": (tag, NO, {"*.gcr.io": ANY}), "wide wildcard": (tag, NO, {"*.io": ANY}),
+        "host before wildcard": (tag, NO, {"*.gcr.io": ANY, "mirror.gcr.io": NO}),
+        "namespace": (tag, ANY, {"mirror.gcr.io/library": NO}), "part of a name": (tag, ANY, {"mirror.gcr.io/lib": NO}),
+        "repository before namespace": (tag, ANY, {"mirror.gcr.io/library": NO, MIRROR: ANY}),
+        "tag before repository": (tag, ANY, {MIRROR: NO, tag: ANY}), "another tag": (tag, NO, {f"{MIRROR}:1.35": ANY}),
+        "digest": (f"{MIRROR}@{digest}", NO, {f"{MIRROR}@{digest}": ANY}),
+        "a tag's rule for a digest": (f"{MIRROR}@{digest}", NO, {tag: ANY}),
+        "both hold": (tag, ANY + NO, {}), "signed": (tag, signed, {}), "signed and any": (tag, ANY + signed, {}),
+    }  # fmt: skip
+    for name, (image, default, docker) in cases.items():
+        text = json.dumps({"default": default, "transports": {"docker": docker}})
+        with tempfile.TemporaryDirectory() as held:
+            path = Path(held) / "policy.json"
+            path.write_text(text)
+            out = run("skopeo", "--policy", str(path), "copy", f"docker://{image}", f"dir:{held}/out", check=False)
+        copied = out.startswith("0 ")
+        if not copied and not any(w in out.lower() for w in ("policy", "signature", "rejected", "nowhere.pub")):
+            raise SystemExit(f"::error title=posture runtime setup::{name}: {out[-600:]}")
+        r = node_runtime.report(node_runtime.Sources(policy=("policy.json", text), images=[image]))
+        says = f"policy:unsigned:{image}" in {f["acceptAs"] for f in r["findings"]}
+        expect(f"policy, {name}", says == copied, f"says unsigned is taken: {says}; skopeo copied it: {copied}")
+
+
+if __name__ == "__main__":
+    {"kind": kind, "crio": crio, "policy": policy}[sys.argv[1]]()
+    sys.exit(1 if BAD else 0)

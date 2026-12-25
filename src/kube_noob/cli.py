@@ -3835,6 +3835,52 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="ID",
         help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
     )
+    prt = posub.add_parser(
+        "runtime",
+        help="What a node's containerd or CRI-O lets through, whatever a pod asks for, and which images nobody signed",
+        description="Judges the settings of a node's container runtime, which no manifest shows: a TCP address or a "
+        "socket others may give commands to, devices and capabilities every container gets, registries whose "
+        "certificate is not checked, logins in the configuration, programs that start containers. With crictl info it "
+        "says whether the running containerd uses its files. With --signature-policy it says which of your images "
+        "CRI-O takes without a signature. Offline: it reads files only and runs nothing on a node. Exit codes: 0 "
+        "nothing found, 1 at least one finding, 2 a usage error, 5 not determined. Example: containerd config dump > "
+        "containerd.toml; crictl info > info.json; kube-noob posture runtime --containerd containerd.toml "
+        "--crictl-info info.json",
+    )
+    prt.add_argument(
+        "--containerd", default=None, metavar="FILE", help="the output of `containerd config dump` on the node"
+    )
+    prt.add_argument(
+        "--crictl-info",
+        default=None,
+        metavar="FILE",
+        help="the output of `crictl info` there: what containerd now uses",
+    )
+    prt.add_argument(
+        "--hosts", default=None, metavar="DIR", help="a copy of the directory containerd's config_path names (certs.d)"
+    )
+    prt.add_argument("--crio", default=None, metavar="FILE", help="the output of `crio status config` on the node")
+    prt.add_argument(
+        "--registries",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="CRI-O's /etc/containers/registries.conf, and each file of registries.conf.d; repeat",
+    )
+    prt.add_argument("--signature-policy", default=None, metavar="FILE", help="CRI-O's /etc/containers/policy.json")
+    prt.add_argument(
+        "--image", action="append", default=[], metavar="NAME", help="an image to hold to the signature policy; repeat"
+    )
+    prt.add_argument(
+        "-f", "--file", action="append", default=[], help="manifests or pods, for the images in them; repeat"
+    )
+    prt.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
     pnd.add_argument(
         "--accept",
         action="append",
@@ -8342,6 +8388,60 @@ def _posture_kubelet(a: argparse.Namespace, fmt: str) -> int:
     return kubelet.exit_code(report)
 
 
+def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture runtime` (G654)."""
+    from kube_noob import node_runtime
+    from kube_noob.attack_paths import _pod_spec
+    from kube_noob.yamlio import load_documents
+
+    if not (a.containerd or a.crio or a.registries or a.signature_policy):
+        raise ConfigError(
+            "give what the node's runtime uses: --containerd with the output of `containerd config dump`, or --crio "
+            "with that of `crio status config`; or --registries or --signature-policy"
+        )
+    if (a.crictl_info or a.hosts) and not a.containerd:
+        raise ConfigError("--crictl-info and --hosts go with --containerd")
+
+    def text(path: str | None) -> tuple[str, str] | None:
+        if path and path != "-" and (Path(path).is_dir() or Path(path).stat().st_size > 8_000_000):
+            raise ConfigError(f"{path} is a directory, or larger than 8 MB")
+        return (path, _read(path)) if path else None
+
+    images = list(a.image)
+    for _, manifests in _yaml_files(a.file) if a.file else []:
+        for d in load_documents(manifests):
+            spec = _pod_spec(d.data) if isinstance(d.data, dict) else None
+            for kind in ("initContainers", "containers", "ephemeralContainers"):
+                boxes = (spec or {}).get(kind)
+                images += [str(c.get("image")) for c in boxes or [] if isinstance(c, dict) and c.get("image")]
+    hosts = None
+    if a.hosts:
+        root = Path(a.hosts)
+        if not root.is_dir():
+            raise ConfigError(f"{a.hosts} is not a directory")
+        files = sorted(root.glob("*/hosts.toml"))
+        if len(files) > 1000:
+            raise ConfigError(f"{a.hosts} holds more than 1000 registries")
+        hosts = [(p.relative_to(root).as_posix(), held[1]) for p in files if (held := text(str(p)))]
+    report = node_runtime.report(
+        node_runtime.Sources(
+            containerd=text(a.containerd),
+            info=text(a.crictl_info),
+            crio=text(a.crio),
+            hosts=hosts,
+            registries=[held for f in a.registries if (held := text(f))],
+            policy=text(a.signature_policy),
+            images=images,
+        ),
+        a.accept,
+    )
+    if a.format == "text":
+        _tprint(node_runtime.text(report))
+    else:
+        _emit(report, fmt)
+    return node_runtime.exit_code(report)
+
+
 def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture guards` (G619)."""
     from kube_noob import guards
@@ -8544,6 +8644,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     whole = {
         "nodes": _posture_nodes,
         "kubelet": _posture_kubelet,
+        "runtime": _posture_runtime,
         "guards": _posture_guards,
         "lowered": _posture_lowered,
         "one-node": _posture_one_node,

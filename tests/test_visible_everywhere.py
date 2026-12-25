@@ -654,6 +654,10 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     kubelet = tmp_path / "kubelet.json"
     asked = {"apiVersion": "kubelet.config.k8s.io/v1beta1", "kind": "KubeletConfiguration", HOSTILE: 1}
     kubelet.write_text(json.dumps({**asked, "clusterDomain": HOSTILE, "readOnlyPort": 1}))
+    signatures = tmp_path / "policy.json"
+    accepts = [{"type": "insecureAcceptAnything"}]
+    asks = {"default": [{"type": "reject"}], "transports": {"docker": {HOSTILE: accepts}}}
+    signatures.write_text(json.dumps(asks))
     pods = tmp_path / "pods.json"
     ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64, "containerID": "containerd://1"}]
     pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": HOSTILE}, "status": {"containerStatuses": ran}}
@@ -749,6 +753,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "GD": str(guarded),
         "ND": str(nodes),
         "KU": str(kubelet),
+        "SG": str(signatures),
         "PD": str(pods),
         "AC": str(waits_for),
         "SP": str(calls),
@@ -832,6 +837,12 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
+    # A scope with the hostile name that accepts any image.
+    "posture runtime": [
+        ["--signature-policy", "SG"],
+        ["--format", "yaml", "--signature-policy", "SG"],
+        ["--format", "json", "--signature-policy", "SG"],
+    ],
     # A setting with the hostile name, and one with it as its value.
     "posture kubelet": [
         ["--kubelet-config", "KU"],
