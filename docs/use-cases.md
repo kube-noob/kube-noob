@@ -2543,23 +2543,42 @@ kubectl apply --dry-run=server -f admission.yaml
 Each validate rule becomes one ValidatingAdmissionPolicy and its binding, named after the policy and the rule. Nothing
 is installed and nothing has to stay up: the API server decides them itself. `validate.cel`, `pattern` and `anyPattern`
 are compiled, with their anchors, the match and exclude blocks, and the rules Kyverno writes for Deployments, Jobs and
-CronJobs out of a rule for pods. A rule with a JMESPath precondition or `deny`, a `foreach`, or a lookup of a ConfigMap
-or the API server is not compiled, and is listed with the reason; the exit code is 1 while one is left. Of the 443
-validate rules in Kyverno's own policy library, 258 compile today.
+CronJobs out of a rule for pods. So are preconditions, `deny` conditions, `foreach`, and the variables, functions and
+operators in them. A rule that calls the API server or an image registry while the request waits, or reads the roles of
+whoever asks, cannot be an admission policy: it is listed with the reason, and the exit code is 1 while one is left. Of
+the 443 validate rules in the files of Kyverno's own policy library, 381 compile today; many are there more than once, and
+of the 296 different ones it is 236. An API server of Kubernetes 1.33 and one of 1.35 take all 1,428 objects they make.
+
+A rule that reads a ConfigMap can do it two ways:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml --config-map allowed-teams.yaml
+```
+
+With `--config-map` the data is written into the policy, and you compile again when it changes. Without it the policy
+reads the ConfigMap in the cluster as its parameter. While the API server finds none, it then refuses every request for
+the kinds of that rule, whatever else the rule matches. And if no policy uses a ConfigMap for a moment, the API server
+does not begin to read them again before it is started anew
+([kubernetes/kubernetes#130887](https://github.com/kubernetes/kubernetes/issues/130887)), so `policy compile` adds a
+policy and a binding named `kube-noob-keeps-configmap-parameters` that decide nothing. Leave them in place.
 
 The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured.
 
-- The library's rules on their own test objects, against Kyverno's command line: 9,559 pairs, 9,557 the same, 2 that
-  cannot be known from files.
-- Made-up patterns on made-up objects, against the same: 134,040 pairs, and none that Kyverno fails is let through.
-  In 1,008 the compiled rule refuses where Kyverno does not.
-- The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,143 pairs, the same on
-  each once the object is the one the server stored.
+- The library's rules on their own test objects, against Kyverno's command line: 11,450 pairs, 11,447 the
+  same, and 3 that files cannot answer.
+- Made-up patterns on made-up objects, against the same: 32,580 pairs, and none that Kyverno fails is let through.
+  In 272 the compiled rule refuses where Kyverno does not.
+- Made-up conditions, loops, contexts and functions, on objects made, updated and deleted: 37,550 pairs, none let
+  through. In 1,710 the compiled rule refuses where Kyverno does not. These rules are made to be awkward; of the
+  library's own pairs it is none.
+- The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,143 pairs of the library
+  and 1,000 of made-up rules, the same on each once the object is the one the server stored.
 
-Where the compiled rule refuses and Kyverno does not, the value is one Kyverno reads in a way CEL cannot follow: a
-number with a fraction, or one past what a float holds exactly, held to a pattern that is a text such as `1*`; or a
-text with the words `conditional anchor mismatch` in it, which make Kyverno skip a rule the object fails. The
-expression fails on purpose there and the message says why.
+Where the compiled rule refuses and Kyverno does not, the value is one Kyverno reads in a way CEL cannot follow, or one
+it answers by chance: a number with a fraction, or one past what a float holds exactly, held to a pattern that is a text
+such as `1*`; a text with the words `conditional anchor mismatch` in it, which make Kyverno skip a rule the object
+fails; the first key of a map, whose order Go leaves open; and a list or a map with `{{ }}` inside, where Kyverno goes
+on to look up what the sender of the object wrote. The expression fails on purpose there and the message says why.
 
 These are the numbers of one run. The workflow `kyverno-native` makes the comparison again on every change, with new
 made-up rounds each time, against the command line and against Kyverno's webhook in a cluster (two directories of the
@@ -2569,13 +2588,11 @@ are tests.
 
 One of them is worth knowing whatever you use. A key of a pattern whose value is null, such as `X(cpu): null`, is
 left out by `kubectl apply` and sent by `kubectl create`. Four rules of Kyverno's own library are written that way,
-and applied to a cluster they are stored as rules that check nothing. `policy compile` does not compile such a key
-and says so; write `X(cpu): "null"` and it is the same rule either way.
+and applied to a cluster they are stored as rules that check nothing. The compiled rule holds an object to the pattern
+read both ways, and says so; write `X(cpu): "null"` and it is the same rule either way.
 
-Kyverno and kubectl read YAML with one reader and kube-noob with another, and they do not agree on every value
-written without quotes. `1e3`, `0o17`, `+.5` and `Y` are a number or a truth value to Kyverno and a text here, so a
-pattern with such a value is not compiled; write `1000` or put the text in quotes. The other way round is not
-caught: `1:30` is a text to Kyverno and the number 90 here. Put a value with a colon in quotes.
+A policy's YAML is read with the types Kyverno and kubectl give it, which are not the ones most readers give: `1e3` is
+a number there, `Y` is true, and `1:30` is a text.
 
 Things a policy does not say, and Kyverno did anyway:
 
