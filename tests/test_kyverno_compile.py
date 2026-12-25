@@ -780,3 +780,24 @@ def test_a_name_cannot_write_a_line_of_its_own(tmp_path: Path, capsys: pytest.Ca
     main(["policy", "compile", "-f", str(tmp_path / "odd.yaml"), "-o", str(tmp_path / "out.yaml")])
     said = capsys.readouterr()
     assert not [ln for ln in (said.out + said.err).splitlines() if ln.startswith("9 of 9")]
+
+
+def test_a_new_object_with_the_words_kyverno_reads_its_errors_by_is_refused_on_purpose() -> None:
+    # Kyverno 1.19.2's command line says "skip" of the first three: its error quotes the value, and it reads the error.
+    plain = _one(_policy(_rule({"pattern": {"a": "x"}})))
+    for value in ("conditional anchor mismatch", "a global anchor mismatch here", ["conditional", "anchor mismatch"],
+                  {"anchor": 1}, [[[["deep"]]]]):  # fmt: skip
+        word, why = kc.status(plain, vap.Request(_probe(a=value)))
+        assert word == "fail" and "cannot tell" in why, (value, word, why)
+    for value in ("y", "an anchor", ["a", "b"], {"k": "v"}, 7, None):
+        word, why = kc.status(plain, vap.Request(_probe(a=value)))
+        assert word == "fail" and "cannot tell" not in why, (value, word, why)
+    assert kc.status(plain, vap.Request(_probe(a="x")))[0] == "pass"
+    # Beneath a conditional anchor Kyverno gives the error its kind, and what it quotes is read by nobody.
+    beneath = _one(_policy(_rule({"pattern": {"(a)": "x", "b": "y"}})))
+    assert kc.status(beneath, vap.Request(_probe(a="conditional anchor mismatch", b="y")))[0] == "skip"
+    # A value that passes is quoted nowhere.
+    assert (
+        kc.status(_one(_policy(_rule({"pattern": {"a": "*anchor*"}}))), vap.Request(_probe(a="anchor mismatch")))[0]
+        == "pass"
+    )

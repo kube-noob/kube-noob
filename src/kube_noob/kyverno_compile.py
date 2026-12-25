@@ -499,6 +499,8 @@ class _Pattern:
 
     def __init__(self, names: _Names, how: Reading, tracked: list[str] | None = None) -> None:
         self.names, self.how, self.tracked = names, how, tracked or []
+        #: How many anchors that give an error its kind the walk is beneath.
+        self.typed = 0
 
     def _tracks(self, pattern: Any) -> bool:
         if isinstance(pattern, dict):
@@ -516,7 +518,12 @@ class _Pattern:
         # A list in the object is held to the pattern value by value. `all` stops being sure only where Kyverno would
         # be: a value that cannot be decided is taken in when another one fails, and fails the expression otherwise.
         e = self.names.new("e")
-        return f"((type({v}) == list ? {v} : [{v}]).all({e}, {leaf(pattern, e, self.how)}) ? {PASS} : {FAIL})"
+        failed = str(FAIL)
+        if not self.typed:
+            # Kyverno's error for this failure quotes the value, and Kyverno then reads its own error to tell a
+            # skip, a failure and an error apart. A value with those words in it ends in a way that is not followed.
+            failed = f"({_quoted(v, self.names)} ? {UNDECIDED} : {FAIL})"
+        return f"((type({v}) == list ? {v} : [{v}]).all({e}, {leaf(pattern, e, self.how)}) ? {PASS} : {failed})"
 
     def array(self, pattern: list[Any], v: str) -> str:
         if not pattern:
@@ -606,6 +613,15 @@ class _Pattern:
         return body
 
     def handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
+        # Beneath a conditional or a global anchor Kyverno gives the error its kind, and beneath an existence anchor
+        # it throws the error away: what the error quotes is read by nobody there.
+        self.typed += kind in {"()", "<", "^"}
+        try:
+            return self._handler(kind, name, pattern, m, in_list)
+        finally:
+            self.typed -= kind in {"()", "<", "^"}
+
+    def _handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
         here, v = has(m, name), self.names.new("v")
         if kind == "X":
             return f"({here} ? {NEGATED} : {PASS})"
@@ -697,6 +713,13 @@ class _Pattern:
         return let(start, "[" + ", ".join(["0", *own]) + "]", first(0, start, []))
 
     def traced_handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
+        self.typed += kind in {"()", "<", "^"}
+        try:
+            return self._traced_handler(kind, name, pattern, m, in_list)
+        finally:
+            self.typed -= kind in {"()", "<", "^"}
+
+    def _traced_handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
         here, v, r = has(m, name), self.names.new("v"), self.names.new("r")
         if kind == "X" or (kind == "" and pattern == "*"):
             return self.plain(self.handler(kind, name, pattern, m, in_list))
@@ -744,40 +767,56 @@ class _Pattern:
         del in_list
 
 
-def _beneath(v: str, depth: int, names: _Names) -> str:
-    """Whether a text with the words Kyverno tells a skip by lies in a value or beneath it. Past the depth it may."""
-
-    def said(text: str) -> str:
-        return " || ".join(f"{text}.contains({q(w)})" for w in _SKIP_WORDS)
-
-    text = f"(type({v}) == string && ({said(v)}))"
+def _printed(v: str, names: _Names, depth: int) -> str:
+    """Whether a value, printed inside a list or a map, may put the word "anchor" into the text."""
+    plain = f'(type({v}) == string && {v}.contains("anchor"))'
     if depth == 0:
-        return f"({text} || type({v}) == list || type({v}) == map)"
+        return f"({plain} || type({v}) == list || type({v}) == map)"
+    e, k = names.new("w"), names.new("w")
+    inside = _printed(f"{v}[{k}]", names, depth - 1)
+    return (
+        f"({plain} || (type({v}) == list && {v}.exists({e}, {_printed(e, names, depth - 1)})) || "
+        f'(type({v}) == map && {v}.exists({k}, {k}.contains("anchor") || {inside})))'
+    )
+
+
+def _quoted(v: str, names: _Names) -> str:
+    """Whether Kyverno's error for this value, should it fail a pattern's leaf, may hold the words it tells a skip by.
+
+    The error quotes the value as Go prints it. A text is itself. A list or a map is its keys and values with spaces
+    and colons between, so the words may come together out of several; each of the three has "anchor" in it, and
+    that word must then stand in one of them. Three levels down it is not looked into, and may."""
+    said = " || ".join(f"{v}.contains({q(w)})" for w in _SKIP_WORDS)
     e, k = names.new("w"), names.new("w")
     return (
-        f"({text} || (type({v}) == list && {v}.exists({e}, {_beneath(e, depth - 1, names)})) || "
-        f"(type({v}) == map && {v}.exists({k}, {said(k)} || {_beneath(f'{v}[{k}]', depth - 1, names)})))"
+        f"(type({v}) == string ? ({said}) : (type({v}) == list && {v}.exists({e}, {_printed(e, names, 2)})) || "
+        f'(type({v}) == map && {v}.exists({k}, {k}.contains("anchor") || {_printed(f"{v}[{k}]", names, 2)})))'
     )
 
 
 def skip_words(pattern: Any, v: str, names: _Names) -> str:
-    """Whether the object holds, where the pattern looks, a text with the words Kyverno tells a skip by.
+    """Whether the object holds, at a leaf of the pattern, a value whose text has the words Kyverno tells a skip by.
 
-    Kyverno puts the value that failed into its error and then reads the error's text to tell a skip from a failure,
-    so such an object "skips" a rule it fails. That matters where a failure lets something through: an update of an
-    object that failed before. With the words in it the object did not fail before, to Kyverno."""
+    Kyverno puts the value that failed a leaf into its error (``resource value '%v' does not match``) and then reads
+    the error's text to tell a skip, a failure and an error apart. So such an object "skips" a rule it fails. Where
+    the object has another shape than the pattern, the error names the types and quotes nothing. Beneath a
+    conditional or a global anchor the error is given its kind in so many words, beneath an existence anchor it is
+    thrown away for one that quotes nothing, and a negation anchor never looks at the value."""
     if isinstance(pattern, dict):
         parts = []
         for key, sub in pattern.items():
-            name = _anchor(str(key))[1]
+            tag, name = _anchor(str(key))
+            if tag in {"()", "<", "^", "X"}:
+                continue
             parts.append(f"({has(v, name)} && {skip_words(sub, at(v, name), names)})")
-        inside = " || ".join(parts) or "false"
-        return f"(type({v}) == map ? ({inside}) : {_beneath(v, 3, names)})"
-    if isinstance(pattern, list) and pattern:
+        return f"(type({v}) == map && ({' || '.join(parts) or 'false'}))"
+    if isinstance(pattern, list):
+        if not pattern:
+            return "false"
         e = names.new("w")
         inside = " || ".join(skip_words(p, e, names) for p in pattern)
-        return f"(type({v}) == list ? {v}.exists({e}, {inside}) : {_beneath(v, 3, names)})"
-    return _beneath(v, 3, names)
+        return f"(type({v}) == list && {v}.exists({e}, {inside}))"
+    return _quoted(v, names)
 
 
 def pattern_status(pattern: Any, root: str, names: _Names | None = None, how: Reading | None = None) -> str:
