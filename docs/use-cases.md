@@ -2495,11 +2495,28 @@ kube-noob policy materialize -p policies/ -f k8s/ --check
 kube-noob --cluster-enabled policy materialize -p policies/ --check
 ```
 
-Each generated resource is `present`, `missing` or `drifted`, among the same manifests or in the cluster (read-only).
-What is there may hold more than the rule says, since the API server adds defaults and a status; a field the rule sets
-must be there with that value. Exit 1 when one is missing or drifted, or when Kyverno itself would have an error on a
-trigger; 5 when none is and something could not be determined; 0 otherwise. A drift under a rule without
-`synchronize` is said and does not fail, because Kyverno would have left it too.
+Each generated resource is looked for among the same manifests or in the cluster (read-only), and is one of:
+
+- `present`: it was compared, every field the rule sets is there with that value, and nothing is there beside. What
+  the API server adds to a resource of that kind is not counted, and two writings of one quantity or duration
+  (`1000m` and `1`, `1h` and `60m`) are the same, as they are to Kyverno's synchronize;
+- `missing`;
+- `drifted`: a field the rule sets is not there with that value;
+- present `with additions`: something is there that the rule does not say, such as an `ingress` rule on a
+  default-deny, or labels in a selector the rule leaves empty. Kyverno would have put the rule's resource back;
+- not determined: it is there and was not compared. That is a Secret always, and in a cluster a ConfigMap, because
+  kube-noob's read of a cluster does not show what a ConfigMap holds.
+
+Exit 1 when one is missing, drifted or has additions, or when Kyverno itself would have an error on a trigger; 5 when
+none is and something could not be determined; 0 otherwise. A drift under a rule without `synchronize` is said and
+does not fail, because Kyverno would have left it too. The list of what the API server adds covers the workload
+kinds, Service, Namespace, NetworkPolicy and RoleBinding. A default that a mutating webhook or the schema of a custom
+resource adds is not known here and shows as an addition.
+
+The files `-o` writes are read by kubectl as Kyverno created them: a text such as `08`, `y` or `1e3` is written in
+quotes. Policies and manifests are read the same way, so an unquoted `n` in a file is `false` here as it is there. A
+file with the same key twice is a usage error: kubectl takes the last of the two and Kyverno's command line does not
+take the policy at all, so the file does not say one thing.
 
 A rule is followed exactly or it is refused for that trigger, with the reason, and a refusal is never taken for
 nothing to do:
@@ -2508,17 +2525,35 @@ nothing to do:
 - `request.userInfo` and the rest of what a request holds beside the object: a file of what exists does not say who
   made it;
 - a rule that runs on DELETE or UPDATE only, which is something that happened;
-- `metadata.uid`, `creationTimestamp` and `status` of a trigger read from a file that does not hold them;
+- what the API server sets and the file does not hold: `metadata.uid`, `creationTimestamp`, a Pod's
+  `serviceAccountName` or `dnsPolicy`, a Deployment's `strategy`, and any `status` (the one in a file is not the
+  cluster's). A map or a list with such a field inside is not used whole either. The name label of a Namespace
+  (`kubernetes.io/metadata.name`) is the exception: the API server always sets it, so it is taken as set;
+- in a cluster, a value kube-noob's read masks (`--password=***`, a variable named like a credential), and a map or
+  a list with one inside;
 - an expression that tells a whole number held as an integer from one held as a float, such as
   `request.object.spec.replicas > `2``: Kyverno's controller and its command line differ there;
 - `random()`, `time_now()`, `parse_yaml()`, `semver_compare()` and `x509_decode()`, the set operators (`In`, `AnyIn`,
   `AllIn` and their negations), a `$( )` reference, and a rule of a namespaced `Policy`;
-- two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing.
+- two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
+  `foreach` that makes one resource twice differently under `synchronize`;
+- a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its
+  configuration;
+- under `generateExisting`, `request.operation` and a trigger that is itself generated here: Kyverno then goes
+  through every trigger there is, whoever made it, and asks with no operation;
+- `--kyverno-labels` for a trigger whose file holds no `metadata.uid`, which Kyverno's label carries.
+
+Kyverno's own error on a trigger is exit 1 and not a refusal. That includes a resource the API server would not take,
+since Kyverno's create then fails and nothing is generated: a name or a namespace that is none, a rule or policy name
+that is no label value (Kyverno puts both on everything it generates), a `kind` in `data` other than the rule's, and
+in a cluster a namespace that is gone or being deleted. `kyverno apply` shows none of these, because it creates in a
+client that takes everything.
 
 A Secret is never read and never written. Where a rule copies or makes one, `generated/` holds a short note in its
-place, and the check says only whether a Secret of that name is among the files; in a cluster it is not determined.
-The same goes for a copy of anything kube-noob's read of a cluster masks, a ConfigMap's data among it: give the
-source as a file to have the copy written.
+place, and the check says `missing` when no Secret of that name is there and not determined when one is. A copy of a
+ConfigMap read from a cluster is not written either, because the read masks its data: give the source as a file to
+have the copy written. In a cluster such a copy is held against its source in what is read (labels, annotations), so
+it can be `drifted`; it is never `present`.
 
 `generateExisting` and `orphanDownstreamOnPolicyDelete` say when Kyverno generates and what it deletes. Files do
 neither, so both are reported as notes on the rule: every trigger there is gets its resource, and a file stays until
@@ -2533,30 +2568,41 @@ kube-noob policy cleanup -p policies/ -f k8s/ --at 2026-01-01T00:00:00Z
 For each `CleanupPolicy` and `ClusterCleanupPolicy` it says which objects a run at that time would delete, with match,
 exclude and the conditions worked out (`target`, `time_now_utc()`), and which objects with the label
 `cleanup.kyverno.io/ttl` are past their time. It deletes nothing. From files, an age needs the object's
-`creationTimestamp` in the file; without `--at` the time is now.
+`creationTimestamp` in the file; without `--at` the time is now. A `CleanupPolicy` whose file names no namespace
+needs `-n`, since it deletes only in the namespace it is applied to. With `--cluster-enabled` the label is read on
+the objects the policies name; no list of every kind is made, so the answer says the rest was not read and is exit
+5. `--no-ttl` leaves the label out.
 
 What was measured, against Kyverno 1.19.2 itself:
 
 - Kyverno's JMESPath, its functions, its `{{ }}` substitution and its condition operators are worked out by
-  `kube_noob.kyverno_vars`. On 120,000 made-up expressions, documents and conditions, against a Go build of Kyverno's
-  own packages, 113,901 are answered the same and 6,099 are not followed and said so. None differs.
-- 6,000 expressions against the released `kyverno jp query`: 5,884 the same, 109 not followed, 7 with an answer that
-  binary could not print.
-- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 53 pairs of a
-  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are refused: six read the cluster through a
-  context entry, one runs on DELETE only, one matches on cluster roles, one uses `random()`.
-- 500 made-up rules on six made-up triggers each: Kyverno's command line takes 426 of them. 211 pairs give the same
-  objects, 1,848 give nothing in both, 345 are not determined, none differs.
+  `kube_noob.kyverno_vars`. On 130,000 made-up expressions, documents, conditions and elements of a `foreach` (four
+  seeds), against a Go build of Kyverno's own packages, 123,463 are answered the same and 6,537 are not followed and
+  said so. None differs. 16,250 of them are one element of a `foreach`, put into the context by Kyverno's own code as
+  its controller does it: a map or a list keeps the whole numbers of the trigger as integers, a number alone does not.
+- 1,500 expressions against the released `kyverno jp query`: 1,473 the same, 26 not followed, one with an answer
+  that binary could not print.
+- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 51 pairs of a
+  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are refused: four read the cluster
+  through a context entry, two have a context entry that is a plain variable (not followed yet), one runs on DELETE
+  only, one matches on cluster roles, one uses `random()`.
+- 1,200 made-up rules over seven seeds, each on six made-up triggers, both sides reading the same YAML files: 379
+  pairs give the same objects, 3,966 give nothing in both, 1,261 are not determined, none differs. 136 pairs are not
+  compared because Kyverno's command line runs a `foreach` whatever the rule's preconditions say, and 37 because it
+  creates what an API server would refuse.
 - A clone: `kyverno test` passes the file kube-noob writes and fails it with one value changed.
 - Both cleanup policies of the library: their conditions give the answer of Kyverno's evaluator on 400 made-up
   objects.
+- Against a Kubernetes 1.35 API server (`scripts/kyverno_generate_e2e.py`, 23 steps): every file `-o` writes is
+  created as it is; read back, all are `present` from files and from the cluster; an added rule, a changed quota, a
+  changed label on a copy and a deleted resource are with additions, drifted, drifted and missing; three resources
+  the API server refuses are Kyverno's error; a masked argument is not determined and no mask is written.
 
 What was not held to Kyverno, and is followed by reading its source: a `cloneList`, which its command line does not
 carry out; the steps of a cleanup run around its conditions; the TTL label, where a value in days or weeks is not
-followed at all. Kyverno's `resourceFilters` are configuration and not policy: `--exclude-namespace kyverno-defaults`
-leaves out the four namespaces its default installation does. A policy Kyverno's own admission check would refuse is
-not always refused here. An object is taken as its file says: a value Kubernetes reads otherwise than kube-noob (an
-unquoted `n` or `0o17`) makes the rule on it not determined.
+followed at all; and whatever the controller does that its command line does not. Kyverno's `resourceFilters` are
+configuration and not policy: `--exclude-namespace kyverno-defaults` leaves out the four namespaces its default
+installation does. A policy Kyverno's own admission check would refuse is not always refused here.
 
 ### Would the API server take this? Admission policies in CI
 

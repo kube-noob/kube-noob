@@ -38,6 +38,8 @@ GO_SOURCE = r"""
 // Kyverno 1.19.2's own JMESPath (pkg/engine/jmespath over go-jmespath 95e59c1) and variables.SubstituteAll.
 //   {"q": "<expression>", "d": <data>}                -> one JMESPath search
 //   {"c": <conditions>, "d": <context>}              -> EvaluateConditionsWithContext, true or false
+//   {"s": <document>, "d": <context>, "el": "<list>", "i": 0} -> the document for one element of a foreach,
+//       the element put into the context as the generate controller does it
 //   "k": true reads the data as Kubernetes decodes an object: whole numbers are int64
 //   {"s": <document>, "d": <context>, "op": "DELETE"} -> SubstituteAll of the document
 // Prints {"ok":true,"t":"<Go type>","v":<value>} or {"ok":false,"e":"..."}; "nf" for go-jmespath's NotFoundError.
@@ -54,6 +56,7 @@ import (
 	gojmespath "github.com/kyverno/go-jmespath"
 	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
+	"github.com/kyverno/kyverno/pkg/engine/jsonutils"
 	"github.com/kyverno/kyverno/pkg/engine/variables"
 	kjson "k8s.io/apimachinery/pkg/util/json"
 )
@@ -65,6 +68,8 @@ type in struct {
 	D  json.RawMessage `json:"d"`
 	Op string          `json:"op"`
 	K  bool            `json:"k"`
+	El *string         `json:"el"`
+	I  int             `json:"i"`
 }
 
 type ctx struct {
@@ -172,6 +177,40 @@ func run(jp jmespath.Interface, w *bufio.Writer, line []byte) {
 		}
 		emit(w, ok, nil)
 		return
+	}
+	if i.El != nil {
+		// One element of a foreach, put into the context as the generate controller does it:
+		// EvaluateList and AddElementToContext of pkg/engine/utils/foreach.go, context.AddElement.
+		c := &ctx{jp: jp, jsonRaw: data, operation: i.Op}
+		found, err := c.Query(*i.El)
+		if err != nil {
+			emit(w, nil, fmt.Errorf("LIST %v", err))
+			return
+		}
+		var list []interface{}
+		if m, ok := found.([]map[string]interface{}); ok {
+			for _, e := range m {
+				list = append(list, e)
+			}
+		} else if l, ok := found.([]interface{}); ok {
+			list = l
+		} else {
+			list = []interface{}{found}
+		}
+		root, isMap := data.(map[string]interface{})
+		if i.I >= len(list) || list[i.I] == nil || !isMap {
+			emit(w, nil, fmt.Errorf("NOELEMENT"))
+			return
+		}
+		element, err := jsonutils.DocumentToUntyped(list[i.I])
+		if err != nil {
+			emit(w, nil, err)
+			return
+		}
+		root["element"] = element
+		root["element0"] = element
+		root["elementIndex"] = int64(i.I)
+		root["elementIndex0"] = int64(i.I)
 	}
 	var doc interface{}
 	if err := json.Unmarshal(i.S, &doc); err != nil {
@@ -384,6 +423,67 @@ class Maker:
             block["any"] = [self.condition() for _ in range(r.randint(0, 3))]
         return block
 
+    def element(self, data: dict[str, Any]) -> tuple[str, Any]:
+        """A list for a foreach and a document that reads its element: where the controller keeps the whole
+        numbers of a map or a list as integers and holds a number alone as a float."""
+        r = self.r
+        where = r.choice(KEYS[:7])
+        if r.random() < 0.8:
+            # A list that is surely there, of maps, lists and numbers alone.
+            def one() -> Any:
+                kind = r.random()
+                if kind < 0.5:
+                    return {k: r.choice([*NUMBERS, *NUMBERS, [r.choice(NUMBERS)], "a", {"a": r.choice(NUMBERS)}])
+                            for k in r.sample(KEYS[:4], r.randint(1, 4))}  # fmt: skip
+                if kind < 0.75:
+                    return [r.choice(NUMBERS) for _ in range(r.randint(0, 4))]
+                return r.choice([*NUMBERS, "a", "5", True, None])
+
+            data[where] = [one() for _ in range(r.randint(1, 3))]
+        listed = r.choice([where] * 6 + [f"{where}[*]", f"{where}.*", f"{where}[]", f"values({where})", f"[{where}]"])
+        number = "`" + json.dumps(r.choice(NUMBERS)) + "`"
+        key = r.choice(KEYS[:4])
+        reads = [
+            "element",
+            f"element.{key}",
+            f"element.{key} < {number}",
+            f"element.{key} == {number}",
+            "to_string(element)",
+            f"to_string(element.{key})",
+            f"type(element.{key})",
+            "type(element)",
+            "elementIndex",
+            "type(elementIndex)",
+            f"elementIndex == {number}",
+            "to_string(elementIndex)",
+            "element[0]",
+            f"element[0] == {number}",
+            f"element[?@ > {number}]",
+            "sum(element)",
+            "max(element)",
+            "length(element)",
+            f"contains(element, {number})",
+            f"add(element.{key}, {number})",
+            f"divide(element.{key}, {number})",
+            f"element.{key}[0] < {number}",
+            f"element.*.{key}",
+            "element.*",
+            f"element == {number}",
+            f"element > {number}",
+            "avg(element)",
+            f"element.{key} | to_string(@)",
+            "sort(element)",
+            f"modulo(element.{key}, {number})",
+            "element0",
+            f"to_number(to_string(element.{key}))",
+            "element | " + self.expression(2),
+            "element | " + self.expression(2),
+        ]
+        made = {r.choice(KEYS): "{{ " + r.choice(reads) + " }}" for _ in range(r.randint(1, 3))}
+        if r.random() < 0.3:
+            made["t"] = "x-{{ " + r.choice(reads) + " }}"
+        return listed, made
+
     def document(self, depth: int = 0) -> Any:
         r = self.r
         roll = r.random()
@@ -458,7 +558,13 @@ def mine(case: dict[str, Any]) -> dict[str, Any]:
         data = kv.read(case["d"], whole=bool(case.get("k")))
         if "c" in case:
             return {"ok": True, "t": "bool", "v": kv.holds(case["c"], data, case.get("op", ""))}
-        if "q" in case:
+        if "el" in case:
+            # One element of a foreach, as the generate controller puts it into the context.
+            found = kv.elements(case["el"], data)
+            if case["i"] >= len(found) or found[case["i"]] is None:
+                return {"ok": False, "e": "NOELEMENT"}
+            v = kv.substitute(kv.read(case["s"]), kv.with_element(data, found[case["i"]], case["i"]))
+        elif "q" in case:
             try:
                 tree = kv.parse(case["q"])
             except kv.JmesSyntaxError:
@@ -565,6 +671,9 @@ def main() -> int:
         data = {k: maker.value(1) for k in rnd.sample(KEYS, rnd.randint(2, 7))}
         if i % 8 == 5 and args.oracle:
             cases.append({"c": maker.conditions(), "d": data})
+        elif i % 8 == 1 and args.oracle:
+            listed, document = maker.element(data)
+            cases.append({"el": listed, "i": rnd.choice([0, 0, 0, 0, 0, 1, 2]), "s": document, "d": data})
         elif i % 4 == 3 and args.oracle:
             case = {"s": maker.document(), "d": data}
             if rnd.random() < 0.1:
@@ -585,7 +694,8 @@ def main() -> int:
             counts["the oracle said nothing readable"] += 1
             continue
         got = mine(case)
-        kind = "expression" if "q" in case else "conditions" if "c" in case else "document"
+        kind = ("expression" if "q" in case else "conditions" if "c" in case
+                else "foreach element" if "el" in case else "document")  # fmt: skip
         if "nf_here" in got:
             counts[f"{kind}: not followed"] += 1
             reasons[got["nf_here"][:70]] += 1

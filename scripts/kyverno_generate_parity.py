@@ -34,28 +34,38 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from kube_noob import kyverno_generate as kg
+from kube_noob import yamlio
+from kube_noob.errors import ManifestError
 
 Obj = dict[str, Any]
 UID = kg.PREFIX + "trigger-uid"
 
 
+def read(text: str) -> list[Obj]:
+    """The objects of a YAML text, read as kubectl and Kyverno read it."""
+    return [d.data for d in yamlio.load_documents(text, as_kubectl=True) if isinstance(d.data, dict)]
+
+
+def written(objects: list[Obj]) -> str:
+    """One YAML text for both: Kyverno reads the file, and kube-noob reads the same file and not the objects."""
+    return "".join("---\n" + yamlio.dump_yaml(o) for o in objects)
+
+
 def load(path: Path) -> list[Obj]:
     try:
-        return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
-    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        return read(path.read_text(encoding="utf-8"))
+    except (OSError, ManifestError, UnicodeDecodeError):
         return []
 
 
-def kyverno_apply(kyverno: str, policies: list[Obj], triggers: list[Obj]) -> tuple[dict[str, list[Obj]], str]:
+def kyverno_apply(kyverno: str, policies: str, triggers: str) -> tuple[dict[str, list[Obj]], str]:
     """What `kyverno apply -o` writes, by the uid of the trigger each object is labelled with; and what it said."""
     with tempfile.TemporaryDirectory() as tmp:
         p, r, out = Path(tmp) / "p.yaml", Path(tmp) / "r.yaml", Path(tmp) / "out"
         out.mkdir()
-        p.write_text(yaml.safe_dump_all(policies), encoding="utf-8")
-        r.write_text(yaml.safe_dump_all(triggers), encoding="utf-8")
+        p.write_text(policies, encoding="utf-8")
+        r.write_text(triggers, encoding="utf-8")
         try:
             run = subprocess.run([kyverno, "apply", str(p), "-r", str(r), "-o", str(out)], capture_output=True,
                                  text=True, timeout=300, check=False)  # fmt: skip
@@ -79,6 +89,12 @@ def with_uids(triggers: list[Obj], prefix: str) -> list[Obj]:
     for i, given in enumerate(triggers):
         t = copy.deepcopy(given)
         t.setdefault("metadata", {})["uid"] = f"{prefix}-{i}"
+        if t.get("kind") == "Namespace" and t.get("apiVersion") == "v1":
+            # The API server labels every Namespace with its name, and kube-noob takes that for said. Kyverno's
+            # command line has no API server, so the file says it to both.
+            labels = t["metadata"].get("labels")
+            t["metadata"]["labels"] = {**(labels if isinstance(labels, dict) else {}),
+                                       kg.NAMESPACE_NAME_LABEL: str(t["metadata"].get("name"))}  # fmt: skip
         out.setdefault(kg._where(t), t)
     return list(out.values())
 
@@ -92,7 +108,9 @@ class Tally:
         self.by_rule: Counter[str] = Counter()
 
     def compare(self, kyverno: str, policy: Obj, triggers: list[Obj], what: str, keep: bool = False) -> None:
-        theirs, said = kyverno_apply(kyverno, [policy], triggers)
+        policy_text, trigger_text = written([policy]), written(triggers)
+        theirs, said = kyverno_apply(kyverno, policy_text, trigger_text)
+        (policy,), triggers = read(policy_text), read(trigger_text)  # what the files say, as kube-noob reads them
         if "Policies Skipped" in said or "skipping invalid policy" in said.lower():
             self.counts[f"{what}: Kyverno does not take the policy"] += 1
             self.reasons[f"Kyverno does not take {policy['metadata']['name']}: " + " ".join(said.split())[-160:]] += 1
@@ -122,6 +140,12 @@ class Tally:
                 continue
             if any(row.secrets for row in found):
                 self.counts[f"{what}: not compared, a Secret is not written"] += 1
+                continue
+            if got and any(
+                row.outcome == "error" and any(said in row.reason for said in kg.API_REFUSES) for row in found
+            ):
+                # `kyverno apply` creates in a client that takes everything; the controller's create is refused.
+                self.counts[f"{what}: not compared, the API server would refuse what the command line makes"] += 1
                 continue
             mine = [o for row in found if row.outcome == "generated" for o in row.objects]
             if canon(mine) != canon(got):
@@ -156,7 +180,7 @@ def library(kyverno: str, root: Path, tally: Tally, rnd: random.Random, per_rule
             rules += len(made)
             ok = False
             for _, rule in made:
-                why = kg.static_refusal(policy, rule, kg.odd_scalars(path.read_text(encoding="utf-8"))[0])
+                why = kg.static_refusal(policy, rule)
                 if why:
                     refused[f"{why[:110]}"] += 1
                 else:
@@ -346,16 +370,16 @@ def clones(kyverno: str, tally: Tally) -> None:
         for expected in (objects[0], changed):
             with tempfile.TemporaryDirectory() as tmp:
                 d = Path(tmp)
-                (d / "policy.yaml").write_text(yaml.safe_dump(made_policy), encoding="utf-8")
-                (d / "resource.yaml").write_text(yaml.safe_dump(space), encoding="utf-8")
-                (d / "source.yaml").write_text(yaml.safe_dump(source), encoding="utf-8")
-                (d / "generated.yaml").write_text(yaml.safe_dump(expected), encoding="utf-8")
+                (d / "policy.yaml").write_text(yamlio.dump_yaml(made_policy), encoding="utf-8")
+                (d / "resource.yaml").write_text(yamlio.dump_yaml(space), encoding="utf-8")
+                (d / "source.yaml").write_text(yamlio.dump_yaml(source), encoding="utf-8")
+                (d / "generated.yaml").write_text(yamlio.dump_yaml(expected), encoding="utf-8")
                 test = {"apiVersion": "cli.kyverno.io/v1alpha1", "kind": "Test", "metadata": {"name": "t"},
                         "policies": ["policy.yaml"], "resources": ["resource.yaml"],
                         "results": [{"policy": f"p-{name}", "rule": "r", "resources": ["team-a"], "kind": "Namespace",
                                      "result": "pass", "generatedResource": "generated.yaml",
                                      "cloneSourceResource": "source.yaml"}]}  # fmt: skip
-                (d / "kyverno-test.yaml").write_text(yaml.safe_dump(test), encoding="utf-8")
+                (d / "kyverno-test.yaml").write_text(yamlio.dump_yaml(test), encoding="utf-8")
                 run = subprocess.run(
                     [kyverno, "test", str(d)], capture_output=True, text=True, timeout=120, check=False
                 )

@@ -28,10 +28,23 @@ def _same(a: Any, b: Any) -> bool:
     return type(a) is type(b) and bool(a == b)
 
 
+def _no_number_in(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isnan(value) or math.isinf(value)
+    if isinstance(value, dict):
+        return any(_no_number_in(v) for v in value.values())
+    return isinstance(value, list) and any(_no_number_in(v) for v in value)
+
+
 def _ask(case: dict[str, Any]) -> Any:
     data = kv.read(case["d"], whole=bool(case.get("k")))
     if "c" in case:
         return kv.holds(case["c"], data, case.get("op", ""))
+    if "el" in case:  # one element of a foreach, as the generate controller puts it into the context
+        found = kv.elements(case["el"], data)
+        if case["i"] >= len(found) or found[case["i"]] is None:
+            raise kv.KyvernoError("no such element")
+        return kv.substitute(kv.read(case["s"]), kv.with_element(data, found[case["i"]], case["i"]))
     if "q" in case:
         return kv.evaluate(parse(case["q"]), data)
     return kv.substitute(kv.read(case["s"]), data, case.get("op", ""))
@@ -45,7 +58,7 @@ def test_every_recorded_answer_of_kyverno_is_given_again() -> None:
         if want["ok"]:
             got = _ask(case)
             if "unmarshalable" in want:
-                assert isinstance(got, float) and (math.isnan(got) or math.isinf(got)), case
+                assert _no_number_in(got), case  # a NaN or an infinity, which Go's JSON does not write
             else:
                 assert _same(got, want["v"]), (case, got)
             values += 1
@@ -317,3 +330,52 @@ def test_a_map_of_which_kyverno_holds_more_is_read_field_by_field_and_never_as_a
     for whole in ("request", "to_string(request)", "@", "request.* | [0]", "[request]"):
         with pytest.raises(kv.NotFollowed):
             kv.search(whole, context)
+
+
+# -- the findings of the review of G658 --------------------------------------------------------------------------------
+
+
+def test_contains_on_a_text_takes_a_text_only_for_part_of_it() -> None:
+    # Mutant M41: Kyverno answers false for a needle that is no text, whatever it would look like as one.
+    assert q("contains('a1', `1`)") is False
+    assert q("contains('a1', '1')") is True
+    assert q("contains(`[1]`, '1')") is False and q("contains(`[1]`, `1`)") is True
+
+
+def test_a_text_that_doubles_is_stopped_by_its_size_and_not_by_the_count_of_values() -> None:
+    # RTG-16: forty doublings of a text are one value each time and a terabyte in all.
+    doubled = "name" + " | join('', [@, @, @, @])" * 40
+    with pytest.raises(kv.NotFollowed, match="more values"):
+        q(f"length({doubled})", {"name": "abcdefgh"})
+    assert q("length(name | join('', [@, @, @, @]))", {"name": "abcdefgh"}) == 32
+
+
+def test_what_is_only_partly_known_is_read_field_by_field_and_never_used_whole() -> None:
+    # RTG-06: a map or list with something held back inside is itself held back, all the way up.
+    inner = kv.Partial({"name": "c", "ports": kv.PartialList([kv.Partial({"p": 80.0}, {"protocol": "set elsewhere"})])},
+                       {"args": "masked"})  # fmt: skip
+    data = {"spec": kv.Partial({"containers": kv.PartialList([inner])}, {})}
+    assert q("spec.containers[0].name", data) == "c"
+    assert q("spec.containers[0].ports[0].p", data) == 80.0
+    assert q("spec.containers[*].name", data) == ["c"]
+    assert q("spec.containers[?name == 'c'].name | [0]", data) == "c"
+    assert q("spec.containers[*].ports[*].p", data) == [[80.0]]
+    for whole in ("spec", "spec.containers", "spec.containers[0]", "to_string(spec.containers)", "spec.containers[*]",
+                  "length(spec.containers)", "spec.containers[0].ports", "[spec.containers[0]]", "spec.containers[:1]",
+                  "spec.containers[0].args", "spec.containers[0].ports[0].protocol", "{a: spec}", "spec.*",
+                  "spec.containers[?name == 'c']"):  # fmt: skip
+        with pytest.raises(kv.NotFollowed):
+            q(whole, data)
+
+
+def test_a_number_alone_goes_into_a_foreach_through_json_and_a_map_as_it_is() -> None:
+    # RTG-01.
+    data = kv.read({"l": [{"n": 1}, 2, -0.0, "t"]}, whole=True)
+    found = kv.elements("l", data)
+    with pytest.raises(kv.KyvernoError):  # an integer of Go has no type JMESPath knows
+        kv.search("type(element.n)", kv.with_element(data, found[0], 0))
+    assert kv.search("type(element)", kv.with_element(data, found[1], 1)) == "number"
+    assert kv.search("to_string(element)", kv.with_element(data, found[2], 2)) == "-0"
+    assert kv.search("element", kv.with_element(data, found[3], 3)) == "t"
+    with pytest.raises(kv.KyvernoError):
+        kv.search("type(elementIndex)", kv.with_element(data, found[3], 3))

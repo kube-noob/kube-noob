@@ -197,17 +197,24 @@ def test_materialize_exits_5_where_a_rule_is_not_followed_and_2_without_a_rule(
     assert main(["policy", "materialize", "-p", p]) == 2  # neither files nor a cluster
 
 
-def test_a_value_kubernetes_reads_otherwise_than_this_reader_is_not_determined(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_a_file_is_read_as_kubectl_and_kyverno_read_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Without quotes `n` is false and `08` the number 8 to Kubernetes; `kyverno apply -o` writes the same three lines.
     p = tmp_path / "p.yaml"
-    p.write_text(yaml.safe_dump(GENERATE), encoding="utf-8")
+    p.write_text(
+        "apiVersion: kyverno.io/v1\nkind: ClusterPolicy\nmetadata: {name: p}\nspec:\n  rules:\n  - name: r\n"
+        "    match: {any: [{resources: {kinds: [Namespace]}}]}\n    generate:\n      apiVersion: v1\n"
+        "      kind: ConfigMap\n      name: m\n      namespace: '{{request.object.metadata.name}}'\n"
+        "      data:\n        data:\n          d: '{{request.object.metadata.annotations.debug}}'\n"
+        "          lit: n\n          q: 'n'\n          b: 08\n",
+        encoding="utf-8",
+    )
     f = tmp_path / "m.yaml"
     f.write_text(
-        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n  labels:\n    debug: n\n", encoding="utf-8"
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n  annotations:\n    debug: n\n", encoding="utf-8"
     )
-    assert main(["policy", "materialize", "-p", str(p), "-f", str(f)]) == 5
-    assert "without quotes" in capsys.readouterr().err
+    assert main(["policy", "materialize", "-p", str(p), "-f", str(f)]) == 0
+    out = capsys.readouterr().out
+    assert "  d: false\n" in out and "  lit: false\n" in out and "  q: 'n'\n" in out and "  b: 8\n" in out
 
 
 def test_cleanup_says_what_a_run_would_delete_and_deletes_nothing(
@@ -223,3 +230,133 @@ def test_cleanup_says_what_a_run_would_delete_and_deletes_nothing(
     assert main(["--format", "json", "policy", "cleanup", "-p", p, "-f", f, "--at", NOW]) == 0
     assert json.loads(capsys.readouterr().out)["summary"]["wouldDelete"] == 1
     assert main(["policy", "cleanup", "-p", p, "-f", f, "--at", "yesterday"]) == 2
+
+
+# -- the findings of the review of G658, each held by name -------------------------------------------------------------
+
+
+def test_the_exit_code_is_5_for_what_is_not_determined_and_1_for_an_error_of_kyverno() -> None:
+    # Mutant M18.
+    undated = kcl.dry_run([EMPTY_SETS], kg.FileSource([replica_set("r", 0, None)]), NOW)
+    assert undated["summary"]["notDetermined"] == 1 and kcl.exit_code(undated) == 5
+    fails = {**BARE_PODS, "spec": {**BARE_PODS["spec"], "conditions": {"all": [
+        {"key": "{{ target.metadata.nope }}", "operator": "Equals", "value": "x"}]}}}  # fmt: skip
+    failed = kcl.dry_run([fails], kg.FileSource([pod("p")]), NOW)
+    assert failed["summary"]["errors"] == 1 and kcl.exit_code(failed) == 1
+    assert kcl.exit_code(kcl.dry_run([BARE_PODS], kg.FileSource([pod("bare")]), NOW)) == 0
+
+
+def test_an_object_that_is_being_deleted_already_is_kept_by_the_ttl() -> None:
+    # Mutant M47.
+    meta = {"labels": {kcl.TTL_LABEL: "1h"}, "creationTimestamp": "2026-01-01T00:00:00Z"}
+    going = pod("going", **meta, deletionTimestamp="2026-01-01T11:00:00Z")
+    said = answers([], [going, pod("due", **meta)])
+    assert said["Pod/a/going"] == ("keep", "it is being deleted already") and said["Pod/a/due"][0] == "delete"
+
+
+def test_a_cleanup_policy_without_a_namespace_is_not_run_over_every_namespace() -> None:
+    # RTG-12: applied, it lives and deletes in one namespace, the one of `kubectl -n`.
+    bare = {**BARE_PODS, "kind": "CleanupPolicy", "metadata": {"name": "p"}}
+    there = {**pod("there"), "metadata": {"name": "there", "namespace": "b"}}
+    report = kcl.dry_run([bare], kg.FileSource([pod("here"), there]), NOW)
+    assert report["rows"] == [] and "-n" in report["policies"][0]["refused"] and kcl.exit_code(report) == 5
+    report = kcl.dry_run([bare], kg.FileSource([pod("here"), there]), NOW, namespace="b")
+    assert [(r.object, r.outcome) for r in report["rows"]] == [("Pod/b/there", "delete")] and kcl.exit_code(report) == 0
+
+
+@pytest.mark.parametrize("exclude", [{}, {"resources": {"kinds": ["Pod"]}}, []])
+def test_an_exclude_that_is_there_and_is_no_any_or_all_is_not_taken_for_none(exclude: Any) -> None:
+    # RTG-12: Kyverno's controller then skips every object, which is not followed here.
+    report = kcl.dry_run(
+        [{**BARE_PODS, "spec": {**BARE_PODS["spec"], "exclude": exclude}}], kg.FileSource([pod("p")]), NOW
+    )
+    assert report["rows"] == [] and "exclude" in report["policies"][0]["refused"] and kcl.exit_code(report) == 5
+
+
+class _World:
+    source = "a cluster in a test"
+
+    def __init__(self, held: dict[str, list[Obj]]) -> None:
+        self.held, self.unread = held, {}
+
+    def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
+        return [o for o in self.held[resource] if namespace is None or o["metadata"].get("namespace") == namespace]
+
+
+def test_in_a_cluster_the_ttl_label_is_read_where_objects_are_read_and_the_rest_is_said() -> None:
+    # RTG-08: never "would delete 0" over a label nobody looked for.
+    meta = {"labels": {kcl.TTL_LABEL: "1h"}, "creationTimestamp": "2026-01-01T00:00:00Z", "ownerReferences": [{}]}
+    world = _World({"pods": [{"metadata": {"name": "old", "namespace": "a", **meta}}],
+                    "namespaces": [{"metadata": {"name": "a"}}]})  # fmt: skip
+    report = kcl.dry_run([BARE_PODS], kg.LiveSource(world), NOW)
+    assert ("Pod/a/old", "delete") in {(r.object, r.outcome) for r in report["rows"] if kcl.TTL_LABEL in r.policy}
+    assert any(kcl.TTL_LABEL in line and "not read" in line for line in report["unread"])
+    assert report["summary"]["notDetermined"] >= 1 and kcl.exit_code(report) == 5
+    quiet = kcl.dry_run([BARE_PODS], kg.LiveSource(world), NOW, ttl=False)
+    assert [(r.object, r.outcome) for r in quiet["rows"]] == [("Pod/a/old", "keep")] and kcl.exit_code(quiet) == 0
+
+
+def test_the_namespace_given_with_n_is_where_a_trigger_without_one_is(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Mutant M43.
+    rule = {"name": "r", "match": {"any": [{"resources": {"kinds": ["ServiceAccount"]}}]},
+            "generate": {"apiVersion": "v1", "kind": "ConfigMap", "name": "for-{{request.object.metadata.name}}",
+                         "namespace": "{{request.namespace}}", "data": {"data": {"k": "v"}}}}  # fmt: skip
+    made = {
+        "apiVersion": "kyverno.io/v1",
+        "kind": "ClusterPolicy",
+        "metadata": {"name": "p"},
+        "spec": {"rules": [rule]},
+    }
+    account = {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "builder"}}
+    p, f = _files(tmp_path, [made], [account])
+    assert main(["policy", "materialize", "-p", p, "-f", f]) == 5
+    assert "namespace: shop" not in capsys.readouterr().out
+    assert main(["policy", "materialize", "-p", p, "-f", f, "-n", "shop"]) == 0
+    assert "  namespace: shop\n" in capsys.readouterr().out
+
+
+def test_a_secret_that_is_generated_is_a_line_that_says_it_is_not_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Mutant M45: without the line nobody is told that one resource of the rule is in no file.
+    rule = {"name": "r", "match": {"any": [{"resources": {"kinds": ["Namespace"]}}]},
+            "generate": {"apiVersion": "v1", "kind": "Secret", "name": "regcred",
+                         "namespace": "{{request.object.metadata.name}}",
+                         "clone": {"namespace": "default", "name": "regcred"}}}  # fmt: skip
+    made = {
+        "apiVersion": "kyverno.io/v1",
+        "kind": "ClusterPolicy",
+        "metadata": {"name": "p"},
+        "spec": {"rules": [rule]},
+    }
+    space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team-a"}}
+    secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "regcred", "namespace": "default"},
+              "data": {"password": "aHVudGVyMg=="}}  # fmt: skip
+    p, f = _files(tmp_path, [made], [space, secret])
+    out = tmp_path / "out"
+    assert main(["policy", "materialize", "-p", p, "-f", f, "-o", str(out)]) == 0
+    said = capsys.readouterr()
+    assert "1 Secret not written" in said.out + said.err and "aHVudGVyMg" not in said.out + said.err
+    (note,) = [q for q in out.rglob("*") if q.is_file()]
+    assert note.name == "secret-regcred.secret-not-written.txt"
+    assert "aHVudGVyMg" not in note.read_text(encoding="utf-8")
+
+
+def test_a_file_with_one_key_twice_and_a_file_nested_too_deep_are_refused_by_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # RTG-19: kubectl takes the last of two keys and Kyverno's command line skips the policy.
+    p, _ = _files(tmp_path, [GENERATE], [])
+    twice = tmp_path / "twice.yaml"
+    twice.write_text(
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: a\n  labels: {a: b}\n  labels: {a: c}\n", encoding="utf-8"
+    )
+    assert main(["policy", "materialize", "-p", p, "-f", str(twice)]) == 2
+    assert "metadata.labels is there twice" in capsys.readouterr().err
+    deep = tmp_path / "deep.yaml"
+    deep.write_text("a: " + "{a: " * 3000 + "1" + "}" * 3000 + "\n", encoding="utf-8")
+    code = main(["policy", "materialize", "-p", p, "-f", str(deep)])
+    said = capsys.readouterr().err
+    assert code != 0 and "too deep" in said and "a bug in kube-noob" not in said

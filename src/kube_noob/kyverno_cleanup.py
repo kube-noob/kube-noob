@@ -59,41 +59,52 @@ def _blocks(part: Any) -> list[Any]:
     return [*(part.get("any") or []), *(part.get("all") or []), part]
 
 
-def static_refusal(policy: Obj, odd: Iterable[str] = ()) -> str:
+def static_refusal(policy: Obj, namespace: str = "") -> str:
     """Why this policy is not followed for any object, or ''."""
     spec = policy["spec"]
+    if policy.get("kind") == "CleanupPolicy" and not (kg._meta(policy).get("namespace") or namespace):
+        return ("a CleanupPolicy without a namespace in its file: it deletes in the one namespace it is applied "
+                "to, so say which with -n")  # fmt: skip
     if spec.get("context"):
         return "a context, which asks the cluster or Kyverno for more than the object"
     match, exclude = spec.get("match"), spec.get("exclude")
+    for part, word in ((match, "match"), (exclude, "exclude")):
+        if part is None and word == "exclude":
+            continue
+        # A cleanup policy's match is `any` or `all` and nothing else (kyverno.io/v2beta1 MatchResources). With
+        # neither, Kyverno's check finds nothing to object to: such a match takes, such an exclude spares, everything.
+        if not isinstance(part, dict) or set(part) - {"any", "all"} or not (part.get("any") or part.get("all")):
+            return f"{'a' if word == 'match' else 'an'} {word} that is not written as any or all"
     for block in [*_blocks(match), *_blocks(exclude)]:
         if not isinstance(block, dict):
             return "a match that is no map"
         resources = block.get("resources")
         if isinstance(resources, dict) and resources.get("operations"):
             return "a match on operations, which a cleanup run has none of"
+        if isinstance(resources, dict) and any("*" in str(k) or "?" in str(k) for k in resources.get("kinds") or []):
+            return (
+                "a kind with a wildcard: the cleanup controller lists by kind, and what it lists for one is not known"
+            )
         if any(block.get(k) for k in ("subjects", "roles", "clusterRoles")):
             return "a match on who asks, which a cleanup run has nobody for"
-    if isinstance(exclude, dict) and exclude and not exclude.get("all") and not (match or {}).get("all"):
-        both_any = bool((match or {}).get("any")) and bool(exclude.get("any"))
+    if isinstance(exclude, dict) and not exclude.get("all") and not match.get("all"):
+        both_any = bool(match.get("any")) and bool(exclude.get("any"))
         if both_any and any(a == b for a in match["any"] for b in exclude["any"]):
             return "a match and an exclude that are the same, which Kyverno does not take"
-        if not both_any and any(exclude.get(k) for k in ("any", "resources")):
+        if not both_any:
             return "an exclude beside a match that is not written the same way (any), which Kyverno does not take"
     conditions = spec.get("conditions")
     if conditions is not None and not isinstance(conditions, dict):
         return "conditions that are no map of any and all"
-    listed = set(odd)
-    for text in kg._strings(conditions) if listed else []:
-        if text in listed:
-            return (f"the text {text[:40]!r} written without quotes, which Kyverno's reader of YAML takes for "
-                    f"{kc._go_yaml_takes_for(text)}")  # fmt: skip
     return ""
 
 
-def _one(policy: Obj, obj: Obj, source: kg.Source, now: str | None, skip: tuple[str, ...]) -> Row | None:
+def _one(
+    policy: Obj, obj: Obj, source: kg.Source, now: str | None, skip: tuple[str, ...], namespace: str = ""
+) -> Row | None:
     spec = policy["spec"]
     name = str(kg._meta(policy).get("name") or "")
-    space = str(kg._meta(policy).get("namespace") or "") if policy.get("kind") == "CleanupPolicy" else ""
+    space = str(kg._meta(policy).get("namespace") or namespace) if policy.get("kind") == "CleanupPolicy" else ""
     row = Row(name, kg._where(obj), "refused")
     where = vap.resource_of(obj)
     try:
@@ -108,7 +119,8 @@ def _one(policy: Obj, obj: Obj, source: kg.Source, now: str | None, skip: tuple[
             in_space = None
             if where[3] and kg._meta(obj).get("namespace"):
                 in_space = source.space(str(kg._meta(obj)["namespace"]))
-            names = vap._names(vap.Request(object=obj, namespace=in_space, user={}), where, None, declared=False)
+            asked = vap.Request(object=kg.stored(obj, source.live), namespace=in_space, user={})
+            names = vap._names(asked, where, None, declared=False)
             try:
                 if not cel.evaluate(expression, names):
                     return None
@@ -116,9 +128,6 @@ def _one(policy: Obj, obj: Obj, source: kg.Source, now: str | None, skip: tuple[
                 raise kv.NotFollowed(f"a match that reads {exc}") from exc
             except cel.CelError as exc:
                 raise kv.NotFollowed(f"a match that could not be worked out: {exc}") from exc
-        why = source.unsure(obj)
-        if why:
-            raise kv.NotFollowed(why)
         if kg._meta(obj).get("namespace") in skip or (
             obj.get("kind") == "Namespace" and kg._meta(obj).get("name") in skip
         ):
@@ -187,39 +196,57 @@ def _ttl(obj: Obj, live: bool, now: str | None) -> Row | None:
     return row
 
 
-def dry_run(policies: Iterable[Any], source: kg.Source, now: str | None = None, odd: Iterable[str] = (),
-            skip_namespaces: tuple[str, ...] = (), ttl: bool = True) -> dict[str, Any]:  # fmt: skip
-    """What each cleanup policy, and the TTL label, would delete at a run at ``now`` (RFC 3339)."""
+def dry_run(
+    policies: Iterable[Any],
+    source: kg.Source,
+    now: str | None = None,
+    skip_namespaces: tuple[str, ...] = (),
+    ttl: bool = True,
+    namespace: str = "",
+) -> dict[str, Any]:
+    """What each cleanup policy, and the TTL label, would delete at a run at ``now`` (RFC 3339).
+
+    ``namespace`` is where a namespaced CleanupPolicy is applied whose file names none. From files the TTL label
+    is looked for on every object; in a cluster on the objects the policies had read, and the rest is said to be
+    not read, because no list of every kind is made. ``ttl=False`` leaves the label out altogether."""
     found = [p for p in policies if is_cleanup(p)]
     rows: list[Row] = []
     listed: list[Obj] = []
     unread: list[str] = []
+    seen: dict[str, Obj] = {}
     for policy in found:
-        refusal = static_refusal(policy, odd)
-        kinds = sorted({str(k) for block in _blocks(policy["spec"].get("match")) if isinstance(block, dict)
-                        for k in (block.get("resources") or {}).get("kinds") or []})  # fmt: skip
-        try:
-            objects = source.triggers(kinds)
-        except kg.Unread as exc:
-            objects = []
-            unread.append(f"{kg._meta(policy).get('name')}: {exc}")
+        refusal = static_refusal(policy, namespace)
         matched = 0
-        for obj in objects:
-            row = _one(policy, obj, source, now, skip_namespaces)
-            if row is None:
-                continue
-            matched += 1
-            if refusal:
-                row.outcome, row.reason = "refused", refusal
-            rows.append(row)
+        if refusal:
+            # A policy that is not followed is nobody's answer, whether or not it would have matched anything.
+            unread.append(f"{kg._meta(policy).get('name')}: not followed: {refusal}")
+        else:
+            kinds = sorted({str(k) for block in _blocks(policy["spec"].get("match")) if isinstance(block, dict)
+                            for k in (block.get("resources") or {}).get("kinds") or []})  # fmt: skip
+            try:
+                objects = source.triggers(kinds)
+            except kg.Unread as exc:
+                objects = []
+                unread.append(f"{kg._meta(policy).get('name')}: {exc}")
+            for obj in objects:
+                seen.setdefault(kg._where(obj) + "|" + str(obj.get("apiVersion")), obj)
+                row = _one(policy, obj, source, now, skip_namespaces, namespace)
+                if row is not None:
+                    matched += 1
+                    rows.append(row)
         listed.append({"policy": str(kg._meta(policy).get("name") or ""), "kind": policy.get("kind"),
                        "schedule": str(policy["spec"].get("schedule") or ""), "matched": matched,
                        "refused": refusal})  # fmt: skip
-    if ttl and not source.live:
-        for obj in source.triggers([]):
+    if ttl:
+        for obj in seen.values() if source.live else source.triggers([]):
             row = _ttl(obj, source.live, now)
             if row is not None:
                 rows.append(row)
+        if source.live:
+            unread.append(
+                f"the label {TTL_LABEL} is looked for on the objects the policies given name; on every other kind "
+                "of the cluster it is not read (leave the label out of the answer with --no-ttl)"
+            )
     counts = {"delete": 0, "keep": 0, "error": 0, "refused": 0}
     for row in rows:
         counts[row.outcome] += 1

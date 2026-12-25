@@ -47,12 +47,15 @@ __all__ = [
     "KyvernoError",
     "NotFollowed",
     "Partial",
+    "PartialList",
+    "elements",
     "evaluate",
     "holds",
     "plain",
     "read",
     "search",
     "substitute",
+    "with_element",
 ]
 
 #: ``maxTotalSubstitutions`` and ``maxSubstitutedOutputBytes`` of vars.go: over one document, not one text.
@@ -99,6 +102,20 @@ class Partial(dict):  # type: ignore[type-arg]
         self.what = what
 
 
+class PartialList(list):  # type: ignore[type-arg]
+    """A list with a `Partial` somewhere inside it. An element of it is read, a projection goes through it; the
+    list as a whole is no value that can be used, since Kyverno holds more of it than is known here."""
+
+
+def _partial(value: Any) -> bool:
+    return type(value) is Partial or type(value) is PartialList
+
+
+def _whole_use(value: Any) -> NotFollowed:
+    what = value.what if type(value) is Partial else "a list"
+    return NotFollowed(f"{what} used as a whole, of which Kyverno holds more than is known here")
+
+
 class _Maps(list):  # type: ignore[type-arg]
     """A ``[]map[string]interface{}``, which ``items`` answers: a list to the walk, and no array to most functions."""
 
@@ -141,6 +158,8 @@ def read(value: Any, whole: bool = False) -> Any:
         return Partial({_key(k): read(v, whole) for k, v in value.items()}, value.hidden, value.what)
     if isinstance(value, Mapping):
         return {_key(k): read(v, whole) for k, v in value.items()}
+    if type(value) is PartialList:
+        return PartialList(read(v, whole) for v in value)
     if isinstance(value, list | tuple):
         return [read(v, whole) for v in value]
     raise NotFollowed(f"a {type(value).__name__}, which JSON does not hold")
@@ -162,6 +181,8 @@ def plain(value: Any) -> Any:
         if math.isnan(value) or math.isinf(value):
             raise KyvernoError("a number that JSON cannot hold (NaN or infinity)")
         return int(value) if value == math.floor(value) and abs(value) < 1e21 else value
+    if _partial(value):
+        raise _whole_use(value)
     if isinstance(value, dict):
         return {k: plain(v) for k, v in value.items()}
     if isinstance(value, _Unordered) and len(value) > 1:
@@ -671,6 +692,23 @@ def _modulo(args: list[Any]) -> Any:
     return float(rest) if ka == "scalar" else _duration_text(rest)
 
 
+# What may be done with a value of which Kyverno holds more than is known here: a field of a map read, a list gone
+# through. Anything else would use it whole.
+_MAY_ENTER: dict[type, frozenset[str]] = {
+    Partial: frozenset({"field"}),
+    PartialList: frozenset({"index", "slice", "through"}),
+}
+
+
+def _enters(node: Node) -> str:
+    """The first thing an expression does with the value it is given."""
+    through = False
+    while node.kind in {"sub", "indexexpr", "projection", "flatten", "filter"}:
+        through = through or node.kind in {"projection", "flatten", "filter"}
+        node = node.children[0]
+    return "through" if through and node.kind in {"identity", "current"} else node.kind
+
+
 class _Run:
     """One expression over one context."""
 
@@ -696,8 +734,23 @@ class _Run:
 
     def walk(self, node: Node, value: Any) -> Any:
         found = self.step(node, value)
+        if _partial(found):
+            raise _whole_use(found)
+        return found
+
+    def inside(self, node: Node, value: Any, swallow: bool) -> Any:
+        """The left side of a projection, a filter or a flatten: a list that is only partly known may be gone
+        through, element by element. ``swallow`` is which errors the node takes for null: all, or a missing field."""
+        try:
+            found = self.step(node, value)
+        except _NotFound:
+            return None
+        except KyvernoError:
+            if swallow:
+                return None
+            raise
         if type(found) is Partial:
-            raise NotFollowed(f"{found.what} used as a whole, of which Kyverno holds more than is known here")
+            raise _whole_use(found)
         return found
 
     def step(self, node: Node, value: Any) -> Any:
@@ -713,8 +766,8 @@ class _Run:
             return None
         if kind in {"sub", "indexexpr"}:
             left = self.step(node.children[0], value)
-            if type(left) is Partial and node.children[1].kind != "field":
-                raise NotFollowed(f"{left.what} used as a whole, of which Kyverno holds more than is known here")
+            if _partial(left) and _enters(node.children[1]) not in _MAY_ENTER[type(left)]:
+                raise _whole_use(left)
             return self.step(node.children[1], left)
         if kind in {"identity", "current"}:
             return value
@@ -766,34 +819,31 @@ class _Run:
             if not isinstance(value, list):
                 return None
             _no_order(value)
-            return self.slice(value, node.value)
+            cut = self.slice(value, node.value)
+            return PartialList(cut) if type(value) is PartialList else cut
         if kind == "projection":
-            left = self.quiet(node.children[0], value)
+            left = self.inside(node.children[0], value, False)
             if not isinstance(left, list):
                 return None
             return self.each(left, node.children[1])
         if kind == "flatten":
-            try:
-                left = self.walk(node.children[0], value)
-            except KyvernoError:
-                return None
+            left = self.inside(node.children[0], value, True)
             if not isinstance(left, list):
                 return None
             _no_order(left)
             out: list[Any] = []
+            marked = type(left) is PartialList
             for element in left:
                 if isinstance(element, list):
                     _no_order(element)
+                    marked = marked or type(element) is PartialList
                     out.extend(element)
                 else:
                     out.append(element)
             self.spend(len(out))
-            return out
+            return PartialList(out) if marked else out
         if kind == "filter":
-            try:
-                left = self.walk(node.children[0], value)
-            except KyvernoError:
-                return None
+            left = self.inside(node.children[0], value, True)
             if not isinstance(left, list):
                 return None
             kept = [e for e in left if not _is_false(self.quiet(node.children[2], e))]
@@ -872,7 +922,10 @@ class _Run:
                 raise NotFollowed(f"{name}() given values read out of a map, whose order changes from run to run")
             if isinstance(arg, _ExpRef) and (spec is None or variadic or _REF not in spec[args.index(arg)]):
                 raise NotFollowed(f"{name}() given an expression reference (&) as a value")
-        return handler(self, args)
+        made = handler(self, args)
+        if isinstance(made, str):
+            self.spend(len(made))  # a text that doubles forty times is as much work as a list that does
+        return made
 
     def by(self, ref: _ExpRef, item: Any) -> Any:
         return self.quiet(ref.node, item)
@@ -1406,6 +1459,31 @@ def evaluate(tree: Node, context: Any, now: str | None = None) -> Any:
     return value
 
 
+def elements(text: str, context: Any, now: str | None = None) -> list[Any]:
+    """Kyverno's ``EvaluateList`` for a foreach: what the expression finds, as a list (one value is a list of one).
+    A list of which Kyverno holds more than is known here is gone through all the same, element by element."""
+    text = text.strip(_GO_SPACE)
+    if text == "":
+        raise KyvernoError("invalid query (nil)")
+    try:
+        tree = parse(text)
+    except JmesSyntaxError as exc:
+        raise KyvernoError(f"incorrect query {text[:80]}: {exc}") from exc
+    run = _Run(now)
+    try:
+        found = run.step(tree, context)
+    except RecursionError as exc:
+        raise NotFollowed("an expression or a value nested too deeply to follow") from exc
+    if type(found) is Partial:
+        raise _whole_use(found)
+    if isinstance(found, list):
+        _no_order(found)
+        return list(found)
+    if run.odd:
+        _presentable(found)
+    return [found]
+
+
 def _presentable(value: Any) -> None:
     if isinstance(value, _ExpRef):
         raise NotFollowed("an expression reference (&) used as a value")
@@ -1416,6 +1494,24 @@ def _presentable(value: Any) -> None:
         _no_order(value)
         for v in value:
             _presentable(v)
+
+
+def with_element(context: Any, element: Any, index: int) -> Any:
+    """The context with one element of a foreach in it, as Kyverno's controller puts it there
+    (``AddElementToContext`` of pkg/engine/utils/foreach.go, ``DocumentToUntyped`` of pkg/utils/json/convert.go):
+    a map or a list goes in as it is, with the whole numbers the trigger holds as integers; anything else is read
+    again as JSON, so that a number alone is a float. The index is an integer of Go, which JMESPath takes for no
+    number."""
+    held_as: Any
+    if isinstance(element, dict | list):
+        held_as = element
+    elif isinstance(element, int | float) and not isinstance(element, bool):
+        held_as = float(element)  # through JSON and back: -0 stays -0, and an integer is one no more
+    else:
+        held_as = read(plain(element))
+    entry = {"element": held_as, "element0": held_as, "elementIndex": Int64(index), "elementIndex0": Int64(index)}
+    hidden = context.hidden if isinstance(context, Partial) else {}
+    return Partial({**context, **entry}, hidden, "the context")
 
 
 def search(text: str, context: Any, now: str | None = None) -> Any:

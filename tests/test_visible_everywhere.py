@@ -833,6 +833,7 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy cleanup": [
         ["-p", "KC", "-f", "ON", "--at", "2026-01-01T00:00:00Z"],
         ["--format", "json", "-p", "KC", "-f", "ON", "--at", "2026-01-01T00:00:00Z"],
+        ["-p", "KC", "-f", "ON", "--at", "2026-01-01T00:00:00Z", "--no-ttl", "-n", "team-a"],
     ],
     "posture lowered": [["--audit-log", "AW"], ["--format", "json", "--audit-log", "AW"]],
     "decoy check": [["shop/deployer", "--audit-log", "AL"], ["--format", "json", "shop/deployer", "--audit-log", "AL"]],
