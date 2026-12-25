@@ -22,6 +22,7 @@ What counts:
   Kyverno refuses it. None is allowed.
 - **refused too much**: kube-noob says "not verified" and Kyverno takes the object. None is allowed.
 - **not determined** and rules that are not followed are counted beside Kyverno's answer, and never as agreement.
+
 Kyverno's command line takes the trusted root for a sigstore bundle from the network, so bundles are asked of cosign 3
 instead (``verify --local-image --trusted-root``). Its sigstore-go is not the one Kyverno 1.19.2 has (1.3.0): cosign
 3.1.7 has 1.4.2, and cosign 3.0.6 has 1.1.4, which passes over a log entry it cannot read and an inclusion proof that
@@ -517,7 +518,7 @@ def shape(rnd: random.Random, lab: Lab, score: Score) -> None:
 def _changed_bundle(rnd: random.Random, whole: Obj, keyed: bool) -> None:
     """One thing changed in a bundle, or nothing."""
     material = whole["verificationMaterial"]
-    logged = material["tlogEntries"]
+    logged, signed = material["tlogEntries"], whole["dsseEnvelope"]["signatures"]
     entry = rnd.choice(logged) if logged else {}
     stranger = {**copy.deepcopy(entry), "logId": {"keyId": made.b64(b"x" * 32)}, "logIndex": "5"}
     proof, body = entry.get("inclusionProof") or {}, entry.get("canonicalizedBody", "")
@@ -541,8 +542,8 @@ def _changed_bundle(rnd: random.Random, whole: Obj, keyed: bool) -> None:
         lambda: whole.update(extra=1),
         lambda: whole.update(mediaType="application/vnd.dev.sigstore.bundle.v0.4+json"),
         lambda: whole["dsseEnvelope"].update(payloadType="text/plain"),
-        lambda: whole["dsseEnvelope"]["signatures"].append(whole["dsseEnvelope"]["signatures"][0]),
-        whole["dsseEnvelope"]["signatures"].clear,
+        lambda: signed.extend(signed[:1]),
+        signed.clear,
         lambda: entry.update(canonicalizedBody=body.rstrip("=").translate({43: "-", 47: "_"})),
     ]  # fmt: skip
     rnd.choice(changes)()
@@ -599,7 +600,7 @@ def bundles(rnd: random.Random, lab: Lab, score: Score) -> None:
         got = cv.verify_signatures(found, digest, cv.Options(bundle=True, trust=trust, now=NOW, **asked))
         mine, why = got.status, got.detail
     score.pairs["bundles"] += 1
-    score.table[mine, "takes it (cosign 3)" if takes else "refuses it (cosign 3)"] += 1
+    score.table[mine, "cosign 3 takes it" if takes else "cosign 3 refuses it"] += 1
     line = f"bundles: kube-noob {mine} ({why[:140]}), cosign {'takes it' if takes else f'refuses it ({said})'}"
     if mine == cv.VERIFIED and not takes:
         score.note("let through", line, [root, whole], {"key": keyed})
@@ -631,7 +632,7 @@ def main() -> int:
                 lab.saved.clear()
                 FAMILIES[name](rnd, lab, score)
     for (mine, known), n in sorted(score.table.items()):
-        print(f"{n:6} kube-noob: {mine}; Kyverno {known}")
+        print(f"{n:6} kube-noob: {mine}; {known if known.startswith('cosign') else f'Kyverno {known}'}")
     for why, n in score.unread.most_common(12):
         print(f"{n:6} rules: {why}")
     for why, n in score.unloaded.most_common(12):
@@ -639,7 +640,7 @@ def main() -> int:
     for line in score.differ[:40]:
         print("DIFFERS:", line)
     decided = sum(n for (mine, _), n in score.table.items() if mine in {ki.VERIFIED, ki.FAILED, ki.SKIPPED, "nothing"})
-    print(f"{sum(score.pairs.values())} pairs of a policy and an object asked of both ({dict(score.pairs)}); {decided} "
+    print(f"{sum(score.pairs.values())} pairs asked of both ({dict(score.pairs)}); {decided} "
           f"decided by kube-noob; {len(score.differ)} differ")  # fmt: skip
     if decided < args.min:
         print("too little was decided")
