@@ -4,8 +4,9 @@ A hole in a kubelet or a runtime is used from a pod on that node. So the order a
 
 1. can somebody outside reach a pod on the node: from the internet, or on an address of the network the nodes are in;
 2. how bad is the worst thing found;
-3. is it a control-plane node, which holds the whole cluster;
-4. how many of its pods can be reached, then how many already have a way out of their container.
+3. does a pod on it use the very thing one of the holes takes;
+4. is it a control-plane node, which holds the whole cluster;
+5. how many of its pods can be reached, then how many already have a way out of their container.
 
 It is an order and not a score, and every number behind it is printed. It reads the pods the files place on a node,
 and the Services, Ingresses, Routes and Gateways that lead to them, with the reader `posture reach` uses.
@@ -14,7 +15,7 @@ and the Services, Ingresses, Routes and Gateways that lead to them, with the rea
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -107,9 +108,11 @@ def rank(
     files: Sequence[tuple[str, Sequence[Document]]],
     worst: dict[str, tuple[int, str, bool]],
     labels: Mapping[str, Iterable[str]],
+    in_use: Collection[str] = (),
 ) -> tuple[list[Obj], list[str]]:
     """``worst`` is node -> (the order of its worst severity, that severity, whether it is settled). The rows are in
-    the order to patch in; empty when the files hold no pod."""
+    the order to patch in; empty when the files hold no pod. ``in_use``: the nodes with a pod that uses what a hole
+    of it takes."""
     on, unseen = _pods(files)
     if not on or not worst:
         return [], []
@@ -119,7 +122,7 @@ def rank(
         far = min(at.reached, default=_NONE)
         control = any(x in _CONTROL for x in labels.get(node, ()))
         reached = [p for k in (_INTERNET, _NETWORK) for p in sorted(at.reached.get(k, ()))]
-        key = (far, order, not settled, not control, -len(reached), -len(at.open), node)
+        key = (far, order, not settled, node not in in_use, not control, -len(reached), -len(at.open), node)
         rows.append(
             (
                 key,
@@ -128,6 +131,7 @@ def rank(
                     "reachable": _FROM[far] if at.pods else "no pod of it is in the files",
                     "worst": severity,
                     "settled": settled,
+                    "inUse": node in in_use,
                     "controlPlane": control,
                     "podsReached": len(reached),
                     "podsWithAWayOut": len(at.open),

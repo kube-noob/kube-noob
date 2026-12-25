@@ -1,7 +1,8 @@
 """``kube-noob posture nodes``: which nodes run a version without a published fix, or a kubelet anybody can use (G618).
 
 It also says whose operating system gets no more updates (`node_os`), which nodes wait for a configuration that does not
-come (`node_rollout`), and which node to patch first (`node_rank`) (G640).
+come (`node_rollout`), and which node to patch first (`node_rank`) (G640). Where the pods are in the files it names the
+ones that use the very thing a hole takes (`node_uses`) (G666).
 
 It reads Node objects and, where given, the kubelet's settings. It reads files only and runs nothing on a node.
 
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
-from kube_noob import node_os, node_rank, node_rollout
+from kube_noob import node_os, node_rank, node_rollout, node_uses
 from kube_noob.node_fixes import CHECKED, FIXES, FRESH_DAYS, NEWEST, SUPPORT_SOURCE, SUPPORTED_UNTIL, Fix
 from kube_noob.yamlio import Document
 
@@ -56,7 +57,7 @@ _LIMITS = [
     "A Node object carries no version of runc or of the NVIDIA container toolkit, and both had fixes for escapes to "
     "the node in 2025 and 2026. On the node, `runc --version` and `nvidia-ctk --version` say it.",
     "CVE-2025-1767 has no fix in any Kubernetes version: a pod with a gitRepo volume can read another pod's git "
-    "repository on the same node. Refuse gitRepo volumes by policy.",
+    "repository on the same node. The pods with one are named where they are in the files. Refuse them by policy.",
     f"The list holds {len(FIXES)} published fixes, not every one there is. The node's kernel and its other packages "
     "are not judged: a system that is still supported is not a system with its updates installed.",
 ]
@@ -83,6 +84,8 @@ class Node:
     image: str = ""
     kernel: str = ""
     raw: Obj = field(default_factory=dict)
+    #: Its pods that use what one of the holes in `node_uses` takes
+    pods: list[node_uses.Pod] = field(default_factory=list)
 
 
 @dataclass
@@ -96,6 +99,8 @@ class Finding:
     #: What `--accept` takes for it: the id, and for a CVE the version that was looked up.
     key: str = ""
     nodes: list[str] = field(default_factory=list)
+    #: The pods that use what this takes, each with the node it is on
+    used: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -106,6 +111,8 @@ class _Report:
     notes: dict[str, list[str]] = field(default_factory=dict)
     #: (node, severity, what `--accept` takes) of a hole that is not settled
     doubts: list[tuple[str, str, str]] = field(default_factory=list)
+    #: (node, what `--accept` takes) of a hole whose way in a pod there uses
+    in_use: list[tuple[str, str]] = field(default_factory=list)
 
     def find(self, key: tuple[str, ...], node: str, make: Finding) -> None:
         self.findings.setdefault(key, make).nodes.append(node)
@@ -339,7 +346,7 @@ def _first(
         if who in known and (held is None or (at[0], not settled) < (held[0], not held[2])):
             worst[who] = at
     labels = {n.name: _dict(_dict(n.raw.get("metadata")).get("labels")) for n in nodes}
-    return node_rank.rank(files, worst, labels)
+    return node_rank.rank(files, worst, labels, {who for who, key in out.in_use if key not in take})
 
 
 def _dict(v: object) -> Obj:
@@ -354,11 +361,16 @@ def _judge_fix(n: Node, f: Fix, read: Read, out: _Report, today: date) -> None:
             out.open(f"{f.cve} is for Windows nodes, and the Node does not say its operating system", n.name, key)
         return
     end = _within(read.key, f.affected)
+    used = [f"{p.ref} on {n.name} has {how}" for p in n.pods if (how := p.uses(f.cve))]
+    in_use = f" In use there: {_some(used)}." if used else ""
+    if used and (end is not None or _within(read.key, f.silent) is not None):
+        out.in_use.append((n.name, key))
     if end is None:
         if _within(read.key, f.silent) is not None:
             out.open(
                 f"{f.cve} ({f.severity}): what was read does not settle whether {f.component} {read.shown} is affected "
-                f"({f.source}). {f.note}".rstrip(),
+                f"({f.source}). {f.note}".rstrip()
+                + in_use,
                 n.name,
                 key,
             )
@@ -368,14 +380,15 @@ def _judge_fix(n: Node, f: Fix, read: Read, out: _Report, today: date) -> None:
         out.open(
             f"{f.cve} ({f.severity}): {f.component} {read.shown} is below the upstream fix {end}, and this is a "
             "vendor's build, which may carry the fix under the older number. Look it up at the vendor "
-            f"({f.source})",
+            f"({f.source}){'.' * bool(in_use)}{in_use}",
             n.name,
             key,
         )
         return
     windows = n.system == "windows"
+    row = (f.cve, read.shown, n.system)
     out.find(
-        (f.cve, read.shown, n.system),
+        row,
         n.name,
         Finding(
             f.cve,
@@ -387,6 +400,51 @@ def _judge_fix(n: Node, f: Fix, read: Read, out: _Report, today: date) -> None:
             key,
         ),
     )
+    out.findings[row].used += used
+
+
+def _some(rows: Sequence[str]) -> str:
+    return "; ".join(rows[:3]) + (f"; and {len(rows) - 3} more" if len(rows) > 3 else "")
+
+
+def _judge_git(n: Node, gates: dict[str, Obj], out: _Report) -> None:
+    """CVE-2025-1767, which no version of the kubelet closes: only the pods say whether it is open."""
+    if n.kubelet is None or n.kubelet.key[0] != 1:
+        return
+    for p in n.pods:
+        if not p.repositories:
+            continue
+        on = node_uses.driver(n.kubelet.key[1], p, gates.get(n.name))
+        key = f"{node_uses.NO_FIX}={p.ref}"
+        if on is False:
+            out.note(f"pod {p.ref} has a gitRepo volume, which this node's kubelet does not set up", n.name)
+        elif on is None:
+            out.open(
+                f"{node_uses.NO_FIX} (medium): pod {p.ref} has a gitRepo volume and has not started. From Kubernetes "
+                "1.33 on the kubelet sets one up only with the feature gate GitRepoVolumeDriver: the answer of its "
+                "/configz says so (--kubelet-config)",
+                n.name,
+                key,
+            )
+        else:
+            at = p.local()
+            out.in_use.append((n.name, key))
+            out.find(
+                (node_uses.NO_FIX, p.ref),
+                n.name,
+                Finding(
+                    node_uses.NO_FIX,
+                    "high" if at else "medium",
+                    f"pod {p.ref} clones a repository of the node itself: {at}" if at else
+                    f"pod {p.ref} has a gitRepo volume",
+                    "No version of Kubernetes fixes this: whoever makes such a volume can read the git repositories of "
+                    "other pods on the node by giving a path in place of an address."
+                    + (" This one gives a path." if at else " This one gives an address."),
+                    "Clone in an init container into an emptyDir, and refuse gitRepo volumes by policy.",
+                    node_uses.SOURCE,
+                    key,
+                ),
+            )  # fmt: skip
 
 
 def _line(read: Read) -> str:
@@ -529,8 +587,12 @@ def report(
     today = today or datetime.now(UTC).date()
     out = _Report()
     nodes = read_nodes(files, out)
+    pods, any_pod = node_uses.read(files)
+    gates = _gates(settings)
     for n in nodes:
+        n.pods = pods.get(n.name, [])
         _judge_versions(n, out, today)
+        _judge_git(n, gates, out)
         _judge_system(n, out, today)
     _judge_rollout(files, nodes, out)
     if files and not nodes:
@@ -562,7 +624,9 @@ def report(
     for a in sorted(asked - known):
         out.open(f"nothing here is accepted as {visible(a)}: give it exactly as the report prints it", "-")
     take = asked & known
-    rows = sorted(out.findings.values(), key=lambda f: (f.key in take, _ORDER.index(f.severity), f.id, f.title))
+    rows = sorted(
+        out.findings.values(), key=lambda f: (f.key in take, _ORDER.index(f.severity), not f.used, f.id, f.title)
+    )
     counted = [f for f in rows if f.key not in take]
     left = {k: who for k, who in out.unsettled.items() if k[1] not in take}
     first, unseen = _first(files, nodes, counted, out, take)
@@ -580,6 +644,7 @@ def report(
                 "fix": visible(f.fix),
                 "source": f.source,
                 "nodes": [visible(n) for n in sorted(set(f.nodes)) if n != "-"],
+                "usedBy": [visible(x) for x in sorted(set(f.used))],
                 "acceptAs": visible(f.key),
                 "accepted": f.key in take,
             }
@@ -596,8 +661,30 @@ def report(
         "limits": [
             *_LIMITS,
             *([] if settings else ["The kubelet's settings are not read: give them with --kubelet-config."]),
+            *(
+                []
+                if any_pod or not nodes
+                else [
+                    "No pod that runs on a node is in the files, so whether one uses what a hole takes was not "
+                    "looked at."
+                ]
+            ),
         ],
     }
+
+
+def _gates(settings: Sequence[tuple[str, Sequence[Document]]]) -> dict[str, Obj]:
+    """The feature gates of each running kubelet whose settings are given. A file is not what runs."""
+    held: dict[str, Obj] = {}
+    for name, docs in settings:
+        try:
+            o, live = _settings(docs)
+        except _Unreadable:
+            continue
+        gates = o.get("featureGates")
+        if live and (gates is None or isinstance(gates, dict)):
+            held[name] = gates or {}
+    return held
 
 
 def _who(rows: dict[tuple[str, str], list[str]], visible: Any) -> list[dict[str, Any]]:
@@ -650,6 +737,8 @@ def text(r: dict[str, Any]) -> str:
         if f["nodes"]:
             lines.append(f"  nodes: {_names(f['nodes'])}")
         lines.append(f"  {f['detail']}")
+        if f["usedBy"]:
+            lines.append(f"  in use there: {_some(f['usedBy'])}. That may be ordinary use: look at it first")
         if f["accepted"]:
             lines.append("  accepted with --accept: not counted")
         else:
@@ -660,7 +749,7 @@ def text(r: dict[str, Any]) -> str:
         lines.append("patch in this order:")
     for i, x in enumerate(r["patchFirst"][:_SHOWN], 1):
         role = "control plane, " if x["controlPlane"] else ""
-        doubt = "" if x["settled"] else ", not settled"
+        doubt = ("" if x["settled"] else ", not settled") + (", its way in is in use" if x["inUse"] else "")
         lines.append(
             f"  {i}. {x['node']}: {role}{x['reachable']}, worst {x['worst']}{doubt}; {x['podsReached']} of "
             f"{x['pods']} pod(s) reachable, {x['podsWithAWayOut']} with a way out of the container"
