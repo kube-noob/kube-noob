@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import base64
 import binascii
-import calendar
 import contextlib
+import datetime
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -318,7 +318,12 @@ SKI, AKI, CRL, POLICIES, AIA = "2.5.29.14", "2.5.29.35", "2.5.29.31", "2.5.29.32
 #: Extensions that may be critical and are read here, or say nothing a chain depends on.
 _KNOWN = {SAN, BASIC, KEY_USAGE, EKU, CRL, POLICIES}
 #: Go holds a chain to these (``policiesValid``), critical or not.
-_POLICY_RULES = {"2.5.29.33": "policy mappings", "2.5.29.36": "policy constraints", "2.5.29.54": "inhibit any policy"}
+POLICY_MAPPINGS, POLICY_CONSTRAINTS, INHIBIT_ANY = "2.5.29.33", "2.5.29.36", "2.5.29.54"
+_POLICY_RULES = {
+    POLICY_MAPPINGS: "policy mappings",
+    POLICY_CONSTRAINTS: "policy constraints",
+    INHIBIT_ANY: "inhibit any policy",
+}
 
 
 @dataclass
@@ -373,8 +378,8 @@ def _time(node: Node) -> int:
     elif not (node.tag == 0x18 and re.fullmatch(r"\d{14}Z", text)):
         raise DerError("a time that is not UTCTime or GeneralizedTime to the second, in UTC")
     try:
-        return calendar.timegm((int(text[:4]), int(text[4:6]), int(text[6:8]), int(text[8:10]), int(text[10:12]),
-                                int(text[12:14]), 0, 0, 0))  # fmt: skip
+        # A 30th of February or a 25th hour is an error, and not the day or the hour after it.
+        return int(datetime.datetime.strptime(f"{text[:14]}+0000", "%Y%m%d%H%M%S%z").timestamp())
     except (ValueError, OverflowError) as exc:
         raise DerError("a time that is not a date") from exc
 
@@ -448,6 +453,24 @@ def _check_name(node: Node) -> bytes:
     return node.raw
 
 
+def _go_int(node: Node) -> int:
+    """An INTEGER that fits the ``int`` Go reads it into."""
+    if not -(1 << 63) <= node.integer() < 1 << 63:
+        raise DerError("a number past 64 bits")
+    return node.integer()
+
+
+def _check_key(spki: bytes) -> None:
+    """Go reads the key of a certificate together with it: one it cannot read is an error for the certificate, and
+    so for the file it stands in, also where no signature is held to that key."""
+    try:
+        public_key(spki)
+    except sigcrypto.BadKey as exc:
+        if "is not a point of" in str(exc):
+            raise DerError(str(exc)) from exc
+        raise Unsupported(f"a certificate with a key that is not followed: {exc}") from exc
+
+
 def _check_extension(oid: str, critical: bool, value: bytes) -> None:
     """What Go's ``processExtensions`` refuses a whole certificate for, in the extensions nothing here reads."""
     if oid in {SKI, AKI, AIA} and critical:
@@ -468,6 +491,21 @@ def _check_extension(oid: str, critical: bool, value: bytes) -> None:
         listed = [item.sequence()[0].oid() for item in one(value).sequence()]
         if len(set(listed)) != len(listed):
             raise DerError("a certificate policy twice in one certificate")
+    if oid == NAME_CONSTRAINTS:
+        # Go reads every name in them, and refuses the certificate for one it cannot read, in a chain or beside it.
+        raise Unsupported("name constraints on a certificate")
+    if oid == POLICY_MAPPINGS:
+        for item in one(value).sequence():
+            pair = item.sequence()
+            pair[0].oid(), pair[1].oid()
+    if oid == POLICY_CONSTRAINTS:
+        limits = one(value).sequence()
+        for tag in (0x80, 0x81):
+            if limits and limits[0].tag == tag:
+                _go_int(Node(0x02, limits[0].body, limits[0].raw))
+                limits = limits[1:]
+    if oid == INHIBIT_ANY:
+        _go_int(one(value))
 
 
 def certificate(der: bytes) -> Certificate:
@@ -483,7 +521,7 @@ def certificate(der: bytes) -> Certificate:
             raise DerError("a certificate with a negative serial number")
         alg = algorithm.sequence()
         before, after = validity.sequence()
-        spki.sequence()
+        _check_key(spki.raw)
         cert = Certificate(
             der, tbs.raw, serial.integer(), alg[0].oid(), alg[1].raw if len(alg) > 1 else b"", signature.bits(),
             _check_name(issuer), _check_name(subject), _time(before), _time(after), spki.raw,
@@ -494,7 +532,7 @@ def certificate(der: bytes) -> Certificate:
             parts = ext.sequence()
             oid = parts[0].oid()
             critical = len(parts) == 3 and parts[1].raw == b"\x01\x01\xff"
-            if len(parts) == 3 and not critical:
+            if len(parts) != 2 and not critical:
                 raise DerError("an extension whose critical flag is not DER TRUE")
             if oid in cert.extensions:
                 raise DerError(f"the extension {oid} twice in one certificate")
@@ -508,13 +546,15 @@ def certificate(der: bytes) -> Certificate:
                 if basic[0].body not in {b"\x00", b"\xff"}:
                     raise DerError("basic constraints that are not DER")
                 cert.is_ca = basic[0].body == b"\xff"
-            if basic and basic[-1].tag == 0x02:
-                cert.path_len = basic[-1].integer()
+                basic = basic[1:]
+            if basic and basic[0].tag == 0x02:
+                cert.path_len = _go_int(basic[0])
                 if cert.path_len < 0:
                     raise DerError("a path length below zero")
         if KEY_USAGE in cert.extensions:
             usage = one(cert.extensions[KEY_USAGE][1])
-            if usage.tag != 0x03 or not usage.body:
+            spare = usage.body[0] if usage.body else 8
+            if usage.tag != 0x03 or spare > 7 or usage.body[-1] & ((1 << spare) - 1):
                 raise DerError("a key usage that is not a BIT STRING")
             cert.key_usage = int.from_bytes(usage.body[1:3].ljust(2, b"\x00"), "big")
         if EKU in cert.extensions:
@@ -597,8 +637,6 @@ def _usable(cert: Certificate, leaf: bool, at: int, usage: str) -> str:
     if not cert.not_before <= at <= cert.not_after:
         return "it is not valid at the time the chain is checked for"
     for oid, (critical, _) in cert.extensions.items():
-        if oid == NAME_CONSTRAINTS:
-            raise Unsupported("name constraints on a certificate authority")
         if oid in _POLICY_RULES:
             raise Unsupported(f"{_POLICY_RULES[oid]} on a certificate")
         # Names of which Go knows none are not handled by it; sigstore lets a signing certificate have them.

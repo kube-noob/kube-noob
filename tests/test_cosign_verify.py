@@ -699,14 +699,71 @@ def test_a_regular_expression_that_does_not_compile_is_an_error_also_where_the_s
         made.extension("2.5.29.31", x509.encode(0x30, b"\x04\x00")),
         made.extension("2.5.29.32", x509.encode(0x30, x509.encode(0x30, made._oid("1.2.3")) * 2)),
         made.extension("2.5.29.19", x509.encode(0x30, b"\x01\x01\x05")),
+        made.extension("2.5.29.19", x509.encode(0x30, x509.encode(0x02, b"\x01" + bytes(8)))),
+        made.extension("2.5.29.33", x509.encode(0x30, x509.encode(0x30, made._oid("1.2.3")))),
+        made.extension("2.5.29.36", b"\x04\x01a"),
+        made.extension("2.5.29.36", x509.encode(0x30, b"\x80\x00")),
+        made.extension("2.5.29.54", b"\x04\x01a"),
+        made.extension("2.5.29.15", b"\x03\x02\x01\x07"),
+        made.extension("2.5.29.15", b"\x03\x02\x08\x00"),
+        x509.encode(0x30, made._oid("1.2.3") + b"\x01\x01\xff" + b"\x04\x00" * 2),
     ],
-    ids=["critical AKI", "critical SKI", "critical AIA", "SKI", "AKI", "AIA", "CRL", "policy twice", "constraints"],
-)
+    ids=["critical AKI", "critical SKI", "critical AIA", "SKI", "AKI", "AIA", "CRL", "policy twice", "constraints",
+         "path length", "policy mappings", "policy constraints", "no number", "inhibit any", "spare bits set",
+         "eight spare bits", "two values"],
+)  # fmt: skip
 def test_a_certificate_go_does_not_parse_is_not_read(more: bytes) -> None:
     """``processExtensions`` of go1.27.5's crypto/x509, for the extensions nothing here has a use for."""
     assert x509.certificate(leaf().der).names == [WHO]
     with pytest.raises(x509.DerError):
         x509.certificate(leaf(more=[more]).der)
+
+
+def _with_key(spki: bytes) -> bytes:
+    key = made.Key("a")
+    key.der = spki
+    return made.certificate("other", key, ROOT, NOW - 9999, NOW + 9999, authority=True).der
+
+
+def test_a_certificate_with_a_key_go_does_not_read_ends_the_file_it_stands_in() -> None:
+    """crypto/x509 reads the key together with the certificate, so one it cannot read is an error for a whole chain or
+    trusted root, also where another certificate of it would do."""
+    curve, on_curve = made._oid("1.2.840.10045.2.1"), made._oid("1.2.840.10045.3.1.7")
+    point = A.der[-66:]
+    assert x509.certificate(_with_key(A.der)).is_ca
+
+    def spki(algorithm: bytes, bits: bytes) -> bytes:
+        return x509.encode(0x30, x509.encode(0x30, algorithm) + x509.encode(0x03, bits))
+
+    for bad in (
+        spki(curve + on_curve, point[:-1] + bytes([point[-1] ^ 1])),
+        spki(curve + made._oid("1.2.3"), point),
+        spki(curve, point),
+        spki(made._oid("1.3.101.112"), b"\x00" + b"a" * 31),
+        spki(made._oid("1.3.101.112") + b"\x05\x00", b"\x00" + b"a" * 32),
+        spki(made._oid("1.2.840.113549.1.1.1"), b"\x00" + x509.encode(0x30, b"\x02\x01\x0b\x02\x01\x03")),
+    ):
+        with pytest.raises((x509.DerError, x509.Unsupported)):
+            x509.certificate(_with_key(bad))
+        pem = made.pem("CERTIFICATE", ROOT.der) + made.pem("CERTIFICATE", _with_key(bad))
+        with pytest.raises((x509.DerError, x509.Unsupported)):
+            x509.certificates_only(pem)
+
+
+def test_name_constraints_on_a_certificate_that_is_not_needed_are_not_passed_over() -> None:
+    held = made.extension("2.5.29.30", x509.encode(0x30, x509.encode(0xA0, x509.encode(0x30, b"\x82\x01a"))))
+    with pytest.raises(x509.Unsupported, match="name constraints"):
+        x509.certificate(leaf(more=[held]).der)
+
+
+def test_a_time_that_is_no_date_is_not_counted_on() -> None:
+    def at(text: bytes) -> int:
+        return x509._time(x509.Node(0x18, text, b""))
+
+    assert at(b"20260228235959Z") == 1772323199
+    for text in (b"20260230000000Z", b"20260101240000Z", b"20260101006000Z", b"20260101235960Z", b"00000101000000Z"):
+        with pytest.raises(x509.DerError):
+            at(text)
 
 
 def test_a_set_in_the_place_of_a_sequence_is_not_read() -> None:
