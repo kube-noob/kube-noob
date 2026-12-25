@@ -565,6 +565,13 @@ def main() -> int:
             "made-up pairs where Kyverno said fail",
             "made-up pairs where Kyverno said pass",
         ]
+    if args.conditions:
+        needed += [
+            "made-up condition pairs compared",
+            "made-up condition pairs where Kyverno said fail",
+            "made-up condition pairs where Kyverno said pass",
+            "made-up condition pairs where Kyverno said skip",
+        ]
     empty = [k for k in needed if totals[k] == 0]
     for k in empty:
         print(f"NOTHING COMPARED: 0 {k}")

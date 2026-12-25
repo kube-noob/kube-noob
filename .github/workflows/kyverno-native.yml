@@ -9,6 +9,8 @@ on:
       - "src/kube_noob/cel.py"
       - "src/kube_noob/vap.py"
       - "src/kube_noob/kyverno_compile.py"
+      - "src/kube_noob/kyverno_conditions.py"
+      - "src/kube_noob/kyverno_jmespath.py"
       - "src/kube_noob/re2.py"
       - "scripts/regexp_parity.py"
       - "scripts/cel_kind_test.py"
@@ -107,10 +109,11 @@ jobs:
           git -C /tmp/policies init -q
           git -C /tmp/policies fetch -q --depth 1 https://github.com/kyverno/policies "${POLICIES_COMMIT}"
           git -C /tmp/policies checkout -q FETCH_HEAD
-      - name: Every policy of the library with its test objects, and 60 rounds of made-up rules
+      - name: Every policy of the library with its test objects, and made-up rules with patterns and with conditions
         run: |
           python scripts/kyverno_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
-            --fuzz 60 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" --json parity.json
+            --fuzz 60 --conditions 25 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
+            --json parity.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
