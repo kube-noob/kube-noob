@@ -3666,6 +3666,88 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     pad.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
     pad.add_argument("--no-pods", action="store_true", help="do not ask about the pod of each controller")
+    pma = psub.add_parser(
+        "materialize",
+        help="Kyverno's generate rules as files for Git, and a check for what is missing or has drifted",
+        description="Kyverno 1.20 no longer runs the generate rules of a ClusterPolicy, and kube-noob has no "
+        "controller. This works out, for each trigger among the manifests (or read from the cluster with "
+        "--cluster-enabled), the resource Kyverno 1.19 would have generated: data, clone, cloneList and foreach, "
+        "with variables, preconditions, match and exclude. A rule is followed exactly or refused for that trigger "
+        "with the reason, and that is not determined, never nothing to do. With -o each resource is written as a "
+        "file; with --check each is looked for among the same manifests or in the cluster: present, missing, "
+        "drifted, or present with additions (something is there that the rule does not say). Nothing is called "
+        "present that was not compared: a Secret, and in a cluster whatever the read masks (a ConfigMap's data), is "
+        "not determined. A Secret is never read or written: there is a note in its place. Kyverno's own labels are "
+        "left out unless --kyverno-labels, which needs the trigger's uid. Nothing is applied. Exit codes: 0 "
+        "everything is generated (and, with --check, there as the rule says), 1 Kyverno itself has an error on a "
+        "trigger or a resource is missing, drifted or has additions, 5 neither and something is not determined, 2 a "
+        "usage error. Example: kube-noob policy materialize -p policies/ -f k8s/ -o generated/",
+    )
+    pma.add_argument("-p", "--policy", action="append", required=True, help="the Kyverno policies: YAML or a directory")
+    pma.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
+    pma.add_argument("-o", "--output-dir", default=None, help="write each generated resource under this directory")
+    pma.add_argument(
+        "--check",
+        action="store_true",
+        help="say which generated resources are missing, drifted, or there with something added",
+    )
+    pma.add_argument(
+        "--kyverno-labels",
+        action="store_true",
+        help="put Kyverno's labels on what is generated (app.kubernetes.io/managed-by: kyverno and "
+        "generate.kyverno.io/*); a Kyverno that still runs then takes the resource for its own",
+    )
+    pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc(), as RFC 3339")
+    pma.add_argument(
+        "-n", "--namespace", default="", help="with -f: the namespace of objects that name none, as kubectl apply -n"
+    )
+    pma.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace Kyverno is configured to leave alone (repeat); kyverno-defaults for kyverno, kube-system, "
+        "kube-public and kube-node-lease",
+    )
+    pma.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
+    pcl = psub.add_parser(
+        "cleanup",
+        help="What Kyverno's cleanup policies and its TTL label would delete: a dry run, nothing is deleted",
+        description="A CleanupPolicy or ClusterCleanupPolicy has Kyverno delete what it matches on a schedule, and "
+        "the label cleanup.kyverno.io/ttl has it delete one object when its time is up. This says what a run at "
+        "--at would delete among the manifests (or in the cluster with --cluster-enabled): delete, keep, or not "
+        "determined, with match, exclude and the conditions worked out as Kyverno 1.19 does. From files the label is "
+        "read on every object; in a cluster only on the objects the policies name, and the rest is said to be not "
+        "read (exit 5) unless --no-ttl. kube-noob deletes nothing. Exit codes: 0 every object is answered, 1 "
+        "Kyverno has an error on a condition (it keeps the "
+        "object and says so only in its log), 5 neither and one is not determined, 2 a usage error. Example: "
+        "kube-noob policy cleanup -p policies/ -f k8s/ --at 2026-01-01T00:00:00Z",
+    )
+    pcl.add_argument("-p", "--policy", action="append", required=True, help="the cleanup policies: YAML or a directory")
+    pcl.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
+    pcl.add_argument("--at", default=None, metavar="TIME", help="the time of the run, as RFC 3339 (default: now)")
+    pcl.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace Kyverno is configured to leave alone (repeat); kyverno-defaults for its four",
+    )
+    pcl.add_argument(
+        "-n",
+        "--namespace",
+        default="",
+        help="the namespace of objects, and of a CleanupPolicy, whose file names none, as kubectl apply -n",
+    )
+    pcl.add_argument(
+        "--no-ttl",
+        action="store_true",
+        help="leave the cleanup.kyverno.io/ttl label out of the answer. In a cluster it is read only on the "
+        "objects the policies name, and the answer is not determined (exit 5) unless this is given",
+    )
+    pcl.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
 
     pos = sub.add_parser(
         "posture",
@@ -6666,6 +6748,10 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
         return _policy_admit(a, fmt)
+    if a.policy_cmd == "materialize":
+        return _policy_materialize(a, s, fmt)
+    if a.policy_cmd == "cleanup":
+        return _policy_cleanup(a, s, fmt)
     if a.policy_cmd == "explain":
         if a.text and a.file is not None:
             raise ConfigError("pass the text or -f, not both")
@@ -7071,6 +7157,175 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
         for line in [*notes, *body["limits"]]:
             _tprint(sanitize.one_line(f"note: {line}"))
     return 1 if counts.get("denied") else 5 if counts.get("undetermined") else 0
+
+
+def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any, tuple[str, ...], str]:
+    """The policies, where the objects come from, the namespaces left alone, and the time of the run
+    (`policy materialize`, `policy cleanup`, G658). Policies and manifests are read as kubectl and Kyverno read
+    YAML, so that an unquoted ``n`` or ``0o17`` is here what it is to them."""
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_generate as kg
+    from kube_noob import kyverno_vars as kv
+    from kube_noob.yamlio import fmt_path, load_documents
+
+    def read(paths: list[str]) -> list[Any]:
+        found: list[Any] = []
+        for name, text in _yaml_files(paths):
+            for d in load_documents(text, as_kubectl=True):
+                if d.duplicate_keys:
+                    # kubectl takes the last of the two and Kyverno's command line skips the policy: the file
+                    # does not say one thing, and no answer follows from it.
+                    path, line = d.duplicate_keys[0]
+                    raise ConfigError(f"{name} line {line}: the key {fmt_path(path)} is there twice")
+                found.append(d.data)
+        return found
+
+    policies = read(a.policy)
+    if a.at is not None:
+        try:
+            kv._time(a.at)
+        except (kv.KyvernoError, kv.NotFollowed) as exc:
+            raise ConfigError(f"--at takes a time as RFC 3339, such as 2026-01-01T00:00:00Z, not {a.at!r}") from exc
+    skipped = tuple(
+        n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
+    )
+    if a.file and (a.cluster_enabled or a.context):
+        raise ConfigError("pass -f files, or --cluster-enabled with or without --context, not both")
+    if a.file:
+        source: Any = kg.FileSource(read(a.file), getattr(a, "namespace", ""))
+        if not source.objects:
+            raise ConfigError("no object among the manifests")
+    else:
+        if not s.cluster.enabled:
+            raise ConfigError("pass -f with manifests, or --cluster-enabled to read the cluster (read-only)")
+        from kube_noob import impact
+        from kube_noob.debug.cluster import get_backend
+
+        if a.context:
+            s = s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": a.context})})
+        source = kg.LiveSource(impact.LiveWorld(get_backend(s)))
+    return policies, source, skipped, a.at
+
+
+def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy materialize` (G658)."""
+    import dataclasses
+
+    from kube_noob import kyverno_generate as kg
+    from kube_noob.yamlio import dump_yaml
+
+    policies, source, skipped, now = _kyverno_inputs(a, s)
+    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped)
+    report = kg.materialize(policies, source, options)
+    if not report["summary"]["rules"]:
+        raise ConfigError("no generate rule of a kyverno.io ClusterPolicy or Policy among the policy files")
+    checked = kg.check(report, source) if a.check else None
+    written: list[str] | None = None
+    if a.output_dir:
+        try:
+            written = kg.write(report, a.output_dir, dump_yaml)
+        except FileExistsError as exc:
+            raise ConfigError(f"{exc} is there already: nothing is overwritten, give an empty directory") from exc
+        except ValueError as exc:
+            raise ConfigError(f"nothing is written: {exc}") from exc
+    rows = [dataclasses.asdict(r) for r in report["rows"]]
+    summary = (checked or report)["summary"]
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": summary, "rules": report["rules"], "triggers": rows}
+        if report["unread"]:
+            body["notRead"] = report["unread"]
+        if checked is not None:
+            body["resources"] = checked["resources"]
+        if written is not None:
+            body["output"] = {"directory": a.output_dir, "files": written}
+            for row in rows:
+                row.pop("objects")
+        _emit(body, fmt)
+        return kg.exit_code(report, checked)
+    quiet = bool(a.output_dir or a.check)
+    if not quiet:
+        _tprint("".join("---\n" + dump_yaml(o) for r in report["rows"] for o in r.objects).rstrip("\n"))
+    say = print if quiet else (lambda line: print(line, file=sys.stderr))
+    for r in report["rows"]:
+        if r.outcome != "generated" or r.secrets:
+            what = {"refused": "not determined", "error": "Kyverno has an error", "nothing": "nothing"}.get(
+                r.outcome, r.outcome
+            )
+            kinds = "/".join(sorted({str(x["kind"]) for x in r.secrets}))
+            noted = f", {len(r.secrets)} {kinds} not written" if r.secrets else ""
+            say(sanitize.one_line(f"{what}: {r.policy} / {r.rule} on {r.trigger}{noted}: {r.reason}".rstrip(": ")))
+    for line in report["unread"]:
+        say(sanitize.one_line(f"not read: {line}"))
+    for entry in (checked or {}).get("resources", []):
+        if entry["state"] != "present":
+            where = f"{entry['kind']}/{entry['namespace'] + '/' if entry['namespace'] else ''}{entry['name']}"
+            word = {"notDetermined": "not determined", "driftedUnsynchronized": "differs",
+                    "additions": "present, with additions"}.get(entry["state"], entry["state"])  # fmt: skip
+            said = f"{word}: {where} ({entry['policy']} / {entry['rule']} on {entry['trigger']})"
+            say(sanitize.one_line(said + (f": {entry['reason']}" if entry.get("reason") else "")))
+    for rule in report["rules"]:
+        if rule["refused"]:
+            say(sanitize.one_line(f"rule not followed: {rule['policy']} / {rule['rule']}: {rule['refused']}"))
+        for note in rule["notes"]:
+            say(sanitize.one_line(f"note: {rule['policy']} / {rule['rule']}: {note}"))
+    say(
+        f"{summary['rules']} generate rules on {summary['triggers']} triggers from {summary['source']}: "
+        f"{summary['objects']} resources generated, {summary['nothing']} triggers with nothing to generate, "
+        f"{summary['errors']} where Kyverno has an error, {summary['notDetermined']} not determined"
+        + (
+            f", {summary['notWritten']} not written (a Secret, or a copy of what the cluster read masks)"
+            if summary["notWritten"]
+            else ""
+        )
+    )
+    if checked is not None:
+        say(
+            f"checked: {summary['present']} present, {summary['missing']} missing, {summary['drifted']} drifted, "
+            f"{summary['additions']} present with additions, "
+            f"{summary['driftedUnsynchronized']} differing where the rule does not synchronize"
+        )
+    if written is not None:
+        say(f"wrote {len(written)} files under {a.output_dir}; nothing is applied")
+    return kg.exit_code(report, checked)
+
+
+def _policy_cleanup(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy cleanup` (G658)."""
+    import dataclasses
+    import datetime as dt
+
+    from kube_noob import kyverno_cleanup as kcl
+
+    if a.at is None:
+        a.at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    policies, source, skipped, now = _kyverno_inputs(a, s)
+    report = kcl.dry_run(policies, source, now, skipped, not a.no_ttl, a.namespace)
+    summary = report["summary"]
+    has_ttl = any(r.policy.startswith("the label") for r in report["rows"])
+    if not summary["policies"] and not has_ttl:
+        raise ConfigError("no CleanupPolicy or ClusterCleanupPolicy among the policy files, and no TTL label")
+    if a.format != "text":
+        body = {"summary": summary, "policies": report["policies"],
+                "objects": [dataclasses.asdict(r) for r in report["rows"]]}  # fmt: skip
+        if report["unread"]:
+            body["notRead"] = report["unread"]
+        _emit(body, fmt)
+        return kcl.exit_code(report)
+    words = {"delete": "would delete", "keep": "keeps", "error": "Kyverno has an error", "refused": "not determined"}
+    for r in report["rows"]:
+        line = f"{words[r.outcome]}: {r.object} ({r.policy})" + (f": {r.reason}" if r.reason else "")
+        _tprint(sanitize.one_line(line))
+    for line in report["unread"]:
+        _tprint(sanitize.one_line(f"not read: {line}"))
+    for p in report["policies"]:
+        if p["refused"]:
+            _tprint(sanitize.one_line(f"policy not followed: {p['policy']}: {p['refused']}"))
+    _tprint(
+        f"a run at {summary['at']} would delete {summary['wouldDelete']} objects and keep {summary['kept']}; "
+        f"{summary['errors']} where Kyverno has an error, {summary['notDetermined']} not determined. "
+        "Nothing is deleted."
+    )
+    return kcl.exit_code(report)
 
 
 def _policy_migrate(a: argparse.Namespace, fmt: str) -> int:

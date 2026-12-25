@@ -782,7 +782,21 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     (tested / "kyverno-test.yaml").write_text(
         json.dumps({"policies": ["policy.yaml"], "resources": ["resources.yaml"], "results": [expects]})
     )
+    # A generate rule and a cleanup policy whose names, and what they make, are hostile (G658).
+    made = {"apiVersion": "v1", "kind": "ConfigMap", "name": "{{request.object.metadata.name}}", "namespace": "a",
+            "synchronize": True, "data": {"data": {HOSTILE: HOSTILE}, "metadata": {"labels": {"k": "v"}}}}  # fmt: skip
+    makes = {"name": HOSTILE, "match": {"any": [{"resources": {"kinds": ["Namespace"]}}]}, "generate": made}
+    generating = tmp_path / "generate.json"
+    generating.write_text(json.dumps({**policy, "spec": {"rules": [makes]}}))
+    sweeps = {"apiVersion": "kyverno.io/v2", "kind": "ClusterCleanupPolicy", "metadata": {"name": HOSTILE},
+              "spec": {"match": {"any": [{"resources": {"kinds": ["Namespace", "DaemonSet"]}}]},
+                       "schedule": "* * * * *"}}  # fmt: skip
+    sweeping = tmp_path / "cleanup.json"
+    sweeping.write_text(json.dumps(sweeps))
     return {
+        "KG": str(generating),
+        "KC": str(sweeping),
+        "OUTD": str(tmp_path / "generated"),
         "KP": str(compiled_from),
         "KT": str(tested),
         "AW": str(down),
@@ -818,6 +832,17 @@ DRIVEN: dict[str, list[list[str]]] = {
     "policy compile": [["-f", "KP"], ["--format", "json", "-f", "KP"], ["-f", "KP", "-o", "OUTY"]],
     "policy admit": [["-p", "KP", "-f", "M"], ["--format", "json", "-p", "KP", "-f", "M"]],
     "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
+    "policy materialize": [
+        ["-p", "KG", "-f", "ON"],
+        ["--format", "json", "-p", "KG", "-f", "ON"],
+        ["-p", "KG", "-f", "ON", "-o", "OUTD"],
+        ["-p", "KG", "-f", "ON", "--check"],
+    ],
+    "policy cleanup": [
+        ["-p", "KC", "-f", "ON", "--at", "2026-01-01T00:00:00Z"],
+        ["--format", "json", "-p", "KC", "-f", "ON", "--at", "2026-01-01T00:00:00Z"],
+        ["-p", "KC", "-f", "ON", "--at", "2026-01-01T00:00:00Z", "--no-ttl", "-n", "team-a"],
+    ],
     "posture lowered": [["--audit-log", "AW"], ["--format", "json", "--audit-log", "AW"]],
     "decoy check": [["shop/deployer", "--audit-log", "AL"], ["--format", "json", "shop/deployer", "--audit-log", "AL"]],
     "audit": [["-f", "M"], ["-f", "M", "--compact"], ["--format", "yaml", "-f", "M"], ["--format", "sarif", "-f", "M"]],
