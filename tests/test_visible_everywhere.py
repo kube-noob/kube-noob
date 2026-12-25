@@ -658,6 +658,15 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     accepts = [{"type": "insecureAcceptAnything"}]
     asks = {"default": [{"type": "reject"}], "transports": {"docker": {HOSTILE: accepts}}}
     signatures.write_text(json.dumps(asks))
+    placed = tmp_path / "placed.json"
+    masters = {"name": f"{HOSTILE}1", "labels": {"node-role.kubernetes.io/master": ""}}
+    keeps = {"taints": [{"key": HOSTILE, "effect": "NoSchedule"}]}
+    beside = {"containers": [{"name": HOSTILE, "image": HOSTILE}], "tolerations": [{"operator": "Exists"}]}
+    placed.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [
+        {"apiVersion": "v1", "kind": "Node", "metadata": masters, "spec": keeps}, node,
+        {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": HOSTILE, "namespace": HOSTILE},
+         "spec": {"template": {"spec": {**beside, "runtimeClassName": HOSTILE}}}},
+    ]}))  # fmt: skip
     pods = tmp_path / "pods.json"
     ran = [{"name": HOSTILE, "imageID": "sha256:" + "a" * 64, "containerID": "containerd://1"}]
     pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": HOSTILE}, "status": {"containerStatuses": ran}}
@@ -754,6 +763,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "ND": str(nodes),
         "KU": str(kubelet),
         "SG": str(signatures),
+        "PL": str(placed),
         "PD": str(pods),
         "AC": str(waits_for),
         "SP": str(calls),
@@ -837,6 +847,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "posture one-node": [["-f", "ON"], ["--format", "yaml", "-f", "ON"], ["--format", "json", "-f", "ON"]],
     # M holds no Node, so this one has its own: a hostile name on a version with a published hole.
     "posture nodes": [["-f", "ND"], ["--format", "yaml", "-f", "ND"], ["--format", "json", "-f", "ND"]],
+    # A workload, its class, a node and its taint, all with the hostile name.
+    "posture placement": [["-f", "PL"], ["--format", "yaml", "-f", "PL"], ["--format", "json", "-f", "PL"]],
     # A scope with the hostile name that accepts any image.
     "posture runtime": [
         ["--signature-policy", "SG"],

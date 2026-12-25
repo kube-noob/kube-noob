@@ -1,0 +1,51 @@
+name: placement
+
+# What `posture placement` says of a cluster, against what the API server, the scheduler and the runtime do (G656). Its own
+# workflow, because it needs four nodes and puts files on them.
+on:
+  push:
+    paths:
+      - "src/kube_noob/placement.py"
+      - "scripts/placement_test.py"
+      - ".github/workflows/placement.yml"
+  schedule:
+    - cron: "41 5 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: placement-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n- role: worker\n- role: worker\n- role: worker\n' > kind.yaml
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          config: kind.yaml
+          version: ${{ matrix.kind }}
+          node_image: ${{ matrix.node }}
+          kubectl_version: ${{ matrix.kubectl }}
+      - run: pip install -e .
+      - run: python scripts/placement_test.py
