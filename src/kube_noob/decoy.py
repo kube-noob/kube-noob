@@ -115,7 +115,7 @@ def make(world: impact.World, ns: str, name: str, anyway: bool = False) -> Obj:
             "a role or a binding of the cluster cannot be read, so what the decoy could do is not known"
         ) from exc
     more = {a for a in may if not _harmless(a)}
-    harm = {a for a in more if not _known(a)}
+    harm = {a for a in more if not _usual(a)}
     if harm and not anyway:
         raise DecoyError(f"it would not be harmless: every account there may {rights.phrase(harm)}. Take that from the "
                          "group, since an intruder with any account has it already, or pass --anyway")  # fmt: skip
@@ -136,7 +136,7 @@ def _harmless(a: rights.Atom) -> bool:
     return a.group in asks and a.resource.startswith("self")
 
 
-def _known(a: rights.Atom) -> bool:
+def _usual(a: rights.Atom) -> bool:
     if a.url:
         return False
     if a.verb not in _LOOKS:
