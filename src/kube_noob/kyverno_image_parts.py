@@ -48,7 +48,7 @@ def _info(image: str, pointer: str) -> str:
     body = f'[u.split("@")].map(w, {body})[0]'
     return (
         f'[{image}].map(i, [i.split("/")].map(f, [{full}].map(u, u.matches({kc.q(REFERENCE)}) && u.size() <= 255 ? '
-        f"{body} : {UNDECIDED})[0])[0])[0]"
+        f"{body} : dyn({UNDECIDED}))[0])[0])[0]"
     )
 
 
@@ -64,7 +64,9 @@ def table(obj: str = "object") -> str:
     there = 'type(c) == map && type(c.?image.orValue(null)) == string && c.image.matches("[^\\\\s]")'
     one = f"b.transformMapEntry(x, c, {there}, {{c.name: {_info('c.image', pointer)}}})"
     lists = ", ".join(kc.q(name) for name in _LISTS)
-    parts = f"[{lists}].map(l, [l, [(type(s) == map && l in s && s[l] != null ? s[l] : [])].map(b, {one})[0]])"
+    parts = (
+        f"[{lists}].map(l, [dyn(l), dyn([(type(s) == map && l in s && s[l] != null ? s[l] : [])].map(b, {one})[0])])"
+    )
     whole = f"{parts}.filter(y, size(y[1]) > 0).transformMapEntry(z, y, {{string(y[0]): y[1]}})"
     held = f"[{at}].map(a, [{spec}.orValue(null)].map(s, dyn({whole}))[0])"
     return f"({obj} == null ? [] : [request.kind.kind].map(k, {held}[0]).filter(m, size(m) > 0))"

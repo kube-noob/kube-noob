@@ -1653,6 +1653,7 @@ def _compile_conditional(
     first: bool,
     said: str | None = None,
     values: Obj | None = None,
+    config_maps: Mapping[tuple[str, str], Obj] | None = None,
 ) -> None:
     """A rule with preconditions, ``deny`` conditions or a ``foreach``: Kyverno's JMESPath and its operators, as CEL
     (G655, G659)."""
@@ -1702,7 +1703,9 @@ def _compile_conditional(
             if which == "foreach" and rule.get("context") is not None and kctx.reads_element(rule["context"]):
                 raise kjmes.Unwritten("an entry that reads the element of a foreach: put it in the foreach")
             before_it = readings if world.obj == "oldObject" else []
-            loaded = kctx.load(rule.get("context"), world, names, delete, namespace, asked, values, *before_it)
+            loaded = kctx.load(
+                rule.get("context"), world, names, delete, namespace, asked, values, config_maps, *before_it
+            )
             if not readings:
                 readings[:] = [loaded, kctx.loaded_by(surely, rule.get("context"))]
             world = loaded.world
@@ -1715,7 +1718,7 @@ def _compile_conditional(
             if which == "deny":
                 held, e2 = kcond.written(body, world, names, delete, asked, quirks)
             elif which == "foreach":
-                ends, e2 = kfor.status(body, world, names, delete, cli, quirks)
+                ends, e2 = kfor.status(body, world, names, delete, cli, quirks, asked=asked)
         except kjmes.Unwritten as exc:
             raise Refused(f"{doing} with {exc}") from exc
         may_error[0] = may_error[0] or e1 or e2
@@ -1842,8 +1845,9 @@ def _compile_conditional(
         name, of = param[0]
         ref = {"name": name, **({"namespace": of} if of else {}), "parameterNotFoundAction": "Deny"}
         c.notes.append(
-            f"reads the ConfigMap {of or '(the namespace of the request)'}/{name} as its parameter: while there is "
-            "none, or it has no such key, every request that turns on it is refused"
+            f"reads the ConfigMap {of or '(the namespace of the request)'}/{name} as its parameter: while the API "
+            "server finds none, it refuses every request for the kinds of this rule, before it asks what else the "
+            "rule matches; give the ConfigMap's file with --config-map to have it written into the policy instead"
         )
     c.objects = _objects(c, policy, rule, made, ["Deny"] if c.action == "Enforce" else ["Audit"], ref)
     if errors_refuse and c.action == "Audit":
@@ -1931,13 +1935,15 @@ def compile_policy(
     cli: bool = False,
     operation: str | None = None,
     values: Mapping[str, Obj] | None = None,
+    config_maps: Mapping[tuple[str, str], Obj] | None = None,
 ) -> list[Compiled]:
     """Each validate rule of a Kyverno ClusterPolicy or Policy, compiled or refused with the reason.
 
     ``cli`` compiles for what ``kyverno apply`` and ``kyverno test`` say, which hold the numbers of an object as floats;
     without it the policy is compiled for admission, where a whole number is an integer. ``operation`` is what a values
     file of ``kyverno test`` has ``{{ request.operation }}`` say, where that is not what the request is, and ``values``
-    what it says of the context entries of each rule that ask a cluster or a registry."""
+    what it says of the context entries of each rule that ask a cluster or a registry. ``config_maps``, by namespace
+    and name, are written into the policy where a rule reads one, which else is the policy's parameter."""
     name = str((policy.get("metadata") or {}).get("name") or "")
     out: list[Compiled] = []
     written_rules = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r, dict)]
@@ -1972,7 +1978,9 @@ def compile_policy(
                 _compile_pattern(c, policy, rule, plurals or {}, cli)
             elif how in {"pattern", "anyPattern", "deny", "foreach"}:
                 leads = source == first and (only_pods or c.rule == source)
-                _compile_conditional(c, policy, rule, plurals or {}, cli, leads, operation, (values or {}).get(c.rule))
+                _compile_conditional(
+                    c, policy, rule, plurals or {}, cli, leads, operation, (values or {}).get(c.rule), config_maps
+                )
             else:
                 reasons = {
                     "podSecurity": "a podSecurity rule: the Pod Security Standards are a namespace label in Kubernetes",
@@ -2118,9 +2126,44 @@ def skip_kinds(objects: Iterable[Obj], kinds: Iterable[tuple[str, tuple[str, ...
                 )
 
 
+def keepers(objects: Iterable[Obj]) -> list[Obj]:
+    """A policy that refuses nothing, for each kind of Kubernetes' own that another policy has its parameter of.
+
+    The API server watches the parameters of a kind for as long as some binding reads one. For a kind of its own, such
+    as ConfigMap, it cannot begin to watch again once it has stopped (kubernetes/kubernetes#130887): make the last such
+    policy again, and it is held for good to what the parameter was, or to there being none, until the API server
+    starts anew. This one is never made again, so that the watch goes on whatever becomes of the others."""
+    out: list[Obj] = []
+    kinds = {
+        (str(k.get("apiVersion")), str(k.get("kind"))) for o in objects
+        if isinstance(k := (o.get("spec") or {}).get("paramKind"), dict)
+    }  # fmt: skip
+    for version, kind in sorted(kinds):
+        if (version.rpartition("/")[0], kind) not in vap.BUILT_IN:
+            continue  # one of a CustomResourceDefinition is watched in another way, and that can begin again
+        name = f"kube-noob-keeps-{kind.lower()}-parameters"
+        about = {
+            "name": name, "labels": {"app.kubernetes.io/managed-by": "kube-noob"},
+            "annotations": {"kube-noob.com/why": "keeps the API server watching parameters of this kind; do not delete "
+                            "it while a policy has one (kubernetes/kubernetes#130887)"},
+        }  # fmt: skip
+        nothing = [{"apiGroups": ["kube-noob.com"], "apiVersions": ["v1"], "operations": ["CREATE"],
+                    "resources": ["nothing"]}]  # fmt: skip
+        ref = {"name": name, "namespace": "default", "parameterNotFoundAction": "Allow"}
+        out += [
+            {"apiVersion": ADMISSION, "kind": "ValidatingAdmissionPolicy", "metadata": about,
+             "spec": {"failurePolicy": "Ignore", "paramKind": {"apiVersion": version, "kind": kind},
+                      "matchConstraints": {"resourceRules": nothing}, "validations": [{"expression": "true"}]}},
+            {"apiVersion": ADMISSION, "kind": "ValidatingAdmissionPolicyBinding", "metadata": copy.deepcopy(about),
+             "spec": {"policyName": name, "validationActions": ["Audit"], "paramRef": ref}},
+        ]  # fmt: skip
+    return out
+
+
 def report(
     documents: Iterable[Any], plurals: Mapping[str, str] | None = None, action: str | None = None, cli: bool = False,
     exclude_namespaces: Iterable[str] = (), kyverno_kinds: bool = False,
+    config_maps: Mapping[tuple[str, str], Obj] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Every legacy policy among the documents, compiled: the rules with what became of each, and the objects."""
     rules: list[dict[str, Any]] = []
@@ -2131,7 +2174,7 @@ def report(
         if not is_legacy(d):
             other += 1
             continue
-        for c in compile_policy(with_action(d, action), plurals, cli):
+        for c in compile_policy(with_action(d, action), plurals, cli, config_maps=config_maps):
             row: dict[str, Any] = {"policy": c.policy, "rule": c.rule, "written": c.how, "action": c.action}
             if c.source != c.rule:
                 row["for"] = c.source
@@ -2154,6 +2197,7 @@ def report(
     skip_namespaces(objects, exclude_namespaces)
     if kyverno_kinds:
         skip_kinds(objects)
+    objects += keepers(objects)
     done = sum(1 for r in rules if "compiled" in r)
     why: dict[str, int] = {}
     for r in rules:

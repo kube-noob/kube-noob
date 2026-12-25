@@ -3590,6 +3590,15 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "API services and the access and token reviews, which no policy says: --exclude-namespace kyverno-defaults "
         "leaves out those namespaces and those kinds",
     )
+    pco.add_argument(
+        "--config-map",
+        dest="config_maps",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a file of ConfigMaps whose data is written into the policies that read them by a context; repeat. "
+        "Without it such a policy reads the ConfigMap in the cluster, as its parameter",
+    )
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
@@ -6827,10 +6836,21 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
         ]
         action = None if a.action == "as-written" else a.action
+        held = {
+            (
+                str((o.get("metadata") or {}).get("namespace") or "default"),
+                str((o.get("metadata") or {}).get("name")),
+            ): o
+            for o in (_objects_of(_yaml_files(a.config_maps)) if a.config_maps else [])
+            if isinstance(o, dict) and o.get("kind") == "ConfigMap"
+        }
+        if a.config_maps and not held:
+            raise ConfigError("no ConfigMap among the files of --config-map")
         defaults = "kyverno-defaults" in a.exclude_namespaces
         rep = kc.report(
-            _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults
-        )
+            _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults,
+            config_maps=held,
+        )  # fmt: skip
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]

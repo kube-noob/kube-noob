@@ -60,10 +60,11 @@ def patterns(loops: Any) -> list[Any]:
 
 def status(
     loops: Any, world: World, names: Any, delete: bool, cli: bool, quirks: list[str] | None = None, nesting: int = 0,
-    about: str = "",
+    about: str = "", asked: list[tuple[str, str]] | None = None,
 ) -> tuple[str, bool]:  # fmt: skip
     """How a rule of these ``foreach`` ends, by the numbers of `kyverno_compile`, and whether in an error at all.
-    ``about`` is CEL for the element a pattern is held to where one's own is no map, or for null."""
+    ``about`` is CEL for the element a pattern is held to where one's own is no map, or for null. With ``asked`` the
+    answers of each are a variable of the policy, since the API server limits the length of one expression."""
     if not isinstance(loops, list) or not loops or not all(isinstance(f, dict) for f in loops):
         raise Unwritten("a foreach that is no list of maps")
     parts: list[str] = []
@@ -83,7 +84,14 @@ def status(
         except kj.JmesSyntaxError as exc:
             raise Unwritten(f"a list that is no JMESPath Kyverno takes: {exc}") from exc
         ended = _Element(loop, world, names, delete, cli, quirks, nesting, about)
-        parts.append(_over(listed, names, ended.status))
+        answers = _over(listed, names, ended.status)
+        if asked is not None:
+            held = next((n for n, same in asked if same == answers), "")
+            if not held:
+                held = f"loop{len(asked) + 1}"
+                asked.append((held, answers))
+            answers = f"variables.{held}"
+        parts.append(answers)
         if listed.unordered and ended.can_error:
             raise Unwritten("the keys or values of a map, whose order Kyverno leaves to chance: which comes first")
         can_error = can_error or ended.can_error or listed.errs or listed.fails

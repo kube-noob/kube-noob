@@ -222,6 +222,8 @@ VALUES: list[Any] = [
     "1e4001", "1E-4001", "1e4000",
     # a list of texts written as JSON, as a ConfigMap holds one
     '["a","b"]', '["1"]', "[]", ' [ "abc" , "a" ] ', '["a*"]', '["a",1]',
+    # a text that is a variable itself: Kyverno looks into what it has just put in place of one
+    "{{ request.object.b }}", "{{ nope }}", "\\{{ a }}", "x{{ request.object.a }}",
 ]  # fmt: skip
 KEYS = ["a", "b", "c", "d"]
 

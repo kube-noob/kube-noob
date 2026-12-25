@@ -758,9 +758,37 @@ class _Conditions:
                 made = kj.write(kj.variable(held[-1]), self.world, self.names, held)
             else:
                 made = kj.write_text(text, self.world, self.names, held)
-            return made if made.lit is None else Operand(made.cel, lit=made.lit[0], texts=made.texts)
+            return self._unbraced(made) if made.lit is None else Operand(made.cel, lit=made.lit[0], texts=made.texts)
         except kj.JmesSyntaxError as exc:
             raise Unwritten(f"a variable that is no JMESPath Kyverno takes: {exc}") from exc
+
+    def _unbraced(self, made: Val) -> Val:
+        """Kyverno looks for variables in what it has just put in place of one, where that is a list or a map: an
+        object can hold ``{{ }}`` of its own, whose sender then has Kyverno look it up. That is not followed."""
+        if made.kind in {"string", "number", "bool"} or made.texts is not None:
+            return made
+        w = kj.Writer(self.world, self.names)
+
+        def checked(v: str) -> str:
+            held = f"(type({v}) == list || type({v}) == map)"
+            return f"({held} && !{self._no_braces(v, 4)} ? dyn({UNDECIDED}) : dyn({v}))"
+
+        if not made.miss:
+            return replace(made, cel=w.let(made.cel, checked, "u"))
+        o = self.names.new("o")
+        return replace(made, cel=f"[{made.cel}].map({o}, size({o}) != 1 ? {o} : [{checked(f'{o}[0]')}])[0]")
+
+    def _no_braces(self, v: str, depth: int) -> str:
+        plain = f'!(type({v}) == string && {v}.contains("{{{{"))'
+        if depth == 0:
+            return f"({plain} && type({v}) != list && type({v}) != map)"
+        e, k = self.names.new("e"), self.names.new("k")
+        inside = self._no_braces(e, depth - 1)
+        under = self._no_braces(f"{v}[{k}]", depth - 1)
+        return (
+            f"({plain} && (type({v}) != list || {v}.all({e}, {inside})) && "
+            f'(type({v}) != map || {v}.all({k}, !{k}.contains("{{{{") && {under})))'
+        )
 
     def _map(self, raw: dict[Any, Any]) -> Val:
         """A map of a policy with a variable among its values."""

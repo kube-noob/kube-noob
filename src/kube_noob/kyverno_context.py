@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -56,13 +56,15 @@ def load(
     namespace: str = "",
     asked: list[tuple[str, str]] | None = None,
     values: dict[str, Any] | None = None,
+    config_maps: Mapping[tuple[str, str], Any] | None = None,
     first: Loaded | None = None,
     sure: frozenset[str] = frozenset(),
     nested: bool = False,
 ) -> Loaded:
     """The names a ``context`` gives, in ``world.bound``, each able to use those before it. An entry that cannot be had
     is refused where something asks for it. With ``asked`` each is put there as a variable of the policy. ``namespace``
-    is that of a namespaced policy, and ``values`` what a values file of ``kyverno test`` says of the rule. ``nested``:
+    is that of a namespaced policy, and ``values`` what a values file of ``kyverno test`` says of the rule.
+    ``config_maps``, by namespace and name, are written into the policy where a rule reads them. ``nested``:
     in a foreach inside another.
 
     ``first`` is given where Kyverno reads a rule again for the object as it was before an update. It does not load
@@ -89,7 +91,9 @@ def load(
             out.world = replace(out.world, bound={**out.world.bound, name: kept}, entries=(*out.world.entries, name))
             continue
         try:
-            val = _entry(name, kinds[0], entry[kinds[0]], out, names, delete, namespace, values or {})
+            val = _entry(
+                name, kinds[0], entry[kinds[0]], out, names, delete, namespace, values or {}, config_maps or {}
+            )
         except NotTaken:
             raise
         except Unwritten as exc:
@@ -168,8 +172,9 @@ def _kept(val: Val, out: Loaded, names: Any, asked: list[tuple[str, str]] | None
 
 
 def _entry(
-    name: str, kind: str, entry: Any, out: Loaded, names: Any, delete: bool, namespace: str, values: dict[str, Any]
-) -> Val:
+    name: str, kind: str, entry: Any, out: Loaded, names: Any, delete: bool, namespace: str, values: dict[str, Any],
+    config_maps: Mapping[tuple[str, str], Any],
+) -> Val:  # fmt: skip
     if kind == "variable":
         return _variable(entry, out.world, names, delete)
     if kind in {"configMap", "apiCall", "imageRegistry", "globalReference"} and out.world.cli:
@@ -179,6 +184,14 @@ def _entry(
         return _known(values[name])
     if kind == "configMap":
         wanted = _config_map(entry, namespace)
+        given = config_maps.get((wanted[1], wanted[0]))
+        if given is not None:
+            about = {k: v for k, v in (given.get("metadata") or {}).items() if k in {"name", "labels", "annotations"}}
+            out.notes.append(
+                f"what the ConfigMap {wanted[1]}/{wanted[0]} holds is written into the policy: compile again when it "
+                "changes"
+            )
+            return _known({"data": dict(given.get("data") or {}), "metadata": about})
         if out.param is not None and out.param != wanted:
             raise Unwritten("a second ConfigMap, where an admission policy has one parameter")
         out.param = wanted

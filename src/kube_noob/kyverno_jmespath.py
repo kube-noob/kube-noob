@@ -658,7 +658,7 @@ class Writer:
                 name == "images"
             ):  # see `kyverno_image_parts`: made of the object that is sent, and none is for a deletion
                 self.read.add(name)
-                return Val("[]" if self.world.obj_null else "variables.images", miss=True)
+                return Val("dyn([])" if self.world.obj_null else "variables.images", miss=True)
             if name in {"serviceAccountName", "serviceAccountNamespace"} and not self.world.cli:
                 # Kyverno cuts off as many characters as the prefix has, whatever they are.
                 u, g = self.names.new("u"), self.names.new("g")
@@ -668,6 +668,8 @@ class Writer:
                     f'[""] : {u}.substring(22).split(":")].map({g}, size({g}) >= 2 ? {g}[{part}] : "")[0])[0]',
                     kind="string",
                 )
+            if not name:  # `""` is a field of no name, where whoever wrote it meant a text with nothing in it
+                return Val("dyn([])", miss=True)
             if name != "request":
                 raise Unwritten(f"{name}, which is not part of the request")
             return Val("", where="request")
@@ -684,7 +686,7 @@ class Writer:
             cel, null = (w.obj, w.obj_null) if name == "object" else (w.old, w.old_null)
             return Val(str(cel), objnum=True, shape="map?" if null else "map")
         if cur.where == "nothing":
-            return Val("[]", miss=True)
+            return Val("dyn([])", miss=True)
         if cur.where == "configMap":
             if name == "data":
                 # One without data is null to Kyverno, to which a condition then often does not hold and lets every
@@ -692,7 +694,7 @@ class Writer:
                 return Val("(has(params.data) ? dyn(params.data) : dyn({}))", shape="map")
             if name == "metadata":
                 return Val("params.metadata", where="metadata")
-            return Val("[]", miss=True)
+            return Val("dyn([])", miss=True)
         if cur.where == "namespace":
             if name != "metadata":
                 raise Unwritten(f"{name} of a namespace")
@@ -726,7 +728,7 @@ class Writer:
         if cur.where == "configMap" or (cur.where and cur.where not in {"nothing"}):
             raise Unwritten("a variable inside the name of a field of the request itself")
         if cur.where == "nothing":
-            return Val("[]", miss=True)
+            return Val("dyn([])", miss=True)
         key, k, c = self.spliced(name, quoted=True), self.names.new("k"), cur.cel
         text = f"string({key.cel}[0])" if key.miss else f"string({key.cel})"
         there = f"({k} in {c} ? [{c}[{k}]] : [])"
@@ -746,7 +748,7 @@ class Writer:
                 about = "(object != null ? object : oldObject).metadata"
                 return Val(f'dyn(has({about}.namespace) ? {about}.namespace : "")', kind="string")
             if name in {"name", "userInfo", "subResource", "roles", "clusterRoles", "uid"}:
-                return Val("[]", miss=True)
+                return Val("dyn([])", miss=True)
             raise Unwritten(f"request.{name}")
         if name in {"namespace", "name", "subResource"}:
             path = f"request.{name}"
@@ -757,6 +759,13 @@ class Writer:
 
     def _chain(self, left: Val, right: Node) -> Val:
         """The right of a path, read on what its left gave. A field that was not there on the left stays so."""
+        if left.lit is not None and right.kind == "field" and _MARK not in str(right.value[0]):
+            held = left.lit[0]  # a value the policy itself has, and so is what the path finds in it
+            if isinstance(held, dict) and str(right.value[0]) not in held:
+                return Val("dyn([])", miss=True)
+            found = held[str(right.value[0])] if isinstance(held, dict) else None
+            texts = (found,) if isinstance(found, str) else None
+            return Val(f"dyn({literal(found)})", texts=texts, lit=(found,))
         if left.where:
             return self.write(right, left)
         if not left.miss:
@@ -797,7 +806,16 @@ class Writer:
 
     def _index(self, node: Node, cur: Val) -> Val:
         if cur.unordered:
-            raise Unwritten("an element by its place among the keys or values of a map, whose order is left to chance")
+            # By its place among the keys or values of a map, whose order Kyverno leaves to chance: followed where all
+            # of them are the same.
+            i = self.names.new("i")
+            sure = Val(cur.cel, objnum=cur.objnum, kind=cur.kind)
+
+            def one(v: str) -> str:
+                found = self._index(node, replace(sure, cel=v)).cel
+                return f"(type({v}) == list && !{v}.all({i}, {i} == {v}[0]) ? dyn({UNDECIDED}) : {found})"
+
+            return Val(self.let(self._value(cur).cel, one), objnum=cur.objnum)
         c, n = self._value(cur).cel, int(node.value)
         found = (
             f"(size({c}) > {n} ? {c}[{n}] : dyn(null))"
