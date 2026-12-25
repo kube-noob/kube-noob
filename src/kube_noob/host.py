@@ -578,20 +578,17 @@ def _reserve(st: _Report, given: kubelet.Sources) -> None:
             )  # fmt: skip
 
     def eviction() -> None:
-        hard = get("evictionHard")
-        if hard is not None and not isinstance(hard, dict):
+        hard = get("evictionHard") or {}  # the default is filled in by then
+        if not isinstance(hard, dict):
             raise NotRead("evictionHard is no list of amounts")
-        if hard is None:
-            return
-        merged = get("mergeDefaultEvictionSettings") is True
-        off = [s for s in ("memory.available", "nodefs.available")
-               if not (merged and s not in hard) and _gone(hard.get(s), s)]  # fmt: skip
+        off = [x for x in ("memory.available", "nodefs.available") if _gone(hard.get(x), x)]
         if off:
             st.find(
                 f"node:evict:{'+'.join(off)}", "medium", f"the kubelet does not evict when {' or '.join(off)} is low",
                 f"evictionHard leaves it out or sets it to 0%{when}. A list that names some signals switches the "
-                "others off, unless mergeDefaultEvictionSettings is true.",
-                "Name memory.available and nodefs.available in evictionHard, or leave it out.", _EVICT,
+                "others off, unless mergeDefaultEvictionSettings is true, and a kubelet without --config has no "
+                "default for it.",
+                "Name memory.available and nodefs.available in evictionHard.", _EVICT,
             )  # fmt: skip
 
     def processes() -> None:

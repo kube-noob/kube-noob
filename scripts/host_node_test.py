@@ -188,7 +188,7 @@ def kernels(kernel: str, busybox: str) -> None:
 
 def kubelets() -> None:
     sys.path.insert(0, str(Path(__file__).parent))
-    from kubelet_kind_test import CONFIG, EXTRA, KUBECTL, on, run, start
+    from kubelet_kind_test import CONFIG, EXTRA, FOLDER, HEAD, KUBECTL, on, run, start
 
     node = run(KUBECTL, "get", "nodes", "-o", "jsonpath={.items[0].metadata.name}")
     original, extra = on(node, f"cat {CONFIG}"), on(node, f"cat {EXTRA}", check=False)
@@ -198,11 +198,18 @@ def kubelets() -> None:
         held = on(node, command).split()
         return float("inf") if held == ["max"] else float(held[0])
 
-    def ask(title: str, change: Obj, flags: str = "") -> Obj:
+    def ask(title: str, change: Obj, flags: str = "", dropin: Obj | None = None) -> Obj:
         on(node, f"cat > {CONFIG}", stdin=json.dumps({**base, **change}))
+        dropins = None
+        if dropin is not None:
+            on(node, f"mkdir -p {FOLDER} && cat > {FOLDER}/10-kn.conf", stdin=json.dumps({**HEAD, **dropin}))
+            flags += f" --config-dir={FOLDER}"
+            dropins = [("10-kn.conf", load_documents(json.dumps({**HEAD, **dropin})))]
         on(node, f"cat > {EXTRA}", stdin=f"{extra.strip()} {flags}\n")
         cmdline, running = start(node)
-        files = kubelet.Sources(cmdline=cmdline, config=(CONFIG, load_documents(on(node, f"cat {CONFIG}"))))
+        files = kubelet.Sources(
+            cmdline=cmdline, config=(CONFIG, load_documents(on(node, f"cat {CONFIG}"))), dropins=dropins
+        )
         live = kubelet.Sources(running=("configz", load_documents(running)))
         r, same = (host.report(host.Sources(kubelet=s)) for s in (files, live))
         expect(
@@ -237,9 +244,14 @@ def kubelets() -> None:
     expect("the default evicts", keys(r, "node:evict") == set(), sorted(keys(r)))
     r = ask("an empty list of thresholds", {"evictionHard": {}})
     expect("an empty list evicts nothing", keys(r, "node:evict") != set(), sorted(keys(r)))
+    r = ask("one threshold in a drop-in", {}, dropin={"evictionHard": {"memory.available": "200Mi"}})
+    expect("a drop-in is merged into the defaults", keys(r, "node:evict") == set(), sorted(keys(r)))
+    some = {"evictionHard": {"memory.available": "200Mi"}}
+    ask("filled up", {**some, "mergeDefaultEvictionSettings": True})
+    ask("filled up by a drop-in", some, dropin={"mergeDefaultEvictionSettings": True})
     r = ask("one threshold", {"evictionHard": {"memory.available": "200Mi"}})
     expect("one switches off the others", keys(r, "node:evict") == {"node:evict:nodefs.available"}, sorted(keys(r)))
-    on(node, f"cat > {CONFIG}", stdin=original)
+    on(node, f"rm -rf {FOLDER}; cat > {CONFIG}", stdin=original)
     on(node, f"cat > {EXTRA}", stdin=extra)
     start(node)
 

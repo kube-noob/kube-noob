@@ -35,6 +35,8 @@ def configz(**held: Any) -> Obj:
         "podPidsLimit": -1,
         **held,
     }
+    if held.get("mergeDefaultEvictionSettings"):
+        whole["evictionHard"] = {**hard, **held["evictionHard"]}
     return {"kubeletconfig": {k: v for k, v in whole.items() if v not in ([], {})}}
 
 
@@ -394,6 +396,19 @@ def test_flags_and_drop_ins_count() -> None:
     assert found(starve(files("kubelet --config=/c.yaml --pod-max-pids=-1", RESERVED))) == {"node:processes": "medium"}
     hard = files("kubelet --config=/c.yaml --eviction-hard=memory.available<1Gi", RESERVED)
     assert found(starve(hard)) == {"node:evict:nodefs.available": "medium"}
+
+
+def test_where_the_default_thresholds_come_from() -> None:
+    line = "kubelet --system-reserved=memory=1Gi,pid=100 --pod-max-pids=100"
+    dropin = [("a.conf", documents_from_objects([{**HEAD, "evictionHard": {"memory.available": "200Mi"}}]))]
+    merge = [("a.conf", documents_from_objects([{**HEAD, "mergeDefaultEvictionSettings": True}]))]
+    none, one = "node:evict:memory.available+nodefs.available", "node:evict:nodefs.available"
+    assert set(found(starve(files(line)))) == {none}, "they are filled into the file of --config, and there is none"
+    assert set(found(starve(files(f"{line} --config-dir=/d", dropins=dropin)))) == {one}
+    both = f"{line} --config=/c.yaml --config-dir=/d"
+    assert starve(files(both, {}, dropin))["verdict"] == "ok", "a drop-in is merged into the file, defaults and all"
+    named = {"evictionHard": {"memory.available": "1Gi"}}
+    assert set(found(starve(files(both, named, merge)))) == {one}, "only the file itself is filled up"
 
 
 @pytest.mark.parametrize("given", [
