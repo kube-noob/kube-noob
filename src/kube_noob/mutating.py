@@ -258,24 +258,100 @@ def mutate(policy: Obj, bindings: Sequence[Obj], req: vap.Request) -> Mutated:
     return Mutated(current, "mutated", by=[name], changed=changed)
 
 
+#: With more policies than this for one object, the orders between them are not all worked through.
+ORDERS = 10
+
+
+def _for_its_kind(policy: Obj, req: vap.Request) -> bool:
+    """Whether the policy's rules name the resource of the request at all. What a policy is shown by its selectors
+    and conditions can change with what another policy writes; the resource cannot."""
+    spec = policy.get("spec")
+    if not isinstance(spec, dict) or req.object is None:
+        return True
+    rules = (spec.get("matchConstraints") or {}).get("resourceRules") or []
+    return vap._constraints({"resourceRules": rules}, req, vap.resource_of(req.target), []) is not False
+
+
 def mutate_all(policies: Iterable[Obj], bindings: Sequence[Obj], req: vap.Request) -> Mutated:
-    """Every policy on one request, each given the object the one before it left. They are taken in the order of
-    their names; the API server promises no order, so policies that depend on one another are not sure here either."""
+    """Every policy on one request, each given the object the one before it left.
+
+    The API server promises no order between two policies, and neither does Kyverno between two of its own. So the
+    answer is given only where it is the same whichever comes first: every order of the policies that are for the
+    object's resource is worked through (each set of them once, up to ``ORDERS`` policies). Where two orders leave
+    two objects, or one refuses and another does not, the outcome is ``undetermined`` and names the policies."""
+    import itertools
+    import json
+
     start = req.object or {}
-    total = Mutated(start)
-    current = start
-    for policy in sorted(policies, key=lambda p: str(vap.meta(p).get("name") or "")):
-        one = mutate(policy, bindings, dataclasses.replace(req, object=current))
-        if one.outcome in {"refused", "undetermined"}:
-            return Mutated(start, one.outcome, one.why, total.by)
-        if one.outcome == "mutated":
-            current = one.object
-            total.by += one.by
-        if one.outcome != "not-matched" and total.outcome == "not-matched":
-            total.outcome = "unchanged"
-    if not _same(current, start):
-        total.outcome, total.object = "mutated", current
-    return total
+    ordered = sorted(policies, key=lambda p: str(vap.meta(p).get("name") or ""))
+    seen: dict[tuple[int, str], Mutated] = {}
+
+    def run(i: int, obj: Obj) -> Mutated:
+        key = (i, json.dumps(obj, sort_keys=True, default=str))
+        if key not in seen:
+            seen[key] = mutate(ordered[i], bindings, dataclasses.replace(req, object=obj))
+        return seen[key]
+
+    def in_turn(order: Sequence[int]) -> Mutated:
+        total = Mutated(start)
+        current = start
+        for i in order:
+            one = run(i, current)
+            if one.outcome in {"refused", "undetermined"}:
+                return Mutated(start, one.outcome, one.why, total.by)
+            if one.outcome == "mutated":
+                current = one.object
+                total.by += one.by
+            if one.outcome != "not-matched" and total.outcome == "not-matched":
+                total.outcome = "unchanged"
+        if not _same(current, start):
+            total.outcome, total.object = "mutated", current
+        return total
+
+    by_name = in_turn(range(len(ordered)))
+    if by_name.outcome == "undetermined":
+        return by_name
+    live = [i for i in range(len(ordered)) if _for_its_kind(ordered[i], req)]
+    if len(live) < 2:
+        return by_name
+
+    def named(some: Iterable[int]) -> str:
+        return ", ".join(str(vap.meta(ordered[i]).get("name") or "") for i in sorted(some))
+
+    if len(live) > ORDERS:
+        back = in_turn(list(reversed(range(len(ordered)))))
+        if back.outcome != by_name.outcome or not _same(back.object, by_name.object):
+            return Mutated(start, "undetermined", [
+                f"the order of the policies decides what is left, and nothing promises one: {named(live)}"
+            ])  # fmt: skip
+        if len(by_name.by) > 1:
+            return Mutated(start, "undetermined", [
+                f"{len(live)} policies are for this object and {len(by_name.by)} of them change it "
+                f"({', '.join(by_name.by)}): the orders between more than {ORDERS} policies are not worked through, "
+                "and nothing promises one"])  # fmt: skip
+        return by_name
+    # What a set of policies leaves, whichever order they came in: ("refused", None) or ("left", the object).
+    after: dict[frozenset[int], tuple[str, Obj | None]] = {frozenset(): ("left", start)}
+    for size in range(1, len(live) + 1):
+        for chosen in itertools.combinations(live, size):
+            group = frozenset(chosen)
+            found: tuple[str, Obj | None] | None = None
+            for last in chosen:
+                word, obj = after[group - {last}]
+                if word == "left" and obj is not None:
+                    one = run(last, obj)
+                    if one.outcome == "undetermined":
+                        return Mutated(start, "undetermined", one.why)
+                    word, obj = ("refused", None) if one.outcome == "refused" else ("left", one.object)
+                if found is None:
+                    found = (word, obj)
+                elif found[0] != word or (word == "left" and not _same(found[1], obj)):
+                    return Mutated(start, "undetermined", [
+                        f"what {named(group)} leave depends on which of them comes first, and neither Kyverno nor "
+                        "the API server promises an order between two policies"])  # fmt: skip
+            if found is not None:
+                after[group] = found
+    return by_name
 
 
 __all__ = ["KINDS", "Mutated", "PatchError", "apply_patch", "mutate", "mutate_all"]

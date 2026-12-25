@@ -56,11 +56,12 @@ def _refused(mutate: Obj, **more: Any) -> str:
     return made.rules[0].refused
 
 
-def test_the_compiled_policy_leaves_the_object_kyverno_left() -> None:
+@pytest.mark.parametrize("cli", [True, False])  # as held to `kyverno apply`, and as `policy compile` ships it
+def test_the_compiled_policy_leaves_the_object_kyverno_left(cli: bool) -> None:
     assert RECORD["kyverno"] == "1.19.2"
     compared = decided = changed = errors = 0
     for case in RECORD["cases"]:
-        made = km.compile_policy(case["policy"], cli=True)
+        made = km.compile_policy(case["policy"], cli=cli)
         assert made.objects and not [c.refused for c in made.rules if c.refused], case["policy"]["metadata"]["name"]
         for o, theirs in case["answers"]:
             space = {"apiVersion": "v1", "kind": "Namespace",
@@ -741,3 +742,190 @@ def test_a_kyverno_test_of_a_mutate_rule_is_held_to_its_patched_object(
     (here / "patched.yaml").write_text(yaml.safe_dump(_pod(labels={"team": "other"})), encoding="utf-8")
     assert main(["policy", "test", "-f", str(here), "--root", str(here)]) == 1
     assert "not the one the test expects" in capsys.readouterr().out
+
+
+# -- what a review found (RTM-01 to RTM-10) ----------------------------------------------------------------------------
+
+
+def test_a_value_that_holds_braces_is_not_put_into_a_text() -> None:
+    inside = "pre-{{ request.object.spec.v }}"
+    # Kyverno looks a value up again where it is itself one {{ }}, and takes the backslash off \\{{: whoever sends
+    # the object would decide what the patch says. The request is refused, in a text of an overlay and of a patch.
+    for sent in ("{{ request.object.metadata.name }}", "{{ request.object.nothing }}", "\\{{ a }}", "a{{b"):
+        outcome, why = _out(inside, {"v": sent})
+        assert outcome == "refused" and "cannot tell" in why, sent
+        quoted = '- op: add\n  path: /spec/out\n  value: "{{ request.object.spec.v }}"\n'
+        outcome, why = _left(_policy({"patchesJson6902": quoted}, kinds=("Thing",)), _thing({"v": sent}))
+        assert outcome == "refused" and "cannot tell" in why, sent
+    # Braces that come together across the end of a value are a variable to Kyverno as well.
+    assert _out("{{ request.object.spec.v }}{ request.object.metadata.name }}", {"v": "{"})[0] == "refused"
+    assert _out(inside, {"v": "a{b}"}) == ("mutated", "pre-a{b}")
+    # A leaf that is one variable and nothing else keeps its value as it is, braces and all: Kyverno does too.
+    assert _out("{{ request.object.spec.v }}", {"v": "{{ request.object.metadata.name }}"}) == (
+        "mutated", "{{ request.object.metadata.name }}")  # fmt: skip
+
+
+def test_a_whole_number_too_long_for_a_float_is_not_written_into_a_text() -> None:
+    inside = "n{{ request.object.spec.v }}"
+    assert _left(_policy({"patchStrategicMerge": {"spec": {"out": inside}}}, kinds=("Thing",)),
+                 _thing({"v": 9007199254740991}), cli=False)[1]["spec"]["out"] == "n9007199254740991"  # fmt: skip
+    for cli in (True, False):
+        outcome, why = _left(_policy({"patchStrategicMerge": {"spec": {"out": inside}}}, kinds=("Thing",)),
+                             _thing({"v": 9007199254740993}), cli=cli)  # fmt: skip
+        assert outcome == "refused" and "cannot tell" in why
+    # A float is written in digits up to 1e15; past that Go writes an exponent, and that is not followed.
+    assert _out(inside, {"v": 1e14}) == ("mutated", "n100000000000000")
+    assert _out(inside, {"v": 1e16})[0] == "refused"
+
+
+def test_an_add_if_absent_under_one_in_an_element_of_a_list_is_not_compiled() -> None:
+    element = {"(image)": "*:latest", "+(securityContext)": {"+(runAsNonRoot)": True}}
+    assert "a +() under a +()" in _refused({"patchStrategicMerge": {"spec": {"containers": [element]}}})
+    # Outside a list there is one object to decide on, and the two are followed.
+    overlay = {"metadata": {"+(labels)": {"+(a)": "x"}}}
+    assert _psm(overlay, _pod())[1]["metadata"]["labels"] == {"a": "x"}
+    assert _psm(overlay, _pod(labels={"b": "y"}))[0] == "unchanged"
+
+
+def test_a_variable_in_a_comment_of_a_json_patch_is_refused() -> None:
+    for text in ("# uses {{ request.object.metadata.labels.none }}\n- op: add\n  path: /spec/q\n  value: v\n",
+                 "- op: add  # {{ request.object.metadata.labels.none }}\n  path: /spec/q\n  value: v\n"):  # fmt: skip
+        assert "in a comment" in _refused({"patchesJson6902": text})
+
+
+def test_both_kinds_of_patch_in_one_rule_are_refused() -> None:
+    both = {"patchStrategicMerge": {"metadata": {"labels": {"l": "x"}}},
+            "patchesJson6902": '- {op: add, path: /metadata/labels/j, value: "1"}'}  # fmt: skip
+    assert "more than one of" in _refused(both)
+
+
+def test_operations_without_variables_are_made_one_after_another() -> None:
+    # Two fields of one element, two elements, and two keys of a map that is not there: each operation reads what
+    # the one before it left, as Kyverno's does, and no request is refused for it.
+    ops = [{"op": "add", "path": "/spec/containers/0/args/-", "value": "last"},
+           {"op": "replace", "path": "/spec/containers/0/image", "value": "new"},
+           {"op": "add", "path": "/metadata/labels/q", "value": "x"},
+           {"op": "add", "path": "/metadata/labels/r", "value": "z"}]  # fmt: skip
+    policy = _policy({"patchesJson6902": yaml.safe_dump(ops)})
+    made = km.compile_policy(policy)
+    assert len(made.objects[0]["spec"]["mutations"]) == 4 and not made.rules[0].notes, made.rules[0].notes
+    outcome, left = _left(policy, _pod({"containers": [{"name": "a", "image": "nginx", "args": ["x"]}]}))
+    assert outcome == "mutated" and left["metadata"]["labels"] == {"q": "x", "r": "z"}
+    assert left["spec"]["containers"] == [{"name": "a", "image": "new", "args": ["x", "last"]}]
+
+
+def test_operations_that_have_to_be_one_patch_reach_into_two_elements_and_compile_says_what_is_refused() -> None:
+    ops = [{"op": "add", "path": "/spec/containers/0/tag", "value": "{{ request.object.metadata.name }}"},
+           {"op": "add", "path": "/spec/containers/1/tag", "value": "t"}]  # fmt: skip
+    policy = _policy({"patchesJson6902": json.dumps(ops)}, kinds=("Thing",))
+    made = km.compile_policy(policy)
+    assert len(made.objects[0]["spec"]["mutations"]) == 1
+    said = " ".join(made.rules[0].notes)
+    assert "made as one patch" in said and "is refused, not let through" in said
+    outcome, left = _left(policy, _thing({"containers": [{"name": "a"}, {"name": "b"}]}))
+    assert outcome == "mutated" and [c["tag"] for c in left["spec"]["containers"]] == ["o", "t"]
+    # With one element the second operation would make the list longer, and the first would read that: refused.
+    assert _left(policy, _thing({"containers": [{"name": "a"}]}))[0] == "refused"
+    # An operation on an element's own place moves the others: not one patch, and with a variable not compiled.
+    ops[1] = {"op": "remove", "path": "/spec/containers/1"}
+    assert "several operations on one path" in _refused({"patchesJson6902": json.dumps(ops[:1] * 2)})
+    assert _left(_policy({"patchesJson6902": json.dumps(ops)}, kinds=("Thing",)),
+                 _thing({"containers": [{"name": "a"}, {"name": "b"}]}))[0] == "refused"  # fmt: skip
+
+
+def test_a_json_pointer_has_its_tilde_and_slash_escaped() -> None:
+    overlay = {"metadata": {"annotations": {"a~1b/c": "x"}}}
+    outcome, left = _psm(overlay, _pod(annotations={"a~1b/c": "old", "a/b/c": "other"}))
+    assert outcome == "mutated" and left["metadata"]["annotations"] == {"a~1b/c": "x", "a/b/c": "other"}
+
+
+def test_an_add_at_the_end_of_a_list_by_its_index_appends() -> None:
+    assert _json([{"op": "add", "path": "/spec/l/2", "value": "c"}], {"l": ["a", "b"]}) == (
+        "mutated", {"l": ["a", "b", "c"]})  # fmt: skip
+
+
+def test_the_policy_is_asked_on_create_and_update_and_never_twice_in_one_request() -> None:
+    made = km.compile_policy(_policy({"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}))
+    spec = made.objects[0]["spec"]
+    assert [r["operations"] for r in spec["matchConstraints"]["resourceRules"]] == [["CREATE", "UPDATE"]]
+    assert spec["reinvocationPolicy"] == "Never" and spec["failurePolicy"] == "Fail"
+    assert "paramKind" not in spec and "paramRef" not in made.objects[1]["spec"]
+    old = _pod()
+    req = vap.Request(_pod(labels={"x": "y"}), old=old, operation="UPDATE", user={"username": "", "groups": []})
+    got = mutating.mutate(made.objects[0], made.objects[1:], req)
+    assert got.outcome == "mutated" and got.object["metadata"]["labels"] == {"x": "y", "a": "b"}
+
+
+def test_a_rule_after_a_rule_that_was_left_out_for_coming_after_one_is_left_out_too() -> None:
+    plain = {"patchStrategicMerge": {"metadata": {"labels": {"b": "c"}}}}
+    policy = _policy({"patchStrategicMerge": {"a": "$(b)"}}, plain, plain)
+    for rule, kinds in zip(policy["spec"]["rules"], (["Pod"], ["Pod", "Service"], ["Service"]), strict=True):
+        rule["match"] = {"any": [{"resources": {"kinds": kinds}}]}
+    made = km.compile_policy(policy)
+    # The second is left out for the first; a Service would have come to the third changed by the second.
+    assert [bool(c.expressions) for c in made.rules] == [False, False, False]
+    assert "it comes after the rule r1" in made.rules[2].refused
+
+
+def _two_policies(tmp_path: Path, second: Obj) -> Path:
+    first = _policy({"patchStrategicMerge": {"metadata": {"labels": {"+(owner)": "from-aa"}}}})
+    first["metadata"]["name"] = "aa"
+    other = _policy(second)
+    other["metadata"]["name"] = "zz"
+    (tmp_path / "two.yaml").write_text(yaml.safe_dump_all([other, first]), encoding="utf-8")
+    (tmp_path / "pod.yaml").write_text(yaml.safe_dump(_pod()), encoding="utf-8")
+    return tmp_path / "two.yaml"
+
+
+def test_two_policies_that_write_one_place_are_named_and_the_object_is_not_determined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    two = _two_policies(tmp_path, {"patchStrategicMerge": {"metadata": {"labels": {"+(owner)": "from-zz"}}}})
+    assert main(["policy", "compile", "-f", str(two), "-o", str(tmp_path / "out.yaml")]) == 0
+    said = capsys.readouterr().out
+    assert "aa / r0: zz / r0 writes metadata.labels.owner too" in said and "zz / r0: aa / r0 writes" in said
+    assert main(["policy", "mutate", "-p", str(two), "-f", str(tmp_path / "pod.yaml"), "--diff"]) == 5
+    said = capsys.readouterr().out
+    assert "undetermined: Pod/o: what aa.mutate, zz.mutate leave depends on which of them comes first" in said
+    # Two policies that write two places leave one object whichever comes first: determined, and no note.
+    two = _two_policies(tmp_path, {"patchStrategicMerge": {"metadata": {"labels": {"team": "x"}}}})
+    assert main(["policy", "compile", "-f", str(two), "-o", str(tmp_path / "out.yaml")]) == 0
+    assert "writes" not in capsys.readouterr().out
+    assert main(["--format", "json", "policy", "mutate", "-p", str(two), "-f", str(tmp_path / "pod.yaml")]) == 0
+    assert json.loads(capsys.readouterr().out)["left"][0]["metadata"]["labels"] == {"owner": "from-aa", "team": "x"}
+    # One that reads what the other writes is found too, though they write two places.
+    two = _two_policies(tmp_path, {"patchStrategicMerge": {"metadata": {"labels": {"(owner)": "from-aa", "t": "x"}}}})
+    assert main(["policy", "mutate", "-p", str(two), "-f", str(tmp_path / "pod.yaml"), "--diff"]) == 5
+    assert "depends on which of them comes first" in capsys.readouterr().out
+
+
+def test_past_ten_policies_two_that_change_one_object_are_not_put_in_an_order() -> None:
+    def made(n: int, label: str) -> list[Obj]:
+        policy = _policy({"patchStrategicMerge": {"metadata": {"labels": {label: "x"}}}})
+        policy["metadata"]["name"] = f"p{n:02d}"
+        return km.compile_policy(policy).objects
+
+    idle = [o for n in range(11) for o in made(n, "a")]
+    policies = [o for o in idle if o["kind"] == "MutatingAdmissionPolicy"]
+    bindings = [o for o in idle if o["kind"] != "MutatingAdmissionPolicy"]
+    got = mutating.mutate_all(policies, bindings, vap.Request(_pod(), user={"username": "", "groups": []}))
+    assert got.outcome == "mutated" and got.by == ["p00.mutate"]  # the others find the label written
+    more = made(11, "b")
+    got = mutating.mutate_all([*policies, more[0]], [*bindings, more[1]],
+                              vap.Request(_pod(), user={"username": "", "groups": []}))  # fmt: skip
+    assert got.outcome == "undetermined" and "not worked through" in got.why[0]
+
+
+def test_an_object_a_rule_that_is_not_compiled_is_for_is_not_determined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for_pods = {"patchStrategicMerge": {"metadata": {"labels": {"u": "{{ request.userInfo.username }}"}}}}
+    policy = _policy({"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}, for_pods)
+    policy["spec"]["rules"][0]["match"] = {"any": [{"resources": {"kinds": ["ConfigMap"]}}]}
+    (tmp_path / "p.yaml").write_text(yaml.safe_dump(policy), encoding="utf-8")
+    config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "default"}}
+    (tmp_path / "o.yaml").write_text(yaml.safe_dump_all([_pod(), config]), encoding="utf-8")
+    assert main(["policy", "mutate", "-p", str(tmp_path / "p.yaml"), "-f", str(tmp_path / "o.yaml"), "--diff"]) == 5
+    said = capsys.readouterr().out
+    assert "undetermined: Pod/o: p / r1 is for this kind and is not compiled: a variable with request.userInfo" in said
+    assert "2 objects: 1 mutated, 1 undetermined" in said  # the ConfigMap is not what the missing rule is for

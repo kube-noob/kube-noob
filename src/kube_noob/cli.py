@@ -3604,8 +3604,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="What would the mutating admission policies make of these manifests? The changed manifests, from files",
         description="Applies, without a cluster, MutatingAdmissionPolicies and their bindings to each object as a "
         "request to create it, and prints the objects as they leave. Legacy Kyverno policies among the policy files "
-        "are compiled first, so this shows what their mutate rules would change (a rule that is not compiled changes "
-        "nothing here, and is named). With --diff only what changed is printed. A Kyverno rule with targets, which "
+        "are compiled first, so this shows what their mutate rules would change. An object that a rule which is not "
+        "compiled is for is not determined, and the rule is named: Kyverno might have changed it. Neither is an "
+        "object that two policies leave differently depending on which comes first, since nothing promises an order "
+        "between policies. With --diff only what changed is printed. A Kyverno rule with targets, which "
         "changes objects that are already there, is read for each object given against the others: the objects it "
         "would change are printed after the rest, each with the rule and the object that sets it off. The object is "
         "taken as written: the API server fills in defaults before it asks a policy. Exit codes: 0 every object is "
@@ -6996,10 +6998,12 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
     native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(km.GROUP + "/")]
     notes = []
     afterwards: list[Any] = []
+    left_out: list[Any] = []
     for d in given:
         if kc.is_legacy(d):
             made = km.compile_policy(d)
             native += made.objects
+            left_out += [c for c in made.rules if c.refused and c.how != "targets"]
             notes += [f"{c.policy} / {c.rule} is not compiled, so it changes nothing here: {c.refused}"
                       for c in made.rules if c.refused and c.how != "targets"]  # fmt: skip
             # A rule with targets changes objects that are already there. No admission policy does that, and from
@@ -7032,6 +7036,14 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
             row["by"] = list(got.by)
         if got.why:
             row["why"] = list(got.why)
+        # A rule that is not compiled changes nothing here, and Kyverno might have changed this very object with
+        # it: what the object leaves as is then not known, and saying "as it was" would be a guess.
+        missing = [c for c in left_out if km._may_share(c.kinds, [str(o.get("kind"))])]
+        if missing and got.outcome != "refused":
+            row["outcome"] = "undetermined"
+            row["why"] = [*row.get("why", []),
+                          *(f"{c.policy} / {c.rule} is for this kind and is not compiled: {c.refused}"
+                            for c in missing)]  # fmt: skip
         left.append(got.object)
         if got.outcome == "mutated":
             before, after = dump_yaml(o).splitlines(), dump_yaml(got.object).splitlines()
@@ -7043,6 +7055,11 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
         rows.append(row)
         if got.outcome in {"refused", "undetermined"}:
             continue  # an object that is not admitted sets nothing off
+        for e in afterwards:
+            if e.refused and km._may_share(e.kinds, [str(o.get("kind"))]):
+                existing_rows.append({"policy": e.policy, "rule": e.rule, "outcome": "undetermined",
+                                      "when": f"{row['kind']}/{name}",
+                                      "why": f"the rule is not followed: {e.refused}"})  # fmt: skip
         for hit in km.existing(afterwards, got.object, manifests, space):
             hit["when"] = f"{row['kind']}/{name}"
             if hit["outcome"] == "mutated":

@@ -89,6 +89,9 @@ class Compiled:
     notes: list[str] = field(default_factory=list)
     #: The requests the API server has to show the policy for this rule.
     resource_rules: list[Obj] = field(default_factory=list)
+    #: The kinds the rule is for, as it names them, and the places of an object its patch writes (`_writes`).
+    kinds: list[str] = field(default_factory=list)
+    writes: list[tuple[str, ...]] = field(default_factory=list)
 
 
 @dataclass
@@ -312,7 +315,9 @@ class _Vars:
         # writes it the same, without an exponent.
         whole = f"{v} == double(int({v})) && {v} < 1e15 && {v} > -1e15"
         other = f'(string({v}).contains("e") ? {UNDECIDED} : string({v}))'
-        number = f"(type({v}) == int ? string({v}) : ({whole} ? string(int({v})) : {other}))"
+        # Kyverno holds every number as a float: a whole number past 2^53 is not the one that was sent.
+        exact = f"{v} < 9007199254740992 && {v} > -9007199254740992"
+        number = f"(type({v}) == int ? ({exact} ? string({v}) : {UNDECIDED}) : ({whole} ? string(int({v})) : {other}))"
         return (
             f'(type({v}) == string ? {v} : type({v}) == bool ? string({v}) : {v} == null ? "null" : '
             f"type({v}) == int || type({v}) == double ? {number} : {UNDECIDED})"
@@ -336,7 +341,14 @@ class _Vars:
             if fits:
                 written = kc.let(t, written, f"({t}.matches({kc.q(fits)}) ? {t} : {UNDECIDED})")
             out.append(kc.let(x, f"dyn({self.value(part)})", written))
-        return "(" + " + ".join(out) + ")" if len(out) > 1 else out[0]
+        if len(out) == 1 and not kcond.has_variables(raw):
+            return out[0]
+        # Kyverno reads the text again once the values are in: a value that is itself one {{ }} is looked up in its
+        # turn, braces that come together across the end of a value are a variable, and \{{ loses its backslash. So
+        # where the text as it is put together holds {{ at all, what Kyverno makes of it is not what stands here.
+        r = self.names.new("r")
+        joined = "(" + " + ".join(out) + ")" if len(out) > 1 else out[0]
+        return kc.let(r, joined, f'({r}.contains("{{{{") ? {UNDECIDED} : {r})')
 
     def leaf(self, raw: str) -> str:
         """A plain value of an overlay: of one variable its value where that is a text, a number or a truth value
@@ -367,6 +379,16 @@ def _uses(node: Any, tag: str) -> bool:
     if isinstance(node, dict):
         return any(_tag(k)[0] == tag or _uses(v, tag) for k, v in node.items())
     return isinstance(node, list) and any(_uses(v, tag) for v in node)
+
+
+def _no_plus_below(node: Any) -> None:
+    """Below a ``+()`` of a list's element Kyverno has already decided, on the first element, what every ``+()``
+    under it comes to for all the others: which element decides it there was not measured, so it is not followed."""
+    if _uses(node, "+"):
+        raise Refused(
+            "a +() under a +() in an element of a list: Kyverno decides both on the first element it reads and "
+            "keeps that for the others, whatever they hold"
+        )
 
 
 def _has_lists(node: Any) -> bool:
@@ -611,6 +633,7 @@ class _Overlay:
                 inner_state = state
                 added = "true"
                 if tag == "+" and state is not None:
+                    _no_plus_below(node[key])
                     added, inner_state = state((*at, key)), None
                 found = _field(ctx, name) if walk else None
                 if isinstance(node[key], list):
@@ -714,6 +737,7 @@ class _Overlay:
                     continue
                 # In a list's element the first element Kyverno reads decides for all: the key is added to each, over
                 # what is there, or to none.
+                _no_plus_below(value)
                 added, inner_state = state((*at, key)), None
             one = self._key(value, d, name, here, found, inner_state, (*at, key))
             parts.append(one if added == "true" or one == "[]" else f"({added} ? {one} : [])")
@@ -1218,6 +1242,7 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
     if mark.search(text):
         raise Refused("a patchesJson6902 with the letters this reader marks a variable by")
     loader = GoLoader(plain)
+    read: list[str] = []
     try:
         top = loader.get_single_node()
 
@@ -1233,6 +1258,7 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
             if isinstance(node, yaml.SequenceNode):
                 return [build(v) for v in node.value]
             if isinstance(node, yaml.ScalarNode) and mark.search(node.value):
+                read.extend(mark.findall(node.value))
                 return _Tpl(node.value, node.style or "")
             return loader.construct_object(node, deep=True)
 
@@ -1243,6 +1269,10 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
         loader.dispose()
     if not isinstance(operations, list) or not operations or any(not isinstance(op, dict) for op in operations):
         raise Refused("a patchesJson6902 that is no list of operations")
+    if len(read) != len(held):
+        # Kyverno puts the value in before it reads the YAML: a field that is missing is the rule's error there
+        # too, and a value with a line break in it would end the comment.
+        raise Refused("a variable in a comment of a patchesJson6902, which Kyverno looks up all the same")
 
     def index_of(text: str) -> str:
         m = mark.fullmatch(text)
@@ -1303,46 +1333,70 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
 
 
 def _apart(operations: list[tuple[str, list[_Token], str]], root: str) -> str | None:
-    """CEL for whether these operations cannot meet: each pair parts ways at a key of a map that is there, so that
-    what one changes is not what another reads. None where two of them are on one path, which only the order settles.
-    """
-    forks: set[tuple[str, ...]] = set()
+    """CEL for whether these operations cannot meet: each pair parts ways at a key of a map that is there, or at two
+    elements of a list that are both there and that each of the two only reaches into, so that what one changes is
+    not what another reads. None where two of them are on one path, which only the order settles."""
+    forks: dict[tuple[str, ...], int] = {}
     for n, (_, a, _) in enumerate(operations):
         for _, b, _ in operations[:n]:
             at = next((k for k, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), None)
-            if at is None:
+            if at is None or any(t.index for t in (*a, *b)):
                 return None
-            forks.add(tuple(t.key for t in a[:at]))
+            fork = tuple(t.key for t in a[:at])
+            # An operation on an element's own place (an add before it, a remove of it) moves the ones after it.
+            inside = len(a) > at + 1 and len(b) > at + 1 and _INDEX.match(a[at].raw) and _INDEX.match(b[at].raw)
+            top = max(int(a[at].raw), int(b[at].raw)) if inside else -1
+            forks[fork] = top if forks.get(fork, top) >= 0 and top >= 0 else -1
     terms: list[str] = []
     for fork in sorted(forks):
         cur = root
         for key in fork:
-            terms.append(f"type({cur}) == map && {kc.q(key)} in {cur} && {cur}[{kc.q(key)}] != null")
-            cur = f"{cur}[{kc.q(key)}]"
-        terms.append(f"type({cur}) == map")
+            there = f"type({cur}) == map && {kc.q(key)} in {cur} && {cur}[{kc.q(key)}] != null"
+            below = f"{cur}[{kc.q(key)}]"
+            if _INDEX.match(key):
+                listed = f"type({cur}) == list && size({cur}) > {key} && {cur}[{key}] != null"
+                there, below = f"(({there}) || ({listed}))", f"(type({cur}) == map ? {below} : {cur}[{key}])"
+            terms.append(there)
+            cur = below
+        if forks[fork] >= 0:
+            terms.append(f"(type({cur}) == map || (type({cur}) == list && size({cur}) > {forks[fork]}))")
+        else:
+            terms.append(f"type({cur}) == map")
     return " && ".join(dict.fromkeys(terms))
 
 
-def json6902(text: Any, names: kc._Names | None = None, world: kj.World | None = None, root: str = "object"
-             ) -> list[str]:  # fmt: skip
+def json6902(text: Any, names: kc._Names | None = None, world: kj.World | None = None, root: str = "object",
+             once: bool = False, notes: list[str] | None = None) -> list[str]:  # fmt: skip
     """CEL for the operations of a ``patchesJson6902``. Kyverno makes them one after another, each on what the one
-    before it left. Where no two of them can meet they are one JSON patch, written from the object as it is. Else
-    each is a mutation of its own, which reads the object the one before it left."""
+    before it left, and so does a policy with a mutation for each: that is what is written where nothing stands in
+    the way. Two things do. Kyverno works the variables out once, before the first operation; and a mutation asks
+    again whether the rule is for the object (``once``: the rule has preconditions or a match on what the object
+    holds). There the operations are one JSON patch, written from the object as it came, which is the same only
+    where no two of them can meet; on an object where they can the expression fails on purpose, and ``notes`` says
+    so when the policy is compiled."""
     names = names or kc._Names()
     variables = _Vars(world or kj.World(), names)
     operations = _operations(text, variables, {})
     if len(operations) == 1:
         return [variables.first(_operation(*operations[0], names, root=root))]
+    dynamic = kcond.has_variables(text)
     apart = _apart(operations, root)
-    if apart is not None:
-        whole = " + ".join(_operation(k, t, v, names, root=root) for k, t, v in operations)
-        return [variables.first(f"({apart} ? ({whole}) : {UNDECIDED})")]
-    if kcond.has_variables(text):
+    if apart is None and dynamic:
         raise Refused(
             "several operations on one path with variables in one patchesJson6902: Kyverno works every value out "
             "before the first operation, and the second operation here would read the object the first one left"
         )
-    return [_operation(k, t, v, names, root=root) for k, t, v in operations]
+    if apart is None or not (dynamic or once):
+        return [_operation(k, t, v, names, root=root) for k, t, v in operations]
+    if notes is not None:
+        notes.append(
+            f"the {len(operations)} operations of its patchesJson6902 are made as one patch, because the rule has "
+            + ("variables" if dynamic else "preconditions or a match on what the object holds")
+            + ". That is what Kyverno does only where every part of the object that two of them go through is there; "
+            "a request for an object where one is missing is refused, not let through"
+        )
+    whole = " + ".join(_operation(k, t, v, names, root=root) for k, t, v in operations)
+    return [variables.first(f"({apart} ? ({whole}) : {UNDECIDED})")]
 
 
 # -- foreach (pkg/engine/handlers/mutation/common.go) ------------------------------------------------------------------
@@ -1673,6 +1727,64 @@ def _may_share(some: list[str], others: list[str]) -> bool:
     return any(kc._wildcard_matches(a, b) or kc._wildcard_matches(b, a) for a in some for b in others)
 
 
+_PATH_IN_TEXT = re.compile(r"""path["']?\s*:\s*["']?(/[^\s'",}]*)""")
+
+
+def _writes(mutate: Any) -> list[tuple[str, ...]]:
+    """The places of an object a rule's patch writes, each as the keys down to it, with ``*`` for an element of a
+    list. It is read off the patch as written and is a guide for a note, not a proof: a place is rather named once
+    too often than missed."""
+    out: list[tuple[str, ...]] = []
+
+    def overlay(node: Any, at: tuple[str, ...]) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                tag, name = _tag(key)
+                if tag not in {"()", "<"}:
+                    overlay(value, (*at, name))
+        elif isinstance(node, list):
+            for value in node:
+                overlay(value, (*at, "*"))
+        else:
+            out.append(at)
+
+    def body(part: Any) -> None:
+        if not isinstance(part, dict):
+            return
+        if part.get("patchStrategicMerge") is not None:
+            overlay(part["patchStrategicMerge"], ())
+        text = part.get("patchesJson6902")
+        if isinstance(text, str) and text.strip():
+            found = _PATH_IN_TEXT.findall(text)
+            for path in found or ["/"]:
+                keys = [k.replace("~1", "/").replace("~0", "~") for k in path[1:].split("/") if k]
+                out.append(tuple("*" if _INDEX.match(k) or k == "-" or "{{" in k else k for k in keys))
+        for loop in part.get("foreach") or [] if isinstance(part.get("foreach"), list) else []:
+            body(loop)
+
+    body(mutate)
+    return list(dict.fromkeys(out))
+
+
+def _same_place(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    return all(x == y or "*" in (x, y) for x, y in zip(a, b, strict=False))
+
+
+def both_write(rules: list[Compiled]) -> list[tuple[Compiled, Compiled, str]]:
+    """Pairs of compiled rules of two policies that can be for one kind and write one place of the object, with
+    the place. Kyverno takes its policies in no order it promises, and neither does the API server."""
+    out = []
+    done = [c for c in rules if c.expressions]
+    for n, a in enumerate(done):
+        for b in done[:n]:
+            if a.policy == b.policy or not _may_share(a.kinds, b.kinds):
+                continue
+            place = next((x if len(x) >= len(y) else y for x in a.writes for y in b.writes if _same_place(x, y)), None)
+            if place is not None:
+                out.append((b, a, ".".join(place) or "the whole object"))
+    return out
+
+
 def _how(mutate: Obj) -> str:
     for word in ("targets", "foreach", "patchStrategicMerge", "patchesJson6902"):
         if mutate.get(word) is not None and mutate.get(word) != "" and mutate.get(word) != []:
@@ -1698,6 +1810,8 @@ def _refusals(policy: Obj, rule: Obj) -> None:
     for word in ("validate", "generate", "verifyImages"):
         if rule.get(word):
             raise Refused(f"mutate and {word} in one rule, which Kyverno does not take")
+    if len([w for w in ("patchStrategicMerge", "patchesJson6902", "foreach") if mutate.get(w)]) > 1:
+        raise Refused("more than one of patchStrategicMerge, patchesJson6902 and foreach in one rule")
     if mutate.get("mutateExistingOnPolicyUpdate"):
         raise Refused("mutateExistingOnPolicyUpdate without targets, which Kyverno does not take")
     extra = set(mutate) - {
@@ -1713,12 +1827,12 @@ def _refusals(policy: Obj, rule: Obj) -> None:
 
 
 def _patches(how: str, mutate: Obj, kinds: list[str], names: kc._Names, world: kj.World, cli: bool,
-             root: str = "object") -> list[str]:  # fmt: skip
+             root: str = "object", once: bool = False, notes: list[str] | None = None) -> list[str]:  # fmt: skip
     """The JSON patches of a rule's mutation, as CEL: each is made on the object the one before it left."""
     if how == "patchStrategicMerge":
         return [strategic(mutate["patchStrategicMerge"], kinds, names, world, root)]
     if how == "patchesJson6902":
-        return json6902(mutate["patchesJson6902"], names, world, root)
+        return json6902(mutate["patchesJson6902"], names, world, root, once, notes)
     if how == "foreach":
         if not isinstance(mutate["foreach"], list) or not mutate["foreach"]:
             raise Refused("a foreach that is no list of maps")
@@ -1739,8 +1853,9 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
     c.notes += notes
     kinds = kc._kinds(rule)
     world = kj.World(ints="float" if cli else "either", old_missing=cli)
-    patches = _patches(c.how, mutate, kinds, names, world, cli)
     pre = rule.get("preconditions")
+    patches = _patches(c.how, mutate, kinds, names, world, cli, once=pre is not None or "object" in matched,
+                       notes=c.notes)  # fmt: skip
     met = str(kcond.TRUE)
     if pre is not None:
         try:
@@ -1779,6 +1894,7 @@ def compile_policy(
         c = Compiled(out.policy, str(rule.get("name")), source, _how(rule["mutate"]))
         out.rules.append(c)
         mine = [kc._kind_only(k) for k in kc._kinds(rule)]
+        c.kinds, c.writes = mine, _writes(rule["mutate"])
         # A rule that is left out changes what the rules after it are handed, where they are for a kind it is for.
         before = next((name for name, kinds in broken if _may_share(kinds, mine)), "")
         if before:
@@ -1867,6 +1983,8 @@ class Existing:
     #: CEL for the JSON patches of the object ``target``, each made on what the one before it left.
     patches: list[str] = field(default_factory=list)
     namespace: str = ""
+    #: The kinds of the objects that set the rule off, as the rule names them.
+    kinds: list[str] = field(default_factory=list)
 
 
 def compile_existing(policy: Obj, cli: bool = False) -> list[Existing]:
@@ -1883,6 +2001,7 @@ def compile_existing(policy: Obj, cli: bool = False) -> list[Existing]:
         if not mutate.get("targets"):
             continue
         e = Existing(str(meta.get("name") or ""), str(rule.get("name")), source, namespace=space)
+        e.kinds = [kc._kind_only(k) for k in kc._kinds(rule)]
         out.append(e)
         try:
             _refusals(policy, {**rule, "mutate": {k: v for k, v in mutate.items() if k != "targets"}})
@@ -2039,11 +2158,26 @@ def report(
     objects: list[Obj] = []
     names: set[str] = set()
     skipped = sorted(set(exclude_namespaces))
+    every: list[Compiled] = []
+    documents = list(documents)
+    for d in documents:
+        if kc.is_legacy(d):
+            every += compile_policy(d, plurals, cli, version).rules
+    for first, second, place in both_write(every):
+        for mine, other in ((first, second), (second, first)):
+            said = (
+                f"{other.policy} / {other.rule} writes {place} too. Neither Kyverno nor the API server promises which "
+                "of two policies comes first, so what is left there is whichever came last"
+            )
+            if said not in mine.notes:
+                mine.notes.append(said)
+    held = {(c.policy, c.rule): c.notes for c in every}
     for d in documents:
         if not kc.is_legacy(d):
             continue
         made = compile_policy(d, plurals, cli, version)
         for c in made.rules:
+            c.notes = held.get((c.policy, c.rule), c.notes)
             row: dict[str, Any] = {"policy": c.policy, "rule": c.rule, "written": f"mutate.{c.how}", "action": "Mutate"}
             if c.source != c.rule:
                 row["for"] = c.source

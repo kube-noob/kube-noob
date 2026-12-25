@@ -134,7 +134,7 @@ def oracle_existing(kyverno: str, policy: Obj, trigger: Obj, others: list[Obj]) 
 
 def compare_existing(kyverno: str, policy: Obj, triggers: list[Obj], others: list[Obj], totals: Counter[str],
                      listed: dict[str, list[Any]], where: str, record: list[Any] | None = None) -> None:  # fmt: skip
-    rules = km.compile_existing(policy, cli=True)
+    rules = km.compile_existing(policy, cli=CLI)
     for trigger in triggers:
         said = oracle_existing(kyverno, policy, trigger, others)
         if isinstance(said, str):
@@ -224,7 +224,7 @@ def ours(compiled: km.CompiledPolicy, o: Obj) -> tuple[str, Any]:
 def whole(policy: Obj) -> tuple[Obj | None, km.CompiledPolicy, list[km.Compiled]]:
     """The policy cut down to the mutate rules that are compiled with every rule Kyverno writes from them, so that
     Kyverno and the compiled policy are asked about the same rules; and the rules that were left out."""
-    first = km.compile_policy(policy, cli=True)
+    first = km.compile_policy(policy, cli=CLI)
     bad = {c.source for c in first.rules if c.refused}
     left_out = [c for c in first.rules if c.refused]
     cut = copy.deepcopy(policy)
@@ -238,7 +238,7 @@ def whole(policy: Obj) -> tuple[Obj | None, km.CompiledPolicy, list[km.Compiled]
     if not kept:
         return None, first, left_out
     cut["spec"]["rules"] = kept
-    again = km.compile_policy(cut, cli=True)
+    again = km.compile_policy(cut, cli=CLI)
     if any(c.refused for c in again.rules) or not again.objects:
         return None, first, left_out
     return cut, again, left_out
@@ -366,6 +366,11 @@ def library(kyverno: str, root: Path, totals: Counter[str], listed: dict[str, li
 
 _NAMES = ("a", "b", "c")
 _TEXTS = ("x", "y", "nginx", "nginx:latest", "busybox:1", "Always", "true", "1", "", "a b")
+# What whoever sends the object may write into it: Kyverno reads a value that is one {{ }} a second time, and takes
+# the backslash off an escaped one.
+_BRACES = ("{{ request.object.metadata.name }}", "{{ request.object.nothing }}", "\\{{ a }}", "a{{b", "{")
+#: Whether the policies are compiled for what `kyverno apply` says (numbers as floats) or as they are shipped.
+CLI = True
 _PATTERNS = ("*", "?*", "*:latest", "x", "!x", "nginx*", "x | y", ">0", "1", "true", "a?")
 
 
@@ -376,6 +381,8 @@ class Maker:
         self.rng = random.Random(seed)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
 
     def scalar(self) -> Any:
+        if self.rng.random() < 0.04:
+            return self.rng.choice(_BRACES)
         return self.rng.choice([*_TEXTS, 1, 0, 80, True, False, 1.5])
 
     def odd(self, value: Any, chance: float = 0.06) -> Any:
@@ -719,7 +726,7 @@ def fuzz(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dic
             kind = maker.rng.choice(kinds)
             policy = maker.policy(f"made-{seed + n}-{p}", kind, maker.rng.choice([1, 1, 1, 2]))
             totals["made-up rules"] += len(policy["spec"]["rules"])
-            compiled = km.compile_policy(policy, cli=True)
+            compiled = km.compile_policy(policy, cli=CLI)
             refused = [c for c in compiled.rules if c.refused]
             if refused:
                 for c in refused:
@@ -740,7 +747,7 @@ def fuzz_existing(kyverno: str, rounds: int, seed: int, totals: Counter[str], li
             kind = maker.rng.choice(["Pod", "Thing"])
             policy = maker.existing_policy(f"made-{seed + n}-{p}", kind)
             totals["made-up rules with targets"] += 1
-            refused = [e.refused for e in km.compile_existing(policy, cli=True) if e.refused]
+            refused = [e.refused for e in km.compile_existing(policy, cli=CLI) if e.refused]
             if refused:
                 totals["made-up rules with targets not followed"] += 1
                 totals["not followed: " + refused[0][:90]] += 1
@@ -762,12 +769,19 @@ def main() -> int:
     ap.add_argument("--only", default="", help="only library policies whose path has this text")
     ap.add_argument("--fuzz", type=int, default=0, help="rounds of 30 made-up policies on 24 made-up objects each")
     ap.add_argument("--seed", type=int, default=1, help="the seed of the first round")
+    ap.add_argument(
+        "--shipped",
+        action="store_true",
+        help="compile as `policy compile` does, and not for the command line's reading of numbers",
+    )
     ap.add_argument("--kinds", default="Pod,Pod,Deployment,Thing,Free", help="the kinds made-up policies are for")
     ap.add_argument("--existing", type=int, default=0, help="rounds of 20 made-up rules with targets")
     ap.add_argument("--json", type=Path, help="write every count and every listed pair to this file")
     ap.add_argument("--record", type=Path, help="write what Kyverno said, for tests to replay")
     ap.add_argument("--least-decided", type=float, default=0.6, help="the share of pairs that must be decided")
     a = ap.parse_args()
+    global CLI  # noqa: PLW0603
+    CLI = not a.shipped
     totals: Counter[str] = Counter()
     listed: dict[str, list[Any]] = {}
     record: list[Any] | None = [] if a.record else None
