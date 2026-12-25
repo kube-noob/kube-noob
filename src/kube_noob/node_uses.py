@@ -13,9 +13,10 @@ Using it is no proof of an attack: both were meant for ordinary use.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from kube_noob.yamlio import Document
@@ -29,9 +30,16 @@ _SYSTEMD = "org.systemd.property."
 OFF_FROM, GONE_FROM = 33, 36
 
 
+#: What git takes for the address of another machine: a scheme it fetches with, or [user@]host:path
+_ADDRESS = re.compile(r"(?i)(?:https?|ssh|git|ftps?)://.|(?!file:)(?:[\w.-]{1,64}@)?[a-z0-9.-]{2,253}:[^:]")
+_CUT = 120
+
+
 @dataclass(frozen=True)
 class Pod:
     ref: str
+    #: The controller that made it, or the pod itself: many pods of one are one thing to look at
+    owner: str
     #: The repositories of its gitRepo volumes, "" for one that cannot be read
     repositories: tuple[str, ...]
     systemd: tuple[str, ...]
@@ -43,12 +51,27 @@ class Pod:
         if cve == "CVE-2024-10220" and self.repositories:
             return "a gitRepo volume"
         if cve == "CVE-2024-3154" and self.systemd:
-            return f"the annotation {self.systemd[0]}"
+            return f"the annotation {self.systemd[0][:_CUT]}"
         return ""
 
     def local(self) -> str:
-        """A repository of it that lies on the node, or ""."""
-        return next((r for r in self.repositories if r.startswith(("/", "file:"))), "")
+        """A repository of it that is no address of another machine: a path of the node, or something else git takes."""
+        return next((x[:_CUT] for x in self.repositories if x and not _ADDRESS.match(x)), "")
+
+    def unread(self) -> bool:
+        return "" in self.repositories
+
+
+@dataclass
+class Placed:
+    """The pods of the files that run on a node."""
+
+    #: node -> its pods that use one of these
+    using: dict[str, list[Pod]] = field(default_factory=dict)
+    #: The nodes any pod runs on
+    nodes: set[str] = field(default_factory=set)
+    #: (node, pod) of a pod that writes a key twice: which one counts depends on the reader
+    twice: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _dict(v: object) -> Obj:
@@ -59,14 +82,29 @@ def _started(status: Obj) -> bool:
     if status.get("phase") == "Running":
         return True
     held = status.get("containerStatuses"), status.get("initContainerStatuses")
-    states = [_dict(c.get("state")) for rows in held if isinstance(rows, list) for c in rows if isinstance(c, dict)]
+    rows = [c for some in held if isinstance(some, list) for c in some if isinstance(c, dict)]
+    states = [_dict(c.get(k)) for c in rows for k in ("state", "lastState")]
     return any("running" in s or "terminated" in s for s in states)
 
 
-def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[dict[str, list[Pod]], bool]:
-    """(node -> its pods that use one of these, whether the files hold any pod that runs on a node)."""
+def _owner(meta: Obj, own: str) -> str:
+    refs = meta.get("ownerReferences")
+    for o in refs if isinstance(refs, list) else []:
+        if isinstance(o, dict) and o.get("controller") is True and o.get("kind") != "Node":
+            return f"{meta.get('namespace') or 'default'}/{o.get('kind')}/{o.get('name')}"
+    return own
+
+
+def _repositories(volumes: object) -> tuple[str, ...]:
+    git = [v["gitRepo"] for v in volumes if isinstance(v, dict) and v.get("gitRepo") is not None] if isinstance(
+        volumes, list
+    ) else []  # fmt: skip
+    return tuple(x if isinstance(x := _dict(g).get("repository"), str) else "" for g in git)
+
+
+def read(files: Sequence[tuple[str, Sequence[Document]]]) -> Placed:
+    out = Placed()
     found: dict[str, dict[str, Pod]] = defaultdict(dict)
-    seen = False
     for _, docs in files:
         for d in docs:
             o = _dict(d.data)
@@ -74,32 +112,42 @@ def read(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[dict[str, lis
             node = spec.get("nodeName")
             if o.get("kind") != "Pod" or not isinstance(node, str) or not node:
                 continue
+            ref = f"{meta.get('namespace') or 'default'}/{meta.get('name')}"
+            if d.duplicate_keys:
+                out.twice.append((node, ref))
+                continue
             if status.get("phase") in ("Succeeded", "Failed"):
                 continue
-            seen = True
-            volumes = spec.get("volumes")
-            git = [v["gitRepo"] for v in volumes if isinstance(v, dict) and v.get("gitRepo") is not None] if isinstance(
-                volumes, list
-            ) else []  # fmt: skip
-            repositories = tuple(r if isinstance(r := _dict(g).get("repository"), str) else "" for g in git)
-            systemd = tuple(sorted(k for k in _dict(meta.get("annotations")) if str(k).startswith(_SYSTEMD)))
-            if repositories or systemd:
-                ref = f"{meta.get('namespace') or 'default'}/{meta.get('name')}"
-                found[node][ref] = Pod(ref, repositories, systemd, _started(status))
-    return {node: [pods[r] for r in sorted(pods)] for node, pods in found.items()}, seen
+            out.nodes.add(node)
+            repositories = _repositories(spec.get("volumes"))
+            systemd = tuple(sorted(str(k) for k in _dict(meta.get("annotations")) if str(k).startswith(_SYSTEMD)))
+            if not (repositories or systemd):
+                continue
+            pod = Pod(ref, _owner(meta, ref), repositories, systemd, _started(status))
+            if was := found[node].get(ref):  # one name in two files: what either of them says counts
+                pod = Pod(
+                    ref, was.owner, tuple(dict.fromkeys((*was.repositories, *pod.repositories))),
+                    tuple(sorted({*was.systemd, *pod.systemd})), was.started or pod.started,
+                )  # fmt: skip
+            found[node][ref] = pod
+    out.using = {node: [pods[x] for x in sorted(pods)] for node, pods in found.items()}
+    return out
 
 
-def driver(minor: int, pod: Pod, settings: Mapping[str, object] | None) -> bool | None:
-    """Whether the node's kubelet sets up a gitRepo volume; None when that is not known. ``settings`` are the feature
-    gates of the running kubelet, where they are given."""
+def driver(version: tuple[int, int, int, int], pod: Pod, gates: Mapping[str, object] | None) -> bool | None:
+    """Whether a kubelet of this version of Kubernetes 1 sets up a gitRepo volume; None when that is not known.
+    ``gates`` are the feature gates of the running kubelet, where they are given."""
+    _, minor, patch, final = version
     if minor < OFF_FROM:
         return True
-    if minor >= GONE_FROM:
+    if minor > GONE_FROM or (minor == GONE_FROM and (patch or final)):
         return False
+    if minor == GONE_FROM:
+        return None  # a pre-release: whether it was taken out before or after is not known here
     if pod.started:
         return True  # it could not have started without, here or before an upgrade of the kubelet
-    said = None if settings is None else settings.get("GitRepoVolumeDriver")
-    if isinstance(said, bool):
-        return said
-    # The two that stand for many gates at once may switch it on.
-    return None if settings is None or settings.get("AllAlpha") or settings.get("AllBeta") else False
+    if gates is None or gates.get("AllAlpha") or gates.get("AllBeta"):  # these two may switch it on
+        said = None if gates is None else gates.get("GitRepoVolumeDriver")
+        return said if isinstance(said, bool) else None
+    said = gates.get("GitRepoVolumeDriver", False)
+    return said if isinstance(said, bool) else None

@@ -4,8 +4,8 @@ A hole in a kubelet or a runtime is used from a pod on that node. So the order a
 
 1. can somebody outside reach a pod on the node: from the internet, or on an address of the network the nodes are in;
 2. how bad is the worst thing found;
-3. does a pod on it use the very thing one of the holes takes;
-4. is it a control-plane node, which holds the whole cluster;
+3. is it a control-plane node, which holds the whole cluster;
+4. does a pod on it use the very thing one of its holes takes;
 5. how many of its pods can be reached, then how many already have a way out of their container.
 
 It is an order and not a score, and every number behind it is printed. It reads the pods the files place on a node,
@@ -108,11 +108,12 @@ def rank(
     files: Sequence[tuple[str, Sequence[Document]]],
     worst: dict[str, tuple[int, str, bool]],
     labels: Mapping[str, Iterable[str]],
-    in_use: Collection[str] = (),
+    in_use: Mapping[str, Collection[str]] | None = None,
 ) -> tuple[list[Obj], list[str]]:
     """``worst`` is node -> (the order of its worst severity, that severity, whether it is settled). The rows are in
-    the order to patch in; empty when the files hold no pod. ``in_use``: the nodes with a pod that uses what a hole
-    of it takes."""
+    the order to patch in; empty when the files hold no pod. ``in_use``: the holes of a node whose way in a pod
+    there uses."""
+    in_use = in_use or {}
     on, unseen = _pods(files)
     if not on or not worst:
         return [], []
@@ -122,7 +123,7 @@ def rank(
         far = min(at.reached, default=_NONE)
         control = any(x in _CONTROL for x in labels.get(node, ()))
         reached = [p for k in (_INTERNET, _NETWORK) for p in sorted(at.reached.get(k, ()))]
-        key = (far, order, not settled, node not in in_use, not control, -len(reached), -len(at.open), node)
+        key = (far, order, not settled, not control, node not in in_use, -len(reached), -len(at.open), node)
         rows.append(
             (
                 key,
@@ -131,7 +132,7 @@ def rank(
                     "reachable": _FROM[far] if at.pods else "no pod of it is in the files",
                     "worst": severity,
                     "settled": settled,
-                    "inUse": node in in_use,
+                    "inUse": sorted(in_use.get(node, ())),
                     "controlPlane": control,
                     "podsReached": len(reached),
                     "podsWithAWayOut": len(at.open),
