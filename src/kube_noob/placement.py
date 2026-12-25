@@ -143,12 +143,16 @@ def forgeable(label: str) -> bool:
     return not under("kubernetes.io", "k8s.io") or label in _KUBELETS or under(*_KUBELETS_DOMAINS)
 
 
+def _passing(key: str) -> bool:
+    """Whether a taint is of a node's state, which comes and goes."""
+    return key.partition("/")[0] in ("node.kubernetes.io", "node.cloudprovider.kubernetes.io") and "/" in key
+
+
 def _taints(node: Obj) -> list[Obj]:
     held = room._get(node, "spec", "taints")
-    passing = ("node.kubernetes.io/", "node.cloudprovider.kubernetes.io/")
     return [
         t for t in (held if isinstance(held, list) else []) if isinstance(t, dict)
-        and not str(t.get("key")).startswith(passing) and str(t.get("effect")) in room._NO_SCHEDULE
+        and not _passing(str(t.get("key"))) and str(t.get("effect")) in room._NO_SCHEDULE
     ]  # fmt: skip
 
 
@@ -416,7 +420,7 @@ def _kept(c: _Cluster, pod: Obj, own: list[Obj]) -> set[str]:
     if not own:
         held = room._dicts(room._get(pod, "spec", "tolerations"), "its tolerations")
         named = {str(t.get("key") or "") for t in held}
-        return {k for k in named if k and not _HARDWARE.fullmatch(k) and not k.startswith("node.kubernetes.io/")
+        return {k for k in named if k and not _HARDWARE.fullmatch(k) and not _passing(k)
                 and k not in _CONTROL_PLANE}  # fmt: skip
     each = []
     for n in own:
