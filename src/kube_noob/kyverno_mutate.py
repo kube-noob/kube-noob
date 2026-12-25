@@ -47,7 +47,8 @@ from kube_noob.kyverno_merge_keys import ROOTS, TYPES
 Obj = dict[str, Any]
 
 #: The API versions a MutatingAdmissionPolicy is served at, and the Kubernetes that serves each.
-VERSIONS = {"v1": "Kubernetes 1.36 or newer", "v1beta1": "Kubernetes 1.34 or 1.35, with the v1beta1 API turned on"}
+#: 1.34 serves v1beta1 as well, but takes no list functions (`flatten`, `lists.range`) in a new policy.
+VERSIONS = {"v1": "Kubernetes 1.36 or newer", "v1beta1": "Kubernetes 1.35, with the v1beta1 API turned on"}
 GROUP = "admissionregistration.k8s.io"
 MATCH = "kube-noob.kyverno.io/shown"
 #: How Kyverno's reading of an overlay against an object ends: merged, ended by a conditional or by a global anchor
@@ -2666,12 +2667,16 @@ def rule_status(made: CompiledPolicy, rule: str, o: Obj, namespace: Obj | None =
     return ("pass" if changed else "skip"), "", got.object
 
 
-def run_test(spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patched: Any) -> list[dict[str, Any]]:
+def run_test(
+    spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patched: Any, values: Obj | None = None
+) -> list[dict[str, Any]]:
     """The results of a ``kyverno-test.yaml`` that are about mutate rules, against the compiled policies.
 
-    ``patched`` reads the objects of a file the test names under ``patchedResources``. A result is ``ok`` where the
+    ``patched`` reads the objects of a file the test names under ``patchedResources``, and ``values`` is the file it
+    names under ``variables``: the labels of the namespaces are taken from it. A result is ``ok`` where the
     rule changed the object and the policy left the object in that file, or where a ``skip`` was expected and the rule
     changed nothing; ``differs``; or ``not determined`` with the reason."""
+    labels = {str(n.get("name")): dict(n.get("labels") or {}) for n in (values or {}).get("namespaceSelector") or []}
     compiled: dict[str, CompiledPolicy] = {}
     for p in policies:
         if kc.is_legacy(p) and any(isinstance(r, dict) and isinstance(r.get("mutate"), dict)
@@ -2707,7 +2712,12 @@ def run_test(spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patch
                 continue
             o = found[0]
             ns = str(o["metadata"].get("namespace") or "")
-            about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": {}}}
+            about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": labels.get(ns, {})}}
+            asked, says, told, others = kc.test_operation(values, row["policy"], row["rule"], short)
+            if asked != "CREATE" or says is not None or told or others:
+                named = ", ".join([*others, *told]) or "request.operation"
+                row.update(outcome="not determined", why=f"the values file sets {named}, which is not followed here")
+                continue
             word, why, left = rule_status(made_for, row["rule"], o, about if ns else None)
             row["got"] = word
             if word == "undetermined":
@@ -2726,7 +2736,7 @@ def run_test(spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patch
                     row.update(outcome="not determined", why="the file of the patched object does not hold just it")
                     continue
                 wanted = _as_loaded(same_name[0])
-            if word == "pass" and wanted is not None and not mutating_same(left, wanted):
+            if word == "pass" and wanted is not None and not mutating_same(_tidy(left), _tidy(wanted)):
                 row["got"] = word = "fail"
                 why = "the object the policy leaves is not the one the test expects"
             if word == row["expected"]:
@@ -2734,6 +2744,15 @@ def run_test(spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patch
             else:
                 row.update(outcome="differs", why=why or f"the rule ends as {word}")
     return rows
+
+
+def _tidy(value: Any) -> Any:
+    """An object as ``kyverno test`` compares it: without what is null or empty, at any depth (``Tidy``)."""
+    if isinstance(value, dict):
+        return {k: t for k, v in value.items() if (t := _tidy(v)) is not None} or None
+    if isinstance(value, list):
+        return [t for v in value if (t := _tidy(v)) is not None] or None
+    return value
 
 
 def mutating_same(a: Any, b: Any) -> bool:

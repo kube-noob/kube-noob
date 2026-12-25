@@ -2742,23 +2742,27 @@ kube-noob policy mutate -p policies/ -f k8s/ --diff
 
 `--diff` prints what would change in each object and nothing else; without it the objects are printed as they would
 leave. Exit code 1 means a policy refuses an object, 5 that an object could not be determined. A MutatingAdmissionPolicy
-is `v1` from Kubernetes 1.36 (the default) and `v1beta1` on 1.34 and 1.35, where the API has to be turned on.
+is `v1` from Kubernetes 1.36 (the default) and `v1beta1` on 1.35, where the API has to be turned on. 1.34 serves
+`v1beta1` too, but does not yet take the list functions these policies need.
 
 Compiled today: `patchStrategicMerge` with `+()`, `()` and `<()`, also on the elements of a list; lists merged by a
 key; the rules Kyverno writes for Deployments, Jobs and CronJobs; preconditions; `patchesJson6902` with `add`, `remove`
-and `replace`; a variable `{{ }}` in a patch, as a whole value or inside a text; and a `foreach` of two shapes. Of the
-83 mutate rules in Kyverno's own policy library, 45 compile today.
+and `replace`; a variable `{{ }}` in a patch, as a whole value, inside a text or inside another variable; a `context` of
+variables, a ConfigMap or the labels of the request's namespace; `images`; and a `foreach` of three shapes. Of the 83
+mutate rules in Kyverno's own policy library, 59 compile today, those that put another registry in front of every
+image among them.
 
 A `foreach` is compiled where the patches of two elements cannot meet. Kyverno makes each element's patch on the
 object the one before it left; a patch worked out from the object as it came gives the same object only when every
-element changes a place of its own. Two shapes are sure of that: a `patchesJson6902` whose path goes through
-`{{elementIndex}}`, and a `patchStrategicMerge` that is one element of one list picked by
-`(name): "{{ element.name }}"`. A `remove` at the index itself needs `order: Descending`. Any other `foreach` is
-refused when compiling, with the reason.
+element changes a place of its own. Three shapes are sure of that: a `patchesJson6902` whose path goes through
+`{{elementIndex}}`; a `patchStrategicMerge` that is one element of one list with
+`name: "{{ element.name }}"` or `(name): "{{ element.name }}"`, and beside it whatever is the same for every element; and
+one text under a key with the element's name in it, as an annotation for each container. A `remove` at the index itself
+needs `order: Descending`. Any other `foreach` is refused when compiling, with the reason. Where a rule asks about what
+its own patches change, its entries become one patch if none reads what one before it changes, and else it is refused.
 
-Not compiled, and listed with the reason: a `context` (13 rules of the library, 4 of them inside a `foreach`), a
-variable about who asks, a `foreach` of another shape (3), a rule after a rule that is not compiled where both can be
-for one kind (3), seven rules with one construct each, and `targets` (12).
+Not compiled, and listed with the reason: `targets` (12 rules of the library), a lookup in an image registry or of the
+API server while the request waits (7), and five rules with one construct each.
 
 A rule with `targets` changes objects that are already there. No admission policy of Kubernetes does that, and in a
 cluster it takes a controller: `policy compile` says so by name and writes nothing for it. From files, `policy mutate`
@@ -2773,15 +2777,11 @@ that depend on each other were never in a sure order in Kyverno either.
 The claim is that a compiled rule leaves the object Kyverno 1.19 left, so that is what was measured.
 
 - The library's rules on their own test objects and on copies of them with parts changed, against Kyverno's command
-  line: 276 pairs, 257 the same object, 19 refused on purpose, none different.
-- Made-up policies on made-up objects, against the same, with variables, `foreach` and `targets` among them: 11,196
-  pairs, 9,794 the same, 1,402 refused on purpose, none different. The run before had 13 different, all from a
-  variable in an element of a list that its own anchor takes out of the patch; that is fixed and is a test.
-- Made-up rules with `targets` alone: 2,840 pairs of a rule and an object that was already there, 2,594 the same (314
-  changed), 246 refused on purpose, none different. Kyverno's command line prints only the targets it changed, so an
-  error of its own on a target looks like leaving it alone; 418 of the pairs are of that kind.
-- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,040 pairs, the same on
-  each. The server takes all 364 objects that the library and 144 made-up policies compile to.
+  line: 370 pairs, 354 the same object, 16 refused on purpose, none different.
+- Made-up policies on made-up objects, against the same, with contexts, variables, `foreach`, `images` and `targets`
+  among them: 14,432 pairs, 12,983 the same, 1,449 refused on purpose, none different.
+- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,026 pairs, objects made
+  and objects changed, the same on each. The server takes all 100 objects that the library compiles to.
 
 Refused on purpose means the expression fails and the request is refused, with a message that says why; it never
 means the object passes unchanged. It happens where Kyverno itself does something no patch says. Its merge walks every

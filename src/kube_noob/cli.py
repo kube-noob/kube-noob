@@ -3670,7 +3670,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         choices=["v1", "v1beta1"],
         default="v1",
         help="the API version the MutatingAdmissionPolicies of mutate rules are written in: v1 is served by Kubernetes "
-        "1.36 or newer, v1beta1 by 1.34 and 1.35 with that API turned on (default v1)",
+        "1.36 or newer, v1beta1 by 1.35 with that API turned on (default v1)",
     )
     pmu = psub.add_parser(
         "mutate",
@@ -7178,7 +7178,7 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 
             # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
             about_mutate = km.run_test(
-                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name])
+                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name]), *values
             )
             taken = {(m["policy"], m["rule"], m["resource"], str(m.get("kind"))) for m in about_mutate}
             rows = [r for r in rows if (r.get("policy"), r.get("rule"), r.get("resource"), str(r.get("kind")))

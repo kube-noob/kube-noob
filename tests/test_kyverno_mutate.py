@@ -551,7 +551,7 @@ def test_entries_of_a_foreach_are_one_patch_where_the_rule_asks_about_what_the_f
 
 def test_images_are_those_that_were_sent_so_a_rule_after_one_that_changes_them_is_refused() -> None:
     def loop(group: str) -> Obj:
-        image = 'r.io/{{ images.%s."{{element.name}}".path }}' % group
+        image = "r.io/{{ images." + group + '."{{element.name}}".path }}'
         patch = {"spec": {group: [{"name": "{{ element.name }}", "image": image}]}}
         return {"foreach": [{"list": f"request.object.spec.{group}", "patchStrategicMerge": patch}]}
 
@@ -866,7 +866,7 @@ def test_compile_writes_the_mutating_policy_and_says_what_it_needs(
     out = tmp_path / "out.yaml"
     assert main(["policy", "compile", "-f", str(policy), "-o", str(out), "--mutating-api", "v1beta1"]) == 1
     said = capsys.readouterr().out
-    assert "1 of 2 mutate rules compiled to 2 objects" in said and "Kubernetes 1.34 or 1.35" in said
+    assert "1 of 2 mutate rules compiled to 2 objects" in said and "Kubernetes 1.35, with" in said
     assert "mutate.targets" in said
     made = list(yaml.safe_load_all(out.read_text(encoding="utf-8")))
     assert [o["kind"] for o in made] == ["MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"]
@@ -1103,3 +1103,22 @@ def test_an_object_a_rule_that_is_not_compiled_is_for_is_not_determined(
     said = capsys.readouterr().out
     assert "undetermined: Pod/o: p / r1 is for this kind and is not compiled: a variable with request.roles" in said
     assert "2 objects: 1 mutated, 1 undetermined" in said  # the ConfigMap is not what the missing rule is for
+
+
+def test_a_kyverno_test_of_a_mutate_rule_takes_the_labels_of_the_values_file_and_leaves_out_what_is_empty() -> None:
+    match = {"any": [{"resources": {"kinds": ["Pod"], "namespaceSelector": {"matchLabels": {"a": "b"}}}}]}
+    remove = '- {op: remove, path: "/spec/volumes/0"}\n'
+    policy = _policy({"patchesJson6902": remove})
+    policy["spec"]["rules"][0]["match"] = match
+    o = _pod({"volumes": [{"name": "v"}], "containers": [{"name": "c"}]})
+    left = _pod({"containers": [{"name": "c"}]})  # Kyverno's own comparison takes [] and nothing for the same
+    result = {"policy": "p", "rule": "r0", "resources": ["o"], "kind": "Pod", "patchedResources": "x", "result": "pass"}
+
+    def outcome(values: Obj | None) -> tuple[str, str]:
+        row = km.run_test({"results": [result]}, [policy], [o], lambda _: [left], values)[0]
+        return row["outcome"], str(row.get("why", ""))
+
+    assert outcome({"namespaceSelector": [{"name": "default", "labels": {"a": "b"}}]})[0] == "ok"
+    assert outcome(None)[0] == "differs"
+    other = {"policies": [{"name": "p", "resources": [{"name": "o", "values": {"request.operation": "UPDATE"}}]}]}
+    assert outcome(other) == ("not determined", "the values file sets request.operation, which is not followed here")
