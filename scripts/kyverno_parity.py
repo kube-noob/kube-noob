@@ -1016,8 +1016,10 @@ class Pods:
                 ])  # fmt: skip
         elif control in {"HostPath Volumes", "Volume Types"}:
             of = [{"hostPath": {"path": "/var/log"}}, {"hostPath": {"path": "/etc"}}, {"hostPath": {"path": "/"}},
-                  {"emptyDir": {}}, {"nfs": {"server": "n", "path": "/"}}, {"iscsi": {"iqn": "i"}}, {}, {"secret": {}},
-                  {"image": {"reference": "x"}}, {"csi": {"driver": "d"}}, {"rbd": {}}, {"photonPersistentDisk": {}},
+                  {"emptyDir": {}}, {"nfs": {"server": "n", "path": "/"}}, {},
+                  {"iscsi": {"targetPortal": "a:1", "iqn": "iqn.2001-04.com.example:s", "lun": 0}},
+                  {"secret": {"secretName": "s"}}, {"image": {"reference": "x"}}, {"csi": {"driver": "d"}},
+                  {"rbd": {"monitors": ["a"], "image": "i"}}, {"photonPersistentDisk": {"pdID": "p"}},
                   {"ephemeral": {}}, {"flexVolume": {"driver": "f"}}]  # fmt: skip
             of = [v for v in of if "hostPath" in v or r.random() < 0.3] if control == "HostPath Volumes" else of
             spec["volumes"] = [{"name": f"v{i}", **json.loads(json.dumps(r.choice(of)))}

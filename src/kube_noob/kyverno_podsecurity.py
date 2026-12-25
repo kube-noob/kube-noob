@@ -876,11 +876,11 @@ def message(body: object, rule_name: str) -> str:
 
 
 def message_expression(said: str, variables: Iterable[str]) -> str:
-    """Kyverno's message with the reason of each control that failed. Where the object cannot be read this has no
-    text, and the API server falls back to the message."""
+    """Kyverno's message with the reason of each control that failed, or that the object could not be read."""
     reasons = [
         f'(variables.{name} ? {kc.q(f"(Forbidden reason: {REASONS[name]})")} : "")'
         for name in variables
         if name in REASONS
     ]
-    return " + ".join([kc.q(f"{said}: "), *reasons])
+    unread = kc.q("Kyverno has an error here: the object has no pod, or a field of it is not of its type")
+    return f"variables.typed ? {' + '.join([kc.q(f'{said}: '), *reasons])} : {unread}"
