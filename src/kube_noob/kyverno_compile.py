@@ -127,9 +127,29 @@ def let(name: str, value: str, body: str) -> str:
     return f"[{value}].map({name}, {body})[0]"
 
 
+_PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_WORDS = frozenset({"as", "break", "const", "continue", "else", "for", "function", "if", "import", "in", "let", "loop",
+                    "package", "namespace", "return", "var", "void", "while", "true", "false", "null"})  # fmt: skip
+
+
+def _plain(key: str) -> bool:
+    return bool(_PLAIN_KEY.match(key)) and key not in _WORDS
+
+
+def has(m: str, key: str) -> str:
+    """Whether a map has the key, whatever is under it."""
+    return f"has({m}.{key})" if _plain(key) else f"{q(key)} in {m}"
+
+
+def at(m: str, key: str) -> str:
+    """The value under a key that is there."""
+    return f"{m}.{key}" if _plain(key) else f"{m}[{q(key)}]"
+
+
 def get(m: str, key: str) -> str:
     """The value under a key, or null where the key is not there (Kyverno's ``resourceMap[key]``)."""
-    return f"({q(key)} in {m} ? {m}[{q(key)}] : null)"
+    # Not `.orValue(null)`: the API server's type checker then takes the value for null and nothing else.
+    return f"({has(m, key)} ? {at(m, key)} : null)"
 
 
 def wildcard(pattern: str, text: str) -> str:
@@ -266,6 +286,8 @@ def _compare(op: str, operand: str, v: str, how: Reading) -> str:
         """A whole number the webhook holds as an integer: written in digits, and 0 is also a duration."""
         if amount is not None:
             out = _order(op, f"quantity(string({n})).compareTo(quantity({q(operand)}))")
+        elif as_text and any(c not in "-0123456789*?" for c in operand):
+            out = negate("false")  # digits cannot be this text
         else:
             out = text_of(f"string({n})")
         return f"({n} == 0 ? {null} : {out})" if span is not None else out
@@ -288,13 +310,13 @@ def _compare(op: str, operand: str, v: str, how: Reading) -> str:
         return negate(wildcard(operand, _as_float_text(n))) if n is not None else UNDECIDED
 
     whole_float = f"({v} >= -9223372036854775808.0 && {v} < 9223372036854775808.0 && double(int({v})) == {v})"
-    if how.cli:
-        whole = as_float(v)
-        fraction = f"({whole_float} ? {_bound_int(v, as_float)} : {as_float(None)})"
-    else:
-        whole = as_integer(v)
-        # The webhook is sent 5.0 as 5, so a float that is whole is an integer to Kyverno.
-        fraction = f"({whole_float} ? {_bound_int(v, as_integer)} : {as_float(None)})"
+    # The webhook is sent 5.0 as 5, so a float that is whole is an integer to Kyverno; its command line holds an
+    # integer as a float.
+    whole = as_float(v) if how.cli else as_integer(v)
+    if_whole, if_not = _bound_int(v, as_float if how.cli else as_integer), as_float(None)
+    fraction = (
+        if_whole if if_whole == if_not and if_whole in {"true", "false"} else f"({whole_float} ? {if_whole} : {if_not})"
+    )
 
     if as_text:
         yes, no = _wildcard_matches(operand, "true"), _wildcard_matches(operand, "false")
@@ -304,10 +326,14 @@ def _compare(op: str, operand: str, v: str, how: Reading) -> str:
     else:
         flag = "false"
 
-    return (
-        f"(type({v}) == string ? {string} : type({v}) == int ? {whole} : type({v}) == double ? {fraction} : "
-        f"type({v}) == bool ? {flag} : {v} == null ? {null} : false)"
-    )
+    cases = [(f"type({v}) == string", string), (f"type({v}) == int", whole), (f"type({v}) == double", fraction),
+             (f"type({v}) == bool", flag), (f"{v} == null", null)]  # fmt: skip
+    cases = [(when, then) for when, then in cases if then != "false"]
+    if not cases:
+        return "false"
+    if all(then == "true" for _, then in cases):
+        return "(" + " || ".join(when for when, _ in cases) + ")"
+    return "(" + "".join(f"{when} ? {then} : " for when, then in cases) + "false)"
 
 
 def _bound_int(v: str, body: Any) -> str:
@@ -363,6 +389,11 @@ def leaf(pattern: Any, v: str, how: Reading | None = None) -> str:
             for part in reversed(alternative.strip(" ").split("&")):
                 every = _both(_condition(part.strip(" "), v, how), every)
             found = _either(every, found)
+        # Kyverno first asks whether the value is the pattern, letter for letter. Where the pattern is one plain word
+        # that is what the comparison of texts asks anyway.
+        one_word = pattern == pattern.strip() and not any(c in pattern for c in "|&*?") and _operator(pattern) == ""
+        if one_word and _go_duration(pattern) is None and _go_quantity(pattern) is None:
+            return found
         return _either(f"{v} == {q(pattern)}", found)
     raise Refused(f"a {type(pattern).__name__} where a pattern for one value is expected")
 
@@ -388,6 +419,37 @@ def uses(pattern: Any, *kinds: str) -> bool:
     if isinstance(pattern, dict):
         return any(_anchor(str(k))[0] in kinds for k in pattern) or any(uses(v, *kinds) for v in pattern.values())
     return isinstance(pattern, list) and any(uses(v, *kinds) for v in pattern)
+
+
+def _ends(pattern: Any) -> set[int]:
+    """What the walk of a pattern can end as, whatever the object: read off the pattern."""
+    if isinstance(pattern, dict):
+        out = {FAIL}
+        for key, value in pattern.items():
+            kind = _anchor(str(key))[0]
+            ends = _ends_handler(kind, value)
+            if kind in {"()", "^", "=", "X"}:
+                out |= ends & {FAIL, NEGATED}
+                out |= {SKIP_BELOW} if ends & {SKIP_HERE, SKIP_BELOW} else set()
+            else:
+                out |= ends
+        return out | {PASS}
+    if isinstance(pattern, list):
+        if not pattern or not isinstance(pattern[0], dict):
+            return {PASS, FAIL}
+        inner = _ends(pattern[0])
+        return {PASS, FAIL} | (inner & {NEGATED}) | ({SKIP_BELOW} if inner & {SKIP_HERE, SKIP_BELOW} else set())
+    return {PASS, FAIL}
+
+
+def _ends_handler(kind: str, pattern: Any) -> set[int]:
+    if kind == "X":
+        return {PASS, NEGATED}
+    if kind == "^" or (kind == "" and pattern == "*"):
+        return {PASS, FAIL}
+    if kind in {"()", "<"}:
+        return {PASS, SKIP_HERE}
+    return _ends(pattern) | ({PASS} if kind == "=" else set())
 
 
 def _failed(x: str) -> str:
@@ -433,10 +495,10 @@ class _Pattern:
             return f"(type({v}) == map ? {self.map(pattern, v, in_list)} : {FAIL})"
         if isinstance(pattern, list):
             return f"(type({v}) == list ? {self.array(pattern, v)} : {FAIL})"
+        # A list in the object is held to the pattern value by value. `all` stops being sure only where Kyverno would
+        # be: a value that cannot be decided is taken in when another one fails, and fails the expression otherwise.
         e = self.names.new("e")
-        each = f"({leaf(pattern, e, self.how)} ? {PASS} : {FAIL})"
-        one = f"({leaf(pattern, v, self.how)} ? {PASS} : {FAIL})"
-        return f"(type({v}) == list ? ({FAIL} in {v}.map({e}, {each}) ? {FAIL} : {PASS}) : {one})"
+        return f"((type({v}) == list ? {v} : [{v}]).all({e}, {leaf(pattern, e, self.how)}) ? {PASS} : {FAIL})"
 
     def array(self, pattern: list[Any], v: str) -> str:
         if not pattern:
@@ -481,23 +543,47 @@ class _Pattern:
         anchors, ordered = self._sorted(pattern, in_list)
         rest = str(PASS)
         for key, kind, name in reversed(ordered):
-            r = self.names.new("r")
-            rest = let(r, self.handler(kind, name, pattern[key], m, in_list), f"({r} != {PASS} ? {r} : {rest})")
+            made = self.handler(kind, name, pattern[key], m, in_list)
+            if rest == str(PASS):
+                rest = made  # the last one: how it ends is how the map ends
+            else:
+                r = self.names.new("r")
+                rest = let(r, made, f"({r} != {PASS} ? {r} : {rest})")
         if not anchors:
             return rest
+        # What each anchor can end as is known from the pattern, and what cannot happen is not asked about.
+        can = [_ends_handler(kind, pattern[key]) for key, kind, _ in anchors]
         held = [self.names.new("a") for _ in anchors]
-        body = f"({self._after(held)} ? {SKIP_BELOW} : {rest})"
+        skipping = [a for a, c in zip(held, can, strict=True) if c & {SKIP_HERE, SKIP_BELOW}]
+        body = rest
+        if skipping:
+            skipped = " || ".join(f"{a} >= {SKIP_HERE}" for a in skipping)
+            here = [a for a, c in zip(held, can, strict=True) if SKIP_HERE in c]
+            skipped_here = " || ".join(f"{a} == {SKIP_HERE}" for a in here) or "false"
+            none_applied = " && ".join(f"{a} != {PASS}" for a in held)
+            body = f"(({skipped}) && (({none_applied}) || ({skipped_here})) ? {SKIP_BELOW} : {rest})"
         # An anchor that fails ends the walk, unless one before it was skipped where it stands.
         for i in range(len(anchors) - 1, -1, -1):
             key, kind, name = anchors[i]
-            before = "".join(f" && {a} != {SKIP_HERE}" for a in held[:i])
-            stop = f"{_failed(held[i])}{before}"
             made = self.handler(kind, name, pattern[key], m, in_list)
-            body = let(held[i], made, f"({stop} ? {held[i]} : {body})")
+            fails = [f"{held[i]} == {code}" for code in (FAIL, NEGATED) if code in can[i]]
+            if not fails:
+                if held[i] not in body:
+                    continue
+                body = let(held[i], made, body)
+                continue
+            before = "".join(
+                f" && {a} != {SKIP_HERE}" for a, c in zip(held[:i], can[:i], strict=True) if SKIP_HERE in c
+            )
+            stop = (fails[0] if len(fails) == 1 else f"({' || '.join(fails)})") + before
+            if body == str(PASS) and not before and can[i] <= {PASS, FAIL, NEGATED}:
+                body = made  # nothing follows: how it ends is how the map ends
+            else:
+                body = let(held[i], made, f"({stop} ? {held[i]} : {body})")
         return body
 
     def handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
-        here, v = f"{q(name)} in {m}", self.names.new("v")
+        here, v = has(m, name), self.names.new("v")
         if kind == "X":
             return f"({here} ? {NEGATED} : {PASS})"
         if kind == "^":
@@ -508,12 +594,12 @@ class _Pattern:
                 e = self.names.new("e")
                 # `exists` takes in an element that cannot be decided when another one matches, as Kyverno would.
                 found = f"({v}.exists({e}, {self.element(one, e, True)} == {PASS}) ? {found} : {FAIL})"
-            return f"({here} ? {let(v, f'{m}[{q(name)}]', f'(type({v}) == list ? {found} : {FAIL})')} : {PASS})"
+            return f"({here} ? {let(v, at(m, name), f'(type({v}) == list ? {found} : {FAIL})')} : {PASS})"
         if kind == "" and pattern == "*":
-            return f"({here} && {m}[{q(name)}] != null ? {PASS} : {FAIL})"
+            return f"({get(m, name)} != null ? {PASS} : {FAIL})"
         if kind == "":
             return let(v, get(m, name), self.element(pattern, v, in_list))
-        inner = let(v, f"{m}[{q(name)}]", self.element(pattern, v, in_list))
+        inner = let(v, at(m, name), self.element(pattern, v, in_list))
         if kind == "=":
             return f"({here} ? {inner} : {PASS})"
         absent = SKIP_HERE if kind == "()" else PASS
@@ -563,7 +649,7 @@ class _Pattern:
     def traced_map(self, pattern: Obj, m: str, in_list: bool) -> str:
         anchors, ordered = self._sorted(pattern, in_list)
         # Before anything else Kyverno records, for each anchor of this map, whether the object has its key.
-        own = [f"({q(_anchor(k)[1])} in {m} ? 2 : 1)" if k in pattern else "0" for k in self.tracked]
+        own = [f"({has(m, _anchor(k)[1])} ? 2 : 1)" if k in pattern else "0" for k in self.tracked]
         start = self.names.new("rec")
 
         def rest(at: int, record: str) -> str:
@@ -590,7 +676,7 @@ class _Pattern:
         return let(start, "[" + ", ".join(["0", *own]) + "]", first(0, start, []))
 
     def traced_handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
-        here, v, r = f"{q(name)} in {m}", self.names.new("v"), self.names.new("r")
+        here, v, r = has(m, name), self.names.new("v"), self.names.new("r")
         if kind == "X" or (kind == "" and pattern == "*"):
             return self.plain(self.handler(kind, name, pattern, m, in_list))
         if kind == "^":
@@ -611,10 +697,10 @@ class _Pattern:
                 return let(rs, f"{v}.map({e}, {self.traced(pattern[at], e, True)})", body)
 
             walked = f"(type({v}) == list ? {each(0, self.plain(0))} : {self.plain(FAIL)})"
-            return f"({here} ? {let(v, f'{m}[{q(name)}]', walked)} : {self.plain(PASS)})"
+            return f"({here} ? {let(v, at(m, name), walked)} : {self.plain(PASS)})"
         if kind == "":
             return let(v, get(m, name), self.traced(pattern, v, in_list))
-        inner = let(v, f"{m}[{q(name)}]", self.traced(pattern, v, in_list))
+        inner = let(v, at(m, name), self.traced(pattern, v, in_list))
         if kind == "=":
             return f"({here} ? {inner} : {self.plain(PASS)})"
         absent = SKIP_HERE if kind == "()" else PASS
@@ -646,13 +732,16 @@ def pattern_status(pattern: Any, root: str, names: _Names | None = None, how: Re
         raise Refused("a pattern that is no map at its top")
     names, tracked = names or _Names(), _tracked(pattern)
     walk = _Pattern(names, how or Reading(), tracked)
-    if not tracked:
+    if not tracked:  # the object of a request is a map, so the walk starts inside it
+        made = walk.map(pattern, root, False)
+        if not uses(pattern, "X"):
+            return made
         s = names.new("s")
-        return let(s, walk.element(pattern, root), f"({s} == {NEGATED} ? {FAIL} : {s})")
+        return let(s, made, f"({s} == {NEGATED} ? {FAIL} : {s})")
     r = names.new("r")
     missing = " || ".join(f"{r}[{j + 1}] == 1" for j in range(len(tracked)))
     ended = f"({r}[0] == {NEGATED} ? {FAIL} : ({r}[0] == {FAIL} && ({missing}) ? {ERROR} : {r}[0]))"
-    return let(r, walk.traced(pattern, root), ended)
+    return let(r, walk.traced_map(pattern, root, False), ended)
 
 
 def any_pattern_status(patterns: Any, root: str, names: _Names | None = None, cli: bool = False) -> str:
@@ -667,7 +756,7 @@ def any_pattern_status(patterns: Any, root: str, names: _Names | None = None, cl
         if not isinstance(patterns[i], dict):
             raise Refused("a pattern that is no map at its top")
         # Each pattern is walked on its own, and an error of one is a failure of it, so nothing is recorded.
-        one = _Pattern(names, Reading(cli, float_patterns=True)).element(patterns[i], root)
+        one = _Pattern(names, Reading(cli, float_patterns=True)).map(patterns[i], root, False)
         body = let(held[i], one, f"({held[i]} == {PASS} ? {PASS} : {body})")
     return body
 
@@ -755,10 +844,12 @@ def _kind_term(text: str) -> str:
         terms.append(wildcard(group, "request.kind.group"))
     if version != "*":
         terms.append(wildcard(version, "request.kind.version"))
-    # A rule for pods is also held to a pod whose ephemeral containers are being set.
-    pod = 'request.kind.group == "" && request.kind.version == "v1" && request.kind.kind == "Pod"'
-    terms.append(f'(!has(request.subResource) || (request.subResource == "ephemeralcontainers" && {pod}))')
-    return " && ".join(t for t in terms if t != "true")
+    if kind in {"Pod", "*"} and group in {"*", ""} and version in {"*", "v1"}:
+        # A rule for pods is also held to a pod whose ephemeral containers are being set, and to no other part of it.
+        # Nothing else of any kind reaches the policy: its match constraints name no other subresource.
+        pod = 'request.kind.group == "" && request.kind.version == "v1" && request.kind.kind == "Pod"'
+        terms.append(f"(!has(request.subResource) || ({pod}))")
+    return " && ".join(t for t in terms if t != "true") or "true"
 
 
 def _block(block: Any, w: _Where, is_exclude: bool) -> str:
@@ -785,7 +876,11 @@ def _block(block: Any, w: _Where, is_exclude: bool) -> str:
             terms.append("request.operation in [" + ", ".join(q(str(o)) for o in operations) + "]")
     kinds = resources.get("kinds") or []
     if kinds:
-        terms.append("(" + " || ".join(f"({_kind_term(str(k))})" for k in kinds) + ")")
+        each = [_kind_term(str(k)) for k in kinds]
+        if "true" not in each:
+            terms.append(
+                each[0] if len(each) == 1 else "(" + " || ".join(f"({t})" if " && " in t else t for t in each) + ")"
+            )
     named = f'{root}.?metadata.?name.orValue("")'
     name = f'({named} != "" ? {named} : {root}.?metadata.?generateName.orValue(""))'
     if resources.get("name"):
@@ -849,12 +944,14 @@ def _filters(part: Any, w: _Where, is_exclude: bool) -> str:
         each = [_block(b, w, is_exclude) for b in part["any"]]
         if "true" in each:
             return "true"
-        return " || ".join(f"({t})" for t in each if t != "false") or "false"
+        each = [t for t in each if t != "false"]
+        return each[0] if len(each) == 1 else " || ".join(f"({t})" for t in each) or "false"
     if part.get("all"):
         each = [_block(b, w, is_exclude) for b in part["all"]]
         if "false" in each:
             return "false"
-        return " && ".join(f"({t})" for t in each if t != "true") or "true"
+        each = [t for t in each if t != "true"]
+        return each[0] if len(each) == 1 else " && ".join(f"({t})" for t in each) or "true"
     top = {k: part[k] for k in ("resources", "subjects", "roles", "clusterRoles") if part.get(k)}
     return _block(top, w, is_exclude)
 
@@ -1156,7 +1253,8 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
         if before != "false":
             variables.append({"name": "before", "expression": status("oldObject")})
             was_wrong = f'request.operation == "UPDATE" && oldObject != null && variables.before == {FAIL}'
-            was_wrong += "" if before == "true" else f" && ({before})"
+            # Where the rule matches by kind alone, the old object is matched whenever the new one is.
+            was_wrong += "" if before in {"true", matched} else f" && ({before})"
             passed = f"{passed} || ({was_wrong})"
     if errors_refuse and c.action == "Enforce":
         passed = f"({passed}) && {no_error}"
@@ -1303,9 +1401,141 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
     return "pass", ""
 
 
+LEGACY = ("ClusterPolicy", "Policy")
+
+
+def is_legacy(o: Any) -> bool:
+    return isinstance(o, dict) and o.get("kind") in LEGACY and str(o.get("apiVersion", "")).startswith("kyverno.io/")
+
+
+def with_action(policy: Obj, action: str | None) -> Obj:
+    """The policy with every validate rule set to enforce or to audit, or as it is written."""
+    if action not in {"enforce", "audit"}:
+        return policy
+    made = copy.deepcopy(policy)
+    spec = made.setdefault("spec", {})
+    spec["validationFailureAction"] = "Enforce" if action == "enforce" else "Audit"
+    for rule in spec.get("rules") or []:
+        if isinstance(rule, dict) and isinstance(rule.get("validate"), dict):
+            rule["validate"].pop("failureAction", None)
+    return made
+
+
+def report(
+    documents: Iterable[Any], plurals: Mapping[str, str] | None = None, action: str | None = None, cli: bool = False
+) -> dict[str, Any]:
+    """Every legacy policy among the documents, compiled: the rules with what became of each, and the objects."""
+    rules: list[dict[str, Any]] = []
+    objects: list[Obj] = []
+    names: set[tuple[str, str]] = set()
+    other = 0
+    for d in documents:
+        if not is_legacy(d):
+            other += 1
+            continue
+        for c in compile_policy(with_action(d, action), plurals, cli):
+            row: dict[str, Any] = {"policy": c.policy, "rule": c.rule, "written": c.how, "action": c.action}
+            if c.source != c.rule:
+                row["for"] = c.source
+            if c.objects:
+                row["compiled"] = c.name
+                row["objects"] = len(c.objects)
+            else:
+                row["notCompiled"] = c.refused
+            if c.notes:
+                row["notes"] = list(c.notes)
+            rules.append(row)
+            for o in c.objects:
+                key = (str(o["kind"]), str(o["metadata"]["name"]))
+                if key in names:
+                    raise Refused(
+                        f"two rules compile to {key[0]} {key[1]}: two policies of one name, or one given twice"
+                    )
+                names.add(key)
+                objects.append(o)
+    done = sum(1 for r in rules if "compiled" in r)
+    why: dict[str, int] = {}
+    for r in rules:
+        if "notCompiled" in r:
+            why[r["notCompiled"]] = why.get(r["notCompiled"], 0) + 1
+    return {
+        "summary": {
+            "rules": len(rules), "compiled": done, "notCompiled": len(rules) - done, "objects": len(objects),
+            "otherDocuments": other, "reasons": dict(sorted(why.items(), key=lambda kv: -kv[1])),
+        },
+        "rules": rules,
+        "objects": objects,
+    }  # fmt: skip
+
+
+def run_test(
+    spec: Obj, policies: Iterable[Any], resources: Iterable[Any], values: Obj | None = None
+) -> list[dict[str, Any]]:
+    """One ``kyverno-test.yaml``: each result it expects, against what the compiled rules say.
+
+    The rules are compiled for what ``kyverno test`` says, which is not in every case what the webhook says (it holds
+    the numbers of an object as floats). A row is ``ok``, ``differs``, or ``not determined`` with the reason: a rule
+    that is not compiled, an object the file does not have, or something only a cluster knows."""
+    compiled: dict[str, list[Compiled]] = {}
+    for p in policies:
+        if is_legacy(p):
+            meta = p.get("metadata") or {}
+            made = compile_policy(p, cli=True)
+            compiled[str(meta.get("name"))] = made
+            if meta.get("namespace"):
+                compiled[f"{meta['namespace']}/{meta.get('name')}"] = made
+    objects = [o for o in resources if isinstance(o, dict) and o.get("kind") and isinstance(o.get("metadata"), dict)]
+    labels = {str(n.get("name")): dict(n.get("labels") or {}) for n in (values or {}).get("namespaceSelector") or []}
+    rows: list[dict[str, Any]] = []
+    for r in spec.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        wanted = str(r.get("result"))
+        names = r.get("resources") or ([r["resource"]] if r.get("resource") else [])
+        for name in names:
+            row: dict[str, Any] = {"policy": str(r.get("policy")), "rule": str(r.get("rule")), "kind": r.get("kind"),
+                                   "resource": str(name), "expected": wanted}  # fmt: skip
+            rows.append(row)
+            rules = [c for c in compiled.get(row["policy"], []) if row["rule"] in {c.source, c.rule}]
+            if row["policy"] not in compiled or not rules:
+                row.update(outcome="not determined", why="no such legacy policy or validate rule among the files")
+                continue
+            space, _, short = str(name).rpartition("/")
+            found = [
+                o for o in objects
+                if str(o["metadata"].get("name")) == short and (not r.get("kind") or o.get("kind") == r.get("kind"))
+                and (not space or str(o["metadata"].get("namespace") or "") == space)
+                and (not r.get("namespace") or str(o["metadata"].get("namespace") or "default") == r["namespace"])
+            ]  # fmt: skip
+            if len(found) != 1:
+                row.update(outcome="not determined", why=f"{len(found)} objects of that kind and name among the files")
+                continue
+            o = found[0]
+            ns = str(o["metadata"].get("namespace") or ("default" if vap.resource_of(o)[3] else ""))
+            if ns and not o["metadata"].get("namespace"):
+                o = {**o, "metadata": {**o["metadata"], "namespace": ns}}
+            about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": labels.get(ns, {})}}
+            said = [status(c, vap.Request(o, namespace=about if ns else None)) for c in rules]
+            looked = [(word, why) for word, why in said if word != "not matched"]
+            if any(not c.objects for c in rules) and not any(w in {"pass", "fail", "skip", "error"} for w, _ in looked):
+                row.update(outcome="not determined", why=next(c.refused for c in rules if not c.objects))
+                row["got"] = "not compiled"
+                continue
+            decided = [(w, why) for w, why in looked if w != "undetermined" or len(looked) == 1]
+            got, why = decided[0] if decided else ("skip", "no rule looks at this object")
+            row["got"] = got
+            if got == "undetermined":
+                row.update(outcome="not determined", why=why)
+            elif got == wanted or (wanted == "skip" and not looked):
+                row["outcome"] = "ok"
+            else:
+                row.update(outcome="differs", why=why)
+    return rows
+
+
 def dumps(objects: Iterable[Obj]) -> str:
     return json.dumps(list(objects), indent=2, ensure_ascii=False)
 
 
-__all__ = ["Compiled", "Refused", "any_pattern_status", "autogen_rules", "compile_policy", "leaf", "match_expression",
-           "pattern_status", "status"]  # fmt: skip
+__all__ = ["Compiled", "Refused", "any_pattern_status", "autogen_rules", "compile_policy", "is_legacy", "leaf",
+           "match_expression", "pattern_status", "report", "run_test", "status", "with_action"]  # fmt: skip

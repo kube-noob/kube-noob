@@ -499,4 +499,61 @@ def decide_all(
     return total
 
 
-__all__ = ["BUILT_IN", "Decision", "Request", "Violation", "decide", "decide_all", "resource_of", "variables"]
+#: The controllers whose pods the API server asks a policy about only when they are made, later and one by one.
+_IN_SPEC = ("spec", "template")
+POD_OWNERS = {"Deployment": _IN_SPEC, "StatefulSet": _IN_SPEC, "DaemonSet": _IN_SPEC, "ReplicaSet": _IN_SPEC,
+              "ReplicationController": _IN_SPEC, "Job": _IN_SPEC,
+              "CronJob": ("spec", "jobTemplate", "spec", "template")}  # fmt: skip
+
+
+def pod_of(owner: Mapping[str, Any]) -> Obj | None:
+    """The pod a controller would make, as far as its template says: what a policy for pods is asked about."""
+    path = POD_OWNERS.get(str(owner.get("kind")))
+    if path is None or not str(owner.get("apiVersion", "")).startswith(("apps/", "batch/", "v1")):
+        return None
+    at: Any = owner
+    for key in path:
+        at = at.get(key) if isinstance(at, dict) else None
+    if not isinstance(at, dict) or not isinstance(at.get("spec"), dict):
+        return None
+    about = dict(at.get("metadata") or {}) if isinstance(at.get("metadata"), dict) else {}
+    about.pop("name", None)
+    about["generateName"] = f"{meta(owner).get('name') or ''}-"
+    if meta(owner).get("namespace"):
+        about["namespace"] = meta(owner)["namespace"]
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": about, "spec": at["spec"]}
+
+
+def admit(documents: Iterable[Any], policies: Sequence[Obj], bindings: Sequence[Obj], pods: bool = True) -> list[Obj]:
+    """Each object among the documents as a request to create it, and what the policies do with it.
+
+    A Namespace among the documents gives the labels a namespace selector reads; any object may be the parameter a
+    binding names. With ``pods``, the pod of each controller is asked about as well, since the API server asks a
+    policy for pods about that pod and not about the Deployment."""
+    docs = [d for d in documents if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]
+    spaces = {str(meta(d).get("name")): d for d in docs if d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"}
+    rows: list[Obj] = []
+    for d in docs:
+        asked = [(d, "")]
+        made = pod_of(d) if pods else None
+        if made is not None:
+            asked.append((made, f"the pod of {d.get('kind')}/{meta(d).get('name')}"))
+        for o, of in asked:
+            space = spaces.get(str(meta(o).get("namespace") or ("default" if resource_of(o)[3] else "")))
+            told = decide_all(policies, bindings, Request(o, namespace=space), docs)
+            row: Obj = {"kind": str(o.get("kind")), "name": str(meta(o).get("name") or meta(o).get("generateName")),
+                        "namespace": str(meta(o).get("namespace") or ""), "outcome": told.outcome}  # fmt: skip
+            if of:
+                row["of"] = of
+            if told.violations:
+                row["refusedBy"] = [{"policy": v.policy, "binding": v.binding, "message": v.message,
+                                     "actions": list(v.actions)} for v in told.violations]  # fmt: skip
+            if told.unknown:
+                row["notDetermined"] = list(dict.fromkeys(told.unknown))
+            row["policies"] = list(told.matched)
+            rows.append(row)
+    return rows
+
+
+__all__ = ["BUILT_IN", "Decision", "Request", "Violation", "admit", "decide", "decide_all", "pod_of", "resource_of",
+           "variables"]  # fmt: skip
