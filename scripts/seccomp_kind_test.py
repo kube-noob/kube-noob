@@ -90,11 +90,11 @@ def run(*words: str, stdin: str | None = None, cwd: Path | None = None) -> str:
     return p.stdout
 
 
-def fetch(address: str) -> bytes:
-    """A file from a fixed https address. The server says 503 now and then."""
+def fetch() -> bytes:
+    """Docker's profile. The server says 503 now and then."""
     for wait in (5, 15, 45, 0):
         try:
-            with urllib.request.urlopen(address, timeout=60) as r:
+            with urllib.request.urlopen(DOCKERS, timeout=60) as r:
                 held: bytes = r.read()
                 return held
         except OSError:
@@ -110,7 +110,7 @@ def rule(names: str, action: str = ALLOW, *args: tuple[str, int, int]) -> Obj:
 
 
 def profiles() -> dict[str, Obj]:
-    dockers = json.loads(fetch(DOCKERS))
+    dockers = json.loads(fetch())
     every = " ".join(sorted(syscalls.names("x64") - {"socket", "clone", "clone3", "mount", "bpf"}))
     clone = rule("clone", ALLOW, ("MASKED_EQ", NAMESPACES, 0))
     out = {

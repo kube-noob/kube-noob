@@ -2041,6 +2041,36 @@ wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note
 the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 
+### Does this image have what the pod asks it to run?
+
+The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
+cleaner, the image is smaller, and the pod never becomes ready.
+
+```bash
+docker save web:1.4 -o web.tar && mkdir web && tar -x -C web -f web.tar
+kube-noob build fits --image-layout web --image web:1.4 -f deployment.yaml
+```
+
+```text
+HIGH its readinessProbe runs curl in a shell, and the image has no such file: it never gets traffic
+```
+
+- `--image` is the image's name in the manifests. A container that names it by digest needs none.
+- It looks for the command, the exec probes and the `postStart` and `preStop` hooks of every container, init containers
+  too, in the container's own PATH and working directory, and asks whether its user may run them.
+- A script needs its interpreter, and `#!/bin/bash` in an image with only `sh` is a common one. A program built against
+  another libc needs a loader the image does not have. The node says `no such file or directory` about the script or the
+  program itself.
+- It says when the image's `USER` does not exist, and when the pod asks for `runAsNonRoot` and the user is only a name:
+  the kubelet does not start that.
+- Of a `sh -c` line it looks for the program only when the line is one plain command.
+- Where a volume is mounted over the place, or the image was not read whole, the answer is not determined.
+
+It exits 0 when everything is there, 1 when something is missing and 5 when the files do not settle it. An OpenShift SCC
+or an admission webhook can change the user, and this does not see that.
+
+CI starts the same pods on a real node, and what is said not to fit must fail there.
+
 ### What does this seccomp profile let through?
 
 A pod can name a profile of its own, and most start as a copy of Docker's. containerd and CRI-O do not read that file

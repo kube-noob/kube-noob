@@ -268,6 +268,17 @@ def test_what_is_accepted_is_what_was_seen(tmp_path: Path) -> None:
     assert fits.exit_code(run(tmp_path, pod(["web"]), accept=["x"])) == 5
 
 
+def test_hostile_text_does_not_reach_the_terminal(tmp_path: Path) -> None:
+    bad = "x\x1b[31m\u202e\nHIGH"
+    o = pod([bad], bad, readinessProbe={"exec": {"command": [bad]}})
+    o["metadata"]["name"] = bad
+    layout = image(tmp_path / "img", BASE, User=bad)
+    r = fits.report(layout, [o, pod(["x"], bad + "2")], [bad])
+    assert r["verdict"] == "does-not-fit"
+    for shown in (fits.text(r), json.dumps(r, ensure_ascii=False)):
+        assert not {"\x1b", "\u202e"} & set(shown) and "\nHIGH" not in shown
+
+
 def test_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     layout = image(tmp_path / "img", BASE)
     (tmp_path / "pod.json").write_text(json.dumps(pod(["gone"])))
