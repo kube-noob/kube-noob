@@ -2209,6 +2209,47 @@ MEDIUM the kubelet does not read 10-pids.yaml
 It exits 0 when nothing was found, 1 for a finding and 5 when a source is missing or cannot be read. CI gives a real
 kubelet different files, drop-in files and flags, and holds the answer to what the kubelet then says it uses.
 
+### What does this node's container runtime let through?
+
+The manifests are clean and the policies hold. On the node, somebody opened containerd on a TCP port for a debugging
+session, told it not to check the registry's certificate, and gave every container a device. No manifest shows any of it.
+
+```bash
+containerd config dump > containerd.toml && crictl info > info.json     # on the node
+kube-noob posture runtime --containerd containerd.toml --crictl-info info.json --hosts certs.d/
+
+crio status config > crio.toml                                          # the same for CRI-O
+kube-noob posture runtime --crio crio.toml --registries registries.conf --signature-policy policy.json -f pods.yaml
+```
+
+```text
+CRITICAL containerd takes commands at 0.0.0.0:2375 from anybody who reaches it
+HIGH images of registry.example.com:5000 are taken from whoever answers
+MEDIUM quay.io/acme/shop:1.4 runs without anybody having signed it
+```
+
+- **Who may give it commands:** a TCP address where it answers without asking for a client certificate, and a socket that
+  belongs to another user or group. Whoever can start containers is root on the node.
+- **What every container gets:** devices, capabilities and cgroups to write to. The parts of the runtime that change
+  containers before they start, such as NRI plugins and hooks, are named, and one that lies where others than root may
+  write is a finding.
+- **Where images come from:** a registry whose certificate is not checked or that is reached by plain HTTP, and a
+  `hosts.toml` that containerd cannot use and passes over with no more than a line in its log. Give `--hosts` once for
+  each directory that `config_path` names.
+- **Which images nobody signed:** CRI-O reads `policy.json`, where the closest entry decides alone. Give your images with
+  `--image` or `-f`. For an image without a registry in its name, `--registries` says where it is looked for. The
+  packages of CRI-O point it at `/etc/crio/policy.json`: a copy under another name stays open until you accept that it is
+  one. containerd has no such file.
+- `containerd config dump` shows its files, and the running one may have been started before they were changed.
+  `crictl info` shows that one, and without it the answer is not determined. It leaves out the running one's TCP address
+  and who owns its socket, and from containerd 2.0 on its registries and whether it answers at that address.
+- Give `registries.conf` first and then the files of `registries.conf.d` in the order of their names: a later one counts
+  over an earlier.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI changes the settings of a real
+containerd and a real CRI-O and holds the answers to them, asks containerd 1.6 to 2.x at its TCP address, and holds each
+rule about signatures to what `skopeo` does.
+
 ### Does this image have what the pod asks it to run?
 
 The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
