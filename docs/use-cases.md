@@ -2374,10 +2374,12 @@ HIGH 1 package with the same version and another content
 MEDIUM 1 package went back to an older version
 ```
 
-- **It reads** CycloneDX and SPDX 2 in JSON, and Trivy reports made with `--list-all-pkgs`. Make both with the same tool,
-  because tools name packages differently: with two of them the answer is not determined until you accept that.
+- **It reads** CycloneDX and SPDX 2 in JSON. Make both with the same tool, because tools name packages differently: with
+  two of them the answer is not determined until you accept that.
+- **Several versions beside each other** are common in npm. Where the lists do not say which copy became which, and one of
+  them may have gone back, the answer is not determined.
 - **Another content under one version** shows only for packages whose digest is in both lists. The report says for how
-  many that is. npm's own lists have one for each package, and image scanners for few.
+  many that is. `npm sbom` writes one for nearly every package, and image scanners for few.
 - **A shorter list is no clean-up.** Where the new one names no package of a kind the old one had, lost most of them, or is
   declared incomplete, the answer is not determined.
 - It does not say whether a version has a hole: scan the new image for that. With both images at hand, `build diff` also

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +103,133 @@ def test_several_versions_beside_each_other() -> None:
     assert names(ask(old, cdx("pkg:npm/ms@2.1.3")), "removed") == ["npm ms 2.0.0, 2.1.3>2.1.3"]
 
 
+@pytest.mark.parametrize(("before", "after", "verdict"), [
+    (["4.3.4"], ["4.3.5", "2.6.9"], "ok"), (["4.3.4"], ["4.3.4", "2.6.9"], "ok"),
+    (["2.6.9", "4.3.5"], ["4.3.5"], "ok"), (["2.6.9", "4.3.5"], ["4.3.4"], "not-determined"),
+    (["2.6.9", "4.3.5"], ["2.6.9"], "not-determined"), (["2.6.9", "4.3.5"], ["2.6.8", "4.3.5"], "at-risk"),
+    (["2.6.9", "4.3.5"], ["2.6.10", "4.3.4"], "at-risk"), (["4.3.5"], ["4.3.4", "2.6.9"], "not-determined"),
+])  # fmt: skip
+def test_which_copy_became_which(before: list[str], after: list[str], verdict: str) -> None:
+    old, new = (cdx(*(f"pkg:npm/debug@{v}" for v in held)) for held in (before, after))
+    assert ask(old, new)["verdict"] == verdict
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("pkg:golang/x/a@v1.30.0%2Bk3s2", "pkg:golang/x/a@v1.30.0%2Bk3s1"),
+    ("pkg:cargo/openssl-src@111.28.2%2B1.1.1w", "pkg:cargo/openssl-src@111.28.2%2B1.1.1a"),
+])  # fmt: skip
+def test_what_has_no_order_is_not_called_newer(old: str, new: str) -> None:
+    assert keys(ask(cdx(old), cdx(new)), "notDetermined") == {"order"}
+
+
+def test_go_toolchains_and_common_endings_have_an_order() -> None:
+    for ecosystem, rising in (("golang", ["go1.21", "go1.22rc1", "go1.22", "go1.22.1"]), ("golang", ["1.22", "1.22.1"]),
+                              ("maven", ["31.1-jre", "33.0-jre"]), ("maven", ["5.3.9.RELEASE", "5.3.10.RELEASE"]),
+                              ("nuget", ["1.0.0-beta.2", "1.0.0", "1.0.0.1"])):  # fmt: skip
+        assert [sbom_diff.compare(ecosystem, b, a) for a, b in pairwise(rising)] == [1] * (len(rising) - 1)
+    assert sbom_diff.compare("maven", "31.1-jre", "31.1-android") is None
+
+
+# -- names, groups, epochs and processors -----------------------------------------------------------------------------
+
+
+def test_another_distribution_and_a_lost_package_url_do_not_hide_an_older_version() -> None:
+    r = ask(cdx("pkg:deb/debian/openssl@3.0.15-1"), cdx("pkg:deb/ubuntu/openssl@3.0.2-1"))
+    assert keys(r, "findings") == {"older"} and keys(r, "notDetermined") == {"system"}
+    bare = cdx("pkg:npm/a@1.0.0", "pkg:npm/left@1.0.0")
+    del bare["components"][1]["purl"]
+    r = ask(cdx("pkg:npm/a@1.0.0", "pkg:npm/left@2.0.0"), bare)
+    assert keys(r, "notDetermined") == {"moved"}
+
+
+def test_the_group_counts_without_a_package_url() -> None:
+    def two(a: str, b: str) -> Obj:
+        o = cdx("pkg:npm/x@1.0.0")
+        o["components"] = [
+            {"type": "library", "group": g, "name": "core", "version": v} for g, v in (("a", a), ("b", b))
+        ]
+        return o
+
+    assert keys(ask(two("2.0", "1.0"), two("1.0", "2.0")), "findings") == {"older"}
+
+
+def test_an_epoch_that_stands_only_in_the_package_url() -> None:
+    low, high = cdx("pkg:deb/debian/a@9.0-1"), cdx("pkg:deb/debian/a@1.0-1?epoch=1")
+    assert ask(low, high)["verdict"] == "ok" and keys(ask(high, low), "findings") == {"older"}
+
+
+def test_each_processor_is_held_to_itself() -> None:
+    old = cdx("pkg:deb/debian/a@2?arch=amd64", "pkg:deb/debian/a@1?arch=i386")
+    new = cdx("pkg:deb/debian/a@1?arch=amd64", "pkg:deb/debian/a@2?arch=i386")
+    assert names(ask(old, new), "older") == ["deb a:amd64 2>1"]
+    assert ask(cdx("pkg:deb/debian/a@1?arch=all"), cdx("pkg:deb/debian/a@2?arch=amd64"))["verdict"] == "ok"
+
+
+# -- everything that is listed counts ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["container", "firmware", "Library", "machine-learning-model", "platform", "nonsense"])
+def test_no_type_is_passed_over(kind: str) -> None:
+    def one(version: str) -> Obj:
+        return {**cdx(), "components": [{"type": kind, "name": "x", "version": version}]}
+
+    assert keys(ask(one("2.0"), one("1.0")), "findings") == {"older"}
+
+
+def test_no_depth_is_passed_over() -> None:
+    def deep(version: str, in_the_top: bool) -> Obj:
+        held: Obj = {"type": "library", "name": "x", "version": version}
+        for n in range(30):
+            held = {"type": "library", "name": f"n{n}", "version": "1.0", "components": [held]}
+        o = cdx("pkg:npm/a@1.0.0")
+        if in_the_top:
+            o["metadata"]["component"]["components"] = [held]
+        else:
+            o["components"].append(held)
+        return o
+
+    for top in (True, False):
+        assert keys(ask(deep("2.0", top), deep("1.0", top)), "findings") == {"older"}
+
+
+def test_files_are_counted_and_told() -> None:
+    o = {**cdx("pkg:npm/a@1.0.0")}
+    o["components"].append({"type": "file", "name": "/bin/x", "hashes": [{"alg": "SHA-256", "content": A}]})
+    assert any("single files are listed too, 1 and 1" in n for n in ask(o, o)["notes"])
+
+
+def test_what_packages_were_found_in_is_no_package() -> None:
+    o = cdx("pkg:npm/a@1.0.0")
+    o["components"].append({"type": "application", "name": "app/package-lock.json"})
+    assert ask(o, o)["verdict"] == "ok"
+
+
+def test_a_version_the_tool_did_not_know_is_none() -> None:
+    for word in ("NOASSERTION", "UNKNOWN", "(devel)"):
+        o = cdx("pkg:npm/a")
+        o["components"][0]["version"] = word
+        assert "no-version:new" in keys(ask(o, o), "notDetermined")
+    o = cdx("pkg:npm/a@1.0.0")
+    o["components"][0]["version"] = "2.0.0"
+    assert "two-versions:new" in keys(ask(o, o), "notDetermined")
+
+
+def test_two_lists_in_the_wrong_order() -> None:
+    old, new = cdx("pkg:npm/a@1.0.0"), cdx("pkg:npm/a@1.0.0")
+    old["metadata"]["component"]["version"], new["metadata"]["component"]["version"] = "2.4", "2.3"
+    assert keys(ask(old, new), "notDetermined") == {"itself"} and ask(new, old)["verdict"] == "ok"
+
+
+def test_only_sboms_are_read() -> None:
+    for o in ({"SchemaVersion": 2, "ArtifactName": "x", "Results": []}, {"matches": [], "source": {}}, [1], {}):
+        with pytest.raises(reports.ReportError):
+            sbom_diff.read("x", json.dumps(o))
+
+
+def test_a_long_name_of_a_tool_takes_no_time() -> None:
+    assert ask(spdx("pkg:npm/a@1.0.0", tool="x" + "-1" * 400_000 + "!"), spdx("pkg:npm/a@1.0.0"))["verdict"] != "ok"
+
+
 def test_one_package_under_two_spellings_of_pypi() -> None:
     assert ask(cdx("pkg:pypi/Ruamel.Yaml@1.0"), cdx("pkg:pypi/ruamel-yaml@1.0"))["packages"]["added"] == []
 
@@ -119,9 +247,52 @@ def test_another_content_under_the_same_version(make: Any) -> None:
 
 def test_a_digest_on_one_side_or_for_another_processor_says_nothing() -> None:
     r = ask(cdx(("pkg:npm/left@1.0.0", A)), cdx("pkg:npm/left@1.0.0"))
-    assert r["verdict"] == "ok" and "0 package version(s) have a digest in both lists." in r["limits"]
+    assert r["verdict"] == "ok" and "0 package version(s) have a strong digest in both lists." in r["limits"]
     one, other = (("pkg:deb/debian/a@1?arch=amd64", A), ("pkg:deb/debian/a@1?arch=arm64", B))
     assert ask(cdx(one), cdx(other))["verdict"] == "ok"
+
+
+def test_digests_in_the_places_and_spellings_tools_use() -> None:
+    def one(digest: str, alg: str = "SHA-256") -> Obj:
+        o = cdx("pkg:pypi/requests@2.32.0")
+        held = [{"alg": alg, "content": digest}]
+        o["components"][0]["externalReferences"] = [{"type": "distribution", "url": "https://x", "hashes": held}]
+        return o
+
+    assert keys(ask(one(A), one(B)), "findings") == {"content"}
+    assert keys(ask(one("sha256:" + A), one("sha256:" + B)), "findings") == {"content"}
+    assert keys(ask(one("1" * 96, "BLAKE2b-384"), one("2" * 96, "BLAKE2b-384")), "findings") == {"content"}
+
+
+def test_another_content_beside_the_old_one() -> None:
+    left = "pkg:npm/left@1.0.0"
+    r = ask(cdx((left, A), (left, A)), cdx((left, A), (left, B)))
+    assert (r["verdict"], keys(r, "notDetermined")) == ("not-determined", {"content-more"})
+    assert ask(cdx((left, A), (left, B)), cdx((left, A)))["verdict"] == "ok"
+
+
+def test_a_snapshot_is_meant_to_change() -> None:
+    snapshot = "pkg:maven/g/a@1.0-SNAPSHOT"
+    r = ask(cdx((snapshot, A)), cdx((snapshot, B)))
+    assert r["verdict"] == "ok" and any("meant to move" in n for n in r["notes"])
+
+
+def test_what_is_accepted_is_what_was_seen() -> None:
+    def pair(*archs: str) -> tuple[Obj, Obj]:
+        one = [(f"pkg:deb/debian/a@1?arch={x}", A) for x in ("amd64", "arm64")]
+        two = [(u, B if u.endswith(archs) else A) for u, _ in one]
+        return cdx(*one), cdx(*two)
+
+    key = ask(*pair("amd64"))["findings"][0]["acceptAs"]
+    assert ask(*pair("amd64"), accept=[key])["verdict"] == "ok"
+    assert ask(*pair("amd64", "arm64"), accept=[key])["verdict"] == "at-risk"
+    many = [f"pkg:deb/debian/p{n}@1" for n in range(9)]
+    gone = [
+        ask(cdx("pkg:npm/b@1.0.0", *many[:n]), cdx("pkg:npm/b@1.0.0"))["notDetermined"][0]["acceptAs"] for n in (1, 9)
+    ]
+    assert gone[0] != gone[1]
+    nothing = ask(cdx("pkg:npm/b@1.0.0"), cdx())
+    assert nothing["notDetermined"] == [] and nothing["verdict"] == "not-determined"
 
 
 def test_digests_too_weak_to_tell_are_not_held() -> None:
@@ -140,6 +311,9 @@ def test_a_kind_of_package_that_is_missing_is_not_called_removed_and_fine() -> N
     old = cdx("pkg:deb/debian/a@1", "pkg:npm/b@1.0.0")
     r = ask(old, cdx("pkg:npm/b@1.0.0"))
     assert (r["verdict"], keys(r, "notDetermined")) == ("not-determined", {"gone:deb"})
+    assert keys(
+        ask(cdx(*[f"pkg:deb/debian/p{n}@1" for n in range(19)]), cdx("pkg:deb/debian/p1@1")), "notDetermined"
+    ) == {"fewer:deb"}
     many = [f"pkg:npm/p{n}@1.0.0" for n in range(30)]
     assert keys(ask(cdx(*many), cdx(*many[:10])), "notDetermined") == {"fewer:npm"}
     assert ask(cdx(*many), cdx(*many[:20]))["verdict"] == "ok"
@@ -160,9 +334,15 @@ def test_two_tools_and_two_images() -> None:
     assert keys(ask(one, cdx("pkg:npm/b@1.0.0", tool="trivy")), "notDetermined") == {"tools"}
     assert keys(ask(one, spdx("pkg:npm/b@1.0.0")), "notDetermined") >= {"tools"}
     assert ask(spdx("pkg:npm/b@1.0.0"), spdx("pkg:npm/b@1.0.0", tool="syft-1.10.0"))["verdict"] == "ok"
+    nameless = cdx("pkg:npm/b@1.0.0", tool=None)
+    assert keys(ask(nameless, nameless), "notDetermined") == {"tools"}
     other = cdx("pkg:npm/b@1.0.0", image="registry.example.com/other:1")
     assert keys(ask(one, other), "notDetermined") == {"images"}
     assert ask(one, cdx("pkg:npm/b@1.0.0", image="registry.example.com/shop:2@sha256:" + A))["verdict"] == "ok"
+    for a, b, same in (("shop-2.3", "shop-2.4", True), ("@acme/shop@1", "@acme/shop@2", True), ("localhost:5000/a:1",
+                       "localhost:5000/a", True), ("@acme/shop", "@acme/other", False)):  # fmt: skip
+        r = ask(cdx("pkg:npm/b@1.0.0", image=a), cdx("pkg:npm/b@1.0.0", image=b))
+        assert (r["verdict"] == "ok") == same, (a, b)
 
 
 def test_a_package_without_a_version() -> None:
@@ -208,7 +388,7 @@ def test_semver_puts_versions_in_the_order_its_own_text_gives() -> None:
     for n, a in enumerate(rising):
         for m, b in enumerate(rising):
             assert sbom_diff.compare("npm", a, b) == (n > m) - (n < m)
-    assert sbom_diff.compare("npm", "1.0.0+a", "1.0.0+b") == 0
+    assert sbom_diff.compare("npm", "1.0.0+a", "1.0.0+b") is None
     assert sbom_diff.compare("npm", "latest", "1.0.0") is None
 
 

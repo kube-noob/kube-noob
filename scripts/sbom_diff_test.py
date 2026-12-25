@@ -9,7 +9,6 @@ versions.
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import sys
@@ -46,6 +45,11 @@ def listed(kind: str, image: str) -> dict[str, set[str]]:
     return out
 
 
+def later(a: str, b: str) -> bool:
+    order = [shutil.which("dpkg") or "dpkg", "--compare-versions", a, "gt", b]
+    return subprocess.run(order, check=False).returncode == 0
+
+
 def main() -> int:
     for title, (before, after) in PAIRS.items():
         kind = title.partition(",")[0]
@@ -70,20 +74,21 @@ def main() -> int:
             expect(f"{told}: added and removed", (got["added"], got["removed"]) == (added, removed),
                    f"{wrong_ones}; {len(added)} and {len(removed)}")  # fmt: skip
             changed = got["newer"] | got["older"] | got["changed"]
-            expect(f"{told}: other versions", changed == other and not got["changed"],
+            # Every pair is of one release line, so all that changed is newer, and older the other way round.
+            expect(f"{told}: other versions", changed == other == got["newer"],
                    f"{sorted(changed ^ other)}; {len(got['newer'])} newer, {len(got['older'])} older")  # fmt: skip
+            versions = {p["name"].partition(" ")[2]: (p["before"], p["after"]) for p in r["packages"]["newer"]}
+            wrong = [n for n in changed & other if versions.get(n) != tuple(", ".join(sorted(t[n])) for t in truth)]
+            expect(f"{told}: the versions themselves", not wrong, [(n, versions.get(n)) for n in wrong[:5]])
             if kind == "dpkg":
-                wrong = []
-                for name in changed:
-                    (x,), (y,) = truth[0][name], truth[1][name]
-                    order = [shutil.which("dpkg") or "dpkg", "--compare-versions", y, "gt", x]
-                    newer = subprocess.run(order, check=False).returncode == 0
-                    wrong += [name] if newer != (name in got["newer"]) else []
+                pairs = [(n, *(sorted(t[n]) for t in truth)) for n in changed & other]
+                wrong = [n for n, x, y in pairs if len(x) == len(y) == 1 and not later(y[0], x[0])]
                 expect(f"{told}: the order", not wrong, wrong)
-            open_ = [u["what"] for u in r["notDetermined"]]
-            expect(f"{told}: nothing is left open", not open_, open_)
-            expect(f"{told}: the other way round", bool(back["findings"]) and back["verdict"] == "at-risk",
-                   json.dumps([f["title"] for f in back["findings"]]))  # fmt: skip
+            said = [x.get("title") or x["what"] for x in (*r["findings"], *r["notDetermined"])]
+            expect(f"{told}: an ordinary release is fine", r["verdict"] == "ok" and not said, said)
+            older = {p["name"].partition(" ")[2] for p in back["packages"]["older"] if p["name"].startswith(f"{eco} ")}
+            expect(f"{told}: the other way round", older == other and back["verdict"] == "at-risk",
+                   f"{sorted(older ^ other)}; {[f['title'] for f in back['findings']]}")  # fmt: skip
             expect(f"{told}: with itself", same["verdict"] == "ok" and not any(same["packages"].values()),
                    same["packages"])  # fmt: skip
     return 1 if failed else 0
