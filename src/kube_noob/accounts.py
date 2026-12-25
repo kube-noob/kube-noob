@@ -150,7 +150,7 @@ class _Known:
         return "namespace"
 
 
-def _known(files: Sequence[tuple[str, Sequence[Document]]], read: _Reading) -> _Known:
+def _account_known(files: Sequence[tuple[str, Sequence[Document]]], read: _Reading) -> _Known:
     accounts: dict[str, set[str]] = defaultdict(set)
     for o in read.inv.of("ServiceAccount"):
         accounts[ap._ns(o)].add(ap._name(o))
@@ -416,7 +416,7 @@ def report(
     read = _Reading(files)
     cluster = read.cluster()
     notes: list[str] = []
-    found = list(_waiting(read, cluster, _known(files, read), notes))
+    found = list(_waiting(read, cluster, _account_known(files, read), notes))
     if log is not None:
         found += _unused(read, cluster, log, every_api_server, notes)
     for kind in ("ClusterRoleBinding", "RoleBinding"):
