@@ -773,15 +773,26 @@ def _row(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options,
     return row
 
 
-def _notes(rule: Obj) -> list[str]:
+def _existing(policy: Obj, rule: Obj) -> bool:
+    """Whether Kyverno generates for triggers that were there before the policy: said on the rule, or (the older
+    way) on the policy."""
+    spec = policy.get("spec") or {}
+    return rule["generate"].get("generateExisting") is True or spec.get("generateExisting") is True
+
+
+def _notes(policy: Obj, rule: Obj) -> list[str]:
     gen = rule["generate"]
     notes = []
-    if gen.get("generateExisting") is not True and not (rule.get("generate") or {}).get("generateExisting"):
-        notes.append("generateExisting is not set: Kyverno generates for a trigger made after the policy, and this "
-                     "is worked out for every trigger there is")  # fmt: skip
+    if not _existing(policy, rule):
+        notes.append(
+            "generateExisting is not set: Kyverno generates for a trigger made after the policy, and this is worked "
+            "out for every trigger there is"
+        )
     if gen.get("synchronize") is True and gen.get("orphanDownstreamOnPolicyDelete") is not True:
-        notes.append("Kyverno deletes what this rule generated when the policy or the trigger is deleted; a file "
-                     "in Git stays until it is taken out")  # fmt: skip
+        notes.append(
+            "Kyverno deletes what this rule generated when the policy or the trigger is deleted; a file in Git "
+            "stays until it is taken out"
+        )
     return notes
 
 
@@ -813,9 +824,9 @@ def materialize(policies: Iterable[Any], source: Source, options: Options | None
         listed.append({
             "policy": str(_meta(policy).get("name") or ""), "rule": str(rule.get("name") or ""),
             "triggers": matched, "refused": refusal,
-            "synchronize": gen.get("synchronize") is True, "generateExisting": gen.get("generateExisting") is True,
+            "synchronize": gen.get("synchronize") is True, "generateExisting": _existing(policy, rule),
             "orphanDownstreamOnPolicyDelete": gen.get("orphanDownstreamOnPolicyDelete") is True,
-            "notes": _notes(rule),
+            "notes": _notes(policy, rule),
         })  # fmt: skip
     _own_output(rows)
     _collisions(rows)

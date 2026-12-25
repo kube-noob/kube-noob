@@ -615,7 +615,9 @@ def main() -> int:
         print("DIFFERENT:", d)
     if args.record and not different:
         kept = {"source": "Kyverno 1.19.2, pkg/engine/jmespath and pkg/engine/variables", "cases": record}
-        args.record.write_text(json.dumps(kept, ensure_ascii=False, indent=0) + "\n", encoding="utf-8")
+        lines = ",\n".join(json.dumps(c, ensure_ascii=True, sort_keys=True) for c in record)
+        text = '{"source": ' + json.dumps(kept["source"]) + ', "cases": [\n' + lines + "\n]}\n"
+        args.record.write_text(text, encoding="utf-8")
         print(f"recorded {len(record)} cases in {args.record}")
     if different:
         print(f"FAILED: {different} answers differ from Kyverno's")

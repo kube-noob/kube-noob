@@ -422,3 +422,12 @@ def test_the_check_does_not_call_a_masked_value_a_drift() -> None:
     assert checked["resources"][0]["state"] == "notDetermined" and kg.exit_code(report, checked) == 5
     report = kg.materialize([policy(config_map(synchronize=True, data={"metadata": {"labels": {}}}))], source)
     assert kg.check(report, source)["resources"][0]["state"] == "present"  # what is masked is not what is compared
+
+
+def test_when_kyverno_generates_and_what_it_deletes_are_notes_on_the_rule() -> None:
+    plain = run(config_map(synchronize=True, data={}), [SPACE])["rules"][0]
+    assert not plain["generateExisting"] and len(plain["notes"]) == 2
+    made = policy(config_map(synchronize=True, orphanDownstreamOnPolicyDelete=True, data={}))
+    made["spec"]["generateExisting"] = True  # the older place for it, which the library still uses
+    said = kg.materialize([made], kg.FileSource([SPACE]))["rules"][0]
+    assert said["generateExisting"] and said["orphanDownstreamOnPolicyDelete"] and said["notes"] == []
