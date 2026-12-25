@@ -2693,6 +2693,77 @@ followed at all; and whatever the controller does that its command line does not
 configuration and not policy: `--exclude-namespace kyverno-defaults` leaves out the four namespaces its default
 installation does. A policy Kyverno's own admission check would refuse is not always refused here.
 
+### Keep your Kyverno mutate rules, and see what they change before a cluster does
+
+A mutate rule is the harder half of leaving Kyverno: nobody reads a wrong default, the pods just run with it. The
+mutate rules of each policy are compiled into one MutatingAdmissionPolicy and its binding, and `policy mutate` applies
+them to your manifests from files:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml --mutating-api v1beta1
+kube-noob policy mutate -p policies/ -f k8s/ --diff
+```
+
+`--diff` prints what would change in each object and nothing else; without it the objects are printed as they would
+leave. Exit code 1 means a policy refuses an object, 5 that an object could not be determined. A MutatingAdmissionPolicy
+is `v1` from Kubernetes 1.36 (the default) and `v1beta1` on 1.34 and 1.35, where the API has to be turned on.
+
+Compiled today: `patchStrategicMerge` with `+()`, `()` and `<()`, also on the elements of a list; lists merged by a
+key; the rules Kyverno writes for Deployments, Jobs and CronJobs; preconditions; `patchesJson6902` with `add`, `remove`
+and `replace`; a variable `{{ }}` in a patch, as a whole value or inside a text; and a `foreach` of two shapes. Of the
+83 mutate rules in Kyverno's own policy library, 45 compile today.
+
+A `foreach` is compiled where the patches of two elements cannot meet. Kyverno makes each element's patch on the
+object the one before it left; a patch worked out from the object as it came gives the same object only when every
+element changes a place of its own. Two shapes are sure of that: a `patchesJson6902` whose path goes through
+`{{elementIndex}}`, and a `patchStrategicMerge` that is one element of one list picked by
+`(name): "{{ element.name }}"`. A `remove` at the index itself needs `order: Descending`. Any other `foreach` is
+refused when compiling, with the reason.
+
+Not compiled, and listed with the reason: a `context` (13 rules of the library, 4 of them inside a `foreach`), a
+variable about who asks, a `foreach` of another shape (3), a rule after a rule that is not compiled where both can be
+for one kind (3), seven rules with one construct each, and `targets` (12).
+
+A rule with `targets` changes objects that are already there. No admission policy of Kubernetes does that, and in a
+cluster it takes a controller: `policy compile` says so by name and writes nothing for it. From files, `policy mutate`
+reads such a rule for each object given against the other objects given, and prints after the rest which of them it
+would change and into what, each with the rule and the object that sets it off. Six of the library's twelve such rules
+are followed; the others look something up, or ask who is asking. A target picked by a `selector` is not followed, and
+where two targets change one object nothing is said about the order.
+
+The rules of one policy stay one policy, in order, because that is the only order the API server keeps. Two policies
+that depend on each other were never in a sure order in Kyverno either.
+
+The claim is that a compiled rule leaves the object Kyverno 1.19 left, so that is what was measured.
+
+- The library's rules on their own test objects and on copies of them with parts changed, against Kyverno's command
+  line: 276 pairs, 257 the same object, 19 refused on purpose, none different.
+- Made-up policies on made-up objects, against the same, with variables, `foreach` and `targets` among them: 11,196
+  pairs, 9,794 the same, 1,402 refused on purpose, none different. The run before had 13 different, all from a
+  variable in an element of a list that its own anchor takes out of the patch; that is fixed and is a test.
+- Made-up rules with `targets` alone: 2,840 pairs of a rule and an object that was already there, 2,594 the same (314
+  changed), 246 refused on purpose, none different. Kyverno's command line prints only the targets it changed, so an
+  error of its own on a target looks like leaving it alone; 418 of the pairs are of that kind.
+- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,040 pairs, the same on
+  each. The server takes all 364 objects that the library and 144 made-up policies compile to.
+
+Refused on purpose means the expression fails and the request is refused, with a message that says why; it never
+means the object passes unchanged. It happens where Kyverno itself does something no patch says. Its merge walks every
+list that has a merge key, whether the patch names it or not, and keeps one of two elements with one key: after any
+`patchStrategicMerge`, two environment variables of one name in a container are one, and so are two host aliases of
+one address. A compiled policy does not do that to your pods. It refuses the object instead, and Kyverno would have
+changed it.
+
+What this does not do. The API server reads an object of its own kinds back into that kind between two mutations, so
+a second rule of a policy does not see an empty map the first one left, and a patch that adds a field the kind does
+not have is refused where Kyverno's was dropped in silence. `failurePolicy: Ignore` is compiled as `Fail`. The
+compiled policy runs once in a request (`reinvocationPolicy: Never`); Kyverno ran again where another webhook changed
+the object after it. `v1` could not be tried on a server: 1.35 serves `v1beta1`. And the files do not know the
+defaults the API server fills in before it asks a policy.
+
+`policy test` runs the mutate results of a `kyverno-test.yaml` too: the rule has to change the object, and the policy
+has to leave the object the test names under `patchedResources`.
+
 ### Would the API server take this? Admission policies in CI
 
 A ValidatingAdmissionPolicy is only ever tried by applying to a cluster that has it. From files:

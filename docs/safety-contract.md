@@ -325,6 +325,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_policy_cleanup` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_policy_compile` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_policy_materialize` calls `sanitize.one_line`
+- `kube_noob/cli.py` `_policy_mutate` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_policy_test` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_posture_drift` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`

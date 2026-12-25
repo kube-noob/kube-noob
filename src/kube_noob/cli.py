@@ -3588,14 +3588,16 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
 
     pco = psub.add_parser(
         "compile",
-        help="Kyverno's legacy validate rules as ValidatingAdmissionPolicies of Kubernetes itself, rule by rule",
+        help="Kyverno's legacy validate and mutate rules as admission policies of Kubernetes itself, rule by rule",
         description="Kyverno 1.20 no longer runs ClusterPolicy and Policy. This compiles each of their validate rules "
         "(validate.cel, pattern, anyPattern, deny and foreach, with match and exclude, preconditions, context, anchors "
         "and the rules Kyverno writes for pod controllers) into a ValidatingAdmissionPolicy and its binding that "
-        "decide as Kyverno 1.19 does, with nothing to install. A rule is compiled exactly or not at all: what is not "
-        "compiled is listed with the reason. Nothing "
-        "is applied. Exit codes: 0 every validate rule is compiled, 1 at least one is not (the others are still "
-        "written), 2 a usage error. Example: kube-noob policy compile -f policies/ -o admission.yaml",
+        "decide as Kyverno 1.19 does, and the mutate rules of each policy (patchStrategicMerge with its anchors, "
+        "patchesJson6902, foreach) into one MutatingAdmissionPolicy and its binding that leave the object Kyverno "
+        "1.19 leaves, with nothing to install. A rule is compiled exactly or not at all: what is not compiled is "
+        "listed with the reason. Nothing is applied. Exit codes: 0 every validate and mutate rule is compiled, 1 at "
+        "least one is not (the others are still written), 2 a usage error. Example: kube-noob policy compile "
+        "-f policies/ -o admission.yaml",
     )
     pco.add_argument("-f", "--file", action="append", required=True, help="policy YAML, a directory or -; repeat")
     pco.add_argument("-o", "--output", help="write the policies and bindings here as YAML (default: stdout)")
@@ -3632,6 +3634,34 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="a file of ConfigMaps whose data is written into the policies that read them by a context; repeat. "
         "Without it such a policy reads the ConfigMap in the cluster, as its parameter",
     )
+    pco.add_argument(
+        "--mutating-api",
+        choices=["v1", "v1beta1"],
+        default="v1",
+        help="the API version the MutatingAdmissionPolicies of mutate rules are written in: v1 is served by Kubernetes "
+        "1.36 or newer, v1beta1 by 1.34 and 1.35 with that API turned on (default v1)",
+    )
+    pmu = psub.add_parser(
+        "mutate",
+        help="What would the mutating admission policies make of these manifests? The changed manifests, from files",
+        description="Applies, without a cluster, MutatingAdmissionPolicies and their bindings to each object as a "
+        "request to create it, and prints the objects as they leave. Legacy Kyverno policies among the policy files "
+        "are compiled first, so this shows what their mutate rules would change. An object that a rule which is not "
+        "compiled is for is not determined, and the rule is named: Kyverno might have changed it. Neither is an "
+        "object that two policies leave differently depending on which comes first, since nothing promises an order "
+        "between policies. With --diff only what changed is printed. A Kyverno rule with targets, which "
+        "changes objects that are already there, is read for each object given against the others: the objects it "
+        "would change are printed after the rest, each with the rule and the object that sets it off. The object is "
+        "taken as written: the API server fills in defaults before it asks a policy. Exit codes: 0 every object is "
+        "determined, 1 a policy refuses an object, 5 none is refused and one is not determined, 2 a usage error. "
+        "Example: kube-noob policy mutate -p policies/ -f k8s/ --diff",
+    )
+    pmu.add_argument(
+        "-p", "--policy", action="append", required=True, help="policies and bindings: YAML or a directory"
+    )
+    pmu.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    pmu.add_argument("--diff", action="store_true", help="print a unified diff of each object that changes")
+    pmu.add_argument("-o", "--output", help="write the objects as they leave here as YAML (default: stdout)")
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
@@ -6744,6 +6774,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_migrate(a, fmt)
     if a.policy_cmd == "compile":
         return _policy_compile(a, fmt)
+    if a.policy_cmd == "mutate":
+        return _policy_mutate(a, fmt)
     if a.policy_cmd == "test":
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
@@ -7010,26 +7042,40 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
         ]
         action = None if a.action == "as-written" else a.action
-        held = {
-            (
-                str((o.get("metadata") or {}).get("namespace") or "default"),
-                str((o.get("metadata") or {}).get("name")),
-            ): o
-            for o in (_objects_of(_yaml_files(a.config_maps)) if a.config_maps else [])
-            if isinstance(o, dict) and o.get("kind") == "ConfigMap"
-        }
+        held = _config_maps(_objects_of(_yaml_files(a.config_maps)) if a.config_maps else [])
         if a.config_maps and not held:
             raise ConfigError("no ConfigMap among the files of --config-map")
         defaults = "kyverno-defaults" in a.exclude_namespaces
         rep = kc.report(
-            _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults,
+            _objects_of(_yaml_files(a.file)),
+            plurals,
+            action,
+            exclude_namespaces=skipped,
+            kyverno_kinds=defaults,
             config_maps=held,
+        )
+        from kube_noob import kyverno_mutate as km
+
+        changing = km.report(
+            _objects_of(_yaml_files(a.file)), plurals, version=a.mutating_api, exclude_namespaces=skipped,
+            kyverno_kinds=defaults, config_maps=held,
         )  # fmt: skip
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]
-    if not summary["rules"]:
-        raise ConfigError("no validate rule of a kyverno.io ClusterPolicy or Policy among the files")
+    mutating_rules = changing["summary"]
+    if not summary["rules"] and not mutating_rules["rules"]:
+        raise ConfigError("no validate or mutate rule of a kyverno.io ClusterPolicy or Policy among the files")
+    # One answer for both kinds of rule: the counts are of all of them, and the mutate rules are counted apart too.
+    rep["rules"] += changing["rules"]
+    rep["objects"] += changing["objects"]
+    for word in ("rules", "compiled", "notCompiled", "objects"):
+        summary[word] += mutating_rules[word]
+    for reason, count in mutating_rules["reasons"].items():
+        summary["reasons"][reason] = summary["reasons"].get(reason, 0) + count
+    summary["mutate"] = {k: mutating_rules[k] for k in ("rules", "compiled", "notCompiled")}
+    if mutating_rules["compiled"]:
+        summary["mutate"]["needs"] = f"MutatingAdmissionPolicy {a.mutating_api}: {km.VERSIONS[a.mutating_api]}"
     text = "".join("---\n" + dump_yaml(o) for o in rep["objects"])
     if a.output:
         Path(a.output).write_bytes(text.encode("utf-8"))
@@ -7040,7 +7086,15 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         if not a.output:
             _tprint(text.rstrip("\n"))
         say = print if a.output else (lambda line: print(line, file=sys.stderr))
-        say(f"{summary['compiled']} of {summary['rules']} validate rules compiled to {summary['objects']} objects")
+        validating = summary["rules"] - mutating_rules["rules"]
+        if validating or not mutating_rules["rules"]:
+            say(f"{summary['compiled'] - mutating_rules['compiled']} of {validating} validate rules compiled to "
+                f"{summary['objects'] - mutating_rules['objects']} objects")  # fmt: skip
+        if mutating_rules["rules"]:
+            say(f"{mutating_rules['compiled']} of {mutating_rules['rules']} mutate rules compiled to "
+                f"{mutating_rules['objects']} objects")  # fmt: skip
+        if mutating_rules["compiled"]:
+            say(f"  the mutating policies are {a.mutating_api}: they need {km.VERSIONS[a.mutating_api]}")
         for reason, count in summary["reasons"].items():
             say("  " + sanitize.one_line(f"not compiled ({count}): {reason}"))
         for row in rep["rules"]:
@@ -7089,6 +7143,15 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 
             values = beside([spec["variables"]])[:1] if spec.get("variables") else []
             rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), *values)
+            from kube_noob import kyverno_mutate as km
+
+            # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
+            about_mutate = km.run_test(
+                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name])
+            )
+            taken = {(m["policy"], m["rule"], m["resource"], str(m.get("kind"))) for m in about_mutate}
+            rows = [r for r in rows if (r.get("policy"), r.get("rule"), r.get("resource"), str(r.get("kind")))
+                    not in taken] + about_mutate  # fmt: skip
             if not rows:
                 rows = [{"outcome": "not determined", "why": "no expected result in it, so nothing was held to a rule"}]
         except _OutsideRoot as exc:
@@ -7112,6 +7175,155 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
         _tprint(f"{counts['ok']} expected results met, {counts['differs']} differ, "
                 f"{counts['not determined']} not determined, in {len(files)} test files")  # fmt: skip
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
+
+
+def _config_maps(objects: list[Any]) -> dict[tuple[str, str], Any]:
+    """The ConfigMaps among some objects, by namespace and name."""
+    return {
+        (str((o.get("metadata") or {}).get("namespace") or "default"), str((o.get("metadata") or {}).get("name"))): o
+        for o in objects
+        if isinstance(o, dict) and o.get("kind") == "ConfigMap"
+    }
+
+
+def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
+    import difflib
+
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_mutate as km
+    from kube_noob import mutating, vap
+    from kube_noob.yamlio import dump_yaml
+
+    given = _objects_of(_yaml_files(a.policy))
+    # A ConfigMap that a rule reads is taken from the files, where it is among them.
+    among = [d for d in [*given, *_objects_of(_yaml_files(a.file))] if isinstance(d, dict)]
+    held = _config_maps(among)
+    native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(km.GROUP + "/")]
+    notes = []
+    afterwards: list[Any] = []
+    left_out: list[Any] = []
+    for d in given:
+        if kc.is_legacy(d):
+            made = km.compile_policy(d, config_maps=held)
+            native += made.objects
+            left_out += [c for c in made.rules if c.refused and c.how != "targets"]
+            notes += [f"{c.policy} / {c.rule} is not compiled, so it changes nothing here: {c.refused}"
+                      for c in made.rules if c.refused and c.how != "targets"]  # fmt: skip
+            # A rule with targets changes objects that are already there. No admission policy does that, and from
+            # files it can still be said which of the objects given it would change.
+            for e in km.compile_existing(d):
+                afterwards.append(e)
+                if e.refused:
+                    notes.append(f"{e.policy} / {e.rule} is not followed, so it changes nothing here: {e.refused}")
+    policies = [d for d in native if d.get("kind") == "MutatingAdmissionPolicy"]
+    bindings = [d for d in native if d.get("kind") == "MutatingAdmissionPolicyBinding"]
+    if not policies and not afterwards:
+        raise ConfigError("no MutatingAdmissionPolicy and no compiled Kyverno mutate rule among the policy files")
+    manifests = [d for d in _objects_of(_yaml_files(a.file))
+                 if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]  # fmt: skip
+    if not manifests:
+        raise ConfigError("no object among the manifests")
+    spaces = {str(vap.meta(d).get("name")): d for d in [*manifests, *given]
+              if isinstance(d, dict) and d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"}  # fmt: skip
+    rows: list[dict[str, Any]] = []
+    existing_rows: list[dict[str, Any]] = []
+    left: list[Any] = []
+    diffs: list[str] = []
+    for o in manifests:
+        space = spaces.get(str(vap.meta(o).get("namespace") or ("default" if vap.resource_of(o)[3] else "")))
+        got = mutating.mutate_all(policies, bindings, vap.Request(o, namespace=space), among)
+        name = str(vap.meta(o).get("name") or vap.meta(o).get("generateName"))
+        row: dict[str, Any] = {"kind": str(o.get("kind")), "name": name, "outcome": got.outcome,
+                               "namespace": str(vap.meta(o).get("namespace") or "")}  # fmt: skip
+        if got.by:
+            row["by"] = list(got.by)
+        if got.why:
+            row["why"] = list(got.why)
+        # A rule that is not compiled changes nothing here, and Kyverno might have changed this very object with
+        # it: what the object leaves as is then not known, and saying "as it was" would be a guess.
+        missing = [c for c in left_out if km._may_share(c.kinds, [str(o.get("kind"))])]
+        if missing and got.outcome != "refused":
+            row["outcome"] = "undetermined"
+            row["why"] = [*row.get("why", []),
+                          *(f"{c.policy} / {c.rule} is for this kind and is not compiled: {c.refused}"
+                            for c in missing)]  # fmt: skip
+        left.append(got.object)
+        if got.outcome == "mutated":
+            before, after = dump_yaml(o).splitlines(), dump_yaml(got.object).splitlines()
+            label = f"{row['kind']}/{name}"
+            changed = list(difflib.unified_diff(before, after, f"{label} (as written)", f"{label} (as it leaves)",
+                                                lineterm=""))  # fmt: skip
+            row["diff"] = changed
+            diffs += changed
+        rows.append(row)
+        if got.outcome in {"refused", "undetermined"}:
+            continue  # an object that is not admitted sets nothing off
+        for e in afterwards:
+            if e.refused and km._may_share(e.kinds, [str(o.get("kind"))]):
+                existing_rows.append({"policy": e.policy, "rule": e.rule, "outcome": "undetermined",
+                                      "when": f"{row['kind']}/{name}",
+                                      "why": f"the rule is not followed: {e.refused}"})  # fmt: skip
+        for hit in km.existing(afterwards, got.object, manifests, space):
+            hit["when"] = f"{row['kind']}/{name}"
+            if hit["outcome"] == "mutated":
+                was = next(m for m in manifests if m.get("kind") == hit["kind"]
+                           and str(vap.meta(m).get("name")) == hit["name"]
+                           and str(vap.meta(m).get("namespace") or "") == hit["namespace"])  # fmt: skip
+                label = f"{hit['kind']}/{hit['name']}"
+                hit["diff"] = list(difflib.unified_diff(
+                    dump_yaml(was).splitlines(), dump_yaml(hit["left"]).splitlines(), f"{label} (as written)",
+                    f"{label} (as {hit['policy']} / {hit['rule']} leaves it once {hit['when']} is admitted)",
+                    lineterm=""))  # fmt: skip
+                diffs += hit["diff"]
+            if hit["outcome"] != "unchanged":
+                existing_rows.append(hit)
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    later = {
+        word: sum(1 for h in existing_rows if h["outcome"] == word) for word in ("mutated", "refused", "undetermined")
+    }
+    limits = ["each object is taken as written, as a request to create it: the API server fills in defaults before "
+              "it asks a policy, and reads the object back into its kind between two mutations"]  # fmt: skip
+    if afterwards:
+        limits.append("a rule with targets is read for each object given, against the other objects given: a cluster "
+                      "has more objects than these files, and there such a rule needs a controller")  # fmt: skip
+    text = "".join("---\n" + dump_yaml(o) for o in left)
+    for h in existing_rows:
+        if h["outcome"] == "mutated":
+            said = f"# {h['kind']}/{h['name']} as {h['policy']} / {h['rule']} leaves it once {h['when']} is admitted"
+            text += "---\n" + sanitize.one_line(said) + "\n" + dump_yaml(h["left"])
+    if a.output:
+        Path(a.output).write_bytes(text.encode("utf-8"))
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": {"objects": len(rows), "policies": len(policies), **counts},
+                                "objects": rows, "notes": notes, "limits": limits}  # fmt: skip
+        if afterwards:
+            body["summary"]["existing"] = later
+            body["existing"] = existing_rows
+        _emit({**body, "output": a.output} if a.output else {**body, "left": left}, fmt)
+    else:
+        if a.diff:
+            _tprint("\n".join(diffs))
+        elif not a.output:
+            _tprint(text.rstrip("\n"))
+        say = print if a.output or a.diff else (lambda line: print(line, file=sys.stderr))
+        for r in rows:
+            if r["outcome"] in {"refused", "undetermined"}:
+                where = f"{r['kind']}/{r['name']}"
+                say(sanitize.one_line(f"{r['outcome']}: {where}: {'; '.join(r.get('why', []))}"))
+        say(f"{len(rows)} objects: " + ", ".join(f"{n} {word}" for word, n in sorted(counts.items())))
+        for h in existing_rows:
+            if h["outcome"] != "mutated":
+                where = f"{h.get('kind', 'the rule')}/{h.get('name', '')} once {h['when']} is admitted"
+                say(sanitize.one_line(f"{h['outcome']}: {h['policy']} / {h['rule']}: {where}: {h.get('why', '')}"))
+        if afterwards:
+            say(f"rules with targets: {later['mutated']} objects changed once another is admitted, "
+                f"{later['refused']} refused, {later['undetermined']} not determined")  # fmt: skip
+        for line in [*notes, *limits]:
+            say(sanitize.one_line(f"note: {line}"))
+    refused = counts.get("refused") or later["refused"]
+    return 1 if refused else 5 if counts.get("undetermined") or later["undetermined"] else 0
 
 
 def _policy_admit(a: argparse.Namespace, fmt: str) -> int:

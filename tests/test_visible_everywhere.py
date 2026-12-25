@@ -773,6 +773,11 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     legacy = {**policy, "spec": {"validationFailureAction": "Enforce", "rules": [held_to]}}
     compiled_from = tmp_path / "legacy.json"
     compiled_from.write_text(json.dumps(legacy))
+    # And one whose mutate rule writes a hostile text into the object, which `policy mutate` then prints.
+    changes = {"name": HOSTILE, "match": {"any": [{"resources": {"kinds": ["Deployment"]}}]},
+               "mutate": {"patchStrategicMerge": {"metadata": {"annotations": {"note": HOSTILE}}}}}  # fmt: skip
+    mutating_from = tmp_path / "legacy-mutate.json"
+    mutating_from.write_text(json.dumps({**policy, "spec": {"rules": [changes]}}))
     tested = tmp_path / "kyverno-tests"
     tested.mkdir()
     (tested / "policy.yaml").write_text(json.dumps(legacy))
@@ -798,6 +803,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "KC": str(sweeping),
         "OUTD": str(tmp_path / "generated"),
         "KP": str(compiled_from),
+        "KM": str(mutating_from),
         "KT": str(tested),
         "AW": str(down),
         "AL": str(touched),
@@ -829,8 +835,20 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
 
 #: Commands driven with hostile input. Every value is an argv tail; M, EV, DEN, OUT and T are filled in.
 DRIVEN: dict[str, list[list[str]]] = {
-    "policy compile": [["-f", "KP"], ["--format", "json", "-f", "KP"], ["-f", "KP", "-o", "OUTY"]],
+    "policy compile": [
+        ["-f", "KP"],
+        ["--format", "json", "-f", "KP"],
+        ["-f", "KP", "-o", "OUTY"],
+        ["-f", "KM", "--mutating-api", "v1beta1"],
+        ["--format", "json", "-f", "KM"],
+    ],
     "policy admit": [["-p", "KP", "-f", "M"], ["--format", "json", "-p", "KP", "-f", "M"]],
+    "policy mutate": [
+        ["-p", "KM", "-f", "M"],
+        ["--format", "json", "-p", "KM", "-f", "M"],
+        ["-p", "KM", "-f", "M", "--diff"],
+        ["-p", "KM", "-f", "M", "-o", "OUTY"],
+    ],
     "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
