@@ -129,10 +129,25 @@ def test_a_member_goes_where_the_links_of_its_folder_lead(tmp_path: Path) -> Non
 def test_links_that_take_long_to_follow(tmp_path: Path) -> None:
     chain: list[Entry] = [(f"c{n}", "-> " + "z/../" * 800 + f"c{n + 1}") for n in range(250)]
     through: list[Entry] = [(f"c0/x{n}", "-> y") for n in range(2000)]
-    fs = next(oci.each(image(tmp_path / "1", [("c250", None), *chain, *through]), lambda p: True))
+    fs = next(oci.each(image(tmp_path / "0", [("c250", None), *chain, *through]), lambda p: True))
+    assert not fs.not_read and "c250/x7" in fs.links  # one folder, which is followed once
+    apart: list[Entry] = [x for n in range(50) for x in ((f"l{n}", "-> c1"), (f"l{n}/x", "x"))]
+    fs = next(oci.each(image(tmp_path / "1", [("c250", None), *chain, *apart]), lambda p: True))
     assert "take too long to follow" in str(fs.not_read)
     fs = next(oci.each(image(tmp_path / "2", [("a", "-> " + "z/../" * 900 + "b")]), lambda p: True))
     assert "longer than a path can be" in str(fs.not_read) and not fs.links
+
+
+def test_records_that_take_long_to_follow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    chain: list[Entry] = [(f"c{n}", "-> " + "z/../" * 800 + f"c{n + 1}") for n in range(39)]
+    many = [SYSTEM, *dpkg(("a", "1", [f"/c0/d{n}/x" for n in range(5000)])), ("c39", None), *chain, BASE[-1]]
+    root = image(tmp_path / "1", many)  # one folder, so it is followed once
+    assert diff.report(root, root, today=TODAY)["verdict"] == "ok"
+    each = [(f"l{n}", "-> " + "z/../" * 800 + "c0") for n in range(400)]
+    many = [SYSTEM, *dpkg(("a", "1", [f"/l{n}/x" for n in range(400)])), ("c39", None), *chain, *each, BASE[-1]]
+    root = image(tmp_path / "2", many)
+    assert main(["build", "diff", "--before", str(root), "--after", str(root)]) == 2
+    assert "take too long to follow" in capsys.readouterr().err
 
 
 def test_a_file_of_two_packages(tmp_path: Path) -> None:

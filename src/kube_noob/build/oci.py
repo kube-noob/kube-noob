@@ -352,7 +352,7 @@ MAX_PATHS = 500_000
 #: Symbolic links followed while resolving one path, as the kernel's own limit (path_resolution(7): 40).
 MAX_HOPS = 40
 MAX_LINK = 4096  # bytes of a link's target that Linux takes (PATH_MAX)
-MAX_FOLLOWED = 10_000_000  # parts of paths looked at to follow the links of one layer
+MAX_FOLLOWED = 10_000_000  # parts of paths looked at to follow the links of one image
 MAX_UNPACK_HOPS = 255  # the same while a layer is unpacked (containerd/continuity, fs/path.go)
 #: Bytes of the files a reader asks for by name, for one image.
 MAX_KEPT = 64 * 1_048_576
@@ -414,6 +414,10 @@ class ImageFiles:
     #: The layer each file is from, the first is 1; and, for a reader that asked for it, the SHA-256 of what it holds
     layer_of: dict[str, int] = field(default_factory=dict)
     hashes: dict[str, bytes] = field(default_factory=dict)
+    #: What following its links has found so far, for as long as they stay as they are; and what is left to do of it for
+    #: the layers
+    walk: _Walk | None = field(default=None, repr=False, compare=False)
+    unpacking: list[int] = field(default_factory=lambda: [MAX_FOLLOWED], repr=False, compare=False)
 
     @property
     def complete(self) -> bool:
@@ -422,7 +426,9 @@ class ImageFiles:
     def resolve(self, path: str) -> str | None:
         """``path`` with every symbolic link in it followed inside the image, as the kernel would in the container's
         root; None past :data:`MAX_HOPS` links (a loop)."""
-        return _follow(path, self.links.get)
+        if self.walk is None:
+            self.walk = _Walk(self.links.get, MAX_HOPS, [MAX_FOLLOWED])
+        return self.walk.at(path)
 
     def has_file(self, path: str) -> bool:
         """Whether ``path`` names a file in the image once links are followed. False says only that this view does
@@ -435,33 +441,66 @@ class ImageFiles:
         return any(self.has_file(p) for p in SHELL_PATHS)
 
 
-def _follow(path: str, link: Callable[[str], str | None], most: int = 0, work: list[int] | None = None) -> str | None:
-    """``path`` with every link in it followed, or None past ``most`` of them. ``work`` is what is left to do for all
-    calls that share it: a small layer can hold links that take hours."""
-    parts = [p for p in path.split("/") if p not in {"", "."}][::-1]
-    done: list[str] = []
-    hops = 0
-    while parts:
-        if work is not None:
-            work[0] -= 1 + len(done) // 16
-            if work[0] < 0:
-                raise LayoutError("its links take too long to follow")
-        part = parts.pop()
-        if part == "..":
-            if done:
-                done.pop()
-            continue
-        target = link("/".join([*done, part]))
-        if target is None:
-            done.append(part)
-            continue
-        hops += 1
-        if hops > (most or MAX_HOPS):
-            return None
-        if target.startswith("/"):
-            done = []
-        parts += [p for p in target.split("/") if p not in {"", "."}][::-1]
-    return "/".join(done)
+class _Walk:
+    """Follows the links in paths, and keeps where each folder leads, so that many files of one folder cost it once.
+    ``most`` is how many links one path may have, as the kernel or a runtime counts them. ``work`` is shared by all that
+    is asked of one image: a small layer can hold links that take hours."""
+
+    def __init__(self, link: Callable[[str], str | None], most: int, work: list[int]) -> None:
+        self.link, self.most, self.work = link, most, work
+        #: a path as it is written -> where it leads and how many links that took; None past the most
+        self.known: dict[str, tuple[str, int] | None] = {}
+        #: every place that was looked at and held no link: one that comes there later changes what is known
+        self.plain: set[str] = set()
+
+    def forget(self) -> None:
+        self.known.clear()
+        self.plain.clear()
+
+    def at(self, path: str) -> str | None:
+        where, hops = "", 0
+        written = ""
+        for part in path.split("/"):
+            if part in {"", "."}:
+                continue
+            written += f"/{part}"
+            if written not in self.known:
+                self._pay(1 + len(written) // 128)
+                self.known[written] = self._step(where, hops, [part])
+            found = self.known[written]
+            if found is None:
+                return None
+            where, hops = found
+        return where
+
+    def _pay(self, much: int) -> None:
+        self.work[0] -= much
+        if self.work[0] < 0:
+            raise LayoutError("its links take too long to follow")
+
+    def _step(self, start: str, hops: int, parts: list[str]) -> tuple[str, int] | None:
+        """From a folder that is resolved along some parts, the last first."""
+        done = start.split("/") if start else []
+        while parts:
+            part = parts.pop()
+            self._pay(1 + len(done) // 16)
+            if part == "..":
+                if done:
+                    done.pop()
+                continue
+            here = "/".join([*done, part])
+            target = self.link(here)
+            if target is None:
+                self.plain.add(here)
+                done.append(part)
+                continue
+            hops += 1
+            if hops > self.most:
+                return None
+            if target.startswith("/"):
+                done = []
+            parts += [p for p in target.split("/") if p not in {"", "."}][::-1]
+        return "/".join(done), hops
 
 
 def _words(value: Any) -> tuple[str, ...]:
@@ -682,9 +721,7 @@ def _apply_layer(
     shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
-    work = [MAX_FOLLOWED]
     lost: list[str] = []  # what a runtime would refuse, or do in an order this does not follow
-    placed: dict[str, str] = {}  # a folder as a member names it -> where it is, until a link comes or goes
 
     def link(p: str) -> str | None:
         """The link at a path as it is at this point of the layer."""
@@ -697,18 +734,19 @@ def _apply_layer(
         heads = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
         return None if gone.intersection(heads) or opaque.intersection(["", *heads[:-1]]) else target
 
+    walk = _Walk(link, MAX_UNPACK_HOPS, out.unpacking)
+
     def place(p: str) -> str:
         """Where a member goes: every runtime follows the links in its folder first (containerd, pkg/archive/tar.go),
         so bin/su in a layer over bin -> usr/bin writes usr/bin/su."""
         folder, _, last = p.rpartition("/")
         if not folder:
             return p
-        if folder not in placed:
-            at = _follow(folder, link, MAX_UNPACK_HOPS, work)
-            if at is None:
-                lost.append(f"layer {li}: the links in the folder of /{p} have no end")
-            placed[folder] = folder if at is None else at
-        return f"{placed[folder]}/{last}".lstrip("/")
+        at = walk.at(folder)
+        if at is None:
+            lost.append(f"layer {li}: the links in the folder of /{p} have no end")
+            return p
+        return f"{at}/{last}".lstrip("/")
 
     with path.open("rb") as fh:
         counted = _Counting(fh)
@@ -721,8 +759,9 @@ def _apply_layer(
                 if members > MAX_MEMBERS:
                     raise LayoutError(f"more than {MAX_MEMBERS} files")
                 name = place(_fs_name(member.name))
-                if member.issym() or name in links or name in out.links or name.rpartition("/")[2].startswith(".wh."):
-                    placed.clear()
+                gone_link = name in links or name in out.links or name.rpartition("/")[2].startswith(".wh.")
+                if gone_link or (member.issym() and name in walk.plain):
+                    walk.forget()
                 parent, _, base = name.rpartition("/")
                 if base == ".wh..wh..opq":
                     opaque.add(parent)
@@ -833,6 +872,7 @@ def _apply_layer(
     ]
     out.not_read += dict.fromkeys(lost[:10])
     out.dirs |= dirs
+    out.walk = None  # its links are others now
     if len(out.files) + len(out.links) + len(out.dirs) > MAX_PATHS:
         raise LayoutError(f"the image holds more than {MAX_PATHS} paths; the rest were not kept")
 
