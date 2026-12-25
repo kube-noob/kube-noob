@@ -1402,6 +1402,11 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
             raise Refused(f"the path {restored(written)[:60]!r}: an empty key")
         if any(re.match(r"\+[0-9]|0[0-9]", k) for k in keys):
             raise Refused(f"the path {restored(written)[:60]!r}: a number written as no index is, which Kyverno takes")
+        whose = keys[-2:-1] if len(keys) > 2 and keys[-3] == "metadata" else []
+        if whose and whose[0] in {"labels", "annotations"} and kind != "remove" and not isinstance(
+            op.get("value"), str | _Tpl
+        ):  # fmt: skip
+            raise Refused(f"{whose[0]} with a value that is no text, which the API server does not keep")
         out.append((str(kind), tokens, value(op.get("value")) if kind != "remove" else ""))
     return out
 

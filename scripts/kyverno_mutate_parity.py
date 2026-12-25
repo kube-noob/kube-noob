@@ -350,11 +350,8 @@ def library(kyverno: str, root: Path, totals: Counter[str], listed: dict[str, li
                 continue
             totals["library rules"] += len(mutates)
             cut, compiled, left_out = whole(policy)
-            totals["library rules compiled"] += (
-                sum(1 for r in mutates if not any(c.source == str(r.get("name")) and c.refused for c in compiled.rules))
-                if cut is not None or not left_out
-                else 0
-            )
+            refused = {c.source for c in [*left_out, *compiled.rules] if c.refused}
+            totals["library rules compiled"] += sum(1 for r in mutates if str(r.get("name")) not in refused)
             for c in left_out:
                 if c.source == c.rule:
                     listed.setdefault("not compiled", []).append([str(path.relative_to(root)), c.rule, c.refused])

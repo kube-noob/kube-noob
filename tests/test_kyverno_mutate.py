@@ -1232,6 +1232,9 @@ def test_a_json_patch_makes_the_way_to_a_key_with_a_slash_in_it() -> None:
     left = _left(_policy(add("/metadata/annotations/example.com~1owner")), _pod())[1]
     assert left["metadata"]["annotations"] == {"example.com/owner": "x"}
     assert "cannot tell how Kyverno" in _left(_policy(add("/spec/a~1b/c")), _pod())[1]
+    for value in (3, {"a": "b"}, None):
+        patch = json.dumps([{"op": "add", "path": "/spec/template/metadata/labels/a", "value": value}])
+        assert "labels with a value that is no text" in _refused({"patchesJson6902": patch})
     for index in ("00", "+0"):  # an index to Kyverno, and a key to the rest of the world
         assert "a number written as no index is" in _refused(add(f"/spec/containers/{index}/x"))
 
