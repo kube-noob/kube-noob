@@ -309,6 +309,12 @@ the finding is, then control-plane nodes. The report prints what the order rests
 how many already have a way out of their container. Add `routes` or your Gateway routes if you use them. It does not read
 NetworkPolicies or cloud firewalls, so a node can be safer than its place says.
 
+The same files show whether somebody already uses a hole's way in: a `gitRepo` volume, or on CRI-O an annotation that
+starts with `org.systemd.property.`. The report names the pod or its controller, and such a node comes before others like it. That may be
+ordinary use, so look at the pod first. CVE-2025-1767 has no fix in any version, and a workload with such a volume is
+a finding where the kubelet still sets one up: always up to Kubernetes 1.32, and from 1.33 to 1.35 behind a feature gate.
+Give the Nodes and the pods of the same cluster: a pod whose node is not in the files is not determined.
+
 #### The kubelet's settings
 
 To judge the kubelet's settings too, save what the running kubelet uses, one file per node:
