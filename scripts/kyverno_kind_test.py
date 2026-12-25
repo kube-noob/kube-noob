@@ -254,8 +254,8 @@ CANARY = {
 }  # fmt: skip
 
 
-#: So many rounds may be lost to crashes of Kyverno's own, of the fifty that CI asks
-MOST_CRASHED = 5
+#: So many rounds may be lost to deaths of Kyverno's own, of the fifty that CI asks
+MOST_LOST = 5
 
 
 def enforcing() -> bool:
@@ -264,11 +264,22 @@ def enforcing() -> bool:
     return bool(code) and "the canary" in err
 
 
-def restarts() -> int:
+def last_end() -> tuple[int, str, str]:
+    """How often Kyverno's admission controller started anew, when it last ended, and of what: "OOMKilled", the Go panic
+    it wrote, or "" for anything else."""
     _, out, _ = kubectl("get", "pods", "-n", "kyverno", "-l", "app.kubernetes.io/component=admission-controller", "-o",
                         "json")  # fmt: skip
-    pods = json.loads(out or "{}").get("items") or []
-    return sum(int(c["restartCount"]) for p in pods for c in p["status"].get("containerStatuses") or [])
+    held = [c for p in json.loads(out or "{}").get("items") or [] for c in p["status"].get("containerStatuses") or []]
+    ends = [
+        end for c in held for part in ("state", "lastState") if (end := (c.get(part) or {}).get("terminated") or {})
+    ]
+    last = max(ends, key=lambda e: str(e.get("finishedAt")), default={})
+    why = "OOMKilled" if last.get("reason") == "OOMKilled" else ""
+    if last and not why:
+        _, out, _ = kubectl("logs", "-n", "kyverno", "deploy/kyverno-admission-controller", "-c", "kyverno",
+                            "--previous", "--tail=20000")  # fmt: skip
+        why = next((x.strip()[:300] for x in out.splitlines() if x.startswith(("panic:", "fatal error:"))), "")
+    return sum(int(c["restartCount"]) for c in held), str(last.get("finishedAt") or ""), why
 
 
 def wait_for_kyverno() -> None:
@@ -279,49 +290,45 @@ def wait_for_kyverno() -> None:
         time.sleep(3)
 
 
-CRASHED = "rounds left out because Kyverno crashes on their rules"
-
-
-def crash() -> str:
-    """The Go panic Kyverno's admission controller last ended with, "" where it ended in another way."""
-    _, out, _ = kubectl("logs", "-n", "kyverno", "deploy/kyverno-admission-controller", "-c", "kyverno", "--previous",
-                        "--tail=3000")  # fmt: skip
-    return next((x.strip()[:300] for x in out.splitlines() if x.startswith(("panic:", "fatal error:"))), "")
+LOST = "rounds left out because Kyverno did not live through them"
 
 
 def undisturbed(ask: Callable[[Counter[str], list[Any]], None], t: Counter[str], listed: list[Any]) -> None:
     """One round, asked while Kyverno's webhook was up from its beginning to its end. A Kyverno that starts anew takes
     its webhooks out and lets every request through meanwhile, and that is no answer to compare with.
 
-    Some made-up rules make Kyverno itself panic, each time they are asked about. When it dies of the same panic twice
-    in one round there is no answer of its to be had: the round is counted, listed with the panic and left out. Any
-    other end of Kyverno still ends the run, and so do more than a few such rounds."""
+    With some made-up rules Kyverno itself runs out of memory or panics, each time they are asked about. When it ends in
+    the same way twice in one round there is no answer of its to be had: the round is counted, listed with the reason
+    and left out. Any other end of Kyverno still ends the run, and so do more than a few such rounds."""
     kubectl("apply", "-f", "-", stdin=json.dumps(CANARY))
     died = ""
     for _ in range(3):
         wait_for_kyverno()
-        before = restarts()
+        before = last_end()[:2]
         mine: Counter[str] = Counter()
         rows: list[Any] = []
         ask(mine, rows)
-        if enforcing() and restarts() == before:
+        alive = enforcing()
+        after = last_end()
+        if alive and after[:2] == before:
             t.update(mine)
             listed.extend(rows)
             return
         t["rounds asked again because Kyverno had started anew in them"] += 1
-        last, died = died, crash() if restarts() > before else ""
+        last, died = died, after[2] if after[:2] != before else ""
         if died and died == last:
-            t[CRASHED] += 1
-            listed.append(["KYVERNO CRASHES", repr(ask), died])
-            if t[CRASHED] > MOST_CRASHED:
-                raise RuntimeError(f"Kyverno crashed on the rules of {t[CRASHED]} rounds, the last time with {died}")
+            t[LOST] += 1
+            listed.append(["KYVERNO DIED", repr(ask), died])
+            print(f"  left out, Kyverno died twice of it: {ask!r}: {died}", file=sys.stderr, flush=True)
+            if t[LOST] > MOST_LOST:
+                raise RuntimeError(f"Kyverno did not live through {t[LOST]} rounds, the last time: {died}")
             wait_for_kyverno()
             _, out, _ = kubectl("get", "clusterpolicies", "-o", "name")
             for name in (n for n in out.split() if "/made-up-" in n):  # or the next round dies of them too
                 kubectl("delete", name, "--ignore-not-found", "--wait=true")
             kubectl("delete", "probes.kn.test", "--all", "-n", "default", "--wait=true")
             return
-    raise RuntimeError("Kyverno in the cluster started anew in three rounds one after the other")
+    raise RuntimeError(f"Kyverno in the cluster started anew in three rounds one after the other: {last_end()}")
 
 
 def one_made_up(parity: Any, seed: int, t: Counter[str], listed: list[Any]) -> None:
