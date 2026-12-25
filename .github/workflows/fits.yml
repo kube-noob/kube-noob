@@ -6,9 +6,11 @@ on:
   push:
     paths:
       - "src/kube_noob/build/fits.py"
+      - "src/kube_noob/build/mounts.py"
       - "src/kube_noob/build/oci.py"
       - "src/kube_noob/build/filecaps.py"
       - "scripts/fits_kind_test.py"
+      - "scripts/mounts_runtime_test.py"
       - ".github/workflows/fits.yml"
   schedule:
     - cron: "53 5 * * 4"
@@ -22,6 +24,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  mounts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: command -v runc crun || (sudo apt-get update && sudo apt-get install -y --no-install-recommends runc crun)
+      - run: runc --version && crun --version
+      - run: pip install -e .
+      - run: sudo "$(command -v python)" scripts/mounts_runtime_test.py --count 1000
   fits:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -2972,7 +2972,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="Whether an image has the programs and the user that a pod asks it for",
         description="Holds a built image to the pods that use it, before a node does: whether the command, the exec "
         "probes and the lifecycle hooks name programs that are in the image, with their interpreter or loader and the "
-        "right to run them, and whether the user exists and passes runAsNonRoot. It runs nothing of the image. Get the "
+        "right to run them, whether the user exists and passes runAsNonRoot, and whether the volumes can be mounted "
+        "where the pod wants them and what they hide. It runs nothing of the image. Get the "
         "layout with skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 it fits, "
         "1 at least one thing is missing, 2 a usage error, 5 not determined. Example: kube-noob build fits "
         "--image-layout img/ --image registry.example.com/web:1.4 -f deployment.yaml",

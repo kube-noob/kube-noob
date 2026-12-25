@@ -410,6 +410,8 @@ class ImageFiles:
     was: dict[str, list[tuple[int, int, bytes]]] = field(default_factory=dict)
     #: The ports the config names, and the digest of each layer unpacked, which no compression changes
     ports: tuple[str, ...] = ()
+    #: The paths of its VOLUME lines
+    volumes: tuple[str, ...] = ()
     diff_ids: tuple[str, ...] = ()
     #: The layer each file is from, the first is 1; and, for a reader that asked for it, the SHA-256 of what it holds
     layer_of: dict[str, int] = field(default_factory=dict)
@@ -669,6 +671,7 @@ def _filesystem(
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
         out.labels = _pairs(cfg.get("Labels"))
         out.ports = tuple(sorted(_pairs(cfg.get("ExposedPorts")))[:1000])
+        out.volumes = tuple(sorted(_pairs(cfg.get("Volumes")))[:1000])
         rootfs = config.get("rootfs")
         out.diff_ids = _words(rootfs.get("diff_ids")) if isinstance(rootfs, dict) else ()
         for held in (*(_json(_small_blob(root, d), "image index") for d in chain[:-1]), manifest):
