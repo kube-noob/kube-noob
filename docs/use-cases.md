@@ -2496,7 +2496,7 @@ CronJobs out of a rule for pods. So are preconditions, `deny` conditions, `forea
 operators in them. A rule that calls the API server or an image registry while the request waits, or reads the roles of
 whoever asks, cannot be an admission policy: it is listed with the reason, and the exit code is 1 while one is left. Of
 the 443 validate rules in the files of Kyverno's own policy library, 381 compile today; many are there more than once, and
-of the 296 different ones it is 236.
+of the 296 different ones it is 236. An API server of Kubernetes 1.33 and one of 1.35 take all 1,428 objects they make.
 
 A rule that reads a ConfigMap can do it two ways:
 
