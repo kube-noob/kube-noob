@@ -2653,6 +2653,49 @@ that has no expected result in it, is `not determined`. As in Kyverno, the mutat
 validate rules see what they leave. In one thing the answer is another on purpose: where no rule looks at the object a
 result names, `kyverno test` passes whatever is expected, and kube-noob takes that for `skip`.
 
+### What do your Kyverno policies say of everything that is there?
+
+An admission policy decides about what comes in. What was there before, and the lookups an admission policy cannot
+make, are the other half of what Kyverno did:
+
+```bash
+kube-noob policy scan -p policies/ -f k8s/ --complete --report reports.yaml
+kube-noob --cluster-enabled policy scan -p policies/
+```
+
+Each validate rule is asked about each object it is for, as Kyverno's reports controller asks: as if the object were
+made now, by nobody. The answer is Kyverno's word for it: pass, fail, warn (a policy with
+`policies.kyverno.io/scored: "false"`), error or skip. A rule with an `apiCall` in its `context` is answered by the
+objects given, so "no two Ingresses with one host" is decided in CI:
+
+- An object that is looked up by name is read where it is among the files. One that is not may be in the cluster, and
+  the rule is then not determined.
+- A list is every object of its kind that there is. Files say that only with `--complete`: with it, what is not among
+  them does not exist. A cluster says it by itself.
+- A policy with `background: false` is asked only when an object is made, and then the object is in no list yet.
+  Kyverno's own reports leave such a policy out; here it is asked in that way.
+- What the API server fills in is not in a file. A rule that reads the whole of an object it looked up, or a field the
+  server sets, is not determined.
+
+Every rule has a row with how many objects it looked at, and one that looked at none is named: a rule for a kind that
+nobody has reads like a clean report. `verifyImages` rules are named as not asked. `--report` writes one PolicyReport
+for each object, in the form Kyverno writes and Policy Reporter reads; `--report-api openreports.io/v1alpha1` writes the
+newer one. What was not determined stands there as an `error` with the property `kube-noob.com/result: undetermined`.
+Without `--at` a report has no time in it, so the same input makes the same file.
+
+Exit code 1 means that a rule fails or ends in an error, 5 that none does and something is not determined.
+
+Measured against Kyverno 1.19.2's command line, none different:
+
+- the library's validate rules on their own test objects: @@LIB@@;
+- made-up rules with conditions, loops, contexts and exceptions, worked out both ways: @@HAND@@;
+- made-up rules that read ConfigMaps: @@MAPS@@;
+- made-up rules that call the API server, on a Kubernetes 1.35 one: @@CALLS@@.
+
+Not followed, and then not determined: a lookup in an image registry, Kyverno's own cache (`globalReference`), a call
+that posts, the roles of whoever asks, and an address that names no kind of Kubernetes' own and of none of the
+CustomResourceDefinitions given.
+
 ### Keep what Kyverno generated, without Kyverno
 
 A generate rule has Kyverno create a resource whenever a trigger appears: a default-deny NetworkPolicy and a quota for
@@ -2704,7 +2747,10 @@ take the policy at all, so the file does not say one thing.
 A rule is followed exactly or it is refused for that trigger, with the reason, and a refusal is never taken for
 nothing to do:
 
-- a context entry that asks the API server or reads a ConfigMap, and for now a plain `variable` entry too;
+- a context entry that asks an image registry or reads Kyverno's own cache. A `variable` is worked out, and a
+  ConfigMap or a call of the API server is answered by the objects given: one that is not among the files may be in
+  the cluster, and a list is all there is only with `--complete`, which says that the files hold every object of the
+  kinds the rules look up;
 - `request.userInfo` and the rest of what a request holds beside the object: a file of what exists does not say who
   made it;
 - a rule that runs on DELETE or UPDATE only, which is something that happened;
@@ -2716,8 +2762,8 @@ nothing to do:
   a list with one inside;
 - an expression that tells a whole number held as an integer from one held as a float, such as
   `request.object.spec.replicas > `2``: Kyverno's controller and its command line differ there;
-- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()` and `x509_decode()`, the set operators (`In`, `AnyIn`,
-  `AllIn` and their negations), a `$( )` reference, and a rule of a namespaced `Policy`;
+- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()` and `x509_decode()`, a `$( )` reference, and a rule of
+  a namespaced `Policy`;
 - two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
   `foreach` that makes one resource twice differently under `synchronize`;
 - a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its

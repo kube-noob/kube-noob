@@ -300,6 +300,13 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`
   reads the files a test names only inside one directory (`--root`). Every name printed is one line. Trust boundary:
   the files given; what a policy reads that only a cluster knows is never filled in.
+- `policy scan` (CLI; `kube_noob.kyverno_scan`, `kube_noob.kyverno_lookup`, over the modules of `policy admit` and of
+  `policy materialize`) asks legacy Kyverno policies about objects that are there, from bounded YAML or through the
+  read-only allowlist: the kinds the rules name and those they look up, never a Secret. A call of the API server in a
+  rule is never sent as it is written: its address is read, and answered from the objects given or by a list of that
+  kind through the same allowlist. An address that is not one of an object or a list of objects is not followed.
+  `--report` writes one file. Trust boundary: the files given, or what the read shows; what a file cannot say (all
+  there is of a kind, what the server fills in) is not determined unless the caller says it.
 - `policy materialize` and `policy cleanup` (CLI; `kube_noob.kyverno_generate`, `kube_noob.kyverno_cleanup`,
   `kube_noob.kyverno_vars`) work out what Kyverno's generate rules create and what its cleanup policies would delete.
   They read policies and manifests as bounded YAML, or the cluster through the read-only allowlist: only the kinds the
