@@ -628,8 +628,12 @@ class _Controls:
     def seccomp_baseline(self) -> str:
         if self.of.since(19):
             return _or(self._profiles("Seccomp", "seccompProfile"))
-        # Two annotations came before the field. An exclude is asked of a pod without annotations or with a container
-        # of another name, so none takes out the one of a container.
+        # Two annotations came before the field. An exclude is asked of a pod without annotations, or with a container
+        # that is called fake, so none takes out the annotation of a container of any other name.
+        if any(not e.path for e in self.of.of("Seccomp", images=False)):
+            self.notes.append(
+                "a container called fake: this holds its seccomp annotation to the rule, Kyverno does not"
+            )
         a, pod = self.annotations, kc.q(SECCOMP_POD)
 
         def bad(key: str) -> str:
