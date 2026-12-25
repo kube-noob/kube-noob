@@ -448,7 +448,7 @@ def _leaves(o: Obj, at: Path = ()) -> Iterable[tuple[Path, Any]]:
             yield path, value
 
 
-def _known(path: Path) -> bool:
+def _is_setting(path: Path) -> bool:
     return (path[0] in _FIELDS) if len(path) == 1 else path[-1] in _NESTED.get(path[:-1], ())
 
 
@@ -468,7 +468,7 @@ def _base(st: _State, name: str, o: Obj) -> None:
     """The file of --config. What it writes with other capitals is passed over there (the strict reading fails, and the
     lenient one after it ignores the name)."""
     for path, value in _leaves(o):
-        if not _known(path):
+        if not _is_setting(path):
             meant = _spelled(path)
             more = f": it is written {_name(meant)}" if meant else ""
             st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here{more}")
@@ -482,7 +482,7 @@ def _base(st: _State, name: str, o: Obj) -> None:
 
 def _drop_in(st: _State, name: str, o: Obj) -> None:
     for path, value in _leaves(o):
-        meant = path if _known(path) else _spelled(path)
+        meant = path if _is_setting(path) else _spelled(path)
         if meant is None:
             st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here")
         elif meant != path:
@@ -825,7 +825,7 @@ def _compare_running(st: _State, running: Obj, whole: bool) -> None:
 
 def _compare_wanted(st: _State, name: str, o: Obj, running: Obj | None, sources: bool) -> None:
     for path, declared in _leaves(o):
-        if not _known(path):
+        if not _is_setting(path):
             st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here")
             continue
         if declared is None or path in _CHANGED_LATER or (path in _DERIVED and _plain(path, declared) is None):
