@@ -207,6 +207,9 @@ def main() -> int:
             wrong += 1
             print(f"DIFFERENT   {e}\n   server: {a}\n   here:   {mine}")
     print(f"{len(expressions)} expressions on Kubernetes {server}: {wrong} answered differently, {cannot} not answered")
+    if len(expressions) < 500 or cannot * 10 > len(expressions):
+        print("NOTHING COMPARED: the corpus is short, or more than a tenth of it is not answered")
+        return 1
     return 1 if wrong else 0
 
 

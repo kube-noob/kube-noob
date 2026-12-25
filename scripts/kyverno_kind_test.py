@@ -189,6 +189,7 @@ def one_policy(policy_path: Path, objects: list[Obj], args: argparse.Namespace, 
             # A rule that was not compiled may be what refuses: only a refusal by a compiled rule can be compared.
             by_compiled = any(f"{c.rule}:" in err or f"{c.source}:" in err for c in compiled)
             t["pairs against Kyverno in the cluster"] += 1
+            t[f"pairs Kyverno in the cluster {kyverno}"] += 1
             if kyverno == compiled_says:
                 t["same as Kyverno in the cluster"] += 1
             elif kyverno == "refused" and not by_compiled:
@@ -262,6 +263,7 @@ def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
                 word, why = kc.status(c, vap.Request(o))
                 mine = word in {"fail", "error"}
                 t["made-up pairs against Kyverno in the cluster"] += 1
+                t["made-up pairs Kyverno in the cluster " + ("refused" if rule in refused else "let through")] += 1
                 row = [name, json.dumps(next(r for r in rules if r["name"] == rule)["validate"]["pattern"]),
                        json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
                        "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
@@ -309,7 +311,17 @@ def main() -> int:
     if args.json:
         args.json.write_text(json.dumps({"totals": dict(t), "listed": listed}, indent=1) + "\n", encoding="utf-8")
     wrong = t["DIFFERENT from the API server"] or t["LET THROUGH where Kyverno refuses"]
-    return 1 if wrong or t["made-up pairs refused where Kyverno lets through"] else 0
+    wrong = wrong or t["refused where Kyverno lets through"] or t["made-up pairs refused where Kyverno lets through"]
+    # A run that compared nothing, or in which one side never said no or never said yes, has shown nothing.
+    needed = ["pairs on the API server"]
+    if args.kyverno:
+        needed += ["pairs Kyverno in the cluster refused", "pairs Kyverno in the cluster let through"]
+    if args.kyverno and args.made_up:
+        needed += ["made-up pairs Kyverno in the cluster refused", "made-up pairs Kyverno in the cluster let through"]
+    empty = [k for k in needed if t[k] == 0]
+    for k in empty:
+        print(f"NOTHING COMPARED: 0 {k}")
+    return 1 if wrong or empty else 0
 
 
 if __name__ == "__main__":

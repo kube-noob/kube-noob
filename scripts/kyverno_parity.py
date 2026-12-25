@@ -341,7 +341,20 @@ def main() -> int:
             print(f"{kind}: {row}")
     if args.json:
         args.json.write_text(json.dumps({"totals": dict(totals), "listed": listed}, indent=1) + "\n", encoding="utf-8")
-    return 1 if totals["LET THROUGH"] else 0
+    # A run that compared nothing, or in which Kyverno never said fail or never said pass, has shown nothing.
+    needed = (
+        [] if args.no_library else ["pairs compared", "pairs where Kyverno said fail", "pairs where Kyverno said pass"]
+    )
+    if args.fuzz:
+        needed += [
+            "made-up pairs compared",
+            "made-up pairs where Kyverno said fail",
+            "made-up pairs where Kyverno said pass",
+        ]
+    empty = [k for k in needed if totals[k] == 0]
+    for k in empty:
+        print(f"NOTHING COMPARED: 0 {k}")
+    return 1 if totals["LET THROUGH"] or empty else 0
 
 
 if __name__ == "__main__":
