@@ -443,6 +443,12 @@ def _entry(raw: Any, index: int, audit: bool) -> Entry:
     stripped = [{k: v for k, v in a.items() if k != "conditions"} for a in attestations]
     if kc._has_variables(without) or kc._has_variables(stripped):
         raise kc.Refused("a variable {{ }} in verifyImages, which Kyverno fills in from the request or a lookup")
+    _text_map(raw, "additionalExtensions")  # a field Kyverno reads and makes no use of
+    _flag(raw, "useCache")
+    if raw.get("imageRegistryCredentials") is not None:
+        held = _fields(raw["imageRegistryCredentials"], "allowInsecureRegistry providers secrets", "credentials")
+        _texts(held, "providers")
+        _texts(held, "secrets")
     # ``Convert``: the fields of older policies.
     attestors = list(_listed(raw, "attestors"))
     image, key, issuer = _text(raw, "image"), _text(raw, "key"), _text(raw, "issuer")
@@ -527,36 +533,56 @@ def policy_meta(policy: Obj) -> Obj:
     return found if isinstance(found, dict) else {}
 
 
+_SPEC = ("rules applyRules failurePolicy validationFailureAction validationFailureActionOverrides emitWarning "
+         "admission background schemaValidation webhookTimeoutSeconds mutateExistingOnPolicyUpdate "
+         "generateExistingOnPolicyUpdate generateExisting useServerSideApply webhookConfiguration")  # fmt: skip
+_RULE = ("name context reportProperties match exclude imageExtractors preconditions celPreconditions mutate validate "
+         "generate verifyImages skipBackgroundRequests")  # fmt: skip
+_FLAGS = ("emitWarning", "admission", "background", "schemaValidation", "mutateExistingOnPolicyUpdate",
+          "generateExistingOnPolicyUpdate", "generateExisting", "useServerSideApply")  # fmt: skip
+
+
 def _loadable(policy: Obj) -> None:
-    """Raise `kyverno_compile.Refused` for a policy whose parts are not of the types Kyverno's are, which no API
-    server stores and no Kyverno loads."""
-    meta, spec = policy.get("metadata"), policy.get("spec")
-    if not isinstance(meta, dict) or not isinstance(spec, dict):
-        raise kc.Refused("a policy without metadata or without a spec")
+    """Raise `kyverno_compile.Refused` for a policy whose parts are not the ones Kyverno has or not of their types,
+    which no API server stores as it is written and Kyverno's command line does not load."""
+    meta, spec = policy.get("metadata"), _fields(policy.get("spec"), _SPEC, "a policy's spec")
+    if not isinstance(meta, dict):
+        raise kc.Refused("a policy without metadata")
     _text(meta, "name")
     _text(meta, "namespace")
     _text_map(meta, "annotations")
-    for name in ("validationFailureAction", "failurePolicy", "applyRules"):
-        _text(spec, name)
+    for name, words in (
+        ("validationFailureAction", {"", "Audit", "Enforce", "audit", "enforce"}),
+        ("failurePolicy", {"", "Fail", "Ignore"}),
+        ("applyRules", {"", "All", "One"}),
+    ):
+        if _text(spec, name) not in words:
+            raise kc.Refused(f"a {name} that is not one of Kyverno's")
+    for name in _FLAGS:
+        _flag({k: v for k, v in spec.items() if v is not None}, name)
+    if type(spec.get("webhookTimeoutSeconds", 0)) is not int:
+        raise kc.Refused("webhookTimeoutSeconds that is not a whole number")
     if not isinstance(spec.get("webhookConfiguration"), dict | None):
         raise kc.Refused("webhookConfiguration that is not a map")
     for rule in _listed(spec, "rules"):
-        if not isinstance(rule, dict) or not _text(rule, "name"):
-            raise kc.Refused("a rule that is not a map with a name")
+        if not _text(_fields(rule, _RULE, "a rule"), "name"):
+            raise kc.Refused("a rule without a name")
         for part in ("match", "exclude"):
             block = rule.get(part)
             if block is None:
                 continue
-            if not isinstance(block, dict):
-                raise kc.Refused(f"{part} that is not a map")
-            for b in [block, *_listed(block, "any"), *_listed(block, "all")]:
-                if not isinstance(b, dict) or not isinstance(b.get("resources"), dict | None):
-                    raise kc.Refused(f"a block of {part} that is not a map")
+            whole = _fields(block, "any all resources subjects roles clusterRoles", part)
+            for b in [whole, *_listed(whole, "any"), *_listed(whole, "all")]:
+                if b is not whole:
+                    _fields(b, "resources subjects roles clusterRoles", f"a block of {part}")
                 for name in ("roles", "clusterRoles"):
                     _texts(b, name)
                 if not all(isinstance(x, dict) for x in _listed(b, "subjects")):
                     raise kc.Refused("a subject that is not a map")
-                d = b.get("resources") or {}
+                if b.get("resources") is None:
+                    continue
+                known = "kinds name names namespaces annotations selector namespaceSelector operations"
+                d = _fields(b["resources"], known, f"the resources of {part}")
                 _text(d, "name")
                 for name in ("kinds", "names", "namespaces", "operations"):
                     _texts(d, name)
@@ -623,6 +649,8 @@ def _read_rule(r: Rule, said: str | None) -> None:
     """Fill in a rule, or raise `kyverno_compile.Refused` with what is not followed in it."""
     policy, rule = r.policy, r.rule
     spec = policy["spec"]
+    if spec.get("admission") is False:
+        raise kc.Refused("admission: false, under which Kyverno's webhooks ask this policy about nothing")
     if spec.get("validationFailureActionOverrides"):
         raise kc.Refused("an action that changes by namespace (validationFailureActionOverrides)")
     if spec.get("applyRules") == "One" and len(spec.get("rules") or []) > 1:

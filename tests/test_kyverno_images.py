@@ -1159,6 +1159,38 @@ def test_a_policy_of_another_shape_is_refused_and_the_others_are_still_answered(
         assert not [r for r in rep["images"] if r["policy"] != "good" and r["status"] == ki.VERIFIED], (path, value)
 
 
+def _changed(rule: dict[str, Any], *path: Any, value: Any) -> dict[str, Any]:
+    made_ = copy.deepcopy(rule)
+    at: Any = made_
+    for step in path[:-1]:
+        at = at[step]
+    at[path[-1]] = value
+    return made_
+
+
+def test_a_policy_kyverno_does_not_take_is_followed_for_nothing() -> None:
+    """Each was read here as any other policy, and Kyverno's command line does not load it (``--family shape`` and
+    ``--family match`` of ``scripts/verify_images_parity.py`` found them)."""
+    good = policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]})
+    assert not ki.rules_of(good)[0].refused
+    entry = ("spec", "rules", 0, "verifyImages", 0)
+    resources = ("spec", "rules", 0, "match", "any", 0, "resources")
+    for path, value, why in (
+        ((*resources, "kinds"), ["*"], "the kind *"),
+        (("spec", "background"), {}, "background"),
+        (("spec", "admission"), False, "admission: false"),
+        (("spec", "failurePolicy"), "ignore", "failurePolicy"),
+        (("spec", "webhookTimeoutSeconds"), "30", "webhookTimeoutSeconds"),
+        (("spec", "validationFailureActions"), "Audit", "not Kyverno 1.19's: validationFailureActions"),
+        (("spec", "rules", 0, "excludes"), {}, "not Kyverno 1.19's: excludes"),
+        ((*resources, "namespace"), "prod", "not Kyverno 1.19's: namespace"),
+        ((*entry, "additionalExtensions"), [], "additionalExtensions"),
+        ((*entry, "useCache"), "no", "useCache"),
+    ):
+        refused = [r.refused for r in ki.rules_of(_changed(good, *path, value=value))]
+        assert refused and all(why in r for r in refused), (path, refused)
+
+
 def test_a_match_that_only_a_cluster_can_answer_refuses_that_rule_alone(tmp_path: Path) -> None:
     """A common way to exempt administrators. It ended the whole run in "a bug in kube-noob"."""
     signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)

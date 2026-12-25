@@ -320,6 +320,8 @@ OPERATORS = ["Equals"] * 4 + ["NotEquals"] * 4 + ["GreaterThan", "LessThan", "Gr
 def conditions(rnd: random.Random, lab: Lab, score: Score) -> None:
     def condition() -> Obj:
         one = {"key": rnd.choice(KEYS), "operator": rnd.choice(OPERATORS), "value": rnd.choice(VALUES)}
+        if rnd.random() < 0.5:  # one that holds as a rule, or few images would come through
+            one = {"key": rnd.choice(KEYS[:7] + KEYS[9:13]), "operator": "NotEquals", "value": rnd.choice(("no", 77))}
         message = rnd.choice(MESSAGES)
         return one if message is None else {**one, "message": message}
 
