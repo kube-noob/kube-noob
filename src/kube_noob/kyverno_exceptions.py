@@ -16,6 +16,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from kube_noob import kyverno_compile as kc
+from kube_noob import kyverno_shape as shape
 
 Obj = dict[str, Any]
 
@@ -49,7 +50,8 @@ def is_exception(o: Any) -> bool:
 
 
 def called(exception: Obj) -> str:
-    meta = exception.get("metadata") or {}
+    meta = exception.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
     space = meta.get("namespace")
     return f"{space}/{meta.get('name')}" if space else str(meta.get("name"))
 
@@ -63,16 +65,11 @@ def for_rule(exceptions: Iterable[Obj], policy: Obj, rule: str) -> list[Obj]:
         name = f"{meta['namespace']}/{name}"
     out = []
     for e in exceptions:
-        spec = e.get("spec") or {}
-        for one in spec.get("exceptions") or [] if isinstance(spec, dict) else []:
-            rules = one.get("ruleNames") or [] if isinstance(one, dict) else []
-            if (
-                isinstance(rules, list)
-                and one.get("policyName") == name
-                and any(kc._wildcard_matches(str(r), rule) for r in rules)
-            ):
-                out.append(e)
-                break
+        if said := shape.wrong(e, strict=True):
+            raise kc.Refused(f"the exception {called(e)}, which Kyverno does not take: {said}")
+        if any(one.get("policyName") == name and any(kc._wildcard_matches(r, rule) for r in one["ruleNames"])
+               for one in e["spec"]["exceptions"]):  # fmt: skip
+            out.append(e)
     return out
 
 
@@ -117,7 +114,8 @@ def reach(exceptions: Iterable[Obj], policies: Iterable[Any]) -> list[str]:
 
 
 def _checked(e: Obj) -> tuple[Obj, Any]:
-    """The match block and the conditions of an exception, or the refusal of one Kyverno does not take."""
+    """The match block and the conditions of an exception whose shape was looked at, or the refusal of one Kyverno
+    does not take all the same."""
     about = f"the exception {called(e)}"
     spec = e.get("spec") or {}
     match, conditions = spec.get("match"), spec.get("conditions")
@@ -196,7 +194,10 @@ def written(
         # A part of a resource (pods/exec) is named by the rule or by the exception.
         where = dataclasses.replace(kc._asked_of(asked, plurals), root=root)
         parts = where.parts or kc._asked_of(rule, plurals).parts
-        matched = kc.match_expression(asked, dataclasses.replace(where, parts=parts))
+        try:
+            matched = kc.match_expression(asked, dataclasses.replace(where, parts=parts, excepting=True))
+        except kc.Refused as exc:
+            raise kc.Refused(f"the exception {called(e)}: {exc}") from exc
         if matched == "false":
             continue
         terms = [] if matched == "true" else [f"({matched})"]

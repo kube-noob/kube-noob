@@ -7114,8 +7114,9 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]
     mutating_rules = changing["summary"]
-    if not summary["rules"] and not mutating_rules["rules"]:
-        raise ConfigError("no validate or mutate rule of a kyverno.io ClusterPolicy or Policy among the files")
+    others = kc.other_rules(written)
+    if not summary["rules"] and not mutating_rules["rules"] and not others:
+        raise ConfigError("no rule of a kyverno.io ClusterPolicy or Policy among the files")
     # One answer for both kinds of rule: the counts are of all of them, and the mutate rules are counted apart too.
     rep["rules"] += changing["rules"]
     rep["objects"] += changing["objects"]
@@ -7124,6 +7125,12 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
     for reason, count in mutating_rules["reasons"].items():
         summary["reasons"][reason] = summary["reasons"].get(reason, 0) + count
     summary["mutate"] = {k: mutating_rules[k] for k in ("rules", "compiled", "notCompiled")}
+    # A rule that is neither is listed with why it is not compiled: the output is not all of its policy.
+    rep["rules"] += others
+    for word in ("rules", "notCompiled"):
+        summary[word] += len(others)
+    for row in others:
+        summary["reasons"][row["notCompiled"]] = summary["reasons"].get(row["notCompiled"], 0) + 1
     if mutating_rules["compiled"]:
         summary["mutate"]["needs"] = f"MutatingAdmissionPolicy {a.mutating_api}: {km.VERSIONS[a.mutating_api]}"
     text = "".join("---\n" + dump_yaml(o) for o in rep["objects"])
@@ -7136,8 +7143,8 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         if not a.output:
             _tprint(text.rstrip("\n"))
         say = print if a.output else (lambda line: print(line, file=sys.stderr))
-        validating = summary["rules"] - mutating_rules["rules"]
-        if validating or not mutating_rules["rules"]:
+        validating = summary["rules"] - mutating_rules["rules"] - len(others)
+        if validating or not (mutating_rules["rules"] or others):
             say(f"{summary['compiled'] - mutating_rules['compiled']} of {validating} validate rules compiled to "
                 f"{summary['objects'] - mutating_rules['objects']} objects")  # fmt: skip
         if mutating_rules["rules"]:
@@ -7147,6 +7154,8 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             say(f"  the mutating policies are {a.mutating_api}: they need {km.VERSIONS[a.mutating_api]}")
         for reason, count in summary["reasons"].items():
             say("  " + sanitize.one_line(f"not compiled ({count}): {reason}"))
+        for row in others:
+            say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']} is not in the output"))
         for row in rep["rules"]:
             for note in row.get("notes", []):
                 say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']}: {note}"))
@@ -7164,6 +7173,7 @@ class _OutsideRoot(Exception):
 def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
     from kube_noob import kyverno_exceptions as kexc
+    from kube_noob import kyverno_mutate as km
     from kube_noob.yamlio import load_documents
 
     tests: list[tuple[Path, Path]] = []
@@ -7196,20 +7206,19 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 
             values = beside([spec["variables"]])[0] if spec.get("variables") else None
             excepting = [e for e in beside(spec.get("exceptions")) if kexc.is_exception(e)]
-            rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), values, excepting)
-            from kube_noob import kyverno_mutate as km
-
+            policies, objects = beside(spec.get("policies")), beside(spec.get("resources"))
+            _policy_shapes([*policies, *excepting])
+            # Kyverno asks the mutate rules first, and holds what they leave to the validate rules.
+            turn = km.InTurn(policies, values, excepting)
+            others = [r for r in spec.get("results") or [] if not turn.has(r)]
+            rows = kc.run_test(
+                {**spec, "results": others}, policies, objects, values, excepting, turn.left if turn.made else None
+            )
             # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
-            about_mutate = km.run_test(
-                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name]), values,
-                excepting,
-            )  # fmt: skip
-            taken = {(m["policy"], m["rule"], m["resource"], str(m.get("kind"))) for m in about_mutate}
-            rows = [r for r in rows if (r.get("policy"), r.get("rule"), r.get("resource"), str(r.get("kind")))
-                    not in taken] + about_mutate  # fmt: skip
+            rows += km.run_test(spec, policies, objects, lambda name: beside([name]), values, excepting, turn)
             if not rows:
                 rows = [{"outcome": "not determined", "why": "no expected result in it, so nothing was held to a rule"}]
-        except _OutsideRoot as exc:
+        except (_OutsideRoot, ConfigError) as exc:
             rows = [{"outcome": "not determined", "why": str(exc)}]
         except (OSError, ManifestError) as exc:
             rows = [{"outcome": "not determined", "why": f"the test could not be read: {exc}"}]
@@ -7232,12 +7241,28 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
 
 
+def _policy_shapes(documents: list[Any]) -> None:
+    """Refuse a policy or an exception whose shape Kyverno's own schema does not take: a list of letters is no list of
+    names, whatever a program makes of it."""
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_exceptions as kexc
+    from kube_noob import kyverno_shape as shape
+
+    for d in documents:
+        if kc.is_legacy(d) or kexc.is_exception(d):
+            said = shape.wrong(d, strict=kexc.is_exception(d))
+            if said:
+                name = kexc.called(d)
+                raise ConfigError(f"{d['kind']} {name} is none that Kyverno takes: {said}")
+
+
 def _policy_exceptions(paths: list[str], policies: list[Any]) -> tuple[list[Any], list[str]]:
     """The PolicyExceptions of ``--exception``, and what a reader of the answer has to know of them. One that lies
     among the policies is not used: it takes a rule away, and Kyverno heeds only those its configuration lets it."""
     from kube_noob import kyverno_exceptions as kexc
 
     given = _objects_of(_yaml_files(paths)) if paths else []
+    _policy_shapes([*policies, *given])
     used = [d for d in given if kexc.is_exception(d)]
     for d in given:
         if isinstance(d, dict) and d.get("kind") == "PolicyException" and d not in used:
@@ -7409,26 +7434,42 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
 
 def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_mutate as km
     from kube_noob import vap
 
     given = _objects_of(_yaml_files(a.policy))
     native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(kc.ADMISSION[:28])]
     excepting, notes = _policy_exceptions(a.exceptions, given)
+    left_out: list[Any] = []
     for d in given:
         if kc.is_legacy(d):
             for c in kc.compile_policy(d, exceptions=excepting):
                 native += c.objects
                 if not c.objects:
+                    left_out.append(c)
                     notes.append(f"{c.policy} / {c.rule} is not compiled, so it decides nothing here: {c.refused}")
+            changing = [r for r, _ in km.autogen_rules(d) if not r["mutate"].get("targets")]
+            if changing:
+                name = (d.get("metadata") or {}).get("name")
+                notes.append(f"{name} has {len(changing)} mutate rules, which Kyverno asks first and are not asked "
+                             "here: `policy mutate` says what they leave of an object")  # fmt: skip
     policies = [d for d in native if d.get("kind") == "ValidatingAdmissionPolicy"]
     bindings = [d for d in native if d.get("kind") == "ValidatingAdmissionPolicyBinding"]
-    if not policies:
+    if not policies and not left_out:
         raise ConfigError("no ValidatingAdmissionPolicy and no compiled Kyverno rule among the policy files")
     manifests = _objects_of(_yaml_files(a.file))
     beside = [d for d in given if not kc.is_legacy(d) and d not in native]
     rows = vap.admit(manifests, policies, bindings, not a.no_pods, beside)
     if not rows:
         raise ConfigError("no object among the manifests")
+    for r in rows:
+        # A rule that is not compiled might have refused this very object: that it is allowed is then not known.
+        missing = [c for c in left_out if c.action == "Enforce" and km._may_share(c.kinds, [str(r["kind"])])]
+        if missing and r["outcome"] != "denied":
+            r["outcome"] = "undetermined"
+            r["notDetermined"] = [*r.get("notDetermined", []),
+                                  *(f"{c.policy} / {c.rule} is for this kind and is not compiled: {c.refused}"
+                                    for c in missing)]  # fmt: skip
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1

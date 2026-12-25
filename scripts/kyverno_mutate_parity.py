@@ -439,7 +439,8 @@ class Maker:
         if rng.random() < 0.3:
             c["args"] = self.odd(rng.sample(_TEXTS, rng.randint(0, 3)))
         if rng.random() < 0.3:
-            c["ports"] = [{"containerPort": p} for p in rng.sample([80, 81, 82], rng.randint(1, 2))]
+            ports: Any = [{"containerPort": p} for p in rng.sample([80, 81, 82], rng.randint(1, 2))]
+            c["ports"] = self.odd(ports)
         if rng.random() < 0.3:
             c["resources"] = {"limits": self.strings()}
         return c
@@ -536,7 +537,8 @@ class Maker:
             e["name"] = rng.choice(_NAMES)
         plus = 0.4 if marked or rng.random() < 0.1 else 0.0
         for k in rng.sample(
-            ["image", "imagePullPolicy", "securityContext", "env", "args", "resources", "emptyDir"], rng.randint(0, 3)
+            ["image", "imagePullPolicy", "securityContext", "env", "args", "resources", "emptyDir", "ports"],
+            rng.randint(0, 3),
         ):
             if k == "securityContext":
                 key = "+(securityContext)" if rng.random() < plus / 2 else k
@@ -549,6 +551,8 @@ class Maker:
                 e[k] = rng.sample(_TEXTS, rng.randint(0, 2))
             elif k == "emptyDir":
                 e[k] = rng.choice([{}, {"medium": "Memory"}])
+            elif k == "ports":  # merged by two keys, and an empty one is put where there is none
+                e[k] = rng.choice([[], [], [{"containerPort": 80, "protocol": "TCP"}]])
             else:
                 e[f"+({k})" if rng.random() < plus else k] = rng.choice(_TEXTS[:6])
         return e
@@ -613,6 +617,8 @@ class Maker:
             path = "/spec/" + "/".join(
                 rng.choice(["a", "b", "c", "0", "1", "2", "-", "a~1b"]) for _ in range(rng.randint(1, 4))
             )
+            if rng.random() < 0.15:
+                path = rng.choice(["/metadata/annotations/x.io~1a", "/spec/n/x.io~1a", "/metadata/labels/a~0b"])
             kind = rng.choice(["add", "add", "add", "remove", "replace"])
             op: Obj = {"op": kind, "path": path}
             if kind != "remove":
@@ -690,6 +696,10 @@ class Maker:
                     about["selector"] = {"matchLabels": {"a": rng.choice(["x", "a", "1"])}}
                 if rng.random() < 0.2:
                     about["annotations"] = {"a": rng.choice(["?*", "x"])}
+                if rng.random() < 0.15:
+                    about["operations"] = rng.choice([["UPDATE"], ["CREATE"], ["DELETE", "CONNECT"]])
+                if rng.random() < 0.1:
+                    about["namespaceSelector"] = {"matchLabels": {"a": "x"}}
                 blocks.append({"resources": about})
             rule = rng.choice(policy["spec"]["rules"])
             self.known = [e["name"] for e in rule.get("context") or []]
@@ -700,16 +710,27 @@ class Maker:
             }  # fmt: skip
             if rng.random() < 0.5:
                 spec["conditions"] = self.asked(base)
+                if rng.random() < 0.3:
+                    group = rng.choice(["containers", "initContainers"])
+                    word = rng.choice(["Equals", "NotEquals"])
+                    asks = {"key": f"{{{{ images.{group}.a.tag || '' }}}}", "operator": word, "value": "latest"}
+                    spec["conditions"] = {"all": [asks]}
             out.append({"apiVersion": "kyverno.io/v2", "kind": "PolicyException",
                         "metadata": {"name": f"e{n}", "namespace": "default"}, "spec": spec})  # fmt: skip
         return out
 
     def loops(self, kind: str) -> list[Obj]:
         """Two entries of a foreach, where the second may read what the first changes."""
-        if self.rng.random() < 0.5:
+        if self.rng.random() < 0.4:
             return [self.loop(kind), self.loop(kind)]
         base = "request.object.spec.template.spec" if kind == "Deployment" else "request.object.spec"
         at = "/spec/template/spec" if kind == "Deployment" else "/spec"
+        if self.rng.random() < 0.3:  # an element more in a list, and a merge that walks the whole object after it
+            value = {"name": self.rng.choice(["a", "HTTP"]), "value": "new"}
+            put = [{"op": "add", "path": f"{at}/containers/{{{{elementIndex}}}}/env/-", "value": value}]
+            return [{"list": f"{base}.containers", "patchesJson6902": json.dumps(put)},
+                    {"list": f"{base}.volumes[]", "patchStrategicMerge": {
+                        "metadata": {"annotations": {"{{ element.name }}": "seen"}}}}]  # fmt: skip
         asks = {"all": [{"key": "{{ element.name }}", "operator": "AnyIn",
                          "value": "{{ vols }}" if "vols" in self.known else ["a", "b"]}]}  # fmt: skip
         first: Obj = {"list": f"{base}.volumes[]", "order": "Descending", "preconditions": asks, "patchesJson6902":
@@ -761,9 +782,11 @@ class Maker:
                     if where != "volumes":
                         shown.append(_OF_IMAGES.replace("WHERE", where))
                     content[k] = rng.choice(shown)
-            spec: Obj = {where: [content]}
+            # Mostly the list the foreach goes over; at times another, which can be missing.
+            into = where if rng.random() < 0.7 else rng.choice(["containers", "initContainers", "volumes"])
+            spec: Obj = {into: [content]}
             if rng.random() < 0.2:
-                beside = rng.choice([w for w in ("volumes", "containers", "tolerations") if w != where])
+                beside = rng.choice([w for w in ("volumes", "containers", "tolerations") if w != into])
                 spec[beside] = [{"key" if beside == "tolerations" else "name": "a", "a": "beside"}]
             loop["patchStrategicMerge"] = {"spec": {"template": {"spec": spec}} if kind == "Deployment" else spec}
         elif roll < 0.9:

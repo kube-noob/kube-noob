@@ -27,7 +27,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -95,6 +95,8 @@ class Compiled:
     notes: list[str] = field(default_factory=list)
     #: The rule reads the request through Kyverno's variables: preconditions, or deny conditions.
     conditional: bool = False
+    #: The kinds the rule names, without their groups and versions.
+    kinds: list[str] = field(default_factory=list)
 
     @property
     def name(self) -> str:
@@ -954,6 +956,8 @@ class _Where:
     #: Whether the rule names a subresource, and what the API server calls the resources of kinds it is told about.
     parts: bool = False
     plurals: Mapping[str, str] = field(default_factory=dict)
+    #: The match block is that of an exception: Kyverno reads two of its words in another way (`exceptions.go`).
+    excepting: bool = False
 
 
 def _labels(root: str, tag: str = "labels") -> str:
@@ -1072,7 +1076,7 @@ def _block(block: Any, w: _Where, is_exclude: bool) -> str:
     if set(resources) - known:
         raise Refused(f"a match on {sorted(set(resources) - known)[0]}")
     operations = resources.get("operations") or []
-    if operations:
+    if operations and not w.excepting:  # an exception's are not looked at: it holds for every operation
         if w.operation is not None:
             if w.operation not in operations:
                 return "false"
@@ -1107,7 +1111,11 @@ def _block(block: Any, w: _Where, is_exclude: bool) -> str:
     if "namespaceSelector" in resources and resources["namespaceSelector"] is not None:
         of_space = "(namespaceObject != null ? namespaceObject.?metadata.?labels.orValue({}) : {})"
         chosen = _bound("ls", of_space, _selector(resources["namespaceSelector"], "ls"))
-        terms.append(f'(request.kind.kind != "Namespace" && {chosen})')
+        # A rule with such a selector is for no Namespace, and an exception with one is for every Namespace.
+        terms.append(
+            f'(request.kind.kind == "Namespace" || {chosen})' if w.excepting
+            else f'(request.kind.kind != "Namespace" && {chosen})'
+        )  # fmt: skip
     if who.get("roles") or who.get("clusterRoles"):
         raise Refused("a match on roles or clusterRoles, which Kyverno works out from the cluster's bindings")
     if who.get("subjects"):
@@ -1984,6 +1992,35 @@ def _compile_cel(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str]
     c.objects = _objects(c, policy, rule, made, actions, copy.deepcopy(said.get("paramRef")) or None)
 
 
+def placed(policy: Obj, cli: bool = False) -> Obj:
+    """The policy with the namespace it is of. A Policy whose file names none is of the one it is applied to, which
+    the file does not say; Kyverno's command line takes ``default``."""
+    meta = policy.get("metadata") or {}
+    if policy.get("kind") != "Policy" or meta.get("namespace"):
+        return policy
+    if not cli:
+        raise Refused(
+            "a Policy without a namespace: it holds in the one namespace it is applied to, and the file does not say "
+            "which. Give it metadata.namespace"
+        )
+    return {**policy, "metadata": {**meta, "namespace": "default"}}
+
+
+def _with_images(c: Compiled) -> None:
+    """Define the table of the images where an exception's condition reads it and the rule itself does not."""
+    from kube_noob import kyverno_image_parts as kimg
+
+    for o in c.objects:
+        spec = o.get("spec") or {}
+        defined = spec.get("variables") or []
+        if o.get("kind") != "ValidatingAdmissionPolicy" or any(v["name"] == kimg.NAME for v in defined):
+            continue
+        said = [*defined, *spec.get("validations", []), *spec.get("auditAnnotations", [])]
+        if any("variables.images" in str(text) for one in said for text in one.values()):
+            spec["variables"] = [{"name": kimg.NAME, "expression": kimg.table()}, *defined]
+            c.notes.append(f"an image without a registry is taken to be of {kimg.REGISTRY}, Kyverno's own default")
+
+
 def compile_policy(
     policy: Obj,
     plurals: Mapping[str, str] | None = None,
@@ -2006,6 +2043,11 @@ def compile_policy(
     exceptions = list(exceptions)
     name = str((policy.get("metadata") or {}).get("name") or "")
     out: list[Compiled] = []
+    nowhere = ""
+    try:
+        policy = placed(policy, cli)
+    except Refused as exc:
+        nowhere = str(exc)
     written_rules = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r, dict)]
     # The webhook asks the validate rules that are enforced apart from those that only audit.
     beside = {
@@ -2019,7 +2061,10 @@ def compile_policy(
         how = next((k for k in ("cel", "pattern", "anyPattern", "deny", "foreach", "podSecurity", "manifests",
                                 "assert") if validate.get(k) is not None), "nothing")  # fmt: skip
         c = Compiled(name, str(rule.get("name")), source, how, _action(policy, rule))
+        c.kinds = [_kind_only(k) for k in _kinds(rule)]
         try:
+            if nowhere:
+                raise Refused(nowhere)
             _unsupported(policy, rule)
             if how == "cel" and rule.get("preconditions") is not None:
                 # Without them the CEL alone would decide, where Kyverno skips the rule or ends it in an error.
@@ -2077,6 +2122,7 @@ def compile_policy(
                 c.notes.append(f"is not asked where a PolicyException applies: {names}")
                 for o in c.objects:
                     o["metadata"]["annotations"]["kube-noob.com/exceptions"] = names
+            _with_images(c)
             _readable(c)
         except Refused as exc:
             c.refused, c.objects = str(exc), []
@@ -2142,7 +2188,7 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
             except cel.Unsupported:
                 pass
         return "fail", "; ".join(v.message for v in d.violations)
-    excepting = (policy["spec"].get("variables") or [{}])[0].get("name") == "excepted"
+    excepting = any(v.get("name") == "excepted" for v in policy["spec"].get("variables") or [])
     if c.how == "cel" and excepting and vap.variables(policy, req, param).get("excepted") is True:
         return "skip", "a PolicyException applies"
     if c.how in _WITH_A_STATUS:
@@ -2171,6 +2217,27 @@ def is_legacy(o: Any) -> bool:
     if not isinstance(o, dict) or o.get("kind") not in LEGACY:
         return False
     return str(o.get("apiVersion", "")).partition("/")[0] == "kyverno.io"
+
+
+def other_rules(documents: Iterable[Any]) -> list[dict[str, Any]]:
+    """The rules of the legacy policies that are neither validate nor mutate rules, each with why it is not compiled:
+    a reader who takes the output for all of the policy has to be told."""
+    out = []
+    for d in documents:
+        if not is_legacy(d):
+            continue
+        for rule in (d.get("spec") or {}).get("rules") or []:
+            if not isinstance(rule, dict) or isinstance(rule.get("validate"), dict) or rule.get("mutate"):
+                continue
+            word = next((w for w in ("generate", "verifyImages") if rule.get(w)), "nothing")
+            why = {
+                "generate": "a generate rule makes other objects, which no admission policy does: "
+                "`kube-noob policy materialize` writes what it makes",
+                "verifyImages": "a verifyImages rule checks signatures at a registry, which no admission policy does",
+            }.get(word, "a rule with nothing Kyverno 1.19 does")
+            out.append({"policy": str((d.get("metadata") or {}).get("name") or ""), "rule": str(rule.get("name")),
+                        "written": word, "action": word, "notCompiled": why})  # fmt: skip
+    return out
 
 
 def with_action(policy: Obj, action: str | None) -> Obj:
@@ -2370,15 +2437,38 @@ def test_request(o: Obj, operation: str, namespace: Obj | None) -> vap.Request:
     return vap.Request(o, old=o if operation == "UPDATE" else None, operation=operation, namespace=namespace)
 
 
+def test_names(result: Obj) -> list[str]:
+    """The objects a result of a test names."""
+    return [str(n) for n in result.get("resources") or ([result["resource"]] if result.get("resource") else [])]
+
+
+def test_objects(result: Obj, objects: list[Obj]) -> list[tuple[str, list[Obj]]]:
+    """Each object a result of a test is about, by its name, and those of the files that fit it. A result that names
+    none is about every object, whatever kind it says."""
+    out = []
+    for name in test_names(result):
+        space, _, short = name.rpartition("/")
+        out.append((name, [
+            o for o in objects
+            if str(o["metadata"].get("name")) == short
+            and (not result.get("kind") or o.get("kind") == result.get("kind"))
+            and (not space or str(o["metadata"].get("namespace") or "") == space)
+            and (not result.get("namespace")
+                 or str(o["metadata"].get("namespace") or "default") == result["namespace"])
+        ]))  # fmt: skip
+    return out if test_names(result) else [(str(o["metadata"].get("name")), [o]) for o in objects]
+
+
 def run_test(
     spec: Obj, policies: Iterable[Any], resources: Iterable[Any], values: Obj | None = None,
-    exceptions: Iterable[Obj] = (),
+    exceptions: Iterable[Obj] = (), first: Callable[[Obj, str], tuple[Obj | None, str]] | None = None,
 ) -> list[dict[str, Any]]:  # fmt: skip
     """One ``kyverno-test.yaml``: each result it expects, against what the compiled rules say.
 
     The rules are compiled for what ``kyverno test`` says, which is not in every case what the webhook says (it holds
     the numbers of an object as floats). A row is ``ok``, ``differs``, or ``not determined`` with the reason: a rule
-    that is not compiled, an object the file does not have, or something only a cluster knows."""
+    that is not compiled, an object the file does not have, or something only a cluster knows. ``first`` says what the
+    mutate rules of the test, which Kyverno asks before, make of an object under the operation a result names."""
     exceptions = list(exceptions)
     written: dict[str, Obj] = {}
     for p in policies:
@@ -2406,22 +2496,15 @@ def run_test(
         if not isinstance(r, dict):
             continue
         wanted = str(r.get("result"))
-        names = r.get("resources") or ([r["resource"]] if r.get("resource") else [])
-        for name in names:
+        for name, found in test_objects(r, objects):
             row: dict[str, Any] = {"policy": str(r.get("policy")), "rule": str(r.get("rule")), "kind": r.get("kind"),
-                                   "resource": str(name), "expected": wanted}  # fmt: skip
+                                   "resource": name, "expected": wanted}  # fmt: skip
             rows.append(row)
             rules = [c for c in compiled(row["policy"]) if row["rule"] in {c.source, c.rule}]
             if not rules:
                 row.update(outcome="not determined", why="no such legacy policy or validate rule among the files")
                 continue
-            space, _, short = str(name).rpartition("/")
-            found = [
-                o for o in objects
-                if str(o["metadata"].get("name")) == short and (not r.get("kind") or o.get("kind") == r.get("kind"))
-                and (not space or str(o["metadata"].get("namespace") or "") == space)
-                and (not r.get("namespace") or str(o["metadata"].get("namespace") or "default") == r["namespace"])
-            ]  # fmt: skip
+            short = name.rpartition("/")[2]
             if len(found) != 1:
                 row.update(outcome="not determined", why=f"{len(found)} objects of that kind and name among the files")
                 continue
@@ -2430,25 +2513,40 @@ def run_test(
             if ns and not o["metadata"].get("namespace"):
                 o = {**o, "metadata": {**o["metadata"], "namespace": ns}}
             about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": labels.get(ns, {})}}
+            row["kind"] = o.get("kind")
+            if first is not None:
+                left, why = first(o, str(r.get("operation") or ""))
+                if left is None:
+                    row.update(outcome="not determined", why=why)
+                    continue
+                o = left
             said = []
             for c in rules:
                 about_rule = (row["policy"].rpartition("/")[2], c.rule, short, str(r.get("operation") or ""))
                 operation, says, given, others = test_operation(values, *about_rule)
-                if others and c.conditional and c.objects:
-                    said.append(("undetermined", f"the values file sets {others[0]}, which is not followed"))
-                    continue
                 asked = c
                 if (says is not None and c.conditional) or (given and c.how != "cel"):
                     asked = next(x for x in compiled(row["policy"], says, c.rule, given) if x.rule == c.rule)
+                if others and asked.conditional and asked.objects:
+                    said.append(("undetermined", f"the values file sets {others[0]}, which is not followed"))
+                    continue
                 said.append(status(asked, test_request(o, operation, about if ns else None), objects))
             looked = [(word, why) for word, why in said if word != "not matched"]
+            if not looked and not test_names(r):
+                rows.pop()  # nothing was said about an object the rule is not for
+                continue
             told = [w for w, _ in looked if w in {"pass", "fail", "skip", "error"}]
             if len(told) == 0 and [c for c in rules if not c.objects]:
                 row.update(outcome="not determined", why=next(c.refused for c in rules if not c.objects))
                 row["got"] = "not compiled"
                 continue
             decided = [(w, why) for w, why in looked if w != "undetermined" or len(looked) == 1]
-            got, why = decided[0] if decided else ("skip", "no rule looks at this object")
+            got, why = decided[0] if decided else (
+                "skip", "no rule looks at this object, which kyverno test passes whatever is expected"
+            )  # fmt: skip
+            notes = (written[row["policy"]].get("metadata") or {}).get("annotations") or {}
+            if got == "fail" and notes.get("policies.kyverno.io/scored") == "false":
+                got = "warn"  # what a policy that is not scored finds is reported as a warning
             row["got"] = got
             if got == "undetermined":
                 row.update(outcome="not determined", why=why)
