@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -48,11 +49,17 @@ _VERSION = re.compile(r"^(v\d((alpha|beta)\d)?|\*)$")
 _IN_RANGE = re.compile(r"^([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)-([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)$")
 _NOT_IN_RANGE = re.compile(r"^([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)!-([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)$")
 #: Texts Go's ParseInt and ParseFloat take, as RE2 patterns. Anything else that still looks like a number is undecided.
-_INT_TEXT = "^[+-]?[0-9]+$"
-_FLOAT_TEXT = "^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$"
-_ODD_FLOAT = "^[+-]?(0[xX]|[iI][nN][fF]|[nN][aA][nN])|_"
+#: Longer than eighteen digits after its leading zeros, a text is past any number a pattern may hold.
+_INT_TEXT = "^[+-]?0*[0-9]{1,18}$"
+_DIGITS = "[0-9]+(_[0-9]+)*"
+_FLOAT_TEXT = f"^[+-]?({_DIGITS}[.]?({_DIGITS})?|[.]{_DIGITS})([eE][+-]?{_DIGITS})?$"
+_ODD_FLOAT = "^[+-]?0[xX]"
 _DURATION_TEXT = "^[+-]?(0|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$"
-_SIX_PLACES = "^-?[0-9]+([.][0-9]{1,6})?$"
+#: A float as CEL writes it, where it has no more than six places after its point: Kyverno writes it with six.
+_SIX_PLACES = (
+    "^-?([0-9]+([.][0-9]{1,6})?|[0-9]([.][0-9]{1,12})?e[+]06|[0-9]([.][0-9]{1,13})?e[+]07|"
+    "[0-9]([.][0-9]{1,14})?e[+]08|[0-9]([.][0-9]{1,15})?e[+]09|[0-9]([.][0-9])?e-05|[0-9]e-06)$"
+)
 #: What a pattern must not contain for the reading of Kyverno's skips to hold (it tells a skip by these words).
 _SKIP_WORDS = ("conditional anchor mismatch", "global anchor mismatch", "negation anchor matched in resource")
 
@@ -203,17 +210,40 @@ def _both(first: str, second: str) -> str:
     return f"({first} ? {second} : false)"
 
 
-def _compare(op: str, operand: str, v: str) -> str:
+@dataclass(frozen=True)
+class Reading:
+    """How numbers are held when Kyverno compares, which is not the same everywhere.
+
+    The admission webhook decodes an object so that a whole number is an integer. ``kyverno apply`` and ``kyverno test``
+    hold every number of an object as a float (``cli``). And the numbers of a ``pattern`` are integers where they are
+    whole, while those of an ``anyPattern`` have been through JSON once more and are all floats (``float_patterns``).
+    """
+
+    cli: bool = False
+    float_patterns: bool = False
+
+
+#: A whole number as Go writes a float with ``strconv.FormatFloat(v, 'E', -1, 64)``: 8080 is 8.08E+03.
+def _as_float_text(n: str) -> str:
+    digits = f"string({n} < 0 ? -{n} : {n})"
+    return (
+        f'({n} == 0 ? "0E+00" : [{digits}].map(s, [s.find("^[0-9]*[1-9]")].map(m, ({n} < 0 ? "-" : "") + '
+        f'm.substring(0, 1) + (m.size() > 1 ? "." + m.substring(1) : "") + "E+" + (s.size() < 11 ? "0" : "") + '
+        f"string(s.size() - 1))[0])[0])"
+    )
+
+
+def _compare(op: str, operand: str, v: str, how: Reading) -> str:
     """``validateString``: as durations if both are, else as quantities if both are, else as texts."""
     span, amount = _go_duration(operand), _go_quantity(operand)
     zero = _go_quantity("0")
     as_text = op in {"", "!"}
 
-    def text_of(expr: str) -> str:
-        if not as_text:
-            return "false"
-        hit = wildcard(operand, expr)
+    def negate(hit: str) -> str:
         return hit if op == "" else {"true": "false", "false": "true"}.get(hit, f"!({hit})")
+
+    def text_of(expr: str) -> str:
+        return negate(wildcard(operand, expr)) if as_text else "false"
 
     # null is read as the text "0" for durations and quantities, and is no text at all
     if span is not None:
@@ -230,31 +260,39 @@ def _compare(op: str, operand: str, v: str) -> str:
         sign = {"": "==", "!": "!="}.get(op, op)
         string = f"({v}.matches({q(_DURATION_TEXT)}) ? duration({v}) {sign} duration({q(operand)}) : {string})"
 
-    if amount is not None:
-        whole = _order(op, f"quantity(string({v})).compareTo(quantity({q(operand)}))")
-    else:
-        whole = text_of(f"string({v})")
-    if span is not None:  # of the whole numbers only 0 is a duration
-        whole = f"({v} == 0 ? {null} : {whole})"
+    def as_integer(n: str) -> str:
+        """A whole number the webhook holds as an integer: written in digits, and 0 is also a duration."""
+        if amount is not None:
+            out = _order(op, f"quantity(string({n})).compareTo(quantity({q(operand)}))")
+        else:
+            out = text_of(f"string({n})")
+        return f"({n} == 0 ? {null} : {out})" if span is not None else out
 
-    if amount is not None:  # Kyverno writes a float with six places and reads that as a quantity
-        as_whole = _order(op, f"quantity(string(int({v}))).compareTo(quantity({q(operand)}))")
-        as_six = _order(op, f"quantity(string({v})).compareTo(quantity({q(operand)}))")
-        fraction = (
-            f"({v} >= -9.0e18 && {v} <= 9.0e18 && double(int({v})) == {v} ? {as_whole} : "
-            f"(string({v}).matches({q(_SIX_PLACES)}) ? {as_six} : {UNDECIDED}))"
-        )
-    elif not as_text:
-        fraction = "false"
-    else:  # as text a float is written like 1.5E+00
+    def as_float(n: str | None) -> str:
+        """A number Kyverno holds as a float: written with six places for a quantity, and like 1.5E+00 as a text.
+        ``n`` is the number as an integer where it is whole, and None where it is not."""
+        if amount is not None:
+            if n is not None:
+                return _order(op, f"quantity(string({n})).compareTo(quantity({q(operand)}))")
+            six = _order(op, f"quantity(string({v})).compareTo(quantity({q(operand)}))")
+            return f"({v} > -4.0e9 && {v} < 4.0e9 && string({v}).matches({q(_SIX_PLACES)}) ? {six} : {UNDECIDED})"
+        if not as_text:
+            return "false"
         letters = [c for c in operand if c not in "*?"]
         if "*" in operand and not letters and operand.count("?") <= 5:
-            hit = "true"
-        elif any(c not in "0123456789.E+-" for c in letters):
-            hit = "false"
-        else:
-            hit = ""
-        fraction = UNDECIDED if not hit else hit if op == "" else {"true": "false", "false": "true"}[hit]
+            return negate("true")
+        if any(c not in "0123456789.E+-" for c in letters):
+            return negate("false")
+        return negate(wildcard(operand, _as_float_text(n))) if n is not None else UNDECIDED
+
+    whole_float = f"({v} >= -9223372036854775808.0 && {v} < 9223372036854775808.0 && double(int({v})) == {v})"
+    if how.cli:
+        whole = as_float(v)
+        fraction = f"({whole_float} ? {_bound_int(v, as_float)} : {as_float(None)})"
+    else:
+        whole = as_integer(v)
+        # The webhook is sent 5.0 as 5, so a float that is whole is an integer to Kyverno.
+        fraction = f"({whole_float} ? {_bound_int(v, as_integer)} : {as_float(None)})"
 
     if as_text:
         yes, no = _wildcard_matches(operand, "true"), _wildcard_matches(operand, "false")
@@ -270,34 +308,47 @@ def _compare(op: str, operand: str, v: str) -> str:
     )
 
 
-def _condition(text: str, v: str) -> str:
+def _bound_int(v: str, body: Any) -> str:
+    made = body("n")
+    return made if "n" not in re.findall(r"\bn\b", made) else f"[int({v})].map(n, {made})[0]"
+
+
+def _condition(text: str, v: str, how: Reading) -> str:
     op = _operator(text)
     if op == "-":
         m = _IN_RANGE.match(text)
-        return _both(_condition(f">= {m.group(1)}", v), _condition(f"<= {m.group(2)}", v)) if m else "false"
+        if not m:
+            return "false"
+        return _both(_condition(f">= {m.group(1)}", v, how), _condition(f"<= {m.group(2)}", v, how))
     if op == "!-":
         m = _NOT_IN_RANGE.match(text)
-        return _either(_condition(f"< {m.group(1)}", v), _condition(f"> {m.group(2)}", v)) if m else "false"
-    return _compare(op, text[len(op) :].strip(), v)
+        if not m:
+            return "false"
+        return _either(_condition(f"< {m.group(1)}", v, how), _condition(f"> {m.group(2)}", v, how))
+    return _compare(op, text[len(op) :].strip(), v, how)
 
 
-def leaf(pattern: Any, v: str) -> str:
+def leaf(pattern: Any, v: str, how: Reading | None = None) -> str:
     """``pattern.Validate``: a CEL expression that is true where the value ``v`` meets the pattern."""
+    how = how or Reading()
     if isinstance(pattern, bool):
         return f"{v} == {'true' if pattern else 'false'}"
-    if isinstance(pattern, float) and pattern == int(pattern) and abs(pattern) < 2**53:
-        pattern = int(pattern)  # Kyverno reads a whole number as an integer however it is written
-    if isinstance(pattern, int):
-        if abs(pattern) >= 2**53:
+    if isinstance(pattern, int | float):
+        if isinstance(pattern, float) and not math.isfinite(pattern):
+            raise Refused("a number in a pattern that is no number")
+        whole = pattern == int(pattern)
+        if whole and abs(pattern) >= 2**53:
             raise Refused(f"the number {pattern} in a pattern, which is past what a float holds exactly")
-        text = f"({v}.matches({q(_INT_TEXT)}) ? int({v}) == {pattern} : false)"
-        return f"(type({v}) == int || type({v}) == double ? {v} == {pattern} : type({v}) == string ? {text} : false)"
-    if isinstance(pattern, float):
-        number = repr(pattern)
-        text = (
-            f"({v}.matches({q(_FLOAT_TEXT)}) ? double({v}) == {number} : "
-            f"({v}.matches({q(_ODD_FLOAT)}) ? {UNDECIDED} : false))"
-        )
+        number, as_float = (str(int(pattern)), f"{int(pattern)}.0") if whole else (repr(pattern), repr(pattern))
+        if whole and not how.float_patterns:
+            # A whole number of a pattern is an integer, and a text is read as one: "1" and "+1", not "1.0".
+            text = f"({v}.matches({q(_INT_TEXT)}) ? int({v}) == {number} : false)"
+        else:
+            # A number of an anyPattern, and one with a fraction, is a float, and a text is read as one: "1.0", "1e0".
+            text = (
+                f"({v}.matches({q(_FLOAT_TEXT)}) ? double({v}) == {as_float} : "
+                f"({v}.matches({q(_ODD_FLOAT)}) ? {UNDECIDED} : false))"
+            )
         return f"(type({v}) == int || type({v}) == double ? {v} == {number} : type({v}) == string ? {text} : false)"
     if pattern is None:
         return f'({v} == null || {v} == 0 || {v} == "" || {v} == false)'
@@ -308,7 +359,7 @@ def leaf(pattern: Any, v: str) -> str:
         for alternative in reversed(pattern.split("|")):
             every = "true"
             for part in reversed(alternative.strip(" ").split("&")):
-                every = _both(_condition(part.strip(" "), v), every)
+                every = _both(_condition(part.strip(" "), v, how), every)
             found = _either(every, found)
         return _either(f"{v} == {q(pattern)}", found)
     raise Refused(f"a {type(pattern).__name__} where a pattern for one value is expected")
@@ -340,8 +391,8 @@ def uses(pattern: Any, *kinds: str) -> bool:
 class _Pattern:
     """Writes the walk of one pattern over one object as a CEL expression whose value is how the walk ended."""
 
-    def __init__(self, names: _Names) -> None:
-        self.names = names
+    def __init__(self, names: _Names, how: Reading) -> None:
+        self.names, self.how = names, how
 
     def element(self, pattern: Any, v: str, in_list: bool = False) -> str:
         """``validateResourceElement``: PASS, FAIL, or a skip."""
@@ -350,8 +401,8 @@ class _Pattern:
         if isinstance(pattern, list):
             return f"(type({v}) == list ? {self.array(pattern, v)} : {FAIL})"
         e = self.names.new("e")
-        each = f"({leaf(pattern, e)} ? {PASS} : {FAIL})"
-        one = f"({leaf(pattern, v)} ? {PASS} : {FAIL})"
+        each = f"({leaf(pattern, e, self.how)} ? {PASS} : {FAIL})"
+        one = f"({leaf(pattern, v, self.how)} ? {PASS} : {FAIL})"
         return f"(type({v}) == list ? ({FAIL} in {v}.map({e}, {each}) ? {FAIL} : {PASS}) : {one})"
 
     def array(self, pattern: list[Any], v: str) -> str:
@@ -443,14 +494,14 @@ class _Pattern:
         del in_list
 
 
-def pattern_status(pattern: Any, root: str, names: _Names | None = None) -> str:
+def pattern_status(pattern: Any, root: str, names: _Names | None = None, how: Reading | None = None) -> str:
     """How Kyverno's walk of ``pattern`` over the object ``root`` ends: 0 passed, 1 failed, 2 or 3 skipped."""
     if not isinstance(pattern, dict):
         raise Refused("a pattern that is no map at its top")
-    return _Pattern(names or _Names()).element(pattern, root)
+    return _Pattern(names or _Names(), how or Reading()).element(pattern, root)
 
 
-def any_pattern_status(patterns: Any, root: str, names: _Names | None = None) -> str:
+def any_pattern_status(patterns: Any, root: str, names: _Names | None = None, cli: bool = False) -> str:
     """``anyPattern``: passed if one passes; else skipped if none failed and one was skipped; else failed."""
     if not isinstance(patterns, list) or not patterns:
         raise Refused("an anyPattern that is no list of patterns")
@@ -459,7 +510,8 @@ def any_pattern_status(patterns: Any, root: str, names: _Names | None = None) ->
     failed = " || ".join(f"{p} == {FAIL}" for p in held)
     body = f"({failed} ? {FAIL} : {SKIP_BELOW})"
     for i in range(len(patterns) - 1, -1, -1):
-        body = let(held[i], pattern_status(patterns[i], root, names), f"({held[i]} == {PASS} ? {PASS} : {body})")
+        one = pattern_status(patterns[i], root, names, Reading(cli, float_patterns=True))
+        body = let(held[i], one, f"({held[i]} == {PASS} ? {PASS} : {body})")
     return body
 
 
@@ -577,7 +629,8 @@ def _block(block: Any, w: _Where, is_exclude: bool) -> str:
     kinds = resources.get("kinds") or []
     if kinds:
         terms.append("(" + " || ".join(f"({_kind_term(str(k))})" for k in kinds) + ")")
-    name = f'({root}.?metadata.?name.orValue("") != "" ? {root}.metadata.name : {root}.?metadata.?generateName.orValue(""))'
+    named = f'{root}.?metadata.?name.orValue("")'
+    name = f'({named} != "" ? {named} : {root}.?metadata.?generateName.orValue(""))'
     if resources.get("name"):
         terms.append(_bound("n", name, wildcard(str(resources["name"]), "n")))
     if resources.get("names"):
@@ -911,7 +964,7 @@ def _objects(
     ]  # fmt: skip
 
 
-def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str]) -> None:
+def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str], cli: bool) -> None:
     validate = rule["validate"]
     spec = policy.get("spec") or {}
     which = "pattern" if validate.get("pattern") is not None else "anyPattern"
@@ -924,12 +977,14 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
         )
     if str(spec.get("failurePolicy") or "Fail") == "Ignore":
         c.notes.append(
-            "failurePolicy: Ignore changes nothing here: this rule cannot end in an error, and there is no webhook to fail"
+            "failurePolicy: Ignore changes nothing: this rule cannot end in an error, and there is no webhook to fail"
         )
 
     def status(root: str) -> str:
         names = _Names()
-        return pattern_status(body, root, names) if which == "pattern" else any_pattern_status(body, root, names)
+        if which == "pattern":
+            return pattern_status(body, root, names, Reading(cli))
+        return any_pattern_status(body, root, names, cli)
 
     namespace = str((policy.get("metadata") or {}).get("namespace") or "") if policy.get("kind") == "Policy" else ""
     matched = match_expression(rule, _Where(), namespace)
@@ -1006,8 +1061,11 @@ def _compile_cel(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str]
     c.objects = _objects(c, policy, rule, made, actions, copy.deepcopy(said.get("paramRef")) or None)
 
 
-def compile_policy(policy: Obj, plurals: Mapping[str, str] | None = None) -> list[Compiled]:
-    """Each validate rule of a Kyverno ClusterPolicy or Policy, compiled or refused with the reason."""
+def compile_policy(policy: Obj, plurals: Mapping[str, str] | None = None, cli: bool = False) -> list[Compiled]:
+    """Each validate rule of a Kyverno ClusterPolicy or Policy, compiled or refused with the reason.
+
+    ``cli`` compiles for what ``kyverno apply`` and ``kyverno test`` say, which hold the numbers of an object as floats;
+    without it the policy is compiled for admission, where a whole number is an integer."""
     name = str((policy.get("metadata") or {}).get("name") or "")
     out: list[Compiled] = []
     for rule, source in autogen_rules(policy):
@@ -1022,7 +1080,7 @@ def compile_policy(policy: Obj, plurals: Mapping[str, str] | None = None) -> lis
             if how == "cel":
                 _compile_cel(c, policy, rule, plurals or {})
             elif how in {"pattern", "anyPattern"}:
-                _compile_pattern(c, policy, rule, plurals or {})
+                _compile_pattern(c, policy, rule, plurals or {}, cli)
             else:
                 reasons = {
                     "deny": "deny conditions written for Kyverno's JMESPath, which are not compiled yet",

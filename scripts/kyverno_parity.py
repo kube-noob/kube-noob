@@ -113,7 +113,7 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
             if policy.get("kind") not in {"ClusterPolicy", "Policy"} or only not in str(policy_path):
                 continue
             name = str((policy.get("metadata") or {}).get("name"))
-            compiled = kc.compile_policy(policy)
+            compiled = kc.compile_policy(policy, cli=True)
             if not compiled:
                 continue
             for c in compiled:
@@ -141,6 +141,7 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                         continue
                     mine, why = kc.status(c, request(o, labels))
                     totals["pairs compared"] += 1
+                    totals[f"pairs where Kyverno said {theirs}"] += 1
                     row = [name, c.rule, "/".join(ident), theirs, mine, why[:300]]
                     if mine == "undetermined":
                         kind = "cannot say"
@@ -173,18 +174,148 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                         listed["expected result not met"].append([name, source, "/".join(ident), looked, wanted])
 
 
+# -- made-up patterns and made-up objects ----------------------------------------------------------------------------
+
+#: Patterns for one value, chosen for where Kyverno's reading is least obvious: operators, ranges, quantities,
+#: durations, wildcards, numbers written as text and text written as numbers.
+PATTERNS: list[Any] = [
+    "*", "?*", "a*", "*c", "*b*", "a?c", "abc", "", "!abc", "!a*", "!*", "a | b", "abc | 1", "a* & *c", ">1 & <5",
+    "1", "0", "5", ">0", ">1", ">=1", "<1", "<=1", "<10", "!0", "!1", "1-5", "0-0", "1!-5", "-5-5", "1.5", ">1.5",
+    "100m", "<=100m", ">100m", "1Gi", "<1Gi", ">=1Gi", "1Gi-2Gi", "1k", "1e3", "<1e3", "1h", ">30s", "<=1h", "0s",
+    "!1h", "true", "false", "!true", "null", "1 | 2", "> 1", ">= 1Gi", "<2 | >8", "1.0", "01", "+1", "-1", ">-1",
+    "m", "Ki", "*1", "1*", "?", "??", "1?", "0x10", "1_000", "inf", "!", ">", "<", "-", "a-b", "1-", "1-b", "2-1",
+    0, 1, 2, -1, 10, 1.5, 0.5, True, False, None, 1000, 1e21,
+]  # fmt: skip
+VALUES: list[Any] = [
+    "", "a", "b", "c", "abc", "abcabc", "ac", "a\nc", "1", "0", "2", "5", "6", "10", "-1", "+1", "01", "1.0", "1.5",
+    "0.5", "100m", "50m", "1000m", "1Gi", "2Gi", "1024Mi", "1k", "1e3", "1E3", "1000", "999", "1h", "60m", "30s",
+    "0s", "1h30m", "1.5h", "0x10", "1_000", "1_0", "inf", "nan", " 1", "1 ", "true", "false", "null", "1e400", ".5",
+    "1.", "5.", "m", "Ki", "1m", "1u", "1n", "0.0000000001", "1e-10", "9223372036854775807", "9223372036854775808",
+    0, 1, 2, 5, 10, -1, 1000, 1024, 1.5, 0.5, 2.5, 0.0000001, 1e21, 1234567.5, 0.25, True, False, None,
+]  # fmt: skip
+KEYS = ["a", "b", "c", "d"]
+
+
+class Maker:
+    """Patterns and objects from a seed, so that a pair that disagrees can be made again."""
+
+    def __init__(self, seed: int, anchors: str) -> None:
+        import random
+
+        self.r = random.Random(seed)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
+        self.anchors = anchors
+
+    def value(self, depth: int = 0) -> Any:
+        roll = self.r.random()
+        if depth < 3 and roll < 0.22:
+            return {k: self.value(depth + 1) for k in self.r.sample(KEYS, self.r.randint(0, 3))}
+        if depth < 3 and roll < 0.36:
+            return [self.value(depth + 1) for _ in range(self.r.randint(0, 3))]
+        if depth < 3 and roll < 0.42:
+            return [{k: self.value(depth + 2) for k in self.r.sample(KEYS, self.r.randint(1, 3))}
+                    for _ in range(self.r.randint(1, 3))]  # fmt: skip
+        return self.r.choice(VALUES)
+
+    def pattern(self, depth: int = 0) -> Any:
+        roll = self.r.random()
+        if depth < 3 and roll < (0.9 if depth == 0 else 0.3):
+            out: dict[str, Any] = {}
+            for k in self.r.sample(KEYS, self.r.randint(1, 3)):
+                anchor = self.r.choice(self.anchors.split(",")) if self.r.random() < 0.45 else ""
+                key = f"{anchor}({k})" if anchor != "plain" and (anchor or self.r.random() < 0) else k
+                if anchor == "()":
+                    key = f"({k})"
+                if anchor == "^":
+                    out[key] = [{j: self.pattern(depth + 2) for j in self.r.sample(KEYS, self.r.randint(1, 2))}]
+                else:
+                    out[key] = self.pattern(depth + 1)
+            return out
+        if depth < 3 and roll < 0.42:
+            return [{k: self.pattern(depth + 2) for k in self.r.sample(KEYS, self.r.randint(1, 2))}]
+        if depth < 3 and roll < 0.47:
+            return [self.r.choice(PATTERNS)]
+        return self.r.choice(PATTERNS)
+
+
+def fuzz(
+    kyverno: str, rounds: int, seed: int, anchors: str, totals: Counter[str], listed: dict[str, list[Any]]
+) -> None:
+    import tempfile
+
+    for n in range(rounds):
+        make = Maker(seed + n, anchors)
+        rules = []
+        for i in range(40):
+            body = make.pattern()
+            while not isinstance(body, dict):
+                body = make.pattern()
+            how = {"anyPattern": [body, make.pattern() or {}]} if make.r.random() < 0.12 else {"pattern": body}
+            if "anyPattern" in how and not all(isinstance(p, dict) for p in how["anyPattern"]):
+                how = {"pattern": body}
+            rules.append({
+                "name": f"r{i}", "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]},
+                "validate": {"message": "no", **how},
+            })  # fmt: skip
+        policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": f"fuzz{seed + n}"},
+                  "spec": {"validationFailureAction": "Enforce", "background": True, "rules": rules}}  # fmt: skip
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                    **make.value(0 if make.r.random() < 0.9 else 3)} if False else
+                   {"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                    **{k: make.value(1) for k in make.r.sample(KEYS, make.r.randint(0, 4))}}
+                   for i in range(60)]  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            pp, rp = Path(tmp) / "policy.yaml", Path(tmp) / "resources.yaml"
+            pp.write_text(json.dumps(policy), encoding="utf-8")
+            rp.write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
+            told = oracle(kyverno, pp, [rp], None)
+        if isinstance(told, str):
+            totals["rounds Kyverno gave no report for"] += 1
+            listed["no report"].append([f"seed {seed + n}", told])
+            continue
+        compiled = {c.rule: c for c in kc.compile_policy(policy, cli=True)}
+        for rule in rules:
+            c = compiled[rule["name"]]
+            if not c.objects:
+                totals[f"made-up rules not compiled: {c.refused[:60]}"] += 1
+                continue
+            totals["made-up rules compiled"] += 1
+            for o in objects:
+                theirs = told.get((policy["metadata"]["name"], c.rule, "Probe", "default", o["metadata"]["name"]),
+                                  "not matched")  # fmt: skip
+                mine, why = kc.status(c, vap.Request(o))
+                totals["made-up pairs compared"] += 1
+                totals[f"made-up pairs where Kyverno said {theirs}"] += 1
+                if mine == theirs:
+                    continue
+                row = [f"seed {seed + n}", json.dumps(rule["validate"]), json.dumps(o), theirs, mine, why[:200]]
+                if theirs in {"fail", "error"} and mine not in {"fail"}:
+                    kind = "LET THROUGH"
+                elif mine == "fail":
+                    kind = "refused more"
+                else:
+                    kind = "other"
+                totals[f"made-up: {kind}"] += 1
+                totals[kind] += 1 if kind == "LET THROUGH" else 0
+                listed[kind].append(row)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--kyverno", required=True, help="the kyverno command line, version 1.19")
     ap.add_argument("--library", required=True, type=Path, help="a clone of kyverno/policies, branch release-1.19")
     ap.add_argument("--json", type=Path, help="write every count and every listed pair to this file")
     ap.add_argument("--only", default="", help="only policies whose path has this text")
+    ap.add_argument("--fuzz", type=int, default=0, help="rounds of 40 made-up rules on 60 made-up objects each")
+    ap.add_argument("--seed", type=int, default=1, help="the seed of the first round")
+    ap.add_argument("--anchors", default="=,X,<,plain", help="the anchors made-up patterns may use")
+    ap.add_argument("--no-library", action="store_true", help="only the made-up rounds")
     args = ap.parse_args()
     totals: Counter[str] = Counter()
     listed: dict[str, list[Any]] = {k: [] for k in (
         "LET THROUGH", "refused more", "cannot say", "same decision, other word", "other", "no report",
         "expected result not met")}  # fmt: skip
-    tests = sorted(args.library.glob("**/.kyverno-test/kyverno-test.yaml"))
+    tests = [] if args.no_library else sorted(args.library.glob("**/.kyverno-test/kyverno-test.yaml"))
+    fuzz(args.kyverno, args.fuzz, args.seed, args.anchors, totals, listed)
     for n, test in enumerate(tests):
         run_test(args.kyverno, test, totals, listed, args.only)
         if n % 50 == 49:
