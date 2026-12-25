@@ -52,11 +52,11 @@ def containerd(old: bool = False, runtime: Any = None, images: Any = None, cri: 
     )  # fmt: skip
     held = {"version": 2 if old else 3, "root": "/var/lib/containerd", "plugins": plugins,
             "grpc": {"tcp_address": "", "tcp_tls_ca": "", "uid": 0, "gid": 0}, "stream_processors": {},
-            "timeouts": {}}  # fmt: skip
+            "timeouts": {}, "ttrpc": {"uid": 0}}  # fmt: skip
     return toml(mix(held, top))
 
 
-def crio(runtime: Any = None, image: Any = None, api: Any = None, **more: Any) -> str:
+def crio(runtime: Any = None, image: Any = None, api: Any = None, nri: Any = None, **more: Any) -> str:
     caps = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "SETGID", "SETUID", "SETPCAP", "NET_BIND_SERVICE", "KILL"]
     run = {"default_capabilities": caps, "selinux": True, "seccomp_profile": "", "apparmor_profile": "crio-default",
            "allowed_devices": ["/dev/fuse", "/dev/net/tun"], "additional_devices": [], "hooks_dir": ["/usr/share/h"],
@@ -65,7 +65,8 @@ def crio(runtime: Any = None, image: Any = None, api: Any = None, **more: Any) -
     return toml({"crio": {
         "runtime": mix(run, runtime or {}),
         "image": {"default_transport": "docker://", "insecure_registries": [], **(image or {})},
-        "api": {"stream_address": "127.0.0.1", "stream_enable_tls": False, **(api or {})}, "stats": {}, **more,
+        "api": {"stream_address": "127.0.0.1", "stream_enable_tls": False, **(api or {})}, "stats": {},
+        "nri": {"enable_nri": False, "nri_plugin_dir": "/opt/nri", **(nri or {})}, **more,
     }})  # fmt: skip
 
 
@@ -150,6 +151,8 @@ def test_containerd_as_it_comes_is_ok(old: bool) -> None:
             "containerd:program:verifier",
             "high",
         ),
+        ({"runtime": {"cdi_spec_dirs": ["/tmp/cdi"]}}, "containerd:program:cdi", "high"),
+        ({"stream_processors": {"x": {"path": "/tmp/decoder"}}}, "containerd:program:stream:x", "high"),
         ({"plugins": {"io.containerd.nri.v1.nri": {"plugin_path": "/home/a/nri"}}}, "containerd:program:nri", "high"),
     ],
 )
@@ -195,7 +198,8 @@ def test_the_handlers() -> None:
     assert keys(of(cgroup_writable=True)) == ["containerd:cgroups:x"]
     assert keys(of(pod_annotations=["*"])) == ["containerd:annotations:x"]
     for path in ("/tmp/runc", "/tmp//x/../runc", "/run/user/1000/runc"):
-        for how in ({"options": {"BinaryName": path}}, {"runtime_path": path}, {"runtime_type": path}):
+        for how in ({"options": {"BinaryName": path}}, {"runtime_path": path}, {"runtime_type": path},
+                    {"options": {"CriuPath": path}}, {"runtime_engine": path}):  # fmt: skip
             assert keys(of(**how)) == ["containerd:program:x"], (path, how)
     assert of(options={"BinaryName": "/tmpfs/runc"})["verdict"] == "ok"
     assert open_(of(base_runtime_spec="/etc/spec.json")) == ["containerd:base:x"]
@@ -234,6 +238,8 @@ def test_the_dump_of_containerd_2_0_and_one_that_is_cut_off() -> None:
                  '"config_path" = ""', '"disable_apparmor" = false'):  # fmt: skip
         whole = containerd()
         assert gone in whole and open_(ask(containerd=whole.replace(gone, ""))) == ["containerd:not-a-dump"], gone
+    cut = containerd(True)
+    assert open_(ask(containerd=cut[: cut.index('["ttrpc"]')])) == ["containerd:not-a-dump"]
 
 
 def test_a_file_as_it_lies_on_the_disk_leaves_things_open() -> None:
@@ -241,7 +247,7 @@ def test_a_file_as_it_lies_on_the_disk_leaves_things_open() -> None:
     assert open_(r)[0] == "containerd:not-a-dump" and r["verdict"] == "not-determined"
     assert open_(ask(containerd=containerd(disabled_plugins=["io.containerd.grpc.v1.cri"])))[0] == "containerd:no-cri"
     for broken in ("x = [", toml({"plugins": 5}), containerd(runtime={"disable_apparmor": "no"}),
-                   "x = 2024-13-45", "# \udcff", f"x = {'9' * 5000}"):  # fmt: skip
+                   "x = 2024-13-45", "# \udcff", f"x = {'9' * 5000}", f"x = [[0x{'F' * 9000}]]"):  # fmt: skip
         r = ask(containerd=broken)
         assert r["verdict"] == "not-determined" and "containerd" in open_(r)
 
@@ -280,6 +286,31 @@ def test_a_hosts_file_that_containerd_passes_over(text: str) -> None:
     assert keys(hosts({"docker.io": text})) == ["containerd:unused:/etc/containerd/certs.d/docker.io/hosts.toml"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    ['server = "http://m:x"', 'server = "http://a b"', 'server = "http://[::1"', 'server = "http://m/%zz"',
+     '[host."http://m\\n"]', 'dial_timeout = "99999999999999999999h"', '[host."http://m "]'],
+)  # fmt: skip
+def test_a_hosts_file_with_an_address_that_is_none(text: str) -> None:
+    assert keys(hosts({"docker.io": text})) == ["containerd:unused:/etc/containerd/certs.d/docker.io/hosts.toml"]
+
+
+def test_the_case_of_a_setting() -> None:
+    assert keys(hosts({"d": 'SERVER = "http://m"'})) == ["containerd:http:d"]
+    assert keys(hosts({"d": '[host."https://M"]\nSkip_Verify = true'})) == ["containerd:unchecked:d"]
+    assert keys(hosts({"d": '[host."https://m".Header]\nAuthorization = "x"'})) == ["containerd:login"]
+    assert open_(hosts({"d": "skip_verify = false\nSkip_Verify = true"})) == [
+        "containerd:twice:/etc/containerd/certs.d/d/hosts.toml"
+    ]
+    assert hosts({"d": 'server = "HTTP://m"'})["verdict"] == "ok"  # containerd takes that for a host
+    conf = '[[Registry]]\nLocation = "r"\nInsecure = true\n[[registry.Mirror]]\nlocation = "m"\nINSECURE = true'
+    conf = conf.replace("[[Registry]]", "[[registry]]")
+    assert keys(ask(registries=[("r.conf", conf)])) == ["registries:unchecked:r", "registries:unchecked:r"]
+    assert open_(ask(registries=[("r.conf", "[[registry]]\ninsecure = true\nInsecure = false")])) == [
+        "registries:r.conf"
+    ]
+
+
 def test_which_directory_decides() -> None:
     bad, both = "skip_verify = true", "/a:/b"
     assert open_(hosts({}, path=both)) == ["containerd:hosts"]
@@ -315,6 +346,9 @@ def test_a_containerd_that_was_not_started_since() -> None:
     filled = mix(INFO, {"config": {"containerd": {"runtimes": {"runc": {"sandboxer": "podsandbox"}}}}})
     held = {"containerd": {"runtimes": {"runc": {"sandboxer": ""}}}}
     assert ask(containerd=containerd(runtime=held), info=filled)["verdict"] == "ok"
+    filled = mix(INFO, {"config": {"containerd": {"runtimes": {"runc": {"sandboxMode": "podsandbox"}}}}})
+    held = {"containerd": {"runtimes": {"runc": {"sandbox_mode": ""}}}}
+    assert ask(containerd=containerd(True, runtime=held), info=filled)["verdict"] == "ok"
     more = mix(INFO, {"config": {"containerd": {"runtimes": {"nvidia": {}}}}})
     assert keys(ask(containerd=containerd(), info=more)) == ["containerd:running"]
     two = containerd(runtime={"containerd": {"runtimes": {"x": HANDLER}}})
@@ -329,6 +363,14 @@ def test_the_names_crictl_has_for_a_setting() -> None:
     r = ask(containerd=held, info=theirs)
     assert keys(r) == ["containerd:running"] and "pod_annotations" in r["findings"][0]["detail"]
     assert open_(ask(containerd=held, info=INFO)) == ["containerd:unseen"]
+    bare = {
+        "defaultRuntimeName": "runc",
+        "runtimes": {"runc": {"runtimeType": "io.containerd.runc.v2", "cgroupWritable": False}},
+    }
+    named = containerd(runtime={"containerd": {"runtimes": {"runc": {"options": {"BinaryName": "/usr/bin/runc"}}}}})
+    assert open_(ask(containerd=named, info={"config": {**INFO["config"], "containerd": bare}})) == [
+        "containerd:unseen"
+    ]
     moved = containerd(runtime={"cni": {"bin_dir": "/x", "bin_dirs": ["/opt/cni/bin"]}})
     now = mix(INFO, {"config": {"cni": {"binDir": "", "binDirs": ["/x"]}}})
     assert ask(containerd=moved, info=now)["verdict"] == "ok"
@@ -371,6 +413,7 @@ def test_crio_as_it_comes_is_ok() -> None:
         ({"runtime": {"runtimes": {"x": {"runtime_path": "/home/a/crun"}}}}, "crio:program:x"),
         ({"runtime": {"runtimes": {"x": {"monitor_path": "/tmp/conmon"}}}}, "crio:program:x"),
         ({"runtime": {"runtimes": {"x": {"platform_runtime_paths": {"linux/arm64": "/tmp/c"}}}}}, "crio:program:x"),
+        ({"runtime": {"cdi_spec_dirs": ["/tmp/cdi"]}}, "crio:program:cdi"),
         ({"runtime": {"pinns_path": "/var/tmp/pinns"}}, "crio:program:pinns"),
         ({"runtime": {"hooks_dir": ["/home/a/hooks"]}}, "crio:program:hooks"),
         ({"network": {"plugin_dirs": ["/opt/cni/bin", "/tmp"]}}, "crio:program:cni"),
@@ -395,11 +438,21 @@ def test_a_device_that_more_handlers_may_ask_for() -> None:
     assert ask(crio=crio(held), accept=[key])["verdict"] == "ok"
     held["runtimes"] = {"x": {"allowed_annotations": [node_runtime._ASK]}}
     assert keys(ask(crio=crio(held), accept=[key])) == ["crio:asked-devices"]
+    alone: Obj = {"allowed_devices": ["/dev/sda"], "runtimes": {"x": {"seccomp_profile": "unconfined"}}}
+    both = [f["acceptAs"] for f in ask(crio=crio(alone))["findings"]]
+    assert ask(crio=crio(alone), accept=both)["verdict"] == "ok"
+    alone["default_runtime"] = "x"
+    assert keys(ask(crio=crio(alone), accept=both)) == ["crio:seccomp:x"]
+    alone["default_runtime"] = "crun"
+    assert keys(ask(crio=crio(alone), accept=both)) == ["crio:asked-devices"]
 
 
 def test_the_policy_crio_is_told_to_use() -> None:
     other = {"signature_policy": "/etc/crio/policy.json"}
-    assert open_(ask(crio=crio(image=other))) == ["crio:signature-policy"]
+    r = ask(crio=crio(image=other))
+    assert r["verdict"] == "ok" and "give its /etc/crio/policy.json" in str(r["notes"])
+    assert open_(ask(crio=crio(image=other), images=["q.io/x"])) == ["policy"]
+    assert ask(crio=crio(image=other), policy=("/etc/crio/policy.json", policy(NO)))["verdict"] == "ok"
     assert open_(ask(crio=crio(image=other), policy=policy(NO))) == ["crio:signature-policy"]
     assert ask(crio=crio(image={"signature_policy": ""}), policy=policy(NO))["verdict"] == "ok"
 
@@ -476,6 +529,13 @@ def test_an_image_without_a_registry() -> None:
     assert open_(of("ok/x", "x = 1")) == ["registries:registries.conf", "policy:short-names"]
 
 
+def test_a_login_in_a_place_that_takes_none() -> None:
+    conf = 'unqualified-search-registries = ["http://u:S3cr3t@h", "b"]\n[aliases]\nn = "u:S3cr3t@h/n"'
+    r = ask(policy=policy(), images=["x", "n"], registries=[("r.conf", conf)])
+    assert len(keys(r)) == 2 and "S3cr3t" not in json.dumps(r)
+    assert node_runtime._no_login("u:S3cr3t@http://h") == "(not shown)@http://h"
+
+
 def test_an_exception_in_a_policy_that_asks() -> None:
     for scope, by in (("a.b.c", "*.b.c"), ("a.b.c:5/x:1", "*.b.c"), ("a.b.c:5/x@sha256:1", "a.b.c:5/x"),
                       ("a.b.c:5/y/x", "a.b.c:5"), ("*.b.c", "*.c"),
@@ -492,7 +552,8 @@ def test_an_exception_in_a_policy_that_asks() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["{", "[]", "{}", '{"default": []}', '{"default": [{"type": "maybe"}]}', '{"default": 5}', '{"default": [{}]}',
+    ["{", "\udcff", "[]", "{}",
+     '{"default": []}', '{"default": [{"type": "maybe"}]}', '{"default": 5}', '{"default": [{}]}',
      '{"default": [{"type": "reject"}], "default": [{"type": "insecureAcceptAnything"}]}', "[" * 100_000],
 )  # fmt: skip
 def test_a_policy_crio_refuses_is_open(text: str) -> None:
@@ -549,6 +610,11 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
         main(["posture", "runtime"]) == 2
         and main(["posture", "runtime", "--hosts", str(tmp_path), "--crio", dump]) == 2
     )
+    (tmp_path / "raw").write_bytes(b"\xff")
+    for flag in ("--containerd", "--crio", "--registries", "--signature-policy"):
+        assert main(["posture", "runtime", flag, str(tmp_path / "raw")]) == 5, flag
+        for no_file in (str(tmp_path), "/dev/zero", str(tmp_path / "none")):
+            assert main(["posture", "runtime", flag, no_file]) == 2, (flag, no_file)
     empty = put("cm.json", json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}}))
     assert main(["posture", "runtime", "--signature-policy", held[3], "-f", empty]) == 2
 

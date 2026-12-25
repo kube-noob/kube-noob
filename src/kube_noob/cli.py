@@ -3871,7 +3871,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="CRI-O's /etc/containers/registries.conf, then each file of registries.conf.d in the order of their "
-        "names; repeat",
+        "names, as a later one counts over an earlier; repeat",
     )
     prt.add_argument("--signature-policy", default=None, metavar="FILE", help="CRI-O's /etc/containers/policy.json")
     prt.add_argument(
@@ -8409,9 +8409,19 @@ def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("--crictl-info and --hosts go with --containerd")
 
     def text(path: str | None) -> tuple[str, str] | None:
-        if path and path != "-" and (Path(path).is_dir() or Path(path).stat().st_size > 8_000_000):
-            raise ConfigError(f"{path} is a directory, or larger than 8 MB")
-        return (path, _read(path)) if path else None
+        """A file as it is: bytes that are no UTF-8 are for the report to say, which then does not judge it."""
+        if not path:
+            return None
+        if path == "-":
+            return path, _read(path)
+        at = Path(path)
+        if not (at.is_file() or at.is_fifo()):  # a pipe is what the shell gives for <(ssh node ...)
+            raise ConfigError(f"{path} is no file that can be read")
+        with at.open("rb") as f:
+            held = f.read(8_000_001)
+        if len(held) > 8_000_000:
+            raise ConfigError(f"{path} is larger than 8 MB")
+        return path, held.decode("utf-8", "surrogateescape")
 
     images = list(a.image)
     for _, manifests in _yaml_files(a.file) if a.file else []:
@@ -8439,10 +8449,7 @@ def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
                     raise ConfigError(f"{at} is no file that can be read")
                 held[folder.name] = None
                 continue
-            if at.stat().st_size > 8_000_000:
-                raise ConfigError(f"{at} is larger than 8 MB")
-            # containerd passes over a file that is not UTF-8, and so does the report
-            held[folder.name] = at.read_bytes().decode("utf-8", "surrogateescape")
+            held[folder.name] = (text(str(at)) or ("", ""))[1]
         if (root / "hosts.toml").exists() or (not any(held.values()) and any(root.glob("*/*/hosts.toml"))):
             raise ConfigError(f"{given} is not the directory config_path names: that one holds a directory for each "
                               "registry, and hosts.toml in there")  # fmt: skip

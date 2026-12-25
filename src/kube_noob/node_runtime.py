@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from kube_noob.applied import CAPS, DEFAULT_CAPS
 from kube_noob.build.filecaps import CRIO_CAPS
-from kube_noob.sanitize import loads_bounded, visible
+from kube_noob.sanitize import has_invisible, loads_bounded, visible
 
 Obj = dict[str, Any]
 
@@ -54,6 +54,7 @@ _JUDGED = {
     "disableapparmor", "enableselinux", "unsetseccompprofile", "defaultruntimename", "runtimetype", "runtimepath",
     "podannotations", "containerannotations", "baseruntimespec", "cgroupwritable",
 }  # fmt: skip
+_CDI = "devices and hooks for containers come from the files in"
 _ANYBODYS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/run/user/", "/var/run/user/")  # noqa: S108
 _SECRET = ("password", "auth", "identitytoken")
 _SIGN_IN = {"authorization", "proxy-authorization", "cookie"}
@@ -65,7 +66,7 @@ _LIMITS = [
     "It says what the files given say. That they are from the node and of the runtime that runs is up to you, and a "
     "file from the disk that happens to hold every setting is taken for a dump.",
     "`crictl info` does not show at which TCP address the running containerd takes commands or who owns its socket, "
-    "and since containerd 2.0 not its registries either.",
+    "and since containerd 2.0 neither whether it answers there nor its registries.",
     "Settings that are not named here are not judged, among them those of other plugins of containerd.",
     "CRI-O's policy files per namespace (signature_policy_dir) are not read, and the files in registries.conf.d count "
     "too: an alias there decides which registry a short name means.",
@@ -76,6 +77,10 @@ _LIMITS = [
 
 class NotRead(Exception):
     """Something that cannot be judged, and why."""
+
+
+class Twice(NotRead):
+    """One setting under two spellings: which of them counts is not known here."""
 
 
 @dataclass
@@ -113,13 +118,35 @@ def _digest(v: object) -> str:
     return hashlib.sha256(repr(v).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def _toml(name: str, text: str) -> Obj:
+def _utf8(name: str, text: str) -> str:
     if re.search("[\udc80-\udcff]", text):  # how the command hands on bytes that are no UTF-8
         raise NotRead(f"{name} is not UTF-8")
+    return text
+
+
+def _toml(name: str, text: str) -> Obj:
     try:
-        return tomllib.loads(text)
+        held = tomllib.loads(_utf8(name, text))
+        rest: list[Any] = [held]
+        while rest:
+            one = rest.pop()
+            if isinstance(one, int) and not -(2**63) <= one < 2**63:
+                raise ValueError("a number is larger than TOML has them")
+            rest += one.values() if isinstance(one, dict) else one if isinstance(one, list) else []
+        return held
     except (ValueError, RecursionError) as exc:  # a date or a number there is none of is a plain ValueError
         raise NotRead(f"{name} is not TOML: {str(exc)[:200]}") from exc
+
+
+def _folded(o: Obj, but: Sequence[str] = ()) -> Obj:
+    """A table with its settings in lower case: the readers of hosts.toml and registries.conf take any."""
+    out: Obj = {}
+    for k, v in o.items():
+        key = k if k in but else k.casefold()
+        if key in out:
+            raise Twice(f"it has {key} under two spellings")
+        out[key] = v
+    return out
 
 
 def _get(o: Any, *path: str, kind: type | tuple[type, ...] = str) -> Any:
@@ -164,9 +191,9 @@ def _plain_http(url: str) -> bool:
 
 def _no_login(url: str) -> str:
     """An address without what may be a secret in it: all before the last @, and what follows ? or #."""
-    scheme, sep, rest = url.rpartition("://") if "@" not in url else url.partition("://")
-    if not sep:
-        scheme, rest = "", url
+    scheme, sep, rest = url.partition("://")
+    if not sep or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", scheme):
+        scheme, sep, rest = "", "", url
     rest = re.split(r"[?#]", f"(not shown)@{rest.rpartition('@')[2]}" if "@" in rest else rest, maxsplit=1)[0]
     return f"{scheme}{sep}{rest}"
 
@@ -208,6 +235,8 @@ def _whole(d: Obj) -> bool:
     else:
         served = [(_table(d, "grpc"), "uid"), (_table(d, "grpc"), "tcp_address")]
     runtime = _table(plugins, _RUN) or old
+    if d.get("version") == 2:
+        served.append((_table(d, "ttrpc"), "uid"))  # the last line of all
     needed = [
         *served, *((d, k) for k in ("version", "root", "timeouts", "stream_processors")),
         (old, "disable_tcp_service"), (old, "stream_server_address"), (runtime, "disable_apparmor"),
@@ -259,6 +288,13 @@ def _containerd(st: _Report, name: str, d: Obj, hosts: Sequence[Mapping[str, str
     cni = _table(runtime, "cni")
     for at in filter(None, [_get(cni, "bin_dir"), *_texts(cni, "bin_dirs")]):
         _program(st, _CTD, "containerd:program:cni", "the network of pods is set up by the programs in", at, False)
+    if _get(runtime, "enable_cdi", kind=bool) is not False:  # since 2.4 it is always on
+        for at in _texts(runtime, "cdi_spec_dirs"):
+            _program(st, _CTD, "containerd:program:cdi", _CDI, at, False)
+    streams = _table(d, "stream_processors")
+    for key in sorted(streams)[:200]:
+        if at := _get(streams, key, "path"):
+            _program(st, _CTD, f"containerd:program:stream:{key}", "layers of images are unpacked by", at, False)
     verifier = _get(plugins, "io.containerd.image-verifier.v1.bindir", "bin_dir")
     shims = _get(plugins, "io.containerd.internal.v1.opt", "path")
     for key, what, at in (
@@ -368,7 +404,8 @@ def _handler(st: _Report, handler: str, r: Obj, default: bool) -> None:
     elif passed:
         st.notes.append(f"{handler} takes these annotations of a pod: {', '.join(passed[:_MANY])}")
     kind = _get(r, "runtime_type") or ""
-    programs = [_get(r, "options", "BinaryName"), _get(r, "runtime_path"), kind if kind.startswith("/") else ""]
+    programs = [_get(r, "options", "BinaryName"), _get(r, "options", "CriuPath"), _get(r, "runtime_path"),
+                _get(r, "runtime_engine"), kind if kind.startswith("/") else ""]  # fmt: skip
     for program in dict.fromkeys(filter(None, programs)):
         _program(st, _CTD, f"containerd:program:{handler}", f"containers of the handler {handler} are started by",
                  program)  # fmt: skip
@@ -475,8 +512,25 @@ def _takes(held: Obj) -> None:
     if not all(_strings(v) for v in _table(held, "header").values()):
         raise NotRead("a header has a value that is no text")
     wait = _get(held, "dial_timeout") or "0"
-    if not re.fullmatch(r"[-+]?(0|((\d+\.?\d*|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h))+)", wait, re.ASCII):
+    units = {"ns": 1.0, "us": 1e3, "\u00b5s": 1e3, "\u03bcs": 1e3, "ms": 1e6, "s": 1e9, "m": 6e10, "h": 3.6e12}
+    parts = re.findall(r"(\d+\.?\d*|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)", wait[:200], re.ASCII)
+    if wait.lstrip("+-") != "0" and (
+        not parts or "".join(map("".join, parts)) != re.sub(r"^[-+]", "", wait)
+        or sum(float(n) * units[u] for n, u in parts) >= 2**63
+    ):  # fmt: skip
         raise NotRead("dial_timeout is no length of time")
+
+
+def _an_address(url: str) -> None:
+    """Refuse an address that Go's url.Parse refuses, as far as a registry's may go wrong."""
+    host = re.split(r"[/?#]", url.partition("://")[2] or url, maxsplit=1)[0].rpartition("@")[2]
+    port = host.rpartition("]")[2] if "[" in host else host[host.find(":") :] if ":" in host else ""
+    if (
+        has_invisible(url)
+        or re.search(r"%(?![0-9A-Fa-f]{2})", url) or re.search(r"[ <>\"]", host)
+        or ("[" in host) != ("]" in host) or not re.fullmatch(r"(:\d*)?", port, re.ASCII)
+    ):  # fmt: skip
+        raise NotRead("an address in it is none")
 
 
 def _hosts_file(st: _Report, name: str, whose: str, text: str) -> None:
@@ -484,19 +538,24 @@ def _hosts_file(st: _Report, name: str, whose: str, text: str) -> None:
     whose = "every registry without a file of its own" if whose == "_default" else whose
     found, logins = [], []
     try:
-        d = _toml(name, text)
-        for url, held in [*_table(d, "host").items(), (_get(d, "server") or "", d)]:
+        d = _folded(_toml(name, text), ("host",))
+        for url, given in [*_table(d, "host").items(), (_get(d, "server") or "", d)]:
             shown = _no_login(url) or "the registry itself"
-            if not isinstance(held, dict):
+            if not isinstance(given, dict):
                 raise NotRead(f"what it says of {shown} is no table")
+            _an_address(url)
+            held = _folded(given)
             _takes(held)
             if any(k.casefold() in _SIGN_IN for k in _table(held, "header")) or "@" in url:
                 logins.append(whose if not url else shown.replace("(not shown)@", ""))
             if _get(held, "skip_verify", kind=bool):
                 found.append((f"containerd:unchecked:{whose}@{shown}", f"skip_verify is true for {shown} in {name}: "
                               "its certificate is not checked."))  # fmt: skip
-            elif _plain_http(url):
+            elif url.startswith("http") and _plain_http(url):  # HTTP:// is not taken for a scheme
                 found.append((f"containerd:http:{whose}@{shown}", f"{name} takes them from {shown}, without TLS."))
+    except Twice as exc:
+        st.open(f"containerd:twice:{name}@{_digest(text)}", f"what {name} says: {exc}")
+        return
     except NotRead as exc:
         st.find(
             f"containerd:unused:{name}@{_digest(text)}", "medium", f"containerd passes over {name}",
@@ -535,6 +594,8 @@ def _started_since(st: _Report, runtime: Obj, info: Obj) -> None:
                     yield f"{at}{key}", "a handler", "none"
                 elif other in _JUDGED or (key == "BinaryName" and value):
                     unseen.add(key)
+                elif key == "options" and isinstance(value, dict) and value.get("BinaryName"):
+                    unseen.add("BinaryName")
                 continue
             now = theirs[other]
             if isinstance(value, dict):
@@ -590,11 +651,12 @@ def _reg(registry: Any) -> Any:
 # -- CRI-O -------------------------------------------------------------------------------------------------------------
 
 
-def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> None:
+def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None, images: Sequence[str]) -> None:
     run, image, api = (_table(d, "crio", k) for k in ("runtime", "image", "api"))
     crio = _table(d, "crio")
     needed = [(run, "default_capabilities"), (run, "runtimes"), (run, "allowed_devices"), (api, "stream_address"),
-              (image, "default_transport"), (image, "insecure_registries"), (crio, "stats")]  # fmt: skip
+              (image, "default_transport"), (image, "insecure_registries"), (crio, "stats"),
+              (_table(crio, "nri"), "nri_plugin_dir")]  # fmt: skip
     if not all(k in held for held, k in needed):
         st.open(
             f"crio:not-a-dump@{_digest(d)}",
@@ -602,12 +664,14 @@ def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> Non
             "on the node, which holds every setting of the running CRI-O",
         )
     own = _get(image, "signature_policy") or _POLICY_FILE
-    if own != _POLICY_FILE:
+    if policy and own not in (_POLICY_FILE, policy[0]):
         st.open(
             f"crio:signature-policy@{own}",
-            f"whether {policy[0]} is a copy of {own}: that is the policy CRI-O uses (signature_policy)" if policy else
-            f"what {own} asks for: that is the policy CRI-O uses (signature_policy). Give it with --signature-policy",
-        )  # fmt: skip
+            f"whether {policy[0]} is a copy of {own}: that is the policy this CRI-O uses (signature_policy)",
+        )
+    if not policy:
+        why = f"whether CRI-O asks for a signature: give its {own} with --signature-policy"
+        st.open("policy", why) if images else st.notes.append(why)
     given = {c.upper().removeprefix("CAP_") for c in _texts(run, "default_capabilities")}
     if more := given - DEFAULT_CAPS:
         named = ", ".join(sorted(more))
@@ -634,11 +698,13 @@ def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> Non
             "Take them out, and give devices with a device plugin.", _CRIO,
         )  # fmt: skip
     handlers = _table(run, "runtimes")
+    default = _get(run, "default_runtime")
     asks: dict[str, set[str]] = {}
     for kind, held in (("handler", handlers), ("workload", _table(run, "workloads"))):
         for key in sorted(held)[:200]:
             for word in _texts(held, key, "allowed_annotations"):
-                asks.setdefault(word, set()).add(f"{kind} {key}")
+                every = kind == "handler" and key == default
+                asks.setdefault(word, set()).add(f"{kind} {key}{' (the default)' * every}")
     allowed = [x for x in _texts(run, "allowed_devices") if x.partition(":")[0] not in _DEVICES]
     if allowed and _ASK in asks:
         st.find(
@@ -658,8 +724,10 @@ def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> Non
     ]:
         on = f" of the handler {where}" if where else ""
         if seccomp == "unconfined":
+            every = "@default" if where and where == default else ""
             st.find(
-                f"crio:seccomp:{where}", "high", f"the runtime's own seccomp profile{on} lets every call through",
+                f"crio:seccomp:{where}{every}", "high",
+                f"the runtime's own seccomp profile{on} lets every call through",
                 "seccomp_profile is unconfined. A pod that asks for RuntimeDefault gets that.",
                 'Set seccomp_profile = "", for the profile CRI-O brings.', _CRIO,
             )  # fmt: skip
@@ -680,7 +748,12 @@ def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> Non
     for handler in sorted(handlers)[:200]:
         r = _table(handlers, handler)
         others = _table(r, "platform_runtime_paths")
-        programs = [_get(r, "runtime_path"), _get(r, "monitor_path"), *(_get(others, k) for k in others)]
+        programs = [
+            _get(r, "runtime_path"),
+            _get(r, "monitor_path"),
+            _get(r, "runtime_config_path"),
+            *(_get(others, k) for k in others),
+        ]
         for program in dict.fromkeys(filter(None, programs)):
             _program(st, _CRIO, f"crio:program:{handler}", f"containers of the handler {handler} are started by",
                      program, program == programs[0])  # fmt: skip
@@ -691,6 +764,7 @@ def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> Non
         ("pinns", "the namespaces of pods are made by", [_get(run, "pinns_path")]),
         ("cni", "the network of pods is set up by the programs in",
          [_get(network, "plugin_dir"), *_texts(network, "plugin_dirs")]),
+        ("cdi", _CDI, _texts(run, "cdi_spec_dirs")),
         ("hooks", "what runs as root for each container is named by the files in", hooks),
         ("nri", "every container is changed by the programs in",
          [_get(nri, "nri_plugin_dir") if _get(nri, "enable_nri", kind=bool) else ""]),
@@ -734,11 +808,18 @@ _REG_KEYS = {
 
 def _registries_file(name: str, text: str) -> Obj:
     d = _toml(name, text)
+    d = _folded(d)
     if odd := sorted(set(d) - _REG_KEYS):
         raise NotRead(f"it has {', '.join(odd[:5])}, which no registries.conf has")
-    if not all(isinstance(r, dict) for r in _get(d, "registry", kind=list) or []):
-        raise NotRead("registry is no list of tables")
-    return d
+
+    def tables(o: Obj, key: str) -> list[Obj]:
+        held = _get(o, key, kind=list) or []
+        if not all(isinstance(r, dict) for r in held):
+            raise NotRead(f"{key} is no list of tables")
+        return [_folded(r) for r in held]
+
+    older = {k: _folded(v) if isinstance(v, dict) else v for k, v in _folded(_table(d, "registries")).items()}
+    return {**d, "registries": older, "registry": [{**r, "mirror": tables(r, "mirror")} for r in tables(d, "registry")]}
 
 
 def _registries(st: _Report, files: Sequence[tuple[str, Obj]]) -> _Search:
@@ -770,7 +851,8 @@ def _registries(st: _Report, files: Sequence[tuple[str, Obj]]) -> _Search:
                     _insecure(st, key, whose, how, fix, _REG)
     search.hosts = search.hosts or []
     if len(search.hosts) > 1:
-        st.notes.append(f"an image without a registry in its name is looked for at {', '.join(search.hosts[:_MANY])}, "
+        shown = ", ".join(map(_no_login, search.hosts[:_MANY]))
+        st.notes.append(f"an image without a registry in its name is looked for at {shown}, "
                         "one after the other")  # fmt: skip
     return search
 
@@ -836,7 +918,7 @@ def _asks(rules: Any) -> str:
 
 def _signatures(st: _Report, name: str, text: str, images: Sequence[str], search: _Search) -> None:
     try:
-        d = loads_bounded(text, object_pairs_hook=_pairs)
+        d = loads_bounded(_utf8(name, text), object_pairs_hook=_pairs)
     except (ValueError, RecursionError) as exc:
         raise NotRead(f"it is no JSON that CRI-O takes: {str(exc)[:200]}") from exc
     if not isinstance(d, dict) or "default" not in d:
@@ -867,20 +949,21 @@ def _signatures(st: _Report, name: str, text: str, images: Sequence[str], search
     unchecked: dict[str, str] = {}
     short: list[str] = []
     for image in dict.fromkeys(images):
-        full = [image]
+        full = [(image, "")]
         if not _qualified(image):
             bare = re.sub(r"(:[^:/@]*)?(@.*)?$", "", image)
             if search.aliases.get(bare):
-                full = [search.aliases[bare] + image[len(bare) :]]
+                alias, tail = search.aliases[bare], image[len(bare) :]
+                full = [(alias + tail, _no_login(alias) + tail)]
             elif search.hosts is None:
                 short.append(image)
                 continue
             else:
-                full = [f"{host}/{image}" for host in search.hosts]
-        for one in full:
+                full = [(f"{host}/{image}", f"{_no_login(host)}/{image}") for host in search.hosts]
+        for one, shown in full:
             hit = next((s for s in _scopes(one) if s in scopes), None)
             if (default if hit is None else scopes[hit]) == "any":
-                unchecked[image] = (f"the entry {hit}" if hit else "the default") + (f", as {one}," * (one != image))
+                unchecked[image] = (f"the entry {hit}" if hit else "the default") + (f", as {shown}," if shown else "")
                 break
     if short:
         st.open(
@@ -933,14 +1016,14 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
 
         def since() -> None:
             try:
-                held = loads_bounded(info[1])
+                held = loads_bounded(_utf8(*info))
             except (ValueError, RecursionError) as exc:
                 raise NotRead("it is no JSON") from exc
             _started_since(st, runtime, held if isinstance(held, dict) else {})
 
         part("containerd:running", info, since)
     if (crio := given.crio) is not None:
-        part("crio", crio, lambda: _crio(st, crio[0], _toml(*crio), given.policy))
+        part("crio", crio, lambda: _crio(st, crio[0], _toml(*crio), given.policy, given.images))
         if not given.registries:
             st.open("crio:registries", "whether CRI-O checks the certificate of each registry: /etc/containers/"
                     "registries.conf says so too. Give it with --registries")  # fmt: skip
@@ -957,9 +1040,8 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
         part("registries", ("the registries' files", repr(files)), registries)
     if (policy := given.policy) is not None:
         part("policy", policy, lambda: _signatures(st, policy[0], policy[1], given.images, search))
-    elif given.images or given.crio is not None:
-        why = "whether CRI-O asks for a signature: give /etc/containers/policy.json with --signature-policy"
-        st.notes.append(why) if not given.images else st.open("policy", why)
+    elif given.images and given.crio is None:
+        st.open("policy", f"whether CRI-O asks for a signature: give {_POLICY_FILE} with --signature-policy")
     asked = {str(a) for a in accepted}
     unsettled = list({u["key"]: u for u in st.unsettled}.values())
     keys = {x["key"] for x in (*st.findings, *unsettled)}

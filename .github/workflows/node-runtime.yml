@@ -68,9 +68,11 @@ jobs:
             71d9f6e4ea4a9e108e2172b0e7f6fa137e086808db3e6874dbdb91c01102d3d4
           get containerd/containerd/releases/download/v2.0.5/containerd-2.0.5-linux-amd64.tar.gz 20.tgz \
             88ab31f3e78e4d2fa12dcb933032122d11d441c83b79a89c6c8076f871e50df8
+          get containerd/containerd/releases/download/v2.2.0/containerd-2.2.0-linux-amd64.tar.gz 22.tgz \
+            b9626a94ab93b00bcbcbf13d98deef972c6fb064690e57940632df54ad39ee71
           get kubernetes-sigs/cri-tools/releases/download/v1.34.0/crictl-v1.34.0-linux-amd64.tar.gz crictl.tgz \
             a8ff2a3edb37a98daf3aba7c3b284fe0aa5bff24166d896ab9ef64c8913c9f51
-          for v in 16 17 20; do mkdir "$v" && tar -xzf "$v.tgz" -C "$v"; done
+          for v in 16 17 20 22; do mkdir "$v" && tar -xzf "$v.tgz" -C "$v"; done
           tar -xzf crictl.tgz
       - run: sudo "$(which python)" scripts/runtime_node_test.py releases /tmp/ctd
   crio-and-policy:

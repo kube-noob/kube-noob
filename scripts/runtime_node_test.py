@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -137,7 +138,9 @@ def kind() -> None:
 
 def releases() -> None:
     """Needs root: each containerd runs for a moment with files and a socket of its own."""
-    for at in sorted(Path(sys.argv[2]).glob("*/bin/containerd")):
+    held_here = sorted(Path(sys.argv[2]).glob("*/bin/containerd"))
+    expect("there are releases to ask", len(held_here) > 2, held_here)
+    for at in held_here:
         version = tuple(int(x) for x in run(str(at), "--version").split()[2].lstrip("v").split(".")[:2])
         cri, tcp = '[plugins."io.containerd.grpc.v1.cri"]\n', '[grpc]\ntcp_address = "127.0.0.1:23750"\n'
         table = (
@@ -151,6 +154,8 @@ def releases() -> None:
                                 "false\n", {"containerd:tcp"}),
         }  # fmt: skip
         if version < (2, 0):
+            cases["a handler with little written"] = (
+                f"{table}\n".replace("default_runtime", "runtimes.runc"), set())  # fmt: skip
             cases["the older table of a handler"] = (
                 f'{table}\npod_annotations = ["*"]\n',
                 {"containerd:annotations:default"},
@@ -190,7 +195,9 @@ def crio() -> None:
         text = run("sudo", "crio", "status", "config")
         conf = Path("/etc/containers/registries.conf")
         registries = [("registries.conf", conf.read_text() if conf.exists() else "")]
-        return node_runtime.report(node_runtime.Sources(crio=("crio", text), registries=registries))
+        at = tomllib.loads(text)["crio"]["image"]["signature_policy"] or "/etc/containers/policy.json"
+        policy = (at, run("sudo", "cat", at))
+        return node_runtime.report(node_runtime.Sources(crio=("crio", text), registries=registries, policy=policy))
 
     r = ask()
     found, open_ = said(r)

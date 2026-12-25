@@ -2241,7 +2241,9 @@ MEDIUM quay.io/acme/shop:1.4 runs without anybody having signed it
   has no such file.
 - `containerd config dump` shows its files, and the running one may have been started before they were changed.
   `crictl info` shows that one, and without it the answer is not determined. It leaves out the running one's TCP address
-  and who owns its socket, and from containerd 2.0 on its registries.
+  and who owns its socket, and from containerd 2.0 on its registries and whether it answers at that address.
+- Give `registries.conf` first and then the files of `registries.conf.d` in the order of their names: a later one counts
+  over an earlier.
 
 It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI changes the settings of a real
 containerd and a real CRI-O and holds the answers to them, asks containerd 1.6 to 2.x at its TCP address, and holds each
