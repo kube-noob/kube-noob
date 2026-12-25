@@ -1,4 +1,4 @@
-"""Kyverno's JMESPath, read as Kyverno 1.19 reads it and written as CEL (G654).
+"""Kyverno's JMESPath, read as Kyverno 1.19 reads it and written as CEL (G655).
 
 Kyverno's preconditions and ``deny`` conditions hold their values in ``{{ }}``, in the JMESPath of
 ``github.com/kyverno/go-jmespath`` at 95e59c16. This is that library's lexer and parser, kept to its order of
