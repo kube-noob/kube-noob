@@ -3,7 +3,9 @@ name: kyverno-native
 # Kyverno's legacy validate rules, compiled to ValidatingAdmissionPolicies (G649), and the CEL they are written in
 # (G648), held to the three things they must agree with: an API server, Kyverno's own command line, and Kyverno's
 # webhook in a cluster. Its own workflow, because each job needs something the unit tests do not have. The mutate
-# rules, compiled to MutatingAdmissionPolicies (G670), are held to the command line and to an API server.
+# rules, compiled to MutatingAdmissionPolicies (G670), are held to the command line and to an API server. What needs no
+# admission policy, the answers about what is there (G662), what a generate rule makes (G658) and the signatures of
+# images (G663), is held to the command line, and the lookups of a rule to one that asks a cluster.
 on:
   push:
     paths:
@@ -14,22 +16,33 @@ on:
       - "src/kube_noob/kyverno_context.py"
       - "src/kube_noob/kyverno_exceptions.py"
       - "src/kube_noob/kyverno_foreach.py"
+      - "src/kube_noob/kyverno_generate.py"
+      - "src/kube_noob/kyverno_images.py"
+      - "src/kube_noob/cosign_verify.py"
+      - "src/kube_noob/sigcrypto.py"
+      - "src/kube_noob/x509.py"
       - "src/kube_noob/kyverno_image_parts.py"
       - "src/kube_noob/kyverno_jmespath.py"
+      - "src/kube_noob/kyverno_lookup.py"
       - "src/kube_noob/kyverno_patterns.py"
       - "src/kube_noob/kyverno_podsecurity.py"
+      - "src/kube_noob/kyverno_scan.py"
       - "src/kube_noob/kyverno_shape.py"
+      - "src/kube_noob/kyverno_vars.py"
       - "src/kube_noob/data/kyverno_shapes.json"
       - "scripts/kyverno_shapes.py"
       - "src/kube_noob/re2.py"
       - "src/kube_noob/goyaml.py"
-      - "src/kube_noob/kyverno_foreach.py"
       - "src/kube_noob/kyverno_mutate.py"
       - "src/kube_noob/kyverno_merge_keys.py"
       - "src/kube_noob/data/kyverno_merge_keys.json"
       - "src/kube_noob/mutating.py"
+      - "scripts/kyverno_generate_parity.py"
+      - "scripts/kyverno_scan_parity.py"
       - "scripts/kyverno_mutate_parity.py"
       - "scripts/kyverno_mutate_kind_test.py"
+      - "scripts/verify_images_parity.py"
+      - "scripts/verify_images_maker.py"
       - "scripts/regexp_parity.py"
       - "scripts/yaml_parity.py"
       - "scripts/cel_kind_test.py"
@@ -148,6 +161,16 @@ jobs:
         run: |
           python scripts/kyverno_mutate_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
             --fuzz 12 --existing 4 --exceptions 4 --seed "${GITHUB_RUN_NUMBER}000" --json mutate-parity.json
+      - name: What policy scan says of objects that are there, and what the generate rules make
+        run: |
+          python scripts/kyverno_scan_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
+            --by-hand 3 --config-maps 4 --seed "${GITHUB_RUN_NUMBER}000" --json scan-parity.json
+          python scripts/kyverno_generate_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
+            --fuzz 120 --seed "${GITHUB_RUN_NUMBER}"
+      - name: Signatures of images, with a registry on localhost
+        run: |
+          python scripts/verify_images_parity.py --kyverno /tmp/kyverno-cli/kyverno --rounds 25 \
+            --seed "${GITHUB_RUN_NUMBER}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -155,6 +178,7 @@ jobs:
           path: |
             parity.json
             mutate-parity.json
+            scan-parity.json
           if-no-files-found: ignore
 
   mutate:
@@ -180,11 +204,31 @@ jobs:
         run: |
           python scripts/kyverno_mutate_kind_test.py --rounds 4 --seed "${GITHUB_RUN_NUMBER}000" \
             --json mutate-cluster.json
+      # From here on nothing else writes to the cluster, so what kubectl reads is what Kyverno's command line reads.
+      - name: Rules that ask the API server for other objects, answered from files
+        run: |
+          set -euo pipefail
+          url="https://github.com/kyverno/kyverno/releases/download/${KYVERNO_VERSION}"
+          curl -fsSL --retry 3 -o /tmp/kyverno.tar.gz "${url}/kyverno-cli_${KYVERNO_VERSION}_linux_x86_64.tar.gz"
+          echo "${KYVERNO_CLI_SHA256}  /tmp/kyverno.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/kyverno-cli
+          tar -xzf /tmp/kyverno.tar.gz -C /tmp/kyverno-cli kyverno
+          for part in kube-controller-manager kube-scheduler; do
+            docker exec kn-control-plane mv "/etc/kubernetes/manifests/${part}.yaml" "/root/${part}.yaml"
+          done
+          for _ in $(seq 60); do
+            docker exec kn-control-plane crictl ps --name 'kube-(controller-manager|scheduler)' -q | grep -q . || break
+            sleep 1
+          done
+          python scripts/kyverno_scan_parity.py --kyverno /tmp/kyverno-cli/kyverno --lookups 4 \
+            --seed "${GITHUB_RUN_NUMBER}000" --json lookups-cluster.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: kyverno-mutate-cluster
-          path: mutate-cluster.json
+          path: |
+            mutate-cluster.json
+            lookups-cluster.json
           if-no-files-found: ignore
 
   cluster:
