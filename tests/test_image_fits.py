@@ -156,8 +156,15 @@ def test_a_program_needs_its_loader_and_the_right_processor(tmp_path: Path) -> N
     assert ids(of(elf(machine=183))) == ["command-other-machine"]
     assert of(elf(machine=183), "linux/arm64")["verdict"] == "fits"
     assert of(elf(machine=3))["verdict"] == "fits", "an amd64 kernel runs 32-bit programs"
-    r = of(elf(LOADER)[:64])
-    assert r["verdict"] == "fits" and "loader" in r["containers"][0]["notes"][0]
+    assert fits.exit_code(of(elf(LOADER)[:64])) == 5, "the loader is not in the head"
+    assert fits.exit_code(of(b"\x7fELF")) == 5
+    big = bytearray(elf())
+    big[5], big[16:20] = 2, struct.pack(">HH", 2, 8)
+    assert ids(of(bytes(big))) == ["command-other-machine"], "MIPS"
+    unlinked = bytearray(elf())
+    unlinked[16] = 1
+    assert ids(of(bytes(unlinked))) == ["command-no-program"]
+    assert fits.exit_code(of(elf(machine=40), "linux/arm64")) == 5
 
 
 def test_who_may_run_it(tmp_path: Path) -> None:
@@ -179,6 +186,136 @@ def test_who_may_run_it(tmp_path: Path) -> None:
     assert of("/root/bin/tool", 0) == [] and of("/root/bin/tool", 1000) == ["command-denied"]
     spec = {"securityContext": {"fsGroup": 2000, "runAsUser": 1001}}
     assert ids(run(tmp_path, pod(["ours"], spec=spec), held)) == []
+
+
+def test_a_program_anywhere_is_looked_into(tmp_path: Path) -> None:
+    app: list[Entry] = [("app/server", elf("/lib/ld-musl-x86_64.so.1"), 0o755), ("app/run", "echo\n", 0o755),
+                        ("usr/lib/git-core/git", elf("/lib/none"), 0o755),
+                        ("usr/bin/git", "= usr/lib/git-core/git", 0o755)]  # fmt: skip
+    assert ids(run(tmp_path, pod(["/app/server"]), app)) == ["command-needs"]
+    assert ids(run(tmp_path, pod(["/app/run"]), app)) == ["command-no-program"]
+    assert ids(run(tmp_path, pod(["git"]), app)) == ["command-needs"]
+
+
+def test_an_interpreter_has_to_start_too(tmp_path: Path) -> None:
+    held: list[Entry] = [
+        ("opt/interp", elf(), 0o644),
+        ("usr/bin/python3", elf("/lib/none"), 0o755),
+        ("opt/other", elf(machine=183), 0o755),
+        ("opt/self", "#!/opt/self\n", 0o755),
+        ("lib/closed.so", elf(), 0o644),
+        ("opt/linked", elf("/lib/closed.so"), 0o755),
+    ]
+
+    def of(first: str) -> list[str]:
+        return ids(run(tmp_path, pod(["/opt/run"]), held, [("opt/run", first, 0o755)]))
+
+    assert of("#!/opt/interp\n") == ["command-denied"]
+    assert of("#!/usr/bin/python3\n") == of("#!/usr/bin/env python3\n") == ["command-needs"]
+    assert of("#!/opt/other\n") == ["command-other-machine"] and of("#!/opt/self\n") == ["command-needs"]
+    assert of("#!\n") == ["command-no-program"]
+    assert of("#!/bin/sh\0junk") == of("#!\t/bin/sh\t-e \n") == of("#!/bin/sh") == []
+    assert of("#!/bin/sh\x0b-e\n") == ["command-needs"], "only a space or a tab ends the name"
+    assert of("#!/" + "a" * 300 + "\n") == ["command-no-program"], "past what the kernel reads"
+    assert of("#!/usr/bin/env dash -e\n") == ["command-needs"], "one word for env"
+    assert of("#!/usr/bin/env -S A=1 dash -e\n") == []
+    assert ids(run(tmp_path, pod(["/opt/linked"]), held)) == ["command-denied"]
+
+
+def test_a_script_has_to_be_readable_by_its_user(tmp_path: Path) -> None:
+    held: list[Entry] = [("opt/run", "#!/bin/sh\n", 0o711)]
+    assert ids(run(tmp_path, pod(["/opt/run"], securityContext={"runAsUser": 1000}), held)) == ["command-denied"]
+    assert ids(run(tmp_path, pod(["/opt/run"]), held)) == []
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["/bin/sh", "-c", "--", "while true; do sleep 30; done;"], []),
+        (["/bin/sh", "-c", "--", "gone"], ["command-missing"]),
+        (["sh", "-c", "exec -a myname web"], []),
+        (["sh", "-c", "/srv/bin/bare"], []),
+        (["sh", "-c", "/srv/bin/empty || exit 1"], []),
+        (["/srv/bin/bare"], ["command-no-program"]),
+        (["sh", "-eo", "pipefail", "-c", "web"], []),
+        (["sh", "-eo", "pipefail", "-c", "gone"], ["command-missing"]),
+        (["sh", "-c"], []),
+        (["sh", "/srv/bin/bare"], []),
+        (["/usr/local/bin/web/"], ["command-missing"]),
+        (["/none/../usr/local/bin/web"], ["command-missing"]),
+        (["/usr/local/bin/web/../web"], ["command-missing"]),
+        (["/srv/bin/../bin/start.sh"], []),
+    ],
+)
+def test_lines_and_paths_as_the_shell_and_the_kernel_read_them(
+    tmp_path: Path, command: list[str], expected: list[str]
+) -> None:
+    held: list[Entry] = [("srv/bin/bare", "echo hi\n", 0o755), ("srv/bin/empty", "", 0o755)]
+    assert ids(run(tmp_path, pod(command), held)) == expected
+
+
+def test_a_shell_that_reads_files_first_can_have_another_path(tmp_path: Path) -> None:
+    for command in (["sh", "-lc", "bundle exec"], ["sh", "-l", "-c", "bundle"], ["sh", "--login", "-c", "bundle"]):
+        assert fits.exit_code(run(tmp_path, pod(command))) == 5
+    assert run(tmp_path, pod(["sh", "-lc", "web"]))["verdict"] == "fits"
+    env = [{"name": "BASH_ENV", "value": "/x"}]
+    assert fits.exit_code(run(tmp_path, pod(["sh", "-c", "bundle"], env=env))) == 5
+    assert ids(run(tmp_path, pod(["bundle"], env=env))) == ["command-missing"]
+
+
+@pytest.mark.parametrize("at", ["/opt//tools", "/opt/./tools", "/opt/x/../tools", "/opt/tools/.", "opt/tools"])
+def test_a_mount_in_any_spelling_covers(tmp_path: Path, at: str) -> None:
+    mounts = {"volumeMounts": [{"name": "v", "mountPath": at}]}
+    assert fits.exit_code(run(tmp_path, pod(["/opt/tools/run"], **mounts))) == 5
+
+
+def test_a_mount_goes_where_the_images_links_lead(tmp_path: Path) -> None:
+    held: list[Entry] = [("opt/app", "-> /data/app"), ("data/app/x", "x")]
+    for at, command in (("/opt/app", "/data/app/run"), ("/bin/tools", "/usr/bin/tools/run")):
+        mounts = {"volumeMounts": [{"name": "v", "mountPath": at}]}
+        assert fits.exit_code(run(tmp_path, pod([command], **mounts), held)) == 5
+
+
+def test_groups_are_those_the_runtime_gives(tmp_path: Path) -> None:
+    held: list[Entry] = [
+        ("etc/passwd", "app:x:1000:100::/:/bin/sh\n# x:x:1:1\n  late:x:1001:1001::/:\nsvc:x:1002\n"),
+        ("etc/group", "app:x:1000:app\nmore:x:2000:app\n"),
+        ("opt/zero", elf(), 0o750, 0, 0),
+        ("opt/own", elf(), 0o750, 0, 1000),
+        ("opt/more", elf(), 0o750, 0, 2000),
+        ("shut", None, 0o700, 1000, 1000),
+        ("shut/run", elf(), 0o755),
+    ]
+
+    def of(name: str, box: Any = None, **whole: Any) -> list[str]:
+        o = pod([f"/{name}"], spec={"securityContext": whole}, securityContext=box or {})
+        return ids(run(tmp_path, o, held))
+
+    assert of("opt/zero", runAsUser=1000, supplementalGroups=[0]) == []
+    assert of("opt/own", runAsUser=1000) == ["command-denied"], "a group with the user's name is not added"
+    assert of("opt/more", runAsUser=1000) == []
+    assert of("opt/more", runAsUser=1000, supplementalGroupsPolicy="Strict") == ["command-denied"]
+    assert of("shut/run", runAsUser=0) == []
+    assert of("shut/run", {"capabilities": {"drop": ["ALL"]}}, runAsUser=0) == ["command-denied"]
+    assert of("shut/run", {"capabilities": {"drop": ["ALL"], "add": ["CAP_DAC_OVERRIDE"]}}, runAsUser=0) == []
+    assert ids(run(tmp_path, pod(["/opt/zero"]), held, User="late")) == ["command-denied"]
+    assert fits.exit_code(run(tmp_path, pod(["web"]), held, User="svc")) == 5
+
+
+def test_a_path_that_is_empty_relative_or_there_twice(tmp_path: Path) -> None:
+    assert run(tmp_path, pod(["web"]), Env=["PATH=/nowhere", "PATH=/usr/local/bin"])["verdict"] == "fits"
+    assert ids(run(tmp_path, pod(["web"]), Env=["PATH="])) == ["command-missing"]
+    env = [{"name": "PATH", "value": "bin:/usr/local/bin"}]
+    more: list[Entry] = [("srv/bin/web", elf(), 0o755)]
+    assert ids(run(tmp_path, pod(["web"], env=env, workingDir="/srv"), more)) == ["command-relative"]
+    line = ["/bin/sh", "-c", "start.sh"]
+    assert run(tmp_path, pod(line, env=env, workingDir="/srv"), more)["verdict"] == "fits"
+
+
+def test_a_folder_that_was_deleted_gives_no_rights(tmp_path: Path) -> None:
+    layers: list[list[Entry]] = [[("app", None, 0o700)], [(".wh.app", "")], [("app/bin/run", elf(), 0o755)]]
+    o = pod(["/app/bin/run"], securityContext={"runAsUser": 1000})
+    assert run(tmp_path, o, *layers)["verdict"] == "fits"
 
 
 # -- probes and hooks --------------------------------------------------------------------------------------------------
@@ -226,6 +363,14 @@ def test_the_user_and_run_as_non_root(tmp_path: Path) -> None:
     assert ids(run(tmp_path, whole, User="app")) == [], "the container's own setting wins"
 
 
+def test_a_number_no_node_takes_is_no_user(tmp_path: Path) -> None:
+    for user in ("3000000000", "-1", "9" * 20, "9" * 5000):
+        r = run(tmp_path, pod(["web"], securityContext={"runAsNonRoot": True}), User=user)
+        assert ids(r) == ["user-missing", "user-not-shown"]
+        assert ids(run(tmp_path, pod(["web"]), User=user)) == ["user-missing"]
+    assert run(tmp_path, pod(["web"], securityContext={"runAsNonRoot": True}), User="+1000")["verdict"] == "fits"
+
+
 def test_a_user_without_a_line_is_a_note(tmp_path: Path) -> None:
     r = run(tmp_path, pod(["web"], securityContext={"runAsUser": 4321}))
     assert r["verdict"] == "fits" and "4321" in r["containers"][0]["notes"][0]
@@ -242,6 +387,27 @@ def test_which_containers_use_the_image(tmp_path: Path) -> None:
     assert r["verdict"] == "fits" and "redis" in r["notes"][0]
     with pytest.raises(oci.LayoutError, match="Name it as they do with --image: they use redis"):
         fits.report(layout, [pod(["x"], "redis")])
+
+
+def test_every_kind_of_container_is_looked_at(tmp_path: Path) -> None:
+    template = {"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "t"}, "template": pod(["gone"])}
+    assert ids(run(tmp_path, template)) == ["command-missing"]
+    held = {"name": "debug", "image": "registry.example.com/web:1.4", "command": ["gone"]}
+    assert ids(run(tmp_path, pod(["web"], spec={"ephemeralContainers": [held]}))) == ["command-missing"]
+    for kind, at in (("CronJob", ("jobTemplate", "spec", "template")), ("Deployment", ("template",))):
+        spec: Any = pod(["gone"])
+        for key in reversed(at):
+            spec = {key: spec}
+        o = {"apiVersion": "apps/v1", "kind": kind, "metadata": {"name": "x"}, "spec": spec}
+        assert ids(run(tmp_path, o)) == ["command-missing"], kind
+
+
+def test_a_large_list_of_users_is_read_once(tmp_path: Path) -> None:
+    held: list[Entry] = [("etc/passwd", "app:x:1000:1000::/:/bin/sh\n" * 100_000)]
+    many = [pod(["web"]) for _ in range(40)]
+    layout = image(tmp_path / "img", BASE, held, User="app")
+    r = fits.report(layout, many, ["registry.example.com/web:1.4"])
+    assert fits.exit_code(r) == 5 and "was not read" in said(r)
 
 
 def test_every_platform_is_held_to_the_pod(tmp_path: Path) -> None:

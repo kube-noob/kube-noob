@@ -17,10 +17,11 @@ A program can also come from a volume, so nothing is said to be missing where on
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import re
 import shlex
 import struct
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,10 @@ Obj = dict[str, Any]
 #: What runc's PATH is when neither the image nor the pod sets one: containerd's (oci.WithDefaultPathEnv)
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _USERS, _GROUPS = "etc/passwd", "etc/group"
-_HEAD = 4096
+_HEAD, _LINE = 4096, 256  # what is read of a file, and what the kernel reads of a script's first line
+_MOST_ACCOUNTS = 1 << 20
+_NESTED = 5  # interpreters that are scripts themselves, one after the other; the kernel follows no more
+_INT32 = 2**31 - 1
 _SHELLS = {"sh", "bash", "ash", "dash", "zsh", "busybox"}
 #: What a shell does itself, so that no file has to be there
 _BUILTIN = {
@@ -44,12 +48,10 @@ _BUILTIN = {
     "suspend", "{", "}", "!", "then", "else", "elif", "do", "done", "esac",
 }  # fmt: skip
 _MACHINES = {62: "amd64", 183: "arm64", 3: "386", 40: "arm", 21: "ppc64le", 22: "s390x", 243: "riscv64"}
-#: The processors whose kernel also runs another's programs
-_ALSO = {"amd64": {"386"}, "arm64": {"arm"}}
 #: The usual end of a health check's line, what makes a line more than one plain command, and the name it starts with
 _OR_EXIT = re.compile(r"\|\|\s*(?:exit|false)(?:\s+[0-9]+)?\s*;?\s*\Z")
 _MORE = re.compile(r"[;|&<>()`\n\\]")
-_FIRST = re.compile(r"\s*(?:exec\s+)?([\w./+-]+)(?=\s|\Z)")
+_FIRST = re.compile(r"\s*(?:exec\s+)?([\w./+][\w./+-]*)(?=\s|\Z)")
 _ORDER = ("high", "medium")
 
 _LIMITS = [
@@ -58,7 +60,8 @@ _LIMITS = [
     "An admission webhook or OpenShift's SCC can change the pod. OpenShift gives it a user of its own, and what is "
     "said of the user here then does not hold.",
     "Only the first program of a sh -c line is looked for, and only where the line is one plain command.",
-    "The files' rights are read from the image. Access lists and SELinux are not.",
+    "The files' rights are read from the image. Access lists and SELinux are not, nor whether the node starts programs "
+    "for another processor by an emulator.",
 ]
 
 
@@ -68,6 +71,8 @@ class _User:
 
     uid: int | None = None
     groups: frozenset[int] = frozenset()
+    #: Root with the capability to pass over a file's rights
+    powerful: bool = False
 
 
 @dataclass
@@ -82,12 +87,23 @@ class _Box:
     notes: list[str] = field(default_factory=list)
 
 
-def _keep(path: str) -> bool | int:
-    """The accounts whole, and the head of what lies where programs do."""
-    if path in (_USERS, _GROUPS) or path.endswith(("/passwd", "/group")):
-        return True
-    parent = path.rpartition("/")[0].rpartition("/")[2]
-    return _HEAD if parent in ("bin", "sbin", "libexec") or "/" not in path or path.endswith(".sh") else False
+def _facts(head: bytes) -> bytes:
+    """What the kernel looks at first, small enough to keep of every file of an image: a script's first line, or of an
+    ELF binary its processor, byte order and type and the loader it asks for ("?" where the head does not show it)."""
+    if head[:4] != b"\x7fELF":
+        return head[:_LINE] if head[:2] == b"#!" else head[:4]
+    if len(head) < 64 or head[4] not in (1, 2) or head[5] not in (1, 2):
+        return b"\x7fELF"
+    end = "<" if head[5] == 1 else ">"
+    kind, machine = struct.unpack_from(f"{end}HH", head, 16)
+    loader = _loader(head, end, head[4] == 2)
+    return f"\x7fELF {machine} {'little' if end == '<' else 'big'} {kind} {'?' if loader is None else loader}".encode()
+
+
+def _keep(path: str) -> bool | tuple[int, Callable[[bytes], bytes]]:
+    if path in (_USERS, _GROUPS):
+        return _MOST_ACCOUNTS + 1, bytes
+    return _HEAD, _facts
 
 
 def _dict(v: object) -> Obj:
@@ -115,36 +131,92 @@ def _name_of(image: object) -> str:
 
 @dataclass
 class _Look:
-    """What became of looking for one path: "there", "gone", "denied" (nobody lets this user run it) or "covered" (a
-    volume is mounted on the way), and the file it came to."""
+    """What became of looking for one path: "there", "gone", "denied" (this user may not run it), "covered" (a volume is
+    mounted on the way) or "dot" (PATH leads to it by a relative directory), and the file it came to."""
 
     how: str
     file: str = ""
 
 
+@dataclass
+class _Account:
+    name: str
+    uid: int
+    gid: int
+
+
+class _Image:
+    """What every container that uses the image shares: its directories and its accounts, read once."""
+
+    def __init__(self, fs: oci.ImageFiles) -> None:
+        self.fs = fs
+        #: Every directory, those that no layer names included
+        self.tree = {p[:i] for held in (fs.files, fs.links, fs.dirs) for p in held for i in _slashes(p)} | set(fs.dirs)
+        self.users, self.odd = self._users()
+        self.groups = self._groups()
+
+    def _rows(self, path: str) -> list[list[str]] | None:
+        """The rows of passwd or group, None where the file was not read. A file that is not there has none."""
+        found = self.fs.resolve(path)
+        if found is None or found not in self.fs.files:
+            return [] if self.fs.complete else None
+        raw = self.fs.kept.get(found)
+        if raw is None or found not in (_USERS, _GROUPS) or len(raw) > _MOST_ACCOUNTS:
+            return None
+        lines = (line.strip() for line in raw.decode("utf-8", "replace").split("\n"))
+        return [line.split(":") for line in lines if line and not line.startswith("#")]
+
+    def _users(self) -> tuple[list[_Account] | None, set[str]]:
+        """The users, and the names of rows without a number: runtimes differ on whether such a user exists."""
+        rows = self._rows(_USERS)
+        if rows is None:
+            return None, set()
+        good = [x for x in rows if len(x) > 3 and x[2].isdecimal() and x[3].isdecimal()]
+        bad = {x[0] for x in rows if x not in good}
+        return [_Account(x[0], int(x[2][:12]), int(x[3][:12])) for x in good], bad
+
+    def _groups(self) -> dict[str, set[int]]:
+        """A user's name -> the groups that list it. containerd leaves out one with the user's name."""
+        out: dict[str, set[int]] = {}
+        for x in self._rows(_GROUPS) or []:
+            if len(x) > 3 and x[2].isdecimal():
+                for name in {n.strip() for n in x[3].split(",")} - {"", x[0]}:
+                    out.setdefault(name, set()).add(int(x[2][:12]))
+        return out
+
+
+def _slashes(path: str) -> list[int]:
+    return [i for i, c in enumerate(path) if c == "/"]
+
+
 class _Files:
     """The image as one container sees it."""
 
-    def __init__(self, fs: oci.ImageFiles, mounts: list[str], user: _User) -> None:
-        self.fs, self.user = fs, user
-        self.mounts = [m.strip("/") for m in mounts]
+    def __init__(self, image: _Image, mounts: list[str], user: _User) -> None:
+        self.image, self.fs, self.user = image, image.fs, user
+        #: Where the runtime mounts: the path as it is written and as the image's links lead. Its own three as well.
+        self.mounts = {"proc", "sys", "dev"}
+        for m in mounts:
+            clean = posixpath.normpath("/" + m).strip("/")
+            self.mounts |= {clean, self.fs.resolve(clean) or clean}
 
     def _covered(self, path: str) -> bool:
-        return any(path == m or path.startswith(f"{m}/") or not m for m in self.mounts)
+        return "" in self.mounts or any(path[:i] in self.mounts for i in [*_slashes(path), len(path)])
 
-    def _may(self, path: str) -> bool:
-        """Whether the user may run a file, or go through a directory. Unknown counts as yes."""
+    def may(self, path: str, bit: int) -> bool:
+        """Whether the user may run (1) or read (4) a file, or go through a directory (1). Unknown counts as yes."""
         uid, held = self.user.uid, self.fs.meta.get(path)
-        if held is None:
+        if held is None or uid is None:
             return True
         mode, owner, group, _ = held
-        if not uid:
-            return uid is None or path in self.fs.dirs or bool(mode & 0o111)
-        return bool(mode >> (6 if owner == uid else 3 if group in self.user.groups else 0) & 1)
+        if self.user.powerful:
+            return bit == 4 or path in self.image.tree or bool(mode & 0o111)
+        return bool(mode >> (6 if owner == uid else 3 if group in self.user.groups else 0) & bit)
 
     def look(self, path: str) -> _Look:
         """Follow ``path`` as the kernel does, link by link."""
         parts = [p for p in path.split("/") if p not in ("", ".")]
+        folder = path.endswith(("/", "/."))
         done: list[str] = []
         hops, denied = 0, False
         while parts:
@@ -164,33 +236,34 @@ class _Files:
                 parts = [p for p in target.split("/") if p not in ("", ".")] + parts
                 continue
             done.append(part)
-            denied |= bool(parts) and not self._may(here)
+            if not parts:
+                break
+            if here not in self.image.tree:
+                # A volume may be mounted below a directory the image does not have.
+                rest = posixpath.normpath("/" + "/".join([here, *parts])).strip("/")
+                return _Look("covered" if self._covered(rest) else "gone")
+            denied |= not self.may(here, 1)
         found = "/".join(done)
-        if found not in self.fs.files:
+        if found not in self.fs.files or folder:
             return _Look("gone", found)
-        return _Look("denied" if denied or not self.fs.files[found] or not self._may(found) else "there", found)
+        return _Look("denied" if denied or not self.fs.files[found] or not self.may(found, 1) else "there", found)
 
-    def search(self, name: str, path: str, cwd: str) -> _Look:
-        """A program by the name a command gives it, as Go's exec.LookPath finds it."""
+    def search(self, name: str, path: str, cwd: str, shell: bool = False) -> _Look:
+        """A program by the name a command gives it, as Go's exec.LookPath finds it, or as a shell does."""
         if "/" in name:
             return self.look(name if name.startswith("/") else f"{cwd}/{name}")
         best = _Look("gone")
-        for folder in path.split(":"):
-            if not folder.startswith("/"):
-                continue  # Go refuses a program out of a relative directory
-            got = self.look(f"{folder}/{name}")
+        for folder in path.split(":") if path else []:
+            got = self.look(f"{folder}/{name}" if folder.startswith("/") else f"{cwd}/{folder}/{name}")
             if got.how == "there":
-                return got
+                return got if shell or folder.startswith("/") else _Look("dot", got.file)
             if got.how == "covered" or (got.how == "denied" and best.how == "gone"):
                 best = got if best.how != "covered" else best
         return best
 
 
-def _loader(head: bytes) -> str | None:
+def _loader(head: bytes, end: str, wide: bool) -> str | None:
     """The dynamic loader an ELF binary asks for, "" for none, None where the head does not show it."""
-    if len(head) < 64 or head[4] not in (1, 2) or head[5] not in (1, 2):
-        return None
-    end, wide = "<" if head[5] == 1 else ">", head[4] == 2
     try:
         at = struct.unpack_from(f"{end}Q", head, 32)[0] if wide else struct.unpack_from(f"{end}I", head, 28)[0]
         size, many = struct.unpack_from(f"{end}HH", head, 54 if wide else 42)
@@ -208,20 +281,28 @@ def _loader(head: bytes) -> str | None:
     return ""
 
 
+def _interpreter(line: bytes) -> tuple[str, str] | None:
+    """(the interpreter, its one argument) of a script's first bytes, None where the kernel finds none
+    (fs/binfmt_script.c)."""
+    buf = line[:_LINE].ljust(_LINE, b"\0")
+    end = buf.find(b"\n")
+    if end < 0:
+        name = buf[2:-1].lstrip(b" \t")
+        if not name or not re.search(rb"[ \t\0]", name):
+            return None
+        end = _LINE - 1
+    held = buf[2:end].strip(b" \t")
+    name, *more = re.split(rb"[ \t]+", held.split(b"\0")[0], maxsplit=1)
+    if not name:
+        return None
+    return name.decode("utf-8", "replace"), (more[0] if more else b"").decode("utf-8", "replace")
+
+
 def _arch(platform: str) -> str:
     return platform.split("/")[1] if "/" in platform else ""
 
 
 # -- one container -----------------------------------------------------------------------------------------------------
-
-
-def _accounts(fs: oci.ImageFiles, path: str) -> list[list[str]] | None:
-    """The rows of passwd or group, None where the file cannot be read. A missing file is one without rows."""
-    found = fs.resolve(path)
-    if found is None or found not in fs.files:
-        return []
-    raw = fs.kept.get(found)
-    return None if raw is None else [r.split(":") for r in raw.decode("utf-8", "replace").splitlines() if r.strip()]
 
 
 def _number(v: object) -> int | None:
@@ -231,14 +312,14 @@ def _number(v: object) -> int | None:
 class _Judge:
     """Everything one container asks of the image."""
 
-    def __init__(self, box: _Box, fs: oci.ImageFiles) -> None:
-        self.box, self.fs = box, fs
+    def __init__(self, box: _Box, image: _Image) -> None:
+        self.box, self.image, self.fs = box, image, image.fs
         self.env = _list(box.spec.get("env"))
         mounts = [m.get("mountPath") for m in _list(box.spec.get("volumeMounts")) if isinstance(m, dict)]
         self.user = _User()
         self._who()
-        self.files = _Files(fs, [m for m in mounts if isinstance(m, str)], self.user)
-        cwd = box.spec.get("workingDir") or fs.cwd or "/"
+        self.files = _Files(image, [m for m in mounts if isinstance(m, str) and m], self.user)
+        cwd = box.spec.get("workingDir") or self.fs.cwd or "/"
         self.cwd = str(cwd) if str(cwd).startswith("/") else f"/{cwd}"
         self.path, self.path_known = self._path()
 
@@ -262,53 +343,74 @@ class _Judge:
                 return "", False
             return str(value or ""), True
         # A ConfigMap or a Secret that is taken whole can hold one.
-        return self.fs.path or _PATH, not _list(self.box.spec.get("envFrom"))
+        return self.fs.path if self.fs.path_set else _PATH, not _list(self.box.spec.get("envFrom"))
 
     def _who(self) -> None:
         """The user, and what a node says of it before it starts anything."""
-        users, groups = _accounts(self.fs, _USERS), _accounts(self.fs, _GROUPS)
-        asked, group = _number(self._asks("runAsUser")), _number(self._asks("runAsGroup"))
-        image = self.fs.user.partition(":")[0]  # the kubelet takes the user of the image, and leaves out its group
-        named = asked is None and image != "" and not re.fullmatch(r"[+-]?[0-9]+", image)
-        uid = asked if asked is not None else None if named else int(image or 0)
-        rows = users or []
-        row = next((r for r in rows if len(r) > 3 and (r[0] == image if named else r[2] == str(uid))), None)
+        asked, users = _number(self._asks("runAsUser")), self.image.users
+        said = self.fs.user.partition(":")[0]  # the kubelet takes the user of the image, and leaves out its group
+        number: int | None = None if said else 0
+        if re.fullmatch(r"[+-]?[0-9]{1,19}", said) and abs(int(said)) < 2**63:
+            number = int(said)
+        fits = number is not None and 0 <= number <= _INT32
         if self._asks("runAsNonRoot") is True:
-            if named:
+            if asked is None and not fits:
                 self.find(
-                    "user-not-shown", "high", f"it asks for runAsNonRoot, and the image names its user: {image}",
-                    "The kubelet cannot tell from a name that it is not root, and does not start the container.",
+                    "user-not-shown", "high",
+                    f"it asks for runAsNonRoot, and the image gives its user as {said}",
+                    "The kubelet takes only a number from 0 to 2147483647 as proof that it is not root, and does not "
+                    "start the container.",
                     "Set runAsUser to the user's number, or give USER a number in the image.",
                 )  # fmt: skip
-            elif uid == 0:
+            elif (asked if asked is not None else number) == 0:
                 self.find(
                     "user-root", "high", "it asks for runAsNonRoot, and would run as root",
                     "runAsUser is 0." if asked is not None else
-                    ("The image sets USER 0." if image else "The image sets no USER, and the pod no runAsUser."),
+                    ("The image sets USER 0." if said else "The image sets no USER, and the pod no runAsUser."),
                     "Set runAsUser to a number other than 0, or give the image a USER.",
                 )  # fmt: skip
-        if named and row is None:
-            if users is None or not self.fs.complete:
-                self.open("user", f"whether the image has the user {image}: its /etc/passwd was not read")
-            else:
-                self.find(
-                    "user-missing", "high", f"the image runs as {image}, and its /etc/passwd has no such user",
-                    "The runtime looks the name up in the image, and does not make the container.",
-                    "Add the user to the image, give USER a number, or set runAsUser.",
-                )  # fmt: skip
-            return
-        if row is None and uid and users is not None:
-            self.box.notes.append(f"user {uid} has no line in the image's /etc/passwd: some programs refuse to work so")
-        number = row[2] if row is not None and named else str(uid)
-        if not number.isdigit():
-            return
-        first = row[3] if row is not None and row[3].isdigit() else "0"
-        held = {group if group is not None else int(first)}
-        held |= {g for g in _list(_dict(self.box.pod.get("securityContext")).get("supplementalGroups")) if _number(g)}
-        held |= {g for g in [_number(_dict(self.box.pod.get("securityContext")).get("fsGroup"))] if g is not None}
-        if row is not None:
-            held |= {int(g[2]) for g in groups or [] if len(g) > 3 and g[2].isdigit() and row[0] in g[3].split(",")}
-        self.user = _User(int(number), frozenset(held))
+        row: _Account | None
+        if asked is None and not fits:
+            name = said if number is None else str(number)
+            row = next((u for u in users or [] if u.name == name), None)
+            if row is None:
+                if users is None or name in self.image.odd:
+                    why = "was not read" if users is None else "has a line for it that not every runtime takes"
+                    self.open("user", f"whether the image has the user {name}: its /etc/passwd {why}")
+                else:
+                    self.find(
+                        "user-missing", "high", f"the image runs as {name}, and its /etc/passwd has no such user",
+                        "The runtime looks the name up in the image, and does not make the container.",
+                        "Add the user to the image, give USER a number, or set runAsUser.",
+                    )  # fmt: skip
+                return
+            uid = row.uid
+        else:
+            uid = asked if asked is not None else int(number or 0)
+            row = next((u for u in users or [] if u.uid == uid), None)
+            if row is None and users is None:
+                return
+            if row is None and uid:
+                self.box.notes.append(
+                    f"user {uid} has no line in the image's /etc/passwd: some programs refuse to work so"
+                )
+        pod = _dict(self.box.pod.get("securityContext"))
+        group = _number(self._asks("runAsGroup"))
+        held = {group if group is not None else row.gid if row else 0}
+        held |= {g for g in (_number(x) for x in _list(pod.get("supplementalGroups"))) if g is not None}
+        held |= {g for g in [_number(pod.get("fsGroup"))] if g is not None}
+        if row is not None and pod.get("supplementalGroupsPolicy") != "Strict":
+            held |= self.image.groups.get(row.name, set())
+        self.user = _User(uid, frozenset(held), uid == 0 and self._passes_over())
+
+    def _passes_over(self) -> bool:
+        """Whether root keeps CAP_DAC_OVERRIDE."""
+        own = _dict(self.box.spec.get("securityContext"))
+        caps = _dict(own.get("capabilities"))
+        add, drop = ({str(c).upper().removeprefix("CAP_") for c in _list(caps.get(k))} for k in ("add", "drop"))
+        return (
+            own.get("privileged") is True or bool(add & {"ALL", "DAC_OVERRIDE"}) or not drop & {"ALL", "DAC_OVERRIDE"}
+        )
 
     # -- its programs --
 
@@ -348,110 +450,145 @@ class _Judge:
     def program(self, what: str, then: str, severity: str, words: list[str]) -> None:
         """One program that is started without a shell."""
         name = words[0]
-        if "$(" in name:
+        if "$" in name:
             self.open(what, f"{what}: {name} holds a variable")
             return
-        file = self._one(what, then, severity, name, f"its {what} is {name}")
-        if file is None or name.rpartition("/")[2] not in _SHELLS:
+        if not self._one(what, then, severity, name, f"its {what} is {name}"):
             return
+        base = name.rpartition("/")[2]
         rest = words[1:]
-        if name.rpartition("/")[2] == "busybox":
-            rest = rest[1:] if rest and rest[0] in _SHELLS else []
-        # The words of `sh -c`, `sh -ec` and the like. What comes after the line is not run.
-        at = next((i for i, w in enumerate(rest) if re.fullmatch(r"-[a-zA-Z]*c", w)), None)
-        if at is None or at + 1 >= len(rest) or not all(w.startswith("-") for w in rest[:at]):
+        if base == "busybox":
+            base, rest = (rest[0], rest[1:]) if rest else ("", [])
+        if base not in _SHELLS:
             return
-        line = _OR_EXIT.sub("", rest[at + 1])
+        line, plain = _shell_line(rest)
+        if line is None:
+            return
+        line = _OR_EXIT.sub("", line)
         first = None if _MORE.search(line) else _FIRST.match(line)
         if first and first[1] not in _BUILTIN:
-            self._one(what, then, severity, first[1], f"its {what} runs {first[1]} in a shell")
+            self._one(what, then, severity, first[1], f"its {what} runs {first[1]} in a shell", True, plain)
 
-    def _one(self, what: str, then: str, severity: str, name: str, said: str) -> str | None:
-        """Whether one program can start. The file where it is there."""
-        if "/" not in name and not self.path_known:
-            self.open(what, f"{what}: whether {name} is found, because a variable or a whole ConfigMap can set PATH")
-            return None
-        got = self.files.search(name, self.path, self.cwd)
-        if got.how == "covered":
+    def _one(
+        self, what: str, then: str, severity: str, name: str, said: str, shell: bool = False, plain: bool = True
+    ) -> bool:
+        """Whether one program is there and may be run. ``plain`` is a shell that reads no file before its line."""
+        got = self.files.search(name, self.path, self.cwd, shell) if "/" in name or self.path_known else _Look("path")
+        if got.how != "there" and "/" not in name and not (self.path_known and plain and self._keeps_path(shell)):
+            self.open(what, f"{what}: whether {name} is found, because PATH can be set by what is not in the files")
+        elif got.how == "covered":
             self.open(what, f"{what}: whether {name} is there, because a volume is mounted where it would be")
-            return None
-        if got.how != "there" and not self.fs.complete:
+        elif got.how != "there" and not self.fs.complete:
             self.open(what, f"{what}: whether {name} is there, because the image was not read whole")
-            return None
-        where = "" if "/" in name else f" in any directory of PATH ({self.path or 'which is empty'})"
-        if got.how == "gone":
+        elif got.how == "gone":
+            where = "" if "/" in name else f" in any directory of PATH ({self.path or 'which is empty'})"
             self.find(
                 f"{what}-missing", severity, f"{said}, and the image has no such file: {then}",
                 f"There is no {name}{where}.{f' It starts in {self.cwd}.' if '/' in name and name[0] != '/' else ''}",
                 "Name a program that is in the image, or put it there.",
             )  # fmt: skip
-            return None
-        if got.how == "denied":
-            who = "nobody" if not self.fs.files.get(got.file) else f"user {self.user.uid}"
+        elif got.how == "dot":
             self.find(
-                f"{what}-denied", severity, f"{said}, and {who} may not run it: {then}",
-                f"/{got.file}, or a directory on the way to it, gives no right to run it.",
-                "Give the file and its directories the right to be run (chmod a+rx) in the image.",
+                f"{what}-relative", severity, f"{said}, and PATH leads to it by a relative directory: {then}",
+                f"PATH is {self.path}. The runtime refuses a program that it finds that way.",
+                "Give PATH only directories that begin with /.",
             )  # fmt: skip
-            return None
-        self._starts(what, then, severity, got.file, said)
-        return got.file
+        elif got.how == "denied":
+            self._refuses(what, then, severity, got.file, said)
+        else:
+            self._starts(what, then, severity, got.file, said, shell, 0)
+            return True
+        return False
 
-    def _starts(self, what: str, then: str, severity: str, file: str, said: str) -> None:
-        """Whether the kernel can start a file that is there."""
-        head = self.fs.kept.get(file)
-        if head is None:
-            self.box.notes.append(
-                f"/{file} is not in a directory for programs, and what it needs to start was not read"
-            )
-            return
-        if head[:4] == b"\x7fELF":
-            machine = _MACHINES.get(
-                struct.unpack_from("<H" if head[5:6] == b"\1" else ">H", head.ljust(20, b"\0"), 18)[0]
-            )
-            node = _arch(self.fs.platform)
-            if machine and node and machine != node and machine not in _ALSO.get(node, ()):
-                self.find(
-                    f"{what}-other-machine", severity, f"{said}, a program for {machine} and not {node}: {then}",
-                    f"/{file} cannot run there: exec format error.", "Build it for the image's platform.",
-                )  # fmt: skip
-                return
-            loader = _loader(head)
-            if loader is None:
-                self.box.notes.append(f"which loader /{file} asks for was not read")
-            elif loader:
-                self._needs(what, then, severity, said, file, loader, "is linked against", "a loader of another libc")
-            return
-        if head[:2] != b"#!":
+    def _keeps_path(self, shell: bool) -> bool:
+        """Whether nothing gives a shell a file to read before its line."""
+        return not shell or not any(isinstance(e, dict) and e.get("name") in ("BASH_ENV", "ENV") for e in self.env)
+
+    def _refuses(self, what: str, then: str, severity: str, file: str, said: str) -> None:
+        whom = f"user {self.user.uid} may not run it" if self.fs.files.get(file) else "nobody may run it"
+        self.find(
+            f"{what}-denied", severity, f"{said}, and {whom}: {then}",
+            f"/{file}, or a directory on the way to it, gives no right to run it.",
+            "Give the file and its directories the right to be run (chmod a+rx) in the image.",
+        )  # fmt: skip
+
+    def _starts(self, what: str, then: str, severity: str, file: str, said: str, shell: bool, depth: int) -> None:
+        """Whether the kernel can start a file that is there. A shell reads what the kernel does not know itself."""
+        facts = self.fs.kept.get(file)
+        if facts is None:
+            self.open(what, f"{what}: what /{file} needs to start, because it was not read")
+        elif facts[:4] == b"\x7fELF":
+            self._binary(what, then, severity, file, said, facts.decode("utf-8", "replace").split(" ", 4))
+        elif found := _interpreter(facts) if facts[:2] == b"#!" else None:
+            self._script(what, then, severity, file, said, found, depth)
+        elif not shell:
             self.find(
                 f"{what}-no-program", severity, f"{said}, and that is neither a program nor a script: {then}",
-                f"/{file} " + ("is empty" if not head else "does not start with #!") + ": exec format error.",
+                f"/{file} "
+                + ("is empty" if not facts else "names no interpreter after #!" if facts[:2] == b"#!" else
+                   "does not start with #!") + ": exec format error.",
                 "Give a script its first line, such as #!/bin/sh.",
             )  # fmt: skip
+
+    def _binary(self, what: str, then: str, severity: str, file: str, said: str, facts: list[str]) -> None:
+        if len(facts) != 5:
+            self.open(
+                what, f"{what}: whether /{file} can start, because its first bytes are not those of a whole program"
+            )
             return
-        line = head[2:].split(b"\n")[0].decode("utf-8", "replace").strip(" \t")
-        words = line.split(None, 1) if not line.endswith("\r") else [line.split(" ")[0]]
-        if not words:
-            self.box.notes.append(f"/{file} names no interpreter after #!")
+        _, number, order, kind, loader = facts
+        machine, node = _MACHINES.get(int(number), f"processor {number}"), _arch(self.fs.platform)
+        if machine == "ppc64le" and order == "big":
+            machine = "ppc64"
+        if kind not in ("2", "3"):
+            self.find(
+                f"{what}-no-program", severity, f"{said}, and that is no program that can be started: {then}",
+                f"/{file} is an ELF file of another kind: exec format error.", "Link it into a program.",
+            )  # fmt: skip
+        elif (machine, node) in (("386", "amd64"), ("arm", "arm64")):
+            if machine == "arm":
+                self.open(what, f"{what}: whether /{file} runs, a 32-bit Arm program that not every arm64 node takes")
+        elif node and machine != node:
+            self.find(
+                f"{what}-other-machine", severity, f"{said}, a program for {machine} and not {node}: {then}",
+                f"/{file} cannot run there: exec format error.", "Build it for the image's platform.",
+            )  # fmt: skip
             return
-        if words[0].endswith("\r"):
+        if loader == "?":
+            self.open(what, f"{what}: which loader /{file} asks for, because the start of the file does not show it")
+        elif loader:
+            self._needs(what, then, severity, said, file, loader, "is linked against", "another libc")
+
+    def _script(
+        self, what: str, then: str, severity: str, file: str, said: str, found: tuple[str, str], depth: int
+    ) -> None:
+        name, argument = found
+        if not self.files.may(file, 4):
+            self.find(
+                f"{what}-denied", severity, f"{said}, a script that user {self.user.uid} may not read: {then}",
+                f"The interpreter runs as the same user and has to read /{file}.", "Make it readable (chmod a+rx).",
+            )  # fmt: skip
+        elif name.endswith("\r"):
             self.find(
                 f"{what}-line-ends", severity, f"{said}, a script with the line ends of Windows: {then}",
                 f"The first line of /{file} ends in a carriage return, and no interpreter has that in its name.",
                 "Save it with the line ends of Unix.",
             )  # fmt: skip
-            return
-        if self._needs(what, then, severity, said, file, words[0], "is a script for", "another interpreter"):
-            more = words[1].split() if len(words) > 1 else []
-            if words[0].endswith("/env") and more and not more[0].startswith("-") and "=" not in more[0]:
-                self._env(what, then, severity, said, file, more[0].rstrip("\r"))
+        elif depth >= _NESTED:
+            self.find(
+                f"{what}-needs", severity, f"{said}, a script whose interpreter is a script again and again: {then}",
+                "The kernel follows five of them.", "Name a program after #!.",
+            )  # fmt: skip
+        elif got := self._needs(what, then, severity, said, file, name, "is a script for", "another interpreter"):
+            self._starts(what, then, severity, got, f"{said}, which needs {name}", False, depth + 1)
+            if name.rpartition("/")[2] == "env" and argument:
+                self._env(what, then, severity, said, file, argument, depth)
 
-    def _needs(
-        self, what: str, then: str, severity: str, said: str, file: str, path: str, how: str, other: str
-    ) -> bool:
+    def _needs(self, what: str, then: str, severity: str, said: str, file: str, path: str, how: str, other: str) -> str:
+        """The interpreter or the loader of a file, "" where it is not there or may not be run."""
         got = self.files.look(path if path.startswith("/") else f"{self.cwd}/{path}")
         if got.how == "there":
-            return True
+            return got.file
         if got.how == "covered" or not self.fs.complete:
             self.open(what, f"{what}: whether {path}, which /{file} needs, is there")
         elif got.how == "gone":
@@ -460,17 +597,51 @@ class _Judge:
                 f"/{file} {how} {path}. The message is about /{file} itself: no such file or directory.",
                 f"Add {path} to the image, or build for {other}.",
             )  # fmt: skip
-        return False
+        else:
+            self._refuses(what, then, severity, got.file, f"{said}, which needs {path}")
+        return ""
 
-    def _env(self, what: str, then: str, severity: str, said: str, file: str, name: str) -> None:
-        got = self.files.search(name, self.path, self.cwd)
-        if not self.path_known or got.how == "covered" or (got.how != "there" and not self.fs.complete):
+    def _env(self, what: str, then: str, severity: str, said: str, file: str, argument: str, depth: int) -> None:
+        """``#!/usr/bin/env NAME``: the kernel gives env the rest of the line as one word."""
+        name = argument
+        if split := re.match(r"(?:-S|--split-string=)\s*(.*)", argument):
+            words = [w for w in split[1].split() if "=" not in w]
+            name = words[0] if words else ""
+        name = name.rstrip("\r")
+        if not name or name.startswith("-") or "=" in name or "$" in name:
+            self.open(what, f"{what}: what env starts for /{file}")
+            return
+        got = self.files.search(name, self.path, self.cwd, True) if "/" in name or self.path_known else _Look("path")
+        if got.how == "there":
+            self._starts(what, then, severity, got.file, f"{said}, which needs {name}", True, depth + 1)
+        elif got.how in ("path", "covered") or not self.fs.complete or not self.path_known:
             self.open(what, f"{what}: whether {name}, which /{file} needs, is there")
-        elif got.how != "there":
+        elif got.how == "denied":
+            self._refuses(what, then, severity, got.file, f"{said}, which needs {name}")
+        else:
+            one = " env takes the whole line as one name." if " " in name else ""
             self.find(
                 f"{what}-needs", severity, f"{said}, which needs {name}, and the image has none on its PATH: {then}",
-                f"The first line of /{file} asks env for {name}.", f"Add {name} to the image, or name another one.",
+                f"The first line of /{file} asks env for it.{one}", f"Add {name} to the image, or name another one.",
             )  # fmt: skip
+
+
+def _shell_line(words: list[str]) -> tuple[str | None, bool]:
+    """The line of ``sh -c LINE``, None without one, and whether the shell reads no file before it."""
+    line, plain, i = False, True, 0
+    while i < len(words) and len(words[i]) > 1 and words[i][0] in "-+":
+        word = words[i]
+        i += 1
+        if word == "--":
+            break
+        if word.startswith("--"):
+            plain &= word not in ("--login", "--rcfile", "--init-file")
+            i += word in ("--rcfile", "--init-file")
+            continue
+        line |= "c" in word and word[0] == "-"
+        plain &= not set("li") & set(word)
+        i += len(set("oO") & set(word))  # each takes a name of its own
+    return (words[i] if line and i < len(words) else None), plain
 
 
 # -- the report --------------------------------------------------------------------------------------------------------
@@ -481,12 +652,14 @@ def _boxes(objects: Iterable[Obj]) -> Iterator[_Box]:
 
     for o in objects:
         spec = _pod_spec(o)
-        if spec is None:
+        if o.get("kind") == "PodTemplate":
+            spec = _dict(_dict(o.get("template")).get("spec")) or None
+        if spec is None or _dict(spec.get("os")).get("name") == "windows":
             continue
         meta = _dict(o.get("metadata"))
         name = meta.get("name") or meta.get("generateName") or "?"
         who = f"{o.get('kind')} {meta.get('namespace') or 'default'}/{name}"
-        for kind in ("initContainers", "containers"):
+        for kind in ("initContainers", "containers", "ephemeralContainers"):
             for c in _list(spec.get(kind)):
                 if isinstance(c, dict):
                     yield _Box(f"{who} container {c.get('name')}", c, spec)
@@ -508,7 +681,7 @@ def report(
     rows: list[Obj] = []
     skipped: dict[str, int] = {}
     seen = 0
-    images = list(oci.each(layout, _keep, platform, absent))
+    images = [_Image(fs) for fs in oci.each(layout, _keep, platform, absent)]
     for box in _boxes(objects):
         image = str(box.spec.get("image") or "")
         name = _name_of(image)
@@ -516,16 +689,17 @@ def report(
             mine = images
         else:
             digest = name.partition("@")[2]
-            mine = [fs for fs in images if digest and digest in fs.digests]
+            mine = [i for i in images if digest and digest in i.fs.digests]
         if not mine:
             skipped[image] = skipped.get(image, 0) + 1
             continue
         seen += 1
-        for fs in mine:
+        for held in mine:
             one = _Box(box.where, box.spec, box.pod)
-            judge = _Judge(one, fs)
-            judge.programs()
-            rows.append({"container": box.where, "image": image, "platform": fs.platform, "box": one, "fs": fs})
+            _Judge(one, held).programs()
+            rows.append(
+                {"container": box.where, "image": image, "platform": held.fs.platform, "box": one, "fs": held.fs}
+            )
     if not seen:
         raise oci.LayoutError(
             "no container of the manifests uses this image. Name it as they do with --image"
@@ -549,7 +723,7 @@ def report(
         left += sum(not x["accepted"] for x in opened)
         found.sort(key=lambda x: (x["accepted"], _ORDER.index(x["severity"])))
         out.append({**row, "findings": found, "notDetermined": opened, "notes": one.notes})
-    unread = sorted({f"{fs.platform or fs.manifest[:19]}: {w}" for fs in images for w in fs.not_read})
+    unread = sorted({f"{fs.platform or fs.manifest[:19]}: {w}" for fs in (i.fs for i in images) for w in fs.not_read})
     strays = [f"nothing here is accepted as {a}: give it exactly as the report prints it" for a in sorted(asked - keys)]
     notes = [f"{n} container(s) use {i or 'no image'} and were not looked at" for i, n in sorted(skipped.items())]
     notes += [f"the layout does not hold the image for {a}" for a in absent]

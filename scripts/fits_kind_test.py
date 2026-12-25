@@ -29,7 +29,11 @@ DOCKERFILE = f"""FROM {BASE}
 COPY files/ /srv/bin/
 RUN adduser -D -u 1000 app && addgroup -g 2000 more && addgroup app more \\
  && chmod 0755 /srv/bin/* && chmod 0644 /srv/bin/plain && chown 1000:1000 /srv/bin/mine && chmod 0700 /srv/bin/mine \\
- && chgrp 2000 /srv/bin/ours && chmod 0750 /srv/bin/ours && mkdir -m 0700 /closed && cp /srv/bin/ok /closed/ok
+ && chgrp 2000 /srv/bin/ours && chmod 0750 /srv/bin/ours && mkdir -m 0700 /closed && cp /srv/bin/ok /closed/ok \\
+ && chown 1000 /closed && mkdir /app && cp /srv/bin/linked /srv/bin/bare /srv/bin/static /app/ \\
+ && cp /srv/bin/static /app/shut && chmod 0644 /app/shut && chmod 0711 /srv/bin/unread \\
+ && cp /srv/bin/ok /srv/bin/zero && chmod 0750 /srv/bin/zero && ln -s /app/static /srv/bin/link \\
+ && ln -s /nowhere /srv/bin/broken
 ENV PATH=/srv/bin:/bin:/usr/bin
 WORKDIR /srv
 """
@@ -40,6 +44,8 @@ IMAGES = {
     "number": "USER 1000\n",
     "gone": "USER gone\n",
     "group": "USER app:nobodys\n",
+    "large": "USER 3000000000\n",
+    "nopath": "ENV PATH=\n",
     "silent": "CMD []\n",
     "entry": 'ENTRYPOINT ["ok"]\nCMD ["x"]\n',
 }
@@ -65,11 +71,19 @@ def files(home: Path) -> None:
     other = bytearray((at / "static").read_bytes())
     other[18:20] = b"\xb7\x00"  # says it is for arm64
     (at / "other").write_bytes(other)
-    for name, text in {
-        "ok": "#!/bin/sh\nexit 0\n", "plain": "#!/bin/sh\nexit 0\n", "mine": "#!/bin/sh\nexit 0\n",
-        "ours": "#!/bin/sh\nexit 0\n", "bash": "#!/bin/bash\nexit 0\n", "env": "#!/usr/bin/env sh\nexit 0\n",
-        "python": "#!/usr/bin/env python3\n", "windows": "#!/bin/sh\r\nexit 0\r\n", "bare": "exit 0\n", "empty": "",
-    }.items():  # fmt: skip
+    fine = "#!/bin/sh\nexit 0\n"
+    texts = dict.fromkeys(("ok", "plain", "mine", "ours", "unread"), fine)
+    texts |= {"bash": "#!/bin/bash\nexit 0\n", "env": "#!/usr/bin/env sh\nexit 0\n", "last": "#!/bin/sh"}
+    texts |= {
+        "python": "#!/usr/bin/env python3\n",
+        "windows": "#!/bin/sh\r\nexit 0\r\n",
+        "bare": "exit 0\n",
+        "empty": "",
+    }
+    texts |= {"by-shut": "#!/app/shut\n", "by-linked": "#!/app/linked\n", "by-other": "#!/srv/bin/other\n"}
+    texts |= {"env-more": "#!/usr/bin/env sh -e\nexit 0\n", "env-linked": "#!/usr/bin/env linked\n"}
+    texts |= {"by-self": "#!/srv/bin/by-self\n", "no-name": "#!\n", "tab": "#!/bin/sh\x0b-e\nexit 0\n"}
+    for name, text in texts.items():
         (at / name).write_bytes(text.encode())
 
 
@@ -88,7 +102,15 @@ def cases() -> dict[str, tuple[str, Obj]]:
         "missing-path": ["/bin/gone"], "folder": ["/srv"], "static": ["static"], "linked": ["linked"],
         "other": ["other"], "bash": ["bash"], "env": ["env"], "python": ["python"], "windows": ["windows"],
         "bare": ["bare"], "empty": ["empty"], "plain": ["plain"], "in-shell": ["sh", "-c", "ok"],
-        "in-shell-missing": ["sh", "-c", "gone --now"],
+        "in-shell-missing": ["sh", "-c", "gone --now"], "dashes": ["sh", "-c", "--", "true"],
+        "dashes-missing": ["sh", "-c", "--", "gone"], "in-shell-bare": ["sh", "-c", "/srv/bin/bare"],
+        "in-shell-empty": ["sh", "-c", "/srv/bin/empty"], "elsewhere": ["/app/static"],
+        "elsewhere-linked": ["/app/linked"], "elsewhere-bare": ["/app/bare"], "by-shut": ["by-shut"],
+        "by-linked": ["by-linked"], "by-other": ["by-other"], "by-self": ["by-self"], "env-more": ["env-more"],
+        "env-linked": ["env-linked"], "no-name": ["no-name"], "tab": ["tab"], "last": ["last"], "link": ["link"],
+        "broken": ["broken"], "slash": ["/srv/bin/ok/"], "no-such-folder": ["/none/../srv/bin/ok"],
+        "through-a-file": ["/srv/bin/ok/../ok"], "up": ["/srv/bin/../bin/ok"],
+        "with-o": ["sh", "-o", "errexit", "-c", "ok"],
     }  # fmt: skip
     out: dict[str, tuple[str, Obj]] = {k: ("base", {"command": v}) for k, v in commands.items()}
     out |= {
@@ -101,6 +123,22 @@ def cases() -> dict[str, tuple[str, Obj]]:
         "ours-by-pod": ("base", {"command": ["ours"], **user(1001, runAsGroup=2000)}),
         "closed": ("base", {"command": ["/closed/ok"], **user(1000)}),
         "closed-to-root": ("base", {"command": ["/closed/ok"]}),
+        "closed-to-weak-root": (
+            "base",
+            {"command": ["/closed/ok"], "securityContext": {"capabilities": {"drop": ["ALL"]}}},
+        ),
+        "unread": ("base", {"command": ["unread"], **user(1000)}),
+        "unread-by-root": ("base", {"command": ["unread"]}),
+        "not-group-zero": ("base", {"command": ["zero"], **user(1000)}),
+        "relative-path": ("base", {"command": ["ok"], "env": [{"name": "PATH", "value": "bin:/srv/bin:/bin"}]}),
+        "relative-in-shell": (
+            "base",
+            {"command": ["/bin/sh", "-c", "ok"], "env": [{"name": "PATH", "value": "bin:/bin"}]},
+        ),
+        "empty-path": ("nopath", {"command": ["true"]}),
+        "empty-path-full": ("nopath", {"command": ["/bin/true"]}),
+        "large-user": ("large", {"command": ["ok"]}),
+        "nonroot-large": ("large", {"command": ["ok"], "securityContext": {"runAsNonRoot": True}}),
         "user-name": ("app", {"command": ["ok"]}),
         "user-gone": ("gone", {"command": ["ok"]}),
         "user-gone-overruled": ("gone", {"command": ["ok"], **user(5)}),
