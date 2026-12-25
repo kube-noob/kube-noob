@@ -1689,20 +1689,18 @@ class _OwnElement(_Overlay):
                 # Without a merge by name the patch's list takes the place of the object's, which is not followed.
                 empty = "[]" if picks else UNDECIDED
                 body = f"(size({v}) > 0 ? {UNDECIDED} : {empty})"
-            # Every variable is read for every element before a patch is made of it, also where that has nothing to do.
-            read = f"{processed}.map({self.i}, {self.vars.first('0')})"
             nothing = "[]" if picks else ""
             if not nothing and keyed:
                 try:
                     new = self.clean(marked, _below(("", found[1], None)) if found else None)[0]
-                    nothing = f"{processed}.map({self.i}, {self.vars.first(new)}).reverse()"
+                    nothing = f"{processed}.map({self.i}, {new}).reverse()"
                 except _Undecided:
                     pass
 
             def missing(level: int) -> str:
                 """What is made where the way to the list ends in nothing, at this step of it."""
                 if picks:
-                    return kc.let(names.new("z"), read, "[]")
+                    return "[]"
                 if not nothing or (beside and level < len(chain) - 1):
                     return UNDECIDED  # what stands beside it would make the same map
                 value = nothing
@@ -1713,8 +1711,7 @@ class _OwnElement(_Overlay):
                     put = put.key(key)
                 apart = f"{processed}.map({self.i}, {self.items}[{self.i}].name).distinct().size() == size({processed})"
                 plain = f"{processed}.all({self.i}, {self._plain_name(self.items + f'[{self.i}].name')})"
-                made = f"({plain} && {apart} ? [{_add(put, value)}] : {UNDECIDED})"
-                return kc.let(names.new("z"), read, made)
+                return f"({plain} && {apart} ? [{_add(put, value)}] : {UNDECIDED})"
 
             cur = self.root
             steps = []
@@ -1728,13 +1725,16 @@ class _OwnElement(_Overlay):
             )
             for level, (d, key) in reversed(list(enumerate(steps))):
                 # A condition looks for nothing in what is no map, and a merge cannot be made there.
-                wrong = kc.let(names.new("z"), read, "[]") if picks else FAILS
+                wrong = "[]" if picks else FAILS
                 inner = f"({_there(d, key)} ? (type({kc.at(d, key)}) == map ? {inner} : {wrong}) : {missing(level)})"
             return self.as_it_is(root, inner)
 
         made = self.by_schema(one, self.kinds)
         if beside:
             made = f"dyn({made}) + dyn({_Overlay(names, self.vars, self.root).patch(beside, self.kinds)})"
+        # Every variable is read for every element before a patch is made of it, also where that has nothing to do.
+        read = f"{processed}.map({self.i}, {self.vars.first('0')})"
+        made = kc.let(names.new("z"), read, f"dyn({made})")
         # Where no element is patched Kyverno does not touch the object at all.
         return kc.let(processed, taken, f"(size({processed}) == 0 ? [] : {made})")
 
@@ -1788,7 +1788,6 @@ class _OwnElement(_Overlay):
         # The name is a pattern to Kyverno once it is put in: a plain word is a pattern for itself and no other.
         plain = self._plain_name(name)
         row = kc.let(name, f"dyn({self.vars.value('element.name')})", f"({plain} ? {row} : {UNDECIDED})")
-        row = self.vars.first(row)
         front = names.new("ff")
         spot = f"int({front}[t][0])"
         behind = (
