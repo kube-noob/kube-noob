@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any
 
-from kube_noob import cel
+from kube_noob import cel, sanitize
 from kube_noob import kyverno_compile as kc
 from kube_noob import kyverno_jmespath as kj
 from kube_noob.kyverno_jmespath import UNDECIDED, Unwritten, Val, World
@@ -167,9 +167,17 @@ def _allowed(content: str, world: World) -> bool:
     return False
 
 
+def _as_json(text: str) -> Any:
+    """A text of the policy read as JSON, or ValueError where it is none."""
+    try:
+        return sanitize.loads_bounded(text, parse_constant=_no_constant)
+    except sanitize.JsonTooDeep as exc:
+        raise Unwritten("a text that is JSON nested past any use") from exc
+
+
 def _is_json(text: str) -> bool:
     try:
-        json.loads(text, parse_constant=_no_constant)
+        _as_json(text)
     except ValueError:
         return False
     return True
@@ -382,7 +390,7 @@ class _Operators:
             texts = [t for t in (_go_text(v, inside=True) for v in value) if t is not None]
         elif isinstance(value, str):
             try:
-                parsed = json.loads(value, parse_constant=_no_constant)
+                parsed = _as_json(value)
             except ValueError:
                 texts = [value]
             else:

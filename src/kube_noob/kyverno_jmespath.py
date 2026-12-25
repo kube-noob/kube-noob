@@ -21,6 +21,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from kube_noob import sanitize
+
 __all__ = ["JmesSyntaxError", "Node", "Unwritten", "parse"]
 
 
@@ -98,7 +100,7 @@ def _tokens(text: str) -> list[tuple[str, str]]:
         elif c == '"':
             body, i = until('"', i + 1)
             try:
-                decoded = json.loads('"' + body + '"')
+                decoded = sanitize.loads_bounded('"' + body + '"')
             except ValueError as exc:
                 raise JmesSyntaxError(f"a quoted name that is no JSON text: {body[:40]!r}") from exc
             out.append(("quoted", decoded))
@@ -246,7 +248,7 @@ class _Parser:
         kind, text = token
         if kind == "literal":
             try:
-                return Node("literal", json.loads(text, parse_constant=_no_constant))
+                return Node("literal", sanitize.loads_bounded(text, parse_constant=_no_constant))
             except ValueError as exc:
                 raise self.wrong(f"a literal that is no JSON: {text[:40]!r}") from exc
         if kind == "string":
