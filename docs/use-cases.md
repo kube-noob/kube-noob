@@ -2636,7 +2636,9 @@ that lies among the policy files is named and not used, because it takes a guard
 rule is not compiled and the reason is given. A file whose shape Kyverno's own schema does not take, such as
 `names: "a*"` where a list is wanted, is a usage error. kube-noob also says what an exception does not reach: a rule
 name that matches nothing, and the `autogen-` rules Kyverno writes for Deployments and CronJobs, which an exception has
-to name too. `operations` in an exception have no effect, as in Kyverno. On 44,700 pairs of a made-up rule with an
+to name too. `operations` in an exception have no effect, as in Kyverno. A wildcard in a `selector` is held to the
+label as it is; Kyverno matches nothing where that label has a value Kubernetes does not take (`a: "a:b"`), and no API
+server stores such an object. On 44,700 pairs of a made-up rule with an
 exception and an object, none that Kyverno fails is let through. `policy mutate` takes `--exception` as well.
 
 Your tests still run. Kyverno's command line from 1.20 on refuses a legacy policy, and with it every
@@ -2888,8 +2890,9 @@ The claim is that a compiled rule leaves the object Kyverno 1.19 left, so that i
   line: 370 pairs, 354 the same object, 16 refused on purpose, none different.
 - Made-up policies on made-up objects, against the same, with contexts, variables, `foreach`, `images` and `targets`
   among them: 19,808 pairs, 17,896 the same, 1,912 refused on purpose, none different.
-- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,026 pairs, objects made
-  and objects changed, the same on each. The server takes all 100 objects that the library compiles to.
+- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,878 pairs, objects made
+  and objects changed. One was different, a patch that made an annotation of a map, which is refused since. The server
+  takes all 100 objects that the library compiles to.
 
 Refused on purpose means the expression fails and the request is refused, with a message that says why; it never
 means the object passes unchanged. It happens where Kyverno itself does something no patch says. Its merge walks every
