@@ -81,7 +81,8 @@ def image(root: Path, *layers: list[Entry], platforms: tuple[str, ...] = ("linux
     manifests = []
     for platform in platforms:
         os_, arch, *variant = platform.split("/")
-        doc = {"architecture": arch, "os": os_, "config": config, "history": history}
+        unpacked = [f"sha256:{hashlib.sha256(gzip.decompress(_tar(x))).hexdigest()}" for x in layers]
+        doc = {"architecture": arch, "os": os_, "config": config, "history": history, "rootfs": {"diff_ids": unpacked}}
         made = {"schemaVersion": 2, "config": {"digest": _blob(root, json.dumps(doc).encode())}, "layers": held}
         where = {"os": os_, "architecture": arch, **({"variant": variant[0]} if variant else {})}
         manifests.append({"digest": _blob(root, json.dumps(made).encode()), "platform": where})

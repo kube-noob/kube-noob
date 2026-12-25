@@ -405,6 +405,12 @@ class ImageFiles:
     caps: dict[str, bytes | None] = field(default_factory=dict)
     #: Of the paths a reader asked to follow: every (layer, size, what `keep` made of it) it had, first layer first
     was: dict[str, list[tuple[int, int, bytes]]] = field(default_factory=dict)
+    #: The ports the config names, and the digest of each layer unpacked, which no compression changes
+    ports: tuple[str, ...] = ()
+    diff_ids: tuple[str, ...] = ()
+    #: The layer each file is from, the first is 1; and, for a reader that asked for it, the SHA-256 of what it holds
+    layer_of: dict[str, int] = field(default_factory=dict)
+    hashes: dict[str, bytes] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -496,6 +502,7 @@ def each(
     others: list[str] | None = None,
     variables: tuple[str, ...] = (),
     trace: Callable[[str], bool] | None = None,
+    hashed: bool = False,
 ) -> Iterator[ImageFiles]:
     """:func:`filesystems` one image at a time, so that a reader of many holds one.
 
@@ -503,7 +510,8 @@ def each(
     the function it gives makes of them, up to :data:`MAX_KEPT` for the image. A file a later layer deleted stays in
     ``kept`` and is no longer in ``files``.
     ``variables`` are the ones of the config whose value is kept, and ``trace`` says of which paths every layer's own
-    file is told (:attr:`ImageFiles.was`), the ones a later layer deletes or replaces included.
+    file is told (:attr:`ImageFiles.was`), the ones a later layer deletes or replaces included. ``hashed`` also takes
+    the SHA-256 of each file.
     ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
     as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused.
     An image for another operating system is left out, and named in ``others`` when a list is given."""
@@ -541,7 +549,7 @@ def each(
             absent.append(named or chain[-1])
             continue
         found = True
-        out = _filesystem(root, desc, chain, named, str(layout), keep, variables, trace)
+        out = _filesystem(root, desc, chain, named, str(layout), keep, variables, trace, hashed)
         out.not_read += odd
         # `crane push --index` pushes the layout's own list as the index of the image.
         out.annotations |= _pairs(top.get("annotations"))
@@ -575,6 +583,7 @@ def _filesystem(
     keep: Keep | None,
     variables: tuple[str, ...],
     trace: Callable[[str], bool] | None,
+    hashed: bool = False,
 ) -> ImageFiles:
     manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
     raw_desc = manifest.get("config")
@@ -608,6 +617,9 @@ def _filesystem(
         steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
         out.labels = _pairs(cfg.get("Labels"))
+        out.ports = tuple(sorted(_pairs(cfg.get("ExposedPorts")))[:1000])
+        rootfs = config.get("rootfs")
+        out.diff_ids = _words(rootfs.get("diff_ids")) if isinstance(rootfs, dict) else ()
         for held in (*(_json(_small_blob(root, d), "image index") for d in chain[:-1]), manifest):
             out.annotations |= _pairs(held.get("annotations"))
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
@@ -619,7 +631,7 @@ def _filesystem(
     unpacked = [MAX_UNPACKED]
     for li, layer in enumerate(layers, 1):
         try:
-            _apply_layer(root, li, layer, out, unpacked, keep, trace)
+            _apply_layer(root, li, layer, out, unpacked, keep, trace, hashed)
         except LayoutError as exc:
             out.not_read.append(f"layer {li}: {exc}")
         except (tarfile.TarError, OSError, EOFError) as exc:
@@ -638,6 +650,7 @@ def _apply_layer(
     unpacked: list[int],
     keep: Keep | None,
     trace: Callable[[str], bool] | None,
+    hashed: bool = False,
 ) -> None:
     digest = str(layer.get("digest"))
     media = str(layer.get("mediaType") or "application/vnd.oci.image.layer.v1.tar")
@@ -651,6 +664,7 @@ def _apply_layer(
     links: dict[str, str] = {}
     meta: dict[str, tuple[int, int, int, int]] = {}
     kept: dict[str, bytes] = {}
+    hashes: dict[str, bytes] = {}
     caps: dict[str, bytes | None] = {}
     links_of: dict[str, int] = {}  # each name of a file with several -> its place in `shared`
     shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
@@ -699,7 +713,17 @@ def _apply_layer(
                     elif raw is not None:
                         caps[name] = raw
                 wants = keep(name) if name in files else False
+                if hashed and name in files and member.islnk():
+                    source = _fs_name(member.linkname)
+                    if (same := hashes.get(source, out.hashes.get(source))) is not None:
+                        hashes[name] = same
+                body: Any = None
+                if hashed and name in files and not member.islnk():
+                    raw_body = tar.extractfile(member)
+                    body = _Counting(raw_body) if raw_body is not None else None
                 if wants is False:
+                    if body is not None:
+                        hashes[name] = _rest_of(body)
                     continue
                 size = member.size if wants is True else 0
                 if member.islnk():
@@ -712,9 +736,11 @@ def _apply_layer(
                 elif size > room:
                     too_large.append(name)
                 else:
-                    stream_of = tar.extractfile(member)
+                    stream_of = io.BufferedReader(body) if body is not None else tar.extractfile(member)
                     kept[name] = b"" if stream_of is None else stream_of.read() if wants is True else wants(stream_of)
                     room -= len(kept[name])
+                if body is not None:
+                    hashes[name] = _rest_of(body)
         while counted.read(1 << 20):  # finish the hash over the rest of the blob
             pass
     if counted.sha.hexdigest() != digest.split(":", 1)[1]:
@@ -734,18 +760,28 @@ def _apply_layer(
     for p in files:
         out.kept.pop(p, None)
         out.caps.pop(p, None)
+        out.hashes.pop(p, None)
+        out.layer_of[p] = li
     linked = {name: held for name, n in links_of.items() if (held := shared[n]) is not _NONE}
     out.caps.update(caps | linked)
     for p in filter(trace, meta.keys() & files.keys()) if trace else ():
         out.was.setdefault(p, []).append((li, meta[p][3], kept.get(p, b"")))
     out.meta.update(meta)
     out.kept.update(kept)
+    out.hashes.update(hashes)
     out.not_read += [
         f"layer {li}: /{p} was not read: too large, or a link to a file that was not" for p in too_large[:10]
     ]
     out.dirs |= dirs
     if len(out.files) + len(out.links) + len(out.dirs) > MAX_PATHS:
         raise LayoutError(f"the image holds more than {MAX_PATHS} paths; the rest were not kept")
+
+
+def _rest_of(body: _Counting) -> bytes:
+    """The SHA-256 of a file that a reader may have read a part of."""
+    while body.read(1 << 20):
+        pass
+    return body.sha.digest()
 
 
 def _remove_below(out: ImageFiles, gone: set[str], opaque: set[str]) -> None:

@@ -1019,6 +1019,7 @@ NOT_DRIVEN: dict[str, str] = {
             "build contents",
             "build audit",
             "build fits",
+            "build diff",
             "build history",
             "code report",
             "exceptions check",

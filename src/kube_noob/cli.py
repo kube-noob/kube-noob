@@ -1744,11 +1744,21 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
         from kube_noob.build import contents
 
         try:
-            held = contents.report(Path(a.image_layout), a.image_platform, a.accept)
+            held = contents.report(Path(a.image_layout), a.image_platform, a.accept, packages=a.packages)
         except oci.LayoutError as exc:
             raise ConfigError(str(exc)) from exc
         _tprint(contents.text(held)) if a.format == "text" else _emit(held, fmt)
         return contents.exit_code(held)
+    if a.build_cmd == "diff":
+        from kube_noob.build import diff
+
+        try:
+            under = Path(a.base) if a.base else None
+            held = diff.report(Path(a.before), Path(a.after), under, a.image_platform, a.accept)
+        except oci.LayoutError as exc:
+            raise ConfigError(str(exc)) from exc
+        _tprint(diff.text(held)) if a.format == "text" else _emit(held, fmt)
+        return diff.exit_code(held)
     if a.build_cmd == "fits":
         from kube_noob.build import fits
         from kube_noob.yamlio import load_documents
@@ -2906,6 +2916,28 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     bco.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")
     bco.add_argument("--image-platform", default=None, help="os/arch to read; without it every platform is read")
     bco.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
+    bco.add_argument("--packages", action="store_true", help="also list each package with its version")
+    bdf = bd_sub.add_parser(
+        "diff",
+        help="What a new version of an image brings that the old one did not have",
+        description="Compares two built images: packages added, removed, newer or taken back to an older version, "
+        "files that differ although their package is the same version, new programs that no package owns, new rights, "
+        "ports and user, and what `build contents` finds only in the new one. With --base it says what came with the "
+        "base image. It names no CVE and runs nothing of the images. Get each layout with skopeo copy docker://IMAGE "
+        "oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 nothing to look at, 1 at least one finding, 2 a "
+        "usage error, 5 not determined. Example: kube-noob build diff --before old/ --after new/",
+    )
+    bdf.add_argument("--before", required=True, metavar="DIR", help="an OCI image layout directory of the old image")
+    bdf.add_argument("--after", required=True, metavar="DIR", help="the same of the new one")
+    bdf.add_argument("--base", default=None, metavar="DIR", help="the same of the base image the new one is built on")
+    bdf.add_argument("--image-platform", default=None, help="os/arch to read; without it every platform is compared")
+    bdf.add_argument(
         "--accept",
         action="append",
         default=[],
