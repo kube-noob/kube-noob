@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -364,6 +365,10 @@ ERRS = "[dyn(null), dyn(1)]"
 _OPERATIONS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
 
 
+class NotTaken(Unwritten):
+    """What Kyverno's own check of a policy refuses, whether or not anything ever reads it."""
+
+
 @dataclass(frozen=True)
 class World:
     """What ``request`` holds where an expression is read.
@@ -387,8 +392,18 @@ class World:
     #: Kyverno's command line has no old object for a CREATE, and a path into it is a field that is not there. For an
     #: UPDATE it holds the object as the old one too.
     old_missing: bool = False
-    #: What else has a name beside ``request``: the element of a foreach.
+    #: What `kyverno apply` and `kyverno test` see, and not the webhook.
+    cli: bool = False
+    #: What else has a name beside ``request``: the element of a foreach, the entries of a context.
     bound: Mapping[str, Val] = field(default_factory=dict)
+    #: Which of them are entries of a context: see `Writer.query`.
+    entries: tuple[str, ...] = ()
+    #: Entries of a foreach inside another, which Kyverno's check of a policy does not count as names it knows.
+    unknown: tuple[str, ...] = ()
+
+    def fragile(self) -> list[str]:
+        """The entries that can be without a value, or that cannot be had here at all."""
+        return [n for n in self.entries if self.bound[n].errs or self.bound[n].where.startswith("!")]
 
 
 @dataclass(frozen=True)
@@ -401,7 +416,7 @@ class Val:
     objnum: bool = False
     #: Every text it can be, where that is known.
     texts: tuple[str, ...] | None = None
-    #: "root", "request" and "nothing" (see `World.old`) are not values: only a name can follow them.
+    #: "root", "request", its parts and "nothing" (see `World.old`) are not values: only a name can follow them.
     where: str = ""
     #: "map" where it is surely a map, "map?" where it is that or null.
     shape: str = ""
@@ -409,6 +424,10 @@ class Val:
     unordered: bool = False
     #: Some part of it fails outright where Kyverno has an error of its own, and nothing around it can take that back.
     fails: bool = False
+    #: What it surely is, where that is known: "string" or "list".
+    kind: str = ""
+    #: The value itself, as the one item of a tuple, where it is known when the policy is compiled.
+    lit: tuple[Any] | None = None
     #: With ``miss``: the list can also be of two, which is such an error held as a value. A path hands it up as it
     #: does a field that is not there, and a filter or a flatten takes it for null.
     errs: bool = False
@@ -458,12 +477,90 @@ def is_number(v: str) -> str:
     return f"(type({v}) == int || type({v}) == double)"
 
 
+#: The functions written here, by how many arguments they take.
+_ON_TEXTS = {"to_upper": 1, "to_lower": 1, "equal_fold": 2, "starts_with": 2, "ends_with": 2, "split": 2,
+             "replace_all": 3, "trim_prefix": 2}  # fmt: skip
+_ARITY = {"length": 1, "keys": 1, "values": 1, "contains": 2, "regex_match": 2, "to_string": 1, "to_array": 1,
+          "not_null": 0, "to_number": 1, "type": 1, "join": 2, "sort": 1, "label_match": 2, **_ON_TEXTS}  # fmt: skip
+#: A text that Go's ParseFloat takes and CEL's double() reads the same, and one that is surely no number to Go.
+_FLOAT = "^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?0*[0-9]{1,2})?$"
+_NO_FLOAT = "^$|^[^0-9.+iInN-]|^[0-9.]+[^0-9.eExX_pP+-]"
+_TOKEN = re.compile(r"(^|[^\\])(\{\{(?:\{[^{}]*\}|[^{}])*\}\})")
+_MARK, _END = "\ue000", "\ue001"
+_MARKED = re.compile(f"{_MARK}([0-9]+){_END}")
+
+
+def template(text: str) -> tuple[str, list[str]]:
+    """A text with each ``{{ }}`` in it, the innermost first as Kyverno takes them, replaced by a mark, and what was
+    in each. A mark can stand inside another's text."""
+    if _MARK in text or _END in text:
+        raise Unwritten("a text with characters of private use in it")
+    held: list[str] = []
+
+    def put(m: re.Match[str]) -> str:
+        held.append(m.group(2)[2:-2])
+        return f"{m.group(1)}{_MARK}{len(held) - 1}{_END}"
+
+    while True:
+        made = _TOKEN.sub(put, text)
+        if made == text:
+            return text, held
+        text = made
+
+
 class Writer:
     """Writes the tree of one expression as CEL, in one world."""
 
-    def __init__(self, world: World, names: Any) -> None:
+    def __init__(self, world: World, names: Any, held: list[str] | None = None) -> None:
         self.world = world
         self.names = names
+        #: What the marks in a text stand for: see `template`.
+        self.held = held or []
+        #: The entries of a context that the expression at hand has read.
+        self.read: set[str] = set()
+        #: What the marks of the expression at hand hold, once each has been worked out.
+        self.marked: dict[int, Val] = {}
+
+    def query(self, text: str, cur: Val | None = None) -> Val:
+        """One expression as Kyverno looks it up: the entries of the context whose names are anywhere in its text are
+        loaded first, a text in quotes or a key included, and one that has no value is an error of the whole."""
+        tree = parse(text)
+        # A variable inside this one is worked out before it, and its error is one even where it is not read here.
+        bound: list[tuple[str, Val]] = []
+        for i in marks(text):
+            val = self.inner(i)
+            known = val.lit[0] if val.lit is not None else None
+            if isinstance(known, str) and not re.search(r"[{}`'\\]", known):
+                self.marked[i] = val
+                continue
+            n = self.names.new("t")
+            # What is put there is read as part of the expression, quotes and braces included: not followed.
+            text_of = self._as_text(val, lambda v: f"{v}.matches({_q('[{}`' + chr(39) + chr(92) * 2 + ']')})")
+            bound.append((n, Val(text_of, True, errs=True, fails=val.fails)))
+            self.marked[i] = Val(f"{n}[0]", kind="string")
+        before, self.read = self.read, set()
+        made = self.write(tree, cur or Val("", where="root"))
+        read, self.read = self.read, before
+        if cur is None:
+            made = self._loaded(text, made, read)
+        for n, val in reversed(bound):
+            cel = f"[{self._listed(val)}].map({n}, size({n}) != 1 ? {ERRS} : {self._listed(made)})[0]"
+            made = replace(made, cel=cel, miss=True, errs=True, fails=made.fails or val.fails)
+        return made
+
+    def _loaded(self, text: str, made: Val, read: set[str]) -> Val:
+        if _MARKED.search(text) and self.world.fragile():
+            raise Unwritten("a variable inside another, beside a context entry that may have no value")
+        guards = []
+        for name in self.world.entries:
+            val, said = self.world.bound[name], mentions(text, name)
+            if (name in read) != said and (name in read or val.errs or val.where.startswith("!")):
+                raise Unwritten(f"an expression that has the name of the context entry {name} in it by chance")
+            if said and val.errs and not re.fullmatch(rf"\s*{name}(\.[A-Za-z_][A-Za-z0-9_]*)*\s*", text):
+                guards.append(f"size({val.cel}) == 2")
+        if not guards:
+            return made
+        return replace(made, cel=f"({' || '.join(guards)} ? {ERRS} : {self._listed(made)})", miss=True, errs=True)
 
     def let(self, value: str, body: Any, hint: str = "j") -> str:
         """``body(name)`` with the name standing for the value, worked out once."""
@@ -537,8 +634,7 @@ class Writer:
         made = getattr(self, "_" + node.kind, None)
         if made is None:
             words = {"valueprojection": "a projection over the values of a map, whose order Kyverno leaves to chance",
-                     "slice": "a slice", "expref": "an expression handed to a function",
-                     "multihash": "a hash", "pair": "a hash"}  # fmt: skip
+                     "slice": "a slice", "expref": "an expression handed to a function"}  # fmt: skip
             raise Unwritten(words.get(node.kind, node.kind))
         return made(node, cur)  # type: ignore[no-any-return]
 
@@ -548,7 +644,20 @@ class Writer:
         name = str(node.value[0])
         if cur.where == "root":
             if name in self.world.bound:
-                return self.world.bound[name]
+                self.read.add(name)
+                val = self.world.bound[name]
+                if val.where.startswith("!"):  # an entry of the context that cannot be had, asked for only now
+                    raise Unwritten(val.where[1:])
+                return val
+            if name in {"serviceAccountName", "serviceAccountNamespace"} and not self.world.cli:
+                # Kyverno cuts off as many characters as the prefix has, whatever they are.
+                u, g = self.names.new("u"), self.names.new("g")
+                part = 1 if name == "serviceAccountName" else 0
+                return Val(
+                    f'[has(request.userInfo.username) ? request.userInfo.username : ""].map({u}, [{u}.size() <= 22 ? '
+                    f'[""] : {u}.substring(22).split(":")].map({g}, size({g}) >= 2 ? {g}[{part}] : "")[0])[0]',
+                    kind="string",
+                )
             if name != "request":
                 raise Unwritten(f"{name}, which is not part of the request")
             return Val("", where="request")
@@ -557,7 +666,7 @@ class Writer:
             if name == "operation":
                 return Val(w.operation, texts=_OPERATIONS)
             if name not in {"object", "oldObject"}:
-                raise Unwritten(f"request.{name}")
+                return self._of_request(name)
             if name == "oldObject" and w.old is None:
                 return Val("", where="nothing")
             if name == "oldObject" and w.old_missing:
@@ -566,6 +675,32 @@ class Writer:
             return Val(str(cel), objnum=True, shape="map?" if null else "map")
         if cur.where == "nothing":
             return Val("[]", miss=True)
+        if cur.where == "configMap":
+            if name == "data":
+                return Val("(has(params.data) ? dyn(params.data) : dyn(null))", shape="map?")
+            if name == "metadata":
+                return Val("params.metadata", where="metadata")
+            return Val("[]", miss=True)
+        if cur.where == "namespace":
+            if name != "metadata":
+                raise Unwritten(f"{name} of a namespace")
+            return Val("namespaceObject.metadata", where="metadata")
+        if cur.where == "metadata":
+            if name == "name":
+                return Val(f"dyn({cur.cel}.name)", kind="string")
+            if name not in {"labels", "annotations"}:
+                raise Unwritten(f"the {name} of an object of the cluster")
+            return Val(f"(has({cur.cel}.{name}) ? [dyn({cur.cel}.{name})] : [])", miss=True)
+        if cur.where in _REQUEST_PARTS:
+            if name not in _REQUEST_PARTS[cur.where]:
+                raise Unwritten(f"request.{cur.where}.{name}")
+            always = _REQUEST_PARTS[cur.where][name]
+            path = f"request.{cur.where}.{name}"
+            if always:
+                return Val(f"dyn({path})", kind="string")
+            empty = "[]" if name == "groups" else '""'
+            kind = "list" if name == "groups" else "string"
+            return Val(f"(has({path}) && {path} != {empty} ? [dyn({path})] : [])", miss=True, kind=kind)
         c = cur.cel
         there = f"({kc.has(c, name)} ? [{kc.at(c, name)}] : [])"
         if cur.shape == "map":
@@ -573,6 +708,23 @@ class Writer:
         if cur.shape == "map?":
             return Val(f"({c} == null ? [dyn(null)] : {there})", miss=True, objnum=cur.objnum)
         return Val(f"(type({c}) == map ? {there} : [dyn(null)])", miss=True, objnum=cur.objnum)
+
+    def _of_request(self, name: str) -> Val:
+        """What else the webhook puts in ``request``: the AdmissionRequest, in which an empty text is left out."""
+        if self.world.cli:
+            # The command line has an object, its namespace and the operation, and nobody who asks.
+            if name == "namespace":
+                about = "(object != null ? object : oldObject).metadata"
+                return Val(f'dyn(has({about}.namespace) ? {about}.namespace : "")', kind="string")
+            if name in {"name", "userInfo", "subResource", "roles", "clusterRoles", "uid"}:
+                return Val("[]", miss=True)
+            raise Unwritten(f"request.{name}")
+        if name in {"namespace", "name", "subResource"}:
+            path = f"request.{name}"
+            return Val(f'(has({path}) && {path} != "" ? [dyn({path})] : [])', miss=True, kind="string")
+        if name in _REQUEST_PARTS:
+            return Val("", where=name)
+        raise Unwritten(f"request.{name}")
 
     def _chain(self, left: Val, right: Node) -> Val:
         """The right of a path, read on what its left gave. A field that was not there on the left stays so."""
@@ -626,8 +778,70 @@ class Writer:
         return Val(f"(type({c}) == list ? {found} : dyn(null))", objnum=cur.objnum)
 
     def _literal(self, node: Node, cur: Val) -> Val:
+        if isinstance(node.value, str) and _MARKED.search(node.value):
+            return self.spliced(node.value, quoted=True)
+        if _MARK in json.dumps(node.value, ensure_ascii=False):
+            raise Unwritten("a variable inside a JSON literal of another")
         texts = (node.value,) if isinstance(node.value, str) else None
         return Val(f"dyn({literal(node.value)})", texts=texts)
+
+    def inner(self, index: int) -> Val:
+        """What the variable behind a mark finds."""
+        made = self.query(variable(self.held[index]))
+        if made.where:
+            raise Unwritten("request as a value, with all that Kyverno puts in it")
+        return made
+
+    def written_out(self, v: str, guard: str = "") -> str:
+        """A value as the text it is put into another text as: itself, or the JSON of what is no text."""
+        whole = f"double({v}) > -1.0e15 && double({v}) < 1.0e15 && double({v}) == double(int({v}))"
+        short = f"(double({v}) < 1.0e6 && double({v}) >= 1.0e-4) || (double({v}) > -1.0e6 && double({v}) <= -1.0e-4)"
+        number = f"({whole} ? string(int({v})) : ({short} ? string(double({v})) : {UNDECIDED}))"
+        text = f"({guard} ? {UNDECIDED} : {v})" if guard else v
+        return (
+            f"(type({v}) == string ? {text} : (type({v}) == bool ? string({v}) : "
+            f'({v} == null ? "null" : ({is_number(v)} ? {number} : {UNDECIDED}))))'
+        )
+
+    def _as_text(self, val: Val, odd: Callable[[str], str]) -> str:
+        """A list of the text a value is put into another text as, or an error of Kyverno's. ``odd``: a text that is
+        not followed there."""
+        o, v = self.names.new("o"), self.names.new("j")
+        out = f"[{o}[0]].map({v}, dyn({self.written_out(v, odd(v))}))"
+        return f"[{self._listed(val)}].map({o}, size({o}) != 1 ? {ERRS} : {out})[0]"
+
+    def spliced(self, text: str, quoted: bool = False) -> Val:
+        """A text with variables inside it. ``quoted``: it is itself in the quotes of another variable, and what is put
+        there is read as part of that."""
+        parts, said = _MARKED.split(text), []
+        bound: list[tuple[str, str, bool]] = []
+        known: list[str] = []
+        sure = True
+        for i, part in enumerate(parts):
+            if i % 2 == 0:
+                if part:
+                    said.append(_q(part.replace("\\{{", "{{")))
+                    known.append(part.replace("\\{{", "{{"))
+                continue
+            val = self.marked[int(part)] if quoted else self.inner(int(part))
+            if val.lit is not None and isinstance(val.lit[0], str):
+                known.append(val.lit[0])
+                said.append(_q(val.lit[0]))
+                continue
+            sure = False
+            if quoted:
+                said.append(f"string({val.cel})")
+                continue
+            n = self.names.new("t")
+            bound.append((n, self._as_text(val, lambda v: f"{v}.matches({_q('[{][{]|^[{]|[{]$')})"), val.fails))
+            said.append(f"string({n}[0])")
+        if sure:
+            whole = "".join(known)
+            return Val(f"dyn({_q(whole)})", texts=(whole,), kind="string", lit=(whole,))
+        cel = f"[dyn({' + '.join(said)})]"
+        for n, made, _ in reversed(bound):
+            cel = f"[{made}].map({n}, size({n}) == 2 ? {n} : {cel})[0]"
+        return Val(cel, True, kind="string", errs=True, fails=any(f for *_, f in bound))
 
     def _or(self, node: Node, cur: Val) -> Val:
         first, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
@@ -802,11 +1016,14 @@ class Writer:
 
     def _call(self, node: Node, args: list[Val]) -> Val:
         name = str(node.value)
-        arity = {"length": 1, "keys": 1, "values": 1, "contains": 2, "regex_match": 2}
-        if name not in arity:
+        if name not in _ARITY:
             raise Unwritten(f"the function {name}")
-        if len(args) != arity[name]:
+        if len(args) != _ARITY[name] and not (name == "not_null" and args):
             raise Unwritten(f"{name} with {len(args)} arguments, which Kyverno does not take")
+        if name in _ON_TEXTS:
+            return self._on_texts(name, args)
+        if name in {"to_string", "to_array", "not_null", "to_number", "type", "join", "sort", "label_match"}:
+            return self._other(name, args)
         thrown = self._thrown(*args)
         wrong = ERRS  # an argument of a type the function does not take: an error, held as a value
         if name == "length":
@@ -863,6 +1080,108 @@ class Writer:
 
         return Val(self.let(self.plain(args[1]), matched), miss=True, fails=thrown, errs=True)
 
+    def _bound(self, args: list[Val], body: Callable[..., str]) -> str:
+        """``body`` of the arguments, each worked out once."""
+
+        def step(rest: list[Val], done: list[str]) -> str:
+            if not rest:
+                return body(*done)
+            return self.let(self.plain(rest[0]), lambda v: step(rest[1:], [*done, v]))
+
+        return step(args, [])
+
+    def _on_texts(self, name: str, args: list[Val]) -> Val:
+        """The functions whose arguments are texts, and an error where one is not."""
+
+        def ascii_(v: str) -> str:
+            # CEL changes the case of ASCII letters alone, and Go of all.
+            return f'{v}.matches("^[[:ascii:]]*$")'
+
+        def body(*v: str) -> str:
+            made = {
+                "to_upper": lambda: f"{ascii_(v[0])} ? dyn({v[0]}.upperAscii()) : {UNDECIDED}",
+                "to_lower": lambda: f"{ascii_(v[0])} ? dyn({v[0]}.lowerAscii()) : {UNDECIDED}",
+                "equal_fold": lambda: (
+                    f"{ascii_(v[0])} && {ascii_(v[1])} ? dyn({v[0]}.lowerAscii() == {v[1]}.lowerAscii()) : {UNDECIDED}"
+                ),
+                "starts_with": lambda: f"{v[0]}.startsWith({v[1]})",
+                "ends_with": lambda: f"{v[0]}.endsWith({v[1]})",
+                "split": lambda: f"{v[0]}.split({v[1]})",
+                "replace_all": lambda: f"{v[0]}.replace({v[1]}, {v[2]})",
+                "trim_prefix": lambda: f"{v[0]}.startsWith({v[1]}) ? {v[0]}.substring({v[1]}.size()) : {v[0]}",
+            }[name]()
+            texts = " && ".join(f"type({x}) == string" for x in v)
+            return f"({texts} ? [dyn({made})] : {ERRS})"
+
+        kind = "list" if name == "split" else "" if name in {"equal_fold", "starts_with", "ends_with"} else "string"
+        return Val(self._bound(args, body), miss=True, fails=any(a.fails for a in args), errs=True, kind=kind)
+
+    def _other(self, name: str, args: list[Val]) -> Val:
+        first, objnum = args[0], any(a.objnum for a in args)
+        fails, unordered = any(a.fails for a in args), any(a.unordered for a in args)
+        if name == "to_string":
+            if unordered:
+                raise Unwritten("the keys or values of a map as a text, whose order Kyverno leaves to chance")
+            return Val(self._bound(args, lambda v: f"dyn({self.written_out(v)})"), kind="string", fails=fails)
+        if name == "to_array":
+            made = self._bound(args, lambda v: f"dyn(type({v}) == list ? dyn({v}) : dyn([{v}]))")
+            return Val(made, objnum=objnum, kind="list", unordered=unordered, fails=fails)
+        if name == "not_null":
+
+            def chosen(*v: str) -> str:
+                out = "dyn(null)"
+                for x in reversed(v):
+                    out = f"({x} != null ? {x} : {out})"
+                return out
+
+            return Val(self._bound(args, chosen), objnum=objnum, unordered=unordered, fails=fails)
+        if name == "to_number":
+
+            def number(v: str) -> str:
+                none = f"({v}.matches({_q(_NO_FLOAT)}) ? dyn(null) : {UNDECIDED})"
+                read = f"({v}.matches({_q(_FLOAT)}) ? dyn(double({v})) : {none})"
+                held = self.unsure((first,), (v,), f"dyn(double({v}))")
+                return f"(type({v}) == string ? {read} : ({is_number(v)} ? {held} : dyn(null)))"
+
+            return Val(self._bound(args, number), fails=fails)
+        if name == "type":
+
+            def named(v: str) -> str:
+                number = self.unsure((first,), (v,), 'dyn("number")')
+                out = number
+                for kind, word in (("map", "object"), ("list", "array"), ("bool", "boolean"), ("string", "string")):
+                    out = f'(type({v}) == {kind} ? dyn("{word}") : {out})'
+                return f'({v} == null ? dyn("null") : {out})'
+
+            return Val(
+                self._bound(args, named), texts=("string", "boolean", "null", "array", "object", "number"), fails=fails
+            )
+        x = self.names.new("x")
+        if name == "join":
+            if unordered:
+                raise Unwritten("the keys or values of a map as a text, whose order Kyverno leaves to chance")
+
+            def joined(sep: str, items: str) -> str:
+                texts = f"type({sep}) == string && type({items}) == list && {items}.all({x}, type({x}) == string)"
+                return f"({texts} ? [dyn({items}.map({x}, string({x})).join(string({sep})))] : {ERRS})"
+
+            return Val(self._bound(args, joined), miss=True, kind="string", errs=True, fails=fails)
+        if name == "sort":
+            # The API server has no sort, so the list is left as it is and taken only where its order is no matter.
+            def ordered(items: str) -> str:
+                texts = f"{items}.all({x}, type({x}) == string)"
+                numbers = self.unsure((first,), (items,), f"{items}.all({x}, {is_number(x)})")
+                return f"(type({items}) == list && ({texts} || {numbers}) ? [dyn({items})] : {ERRS})"
+
+            made = self._bound(args, ordered)
+            return Val(made, miss=True, objnum=objnum, unordered=True, kind="list", errs=True, fails=fails)
+
+        def labels(a: str, b: str) -> str:
+            same = self.unsure((args[0], args[1]), (f"{a}[{x}]", f"{b}[{x}]"), f"{a}[{x}] == {b}[{x}]")
+            return f"(type({a}) == map && type({b}) == map ? [dyn({a}.all({x}, {x} in {b} && {same}))] : {ERRS})"
+
+        return Val(self._bound(args, labels), miss=True, errs=True, fails=fails)
+
     def _multilist(self, node: Node, cur: Val) -> Val:
         # What Kyverno reads an expression on is always there, and only what is read further down can be null.
         c = cur if cur.where == "root" else self._value(cur)
@@ -878,19 +1197,88 @@ class Writer:
             )
 
         items = [self.write(child, c) for child in node.children]
-        if any(i.errs for i in items) and not sure:
-            # On null there is no list to make and nothing in it is read, so an error in it is none.
-            whole = self._carried(items, made)
+        return self._unless_null(c, sure, items, made)
+
+    def _unless_null(self, c: Val, sure: bool, items: list[Val], made: Callable[[list[Val]], Val]) -> Val:
+        """A list or a map made of what is read on ``c``. On null none is made and nothing is read, so an error in it
+        is none."""
+        whole = self._carried(items, made)
+        if whole.errs and not sure:
             return replace(whole, cel=f"({c.cel} == null ? [dyn(null)] : {whole.cel})")
-        return self._carried(items, made)
+        return whole
+
+    def _multihash(self, node: Node, cur: Val) -> Val:
+        c = cur if cur.where == "root" else self._value(cur)
+        sure = c.shape == "map" or c.where == "root"
+        names = [str(pair.value) for pair in node.children]
+        if len(set(names)) != len(names):
+            raise Unwritten("a hash with a name twice")
+
+        def made(items: list[Val]) -> Val:
+            pairs = zip(names, items, strict=True)
+            body = "{" + ", ".join(f"{_q(k)}: dyn({self.plain(i)})" for k, i in pairs) + "}"
+            return Val(
+                f"dyn({body})" if sure else f"({c.cel} == null ? dyn(null) : dyn({body}))",
+                objnum=any(i.objnum for i in items),
+                fails=any(i.fails for i in items),
+                unordered=any(i.unordered for i in items),
+            )
+
+        return self._unless_null(c, sure, [self.write(pair.children[0], c) for pair in node.children], made)
 
 
-def write(text: str, world: World, names: Any) -> Val:
-    """One expression of a ``{{ }}``, as CEL: plain, or a list that is empty where Kyverno finds a field missing."""
+#: What is under ``request`` and has names of its own, and whether each is always there.
+_REQUEST_PARTS: dict[str, dict[str, bool]] = {
+    "userInfo": {"username": False, "uid": False, "groups": False},
+    "kind": {"group": True, "version": True, "kind": True},
+    "resource": {"group": True, "version": True, "resource": True},
+}
+#: What Go's strings.TrimSpace takes off.
+_GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
+#: What Kyverno's check of a policy wants somewhere in every variable (pkg/engine/context, ReservedKeys).
+_ALLOWED = re.compile(
+    r"request|serviceAccountName|serviceAccountNamespace|element|elementIndex|@|images|image|([a-z_0-9]+\()[^{}]"
+)
+
+
+def variable(text: str) -> str:
+    """What stands between ``{{`` and ``}}``, as Kyverno looks it up."""
+    out = text.strip(_GO_SPACE)
+    if out.startswith("-") or out == "@" or not out:
+        raise Unwritten(f"the variable {_MARKED.sub('...', text)[:60]!r}")
+    return out
+
+
+def write(text: str, world: World, names: Any, held: list[str] | None = None) -> Val:
+    """One expression of a ``{{ }}``, as CEL: plain, or a list that is empty where Kyverno finds a field missing.
+    ``held`` is what the marks in it stand for (`template`)."""
+    return write_on(text, world, names, held)
+
+
+def write_on(text: str, world: World, names: Any, held: list[str] | None = None, on: Val | None = None) -> Val:
+    """`write`, or with ``on`` one expression read on a value of its own."""
     try:
-        made = Writer(world, names).write(parse(text), Val("", where="root"))
+        made = Writer(world, names, held).query(text, on)
     except RecursionError as exc:
         raise Unwritten("an expression that is nested too deeply") from exc
     if made.where:
         raise Unwritten("request as a value, with all that Kyverno puts in it")
     return made
+
+
+def marks(text: str) -> list[int]:
+    """Which of the variables inside it an expression reads, by the numbers `template` gave them."""
+    return list(dict.fromkeys(map(int, _MARKED.findall(text))))
+
+
+def mentions(text: str, name: str) -> bool:
+    """Whether Kyverno finds the name of a context entry in an expression (``NewDeferredLoader``)."""
+    return re.search(rf"(?:\A|[^.0-9A-Za-z]){name}(?![0-9A-Za-z_])", text) is not None
+
+
+def write_text(text: str, world: World, names: Any, held: list[str]) -> Val:
+    """A text with variables inside it (`template`): a text, or an error where a variable has no value."""
+    try:
+        return Writer(world, names, held).spliced(text)
+    except RecursionError as exc:
+        raise Unwritten("an expression that is nested too deeply") from exc

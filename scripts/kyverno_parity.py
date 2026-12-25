@@ -234,6 +234,34 @@ class Maker:
                     for _ in range(self.r.randint(1, 3))]  # fmt: skip
         return self.r.choice(VALUES)
 
+    def metadata(self, i: int) -> dict[str, Any]:
+        """The metadata of a made-up object: its name, and labels and annotations that share the start of a key."""
+        out: dict[str, Any] = {"name": f"o{i}", "namespace": "default"}
+        for tag in ("labels", "annotations"):
+            if self.r.random() < 0.5:
+                keys = self.r.sample(["x.io/a", "x.io/b", "y"], self.r.choice([1, 1, 1, 2, 3]))
+                out[tag] = {k: self.r.choice(["a", "b", "ab", "1", "true"]) for k in keys}
+        return out
+
+    def about(self) -> dict[str, Any]:
+        """A pattern for the metadata of an object, most of them with a wildcard in a key."""
+        key = self.r.choice(["x.io/*", "x.io/*", "x.io/?", "*", "x.io/a", "z*"])
+        anchor = self.r.choice(["", "", "=(", "X(", "("])
+        entries = {f"{anchor}{key})" if anchor else key: self.r.choice(["a", "a*", "?*", "!b", "b | 1", "true"])}
+        if not anchor and self.r.random() < 0.2:
+            entries["y"] = "?*"
+        tag = self.r.choice(["labels", "annotations"])
+        return {f"=({tag})" if self.r.random() < 0.3 else tag: entries}
+
+    def top(self) -> dict[str, Any]:
+        """A pattern for a whole object."""
+        body = self.pattern()
+        while not isinstance(body, dict):
+            body = self.pattern()
+        if self.r.random() < 0.15:
+            body["=(metadata)" if self.r.random() < 0.2 else "metadata"] = self.about()
+        return body
+
     def pattern(self, depth: int = 0) -> Any:
         roll = self.r.random()
         if depth < 3 and roll < (0.9 if depth == 0 else 0.3):
@@ -267,9 +295,7 @@ def fuzz(
         make = Maker(seed + n, anchors)
         rules = []
         for i in range(40):
-            body = make.pattern()
-            while not isinstance(body, dict):
-                body = make.pattern()
+            body = make.top()
             how = {"anyPattern": [body, make.pattern() or {}]} if make.r.random() < 0.12 else {"pattern": body}
             if "anyPattern" in how and not all(isinstance(p, dict) for p in how["anyPattern"]):
                 how = {"pattern": body}
@@ -279,9 +305,7 @@ def fuzz(
             })  # fmt: skip
         policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": f"fuzz{seed + n}"},
                   "spec": {"validationFailureAction": "Enforce", "background": True, "rules": rules}}  # fmt: skip
-        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
-                    **make.value(0 if make.r.random() < 0.9 else 3)} if False else
-                   {"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": make.metadata(i),
                     **{k: make.value(1) for k in make.r.sample(KEYS, make.r.randint(0, 4))}}
                    for i in range(60)]  # fmt: skip
         with tempfile.TemporaryDirectory() as tmp:
@@ -336,8 +360,9 @@ LITERALS: list[Any] = [
     ">1", " a", 0, 1, 2, 5, 1.5, 1000, 1000000, True, False,
 ]  # fmt: skip
 OPERATORS = ["Equals", "NotEquals", "AnyIn", "AnyNotIn", "Equals", "NotEquals", "AnyIn", "AnyNotIn", "AllIn",
-             "AllNotIn", "In", "NotIn", "GreaterThan", "GreaterThanOrEquals", "LessThan", "LessThanOrEquals", "DurationGreaterThan",
-             "DurationGreaterThanOrEquals", "DurationLessThan", "DurationLessThanOrEquals"]  # fmt: skip
+             "AllNotIn", "In", "NotIn", "GreaterThan", "GreaterThanOrEquals", "LessThan", "LessThanOrEquals",
+             "DurationGreaterThan", "DurationGreaterThanOrEquals", "DurationLessThan",
+             "DurationLessThanOrEquals"]  # fmt: skip
 
 
 class Conditions:
@@ -350,6 +375,7 @@ class Conditions:
         self.old = old  # how often a path begins at the old object
         self.held: list[Any] = []  # values of the objects the rules are held to
         self.within = 0  # how many foreach a condition is inside
+        self.named: list[str] = []  # the entries of a context a condition can read
 
     def expression(self) -> str:
         r, key = self.r, lambda: self.r.choice(KEYS)
@@ -358,6 +384,10 @@ class Conditions:
         if self.within and r.random() < 0.8:
             path = r.choice(["element", "element", f"element{r.randint(0, self.within - 1)}"])
             path += "." + key() if r.random() < 0.6 else ""
+        if self.named and r.random() < 0.5:
+            path = r.choice(self.named)
+            if r.random() < 0.4:
+                return path
         if roll < 0.10:
             return r.choice(["request.operation", "request.operation || 'BACKGROUND'"])
         if roll < 0.35:
@@ -391,8 +421,24 @@ class Conditions:
                 f"{path}.values(@)[]", f"regex_match('[0-9', {path})", f"contains(keys({path}), '{key()}')",
                 f"length({path}[])",
             ])  # fmt: skip
+        if r.random() < 0.15:
+            texts = f"to_string({path})"
+            path = r.choice([
+                f"to_upper({texts})", f"to_lower({path})", texts, f"split({texts}, '{r.choice(['a', '.', '', '0'])}')",
+                f"starts_with({texts}, 'a')", f"ends_with({path}, 'c')", f"replace_all({texts}, 'a', 'b')",
+                f"trim_prefix({texts}, 'a')", f"to_array({path})", f"not_null({path}, 'x')", f"type({path})",
+                f"to_number({path})", f"join('-', {path})", f"join(',', to_array({texts}))", f"sort({path})",
+                f"equal_fold({texts}, 'ABC')", f"label_match({path}, request.object.{key()})",
+                f"{{ a: {path}, b: 'x' }}", f"{{ a: {path} }}.a", f"split({texts}, 'a')[0]",
+            ])  # fmt: skip
         if r.random() < 0.45:
             path += " || " + r.choice(["''", "'a'", "`[]`", "`0`", "`false`", "'1'", "`{}`", "request.object." + key()])
+        if r.random() < 0.04:
+            inner = self.expression()
+            path = r.choice([
+                f"request.object.{key()}[?{key()} == '{{{{ {inner} }}}}']", f"'{{{{ {inner} }}}}-x'",
+                f"contains(request.object.{key()}, '{{{{{inner}}}}}')",
+            ])  # fmt: skip
         return path
 
     def literal(self) -> Any:
@@ -419,7 +465,31 @@ class Conditions:
         return [value] if r.random() < 0.3 else value
 
     def side(self, variable: float) -> Any:
-        return "{{ " + self.expression() + " }}" if self.r.random() < variable else self.literal()
+        roll = self.r.random()
+        if roll >= variable:
+            return self.literal()
+        whole = "{{ " + self.expression() + " }}"
+        if roll < variable * 0.1:
+            return self.r.choice([f"{whole}*", f"a{whole}", f"{whole}-{whole}", f"*{whole}", f"{whole}/*"])
+        return [whole, self.r.choice(["a", "1", "*", "a*"])] if roll < variable * 0.15 else whole
+
+    def context(self, prefix: str) -> list[Obj]:
+        """Entries of a context: what a path finds in the request or in a value, with a default or without."""
+        out: list[Obj] = []
+        for i in range(self.r.choice([1, 1, 2, 3])):
+            entry: Obj = {}
+            how = self.r.random()
+            if how < 0.8:
+                entry["jmesPath"] = self.expression()
+            if how > 0.65:
+                entry["value"] = self.side(0.4)
+                if how < 0.8:
+                    entry["jmesPath"] = self.r.choice(["@", "a", "[0]", "a.b", "[]", "length(@)", "b || 'x'", "[?a]"])
+            if self.r.random() < 0.45:
+                entry["default"] = self.side(0.15)
+            out.append({"name": f"{prefix}{i}", "variable": entry})
+            self.named.append(f"{prefix}{i}")
+        return out
 
     def condition(self) -> Obj:
         made = {"key": self.side(0.85), "operator": self.r.choice(OPERATORS), "value": self.side(0.2)}
@@ -440,6 +510,22 @@ class Conditions:
             return {"all": some()}
         return {"any": some(), "all": some()} if roll < 0.9 else some()
 
+    def filled(self, body: Any) -> Any:
+        """The pattern, one time in four with variables among its texts."""
+        if self.r.random() < 0.75:
+            return body
+
+        def walk(part: Any) -> Any:
+            if isinstance(part, dict):
+                return {k: walk(v) for k, v in part.items()}
+            if isinstance(part, list):
+                return [walk(v) for v in part]
+            if self.r.random() < 0.4:
+                return self.r.choice(["{{ %s }}", "{{ %s }}", "{{ %s }}", "a{{ %s }}", "{{ %s }}*"]) % self.expression()
+            return part
+
+        return walk(body)
+
     def loop(self, patterns: Maker) -> Obj:
         """One foreach: over a list of the object or what is no list, holding each element to one thing."""
         r, key = self.r, lambda: self.r.choice(KEYS)
@@ -449,6 +535,9 @@ class Conditions:
             "list": path if r.random() < 0.95 else r.choice(["`[1, 2]`", "request.object", "request.operation"])
         }
         self.within += 1
+        before = list(self.named)
+        if r.random() < 0.2:
+            made["context"] = self.context("abc"[self.within - 1] + "loop")
         if r.random() < 0.3:
             made["preconditions"] = {r.choice(["any", "all"]): [self.condition()]}
         if r.random() < 0.15:
@@ -457,19 +546,21 @@ class Conditions:
         if roll < 0.6:
             made["deny"] = {"conditions": self.block()}
         elif roll < 0.9:
-            body = patterns.pattern()
-            while not isinstance(body, dict):
-                body = patterns.pattern()
+            body = self.filled(patterns.top())
             made["pattern" if r.random() < 0.8 else "anyPattern"] = body
             if "anyPattern" in made:
                 made["anyPattern"] = [body]
         else:
             made["foreach"] = [self.loop(patterns)] if self.within < 3 else []
         self.within -= 1
+        self.named = before
         return made
 
     def rule(self, name: str, patterns: Maker) -> Obj:
         rule: Obj = {"name": name, "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]}}
+        self.named = []
+        if self.r.random() < 0.3:
+            rule["context"] = self.context("var")
         if self.r.random() < 0.3:
             loops = [self.loop(patterns) for _ in range(self.r.choice([1, 1, 2, 3]))]
             rule["validate"] = {"message": "no", "foreach": loops}
@@ -480,10 +571,9 @@ class Conditions:
             if self.r.random() < 0.2:
                 rule["preconditions"] = self.block()
         else:
-            body = patterns.pattern()
-            while not isinstance(body, dict):
-                body = patterns.pattern()
-            rule["preconditions"] = self.block()
+            body = self.filled(patterns.top())
+            if self.r.random() < 0.7:
+                rule["preconditions"] = self.block()
             rule["validate"] = {"message": "no", "pattern": body}
         return rule
 
@@ -533,7 +623,7 @@ def fuzz_operations(
     what = "made-up operation"
     for n in range(rounds):
         make, patterns = Conditions(seed + n, old=0.5), Maker(seed + n, "=,X,<,(),^,plain")
-        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": patterns.metadata(i),
                     **{k: patterns.value(1) for k in patterns.r.sample(KEYS, patterns.r.randint(0, 4))}}
                    for i in range(25)]  # fmt: skip
         make.held = held_by(objects)
@@ -630,7 +720,7 @@ def fuzz_conditions(
 
     for n in range(rounds):
         make, patterns = Conditions(seed + n), Maker(seed + n, "=,X,<,(),^,plain")
-        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": patterns.metadata(i),
                     **{k: patterns.value(1) for k in patterns.r.sample(KEYS, patterns.r.randint(0, 4))}}
                    for i in range(60)]  # fmt: skip
         make.held = held_by(objects)

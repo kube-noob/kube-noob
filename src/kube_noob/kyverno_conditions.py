@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from kube_noob import cel
@@ -32,12 +32,7 @@ __all__ = ["ERROR", "FALSE", "TRUE", "conditions", "has_variables", "reads_objec
 FALSE, TRUE, ERROR = 0, 1, 2
 
 _VARIABLE = re.compile(r"(^|[^\\])(\{\{(?:\{[^{}]*\}|[^{}])*\}\})")
-_WHOLE = re.compile(r"\{\{(?:\{[^{}]*\}|[^{}])*\}\}\Z")
 _INT_15 = "^[+-]?[0-9]{1,15}$"
-#: What Kyverno's check of a policy wants somewhere in every variable (pkg/engine/context, ReservedKeys).
-_ALLOWED = re.compile(
-    r"request|serviceAccountName|serviceAccountNamespace|element|elementIndex|@|images|image|([a-z_0-9]+\()[^{}]"
-)
 _NO = object()
 _KINDS = ("string", "number", "bool", "null", "map", "list")
 #: A text that could be JSON, which Kyverno then reads as a list of texts.
@@ -138,6 +133,8 @@ class Operand:
     objnum: bool = False
     #: Every text it can be, where it is surely a text.
     texts: tuple[str, ...] | None = None
+    #: What it surely is, where that is known and its value is not.
+    kind: str = ""
 
     @property
     def known(self) -> bool:
@@ -146,13 +143,28 @@ class Operand:
     def kinds(self) -> tuple[str, ...]:
         if self.known:
             return (_kind(self.lit),)
-        return ("string",) if self.texts is not None else _KINDS
+        return ("string",) if self.texts is not None else (self.kind,) if self.kind else _KINDS
 
     def may(self, test: Any) -> bool:
         return self.texts is None or any(test(t) for t in self.texts)
 
     def surely(self, test: Any) -> bool:
         return self.texts is not None and all(test(t) for t in self.texts)
+
+
+def _allowed(content: str, world: World) -> bool:
+    """Whether Kyverno's check of a policy takes a variable: it names something Kyverno knows, or an entry of the
+    rule's context."""
+    said = content.strip().replace('"', "")
+    if kj._ALLOWED.search(said) is not None:
+        return True
+    for name in world.entries:
+        if name in world.unknown:
+            continue
+        ways = (f"{name}.data", f"{name}.metadata") if world.bound[name].where == "configMap" else (name,)
+        if said in ways or any(said.startswith(w + "." if len(ways) > 1 else w) for w in ways):
+            return True
+    return False
 
 
 def _is_json(text: str) -> bool:
@@ -295,7 +307,7 @@ class _Operators:
         elif value.surely(lambda t: not _wild(t)):
             out = f"{k} == {v}"
         else:
-            out = f'({v}.contains("*") || {v}.contains("?") ? {UNDECIDED} : {k} == {v})'
+            out = self._glob(v, k)
         # 2. a key that is a quantity is compared as one, and equals nothing that is none
         if key.may(_is_quantity):
             if value.known:
@@ -393,10 +405,19 @@ class _Operators:
         v = value.cel
 
         def guard(then: str) -> str:
-            """A key with a wildcard in it is itself a pattern to Kyverno, which CEL cannot run."""
+            """A key with a wildcard in it is itself a pattern to Kyverno."""
             if sure_plain:
                 return then
             return f'({text}.contains("*") || {text}.contains("?") ? {UNDECIDED} : {then})'
+
+        if value.known and isinstance(value.lit, list) and not sure_plain:
+            texts = list(dict.fromkeys(t for t in (_go_text(x, inside=True) for x in value.lit) if t is not None))
+            opaque = len(texts) < len({json.dumps(x) for x in value.lit})
+            if not opaque and len(texts) <= 40:
+                back = _or([self._glob(text, kc.q(t)) for t in texts])
+                hit = _or([kc.wildcard(t, text) for t in texts])
+                wild = f'{text}.contains("*") || {text}.contains("?")'
+                return f"(({wild} ? ({hit} || {back}) : {hit}) ? 2 : 1)"
 
         def found(hit: str) -> str:
             return {"true": "2", "false": "1"}.get(hit, f"({hit} ? 2 : 1)")
@@ -497,6 +518,16 @@ class _Operators:
             return made
 
         return _dispatch(value, cell)
+
+    def _glob(self, pattern: str, text: str) -> str:
+        """Kyverno's wildcard match for a pattern known only when the rule runs: CEL has none, but a pattern with one
+        star is a beginning and an end."""
+        g, v = self.names.new("g"), self.names.new("v")
+        ends = f"{v}.size() >= {g}[0].size() + {g}[1].size() && {v}.startsWith({g}[0]) && {v}.endsWith({g}[1])"
+        one = f"size({g}) == 1 ? {v} == {g}[0] : (size({g}) == 2 ? {ends} : {UNDECIDED})"
+        return (
+            f'({pattern}.contains("?") ? {UNDECIDED} : [{text}].map({v}, [{pattern}.split("*")].map({g}, {one})[0])[0])'
+        )
 
     def _let(self, value: str, body: Any) -> str:
         name = self.names.new("t")
@@ -684,19 +715,58 @@ class _Conditions:
                 lit=raw,
                 texts=(raw,) if isinstance(raw, str) else None,
             )
-        if not isinstance(raw, str) or not _WHOLE.match(raw) or "$(" in raw:
-            raise Unwritten("a value with a variable inside a longer text, or inside a list or a map")
-        text = raw.replace("{{", "").replace("}}", "").strip(kc._GO_SPACE)
-        if text.startswith("-") or text == "@" or not text:
-            raise Unwritten(f"the variable {raw[:60]!r}")
-        if not _ALLOWED.search(text):
-            raise Unwritten(f"the variable {raw[:60]!r}, which Kyverno does not take")
+        if isinstance(raw, list):
+            return self._list(raw)
+        if isinstance(raw, dict):
+            return self._map(raw)
+        if re.search(r"(^|[^\\])\$\(", raw):
+            raise Unwritten("a reference $( )")
+        text, held = kj.template(raw)
+        for content in held:
+            if not _allowed(content, self.world):
+                raise kj.NotTaken(f"the variable {content.strip()[:60]!r}, which Kyverno does not take")
         if self.delete:
-            text = text.replace("request.object", "request.oldObject")
+            held = [h.replace("request.object", "request.oldObject") for h in held]
         try:
-            return kj.write(text, self.world, self.names)
+            if kj._MARKED.fullmatch(text):
+                made = kj.write(kj.variable(held[-1]), self.world, self.names, held)
+            else:
+                made = kj.write_text(text, self.world, self.names, held)
+            return made if made.lit is None else Operand(made.cel, lit=made.lit[0], texts=made.texts)
         except kj.JmesSyntaxError as exc:
             raise Unwritten(f"a variable that is no JMESPath Kyverno takes: {exc}") from exc
+
+    def _map(self, raw: dict[Any, Any]) -> Val:
+        """A map of a policy with a variable among its values."""
+        if any(has_variables(k) for k in raw):
+            raise Unwritten("a map with a variable in a key")
+        values = self._list(list(raw.values()))
+        n = self.names.new("m")
+        body = ", ".join(f"{kc.q(str(k))}: dyn({n}[0][{i}])" for i, k in enumerate(raw))
+        cel = f"[{values.cel}].map({n}, size({n}) == 2 ? {n} : [dyn({{{body}}})])[0]"
+        return replace(values, cel=cel, kind="map")
+
+    def _list(self, raw: list[Any]) -> Val:
+        """A list of a policy with a variable among its elements."""
+        parts: list[tuple[str, str]] = []
+        cells: list[str] = []
+        objnum = fails = False
+        for item in raw:
+            made = self.operand(item)
+            if isinstance(made, Operand):
+                if _whole_number_in(_held(made.lit)):
+                    raise Unwritten("a list with a variable and a whole number in it, which Kyverno holds in two ways")
+                cells.append(made.cel)
+                continue
+            n = self.names.new("c")
+            objnum, fails = objnum or made.objnum, fails or made.fails
+            listed = made.cel if made.miss else f"[dyn({made.cel})]"
+            parts.append((n, f"[{listed}].map({n}, size({n}) == 1 ? {n} : {kj.ERRS})[0]"))
+            cells.append(f"dyn({n}[0])")
+        cel = f"[dyn([{', '.join(cells)}])]"
+        for n, listed in reversed(parts):
+            cel = f"[{listed}].map({n}, size({n}) == 2 ? {n} : {cel})[0]"
+        return Val(cel, True, objnum, kind="list", errs=True, fails=fails)
 
     def _quirk(self, key: Operand, value: Operand, method: str) -> None:
         """Say so where a literal can never be found equal to what the object holds, for how Kyverno holds the two."""
@@ -750,7 +820,7 @@ class _Conditions:
                 held.append((n, made))
                 self.can_error = self.can_error or made.miss or made.fails
                 unordered = unordered or made.unordered
-                made = Operand(f"{n}[0]" if made.miss else n, objnum=made.objnum, texts=made.texts)
+                made = Operand(f"{n}[0]" if made.miss else n, objnum=made.objnum, texts=made.texts, kind=made.kind)
             sides.append(made)
         key, value = sides
         if unordered and method in {"equals", "not_equals"} and not any(_no_list(s) for s in sides):
@@ -823,6 +893,12 @@ def conditions(raw: Any, world: World, names: Any, delete: bool = False) -> str:
     ``delete`` is for a request that deletes, where Kyverno reads ``request.object`` as ``request.oldObject``.
     """
     return _Conditions(world, names, delete).block(raw)
+
+
+def operand(raw: Any, world: World, names: Any, delete: bool = False) -> Val:
+    """A value of a policy with whatever variables are in it, as `kyverno_jmespath` has values."""
+    made = _Conditions(world, names, delete).operand(raw)
+    return Val(made.cel, kind=_kind(made.lit), lit=(made.lit,), texts=made.texts) if isinstance(made, Operand) else made
 
 
 def written(
