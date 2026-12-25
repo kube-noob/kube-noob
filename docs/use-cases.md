@@ -2344,15 +2344,15 @@ is installed and nothing has to stay up: the API server decides them itself. `va
 are compiled, with their anchors, the match and exclude blocks, and the rules Kyverno writes for Deployments, Jobs and
 CronJobs out of a rule for pods. A rule with a JMESPath precondition or `deny`, a `foreach`, or a lookup of a ConfigMap
 or the API server is not compiled, and is listed with the reason; the exit code is 1 while one is left. Of the 443
-validate rules in Kyverno's own policy library, 262 compile today.
+validate rules in Kyverno's own policy library, 258 compile today.
 
 The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured.
 
 - The library's rules on their own test objects, against Kyverno's command line: 9,559 pairs, 9,557 the same, 2 that
   cannot be known from files.
-- Made-up patterns on made-up objects, against the same: 59,460 pairs, and none that Kyverno fails is let through.
-  In 409 the compiled rule refuses where Kyverno does not, and 116 kube-noob's own reader does not follow.
-- The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,157 pairs, the same on
+- Made-up patterns on made-up objects, against the same: 134,040 pairs, and none that Kyverno fails is let through.
+  In 1,008 the compiled rule refuses where Kyverno does not.
+- The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,143 pairs, the same on
   each once the object is the one the server stored.
 
 Where the compiled rule refuses and Kyverno does not, the value is one Kyverno reads in a way CEL cannot follow: a
@@ -2362,8 +2362,14 @@ expression fails on purpose there and the message says why.
 
 These are the numbers of one run. The workflow `kyverno-native` makes the comparison again on every change, with new
 made-up rounds each time, against the command line and against Kyverno's webhook in a cluster (two directories of the
-library and thirty rounds there), and it fails if one object is let through. It did find four, after a review by
-someone who had not written the compiler; they are fixed and are tests.
+library and thirty rounds there), and it fails if one object is let through. A review by someone who had not written
+the compiler found four, and the workflow then found two more on its first run with wider rounds. They are fixed and
+are tests.
+
+One of them is worth knowing whatever you use. A key of a pattern whose value is null, such as `X(cpu): null`, is
+left out by `kubectl apply` and sent by `kubectl create`. Four rules of Kyverno's own library are written that way,
+and applied to a cluster they are stored as rules that check nothing. `policy compile` does not compile such a key
+and says so; write `X(cpu): "null"` and it is the same rule either way.
 
 Things a policy does not say, and Kyverno did anyway:
 

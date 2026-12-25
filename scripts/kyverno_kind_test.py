@@ -267,7 +267,11 @@ def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
                 row = [name, json.dumps(next(r for r in rules if r["name"] == rule)["validate"]["pattern"]),
                        json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
                        "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
-                if mine == (rule in refused):
+                if word == "undetermined":
+                    # kube-noob's own reader does not follow the value; it says so and decides nothing.
+                    t["made-up pairs kube-noob's reader does not follow"] += 1
+                    listed.append(["NOT FOLLOWED", *row])
+                elif mine == (rule in refused):
                     t["made-up pairs the same as Kyverno in the cluster"] += 1
                 elif rule in refused:
                     t["LET THROUGH where Kyverno refuses"] += 1
