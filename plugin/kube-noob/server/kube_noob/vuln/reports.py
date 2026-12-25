@@ -29,6 +29,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote
@@ -39,6 +40,7 @@ from kube_noob.vuln import rpmver
 MAX_BYTES = 64_000_000
 MAX_FINDINGS = 200_000
 MAX_PACKAGES = 200_000
+MAX_IDS = 400_000  # other ids of all findings: an advisory of a distribution can name hundreds of CVEs
 MAX_DEPTH = 12  # nested CycloneDX components
 MAX_INCOMPLETE_SHOWN = 10  # composition lines named before the rest are counted (G466)
 _CVE = re.compile(r"^CVE-\d{4}-\d{4,7}\Z", re.I)
@@ -106,7 +108,15 @@ _ECOSYSTEM_BY_GRYPE = {
     "rust-crate": "cargo",
     "php-composer": "composer",
 }
-_RPM_FAMILIES = frozenset({"rhel", "centos", "fedora", "rocky", "almalinux", "amzn", "ol", "suse", "opensuse"})
+_RPM_FAMILIES = frozenset(
+    {
+        "rhel", "centos", "fedora", "rocky", "almalinux", "amzn", "ol", "oracle", "oraclelinux", "suse", "sles",
+        "opensuse", "opensuse-leap", "opensuse-tumbleweed", "photon", "azurelinux", "mariner", "cbl-mariner",
+    }
+)  # fmt: skip
+_OTHER_FAMILIES = {
+    "debian": "deb", "ubuntu": "deb", "alpine": "apk", "wolfi": "apk", "chainguard": "apk", "minimos": "apk",
+}  # fmt: skip
 _ECOSYSTEM_BY_RHACS = {
     "PYTHON": "pypi",
     "JAVA": "maven",
@@ -190,6 +200,11 @@ def _s(value: Any, limit: int = 300) -> str:
     return sanitize.visible_squeezed(str(value)[:limit])
 
 
+def _ids(values: Iterable[Any]) -> list[str]:
+    """Every other id of a finding. One that is left out would read as a hole that is not there."""
+    return [_s(v, 80) for v in values]
+
+
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
@@ -243,6 +258,8 @@ def make_package(name: Any, version: Any, ecosystem: str = "", purl: Any = "", s
         ver = rpmver.normalise(ver)
         if not src and p and p.qualifiers.get("upstream"):
             src = srpm_name(p.qualifiers["upstream"])
+    elif eco in ("deb", "apk") and not src and p and p.qualifiers.get("upstream"):  # Syft: openssl, or glibc@2.36
+        src = _s(p.qualifiers["upstream"]).partition("@")[0]
     return Package(
         _s(name) or (p.name if p else ""), ver[:300], eco[:40], _s(purl, 2000), src, p.namespace[:100] if p else ""
     )
@@ -519,7 +536,7 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
                     severity(v.get("Severity")),
                     score,
                     sources=["trivy"],
-                    aliases=tuple(_s(x, 80) for x in _list(v.get("VendorIDs"))[:50]),
+                    aliases=tuple(_ids(_list(v.get("VendorIDs")))),
                     layer=_s(layer.get("Digest") or layer.get("DiffID"), 100),
                     title=_s(v.get("Title"), 200),
                     paths=_image_paths([v.get("PkgPath") or lockfile] if (v.get("PkgPath") or lockfile) else []),
@@ -600,7 +617,7 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
                 score,
                 known_exploited=bool(_list(v.get("knownExploited"))),
                 sources=["grype"],
-                aliases=tuple(_s(r.get("id"), 80) for r in related[:50]),
+                aliases=tuple(_ids(r.get("id") for r in related)),
                 paths=_image_paths(_dict(loc).get("path") for loc in _list(a.get("locations"))),
             ),
             where,
@@ -614,7 +631,7 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
         v, a = _dict(m.get("vulnerability")), _dict(m.get("artifact"))
         eco = _ECOSYSTEM_BY_GRYPE.get(_s(a.get("type"), 40), "generic")
         pkg = make_package(a.get("name"), a.get("version"), eco, a.get("purl", ""))
-        ids = [_s(_dict(r).get("id"), 80) for r in _list(m.get("relatedVulnerabilities"))[:50]]
+        ids = _ids(_dict(r).get("id") for r in _list(m.get("relatedVulnerabilities")))
         vid = _s(v.get("id"), 80)
         if vid and pkg.name:
             suppressed.append(Finding(vid, _cve(vid, ids), pkg, aliases=tuple(ids)))
@@ -624,7 +641,9 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
     status = _dict(db.get("status")) or db  # Grype before 0.88 has it one level up
     says = {"made": made.get("timestamp"), "data": status.get("built"), "manifest": target.get("manifestDigest"),
             "valid": status.get("valid"), "artifact": _dict(doc.get("source")).get("type"),
-            "arch": target.get("architecture"), "os": target.get("os")}  # fmt: skip
+            "arch": target.get("architecture"), "os": target.get("os"),
+            "exclude": _dict(made.get("configuration")).get("exclude"),
+            "configured": bool(_dict(made.get("configuration")))}  # fmt: skip
     return ScanReport("grype", image, findings, seen, sbom=False, notes=notes, suppressed=suppressed, says=says)
 
 
@@ -632,6 +651,9 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
 
 
 _CDX_PATH = re.compile(r"^(?:aquasecurity:trivy:FilePath|syft:location:\d{1,3}:path)\Z")
+
+
+_CDX_PACKAGES = ("library", "application", "framework")
 
 
 def _cdx_components(
@@ -650,13 +672,18 @@ def _cdx_components(
         if ctype == "operating-system":
             distro = (distro_id(c.get("name")), _s(c.get("version"), 20))
             continue
-        if ctype not in {"library", "application", "framework", ""} or not c.get("name"):
+        purl = c.get("purl", "")
+        named = parse_purl(purl) if isinstance(purl, str) and purl else None
+        if not named and ((ctype and ctype not in _CDX_PACKAGES) or not c.get("name")):
             continue
         props = {_s(_dict(p).get("name"), 100): _s(_dict(p).get("value"), 300) for p in _list(c.get("properties"))}
         src = props.get("aquasecurity:trivy:SrcName", "")
         if not src and props.get("syft:metadata:sourceRpm"):
             src = srpm_name(props["syft:metadata:sourceRpm"])
-        pkg = make_package(c.get("name"), c.get("version"), "", c.get("purl", ""), src)
+        name, group = _s(c.get("name")), _s(c.get("group"))
+        if group and not named and not name.startswith(group):  # @babel/core, or a jar's group:artifact
+            name = f"{group}{'/' if group.startswith('@') else ':'}{name}"
+        pkg = make_package(name, c.get("version"), "", purl, src)
         if len(packages) >= MAX_PACKAGES:
             raise ReportError(f"{where}: more than {MAX_PACKAGES} components")
         packages.append(pkg)
@@ -679,6 +706,16 @@ def _cdx_image(doc: dict[str, Any]) -> ImageInfo:
     if version.startswith("sha256:"):
         digests.append(version)
     return ImageInfo(names, digests, props.get("aquasecurity:trivy:ImageID", ""))
+
+
+def _platform_of(purl: Any) -> dict[str, Any]:
+    """The platform an image's own purl names: pkg:oci/web@sha256:...?arch=arm64."""
+    p = parse_purl(purl) if isinstance(purl, str) and purl else None
+    return {k: p.qualifiers[k] for k in ("arch", "os") if p.qualifiers.get(k)} if p and p.type == "oci" else {}
+
+
+def _cdx_platform(doc: dict[str, Any]) -> dict[str, Any]:
+    return _platform_of(_dict(_dict(doc.get("metadata")).get("component")).get("purl"))
 
 
 #: The `aggregate` values CycloneDX 1.4-1.6 define. Only `complete` says the inventory is whole; the rest, and any
@@ -750,13 +787,13 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
     image.distro = distro or _distro_from_purls(packages)
     incomplete = _cdx_incomplete(doc, where)
     if "vulnerabilities" not in doc:
-        return ScanReport("cyclonedx", image, [], packages, sbom=True, incomplete=incomplete)
+        return ScanReport("cyclonedx", image, [], packages, sbom=True, incomplete=incomplete, says=_cdx_platform(doc))
     findings = _Findings()
     excluded: list[dict[str, Any]] = []
     for raw in _list(doc.get("vulnerabilities")):
         v = _dict(raw)
         vid = _s(v.get("id"), 80)
-        aliases = [_s(_dict(r).get("id"), 80) for r in _list(v.get("references"))]
+        aliases = _ids(_dict(r).get("id") for r in _list(v.get("references")))
         ratings = [_dict(r) for r in _list(v.get("ratings"))]
         sev = max((severity(r.get("severity")) for r in ratings), key=lambda s: SEVERITY_RANK[s], default="unknown")
         score = max((s for r in ratings if (s := _score(r.get("score"))) is not None), default=None)
@@ -799,7 +836,7 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 sev,
                 score,
                 sources=["cyclonedx"],
-                aliases=tuple(aliases[:50]),
+                aliases=tuple(aliases),
                 paths=paths_by_ref.get(ref, ()),
             )
             if state in {"not_affected", "resolved", "resolved_with_pedigree", "false_positive"}:
@@ -827,7 +864,7 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 )
                 continue
             _add(findings, finding, where)
-    says = {"made": _dict(doc.get("metadata")).get("timestamp")}
+    says = {"made": _dict(doc.get("metadata")).get("timestamp"), **_cdx_platform(doc)}
     return ScanReport(
         "cyclonedx", image, findings, packages, sbom=False, own_vex=excluded, incomplete=incomplete, says=says
     )
@@ -836,10 +873,14 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
 # -- SPDX ------------------------------------------------------------------------------------------------------------
 
 
+_SPDX_SOURCE = re.compile(r"built package from: (\S+)")
+
+
 def _spdx(doc: dict[str, Any], where: str) -> ScanReport:
     packages: list[Package] = []
     image = ImageInfo(names=[n for n in [_s(doc.get("name"), 500)] if n])
     distro: tuple[str, str] | None = None
+    says: dict[str, Any] = {}
     for raw in _list(doc.get("packages")):
         p = _dict(raw)
         purpose = _s(p.get("primaryPackagePurpose"), 40)
@@ -853,20 +894,28 @@ def _spdx(doc: dict[str, Any], where: str) -> ScanReport:
             continue
         if purpose == "CONTAINER":
             pu = parse_purl(purl)
+            says |= _platform_of(purl)
             if pu and pu.version.startswith("sha256:"):
                 repo = pu.qualifiers.get("repository_url", "")
                 image.digests.append(f"{repo}@{pu.version}" if repo else pu.version)
             continue
-        if not p.get("name"):
+        if not p.get("name") and not parse_purl(purl):
             continue
         if len(packages) >= MAX_PACKAGES:
             raise ReportError(f"{where}: more than {MAX_PACKAGES} packages")
-        packages.append(make_package(p.get("name"), p.get("versionInfo"), "", purl))
+        built = _SPDX_SOURCE.match(_s(p.get("sourceInfo"), 500))  # Trivy
+        packages.append(make_package(p.get("name"), p.get("versionInfo"), "", purl, built[1] if built else ""))
     image.distro = distro or _distro_from_purls(packages)
-    return ScanReport("spdx", image, [], packages, sbom=True)
+    return ScanReport("spdx", image, [], packages, sbom=True, says=says)
 
 
 # -- RHACS -----------------------------------------------------------------------------------------------------------
+
+
+def _rhacs_aside(vuln: dict[str, Any]) -> str:
+    """A hole that somebody deferred, snoozed or called a false positive. It stays a finding."""
+    state = _s(vuln.get("state"), 40).upper()
+    return state if state in {"DEFERRED", "FALSE_POSITIVE"} else "SNOOZED" if vuln.get("suppressed") is True else ""
 
 
 def _rhacs(doc: dict[str, Any], where: str) -> ScanReport:
@@ -874,7 +923,7 @@ def _rhacs(doc: dict[str, Any], where: str) -> ScanReport:
     os_text = _s(scan.get("operatingSystem"), 40)
     family, _, version = os_text.partition(":")
     family = distro_id(family)
-    os_eco = "rpm" if family in _RPM_FAMILIES else {"debian": "deb", "ubuntu": "deb", "alpine": "apk"}.get(family, "")
+    os_eco = "rpm" if family in _RPM_FAMILIES else _OTHER_FAMILIES.get(family, "")
     names = [_s(_dict(doc.get("name")).get("fullName"), 500)]
     names += [_s(_dict(n).get("fullName"), 500) for n in _list(doc.get("names"))]
     image = ImageInfo(
@@ -906,10 +955,12 @@ def _rhacs(doc: dict[str, Any], where: str) -> ScanReport:
                     known_exploited=rv.get("cisaKev") is True,
                     sources=["rhacs"],
                     title=_s(rv.get("summary"), 200),
+                    notes=[f"the report's own analysis says {state.lower()}"] if (state := _rhacs_aside(rv)) else [],
                 ),
                 where,
             )
-    says = {"made": scan.get("scanTime"), "notes": _list(scan.get("notes"))}
+    system = any((_s(c.get("source"), 40) or "OS") == "OS" for c in _dicts(scan.get("components")))
+    says = {"made": scan.get("scanTime"), "notes": _list(scan.get("notes")), "system": system}
     return ScanReport("rhacs", image, findings, packages, sbom=False, says=says)
 
 
@@ -941,6 +992,51 @@ def detect(doc: dict[str, Any]) -> str:
     )
 
 
+def _lost(fmt: str, doc: dict[str, Any]) -> int:
+    """How many entries have a form that is not read as a package or a finding, and are passed over."""
+
+    def bad(held: Any) -> int:
+        if held is None:
+            return 0
+        return sum(not isinstance(x, dict) for x in held) if isinstance(held, list) else 1
+
+    def nameless(held: Any, name: Callable[[dict[str, Any]], Any]) -> int:
+        return bad(held) + sum(not name(x) for x in _dicts(held))
+
+    if fmt == "trivy":
+        rows = _dicts(doc.get("Results"))
+        return bad(doc.get("Results")) + sum(
+            bad(r.get("Vulnerabilities"))
+            + bad(r.get("Packages"))
+            + nameless(
+                r.get("ExperimentalModifiedFindings"),  # ignored secrets and settings are in it as well
+                lambda m: m.get("Type") not in (None, "vulnerability") or _dict(m.get("Finding")).get("PkgName"),
+            )
+            for r in rows
+        )
+    if fmt == "grype":
+        ignored = nameless(doc.get("ignoredMatches"), lambda m: _dict(m.get("artifact")).get("name"))
+        return bad(doc.get("matches")) + ignored
+    if fmt == "rhacs":
+        held = _dict(doc.get("scan")).get("components")
+        return bad(held) + sum(bad(c.get("vulns")) for c in _dicts(held))
+    if fmt == "spdx":
+        return nameless(doc.get("packages"), lambda p: p.get("name") or _dicts(p.get("externalRefs")))
+    count = bad(doc.get("vulnerabilities")) + sum(bad(v.get("affects")) for v in _dicts(doc.get("vulnerabilities")))
+    count += len(_list(_dict(_dict(doc.get("metadata")).get("component")).get("components")))
+    level = [doc.get("components")]
+    for _ in range(MAX_DEPTH + 1):
+        count += sum(bad(x) for x in level)
+        # A file or a platform without a purl is no package. A library without a name and a purl is one nobody can name.
+        count += sum(
+            not c.get("name") and not parse_purl(c.get("purl", "")) and c.get("type") in _CDX_PACKAGES
+            for x in level
+            for c in _dicts(x)
+        )
+        level = [c["components"] for x in level for c in _dicts(x) if c.get("components")]
+    return count + sum(max(1, len(_list(x))) for x in level)
+
+
 def parse(data: str | bytes, where: str = "report", max_depth: int = sanitize.MAX_JSON_DEPTH) -> ScanReport:
     raw = data.encode("utf-8") if isinstance(data, str) else data
     if len(raw) > MAX_BYTES:
@@ -956,7 +1052,10 @@ def parse(data: str | bytes, where: str = "report", max_depth: int = sanitize.MA
     fmt = detect(doc)
     report = {"trivy": _trivy, "grype": _grype, "cyclonedx": _cdx, "spdx": _spdx, "rhacs": _rhacs}[fmt](doc, where)
     rejected = getattr(report.findings, "rejected", [])
+    if sum(len(f.aliases) for f in (*report.findings, *report.suppressed)) > MAX_IDS:
+        raise ReportError(f"{where}: more than {MAX_IDS} other ids of its findings")
     report.unread = len(rejected)
+    report.says["lost"] = _lost(fmt, doc)
     if rejected:
         report.notes.append(
             f"{len(rejected)} findings were not read: no usable vulnerability id or package name (first: "
