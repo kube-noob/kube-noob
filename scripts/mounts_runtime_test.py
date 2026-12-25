@@ -139,8 +139,10 @@ def bundle(
             at.mkdir()
             put(at, {} if "subPath" in asked else tree)
             for inner in made.get(asked.get("name"), ()) if kind == "configMap" and "subPath" not in asked else ():
-                if not any((at / inner).is_relative_to(at / key) for key in tree):  # the kubelet does that
-                    (at / inner).mkdir(parents=True, exist_ok=True)
+                first = at / inner.partition("/")[0]  # the kubelet makes it, and then no link of that name
+                if first.is_file():
+                    first.unlink()
+                (at / inner).mkdir(parents=True, exist_ok=True)
         options = ["rbind", "rprivate", "ro" if fixed else "rw"]
         config["mounts"].append(
             {"destination": f"/{m.path}", "type": "bind", "source": str(at), "options": options}

@@ -238,6 +238,8 @@ def mount_cases() -> dict[str, tuple[str, Obj]]:
         held += [{"name": n, "hostPath": {"path": p}} for n, p in HOST.items()]
         lacks: Obj = {"name": "conf", "items": [{"key": "gone", "path": "x"}]}
         held += [{"name": "lost", "configMap": lacks}, {"name": "may", "configMap": {**lacks, "optional": True}}]
+        deep: Obj = {"name": "conf", "items": [{"key": "run", "path": "a/run", "mode": 0o755}]}
+        held += [{"name": "deep", "configMap": deep}]
         last = {"terminationMessagePath": ends} if ends else {}
         used = {r["name"] for r in rows} | ({"empty"} if pod.get("initContainers") else set())
         volumes = [v for v in held if v["name"] in used]
@@ -281,6 +283,8 @@ def mount_cases() -> dict[str, tuple[str, Obj]]:
         "mount-key-inside-fixed": case(WAITS, ("conf", "/conf"), ("conf:app.conf", "/conf/extra.conf")),
         "mount-key-over-a-key": case(WAITS, ("conf", "/conf"), ("conf:run", "/conf/app.conf")),
         "mount-empty-over-a-key": case(WAITS, ("conf", "/conf"), ("empty", "/conf/app.conf")),
+        "mount-beside-a-deep-key": case(["/conf/a/run"], ("deep", "/conf"), ("empty", "/conf/a/c")),
+        "mount-of-a-deep-key": case(["/conf/a/run"], ("deep", "/conf"), ("empty", "/conf/b/c")),
         "mount-deep-inside-fixed": case(["ok"], ("conf", "/conf"), ("empty", "/conf/a/b"), ("more", "/conf/a/b/c")),
         "mount-inside-empty": case("test -f /work/conf/app.conf", ("conf", "/work/conf"), ("empty", "/work")),
         "mount-fixed-over-etc": case(["ok"], ("conf", "/etc")),

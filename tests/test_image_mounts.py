@@ -565,3 +565,18 @@ def test_an_item_with_a_very_deep_path_is_open(tmp_path: Path) -> None:
     volume: Obj = {"name": "v", "configMap": {"name": "conf", "items": items}}
     r = go(tmp_path, with_volumes(["/s/run"], at("/s"), volumes=[volume]), given=(held(run=SCRIPT),))
     assert opened(r) == ["command"]
+
+
+def test_the_kubelets_directories_take_the_place_of_a_key(tmp_path: Path) -> None:
+    """Both seen on real nodes: a volume over a key of a ConfigMap starts, and a file over one does not."""
+    given = (held(a="b", run=SCRIPT),)
+    more: Obj = {"name": "more", "emptyDir": {}}
+    o = with_volumes(["web"], at("/conf"), at("/conf/a", "more"), volumes=[CONF, more])
+    assert go(tmp_path, o, given=given)["verdict"] == "fits"
+    o = with_volumes(["web"], at("/conf"), at("/conf/a", subPath="run"), volumes=[CONF])
+    assert ids(go(tmp_path, o, given=given)) == ["mount-kind"]
+    items = [{"key": "run", "path": "d/run", "mode": 0o755}]
+    deep: Obj = {"name": "v", "configMap": {"name": "conf", "items": items}}
+    for inside, found in (("/conf/e/x", []), ("/conf/d/x", ["command-missing"])):
+        o = with_volumes(["/conf/d/run"], at("/conf"), at(inside, "more"), volumes=[deep, more])
+        assert ids(go(tmp_path, o, given=given)) == found

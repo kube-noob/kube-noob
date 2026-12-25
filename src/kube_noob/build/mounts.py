@@ -142,30 +142,38 @@ class _Part:
 
 
 class Held:
-    """What a volume holds. The kubelet writes the files into a directory of its own and links to it as ``..data``, so
-    each of them is there under two names."""
+    """What a volume holds. The kubelet writes the files into a directory of its own, ``..data``, and links to it by the
+    first part of each name. ``made`` are directories it makes for what is mounted inside the volume: where one of them
+    has that name there is no link, and the files behind it are only in ``..data``."""
 
-    def __init__(self, parts: list[_Part], under: str = "") -> None:
-        self.parts, self.under = parts, under
-        self.whole = all(p.whole for p in parts)
+    def __init__(self, parts: list[_Part], under: str = "", made: frozenset[str] = frozenset()) -> None:
+        self.parts, self.under, self.made = parts, under, made
+        self._whole = all(p.whole for p in parts)
 
-    def _name(self, path: str) -> str:
+    def _name(self, path: str) -> tuple[str, bool]:
+        """The name of a file in the volume, and whether a directory of the kubelet's is in its place."""
         path = f"{self.under}/{path}".strip("/")
-        return "" if path == "..data" else path.removeprefix("..data/")
+        if path == "..data" or path.startswith("..data/"):
+            return path[7:], False
+        return path, path.partition("/")[0] in self.made
 
     def get(self, path: str) -> File | None:
-        name = self._name(path)
-        for p in reversed(self.parts):
+        name, instead = self._name(path)
+        for p in () if instead else reversed(self.parts):
             if name in p.keys:
                 return File(p.modes.get(name, p.mode), p.group, p.keys[name])
         return None
 
     def folder(self, path: str) -> bool:
-        name = self._name(path)
-        return not name or any(name in p.folders for p in self.parts)
+        name, instead = self._name(path)
+        return name in self.made if instead else not name or any(name in p.folders for p in self.parts)
+
+    def whole(self, path: str) -> bool:
+        """Whether what is not known to be at a place is not there."""
+        return self._whole or self._name(path)[1]
 
     def below(self, path: str) -> Held:
-        return Held(self.parts, f"{self.under}/{path}".strip("/"))
+        return Held(self.parts, f"{self.under}/{path}".strip("/"), self.made)
 
 
 def _clean(path: object) -> str:
@@ -230,7 +238,7 @@ class Volumes:
             parts = self._parts(kind, spec, _mode(spec.get("defaultMode"), 0o644))
             made = self.made.get(name, set()) if kind != "image" else set()
             folders = {p[:n] for p in made for n in [*(i for i, c in enumerate(p) if c == "/"), len(p)]}
-            self.now.held = Held([*parts, _Part({}, 0, 0, folders=folders)])
+            self.now.held = Held(parts, made=frozenset(folders))
         return self.known[name]
 
     def _parts(self, kind: str, spec: Obj, mode: int | None) -> list[_Part]:
@@ -351,7 +359,7 @@ class Volumes:
             out.folder, out.files = False, out.files.below(part)
         elif out.files.folder(part):
             out.files = out.files.below(part)
-        elif out.files.whole:
+        elif out.files.whole(part):
             out.files = Held([])
             told.findings.append((
                 "mount-part-missing", "medium",
@@ -462,7 +470,7 @@ class View:
             return "none"
         if held is None:
             return "unknown"
-        return "file" if held.get(rest) else "dir" if held.folder(rest) else "none" if held.whole else "unknown"
+        return "file" if held.get(rest) else "dir" if held.folder(rest) else "none" if held.whole(rest) else "unknown"
 
     def walk(self, path: str) -> Way:
         parts = [(p, False) for p in path.split("/") if p not in ("", ".")]

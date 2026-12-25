@@ -2431,6 +2431,8 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
 - A script from a ConfigMap has the mode 0644 unless `defaultMode` says otherwise, and then nobody may start it.
 - The runtime follows the links in the image. With `/data -> /srv/data` a volume at `/data` lies at `/srv/data`, and
   another one at `/srv` is mounted later and hides it.
+- Inside the volume of a ConfigMap or Secret the kubelet makes a directory for whatever is mounted there. A whole volume
+  can be mounted in it, and one file with `subPath` cannot: add that file to the volume with `projected` instead.
 - runc, which containerd uses, and crun, which CRI-O mostly uses, do not agree on everything. A volume inside a
   read-only one, or one at a link into `/proc`, starts with crun only; a directory at a link to nothing with runc only.
   Then the answer is not determined, and it says which of them refuses.
