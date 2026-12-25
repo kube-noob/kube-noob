@@ -612,3 +612,11 @@ def test_paths_are_compared_as_they_are_written(tmp_path: Path) -> None:
     for outer, inner, open_ in (("conf", "/conf/c", True), ("conf", "conf/c", False), ("/conf//", "/conf/./c/", False)):
         o = with_volumes(["web"], at(outer), at(inner, "more"), volumes=[CONF, more])
         assert opened(go(tmp_path, o, given=given)) == ["mount-in-read-only"] * open_
+
+
+def test_a_volume_at_a_link_is_there_for_what_is_in_it(tmp_path: Path) -> None:
+    """An agent with the node's /var/run, in an image where that is a link, and the account's token below it."""
+    more: list[Entry] = [("var/run", "-> /run"), ("run/x", "")]
+    host: Obj = {"name": "v", "hostPath": {"path": "/var/run"}}
+    o = with_volumes(["web"], at("/var/run"), volumes=[host], spec={"automountServiceAccountToken": True})
+    assert go(tmp_path, o, more)["verdict"] == "fits"

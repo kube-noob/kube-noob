@@ -532,7 +532,8 @@ class View:
                 how = "dir"
                 continue
             inside |= loose and not by_link
-            loose |= how in ("none", "unknown") and by_link
+            # A volume lies at its own place, whatever its kind; only what is below it is unknown.
+            loose |= how in ("none", "unknown") and by_link and here not in self.placed
             done.append(part)
         return Way(how, "/".join(done), tuple(links), loose, inside, last)
 
