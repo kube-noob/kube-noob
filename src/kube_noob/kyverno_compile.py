@@ -1209,6 +1209,8 @@ def _compile_cel(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str]
         one = {k: e[k] for k in ("expression", "message", "messageExpression", "reason") if e.get(k)}
         if not one.get("message") and validate.get("message"):
             one["message"] = str(validate["message"])
+        if one.get("message"):  # Kubernetes takes no line break in a message
+            one["message"] = " ".join(str(one["message"]).split())
         validations.append(one)
     for text in [v["expression"] for v in validations] + [
         str(v.get("expression")) for v in said.get("variables") or []
