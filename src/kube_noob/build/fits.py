@@ -61,13 +61,15 @@ _OR_EXIT = re.compile(r"\|\|\s*(?:exit|false)(?:\s+[0-9]+)?\s*;?\s*\Z")
 _MORE = re.compile(r"[;|&<>()`\n\\]")
 _FIRST = re.compile(r"\s*(?:exec\s+)?([\w./+][\w./+-]*)(?=\s|\Z)")
 _ORDER = ("high", "medium")
+#: What the image's config shows without its layers
+_BY_CONFIG = ("user-not-shown", "user-root", "no-command")
 
 _LIMITS = [
     "It says whether the programs can start, and not whether they do their work.",
     "A ConfigMap or Secret that is taken whole with envFrom is held to set no PATH, unless it is in the files.",
     "A program that a volume brings is not seen: where one is mounted over the place, the answer is not determined.",
-    "An admission webhook or OpenShift's SCC can change the pod. OpenShift gives it a user of its own, and what is "
-    "said of the user here then does not hold.",
+    "An admission webhook or OpenShift's SCC can change the pod. OpenShift gives it a user of its own and may drop its "
+    "capabilities, and what is said of them here then does not hold.",
     "Only the first program of a sh -c line is looked for, and only where the line is one plain command.",
     "The files' rights are read from the image. Access lists and SELinux are not, nor whether the node starts programs "
     "for another processor by an emulator.",
@@ -347,6 +349,9 @@ class _Judge:
         self.path, self.path_known = self._path()
 
     def find(self, id_: str, severity: str, title: str, detail: str, fix: str) -> None:
+        if not self.fs.complete and id_ not in _BY_CONFIG:
+            self.open(id_, f"{title}: not settled, because a layer that was not read can change it")
+            return
         self.box.findings.append({"id": id_, "severity": severity, "title": title, "detail": detail, "fix": fix})
 
     def open(self, id_: str, why: str) -> None:
@@ -446,18 +451,29 @@ class _Judge:
             sure &= users is not None and self.image.sure
         root = uid == 0
         self.user = _User(uid, frozenset(held), root and self._has("DAC_OVERRIDE"),
-                          root and self._has("DAC_READ_SEARCH", False), sure)  # fmt: skip
+                          root and self._has("DAC_READ_SEARCH"), sure)  # fmt: skip
 
-    def _has(self, cap: str, given: bool = True) -> bool:
-        """Whether root has a capability. ``given`` is one that a runtime gives without being asked."""
+    def _has(self, cap: str) -> bool:
+        """Whether root has a capability, on either runtime."""
+        return all(cap in filecaps.bounding(self.box.spec, crio) for crio in (False, True))
+
+    def _prefixed(self) -> None:
         own = _dict(self.box.spec.get("securityContext"))
-        caps = _dict(own.get("capabilities"))
-        add, drop = ({str(c).upper().removeprefix("CAP_") for c in _list(caps.get(k))} for k in ("add", "drop"))
-        return own.get("privileged") is True or bool(add & {"ALL", cap}) or (given and not drop & {"ALL", cap})
+        held = _dict(own.get("capabilities"))
+        names = [str(c) for k in ("add", "drop") for c in _list(held.get(k)) if str(c).upper().startswith("CAP_")]
+        if names and own.get("privileged") is not True:
+            self.box.notes.append(
+                f"containerd does not know {', '.join(names[:5])}: under capabilities a name goes without CAP_, and "
+                "with it nothing is added or dropped there"
+            )
 
     # -- its programs --
 
     def programs(self) -> None:
+        if not self.fs.complete:
+            why = "a layer was not read, and it can replace, add or delete any file"
+            self.open("image", f"whether the image is as it is said to be here: {why}")
+        self._prefixed()
         command, args = self.box.spec.get("command"), self.box.spec.get("args")
         words = [str(w) for w in _list(command)]
         if not words:
@@ -489,11 +505,14 @@ class _Judge:
         ):
             if run := _list(_dict(_dict(hooks.get(hook)).get("exec")).get("command")):
                 self.program(hook, then, severity, [str(w) for w in run])
+        refused = {f["id"].partition("-")[0] for f in self.box.findings if f["id"].endswith("-capability")}
+        self.box.unsettled = [u for u in self.box.unsettled if u["id"] not in {f"{r}-later" for r in refused}]
 
     def program(self, what: str, then: str, severity: str, words: list[str]) -> None:
         """One program that is started without a shell."""
         self.passed: set[tuple[str, str]] = set()
         name = words[0]
+        self._later(what, words[1:])
         if "$" in name:
             self.open(what, f"{what}: {name} holds a variable")
             return
@@ -563,6 +582,16 @@ class _Judge:
             why = "because the image's accounts were not read, and one of its groups may"
             self.open(what, f"{what}: whether user {self.user.uid} may run /{file}, {why}")
             return
+        rights = ("DAC_OVERRIDE", "DAC_READ_SEARCH")
+        on = [
+            any(c in filecaps.bounding(self.box.spec, crio) and not self._has(c) for c in rights)
+            for crio in (False, True)
+        ]
+        if self.user.uid == 0 and self.fs.files.get(file) and any(on):
+            self.open(
+                what, f"{what}: whether root may run /{file}: one runtime gives it the capability to, one does not"
+            )
+            return
         whom = f"user {self.user.uid} may not run it" if self.fs.files.get(file) else "nobody may run it"
         self.find(
             f"{what}-denied", severity, f"{said}, and {whom}: {then}",
@@ -620,6 +649,26 @@ class _Judge:
             self._needs(what, then, severity, said, file, loader, "is linked against", "another libc")
         self._capabilities(what, then, severity, file, said)
 
+    def _refused(self, file: str) -> frozenset[str]:
+        """What a program's file asks for from its start that the container has on neither runtime."""
+        caps = filecaps.decode(self.fs.caps.get(file) or b"")
+        if caps is None or caps.root or not caps.effective:
+            return frozenset()
+        return caps.permitted - filecaps.bounding(self.box.spec) - filecaps.bounding(self.box.spec, True)
+
+    def _later(self, what: str, words: list[str]) -> None:
+        """A program that another one is given to start, as tini and many start scripts do, and that cannot start."""
+        if not any(self._refused(f) for f in self.fs.caps):
+            return
+        for name in dict.fromkeys(w for word in words for w in re.split(r"[\s;|&()]+", word) if w):
+            got = self.files.search(name, self.path, self.cwd, True)
+            if got.how == "there" and (lacks := self._refused(got.file)):
+                self.open(
+                    f"{what}-later",
+                    f"{what}: whether it starts /{got.file}, which it names: the file asks for "
+                    f"{filecaps.named(lacks)}, the container has it not, and the kernel would refuse it",
+                )
+
     def _capabilities(self, what: str, then: str, severity: str, file: str, said: str) -> None:
         """Whether the kernel starts a program whose file has capabilities (``bprm_caps_from_vfs_caps``)."""
         if file not in self.fs.caps:
@@ -635,11 +684,9 @@ class _Judge:
             return
         if caps.root:
             return  # for another user namespace than any container here has: the kernel passes over them
-        lacks, on_crio = (
-            caps.permitted - filecaps.bounding(self.box.spec, d) for d in (filecaps.CONTAINERD_CAPS, filecaps.CRIO_CAPS)
-        )
+        lacks, on_crio = (caps.permitted - filecaps.bounding(self.box.spec, crio) for crio in (False, True))
         own = _dict(self.box.spec.get("securityContext"))
-        if caps.effective and lacks:
+        if caps.effective and lacks and on_crio:
             names = filecaps.named(lacks)
             port = " A program that needs it only for a port below 1024 can listen on a higher one instead." * (
                 "NET_BIND_SERVICE" in lacks
@@ -650,11 +697,12 @@ class _Judge:
                 "start. The kernel does not start it without them: operation not permitted.",
                 f"Put {names} under capabilities.add, or take it off the file in the image (setcap -r /{file}).{port}",
             )  # fmt: skip
-        elif caps.effective and on_crio:
+        elif caps.effective and (lacks or on_crio):
+            gives, not_ = ("CRI-O", "containerd") if lacks else ("containerd", "CRI-O")
             self.open(
                 what,
-                f"{what}: whether /{file} starts: its file asks for {filecaps.named(on_crio)}, which containerd gives "
-                "every container and CRI-O, the runtime of OpenShift, does not",
+                f"{what}: whether /{file} starts: its file asks for {filecaps.named(lacks or on_crio)}, which this "
+                f"container has on {gives} and not on {not_}",
             )
         elif own.get("allowPrivilegeEscalation") is False and self.user.uid and caps.permitted:
             self.box.notes.append(

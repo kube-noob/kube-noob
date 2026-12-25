@@ -649,6 +649,7 @@ def _apply_layer(
     meta: dict[str, tuple[int, int, int, int]] = {}
     kept: dict[str, bytes] = {}
     caps: dict[str, bytes | None] = {}
+    roots: dict[str, str] = {}  # a hard link -> the first name of its file
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
     with path.open("rb") as fh:
@@ -680,15 +681,16 @@ def _apply_layer(
                 if name in files:
                     held_caps = member.pax_headers.get(RECORD)
                     raw = held_caps.encode("utf-8", "surrogateescape") if held_caps is not None else None
+                    roots.pop(name, None)
+                    caps.pop(name, None)
                     if member.islnk():
-                        # One file with two names: what the link says is written to both.
-                        same = _fs_name(member.linkname)
-                        if raw is not None or caps.get(same, out.caps.get(same)) is not None:
-                            caps[name] = caps[same] = raw
+                        # One file with several names: what a link says is written to all of them.
+                        first = _fs_name(member.linkname)
+                        first = roots[name] = roots.get(first, first)
+                        if raw is not None or caps.get(first, out.caps.get(first)) is not None:
+                            caps[first] = raw
                     elif raw is not None:
                         caps[name] = raw
-                    else:
-                        caps.pop(name, None)
                 wants = keep(name) if name in files else False
                 if wants is False:
                     continue
@@ -725,7 +727,12 @@ def _apply_layer(
     for p in files:
         out.kept.pop(p, None)
         out.caps.pop(p, None)
-    out.caps.update(caps)
+    linked = {
+        name: caps.get(first, out.caps.get(first))
+        for name, first in roots.items()
+        if first in caps or first in out.caps
+    }
+    out.caps.update(caps | linked)
     for p in filter(trace, meta.keys() & files.keys()) if trace else ():
         out.was.setdefault(p, []).append((li, meta[p][3], kept.get(p, b"")))
     out.meta.update(meta)

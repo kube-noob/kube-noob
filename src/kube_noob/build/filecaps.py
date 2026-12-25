@@ -63,8 +63,19 @@ def named(caps: frozenset[str] | set[str]) -> str:
     return ", ".join(sorted(caps))
 
 
-def bounding(box: dict[str, Any], default: frozenset[str]) -> frozenset[str]:
-    """The most a container's programs can ever hold, by its spec and the runtime's own default."""
+def _asked(name: object, crio: bool) -> str:
+    """A name under ``capabilities`` as a runtime takes it, "" where it means nothing there. Both add ``CAP_`` to it.
+    containerd adds it to a name that has it already too (internal/cri/opts/spec_opts.go): nothing is then given or
+    dropped. CRI-O leaves such a name as it is written (toCAPPrefixed, internal/factory/container), and capitals count.
+    """
+    text = str(name)
+    if not text.upper().startswith("CAP_"):
+        return text.upper()
+    return text[4:] if crio and text.isupper() else ""
+
+
+def bounding(box: dict[str, Any], crio: bool = False) -> frozenset[str]:
+    """The most a container's programs can ever hold, by its spec and the runtime."""
     own = box.get("securityContext")
     own = own if isinstance(own, dict) else {}
     if own.get("privileged") is True:
@@ -72,8 +83,8 @@ def bounding(box: dict[str, Any], default: frozenset[str]) -> frozenset[str]:
     asked = own.get("capabilities")
     asked = asked if isinstance(asked, dict) else {}
     lists = [v if isinstance(v := asked.get(k), list) else [] for k in ("add", "drop")]
-    add, drop = ({str(c).upper().removeprefix("CAP_") for c in held} for held in lists)
-    given = set(CAPS) if "ALL" in add else set(default)
+    add, drop = ({_asked(c, crio) for c in held} for held in lists)
+    given = set(CAPS) if "ALL" in add else set(CRIO_CAPS if crio else CONTAINERD_CAPS)
     if "ALL" in drop:
         given = set()
-    return frozenset((given | (add - {"ALL"})) - (drop - {"ALL"}))
+    return frozenset((given | (add & set(CAPS))) - drop)

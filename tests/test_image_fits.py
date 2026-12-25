@@ -297,7 +297,9 @@ def test_groups_are_those_the_runtime_gives(tmp_path: Path) -> None:
     assert of("opt/more", runAsUser=1000, supplementalGroupsPolicy="Strict") == ["command-denied"]
     assert of("shut/run", runAsUser=0) == []
     assert of("shut/run", {"capabilities": {"drop": ["ALL"]}}, runAsUser=0) == ["command-denied"]
-    assert of("shut/run", {"capabilities": {"drop": ["ALL"], "add": ["CAP_DAC_OVERRIDE"]}}, runAsUser=0) == []
+    assert of("shut/run", {"capabilities": {"drop": ["ALL"], "add": ["DAC_OVERRIDE"]}}, runAsUser=0) == []
+    only_crio = pod(["/shut/run"], securityContext={"capabilities": {"drop": ["ALL"], "add": ["CAP_DAC_OVERRIDE"]}})
+    assert run(tmp_path, only_crio, held)["verdict"] == "not-determined"
     assert ids(run(tmp_path, pod(["/opt/zero"]), held, User="late")) == ["command-denied"]
     assert fits.exit_code(run(tmp_path, pod(["web"]), held, User="svc")) == 5
 
@@ -577,7 +579,7 @@ def _caps(tmp_path: Path, raw: bytes, spec: Any = None, **own: Any) -> Obj:
         (LOW, {}, True),
         (LOW, {"capabilities": {"drop": ["ALL"]}}, False),
         (LOW, {"capabilities": {"drop": ["all"]}, "runAsUser": 1000}, False),
-        (LOW, {"capabilities": {"drop": ["CAP_NET_BIND_SERVICE"]}}, False),
+        (LOW, {"capabilities": {"drop": ["net_bind_service"]}}, False),
         (LOW, {"capabilities": {"drop": ["CHOWN"]}}, True),
         (LOW, {"capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}}, True),
         (LOW, {"capabilities": {"drop": ["ALL"], "add": ["ALL"]}}, False),
@@ -641,3 +643,44 @@ def test_the_file_that_counts(tmp_path: Path) -> None:
     assert ids(run(tmp_path / "d", p, first, script)) == ["command-capability"]
     own: list[Entry] = [("usr/local/bin/job", Capable(b"#!/bin/sh\n", capable(LOW)), 0o755)]
     assert run(tmp_path / "e", p, own)["verdict"] == "fits"
+
+
+@pytest.mark.parametrize(
+    ("bits", "asked", "verdict"),
+    [
+        (LOCK, {"add": ["CAP_IPC_LOCK"]}, "not-determined"),
+        (LOCK, {"add": ["cap_ipc_lock"]}, "does-not-fit"),
+        (LOW, {"drop": ["CAP_NET_BIND_SERVICE"]}, "not-determined"),
+        (LOW, {"drop": ["cap_net_bind_service"]}, "fits"),
+        (LOW, {"drop": ["ALL"], "add": ["CAP_NET_BIND_SERVICE"]}, "not-determined"),
+    ],
+)
+def test_a_name_with_its_prefix_is_not_the_same_everywhere(tmp_path: Path, bits: int, asked: Obj, verdict: str) -> None:
+    r = _caps(tmp_path, capable(bits), capabilities=asked)
+    assert r["verdict"] == verdict and "a name goes without CAP_" in said(r)
+
+
+def test_nothing_fits_an_image_that_was_not_read_whole(tmp_path: Path) -> None:
+    layout = image(tmp_path / "img", BASE, [("usr/local/bin/web", Capable(elf(), capable(LOW)), 0o755)])
+    last = json.loads((layout / "index.json").read_text())["manifests"][0]["digest"].partition(":")[2]
+    made = json.loads((layout / "blobs/sha256" / last).read_text())["layers"][-1]["digest"].partition(":")[2]
+    (layout / "blobs/sha256" / made).write_bytes(b"spoiled")
+    for command in (["web"], ["/srv"]):
+        r = fits.report(layout, [pod(command)], ["registry.example.com/web:1.4"], None, ())
+        assert (r["verdict"], ids(r)) == ("not-determined", []) and "a layer was not read" in said(r)
+    r = fits.report(layout, [pod(["web"], securityContext={"runAsNonRoot": True})], ["registry.example.com/web:1.4"])
+    assert ids(r) == ["user-root"]  # the config was read
+
+
+@pytest.mark.parametrize(
+    "command", [["init", "--", "caddy"], ["/srv/bin/start.sh", "caddy", "run"], ["sh", "-c", "cd / && caddy run"]]
+)
+def test_a_program_that_another_one_starts(tmp_path: Path, command: list[str]) -> None:
+    layer: list[Entry] = [
+        ("usr/local/bin/caddy", Capable(elf(), capable(LOW)), 0o755), ("usr/local/bin/init", elf(), 0o755),
+    ]  # fmt: skip
+    r = run(tmp_path, pod(command, securityContext={"capabilities": {"drop": ["ALL"]}}), layer)
+    assert (r["verdict"], ids(r)) == ("not-determined", []) and "whether it starts /usr/local/bin/caddy" in said(r)
+    assert run(tmp_path / "b", pod(command), layer)["verdict"] == "fits"
+    plain = run(tmp_path / "c", pod(["sh", "-c", "caddy"], securityContext={"capabilities": {"drop": ["ALL"]}}), layer)
+    assert ids(plain) == ["command-capability"] and "whether it starts" not in said(plain)

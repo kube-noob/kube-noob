@@ -101,10 +101,10 @@ class _Report:
 
 
 def _wanted(path: str) -> bool | Callable[[IO[bytes]], bytes]:
-    from kube_noob.build.baked import PRELOAD, reader
+    from kube_noob.build.baked import reader
 
     return reader(path) or (
-        path in {_DPKG, _DIVERSIONS, "etc/passwd", PRELOAD, *_APK, *_RPM, *_OS_RELEASE}
+        path in {_DPKG, _DIVERSIONS, "etc/passwd", *_APK, *_RPM, *_OS_RELEASE}
         or path.startswith(_DPKG_D)
         or (path.startswith(_DPKG_LISTS) and path.endswith(".list"))
     )

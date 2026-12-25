@@ -34,8 +34,8 @@ RUN adduser -D -u 1000 app && addgroup -g 2000 more && addgroup app more \\
  && cp /srv/bin/static /app/shut && chmod 0644 /app/shut && chmod 0711 /srv/bin/unread \\
  && cp /srv/bin/ok /srv/bin/zero && chmod 0750 /srv/bin/zero && ln -s /app/static /srv/bin/link \\
  && ln -s /nowhere /srv/bin/broken
-RUN cd /srv/bin && for f in low later far; do cp static caps-$f; done && cp /bin/busybox caps-sh \
- && ./give caps-low 1 10 && ./give caps-later 0 10 && ./give caps-far 1 14 && ./give caps-sh 1 0 \
+RUN cd /srv/bin && for f in low later far raw; do cp static caps-$f; done \
+ && ./give caps-low 1 10 && ./give caps-later 0 10 && ./give caps-far 1 14 && ./give caps-raw 1 13 \
  && ln caps-low caps-twin && rm give
 ENV PATH=/srv/bin:/bin:/usr/bin
 WORKDIR /srv
@@ -64,6 +64,8 @@ IMAGES = {
     "entry": 'ENTRYPOINT ["ok"]\nCMD ["x"]\n',
 }
 WAITS = ["sleep", "600"]
+#: What containerd, which kind has, and CRI-O do differently, and whether it runs here: the answer is not determined
+EITHER = {"cap-of-one-runtime": True, "cap-prefixed": False}
 
 
 def run(*words: str, cwd: Path | None = None, stdin: str | None = None) -> str:
@@ -97,7 +99,7 @@ def files(home: Path) -> None:
         "empty": "",
     }
     texts |= {"by-shut": "#!/app/shut\n", "by-linked": "#!/app/linked\n", "by-other": "#!/srv/bin/other\n"}
-    texts |= {"by-caps": "#!/srv/bin/caps-sh sh\nexit 0\n"}
+    texts |= {"by-caps": "#!/srv/bin/caps-low\n"}
     texts |= {"env-more": "#!/usr/bin/env sh -e\nexit 0\n", "env-linked": "#!/usr/bin/env linked\n"}
     texts |= {"by-self": "#!/srv/bin/by-self\n", "no-name": "#!\n", "tab": "#!/bin/sh\x0b-e\nexit 0\n"}
     for name, text in texts.items():
@@ -146,6 +148,8 @@ def cases() -> dict[str, tuple[str, Obj]]:
         "cap-not-by-default": ("base", {"command": ["caps-far"]}),
         "cap-added": ("base", {"command": ["caps-far"], **caps(add=["IPC_LOCK"])}),
         "cap-privileged": ("base", {"command": ["caps-far"], "securityContext": {"privileged": True}}),
+        "cap-prefixed": ("base", {"command": ["caps-far"], **caps(add=["CAP_IPC_LOCK"], drop=["ALL"])}),
+        "cap-of-one-runtime": ("base", {"command": ["caps-raw"]}),
         "cap-other-name": ("base", {"command": ["caps-twin"], **caps(drop=["ALL"])}),
         "cap-in-shell": ("base", {"command": ["sh", "-c", "caps-low"], **caps(drop=["ALL"])}),
         "cap-interpreter": ("base", {"command": ["by-caps"]}),
@@ -258,6 +262,8 @@ def main() -> int:
     for name in pods:
         verdict = said[name]["verdict"]
         right = verdict == ("fits" if got[name] else "does-not-fit")
+        if name in EITHER:
+            right = verdict == "not-determined" and got[name] is EITHER[name]
         differ += not right
         found = [f["title"] for c in said[name]["containers"] for f in c["findings"]]
         does = "works" if got[name] else "does not"
