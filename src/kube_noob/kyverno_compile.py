@@ -1659,6 +1659,7 @@ def _compile_conditional(
     from kube_noob import kyverno_conditions as kcond
     from kube_noob import kyverno_context as kctx
     from kube_noob import kyverno_foreach as kfor
+    from kube_noob import kyverno_images as kimg
     from kube_noob import kyverno_jmespath as kjmes
     from kube_noob import kyverno_patterns as kpat
 
@@ -1779,7 +1780,13 @@ def _compile_conditional(
         matched = match_expression(rule, replace(asked_of, root="object"), namespace)
     whole = now if gone == now or not deletes else f'(request.operation == "DELETE" ? {gone} : {now})'
     variables = [*({"name": n, "expression": e} for n, e in asked), {"name": "status", "expression": whole}]
-    told = len(variables)
+    if any("variables.images" in v["expression"] for v in variables):
+        if rule.get("imageExtractors"):
+            raise Refused("images taken by imageExtractors of its own")
+        variables.insert(0, {"name": kimg.NAME, "expression": kimg.table()})
+        c.notes.append(f"an image without a registry is taken to be of {kimg.REGISTRY}, Kyverno's own default")
+        c.notes.append("needs a Kubernetes whose CEL can make a map (transformMapEntry): 1.33 or newer")
+    told, so_far = len(variables), len(asked)
     passed = f"variables.status != {FAIL}"
     no_error = f"variables.status != {ERROR}"
     allow_existing = validate.get("allowExistingViolations", True) is not False
@@ -1808,7 +1815,7 @@ def _compile_conditional(
                 f"for the object as it was, the rule has {exc}"
             )
         if before != "false" and earlier:
-            variables += [{"name": n, "expression": e} for n, e in asked[told - 1 :]]
+            variables += [{"name": n, "expression": e} for n, e in asked[so_far:]]
             variables.append({"name": "before", "expression": earlier})
             was_wrong = f'request.operation == "UPDATE" && oldObject != null && variables.before == {FAIL}'
             was_wrong += "" if before == "true" else f" && ({before})"

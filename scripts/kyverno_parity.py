@@ -451,6 +451,7 @@ class Conditions:
             path = r.choice([
                 f"request.object.{key()}[?{key()} == '{{{{ {inner} }}}}']", f"'{{{{ {inner} }}}}-x'",
                 f"contains(request.object.{key()}, '{{{{{inner}}}}}')",
+                f'request.object.{key()}."{{{{{inner}}}}}"', f'request.object."{{{{ {inner} }}}}".{key()}',
             ])  # fmt: skip
         return path
 

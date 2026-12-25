@@ -132,6 +132,9 @@ def _either(was: Val, now: Val, name: str, out: Loaded, names: Any) -> Val:
         "it is not known which of the two values Kyverno holds the old object to"
     )
     fails = was.fails or now.fails
+    if not was.miss and not now.miss:
+        cel = f"[{was.cel}].map({a}, [{now.cel}].map({b}, {a} == {b} ? {a} : dyn({kj.UNDECIDED}))[0])[0]"
+        return Val(cel, fails=fails, kind=was.kind if was.kind == now.kind else "")
     return Val(cel, True, errs=True, fails=fails, unordered=was.unordered or now.unordered)
 
 

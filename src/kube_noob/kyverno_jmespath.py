@@ -553,6 +553,8 @@ class Writer:
     def _loaded(self, text: str, made: Val, read: set[str]) -> Val:
         if _MARKED.search(text) and self.world.fragile():
             raise Unwritten("a variable inside another, beside a context entry that may have no value")
+        if mentions(text, "images") and "images" not in read and not self.world.obj_null:
+            raise Unwritten("an expression that has the word images in it by chance, which has Kyverno load them")
         guards = []
         for name in self.world.entries:
             val, said = self.world.bound[name], mentions(text, name)
@@ -643,6 +645,8 @@ class Writer:
         from kube_noob import kyverno_compile as kc
 
         name = str(node.value[0])
+        if _MARK in name:
+            return self._found_under(name, cur)
         if cur.where == "root":
             if name in self.world.bound:
                 self.read.add(name)
@@ -650,6 +654,9 @@ class Writer:
                 if val.where.startswith("!"):  # an entry of the context that cannot be had, asked for only now
                     raise Unwritten(val.where[1:])
                 return val
+            if name == "images":  # see `kyverno_images`: made of the object that is sent, and none is for a deletion
+                self.read.add(name)
+                return Val("[]" if self.world.obj_null else "variables.images", miss=True)
             if name in {"serviceAccountName", "serviceAccountNamespace"} and not self.world.cli:
                 # Kyverno cuts off as many characters as the prefix has, whatever they are.
                 u, g = self.names.new("u"), self.names.new("g")
@@ -709,6 +716,20 @@ class Writer:
         if cur.shape == "map?":
             return Val(f"({c} == null ? [dyn(null)] : {there})", miss=True, objnum=cur.objnum)
         return Val(f"(type({c}) == map ? {there} : [dyn(null)])", miss=True, objnum=cur.objnum)
+
+    def _found_under(self, name: str, cur: Val) -> Val:
+        """A field whose name another variable gives: ``config.data."{{request.namespace}}"``."""
+        if cur.where == "configMap" or (cur.where and cur.where not in {"nothing"}):
+            raise Unwritten("a variable inside the name of a field of the request itself")
+        if cur.where == "nothing":
+            return Val("[]", miss=True)
+        key, k, c = self.spliced(name, quoted=True), self.names.new("k"), cur.cel
+        text = f"string({key.cel}[0])" if key.miss else f"string({key.cel})"
+        there = f"({k} in {c} ? [{c}[{k}]] : [])"
+        held = f"(type({c}) == map ? {there} : [dyn(null)])"
+        # A quote in it would end the name early: not followed.
+        cel = f"[{text}].map({k}, {k}.contains('\"') ? {UNDECIDED} : {held})[0]"
+        return Val(cel, miss=True, objnum=cur.objnum)
 
     def _of_request(self, name: str) -> Val:
         """What else the webhook puts in ``request``: the AdmissionRequest, in which an empty text is left out."""
