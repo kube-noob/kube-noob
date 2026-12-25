@@ -775,7 +775,7 @@ _UNITS = {"ns": 1, "us": 10**3, "µs": 10**3, "μs": 10**3, "ms": 10**6, "s": 10
 _TOO_LONG = CelError("invalid duration: it does not fit 64 bits of nanoseconds")
 
 
-def _duration(text: Any) -> dt.timedelta:
+def _duration(text: Any) -> Duration:
     """Go's ``time.ParseDuration``, to the nanosecond: ``1h30m``, ``.5s``, ``1.h``, a bare ``0``, and nothing else."""
     if isinstance(text, Duration):
         return text
@@ -1430,6 +1430,10 @@ class _Run:
             if name == "or" and len(args) == 1 and isinstance(args[0], Opt):
                 return value if value.has else args[0]
             raise CelError(f"no such overload: optional.{name}")
+        if name == "orValue" and len(args) == 1:
+            return value  # of a value that is no optional, the API server gives the value itself
+        if name in {"hasValue", "value"} and not args:
+            raise CelError(f"no such overload: {name}({type_name(value)})")
         if isinstance(value, str):
             return self.string_method(name, value, args)
         if isinstance(value, list):
@@ -1647,6 +1651,11 @@ def _works(make: Callable[[Any], Any], value: Any) -> bool:
     except CelError:
         return False
     return True
+
+
+def duration(text: str) -> Duration:
+    """Go's ``time.ParseDuration``; a :class:`CelError` where Go has an error."""
+    return _duration(text)
 
 
 def evaluate(source: str, names: Mapping[str, Any]) -> Any:

@@ -114,6 +114,8 @@ class Decision:
     unknown: list[str] = field(default_factory=list)
     #: Policies that looked at the object, whatever they said.
     matched: list[str] = field(default_factory=list)
+    #: Match conditions that were false, by name: why a policy that was shown the request did not look at it.
+    unmet: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -425,6 +427,7 @@ def _one(
             out.violations.append(Violation(name, bname, f"a match condition failed: {exc}", actions, expression, True))
             return verdict
         if got is not True:
+            out.unmet.append(str(c.get("name") if isinstance(c, dict) else ""))
             return "not-matched"
     failed = untold = False
     for v in spec.get("validations") or []:
@@ -463,6 +466,17 @@ def _message(v: Obj, names: Mapping[str, Any], expression: str, error: str) -> s
     return said.strip() if isinstance(said, str) and said.strip() else f"failed expression: {expression.strip()}"
 
 
+def variables(policy: Obj, req: Request, params: Any = None) -> cel.Lazy:
+    """The policy's ``variables`` for one request, each worked out when it is read."""
+    spec = policy.get("spec") or {}
+    names = _names(req, resource_of(req.target), params, isinstance(spec.get("paramKind"), dict))
+    sources = {
+        str(v.get("name")): str(v.get("expression") or "")
+        for v in spec.get("variables") or [] if isinstance(v, dict)
+    }  # fmt: skip
+    return cel.lazy(sources, names)
+
+
 def decide_all(
     policies: Sequence[Obj], bindings: Sequence[Obj], req: Request, params: Iterable[Obj] | None = None
 ) -> Decision:
@@ -475,6 +489,7 @@ def decide_all(
         total.violations += d.violations
         total.unknown += d.unknown
         total.matched += d.matched
+        total.unmet += d.unmet
         total.notes += d.notes
         seen.append(d.outcome)
     for o in _WORST_FIRST:
@@ -484,4 +499,4 @@ def decide_all(
     return total
 
 
-__all__ = ["BUILT_IN", "Decision", "Request", "Violation", "decide", "decide_all", "resource_of"]
+__all__ = ["BUILT_IN", "Decision", "Request", "Violation", "decide", "decide_all", "resource_of", "variables"]
