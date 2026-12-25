@@ -54,7 +54,7 @@ POLICIES = [
                          "skipImageReferences": ["vimg.test/app-skipped*"], "mutateDigest": False,
                          "attestors": attestor()}]),
     policy("vimg-loose", [{"imageReferences": ["vimg.test/loose/*"], "mutateDigest": False, "verifyDigest": False,
-                           "attestors": attestor()}]),
+                           "skipImageReferences": ["vimg.test/loose/free*"], "attestors": attestor()}]),
     policy("vimg-digest", [{"imageReferences": ["vimg.test/pinned/*"], "mutateDigest": False, "required": False}]),
     policy("vimg-two", [{"imageReferences": ["vimg.test/two/*"], "mutateDigest": False, "attestors": attestor()},
                         {"imageReferences": ["vimg.test/two/b*"], "mutateDigest": False, "attestors": attestor()}]),
@@ -87,7 +87,7 @@ IMAGES: list[tuple[str, bool]] = [
     ("vimg.test/app:v1", False), ("vimg.test/app", False), (f"vimg.test/app2@{A}", False),
     (f"vimg.test:5000/deep/er/app@{B}", True), (f"vimg.test:5000/deep/er/app@{A}", False),
     ("vimg.test:5000/deep/er/app:tag", False), (f"localhost/vimgapp@{C}", True), ("localhost/vimgapp", False),
-    (f"vimg.test/app-skipped@{C}", True), ("vimg.test/app-skipped:any", True), (f"vimg.test/elsewhere@{C}", True),
+    (f"vimg.test/app-skipped@{C}", True), ("vimg.test/app-skipped:any", False), (f"vimg.test/elsewhere@{C}", True),
     ("vimg.test/elsewhere", True), ("busybox", True), (f"VIMG.test/app@{A}", True),
     # A digest that is not sha256, not lower case, or not a digest; a reference that is none.
     ("vimg.test/app@sha512:" + "a" * 128, False), ("vimg.test/app@sha256:" + "A" * 64, False),
@@ -96,6 +96,7 @@ IMAGES: list[tuple[str, bool]] = [
     ("busy box", False), (f"busybox@{A}@{A}", False), ("UPPER", False), ("elsewhere.test/x@sha256:abc", False),
     # A rule that does not ask for a digest still gets none past the written policy, and says so.
     (f"vimg.test/loose/app@{A}", True), ("vimg.test/loose/app:v1", False), (f"vimg.test/loose/app@{B}", False),
+    ("vimg.test/loose/free:any", True), (f"vimg.test/loose/free@{C}", True),
     # A rule with no attestor: a digest is asked for and nothing else.
     (f"vimg.test/pinned/x@{C}", True), ("vimg.test/pinned/x:v1", False), ("vimg.test/pinned/x", False),
     # Two entries: an image both cover must be verified for both.
