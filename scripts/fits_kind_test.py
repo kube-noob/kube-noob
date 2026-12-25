@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold `kube-noob build fits` to a real node (G647).
+"""Hold `kube-noob build fits` to a real node (G650).
 
 It builds a few images, asks the command about pods that use them, and then starts the same pods on a kind cluster. What
 it says does not fit must not run there, and what it says fits must.

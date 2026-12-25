@@ -1,6 +1,6 @@
 name: fits
 
-# What `build fits` says of pods and images, against what the same pods do on a node (G647). Its own workflow, because it
+# What `build fits` says of pods and images, against what the same pods do on a node (G650). Its own workflow, because it
 # builds images, which no job of ci does.
 on:
   push:

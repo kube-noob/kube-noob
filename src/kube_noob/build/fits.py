@@ -1,4 +1,4 @@
-"""``kube-noob build fits``: whether an image has what a pod asks it to run (G647).
+"""``kube-noob build fits``: whether an image has what a pod asks it to run (G650).
 
 A manifest and an image are written by different people, and nothing holds one to the other before a node does. Then the
 container does not start, or its health check fails for ever, and the message is ``no such file or directory``. This
@@ -309,7 +309,7 @@ def _interpreter(line: bytes) -> tuple[str, str] | None:
     end = buf.find(b"\n")
     if end < 0:
         name = buf[2:-1].lstrip(b" \t")
-        if not name or not re.search(rb"[ \t\0]", name):
+        if not name or not any(end_ in name for end_ in (b" ", b"\t", b"\0")):
             return None
         end = _LINE - 1
     held = buf[2:end].strip(b" \t")
@@ -524,8 +524,8 @@ class _Judge:
         if got.how != "there" and "/" not in name and not plain:
             self.open(
                 what,
-                f"{what}: whether {name} is found, because its PATH is not known: a ConfigMap, a variable or a file that "
-                "a shell reads can set it",
+                f"{what}: whether {name} is found, because its PATH is not known: a ConfigMap, a variable or a file "
+                "that a shell reads can set it",
             )
         elif got.how == "covered":
             self.open(what, f"{what}: whether {name} is there, because a volume is mounted where it would be")

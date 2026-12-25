@@ -1,4 +1,4 @@
-"""`kube-noob build fits` (G647): whether an image has the programs and the user a pod asks it for."""
+"""`kube-noob build fits` (G650): whether an image has the programs and the user a pod asks it for."""
 
 from __future__ import annotations
 

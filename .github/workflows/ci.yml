@@ -1108,6 +1108,9 @@ jobs:
         run: python scripts/rehearse_kind_test.py --image "$NODE_IMAGE" --out rehearse.json
         env:
           NODE_IMAGE: ${{ matrix.node }}
+      - name: A pod is cut off, its tokens are ended, and what respond says of it is what happens (G645)
+        if: ${{ !cancelled() }}
+        run: python scripts/respond_kind_test.py --out respond.json
       - name: Pods ask for things and three are changed behind their back, and the node's kernel says which (G634)
         if: ${{ !cancelled() }}
         run: python scripts/applied_kind_test.py --out applied.json
@@ -1121,6 +1124,7 @@ jobs:
             plan-crowd.json
             rehearse.json
             applied.json
+            respond.json
           if-no-files-found: ignore
 
   e2e-kind:
