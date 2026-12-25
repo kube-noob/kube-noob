@@ -65,6 +65,8 @@ class Lookup:
     now: str | None = None
     #: The namespace of a namespaced policy, which may look up nothing outside it.
     namespace: str = ""
+    #: An object that is asked about as if it were not there yet, and so is in no answer.
+    coming: Obj | None = None
 
     @property
     def whole(self) -> bool:
@@ -90,11 +92,18 @@ class Lookup:
             found = self.source.find(api_version, kind, space, name)
         except kg.Unread as exc:
             raise kv.NotFollowed(str(exc)) from exc
-        if found is not None:
+        if found is not None and not self._coming(found):
             return found
-        if self.whole:
+        if self.whole or found is not None:
             raise kv.KyvernoError(f"{where} not found")
         raise kv.NotFollowed(f"{where}, which the rule looks up and which is not among {self.source.described}")
+
+    def _coming(self, o: Obj) -> bool:
+        def about(x: Obj) -> tuple[Any, ...]:
+            meta = kg._meta(x)
+            return x.get("apiVersion"), x.get("kind"), meta.get("namespace"), meta.get("name")
+
+        return self.coming is not None and about(o) == about(self.coming)
 
     # -- a call of the API server --------------------------------------------------------------------------------------
 
@@ -128,14 +137,12 @@ class Lookup:
         return self._list(version, kind, space, dict(asked), len(asked), shown)
 
     def _kind(self, api_version: str, plural: str, shown: str) -> tuple[str, bool]:
-        group, _, version = api_version.rpartition("/")
+        group = api_version.rpartition("/")[0]
         if plural != plural.lower():
             # The path of a resource is in small letters, and the API server knows no other.
             raise kv.KyvernoError(f"{shown}: the server could not find the requested resource")
-        for (g, kind), (called, namespaced, served) in vap.BUILT_IN.items():
+        for (g, kind), (called, namespaced, _) in vap.BUILT_IN.items():
             if g == group and called == plural:
-                if served != version:
-                    raise kv.NotFollowed(f"a call of {shown}: {kind} is read here as {served} only")
                 return kind, namespaced
         for o in self._every("apiextensions.k8s.io/v1", "CustomResourceDefinition"):
             said = o.get("spec")
@@ -163,7 +170,14 @@ class Lookup:
     def _held(self, o: Obj, kind: str) -> Any:
         meta = kg._meta(o)
         where = f"{kind} {str(meta.get('namespace')) + '/' if meta.get('namespace') else ''}{meta.get('name')}"
-        return kg.held(o, self.source.live, False, where)
+        if self.source.live:
+            return kg.held(o, True, False, where)
+        # From a file an object is taken as it is written, but for what only a cluster has: a status, a uid, a time.
+        value = kv.read(kg.stored(o, False))
+        for path in (*(f"metadata.{k}" for k in kg.SERVER_METADATA), "status"):
+            why = f"{path} of {where}, which the API server sets and the file does not hold"
+            value = kg._without(value, path.split("."), False, why)
+        return kg._raised(value, where)
 
     def _list(self, api_version: str, kind: str, space: str, asked: Mapping[str, str], n: int, shown: str) -> Any:
         if set(asked) - {"labelSelector", "fieldSelector"} or n != len(asked):
@@ -187,7 +201,7 @@ class Lookup:
         kept = []
         for o in found:
             meta = kg._meta(o)
-            if space and str(meta.get("namespace") or "") != space:
+            if (space and str(meta.get("namespace") or "") != space) or self._coming(o):
                 continue
             if _labelled(kg.stored(o, self.source.live), asked.get("labelSelector")) and _fits(
                 meta, asked.get("fieldSelector")

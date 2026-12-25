@@ -3742,6 +3742,52 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pad.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
     _exception_option(pad)
     pad.add_argument("--no-pods", action="store_true", help="do not ask about the pod of each controller")
+    psc = psub.add_parser(
+        "scan",
+        help="What do Kyverno policies say of everything that is there? Each rule on each object, and PolicyReports",
+        description="Asks each validate rule of legacy Kyverno policies about each object among the manifests, or in "
+        "the cluster with --cluster-enabled (read-only), as Kyverno's reports controller does, and needs no Kyverno. "
+        "A rule is decided by the admission policy it compiles to. One that no admission policy can hold, such as one "
+        "that looks up other objects, is worked out from the objects given: an apiCall in its context is answered by "
+        "them. A list it asks for is every object of that kind there is, so from files it is answered only with "
+        "--complete, which says that the files hold them all. Every rule has a row with how many objects it looked "
+        "at, also one that looked at none, and what could not be determined is counted and named. --report writes one "
+        "PolicyReport for each object to a file. Exit codes: 0 every rule passes, warns or is skipped on every object, "
+        "1 a rule fails or ends in an error, 5 neither and something is not determined, 2 a usage error. "
+        "Example: kube-noob policy scan -p policies/ -f k8s/ --report reports.yaml",
+    )
+    psc.add_argument("-p", "--policy", action="append", required=True, help="the Kyverno policies: YAML or a directory")
+    psc.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
+    psc.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the kinds the rules look up, so what is not there does not exist",
+    )
+    _exception_option(psc)
+    psc.add_argument("--report", default=None, metavar="FILE", help="write a PolicyReport for each object here as YAML")
+    psc.add_argument(
+        "--report-api",
+        choices=["wgpolicyk8s.io/v1alpha2", "openreports.io/v1alpha1"],
+        default="wgpolicyk8s.io/v1alpha2",
+        help="the API the reports are written for (default wgpolicyk8s.io/v1alpha2, which Policy Reporter reads)",
+    )
+    psc.add_argument(
+        "--at", default=None, metavar="TIME",
+        help="the time of the run as RFC 3339, for time_now_utc() and for the reports, which else have none",
+    )  # fmt: skip
+    psc.add_argument(
+        "-n", "--namespace", default="default",
+        help="with -f: the namespace of objects that name none, as kubectl apply -n (default: default)",
+    )  # fmt: skip
+    psc.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace to leave alone (repeat); kyverno-defaults for the four Kyverno's own configuration names",
+    )
+    psc.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
     pma = psub.add_parser(
         "materialize",
         help="Kyverno's generate rules as files for Git, and a check for what is missing or has drifted",
@@ -6826,6 +6872,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
         return _policy_admit(a, fmt)
+    if a.policy_cmd == "scan":
+        return _policy_scan(a, s, fmt)
     if a.policy_cmd == "materialize":
         return _policy_materialize(a, s, fmt)
     if a.policy_cmd == "cleanup":
@@ -7497,6 +7545,68 @@ def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any,
             s = s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": a.context})})
         source = kg.LiveSource(impact.LiveWorld(get_backend(s)))
     return policies, source, skipped, a.at
+
+
+def _policy_scan(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy scan` (G662)."""
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_scan as ks
+    from kube_noob import kyverno_vars as kv
+    from kube_noob import vap
+    from kube_noob.yamlio import dump_yaml
+
+    policies, source, skipped, now = _kyverno_inputs(a, s)
+    if a.complete and not a.file:
+        raise ConfigError("--complete is about files (-f): a cluster holds all it has")
+    excepting, notes = _policy_exceptions(a.exceptions, policies)
+    options = ks.Options(a.complete, now, skipped, tuple(excepting))
+    try:
+        report = ks.scan(policies, source, options)
+    except kc.Refused as exc:
+        raise ConfigError(str(exc)) from exc
+    if not report["rules"]:
+        raise ConfigError("no validate rule of a kyverno.io ClusterPolicy or Policy among the policy files")
+    if a.report:
+        seconds = kv._instant(kv._time(now)) // 1_000_000_000 if now else None
+        made = ks.policy_reports(report, a.report_api, seconds)
+        Path(a.report).write_bytes("".join("---\n" + dump_yaml(r) for r in made).encode("utf-8"))
+    summary = report["summary"]
+    limits = ["asked as Kyverno's background scan asks: each object as one that is made now, by nobody"]
+    if not source.live:
+        limits.append("decided on each object as written: the API server fills in defaults before anybody asks")
+    rows = []
+    for x in report["results"]:
+        meta = vap.meta(x.object)
+        row = {"policy": x.policy, "rule": x.rule, "result": x.word, "kind": str(x.object.get("kind")),
+               "name": str(meta.get("name")), "namespace": str(meta.get("namespace") or "")}  # fmt: skip
+        if x.message:
+            row["message"] = x.message
+        rows.append(row)
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": summary, "results": rows, "rules": report["rules"],
+                                "notes": notes, "limits": limits}  # fmt: skip
+        if report["unread"]:
+            body["notRead"] = report["unread"]
+        _emit({**body, "report": a.report} if a.report else body, fmt)
+        return ks.exit_code(report)
+    for r in rows:
+        if r["result"] in {"fail", "warn", "error", "undetermined"}:
+            where = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
+            word = "not determined" if r["result"] == "undetermined" else r["result"]
+            _tprint(sanitize.one_line(f"{word}: {where}: {r['policy']} / {r['rule']}: {r.get('message', '')}"))
+    for line in report["unread"]:
+        _tprint(sanitize.one_line(f"not read: {line}"))
+    idle = [f"{r['policy']} / {r['rule']}" for r in report["rules"] if not r["objects"] and "notRead" not in r]
+    if idle:
+        shown = ", ".join(idle[:8]) + (f" and {len(idle) - 8} more" if len(idle) > 8 else "")
+        _tprint(sanitize.one_line(f"looked at no object: {shown}"))
+    said = ", ".join(f"{summary[w]} {'not determined' if w == 'undetermined' else w}" for w in ks.WORDS if summary[w])
+    _tprint(f"{summary['rules']} rules of {summary['policies']} policies on {summary['source']}: {said or 'no result'}")
+    if a.report:
+        _tprint(f"wrote {a.report}; nothing is applied")
+    for line in [*notes, *limits]:
+        _tprint(sanitize.one_line(f"note: {line}"))
+    return ks.exit_code(report)
 
 
 def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:

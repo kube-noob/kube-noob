@@ -86,7 +86,9 @@ class _Reading:
         self.policy, self.rule, self.o, self.source, self.options = policy, rule, o, source, options
         self.whole = whole
         meta = kg._meta(o)
-        request: Obj = {"object": kg.held(o, source.live, whole, "the object"), "operation": "CREATE"}
+        # An object from a file is asked about as it is written, as `kyverno apply` does and as the compiled rule is.
+        seen = kg.held(o, True, whole, "the object") if source.live else as_written(kg.stored(o, False), whole)
+        request: Obj = {"object": seen, "operation": "CREATE"}
         request["namespace"] = str(meta.get("namespace") or "")
         if o.get("kind") == "Namespace" and not options.cli:
             request["namespace"] = str(meta.get("name") or "")  # what the API server says when one is created
@@ -112,7 +114,10 @@ class _Reading:
             if pictures is not None:
                 root["images"] = pictures
         space = str((policy.get("metadata") or {}).get("namespace") or "") if policy.get("kind") == "Policy" else ""
-        lookup = kl.Lookup(source, options.complete, options.now, space)
+        # Kyverno asks a policy with `background: false` only when an object is made, and then the object is in no list
+        # yet. A rule that wants a host to be nobody else's would else find the object itself.
+        made_now = not options.cli and (policy.get("spec") or {}).get("background") is False
+        lookup = kl.Lookup(source, options.complete, options.now, space, o if made_now else None)
         self.names = kl.Names.of(kv.Partial(root, {} if options.cli else hidden, "the context"), lookup,
                                  rule.get("context"))  # fmt: skip
 
@@ -233,6 +238,10 @@ class _Reading:
         return _Answer("error", f"failed to evaluate list: {failed}") if failed else None
 
 
+def as_written(o: Obj, whole: bool) -> Any:
+    return kv.read(kg._integral(o) if whole else o, whole=whole)
+
+
 def images(o: Obj, live: bool) -> Any:
     """The variable ``images`` for an object, or nothing where it has none."""
     names = vap._names(vap.Request(unknown(o) if live else o), vap.resource_of(o), None, False)
@@ -340,12 +349,7 @@ def _decide(r: _Rule, o: Obj, source: kg.Source, options: Options) -> tuple[_Ans
     try:
         return worked_out(r.policy, r.rule, o, source, options), True
     except Unsettled as exc:
-        told = str(exc)
-        if r.compiled.refused and told != r.compiled.refused:
-            told = f"{told} (as an admission policy: {r.compiled.refused})"
-        elif r.compiled.objects:
-            told = f"{why}; worked out here: {told}"
-        raise Unsettled(told) from exc
+        raise Unsettled(f"{why}; worked out here: {exc}" if r.compiled.objects else str(exc)) from exc
 
 
 def scan(policies: Iterable[Any], source: kg.Source, options: Options | None = None) -> dict[str, Any]:
