@@ -12,6 +12,7 @@ on:
       - "src/kube_noob/kyverno_compile.py"
       - "src/kube_noob/kyverno_conditions.py"
       - "src/kube_noob/kyverno_context.py"
+      - "src/kube_noob/kyverno_exceptions.py"
       - "src/kube_noob/kyverno_foreach.py"
       - "src/kube_noob/kyverno_image_parts.py"
       - "src/kube_noob/kyverno_jmespath.py"
@@ -127,12 +128,12 @@ jobs:
       - name: Every policy of the library with its test objects, and made-up rules, on objects made, updated and deleted
         run: |
           python scripts/kyverno_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
-            --fuzz 60 --conditions 25 --operations 15 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
+            --fuzz 60 --conditions 25 --operations 15 --exceptions 10 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
             --json parity.json
       - name: The mutate rules of the library and made-up ones, and what each leaves of an object
         run: |
           python scripts/kyverno_mutate_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
-            --fuzz 12 --existing 4 --seed "${GITHUB_RUN_NUMBER}000" --json mutate-parity.json
+            --fuzz 12 --existing 4 --exceptions 4 --seed "${GITHUB_RUN_NUMBER}000" --json mutate-parity.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

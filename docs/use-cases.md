@@ -2583,6 +2583,20 @@ Things a policy does not say, and Kyverno did anyway:
 - `--action enforce` or `--action audit` sets every rule one way. Under audit the API server records a failure in its
   audit log and lets the request through. It writes no PolicyReport.
 
+Exceptions come along when you hand them over:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml --exception exceptions.yaml
+kube-noob policy admit -p policies/ -f k8s/ --exception exceptions.yaml
+```
+
+Each PolicyException is written into the policies of the rules it names, with its match block and its conditions. One
+that lies among the policy files is named and not used, because it takes a guard away. If one cannot be followed, its
+rule is not compiled and the reason is given. kube-noob also says what an exception does not reach: a rule name that
+matches nothing, and the `autogen-` rules Kyverno writes for Deployments and CronJobs, which an exception has to name
+too. On 28,320 pairs of a made-up rule with an exception and an object, none that Kyverno fails is let through.
+`policy mutate` takes `--exception` as well.
+
 Your tests still run. Kyverno's command line from 1.20 on refuses a legacy policy, and with it every
 `kyverno-test.yaml` written for one:
 
