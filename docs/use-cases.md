@@ -1940,6 +1940,54 @@ which `respond` names but does not judge. It cannot say whether somebody is in t
 evidence for that. CI cuts off pods on a real cluster, tries the usual advice first to see it fail, and checks which
 tokens the API server still takes.
 
+### How would I know that somebody is looking for credentials?
+
+Leave one to be found. A decoy is a ServiceAccount that may do nothing and the Secret with its token. Nobody has a
+reason to touch either, so whoever does is worth a question.
+
+```bash
+kube-noob --cluster-enabled decoy make shop/deployer > decoy.yaml
+```
+
+Pick a name that looks worth stealing. Before it prints anything, it works out from the roles of the cluster that the
+token would open nothing, and it names the accounts that could find it. If every account there has rights by a group, it
+refuses and says which. Nothing in the file says what it is, so keep the name out of your repository. Apply the file, then
+read the Secret once yourself, to see that the log would show it:
+
+```bash
+kubectl -n shop get secret deployer-token -o name
+kube-noob decoy check shop/deployer --audit-log audit.log --tested-by kubernetes-admin
+```
+
+It names who read the Secret and from which pod, and the address from which its token was used. It says quiet only when
+your own touch is in the log and the log goes on for ten minutes after it without a gap. Give the name of a tool that
+reads every Secret by its name, such as a backup, with `--expected`. Google's Cloud Logging export is not
+read, and is said not to be. It exits 0 when quiet, 1 when touched and 5 when it could not be told. For a pod that it names, go on with `respond`, as above.
+
+An intruder who lists all Secrets at once is not counted, because controllers do the same all day. The accounts that did
+are listed. Using the token gives them away.
+
+### Did anybody take a guard down, and what got in meanwhile?
+
+Somebody deletes a webhook to get a deployment through and means to put it back. An intruder does the same. Both are
+requests, so the audit log has them:
+
+```bash
+kube-noob posture lowered --audit-log audit.log --before yesterday/ -f today/
+```
+
+It covers admission webhooks and policies, Kyverno, Gatekeeper, NetworkPolicies, Tetragon's policies, OpenShift's
+SecurityContextConstraints, the Pod Security label of namespaces, and the engines themselves when they are deleted or
+scaled to nothing. For each one that was deleted or weakened, it says who did it, from which address, and whether it is
+back as it was. For a guard at the door it lists the workloads that were created or changed while it was down. Putting
+it back does not look at those again, so check them.
+
+Both exports are optional. What was changed is in the log only where the audit policy writes request bodies, and how a
+guard was before is there only if the log goes back that far. Without that, and where a change is one it does not
+understand, it says so and does not guess. The two exports settle most of these. It exits 0 when no guard was lowered or
+each one is back, 1 when one is not, and 5 when it could not be told. Who could do it tomorrow is what `posture
+off-switch` answers.
+
 ### If somebody takes one node, what else do they get?
 
 Whoever escapes a container onto its node can read the token of every pod there. So one escape costs every account that
