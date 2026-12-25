@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from kube_noob.build import contents, diff, inventory, oci
+from kube_noob.vuln import rpmver
 
 MIRROR = "public.ecr.aws/docker/library"
 #: Two versions of each image, the older first
@@ -28,7 +29,7 @@ PAIRS = {
 }
 ASK = {
     "dpkg": ["dpkg-query", "-W", "-f", "${Package} ${Version} ${Architecture} ${db:Status-Status}\\n"],
-    "apk": ["sh", "-c", "sed -n 's/^P:/P /p;s/^V:/V /p;s/^A:/A /p' /lib/apk/db/installed; echo; apk info -v | sort"],
+    "apk": ["sh", "-c", "echo; echo; apk info -v | sort"],
     "rpm": ["rpm", "-qa", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\\n"],
 }
 BAD: list[str] = []
@@ -49,6 +50,7 @@ def expect(title: str, ok: bool, detail: object) -> None:
 
 
 def layout(image: str, at: Path) -> Path:
+    at.parent.mkdir(parents=True, exist_ok=True)
     run("docker", "pull", "-q", image)
     run("skopeo", "copy", f"docker-daemon:{image}", f"oci:{at}")
     return at
@@ -61,8 +63,8 @@ def told(kind: str, image: str) -> set[str]:
         return {line for line in out.rpartition("\n\n")[2].splitlines() if line}
     rows = [line.split() for line in out.splitlines()]
     if kind == "dpkg":
-        return {f"{r[0]} {r[1]}" for r in rows if r[-1] == "installed"}
-    return {f"{r[0]} {r[1]}" for r in rows if r[0] != "gpg-pubkey"}
+        return {" ".join(r[:3]) for r in rows if r[-1] == "installed"}
+    return {" ".join(r[:3]) for r in rows if r[0] != "gpg-pubkey"}
 
 
 def said(kind: str, at: Path) -> tuple[set[str], inventory.Inventory]:
@@ -72,8 +74,8 @@ def said(kind: str, at: Path) -> tuple[set[str], inventory.Inventory]:
     if kind == "apk":
         return {f"{p.name}-{p.version}" for p in held.packages}, held
     if kind == "rpm":
-        return {f"{p.name} {p.version if ':' in p.version else f'0:{p.version}'}" for p in held.packages}, held
-    return {f"{p.name} {p.version}" for p in held.packages}, held
+        return {f"{p.name} {p.version if ':' in p.version else f'0:{p.version}'} {p.arch}" for p in held.packages}, held
+    return {f"{p.name} {p.version} {p.arch}" for p in held.packages}, held
 
 
 def newer(kind: str, versions: set[str]) -> None:
@@ -91,7 +93,22 @@ def newer(kind: str, versions: set[str]) -> None:
             if got is None or subprocess.run(asks,
                                              capture_output=True, check=False).returncode:  # fmt: skip
                 apart.append((a, b, got))
+    elif kind == "rpm":  # its own order is of a version or a release alone
+        halves = [(x, y) for a, b in pairs for x, y in zip(a.rpartition("-")[::2], b.rpartition("-")[::2], strict=True)
+                  if x and y and ":" not in x + y]  # fmt: skip
+        script = "".join(f"print(rpm.vercmp('{a}', '{b}'))\n" for a, b in halves)
+        out = run("docker", "run", "--rm", "-i", "--entrypoint", "sh", PAIRS["rpm"][1], "-c",
+                  'rpm --eval "%{lua: $(cat)}"', stdin=script).split()  # fmt: skip
+        apart = [(a, b, sign) for (a, b), sign in zip(halves, out, strict=True) if rpmver.rpmvercmp(a, b) != int(sign)]
     else:
+        # What apk calls invalid it still orders, and here it has no order.
+        checks = "".join(f"apk version -qc '{a}' '{b}' && echo ok || echo no\n" for a, b in pairs)
+        valid = run("docker", "run", "--rm", "-i", PAIRS["apk"][1], "sh", stdin=checks).split("\n")
+        good = [x for x, line in zip(pairs, (v for v in valid if v in ("ok", "no")), strict=True) if line == "ok"]
+        unread = [x for x in good if inventory.compare(kind, *x) is None]
+        expect(
+            "apk versions that are read", len(good) > 300 and not unread, f"{len(good)} of {len(pairs)}: {unread[:5]}"
+        )
         script = "".join(f"apk version -t '{a}' '{b}'\n" for a, b in pairs)
         out = run("docker", "run", "--rm", "-i", PAIRS["apk"][1], "sh", stdin=script).split()
         for (a, b), sign in zip(pairs, out, strict=True):
@@ -108,7 +125,7 @@ def built(root: Path) -> None:
         "set -e\nprintf x >> /usr/bin/tac\nprintf '#!/bin/sh\\n' > /usr/local/bin/agent\n"
         "chmod 4755 /usr/local/bin/agent\n"
         # a package goes back to an older version, by its record
-        "awk '/^Package: tzdata$/ {f=1} f && /^Version:/ {$2=\"1:0\"; f=0} {print}' /var/lib/dpkg/status > /tmp/s\n"
+        "awk '/^Package: tzdata$/ {f=1} f && /^Version:/ {$2=\"0.1\"; f=0} {print}' /var/lib/dpkg/status > /tmp/s\n"
         "cat /tmp/s > /var/lib/dpkg/status\nrm /tmp/s\n"
     )
     (root / "Dockerfile").write_text(
@@ -155,6 +172,7 @@ def main() -> None:
             expect(f"{name}, no file of a package differs under the same version", not files, files[:1])
         newer("dpkg", versions["dpkg"])
         newer("apk", versions["apk"])
+        newer("rpm", versions["rpm"])
         built(root)
 
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import zip_longest
 from typing import Any
 
@@ -33,6 +33,8 @@ class Inventory:
     packages: list[Package]
     #: Each file of a package that the records name -> that package. None when the records name no files.
     owner: dict[str, Package] | None
+    #: The packages of dpkg whose files are named nowhere: each has a list, an empty package too
+    silent: list[str] = field(default_factory=list)
 
     def named(self) -> dict[tuple[str, str], list[Package]]:
         """By name and architecture. Several versions of one package may be installed beside each other with rpm."""
@@ -82,29 +84,32 @@ def _dpkg(fs: oci.ImageFiles) -> Inventory | None:
     if status is None and not parts:
         return None
     rows: list[tuple[Package, list[str]]] = []
-    listed = False
     for stanza in (status or "").split("\n\n"):
         f = _fields(stanza)
         if f.get("package") and f.get("status", "").split()[-1:] == ["installed"]:
             one = Package(
                 f["package"], f.get("version", ""), f.get("architecture", ""), f.get("source", "").split(" ")[0]
             )
-            files: list[str] = []
-            for name in (one.name, f"{one.name}:{one.arch}"):
-                if (held := contents._read(fs, f"{contents._DPKG_LISTS}{name}.list")) is not None:
-                    files, listed = held.splitlines(), True
-            rows.append((one, files))
+            names = (one.name, f"{one.name}:{one.arch}")
+            held = [contents._read(fs, f"{contents._DPKG_LISTS}{n}.list") or "" for n in names]
+            rows.append((one, "\n".join(held).split("\n")))
     for p in parts:
         if p.endswith(".md5sums"):
             continue
         f = _fields(fs.kept[p].decode("utf-8", "replace"))
         if f.get("package"):
-            sums = fs.kept.get(f"{p}.md5sums") if f"{p}.md5sums" in fs.files else None
-            listed = listed or sums is not None
-            files = [line.partition("  ")[2] for line in (sums or b"").decode("utf-8", "replace").splitlines()]
+            sums = fs.kept.get(f"{p}.md5sums", b"") if f"{p}.md5sums" in fs.files else b""
+            files = [line.partition("  ")[2] for line in sums.decode("utf-8", "replace").splitlines()]
             source = f.get("source", "").split(" ")[0]
             rows.append((Package(f["package"], f.get("version", ""), f.get("architecture", ""), source), files))
-    return Inventory("dpkg", [p for p, _ in rows], _owners(fs, rows) if listed else None)
+    # A diversion is three lines: the path, where the file of every other package goes in its place, and who asked.
+    moved = (contents._read(fs, contents._DIVERSIONS) or "").splitlines()
+    away = {a: (b, c) for a, b, c in zip(moved[::3], moved[1::3], moved[2::3], strict=False)}
+    if away:
+        rows = [(p, [away[f][0] if f in away and away[f][1] != p.name else f for f in files]) for p, files in rows]
+    silent = sorted({p.name for p, files in rows if not any(files)})
+    named = [r for r in rows if any(r[1])]
+    return Inventory("dpkg", [p for p, _ in rows], _owners(fs, named) if named else None, silent)
 
 
 def _apk(fs: oci.ImageFiles) -> Inventory | None:
@@ -158,14 +163,14 @@ def compare(kind: str, a: str, b: str) -> int | None:
         return None
 
 
-_DEB = re.compile(r"(?:(\d{1,10}):)?([A-Za-z0-9.+:~-]*?)(?:-([A-Za-z0-9.+~]*))?")
+_DEB = re.compile(r"(?:(\d{1,10}):)?([A-Za-z0-9.+~-]*?|(?<=:)[A-Za-z0-9.+:~-]*?)(?:-([A-Za-z0-9.+~]+))?")
 
 
 def _compare_deb(a: str, b: str) -> int:
     held = []
     for v in (a, b):
         m = _DEB.fullmatch(v) if len(v) <= rpmver.MAX_LEN else None
-        if not m or not m[2]:
+        if not m or not m[2] or v.endswith("-"):
             raise ValueError(v[:60])
         held.append((int(m[1] or 0), _deb_key(m[2]), _deb_key(m[3] or "0")))
     return (held[0] > held[1]) - (held[0] < held[1])

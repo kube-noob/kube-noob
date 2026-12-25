@@ -419,27 +419,7 @@ class ImageFiles:
     def resolve(self, path: str) -> str | None:
         """``path`` with every symbolic link in it followed inside the image, as the kernel would in the container's
         root; None past :data:`MAX_HOPS` links (a loop)."""
-        parts = [p for p in path.split("/") if p not in {"", "."}]
-        done: list[str] = []
-        hops = 0
-        while parts:
-            part = parts.pop(0)
-            if part == "..":
-                if done:
-                    done.pop()
-                continue
-            here = "/".join([*done, part])
-            target = self.links.get(here)
-            if target is None:
-                done.append(part)
-                continue
-            hops += 1
-            if hops > MAX_HOPS:
-                return None
-            if target.startswith("/"):
-                done = []
-            parts = [p for p in target.split("/") if p not in {"", "."}] + parts
-        return "/".join(done)
+        return _follow(path, self.links.get)
 
     def has_file(self, path: str) -> bool:
         """Whether ``path`` names a file in the image once links are followed. False says only that this view does
@@ -450,6 +430,29 @@ class ImageFiles:
     @property
     def has_shell(self) -> bool:
         return any(self.has_file(p) for p in SHELL_PATHS)
+
+
+def _follow(path: str, link: Callable[[str], str | None]) -> str | None:
+    parts = [p for p in path.split("/") if p not in {"", "."}]
+    done: list[str] = []
+    hops = 0
+    while parts:
+        part = parts.pop(0)
+        if part == "..":
+            if done:
+                done.pop()
+            continue
+        target = link("/".join([*done, part]))
+        if target is None:
+            done.append(part)
+            continue
+        hops += 1
+        if hops > MAX_HOPS:
+            return None
+        if target.startswith("/"):
+            done = []
+        parts = [p for p in target.split("/") if p not in {"", "."}] + parts
+    return "/".join(done)
 
 
 def _words(value: Any) -> tuple[str, ...]:
@@ -670,16 +673,40 @@ def _apply_layer(
     shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
+    placed: dict[str, str] = {}  # a folder as a member names it -> where it is, until a link comes or goes
+
+    def link(p: str) -> str | None:
+        """The link at a path as it is at this point of the layer."""
+        if p in links or p in files or p in dirs:
+            return links.get(p)
+        target = out.links.get(p)
+        if target is None:
+            return None
+        parts = p.split("/")
+        heads = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
+        return None if gone.intersection(heads) or opaque.intersection(["", *heads[:-1]]) else target
+
+    def place(p: str) -> str:
+        """Where a member goes: every runtime follows the links in its folder first (containerd, pkg/archive/tar.go),
+        so bin/su in a layer over bin -> usr/bin writes usr/bin/su."""
+        folder, _, last = p.rpartition("/")
+        if folder and folder not in placed:
+            placed[folder] = _follow(folder, link) or folder
+        return f"{placed[folder]}/{last}" if folder and placed[folder] else last if folder else p
+
     with path.open("rb") as fh:
         counted = _Counting(fh)
-        stream = io.BufferedReader(_Budgeted(_opener(media, io.BufferedReader(counted)), unpacked))
+        whole = _Counting(_opener(media, io.BufferedReader(counted)))
+        stream = io.BufferedReader(_Budgeted(whole if hashed else whole.raw, unpacked))  # type: ignore[arg-type]
         members = 0
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             for member in tar:
                 members += 1
                 if members > MAX_MEMBERS:
                     raise LayoutError(f"more than {MAX_MEMBERS} files")
-                name = _fs_name(member.name)
+                name = place(_fs_name(member.name))
+                if member.issym() or name in links or name in out.links or name.rpartition("/")[2].startswith(".wh."):
+                    placed.clear()
                 parent, _, base = name.rpartition("/")
                 if base == ".wh..wh..opq":
                     opaque.add(parent)
@@ -703,7 +730,7 @@ def _apply_layer(
                     caps.pop(name, None)
                     if member.islnk():
                         # One file with several names: what a link says is written to all of them.
-                        first = _fs_name(member.linkname)
+                        first = place(_fs_name(member.linkname))
                         if first not in links_of:
                             links_of[first] = len(shared)
                             shared.append(caps.get(first, _NONE) if first in files else out.caps.get(first, _NONE))
@@ -714,7 +741,7 @@ def _apply_layer(
                         caps[name] = raw
                 wants = keep(name) if name in files else False
                 if hashed and name in files and member.islnk():
-                    source = _fs_name(member.linkname)
+                    source = place(_fs_name(member.linkname))
                     if (same := hashes.get(source, out.hashes.get(source))) is not None:
                         hashes[name] = same
                 body: Any = None
@@ -727,7 +754,7 @@ def _apply_layer(
                     continue
                 size = member.size if wants is True else 0
                 if member.islnk():
-                    source = _fs_name(member.linkname)
+                    source = place(_fs_name(member.linkname))
                     held = kept.get(source, out.kept.get(source))
                     if held is None:
                         too_large.append(name)
@@ -741,10 +768,17 @@ def _apply_layer(
                     room -= len(kept[name])
                 if body is not None:
                     hashes[name] = _rest_of(body)
+        while hashed and stream.read(1 << 20):  # and the one of the layer unpacked
+            pass
         while counted.read(1 << 20):  # finish the hash over the rest of the blob
             pass
     if counted.sha.hexdigest() != digest.split(":", 1)[1]:
         raise LayoutError("does not match its digest; its files were not applied")
+    if hashed:
+        named = out.diff_ids[li - 1] if li <= len(out.diff_ids) else ""
+        if named and named != (real := f"sha256:{whole.sha.hexdigest()}"):
+            out.diff_ids = (*out.diff_ids[: li - 1], real, *out.diff_ids[li:])
+            out.not_read.append(f"layer {li}: is not the one the image's config names, and a runtime refuses it")
     # What this layer puts at a path replaces what was there below: a directory over a link or a file, a file or a
     # link over a directory (and everything under it). A directory over a directory merges.
     gone |= {d for d in dirs if d in out.links or d in out.files}

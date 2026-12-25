@@ -8,6 +8,9 @@ on:
       - "src/kube_noob/build/diff.py"
       - "src/kube_noob/build/inventory.py"
       - "src/kube_noob/build/oci.py"
+      - "src/kube_noob/build/contents.py"
+      - "src/kube_noob/build/rpmdb.py"
+      - "src/kube_noob/vuln/rpmver.py"
       - "scripts/image_diff_test.py"
       - ".github/workflows/image-diff.yml"
   schedule:

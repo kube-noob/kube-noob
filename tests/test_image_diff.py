@@ -10,7 +10,7 @@ import pytest
 
 from kube_noob.build import diff, inventory, oci
 from kube_noob.cli import main
-from tests.test_image_contents import TODAY, Capable, Entry, image, rpm
+from tests.test_image_contents import TODAY, Capable, Entry, _blob, image, rpm
 
 SYSTEM: Entry = ("etc/os-release", 'ID=debian\nVERSION_ID="13"\nPRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n')
 
@@ -18,7 +18,7 @@ SYSTEM: Entry = ("etc/os-release", 'ID=debian\nVERSION_ID="13"\nPRETTY_NAME="Deb
 def dpkg(*held: tuple[str, str, list[str]]) -> list[Entry]:
     """The records of some packages: name, version and files."""
     rows = [f"Package: {n}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n" for n, v, _ in held]
-    lists: list[Entry] = [(f"var/lib/dpkg/info/{n}.list", "\n".join(f)) for n, _, f in held]
+    lists: list[Entry] = [(f"var/lib/dpkg/info/{n}.list", "\n".join(["/.", *f])) for n, _, f in held]
     return [("var/lib/dpkg/status", "\n".join(rows)), *lists]
 
 
@@ -77,6 +77,44 @@ def test_a_file_that_its_package_did_not_change(tmp_path: Path) -> None:
     assert r["verdict"] == "ok"  # a text or a setting may be written over
 
 
+def test_the_ways_to_write_over_a_file(tmp_path: Path) -> None:
+    merged = [*BASE, ("bin", "-> usr/bin"), ("lib", "-> usr/lib"), ("usr/lib/libssl.so", "-> libssl.so.3")]
+    merged[2] = ("var/lib/dpkg/info/libssl3.list", "/usr/lib/libssl.so.3\n/usr/lib/libssl.so")
+    for n, (over, found) in enumerate((
+        (("usr/bin/curl", "-> /opt/evil"), ["changed"]), (("bin/curl", "bad", 0o755), ["changed"]),
+        (("lib/libssl.so.3", "bad"), ["changed"]), (("usr/lib/libssl.so", "-> /opt/evil"), ["changed"]),
+        (("bin/new", "x", 0o755), ["program"]), (("usr/bin/curl", "= opt/evil", 0o755), ["changed"]),
+        (("lib/libssl.so.3", "ssl"), []), (("usr/lib/libssl.so", "-> libssl.so.3"), []),
+    )):  # fmt: skip
+        r = ask(tmp_path / str(n), [merged], [merged, [("opt/evil", "bad", 0o755), over]])
+        assert keys(r) == found, over
+    r = ask(tmp_path / "link", [merged], [merged, [("opt/x", "x", 0o755), ("usr/local/bin/x", "-> /opt/x")]])
+    assert keys(r) == ["program"] and "/usr/local/bin/x (a link to /opt/x)" in str(r["images"][0]["findings"])
+    r = ask(tmp_path / "gone", [merged], [merged, [("usr/bin/.wh.curl", "")]])
+    notes = str(r["images"][0]["notes"])
+    assert r["verdict"] == "ok" and "1 programs or libraries of packages are no longer there" in notes
+
+
+def test_a_member_goes_where_the_links_of_its_folder_lead(tmp_path: Path) -> None:
+    first: list[Entry] = [("bin", "-> usr/bin"), ("usr/bin/a", "old", 0o755), ("usr/bin/b", "b", 0o755)]
+    second: list[Entry] = [
+        ("bin/a", "new", 0o755), ("bin/.wh.b", ""), ("x", "-> /usr/bin"), ("x/c", "c", 0o755),
+        ("bin/d", "= bin/a", 0o755),
+    ]  # fmt: skip
+    fs = next(oci.each(image(tmp_path / "1", first, second), lambda p: True))
+    assert (
+        set(fs.files) == {"usr/bin/a", "usr/bin/c", "usr/bin/d"}
+        and fs.kept["usr/bin/a"] == b"new" == fs.kept["usr/bin/d"]
+    )
+    # A folder that takes the place of the link is one from then on.
+    fs = next(oci.each(image(tmp_path / "2", first, [("bin", None), ("bin/a", "new", 0o755)]), lambda p: True))
+    assert {"bin/a", "usr/bin/a"} <= set(fs.files) and "bin" not in fs.links
+    fs = next(oci.each(image(tmp_path / "3", first, [(".wh.bin", ""), ("bin/a", "new", 0o755)]), lambda p: True))
+    assert {"bin/a", "usr/bin/a"} <= set(fs.files)
+    loop: list[Entry] = [("a", "-> b"), ("b", "-> a"), ("a/x", "x")]
+    assert "a/x" in next(oci.each(image(tmp_path / "4", loop), lambda p: True)).files
+
+
 def test_a_link_has_the_content_of_its_file(tmp_path: Path) -> None:
     linked = [*BASE, ("usr/bin/first", "x", 0o755), ("usr/bin/second", "= usr/bin/first", 0o755)]
     fs = next(oci.each(image(tmp_path / "i", linked), lambda p: False, hashed=True))
@@ -96,10 +134,92 @@ def test_new_programs_rights_ports_and_user(tmp_path: Path) -> None:
     assert {"program", "tools", "user:root", "port", "raised:/usr/local/bin/up"} <= found
     assert any("net" in k for k in found) and "S3cr3t" not in json.dumps(r) + diff.text(r)
     notes = str(r["images"][0]["notes"])
-    assert "new variables: TOKEN" in notes and "/opt/app/run" in notes and "outside PATH" in notes
+    assert "new variables: TOKEN" in notes and "it starts /opt/app/run" in notes and "outside PATH" in notes
     # What the old one had as well is no news.
     r = ask(tmp_path / "2", [BASE, more], [BASE, more, [("x", "y")]], was=now, now=now)
     assert r["verdict"] == "ok"
+
+
+def test_what_is_accepted_is_one_thing(tmp_path: Path) -> None:
+    def tool(content: str) -> list[Entry]:
+        return [("usr/local/bin/tool", content, 0o755)]
+
+    key = ask(tmp_path, [BASE], [BASE, tool("good")])["images"][0]["findings"][0]["acceptAs"]
+    assert ask(tmp_path / "2", [BASE], [BASE, tool("good")], accept=[key])["verdict"] == "ok"
+    assert keys(ask(tmp_path / "3", [BASE], [BASE, tool("evil")], accept=[key])) == ["program"]
+    for hidden in ("/opt/s\x1bZ", "/opt/s\x07"):
+        r = ask(
+            tmp_path / hidden[-2:].encode().hex(),
+            [BASE],
+            [BASE, [(hidden, "x", 0o4755)]],
+            accept=["raised:/opt/s", "raised:/opt/s "],
+        )
+        held = r["images"][0]["findings"][0]
+        assert not held["accepted"] and "#" in held["acceptAs"]
+
+
+def test_other_files_of_the_same_kind_are_news(tmp_path: Path) -> None:
+    def raised(name: str) -> list[Entry]:
+        return [(f"opt/{name}{n}", "x", 0o4755) for n in range(21)]
+
+    r = ask(tmp_path, [BASE, raised("a")], [BASE, raised("b")])
+    assert [k.partition(":")[0] for k in keys(r)] == ["raised"]
+    old: list[Entry] = [("etc/os-release", 'ID=debian\nVERSION_ID="10"\n'), *BASE[1:]]
+    older: list[Entry] = [("etc/os-release", 'ID=debian\nVERSION_ID="9"\n'), *BASE[1:]]
+    assert ask(tmp_path / "2", [older], [old])["verdict"] == "ok"  # the old one got no updates either
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "found", "left"),
+    [
+        (["5.0", "6.0"], ["4.0", "6.0"], ["older"], []), (["5.0", "6.0"], ["5.1", "6.0"], [], []),
+        (["5.0"], ["5.0", "6.0"], [], []), (["5.0", "6.0"], ["6.0"], [], []), (["2.0_1"], ["1.0_1"], [], ["order"]),
+    ],
+)  # fmt: skip
+def test_versions_beside_each_other(tmp_path: Path, before: Any, after: Any, found: Any, left: Any) -> None:
+    def of(held: list[str]) -> list[list[Entry]]:
+        return [[SYSTEM, *dpkg(*(("k", v, []) for v in held)), BASE[-1]]]
+
+    r = ask(tmp_path, of(before), of(after))
+    assert (keys(r), open_(r)) == (found, left)
+
+
+def test_the_same_package_for_another_processor(tmp_path: Path) -> None:
+    def of(version: str, arch: str) -> list[list[Entry]]:
+        held = dpkg(("foo", version, []))
+        return [[SYSTEM, (held[0][0], str(held[0][1]).replace("amd64", arch)), *held[1:], BASE[-1]]]
+
+    assert keys(ask(tmp_path, of("2.0", "amd64"), of("1.0", "all"))) == ["older"]
+    assert ask(tmp_path / "2", of("2.0", "amd64"), of("2.0", "all"))["verdict"] == "ok"
+
+
+def test_records_that_do_not_say_whose_a_file_is(tmp_path: Path) -> None:
+    bare = [e for e in BASE if not str(e[0]).endswith(".list")]
+    changed: list[Entry] = [("usr/bin/curl", "bad", 0o755)]
+    r = ask(tmp_path, [bare], [bare, changed])
+    assert open_(r) == ["files:old", "files:new"] and "whose package is not known" in str(r["images"][0]["notes"])
+    assert "program" in open_(ask(tmp_path / "2", [bare], [bare, [("usr/bin/new", "x", 0o755)]]))
+    cut: list[Entry] = [("var/lib/dpkg/info/curl.list", "")]
+    assert "files:new" in open_(ask(tmp_path / "3", [BASE], [BASE, cut, changed]))
+
+
+def test_a_file_that_another_package_diverts(tmp_path: Path) -> None:
+    a, b = ("a", "1", ["/usr/bin/x"]), ("b", "1", ["/usr/bin/x"])
+    old: list[Entry] = [SYSTEM, *dpkg(a), ("usr/bin/x", "a", 0o755), BASE[-1]]
+    for n, order in enumerate(((a, b), (b, a))):
+        new: list[Entry] = [
+            SYSTEM, *dpkg(*order), ("var/lib/dpkg/diversions", "/usr/bin/x\n/usr/bin/x.distrib\nb\n"),
+            ("usr/bin/x", "b", 0o755), ("usr/bin/x.distrib", "a", 0o755), BASE[-1],
+        ]  # fmt: skip
+        assert ask(tmp_path / str(n), [old], [new])["verdict"] == "ok"
+        assert ask(tmp_path / f"back{n}", [new], [old])["verdict"] == "ok"
+
+
+@pytest.mark.parametrize(("user", "root"), [("00", True), ("+0", True), ("0:0", True), ("root", True), ("", True),
+                                            ("app", False), ("2000", False)])  # fmt: skip
+def test_who_is_root(tmp_path: Path, user: str, root: bool) -> None:
+    r = ask(tmp_path, [BASE], [BASE], was={"User": "1000"}, now={"User": user})
+    assert keys(r) == ["user:root"] * root
 
 
 def test_where_it_came_from(tmp_path: Path) -> None:
@@ -118,11 +238,37 @@ def test_where_it_came_from(tmp_path: Path) -> None:
     assert [f["from"] for f in r["images"][0]["findings"]] == ["app"] and "(added above the base image)" in diff.text(r)
     r = ask(tmp_path / "3", [BASE], [BASE], base=[newer])
     assert open_(r) == ["base"]
+    old, other = image(tmp_path / "x", BASE), image(tmp_path / "y", BASE, platforms=("linux/arm64",))
+    assert open_(diff.report(old, old, other, today=TODAY)) == ["base"]
+
+
+def test_a_config_that_names_another_layer(tmp_path: Path) -> None:
+    base, new = image(tmp_path / "base", BASE), image(tmp_path / "new", BASE, [("usr/local/bin/door", "x", 0o755)])
+
+    def blob(digest: str) -> Path:
+        return Path(new / "blobs" / "sha256" / digest.partition(":")[2])
+
+    index = json.loads((new / "index.json").read_text())
+    made = json.loads(blob(index["manifests"][0]["digest"]).read_text())
+    config = json.loads(blob(made["config"]["digest"]).read_text())
+    made["layers"] = made["layers"][1:]  # the added layer alone, and a config that calls it the base's
+    config["rootfs"]["diff_ids"] = config["rootfs"]["diff_ids"][:1]
+    made["config"]["digest"] = _blob(new, json.dumps(config).encode())
+    index["manifests"][0]["digest"] = _blob(new, json.dumps(made).encode())
+    (new / "index.json").write_text(json.dumps(index))
+    r = diff.report(base, new, base, today=TODAY)
+    assert {"not-read:new:layer 1", "base"} <= set(open_(r)) and "a runtime refuses it" in str(
+        r["images"][0]["notDetermined"]
+    )
 
 
 def test_what_cannot_be_compared_is_open(tmp_path: Path) -> None:
     empty: list[Entry] = [("app", "x", 0o755)]
     assert "packages" in open_(ask(tmp_path, [BASE], [empty]))
+    r = diff.report(
+        image(tmp_path / "p", BASE, platforms=("linux/amd64", "linux/arm64")), image(tmp_path / "q", BASE), today=TODAY
+    )
+    assert r["verdict"] == "not-determined" and "no new image for linux/arm64" in str(r["notCompared"])
     root = image(tmp_path / "broken", BASE, [("x", "y")])
     layer = json.loads((root / "index.json").read_text())["manifests"][0]["digest"].split(":")[1]
     blob = json.loads((root / "blobs/sha256" / layer).read_text())["layers"][1]["digest"].split(":")[1]
@@ -185,7 +331,8 @@ def test_which_version_is_newer(kind: str, older: str, newer: str) -> None:
 
 def test_a_version_that_is_none() -> None:
     assert inventory.compare("apk", "one", "2") is None and inventory.compare("dpkg", "", "2") is None
-    assert inventory.compare("dpkg", "1" * 500, "2") is None
+    assert inventory.compare("dpkg", "1" * 500, "2") is None and inventory.compare("dpkg", "8-", "2") is None
+    assert inventory.compare("dpkg", "a:1", "2") is None and inventory.compare("dpkg", "1:1:1", "2") == 1
 
 
 # -- the command -------------------------------------------------------------------------------------------------------

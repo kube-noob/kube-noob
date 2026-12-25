@@ -5,7 +5,7 @@ script downloaded something else. This reads both images from their layouts and 
 
 - which packages were added, removed, made newer or taken back to an older version;
 - which files differ although their package has the same version in both: somebody changed them after it was installed;
-- which programs on PATH are new and belong to no package;
+- which programs on PATH, or links to programs, are new and belong to no package;
 - what `build contents` finds in the new one and did not in the old one;
 - whether it now runs as root, or names a new port;
 - with ``--base``, whether each of these came with the base image or was added above it.
@@ -16,10 +16,13 @@ A newer package is what a rebuild is for, so it is listed and no finding.
 from __future__ import annotations
 
 import hashlib
+import re
 import shlex
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from functools import cmp_to_key
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,7 @@ _SHOWN = 15
 
 _LIMITS = [
     "It says what differs, and not whether a version has a hole: scan the new image for that.",
+    "A platform that is in neither layout is named and does not count: docker save leaves out those it did not pull.",
     "Python, Node, Java and other packages that no system package manager installed are files here, and no packages.",
     "A file of a package counts as changed where it is a program or a library, and not a setting under /etc.",
     "Whether the new one is what its source says is not known from the image: a signature or a rebuild shows that.",
@@ -89,7 +93,7 @@ class _Origin:
 
     def __init__(self, new: _Side, base: _Side | None) -> None:
         self.new, self.base = new, base
-        have = base.fs.diff_ids if base else ()
+        have = base.fs.diff_ids if base and not base.fs.not_read else ()
         self.layers = len(have) if have and new.fs.diff_ids[: len(have)] == have else 0
 
     def path(self, p: str) -> str:
@@ -114,45 +118,84 @@ class _Origin:
 
 def _packages(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
     was, now = old.packages, new.packages
-    if was is None or now is None:
-        which = " and ".join(k for k, v in (("the old", was), ("the new", now)) if v is None)
-        out.open(f"packages@{_digest([old.fs.manifest, new.fs.manifest])}",
-                 f"which packages changed: {which} image has no package records this can read")  # fmt: skip
-        return
-    if was.kind != now.kind:
-        out.notes.append(f"the old one keeps {was.kind} packages and the new one {now.kind}: another system, so they "
-                         "are not held to each other")  # fmt: skip
+    if was is None or now is None or was.kind != now.kind:
+        kinds = [x.kind if x else "none" for x in (was, now)]
+        said = " and ".join(f"the {k} image has {v if v == 'none' else f'those of {v}'}"
+                            for k, v in zip(("old", "new"), kinds, strict=True))  # fmt: skip
+        out.open(
+            f"packages@{'-to-'.join(kinds)}", f"which packages changed: of the package records this can read {said}"
+        )
         return
     a, b = was.named(), now.named()
+    arches = Counter(name for name, _ in {*a, *b})
     rows: dict[str, list[Obj]] = {"added": [], "removed": [], "newer": [], "older": [], "changed": []}
-    back: list[tuple[inventory.Package, inventory.Package]] = []
+    back: list[tuple[str, str, str]] = []
+    into: list[inventory.Package] = []
+    lost: dict[str, tuple[str, list[inventory.Package]]] = {}
+    gained: dict[str, tuple[str, list[inventory.Package]]] = {}
+
+    def row(name: str, before: list[inventory.Package], after: list[inventory.Package]) -> None:
+        versions = [", ".join(p.version for p in x) for x in (before, after)]
+        held: Obj = {"name": name, "before": versions[0], "after": versions[1]}
+        if after and (at := origin.package(after)):
+            held["from"] = at
+        gone, came = Counter(p.version for p in before), Counter(p.version for p in after)
+        if not gone - came or not came - gone:  # beside others of the same package, or alone
+            rows["added" if came - gone else "removed"].append(held)
+            return
+        got = _direction(now.kind, [*(gone - came).elements()], [*(came - gone).elements()])
+        rows["changed" if got is None else "newer" if got > 0 else "older"].append(held)
+        if got is None:
+            out.open(f"order@{name}:{versions[0]}>{versions[1]}", f"whether {name} is newer or older than it was: "
+                     f"{versions[0]} and now {versions[1]}")  # fmt: skip
+        elif got < 0:
+            back.append((name, *versions))  # type: ignore[arg-type]
+            into.extend(after)
+
     for key in sorted({*a, *b}):
         before, after = a.get(key, []), b.get(key, [])
-        if before == after or {p.version for p in before} == {p.version for p in after}:
-            continue
-        name = f"{key[0]}:{key[1]}" if len({k for k in {*a, *b} if k[0] == key[0]}) > 1 else key[0]
-        row: Obj = {"name": name, "before": ", ".join(p.version for p in before),
-                    "after": ", ".join(p.version for p in after)}  # fmt: skip
-        if after and (at := origin.package(after)):
-            row["from"] = at
-        if not before or not after:
-            rows["added" if after else "removed"].append(row)
-            continue
-        got = (
-            inventory.compare(now.kind, after[0].version, before[0].version) if len(before) == len(after) == 1 else None
-        )
-        rows["changed" if got is None else "newer" if got > 0 else "older"].append(row)
-        if got is not None and got < 0:
-            back.append((before[0], after[0]))
+        name = f"{key[0]}:{key[1]}" if arches[key[0]] > 1 else key[0]
+        if not before or not after:  # the same package for another processor, or for all, may be the other half
+            (gained if after else lost)[key[0]] = (name, after or before)
+            if arches[key[0]] != 2:
+                row(name, before, after)
+        elif sorted(p.version for p in before) != sorted(p.version for p in after):
+            row(name, before, after)
+    for name in sorted({*lost, *gained}):
+        if arches[name] == 2:
+            both = name in lost and name in gained
+            if both:
+                before, after = lost[name][1], gained[name][1]
+                if {p.version for p in before} != {p.version for p in after}:
+                    row(name, before, after)
+                continue
+            shown, held = (lost if name in lost else gained)[name]
+            row(shown, held if name in lost else [], held if name in gained else [])
+    for held_ in rows.values():
+        held_.sort(key=lambda r: str(r["name"]))
     out.packages = {"kind": now.kind, "count": {"before": len(was.packages), "after": len(now.packages)}, **rows}
     if back:
-        shown = _some(f"{x.name} {x.version} -> {y.version}" for x, y in back)
+        shown = _some(f"{n} {x} -> {y}" for n, x, y in back)
         out.find(
-            f"older@{_digest([(x.name, y.version) for x, y in back])}", "medium",
+            f"older@{_digest(sorted(back))}", "medium",
             f"{len(back)} package{'s' * (len(back) > 1)} went back to an older version", f"{shown}. What was fixed in "
             "between is open again.", "Build again with the package lists of today, or on a newer base image.",
-            origin.package(y for _, y in back),
+            origin.package(into),
         )  # fmt: skip
+
+
+def _direction(kind: str, gone: list[str], came: list[str]) -> int | None:
+    """Several versions of one package can be installed beside each other. What left is held to what came, the oldest to
+    the oldest, and one that is older than what it stands for makes it older."""
+    if any(inventory.compare(kind, x, y) is None for x in (*gone, *came) for y in (gone[0], came[0])):
+        return None
+
+    def by_age(x: str, y: str) -> int:
+        return inventory.compare(kind, x, y) or 0
+
+    order = cmp_to_key(by_age)
+    pairs = zip(sorted(gone, key=order), sorted(came, key=order), strict=False)
+    return -1 if any((inventory.compare(kind, y, x) or 0) < 0 for x, y in pairs) else 1
 
 
 def _library(path: str) -> bool:
@@ -160,60 +203,110 @@ def _library(path: str) -> bool:
     return name.endswith(".so") or ".so." in name
 
 
+def _held(fs: oci.ImageFiles, path: str) -> str | None:
+    """What is at a path: the hash of a file, or where a link points. None when nothing is there."""
+    if path in fs.links:
+        return f"-> {fs.links[path]}"
+    if path not in fs.files:
+        return None
+    return fs.hashes[path].hex() if path in fs.hashes else "?"
+
+
+def _runs(fs: oci.ImageFiles, path: str) -> bool:
+    """Whether a path is a program, or a link to one."""
+    if path in fs.files:
+        return fs.files[path]
+    at = fs.resolve(path) if path in fs.links else None
+    return at is not None and fs.files.get(at, False)
+
+
 def _changed_files(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
     """Files that their package did not change. The version is the same, so the content has to be."""
     was, now = old.packages, new.packages
-    if was is None or now is None or was.owner is None or now.owner is None or was.kind != now.kind:
+    if was is None or now is None or was.kind != now.kind:
         return
-    held = []
+    for side, held_ in (("old", was), ("new", now)):
+        if held_.packages and (held_.owner is None or held_.silent):
+            names = _some(held_.silent, 5) if held_.owner is not None else "any package"
+            out.open(f"files:{side}@{'all' if held_.owner is None else contents._named(held_.silent)}",
+                     f"which files belong to {names}: the records of the {side} image do not list them, so a program "
+                     "of it that was written over is not seen")  # fmt: skip
+    if was.owner is None or now.owner is None:
+        return
+    held, gone, unread = [], 0, []
     for path, package in now.owner.items():
-        if was.owner.get(path) != package or path.startswith("etc/") or path not in new.fs.files:
+        if was.owner.get(path) != package or path.startswith("etc/"):
             continue
-        x, y = old.fs.hashes.get(path), new.fs.hashes.get(path)
-        if x is not None and y is not None and x != y and (new.fs.files[path] or _library(path)):
-            held.append((path, package))
+        x, y = _held(old.fs, path), _held(new.fs, path)
+        if x == y and x != "?":
+            continue
+        if not (_library(path) or _runs(old.fs, path) or _runs(new.fs, path)):
+            continue
+        if x is None:
+            continue
+        if y is None:
+            gone += 1
+        elif "?" in (x, y):
+            unread.append(path)
+        else:
+            held.append((path, package, y))
+    if gone:
+        out.notes.append(f"{gone} programs or libraries of packages are no longer there, and the packages still are")
+    if unread:
+        out.open(f"content@{_digest(sorted(unread))}", f"whether these are the same: {_some(f'/{p}' for p in unread)}")
     if held:
         out.find(
-            f"changed@{_digest([(p, new.fs.hashes[p].hex()) for p, _ in held])}", "high",
+            f"changed@{_digest(sorted((p, y) for p, _, y in held))}", "high",
             f"{len(held)} file{'s' * (len(held) > 1)} of a package differ, and the package is the same version",
-            f"{_some(f'/{p} ({k.name} {k.version})' for p, k in held)}. The package manager did not do that: something "
-            "in the build wrote over it, or the package was built again under its old version.",
+            f"{_some(f'/{p} ({k.name} {k.version})' for p, k, _ in held)}. The package manager did not do that: "
+            "something in the build wrote over it, or the package was built again under its old version.",
             "Find the step that writes it. If nothing should, do not run this image.",
-            origin.paths(p for p, _ in held),
+            origin.paths(p for p, _, _ in held),
         )  # fmt: skip
 
 
 # -- programs and settings ---------------------------------------------------------------------------------------------
 
 
+def _on_path(fs: oci.ImageFiles) -> dict[str, tuple[str, str]]:
+    """Each program on PATH, or link to one, with where it ends and what is there."""
+    folders = set(contents._folders(fs))
+    out = {}
+    for path in (*fs.files, *fs.links):
+        if path.rpartition("/")[0] in folders and _runs(fs, path):
+            at = fs.resolve(path) or path
+            out[path] = (at, _held(fs, at) or "?")
+    return out
+
+
 def _programs(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
-    folders = set(contents._folders(new.fs))
     owned = new.packages.owner if new.packages else None
-    fresh, other, moved = [], 0, []
-    for path, runs in new.fs.files.items():
-        if not runs or (owned is not None and path in owned):
-            continue
-        if path not in old.fs.files:
-            if path.rpartition("/")[0] in folders:
-                fresh.append(path)
-            else:
-                other += 1
-        elif path.rpartition("/")[0] in folders and new.fs.hashes.get(path) != old.fs.hashes.get(path):
-            moved.append(path)
+    was, now = _on_path(old.fs), _on_path(new.fs)
+    mine = {p: held for p, held in now.items() if owned is None or (p not in owned and held[0] not in owned)}
+    fresh = sorted(p for p in mine if p not in was)
+    moved = sorted(p for p in mine if p in was and was[p][1] != mine[p][1])
+    shown = _some(f"/{p}" + (f" (a link to /{mine[p][0]})" if mine[p][0] != p else "") for p in fresh)
     if fresh and owned is None:
-        out.notes.append(f"new programs on PATH, and whether a package owns them is not known: {_some(fresh)}")
+        out.open(f"program@{_digest([(p, mine[p]) for p in fresh])}",
+                 f"whether a package owns these new programs on PATH: {shown}. The records do not say")  # fmt: skip
     elif fresh:
         out.find(
-            f"program@{_digest(sorted(fresh))}", "medium",
+            f"program@{_digest([(p, mine[p]) for p in fresh])}", "medium",
             f"{len(fresh)} new program{'s' * (len(fresh) > 1)} on PATH that no package owns",
-            f"{_some(f'/{p}' for p in fresh)}. No scanner looks them up by a package, and nobody updates them.",
+            f"{shown}. No scanner looks them up by a package, and nobody updates them.",
             "Say in the Containerfile where each is from and check its digest, or install it as a package.",
             origin.paths(fresh),
         )  # fmt: skip
     if moved:
-        out.notes.append(f"programs on PATH that no package owns and that changed: {_some(f'/{p}' for p in moved)}")
+        whose = "that no package owns" if owned is not None else "whose package is not known,"
+        out.notes.append(f"programs on PATH {whose} and that changed: {_some(f'/{p}' for p in moved)}")
+    folders = set(contents._folders(new.fs))
+    other = sum(
+        1 for p, runs in new.fs.files.items()
+        if runs and p not in old.fs.files and p.rpartition("/")[0] not in folders and (owned is None or p not in owned)
+    )  # fmt: skip
     if other:
-        out.notes.append(f"{other} new files with the right to run lie outside PATH and belong to no package")
+        out.notes.append(f"{other} new files with the right to run lie outside PATH, and no package is known for them")
     before, after = contents._tools(old.fs), contents._tools(new.fs)
     kinds = [t for t in after if t.partition(" (")[0] not in {x.partition(" (")[0] for x in before}]
     if kinds:
@@ -224,7 +317,10 @@ def _programs(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
 
 
 def _root(fs: oci.ImageFiles) -> bool:
-    return contents._uid(fs) in ("", "0") if not fs.user.partition(":")[0] else contents._uid(fs) == "0"
+    user = fs.user.partition(":")[0]
+    if re.fullmatch(r"[+-]?\d{1,18}", user, re.ASCII):  # a runtime reads 00 and +0 as numbers
+        return int(user) == 0
+    return not user or (contents._uid(fs) or "0" * (user == "root")) == "0"
 
 
 def _settings(out: _Out, old: _Side, new: _Side) -> None:
@@ -245,8 +341,9 @@ def _settings(out: _Out, old: _Side, new: _Side) -> None:
             "Look at what listens there, and at the NetworkPolicy of its pods.",
         )  # fmt: skip
     if (a.entrypoint, a.cmd) != (b.entrypoint, b.cmd):
-        was, now = (" ".join((*x.entrypoint, *x.cmd))[:200] for x in (a, b))
-        out.notes.append(f"it starts with `{now}`, and the old one with `{was}`")
+        was, now = ((*x.entrypoint, *x.cmd, "")[0][:200] or "nothing" for x in (a, b))
+        more = "" if was != now else ", with other arguments"  # which may hold a password
+        out.notes.append(f"its start command is another one: it starts {now}{more}, and the old one {was}")
     if names := sorted(b.env - a.env):
         out.notes.append(f"new variables: {_some(names)}")
     if new.facts.get("system") != old.facts.get("system"):
@@ -256,19 +353,28 @@ def _settings(out: _Out, old: _Side, new: _Side) -> None:
 
 def _contents(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
     """What `build contents` says of the new one and did not of the old one."""
-    was = {f["key"] for f in old.report.findings}
-    kinds = {f["title"] for f in old.report.findings}  # the version of the system is in some keys
+
+    def same(key: str) -> str:
+        """The version of the system is a part of some keys, and is told on its own."""
+        head, colon, rest = key.partition(":")
+        return (
+            head
+            if colon and head in ("no-records", "records", "support", "support-end", "support-ended")
+            else f"{head}{colon}{rest}"
+        )
+
+    was = {same(f["key"]) for f in old.report.findings}
     for f in new.report.findings:
-        if f["key"] in was or f["title"] in kinds:
+        if same(f["key"]) in was:
             continue
         path = str(f["key"]).partition(":/")[2]
         out.find(f["key"], f["severity"], f["title"], f["detail"], f["fix"], origin.paths([path]) if path else "")
-    gone = len(was - {f["key"] for f in new.report.findings})
+    gone = len(was - {same(f["key"]) for f in new.report.findings})
     if gone:
         out.notes.append(f"{gone} finding{'s' * (gone > 1)} of `build contents` in the old one are no longer there")
-    held = {u["key"] for u in old.report.unsettled}
+    held = {same(u["key"]) for u in old.report.unsettled}
     for u in new.report.unsettled:
-        if u["key"] not in held or u["key"].startswith("not-read"):
+        if same(u["key"]) not in held and not u["key"].startswith("not-read"):  # which is told of both
             out.open(u["key"], u["what"])
 
 
@@ -283,12 +389,15 @@ def _pair(old: _Images, new: _Images, out: list[str]) -> list[tuple[oci.ImageFil
         a, b = old[0].platform, new[0].platform
         if a and b and a != b:
             out.append(f"the old image is for {a} and the new one for {b}")
+            return []
         return [(old[0], new[0])]
     by = {x.platform: x for x in old}
     if len(by) != len(old) or len({x.platform for x in new}) != len(new):
         out.append("a layout holds several images for one platform: name one with --image-platform, or give one image")
         return []
+    there = {x.platform for x in new}
     out += [f"there is no old image for {x.platform or 'no platform'}" for x in new if x.platform not in by]
+    out += [f"there is no new image for {p or 'no platform'}" for p in by if p not in there]
     return [(by[x.platform], x) for x in new if x.platform in by]
 
 
@@ -297,15 +406,17 @@ def report(before: Path, after: Path, base: Path | None = None, platform: str | 
     from kube_noob.sanitize import visible
 
     today = today or datetime.now(UTC).date()
-    absent: list[str] = []
-    olds, news = _read(before, platform, absent), _read(after, platform, absent)
-    bases = _read(base, platform, absent) if base else []
+    absent: dict[str, list[str]] = {"old": [], "new": [], "base": []}
+    olds, news = _read(before, platform, absent["old"]), _read(after, platform, absent["new"])
+    bases = _read(base, platform, absent["base"]) if base else []
     apart: list[str] = []
     rows = []
     for a, b in _pair(olds, news, apart):
         out = _Out()
         old, new = _side(a, today), _side(b, today)
-        under = next((x for x in bases if x.platform == b.platform or len(bases) == 1), None)
+        under = next((x for x in bases if x.platform == b.platform or (len(bases) == 1 and not x.platform)), None)
+        if base and not under:
+            out.open("base", f"what is from the base image: the one given with --base is not for {b.platform}")
         origin = _Origin(new, _side(under, today) if under else None)
         if a.manifest == b.manifest:
             out.notes.append("both are the same image")
@@ -333,12 +444,14 @@ def report(before: Path, after: Path, base: Path | None = None, platform: str | 
     several = len(rows) > 1
     for out in rows:
         for x in (*out.findings, *out.unsettled):
-            x["key"] = (f"{out.facts['platform']}:" if several else "") + x["key"]
+            key = (f"{out.facts['platform']}:" if several else "") + x["key"]
+            # What is printed is what can be given back, and two names that print alike are not one.
+            x["key"] = key if visible(key) == key else f"{visible(key)}#{_digest(key)}"
     take = {str(a) for a in accepted}
-    keys = {k for out in rows for x in (*out.findings, *out.unsettled) for k in (x["key"], visible(x["key"]))}
+    keys = {x["key"] for out in rows for x in (*out.findings, *out.unsettled)}
 
     def taken(x: Obj) -> bool:
-        return x["key"] in take or visible(x["key"]) in take
+        return x["key"] in take
 
     strays = [f"nothing here is accepted as {a}: give it exactly as the report prints it" for a in sorted(take - keys)]
     counted = [f for out in rows for f in out.findings if not taken(f)]
@@ -361,7 +474,8 @@ def report(before: Path, after: Path, base: Path | None = None, platform: str | 
             }
             for out in rows
         ],
-        "notCompared": [*apart, *(f"not in a layout, or not for Linux: {x}" for x in dict.fromkeys(absent))],
+        "notCompared": [*apart, *(f"{x} of the {side} image, which is not in its layout or not for Linux"
+                                  for side, held in absent.items() for x in dict.fromkeys(held))],
         "notAccepted": strays,
         "limits": _LIMITS,
     }  # fmt: skip
