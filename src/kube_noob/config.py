@@ -473,8 +473,9 @@ class AuditSettings(_Base):
         cleaned = [e.strip() for e in v if e.strip()]
         if len(cleaned) > MAX_ALLOWED_REGISTRIES:
             raise ValueError(f"audit.allowedRegistries takes at most {MAX_ALLOWED_REGISTRIES} entries")
-        for entry in cleaned:
-            if not _REGISTRY_ENTRY.fullmatch(entry):
+        for given in cleaned:
+            entry = given if "@" not in given else "with a login or a digest"
+            if not _REGISTRY_ENTRY.fullmatch(given):
                 raise ValueError(
                     f"audit.allowedRegistries {entry!r} is not a registry: write a lower-case host with an "
                     "optional port and optional path, such as quay.io, registry.example.com:5000 or quay.io/my-org"

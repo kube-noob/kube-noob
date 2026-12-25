@@ -254,15 +254,33 @@ def safe_load_all_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> list[Any]:
     return _documents(text, False)
 
 
+def _odd_key(node: yaml.Node) -> bool:
+    left, seen = [node], set()
+    while left:
+        at = left.pop()
+        if id(at) in seen:
+            continue
+        seen.add(id(at))
+        if isinstance(at, yaml.SequenceNode):
+            left += at.value
+        elif isinstance(at, yaml.MappingNode):
+            if any(not isinstance(k, yaml.ScalarNode) for k, _ in at.value):
+                return True
+            left += [v for _, v in at.value]
+    return False
+
+
 def yaml_keys(text: str) -> list[set[str]]:
-    """The first keys of every document up to one that is broken, with those of a merge, and no look at any value."""
+    """The first keys of every document up to one that is broken, with those of a merge, and no look at any value. A
+    document with a mapping for a key has none: that is a template such as ``name: {{ .Values.name }}``, which nobody
+    can apply as it is."""
     out: list[set[str]] = []
     try:
         loader = yaml_step(lambda: yaml.SafeLoader(text))
         while yaml_step(loader.check_node, loader):
             node = yaml_step(loader.get_node, loader)
             keys: set[str] = set()
-            left, seen = [node], set()
+            left, seen = [] if _odd_key(node) else [node], set()
             while left:
                 at = left.pop()
                 if id(at) in seen:

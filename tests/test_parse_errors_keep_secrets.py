@@ -181,6 +181,15 @@ def test_a_variable_with_a_number_names_no_value(tmp_path: Path, capsys: pytest.
     assert "a number is not of type 'string'" in out and "48151623" not in out
 
 
+def test_a_template_in_a_hidden_folder_is_no_manifest(tmp_path: Path) -> None:
+    (tmp_path / "ok.yaml").write_text("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", encoding="utf-8")
+    (tmp_path / ".helm").mkdir()
+    (tmp_path / ".helm" / "svc.yaml").write_text(
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: {{ .Values.name }}\n", encoding="utf-8"
+    )
+    assert main(["gate", "-f", str(tmp_path)]) == 0
+
+
 #: Files of kube-noob itself, and a reader that says only "not valid YAML"
 OWN = {
     "demo.py", "signals/ceph.py", "signals/catalogue.py", "knowledge/store.py", "learn/tutor.py", "evals/selftest.py",

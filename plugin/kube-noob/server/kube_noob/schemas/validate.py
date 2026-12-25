@@ -139,8 +139,6 @@ def _message(err: ValidationError, secret: bool = False) -> str:
     if err.validator == "type":
         wants = err.validator_value
         return f"{kind} is not of type {', '.join(map(repr, wants)) if isinstance(wants, list) else repr(wants)}"
-    if err.validator == "oneOf":
-        return f"{kind} is the wrong type here"
     if secret and err.validator not in ("additionalProperties", "required"):
         return "the value is not what this field takes"
     if err.validator == "additionalProperties":
@@ -148,6 +146,8 @@ def _message(err: ValidationError, secret: bool = False) -> str:
     if err.validator == "anyOf" and any("$ref" in branch for branch in err.validator_value):
         # jsonschema's own message is the whole value's repr; a CRD schema can be a megabyte.
         return "the value is not one of the shapes this field takes (a schema, or the boolean or list it allows)"
+    if err.validator in ("oneOf", "anyOf"):
+        return f"{kind} is the wrong type here"
     return str(err.message)
 
 
