@@ -2433,8 +2433,9 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
   another one at `/srv` is mounted later and hides it.
 - Inside the volume of a ConfigMap or Secret the kubelet makes a directory for whatever is mounted there. A whole volume
   can be mounted in it, and one file with `subPath` cannot: add that file to the volume with `projected` instead.
-- runc, which containerd uses, and crun, which CRI-O mostly uses, do not agree on everything. A volume inside a
-  read-only one, or one at a link into `/proc`, starts with crun only; a directory at a link to nothing with runc only.
+- runc, which containerd uses, and crun, which CRI-O mostly uses, do not agree on everything. A volume inside
+  another read-only one, such as a claim, or one at a link into `/proc`, starts with crun only; a directory at a link to
+  nothing with runc only.
   Then the answer is not determined, and it says which of them refuses.
 - What a Secret holds is not used, only the names of its keys. Where the image was not read whole, the answer is
   not determined.
