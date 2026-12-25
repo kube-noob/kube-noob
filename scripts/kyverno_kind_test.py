@@ -254,6 +254,10 @@ CANARY = {
 }  # fmt: skip
 
 
+#: So many rounds may be lost to crashes of Kyverno's own, of the fifty that CI asks
+MOST_CRASHED = 5
+
+
 def enforcing() -> bool:
     asked = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "kn-canary", "namespace": "default"}}
     code, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=json.dumps(asked))
@@ -267,16 +271,35 @@ def restarts() -> int:
     return sum(int(c["restartCount"]) for p in pods for c in p["status"].get("containerStatuses") or [])
 
 
+def wait_for_kyverno() -> None:
+    end = time.monotonic() + 420  # after some crashes the kubelet waits up to five minutes before a new start
+    while not enforcing():
+        if time.monotonic() > end:
+            raise RuntimeError("Kyverno in the cluster refuses nothing: its webhook is not there")
+        time.sleep(3)
+
+
+CRASHED = "rounds left out because Kyverno crashes on their rules"
+
+
+def crash() -> str:
+    """The Go panic Kyverno's admission controller last ended with, "" where it ended in another way."""
+    _, out, _ = kubectl("logs", "-n", "kyverno", "deploy/kyverno-admission-controller", "-c", "kyverno", "--previous",
+                        "--tail=3000")  # fmt: skip
+    return next((x.strip()[:300] for x in out.splitlines() if x.startswith(("panic:", "fatal error:"))), "")
+
+
 def undisturbed(ask: Callable[[Counter[str], list[Any]], None], t: Counter[str], listed: list[Any]) -> None:
     """One round, asked while Kyverno's webhook was up from its beginning to its end. A Kyverno that starts anew takes
-    its webhooks out and lets every request through meanwhile, and that is no answer to compare with."""
+    its webhooks out and lets every request through meanwhile, and that is no answer to compare with.
+
+    Some made-up rules make Kyverno itself panic, each time they are asked about. When it dies of the same panic twice
+    in one round there is no answer of its to be had: the round is counted, listed with the panic and left out. Any
+    other end of Kyverno still ends the run, and so do more than a few such rounds."""
     kubectl("apply", "-f", "-", stdin=json.dumps(CANARY))
+    died = ""
     for _ in range(3):
-        end = time.monotonic() + 240
-        while not enforcing():
-            if time.monotonic() > end:
-                raise RuntimeError("Kyverno in the cluster refuses nothing: its webhook is not there")
-            time.sleep(3)
+        wait_for_kyverno()
         before = restarts()
         mine: Counter[str] = Counter()
         rows: list[Any] = []
@@ -286,6 +309,18 @@ def undisturbed(ask: Callable[[Counter[str], list[Any]], None], t: Counter[str],
             listed.extend(rows)
             return
         t["rounds asked again because Kyverno had started anew in them"] += 1
+        last, died = died, crash() if restarts() > before else ""
+        if died and died == last:
+            t[CRASHED] += 1
+            listed.append(["KYVERNO CRASHES", repr(ask), died])
+            if t[CRASHED] > MOST_CRASHED:
+                raise RuntimeError(f"Kyverno crashed on the rules of {t[CRASHED]} rounds, the last time with {died}")
+            wait_for_kyverno()
+            _, out, _ = kubectl("get", "clusterpolicies", "-o", "name")
+            for name in (n for n in out.split() if "/made-up-" in n):  # or the next round dies of them too
+                kubectl("delete", name, "--ignore-not-found", "--wait=true")
+            kubectl("delete", "probes.kn.test", "--all", "-n", "default", "--wait=true")
+            return
     raise RuntimeError("Kyverno in the cluster started anew in three rounds one after the other")
 
 
