@@ -28,6 +28,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from kube_noob import cel, re2, vap
@@ -1481,6 +1482,13 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     body = validate[which]
     if _has_variables(body):
         raise Refused("a pattern with a variable {{ }} or a reference $( ) in it")
+    for leaf in _values(body):
+        other = _read_as_another(leaf) if isinstance(leaf, str) else ""
+        if other:
+            raise Refused(
+                f"the text {leaf[:30]!r} in a pattern, which is {other} to Kyverno's YAML reader when it is written "
+                "without quotes"
+            )
     if not cli and any(isinstance(v, dict) and None in v.values() for v in _values(body)):
         # `kubectl apply` leaves such a key out of what it sends and `kubectl create` sends it, so the rule Kyverno
         # ran is one of two, and the file does not say which. Kyverno's command line reads the file and keeps it.
@@ -1554,6 +1562,53 @@ def _failure_policy(spec: Obj) -> str:
     webhook = spec.get("webhookConfiguration")
     said = (webhook.get("failurePolicy") if isinstance(webhook, dict) else None) or spec.get("failurePolicy")
     return "Ignore" if str(said or "Fail") == "Ignore" else "Fail"
+
+
+_GO_YAML_WORDS = frozenset({
+    "y", "Y", "yes", "Yes", "YES", "on", "On", "ON", "n", "N", "no", "No", "NO", "off", "Off", "OFF",
+    "true", "True", "TRUE", "false", "False", "FALSE", "~", "null", "Null", "NULL", ".nan", ".NaN", ".NAN",
+    ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF",
+})  # fmt: skip
+_GO_YAML_INT = re.compile(r"[+-]?(0[xX][0-9a-fA-F]+|0[oO]?[0-7]+|0[bB][01]+|[1-9][0-9]*|0)\Z")
+_GO_YAML_FLOAT = re.compile(r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?\Z")
+_GO_YAML_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt ][0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(\.[0-9]+)?(Z|[-+][0-9]{2}:[0-9]{2})?)?\Z"
+)
+
+
+def _go_yaml_takes_for(text: str) -> str:
+    """What sigs.k8s.io/yaml, which Kyverno and kubectl read a file with, makes of this text written without quotes:
+    ``text``, or the word for what else (go-yaml v2's ``resolve``)."""
+    if text in _GO_YAML_WORDS or text == "":
+        return "a truth value or null"
+    if text[0] == ".":
+        return "a number" if _GO_YAML_FLOAT.match(text) else "text"
+    if text[0] in "+-0123456789":
+        if _GO_YAML_TIME.match(text):
+            return "a time"
+        plain = text.replace("_", "")
+        if _GO_YAML_INT.match(plain) or _GO_YAML_FLOAT.match(plain):
+            return "a number"
+    return "text"
+
+
+@lru_cache(maxsize=4096)
+def _read_as_another(text: str) -> str:
+    """The word for what Kyverno's reader takes this text for where this reader takes it for text, or ''.
+
+    Both read YAML, and not the same YAML: ``1e3``, ``0o17``, ``+.5`` and ``Y`` are a number or a truth value to the
+    one Kyverno and kubectl use and a text to this one. Once read, a text that stood in quotes and one that did not
+    are the same text, so which rule Kyverno ran cannot be told from it."""
+    theirs = _go_yaml_takes_for(text)
+    if theirs == "text" or "\n" in text or text != text.strip():
+        return ""
+    from kube_noob.yamlio import load_documents
+
+    try:
+        mine = [d.data for d in load_documents(f"a: {text}\n")]
+    except Exception:  # noqa: BLE001  # whatever this reader does with it, it is not Kyverno's reading
+        return theirs
+    return "" if len(mine) == 1 and isinstance(mine[0], dict) and not isinstance(mine[0].get("a"), str) else theirs
 
 
 def _values(pattern: Any) -> Iterable[Any]:

@@ -2412,6 +2412,11 @@ left out by `kubectl apply` and sent by `kubectl create`. Four rules of Kyverno'
 and applied to a cluster they are stored as rules that check nothing. `policy compile` does not compile such a key
 and says so; write `X(cpu): "null"` and it is the same rule either way.
 
+Kyverno and kubectl read YAML with one reader and kube-noob with another, and they do not agree on every value
+written without quotes. `1e3`, `0o17`, `+.5` and `Y` are a number or a truth value to Kyverno and a text here, so a
+pattern with such a value is not compiled; write `1000` or put the text in quotes. The other way round is not
+caught: `1:30` is a text to Kyverno and the number 90 here. Put a value with a colon in quotes.
+
 Things a policy does not say, and Kyverno did anyway:
 
 - Kyverno's default installation is never asked about the namespaces `kyverno`, `kube-system`, `kube-public` and
