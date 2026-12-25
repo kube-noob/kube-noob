@@ -7076,9 +7076,19 @@ def _yaml_files(paths: list[str]) -> list[tuple[str, str]]:
 
 
 def _objects_of(files: list[tuple[str, str]]) -> list[Any]:
-    from kube_noob.yamlio import load_documents
+    """The documents of some files, read as kubectl and Kyverno read them. One of Kyverno's own with a key twice is
+    refused: Kyverno does not take it, and the last of the two would be a policy or an exception nobody has."""
+    from kube_noob.yamlio import fmt_path, load_documents
 
-    return [d.data for _, text in files for d in load_documents(text, as_kubectl=True)]
+    out = []
+    for name, text in files:
+        for d in load_documents(text, as_kubectl=True):
+            if d.duplicate_keys and isinstance(d.data, dict) and "kyverno.io/" in str(d.data.get("apiVersion")):
+                path, line = d.duplicate_keys[0]
+                raise ConfigError(f"{name} line {line}: the key {fmt_path(path)} is there twice, and Kyverno does not "
+                                  "take the file")  # fmt: skip
+            out.append(d.data)
+    return out
 
 
 def _policy_compile(a: argparse.Namespace, fmt: str) -> int:

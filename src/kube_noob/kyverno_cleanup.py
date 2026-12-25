@@ -212,7 +212,7 @@ def dry_run(
     found = [p for p in policies if is_cleanup(p)]
     rows: list[Row] = []
     listed: list[Obj] = []
-    unread: list[str] = []
+    unread = list(source.passed)
     seen: dict[str, Obj] = {}
     for policy in found:
         refusal = static_refusal(policy, namespace)
@@ -230,7 +230,10 @@ def dry_run(
                 unread.append(f"{kg._meta(policy).get('name')}: {exc}")
             for obj in objects:
                 seen.setdefault(kg._where(obj) + "|" + str(obj.get("apiVersion")), obj)
-                row = _one(policy, obj, source, now, skip_namespaces, namespace)
+                asked = [_one(policy, o, source, now, skip_namespaces, namespace) for o in source.readings(obj)]
+                row = asked[0]
+                if (row and row.outcome) != (asked[-1] and asked[-1].outcome):
+                    row = Row(str(kg._meta(policy).get("name") or ""), kg._where(obj), "refused", kg.SCOPE_UNTOLD)
                 if row is not None:
                     matched += 1
                     rows.append(row)

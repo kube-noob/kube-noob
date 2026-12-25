@@ -1416,7 +1416,7 @@ def autogen_rules(policy: Obj, cli: bool = False) -> list[tuple[Obj, str]]:
                 pairs = [(f"{prefix}{o}.{part}", f"{prefix}{o}.spec.jobTemplate.spec.template.{part}")
                          for part in ("spec", "metadata") for o in ("object", "oldObject")]  # fmt: skip
                 made.append((_replace(for_cron, pairs), name))
-    return [(r, s) for r, s in out if not str(r.get("name")).startswith("autogen-")] + made if made else out
+    return out + made
 
 
 # -- a rule, compiled --------------------------------------------------------------------------------------------------
@@ -1479,10 +1479,22 @@ def _unsupported(policy: Obj, rule: Obj) -> None:
     _kyverno_takes(policy, rule)
 
 
+def _own_name(policy: Obj, rule: Obj) -> None:
+    """Refuse a rule that somebody named as Kyverno names those it writes for the controllers of pods. Beside such
+    rules Kyverno leaves it out, or asks it of some kinds and not of others (``ComputeRules``)."""
+    from kube_noob import kyverno_mutate as km
+
+    written = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r, dict)]
+    if str(rule.get("name")).startswith("autogen-") and rule in written and len(km.computed(policy)) > len(written):
+        raise Refused("a rule whose own name begins with autogen-: beside the rules that Kyverno writes under such "
+                      "names it asks this one of some objects and not of others")  # fmt: skip
+
+
 def _kyverno_takes(policy: Obj, rule: Obj) -> None:
     """What Kyverno's own check of a policy refuses, so that no cluster ever ran it (pkg/validation/policy,
     api/kyverno/v1). Not all of that check is here; what is here was met by asking Kyverno."""
     spec, validate = policy.get("spec") or {}, rule.get("validate") or {}
+    _own_name(policy, rule)
     if ((policy.get("metadata") or {}).get("annotations") or {}).get(AUTOGEN) == "all":
         raise Refused(f"the annotation {AUTOGEN}: all, which Kyverno does not take any more")
     for part in ("match", "exclude"):

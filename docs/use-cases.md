@@ -2704,7 +2704,7 @@ file with the same key twice is a usage error: kubectl takes the last of the two
 take the policy at all, so the file does not say one thing.
 
 A rule is followed exactly or it is refused for that trigger, with the reason, and a refusal is never taken for
-nothing to do:
+nothing to do. Refused is:
 
 - a context entry that asks the API server or reads a ConfigMap, and for now a plain `variable` entry too;
 - `request.userInfo` and the rest of what a request holds beside the object: a file of what exists does not say who
@@ -2718,8 +2718,13 @@ nothing to do:
   a list with one inside;
 - an expression that tells a whole number held as an integer from one held as a float, such as
   `request.object.spec.replicas > `2``: Kyverno's controller and its command line differ there;
-- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()` and `x509_decode()`, the set operators (`In`, `AnyIn`,
+- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()`, `x509_decode()`, `sha1()` and `md5()` (kube-noob has
+  no hash that a system in FIPS mode refuses), the set operators (`In`, `AnyIn`,
   `AllIn` and their negations), a `$( )` reference, and a rule of a namespaced `Policy`;
+- a document among the manifests that is no object: a list, one without a kind or without a name. It is named, and
+  the answer is exit 5;
+- an object of a custom kind that names no namespace, where the namespace makes a difference: give its
+  CustomResourceDefinition with the files, and the namespace with `-n`;
 - two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
   `foreach` that makes one resource twice differently under `synchronize`;
 - a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its
@@ -2762,8 +2767,8 @@ What was measured, against Kyverno 1.19.2 itself:
 
 - Kyverno's JMESPath, its functions, its `{{ }}` substitution and its condition operators are worked out by
   `kube_noob.kyverno_vars`. On 130,000 made-up expressions, documents, conditions and elements of a `foreach` (four
-  seeds), against a Go build of Kyverno's own packages, 123,463 are answered the same and 6,537 are not followed and
-  said so. None differs. 16,250 of them are one element of a `foreach`, put into the context by Kyverno's own code as
+  seeds), against a Go build of Kyverno's own packages, 122,517 are answered the same and 7,483 are not followed and
+  said so. None differs. 16,252 of them are one element of a `foreach`, put into the context by Kyverno's own code as
   its controller does it: a map or a list keeps the whole numbers of the trigger as integers, a number alone does not.
 - 1,500 expressions against the released `kyverno jp query`: 1,473 the same, 26 not followed, one with an answer
   that binary could not print.

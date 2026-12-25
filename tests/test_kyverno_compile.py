@@ -911,3 +911,41 @@ def test_a_policy_is_read_with_the_types_kyverno_reads(tmp_path: Path, capsys: p
         assert main(["policy", "admit", "-p", str(tmp_path / "p.yaml"), "-f", str(tmp_path / "m.yaml")]) == 1
         said = capsys.readouterr().out
         assert "allowed: ConfigMap/good" in said and "denied: ConfigMap/bad" in said, (written, said)
+
+
+def test_a_rule_that_is_named_as_kyverno_names_its_own_is_not_dropped_in_silence() -> None:
+    # Kyverno's `ComputeRules` leaves it out for the kinds it writes rules for, and asks it of the others.
+    def names(*rules: dict[str, Any]) -> dict[str, str]:
+        policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": "p"},
+                  "spec": {"rules": list(rules)}}  # fmt: skip
+        return {c.rule: c.refused for c in kc.compile_policy(policy)}
+
+    def rule(name: str, kind: str) -> dict[str, Any]:
+        return {"name": name, "match": {"any": [{"resources": {"kinds": [kind]}}]},
+                "validate": {"pattern": {"metadata": {"labels": {"owner": "?*"}}}}}  # fmt: skip
+
+    said = names(rule("image", "Pod"), rule("autogen-owner", "ConfigMap"))
+    assert set(said) == {"image", "autogen-image", "autogen-cronjob-image", "autogen-owner"}
+    assert "whose own name begins with autogen-" in said["autogen-owner"] and not said["autogen-image"]
+    assert names(rule("autogen-owner", "ConfigMap")) == {"autogen-owner": ""}  # beside no rule of Kyverno's own
+
+
+def test_a_policy_or_an_exception_with_a_key_twice_is_none(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    policy = tmp_path / "p.yaml"
+    policy.write_text(
+        "apiVersion: kyverno.io/v1\nkind: ClusterPolicy\nmetadata: {name: p}\nspec:\n  rules:\n  - name: r\n"
+        "    match: {any: [{resources: {kinds: [Pod]}}]}\n    validate: {pattern: {metadata: {name: '?*'}}}\n",
+        encoding="utf-8",
+    )
+    exception = tmp_path / "e.yaml"
+    exception.write_text(
+        "apiVersion: kyverno.io/v2\nkind: PolicyException\nmetadata: {name: e}\nspec:\n"
+        "  exceptions: [{policyName: p, ruleNames: [r]}]\n"
+        "  match: {any: [{resources: {kinds: [Pod], names: [only-this]}}]}\n"
+        "  match: {any: [{resources: {kinds: [Pod]}}]}\n",
+        encoding="utf-8",
+    )
+    assert main(["policy", "compile", "-f", str(policy), "--exception", str(exception)]) == 2
+    assert "is there twice" in capsys.readouterr().err
+    policy.write_text(policy.read_text(encoding="utf-8") + "spec: {rules: []}\n", encoding="utf-8")
+    assert main(["policy", "compile", "-f", str(policy)]) == 2

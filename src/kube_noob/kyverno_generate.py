@@ -27,7 +27,7 @@ import hashlib
 import os
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -65,6 +65,11 @@ class Source(Protocol):
 
     live: bool
     described: str
+    passed: list[str]
+
+    def namespaced(self, o: Obj) -> bool | None: ...
+
+    def readings(self, o: Obj) -> list[Obj]: ...
 
     def triggers(self, kinds: Iterable[str]) -> list[Obj]: ...
 
@@ -82,7 +87,31 @@ def _meta(o: Mapping[str, Any]) -> Obj:
 
 def _where(o: Mapping[str, Any]) -> str:
     ns = _meta(o).get("namespace")
-    return f"{o.get('kind')}/{ns + '/' if ns else ''}{_meta(o).get('name')}"
+    name = _meta(o).get("name") or f"{_meta(o).get('generateName')}*"
+    return f"{o.get('kind')}/{ns + '/' if ns else ''}{name}"
+
+
+def _no_object(o: Any) -> str:
+    """Why a document is no object of Kubernetes, or ''."""
+    if not isinstance(o, dict):
+        return "it is a list" if isinstance(o, list) else "it is no map"
+    kind, meta = o.get("kind"), o.get("metadata")
+    if not isinstance(kind, str) or not kind:
+        return "it has no kind"
+    if not isinstance(meta, dict):
+        return f"a {kind[:63]} without metadata"
+    for word in ("name", "generateName", "namespace"):
+        if meta.get(word) is not None and not isinstance(meta[word], str):
+            return f"a {kind[:63]} whose metadata.{word} is no text"
+    return "" if meta.get("name") or meta.get("generateName") else f"a {kind[:63]} without a name"
+
+
+def _scope_of(o: Any) -> Iterable[tuple[tuple[str, str], bool]]:
+    """What a CustomResourceDefinition says of its kind: whether its objects are of a namespace."""
+    spec = o.get("spec") if isinstance(o, dict) and o.get("kind") == "CustomResourceDefinition" else None
+    names = spec.get("names") if isinstance(spec, dict) else None
+    if isinstance(spec, dict) and isinstance(names, dict) and spec.get("scope") in {"Namespaced", "Cluster"}:
+        yield (str(spec.get("group")), str(names.get("kind"))), spec["scope"] == "Namespaced"
 
 
 def _strings(value: Any) -> Iterable[str]:
@@ -144,16 +173,34 @@ class FileSource:
     described = "the files given"
 
     def __init__(self, objects: Iterable[Any], namespace: str = "") -> None:
+        given = list(objects)
+        self.namespace = namespace
+        #: The scope of a custom kind, where its CustomResourceDefinition is among the files.
+        self.scopes = dict(s for o in given for s in _scope_of(o))
         self.objects: list[Obj] = []
-        for given in objects:
-            if not isinstance(given, dict) or not isinstance(given.get("kind"), str) or not _meta(given).get("name"):
+        #: The documents that are no object, each with why: nothing is asked about them, and that has to be said.
+        self.passed: list[str] = []
+        for n, o in enumerate(given, 1):
+            why = _no_object(o)
+            if why:
+                self.passed.append(f"document {n} of the manifests is no object: {why}")
                 continue
-            if kc.is_legacy(given) or given.get("kind") in {"CleanupPolicy", "ClusterCleanupPolicy"}:
-                continue  # a policy among the manifests is what is asked about, and not an object it is asked of
-            held = given
-            if namespace and not _meta(given).get("namespace") and vap.resource_of(given)[3]:
-                held = {**given, "metadata": {**_meta(given), "namespace": namespace}}
-            self.objects.append(held)
+            if self.namespace and not _meta(o).get("namespace") and self.namespaced(o):
+                o = {**o, "metadata": {**_meta(o), "namespace": self.namespace}}  # noqa: PLW2901
+            self.objects.append(o)
+
+    def namespaced(self, o: Obj) -> bool | None:
+        """Whether an object is of a namespace, or None where neither Kubernetes nor a file says so of its kind."""
+        *_, in_one, known = vap.resource_of(o)
+        if known or _meta(o).get("namespace"):
+            return in_one
+        return self.scopes.get((str(o.get("apiVersion") or "v1").rpartition("/")[0], str(o.get("kind"))))
+
+    def readings(self, o: Obj) -> list[Obj]:
+        """The object as it may be in a cluster: twice where it names no namespace and its kind may have one."""
+        if _meta(o).get("namespace") or self.namespaced(o) is not None:
+            return [o]
+        return [o, {**o, "metadata": {**_meta(o), "namespace": self.namespace or "default"}}]
 
     def triggers(self, kinds: Iterable[str]) -> list[Obj]:
         del kinds
@@ -192,6 +239,15 @@ class LiveSource:
     def __init__(self, world: Any) -> None:
         self.world = world
         self.described = str(world.source)
+        self.passed: list[str] = []
+
+    @staticmethod
+    def namespaced(o: Obj) -> bool | None:
+        return bool(_meta(o).get("namespace"))
+
+    @staticmethod
+    def readings(o: Obj) -> list[Obj]:
+        return [o]
 
     @staticmethod
     def plural(api_version: str, kind: str) -> str:
@@ -528,6 +584,8 @@ def held(obj: Obj, live: bool, whole: bool, what: str = "the trigger") -> Any:
         why = "metadata.managedFields, which kube-noob does not read from a cluster"
         value = _without(value, ["metadata", "managedFields"], False, why)
         return _raised(value, what)
+    if not _meta(obj).get("name"):
+        value = _without(value, ["metadata", "name"], False, f"the name of {what}, which the API server makes up")
     group = str(obj.get("apiVersion") or "").rpartition("/")[0]
     # A status written in a file is not the one the cluster holds, so it is held back even when it is there.
     paths = [*(f"metadata.{k}" for k in SERVER_METADATA), "+status", *SERVER_SET.get((group, str(obj.get("kind"))), ())]
@@ -904,8 +962,25 @@ def _matches(policy: Obj, rule: Obj, trigger: Obj, source: Source) -> bool:
         raise _Refused(f"a match that could not be worked out: {exc}") from exc
 
 
+#: What to say of an object whose answer hangs on a namespace no file gives.
+SCOPE_UNTOLD = ("no namespace in its file, and whether its kind has one is not said either: give its "
+                "CustomResourceDefinition, and the namespace with -n")  # fmt: skip
+
+
 def _row(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options, refusal: str) -> Row | None:
     """The rule on the trigger, or None where the rule does not look at it."""
+    rows = [_row_of(policy, rule, t, source, options, refusal) for t in source.readings(trigger)]
+    first, last = rows[0], rows[-1]
+    if (first and (first.outcome, first.objects, first.secrets)) == (last and (last.outcome, last.objects,
+                                                                               last.secrets)):  # fmt: skip
+        return first
+    row = first or last
+    if row is None:
+        return None
+    return replace(row, trigger=_where(trigger), outcome="refused", reason=SCOPE_UNTOLD, objects=[], secrets=[])
+
+
+def _row_of(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options, refusal: str) -> Row | None:
     gen = rule["generate"]
     row = Row(str(_meta(policy).get("name") or ""), str(rule.get("name") or ""), _where(trigger), "refused",
               synchronize=gen.get("synchronize") is True, existing=_existing(policy, rule))  # fmt: skip
@@ -914,7 +989,7 @@ def _row(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options,
             return None
         if refusal:
             raise _Refused(refusal)
-        if not source.live and vap.resource_of(trigger)[3] and not _meta(trigger).get("namespace"):
+        if not source.live and source.namespaced(trigger) and not _meta(trigger).get("namespace"):
             raise _Refused("the trigger has no namespace in its file: say which with -n, as kubectl apply -n does")
         if _meta(trigger).get("namespace") in options.skip_namespaces or (
             trigger.get("kind") == "Namespace" and _meta(trigger).get("name") in options.skip_namespaces
@@ -976,7 +1051,7 @@ def materialize(policies: Iterable[Any], source: Source, options: Options | None
     rules = _rules(policies)
     rows: list[Row] = []
     listed: list[Obj] = []
-    unread: list[str] = []
+    unread = list(source.passed)
     for policy, rule in rules:
         refusal = static_refusal(policy, rule, exceptions)
         try:
