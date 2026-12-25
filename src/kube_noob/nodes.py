@@ -696,7 +696,10 @@ def report(
             *(
                 []
                 if placed.nodes & names or not nodes
-                else ["No pod that runs on one of these nodes is in the files, so whether one uses what a looked at."]
+                else [
+                    "No pod that runs on one of these nodes is in the files, so whether one uses what a "
+                    "hole takes was not looked at."
+                ]
             ),
         ],
     }
