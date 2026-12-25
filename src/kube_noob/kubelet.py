@@ -274,6 +274,12 @@ class _State:
     def open(self, key: str, what: str) -> None:
         self.unsettled.append({"key": key, "what": what})
 
+    def either(self, path: Path, value: Any, source: str) -> None:
+        """One of two values, and which one is not settled: the weaker is kept, to be judged."""
+        was = self.held.get(path)
+        keep = was is not None and was.value is not None and _grade(path, was.value, value) != "high"
+        self.held[path] = _Value(was.value if was is not None and keep else value, source, False)
+
     def put(self, path: Path, value: Any, source: str, known: bool = True) -> None:
         was = self.held.get(path)
         if was is not None and was.known and was.source not in _DEFAULTED and not _same(path, was.value, value, True):
@@ -344,16 +350,16 @@ def words(text: str) -> list[str]:
     if "\0" in text:
         held = text.split("\0")
         held = held[:-1] if not held[-1] else held
-    elif "\r" in text:
-        raise NotRead(unclear)
-    elif len(lines := [x for x in text.split("\n") if x.strip()]) > 1:
-        if any(x.endswith("\\") or re.search(r"\s-", x) for x in lines):
+    elif "\n" in text.removesuffix("\n"):
+        held = text.removesuffix("\n").split("\n")  # an empty line is an empty argument
+        if any("\r" in x or x.endswith("\\") or re.search(r"\s-", x) for x in held):
             raise NotRead(unclear)
-        held = lines
     else:
-        if re.search(r"[\\'\"]", text):
+        line = text.removesuffix("\n")
+        # Two spaces are an empty argument between them, or one that has a space.
+        if re.search(r"[\\'\"]|\s\s|^\s|\s\Z|[^\S ]", line):
             raise NotRead(unclear)
-        held = text.split()
+        held = line.split(" ") if line else []
     if not held:
         raise NotRead("the command line is empty")
     if held[0].startswith("-"):
@@ -447,13 +453,20 @@ def _flag_value(name: str, given: list[str], file: Any) -> Any:
 # -- the files ---------------------------------------------------------------------------------------------------------
 
 
+def _merged(o: Any, lines: Any, at: tuple[Any, ...] = ()) -> bool:
+    """Whether a mapping holds a key that nobody wrote there: YAML's merge, under whatever name."""
+    if isinstance(o, dict):
+        return any((*at, str(k)) not in lines or _merged(v, lines, (*at, str(k))) for k, v in o.items())
+    return isinstance(o, list) and any(_merged(v, lines, (*at, n)) for n, v in enumerate(o))
+
+
 def _one(name: str, docs: Sequence[Document]) -> Obj:
     held = [d for d in docs if d.data is not None]
     if len(held) != 1:
         raise NotRead(f"{name} holds {len(held)} documents, not one")
     if held[0].duplicate_keys:
         raise NotRead(f"{name} writes a key twice, and which one counts is not settled")
-    if any("<<" in path for path in held[0].lines):
+    if any("<<" in path for path in held[0].lines) or (held[0].lines and _merged(held[0].data, held[0].lines)):
         # The kubelet's YAML reader takes the merged value where the key comes after a setting, and others the setting.
         raise NotRead(f"{name} merges one mapping into another (<<), and what the kubelet makes of that is not settled")
     o = held[0].data
@@ -494,9 +507,13 @@ def _spelled(path: Path) -> Path | None:
 
 def _placed(path: Path, value: Any, folder: str | None) -> Any:
     """A path that the --config file writes from its own directory, as the kubelet makes it whole."""
-    if folder and path[-1] in _PLACES and isinstance(value, str) and value and not value.startswith("/"):
+    if folder and _relative(path, value):
         return posixpath.normpath(f"{folder}/{value}")
     return value
+
+
+def _relative(path: Path, value: Any) -> bool:
+    return path[-1] in _PLACES and isinstance(value, str) and value != "" and not value.startswith("/")
 
 
 def _base(st: _State, name: str, o: Obj, folder: str | None) -> None:
@@ -513,7 +530,8 @@ def _base(st: _State, name: str, o: Obj, folder: str | None) -> None:
         elif path in _NESTED:
             raise NotRead(f"{name}: {_name(path)} is not a mapping")
         else:
-            st.put(path, _placed(path, _filled(path, value), folder), name)
+            whole = _placed(path, _filled(path, value), folder)
+            st.put(path, whole, name, not _relative(path, whole))
 
 
 def _drop_in(st: _State, name: str, o: Obj) -> None:
@@ -525,8 +543,9 @@ def _drop_in(st: _State, name: str, o: Obj) -> None:
         elif meant != path:
             # The merged files are read by another decoder, for which capitals do not count (encoding/json).
             what = f"{name}: {_name(path)} is written {_name(meant)}, and a drop-in file can count with either"
-            st.open(key, what)
-            st.held[meant] = _Value(value, name, False)
+            before = st.held.get(meant)
+            st.open(f"{key}{_digest(before and before.value)}", what)
+            st.either(meant, value, name)
         elif value is None:
             what = f"{name} sets {_name(path)} to null: the kubelet takes the default from 1.32 on, and keeps it before"
             was = st.held.get(path)
@@ -797,6 +816,11 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
     st = _State()
     sources = given.cmdline is not None or given.config is not None or given.dropins is not None
     whole = _add_up(given, st) if sources else False
+    if given.cmdline is not None and "\0" not in given.cmdline:
+        st.notes.append(
+            "the command line was read as text, which does not show where an argument with a space in it ends: only "
+            "/proc/PID/cmdline as it is does"
+        )
     running: Obj | None = None
     if given.running is not None:
         try:
@@ -823,7 +847,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
         _compare_running(st, running, whole)
     for name, docs in given.wanted:
         try:
-            _compare_wanted(st, *_declared(name, docs), running, sources, _folder(given))
+            _compare_wanted(st, *_declared(name, docs), running, whole if sources else None, _folder(given))
         except NotRead as exc:
             st.open(f"wanted:{name}@{_digest([d.data for d in docs])}", str(exc))
     for path, value, source, winner in st.lost:
@@ -874,31 +898,33 @@ def _compare_running(st: _State, running: Obj, whole: bool) -> None:
         )  # fmt: skip
 
 
-def _compare_wanted(st: _State, name: str, o: Obj, running: Obj | None, sources: bool, folder: str | None) -> None:
+def _compare_wanted(st: _State, name: str, o: Obj, running: Obj | None, whole: bool | None, folder: str | None) -> None:
     for path, declared in _leaves(o):
         if not _is_setting(path):
             key = f"name:{name}:{_name(path)}@{_digest(declared)}"
             st.open(key, f"{name}: {_name(path)} is no setting that is known here")
             continue
-        if declared is None or path in _CHANGED_LATER or (path in _DERIVED and _plain(path, declared) is None):
+        empty = _plain(path, declared) is None
+        if declared is None or path in _CHANGED_LATER or (empty and (path in _DERIVED or path[0] == "logging")):
             continue
         value = _placed(path, _filled(path, declared), folder)
         held = st.held.get(path)
         by = f", by {held.source}" if held is not None else ""
-        if running is not None:
+        settled = True
+        if _relative(path, value):
+            used, settled = None, False  # from a directory that is not known
+        elif running is not None:
             used = _get(running, path)
-        elif sources and held is not None and held.known:
-            used = held.value
-        elif (
-            sources
-            and held is None
-            and not any(
-                u["key"].startswith(("no-config", "config@", "no-drop-ins", "drop-in:", "flags@")) for u in st.unsettled
-            )
-        ):
-            used, by = None, ", as none of its files and flags names it"
+            by = by if held is not None and _same(path, held.value, used) else ""
+        elif whole or (whole is False and held is not None and held.source.startswith("--")):
+            # Without every source only a flag settles a setting.
+            used, settled = (held.value, held.known) if held is not None else (None, True)
+            by = by or ", as none of its files and flags names it"
         else:
-            st.open(f"wanted:{name}:{_name(path)}", f"whether the node uses {_name(path)} as {name} declares it")
+            used, settled = None, False
+        if not settled:
+            key = f"wanted:{name}:{_name(path)}@{_digest(declared)}"
+            st.open(key, f"whether the node uses {_name(path)} as {name} declares it")
             continue
         if not _same(path, value, used, True):
             st.find(

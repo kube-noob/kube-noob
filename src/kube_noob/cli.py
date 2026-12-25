@@ -8283,6 +8283,7 @@ def _drop_ins(folder: str) -> list[tuple[str, Any]]:
     if not root.is_dir():
         raise ConfigError(f"{folder} is not a directory")
     out: list[tuple[str, Any]] = []
+    linked: set[Path] = set()  # files that are read by the name of a link to them
     waiting = [root]
     while waiting:
         at = waiting.pop()
@@ -8295,6 +8296,8 @@ def _drop_ins(folder: str) -> list[tuple[str, Any]]:
         docs = None
         # A link inside the directory is read, as in one that is made of a ConfigMap; one that leads out is not.
         if at.is_file() and at.resolve().is_relative_to(root.resolve()):
+            if at.is_symlink() and at.name.endswith(".conf"):
+                linked.add(at.resolve())
             try:
                 held = _read(str(at))
                 if at.name.endswith(".conf") or "KubeletConfiguration" in held:
@@ -8303,7 +8306,7 @@ def _drop_ins(folder: str) -> list[tuple[str, Any]]:
                 if at.name.endswith(".conf") or isinstance(exc, InputTooLarge):
                     raise
         out.append((name, docs))
-    return out
+    return [(n, d) for n, d in out if n.endswith(".conf") or not linked or (root / n).resolve() not in linked]
 
 
 def _posture_kubelet(a: argparse.Namespace, fmt: str) -> int:

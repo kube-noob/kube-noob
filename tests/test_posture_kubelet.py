@@ -343,6 +343,9 @@ OPEN_FLAGS = "--anonymous-auth=true --authorization-mode=AlwaysAllow --read-only
         "kubelet\0--config=/c.yaml\0--read-only-port= 0 \0",
         "kubelet\0--config=/c.yaml\0--tls-cipher-suites=" + "A" * 140_000 + "\0",
         "kubelet --config=/c.yaml --max-pods=99999999999",
+        "kubelet --config=/c.yaml --hostname-override  --read-only-port=10255",
+        "kubelet --config=/c.yaml --read-only-port=10255 --hostname-override ",
+        "kubelet\t--config=/c.yaml",
     ],
 )
 def test_a_command_line_that_could_mean_something_else(line: str) -> None:
@@ -416,3 +419,77 @@ def test_the_directory_as_the_command_reads_it(tmp_path: Path, capsys: pytest.Ca
     (held / "20.conf").symlink_to(tmp_path / "out.conf")
     main(given)
     assert "drop-in:20.conf" in open_(json.loads(capsys.readouterr().out))
+
+
+def test_an_empty_argument_is_one() -> None:
+    for line in (
+        "kubelet\0{}\0--hostname-override\0\0--read-only-port=9\0",
+        "kubelet\n{}\n--hostname-override\n\n--read-only-port=9\n",
+    ):
+        r = ask(line.replace("{}", "--config=/c.yaml"), {}, running=configz(readOnlyPort=9))
+        assert value(r, "readOnlyPort") == ("9", "--read-only-port")
+        assert ("read as text" in str(r["notes"])) is ("\0" not in line)
+
+
+def test_a_merge_under_another_name_is_open() -> None:
+    from kube_noob.yamlio import load_documents
+
+    head = "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\n"
+    text = head + "authentication:\n  anonymous:\n    !!merge x: {enabled: false}\n"
+    config = ("c.yaml", docs({**HEAD, "authentication": {"anonymous": {"enabled": True}}}))
+    given = kubelet.Sources(f"{FLAGS} --config-dir=/d", config, [("a.conf", load_documents(text))], configz())
+    r = kubelet.report(given)
+    assert keys(r)[0] == "kubelet-anonymous" and "drop-in:a.conf" in open_(r)
+    plain = head + "evictionHard:\n  memory.available: 100Mi\nclusterDNS: [10.96.0.10]\nfeatureGates: {A: true}\n"
+    config = ("c.yaml", load_documents(plain))
+    assert "config" not in open_(kubelet.report(kubelet.Sources(FLAGS, config)))
+
+
+def test_of_two_spellings_the_weaker_counts() -> None:
+    flags = f"{FLAGS} --config-dir=/d"
+    shut = [("a.conf", {"ReadOnlyPort": 0, "authentication": {"anonymous": {"Enabled": False}}})]
+    first = ask(flags, {}, shut, running=configz())
+    done = [u["acceptAs"] for u in first["notDetermined"]]
+    assert ask(flags, {}, shut, running=configz(), accept=done)["verdict"] == "ok"
+    held = {"readOnlyPort": 10255, "authentication": {"anonymous": {"enabled": True}}}
+    r = ask(flags, held, shut, running=configz(), accept=done)
+    assert keys(r) == ["kubelet-anonymous", "kubelet-read-only-port"]
+
+
+def test_a_declaration_is_held_to_what_is_settled() -> None:
+    wanted = [("w", docs({**HEAD, "protectKernelDefaults": True}))]
+    r = ask(None, {}, wanted=wanted)
+    assert keys(r) == [] and "wanted:w:protectKernelDefaults" in open_(r)
+    r = ask(f"{FLAGS} --odd=1 --protect-kernel-defaults=false", {}, wanted=wanted)
+    assert keys(r) == ["wanted:protectKernelDefaults"]
+    log = [("w", docs({**HEAD, "logging": {"verbosity": 0, "flushFrequency": 0}}))]
+    assert ask(f"{FLAGS} --v=2", {}, running=configz(logging={"verbosity": 2}), wanted=log)["verdict"] == "ok"
+
+
+def test_a_path_from_a_directory_that_is_not_known() -> None:
+    config = {"authentication": {"x509": {"clientCAFile": "pki/ca.crt"}}}
+    x509 = {
+        "anonymous": {"enabled": False},
+        "webhook": {"enabled": True},
+        "x509": {"clientCAFile": "/var/lib/k/pki/ca.crt"},
+    }
+    r = ask(
+        "kubelet --config=c.yaml",
+        config,
+        running=configz(authentication=x509),
+        wanted=[("w", docs({**HEAD, **config}))],
+    )
+    assert keys(r) == [] and open_(r) == ["wanted:w:authentication.x509.clientCAFile"]
+    whole = "kubelet --config=/var/lib/k/c.yaml"
+    assert (
+        ask(whole, config, running=configz(authentication=x509), wanted=[("w", docs({**HEAD, **config}))])["verdict"]
+        == "ok"
+    )
+
+
+def test_a_file_that_is_read_by_the_name_of_a_link(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "real.yaml").write_text(json.dumps({**HEAD, "maxPods": 7}))
+    (tmp_path / "10.conf").symlink_to(tmp_path / "real.yaml")
+    main(["--format", "json", "posture", "kubelet", "--drop-ins", str(tmp_path)])
+    r = json.loads(capsys.readouterr().out)
+    assert keys(r) == [] and value(r, "maxPods")[1] == "10.conf"
