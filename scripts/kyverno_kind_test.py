@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Hold the compiled policies to a real API server, and to Kyverno running in it (G649).
+
+For each policy of kyverno/policies (release-1.19) that kube-noob compiles, with the objects of its own tests:
+
+1. the compiled ValidatingAdmissionPolicies are applied, bound with `Warn`, and each object is created with
+   `--dry-run=server`: the API server says which compiled rules refuse it;
+2. kube-noob decides the same compiled rules on the object as the API server stored it (defaults filled in) and on the
+   manifest as it was written. The first must be the same answer; the second shows what the defaults change;
+3. with `--kyverno` (Kyverno 1.19 is installed), the legacy policy itself is applied with `Enforce` and the same objects
+   are created: Kyverno's own webhook says whether it refuses. A compiled rule set that lets through what Kyverno
+   refuses fails the run.
+
+Usage: python scripts/kyverno_kind_test.py --library <kyverno/policies at release-1.19> [--only TEXT] [--kyverno]
+       (needs kubectl on a disposable cluster)
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from kube_noob import kyverno_compile as kc
+from kube_noob import vap
+
+Obj = dict[str, Any]
+KUBECTL = shutil.which("kubectl") or "/usr/local/bin/kubectl"
+MARK = "kn-kyverno-marker"
+
+
+def kubectl(*args: str, stdin: str | None = None) -> tuple[int, str, str]:
+    p = subprocess.run([KUBECTL, *args], input=stdin, capture_output=True, text=True, timeout=180, check=False)
+    return p.returncode, p.stdout, p.stderr
+
+
+def load(path: Path) -> list[Obj]:
+    try:
+        return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        return []
+
+
+def marker(serial: int) -> list[Obj]:
+    name = f"{MARK}-{serial}"
+    spec = {
+        "failurePolicy": "Fail", "validations": [{"expression": "false", "message": name}],
+        "matchConditions": [{"name": "only-the-marker", "expression": f"object.metadata.name == '{name}'"}],
+        "matchConstraints": {"resourceRules": [{
+            "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"],
+        }]},
+    }  # fmt: skip
+    return [
+        {"apiVersion": kc.ADMISSION, "kind": "ValidatingAdmissionPolicy", "metadata": {"name": name}, "spec": spec},
+        {"apiVersion": kc.ADMISSION, "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": name},
+         "spec": {"policyName": name, "validationActions": ["Warn"]}},
+    ]  # fmt: skip
+
+
+def in_effect(serial: int) -> bool:
+    name = f"{MARK}-{serial}"
+    probe = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "default"}}
+    for _ in range(240):
+        _, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=json.dumps(probe))
+        if name in err:
+            time.sleep(1.0)  # the marker is applied last; the policies before it get a moment more
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def warned(err: str) -> set[str]:
+    """The policies the API server says refused, from the warnings of one request."""
+    out = set()
+    for line in err.splitlines():
+        if line.startswith("Warning: Validation failed for ValidatingAdmissionPolicy '"):
+            out.add(line.split("'")[1])
+    return out
+
+
+def namespace_of(o: Obj) -> str:
+    return str((o.get("metadata") or {}).get("namespace") or "")
+
+
+def one_policy(policy_path: Path, objects: list[Obj], args: argparse.Namespace, serial: int, t: Counter[str],
+               listed: list[Any]) -> None:  # fmt: skip
+    for policy in load(policy_path):
+        if policy.get("kind") != "ClusterPolicy":
+            continue
+        name = str((policy.get("metadata") or {}).get("name"))
+        enforced = copy.deepcopy(policy)
+        enforced["spec"]["validationFailureAction"] = "Enforce"
+        for rule in enforced["spec"].get("rules") or []:
+            (rule.get("validate") or {}).pop("failureAction", None)
+        compiled = [c for c in kc.compile_policy(enforced) if c.objects]
+        refused = [c for c in kc.compile_policy(enforced) if not c.objects]
+        if not compiled:
+            continue
+        t["policies"] += 1
+        t["rules compiled"] += len(compiled)
+        t["rules not compiled"] += len(refused)
+        applied: list[Obj] = []
+        for c in compiled:
+            for made in copy.deepcopy(c.objects):
+                if made["kind"].endswith("Binding"):
+                    made["spec"]["validationActions"] = ["Warn"]
+                applied.append(made)
+        applied += marker(serial)
+        code, _, err = kubectl(
+            "apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": applied})
+        )
+        if code:
+            t["policies the API server did not take"] += 1
+            listed.append(["NOT TAKEN", name, err.strip()[-400:]])
+            kubectl(
+                "delete",
+                "-f",
+                "-",
+                "--ignore-not-found",
+                stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": applied}),
+            )
+            continue
+        if not in_effect(serial):
+            raise RuntimeError(f"the policies of {name} never took effect")
+        mine = {c.name: c for c in compiled}
+        answers: list[tuple[Obj, Obj | None, set[str]]] = []
+        for o in objects:
+            if namespace_of(o):
+                kubectl("create", "namespace", namespace_of(o))
+            code, out, err = kubectl("create", "--dry-run=server", "-o", "json", "-f", "-", stdin=json.dumps(o))
+            if code:
+                t["objects the API server does not take at all"] += 1
+                continue
+            stored = json.loads(out)
+            said = warned(err) & set(mine)
+            answers.append((o, stored, said))
+            space = None
+            if namespace_of(stored):
+                _, ns, _ = kubectl("get", "namespace", namespace_of(stored), "-o", "json")
+                space = json.loads(ns) if ns.strip() else None
+            user = {"username": "kubernetes-admin", "groups": ["system:masters", "system:authenticated"]}
+            for cname, c in mine.items():
+                t["pairs on the API server"] += 1
+                server = "refused" if cname in said else "let through"
+                d = vap.decide(
+                    c.objects[0], c.objects[1:2], vap.Request(stored, namespace=space, user=user, dry_run=True)
+                )
+                here = {"denied": "refused", "allowed": "let through", "not-matched": "let through"}.get(
+                    d.outcome, d.outcome
+                )
+                if here != server:
+                    t["DIFFERENT from the API server"] += 1
+                    why = "; ".join([*(v.message for v in d.violations), *d.unknown])[:300]
+                    listed.append(["DIFFERENT", cname, o["kind"] + "/" + o["metadata"]["name"], server, here, why])
+                written = vap.decide(c.objects[0], c.objects[1:2], vap.Request(o, namespace=space, user=user))
+                as_written = {"denied": "refused", "allowed": "let through", "not-matched": "let through"}.get(
+                    written.outcome, written.outcome)  # fmt: skip
+                if as_written != server:
+                    t[f"the manifest alone says {as_written} where the server says {server}"] += 1
+                    listed.append(["DEFAULTS", cname, o["kind"] + "/" + o["metadata"]["name"], server, as_written])
+        kubectl("delete", "-f", "-", "--ignore-not-found", "--wait=false",
+                stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": applied}))  # fmt: skip
+        if not args.kyverno:
+            continue
+        # Kyverno itself, enforcing the policy as written: does its webhook refuse the same objects?
+        enforced["spec"]["background"] = False
+        code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps(enforced))
+        if code:
+            t["policies Kyverno did not take"] += 1
+            listed.append(["KYVERNO DID NOT TAKE", name, err.strip()[-300:]])
+            continue
+        kubectl("wait", "--for=condition=Ready", f"clusterpolicy/{name}", "--timeout=120s")
+        time.sleep(2)
+        for o, _, said in answers:
+            code, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=json.dumps(o))
+            kyverno = (
+                "refused" if code and "admission webhook" in err and "denied the request" in err else "let through"
+            )
+            compiled_says = "refused" if said else "let through"
+            # A rule that was not compiled may be what refuses: only a refusal by a compiled rule can be compared.
+            by_compiled = any(f"{c.rule}:" in err or f"{c.source}:" in err for c in compiled)
+            t["pairs against Kyverno in the cluster"] += 1
+            t[f"pairs Kyverno in the cluster {kyverno}"] += 1
+            if kyverno == compiled_says:
+                t["same as Kyverno in the cluster"] += 1
+            elif kyverno == "refused" and not by_compiled:
+                t["refused by Kyverno through a rule that is not compiled"] += 1
+            elif kyverno == "refused":
+                t["LET THROUGH where Kyverno refuses"] += 1
+                listed.append(["LET THROUGH", name, o["kind"] + "/" + o["metadata"]["name"], err.strip()[-300:]])
+            else:
+                t["refused where Kyverno lets through"] += 1
+                listed.append(["REFUSED MORE", name, o["kind"] + "/" + o["metadata"]["name"], sorted(said)])
+        kubectl("delete", "clusterpolicy", name, "--ignore-not-found", "--wait=true")
+
+
+PROBES = {
+    "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "probes.kn.test"},
+    "spec": {
+        "group": "kn.test", "scope": "Namespaced", "names": {"plural": "probes", "singular": "probe", "kind": "Probe"},
+        "versions": [{
+            "name": "v1", "served": True, "storage": True,
+            "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}},
+        }],
+    },
+}  # fmt: skip
+
+
+def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
+    """Made-up rules on made-up objects, decided by Kyverno's webhook: here a whole number is an integer, which
+    Kyverno's command line never shows. A refusal names every rule that failed, so each rule can be compared."""
+    import importlib.util
+    import re
+
+    spec = importlib.util.spec_from_file_location("kyverno_parity", Path(__file__).with_name("kyverno_parity.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("scripts/kyverno_parity.py is not beside this script")
+    parity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity)
+    kubectl("apply", "-f", "-", stdin=json.dumps(PROBES))
+    kubectl("wait", "--for=condition=Established", "crd/probes.kn.test", "--timeout=60s")
+    for n in range(rounds):
+        make = parity.Maker(seed + n, "=,X,<,(),(),^,plain")
+        rules = []
+        for i in range(16):
+            body = make.pattern()
+            while not isinstance(body, dict):
+                body = make.pattern()
+            rules.append({"name": f"r{i}", "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]},
+                          "validate": {"message": "made up", "pattern": body}})  # fmt: skip
+        name = f"made-up-{seed + n}"
+        policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": name},
+                  "spec": {"validationFailureAction": "Enforce", "background": False, "rules": rules}}  # fmt: skip
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                    **{k: make.value(1) for k in make.r.sample(parity.KEYS, make.r.randint(0, 4))}}
+                   for i in range(40)]  # fmt: skip
+        compiled = {c.rule: c for c in kc.compile_policy(policy, plurals={"Probe": "probes"})}
+        code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps(policy))
+        if code:
+            t["made-up policies Kyverno did not take"] += 1
+            listed.append(["KYVERNO DID NOT TAKE", name, err.strip()[-300:]])
+            continue
+        kubectl("wait", "--for=condition=Ready", f"clusterpolicy/{name}", "--timeout=120s")
+        time.sleep(3)
+        for o in objects:
+            code, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=json.dumps(o))
+            if code and "denied the request" not in err:
+                t["made-up objects the API server does not take at all"] += 1
+                continue
+            refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+            for rule, c in compiled.items():
+                if not c.objects:
+                    continue
+                word, why = kc.status(c, vap.Request(o))
+                mine = word in {"fail", "error"}
+                t["made-up pairs against Kyverno in the cluster"] += 1
+                t["made-up pairs Kyverno in the cluster " + ("refused" if rule in refused else "let through")] += 1
+                row = [name, json.dumps(next(r for r in rules if r["name"] == rule)["validate"]["pattern"]),
+                       json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
+                       "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                if word == "undetermined":
+                    # kube-noob's own reader does not follow the value; it says so and decides nothing.
+                    t["made-up pairs kube-noob's reader does not follow"] += 1
+                    listed.append(["NOT FOLLOWED", *row])
+                elif mine == (rule in refused):
+                    t["made-up pairs the same as Kyverno in the cluster"] += 1
+                elif rule in refused:
+                    t["LET THROUGH where Kyverno refuses"] += 1
+                    listed.append(["LET THROUGH", *row])
+                elif "cannot tell" in why or "conversion error" in why or "overflow" in why:
+                    t["made-up pairs refused because a value cannot be told"] += 1
+                else:
+                    t["made-up pairs refused where Kyverno lets through"] += 1
+                    listed.append(["REFUSED MORE", *row])
+        kubectl("delete", "clusterpolicy", name, "--ignore-not-found", "--wait=true")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--library", required=True, type=Path)
+    ap.add_argument("--only", action="append", default=[], help="only policies whose path has this text (repeatable)")
+    ap.add_argument("--kyverno", action="store_true", help="Kyverno 1.19 runs in the cluster: ask it too")
+    ap.add_argument("--made-up", type=int, default=0, help="with --kyverno: rounds of 16 made-up rules on 40 objects")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--json", type=Path)
+    args = ap.parse_args()
+    t: Counter[str] = Counter()
+    listed: list[Any] = []
+    tests = sorted(args.library.glob("**/.kyverno-test/kyverno-test.yaml"))
+    for serial, test in enumerate(tests):
+        if args.only and not any(text in str(test) for text in args.only):
+            continue
+        spec = (load(test) or [{}])[0]
+        here = test.parent
+        objects = [o for r in spec.get("resources") or [] for o in load(here / str(r))
+                   if o.get("kind") and (o.get("metadata") or {}).get("name")]  # fmt: skip
+        for said in spec.get("policies") or []:
+            one_policy((here / str(said)).resolve(), objects, args, serial, t, listed)
+        print(f"  {test.parent.parent.name}: {dict(t)}", file=sys.stderr, flush=True)
+    if args.kyverno and args.made_up:
+        made_up(args.made_up, args.seed, t, listed)
+    for k in sorted(t):
+        print(f"{t[k]:7d}  {k}")
+    for row in listed[:60]:
+        print(row)
+    if args.json:
+        args.json.write_text(json.dumps({"totals": dict(t), "listed": listed}, indent=1) + "\n", encoding="utf-8")
+    wrong = t["DIFFERENT from the API server"] or t["LET THROUGH where Kyverno refuses"]
+    wrong = wrong or t["refused where Kyverno lets through"] or t["made-up pairs refused where Kyverno lets through"]
+    # A run that compared nothing, or in which one side never said no or never said yes, has shown nothing.
+    needed = ["pairs on the API server"]
+    if args.kyverno:
+        needed += ["pairs Kyverno in the cluster refused", "pairs Kyverno in the cluster let through"]
+    if args.kyverno and args.made_up:
+        needed += ["made-up pairs Kyverno in the cluster refused", "made-up pairs Kyverno in the cluster let through"]
+    empty = [k for k in needed if t[k] == 0]
+    for k in empty:
+        print(f"NOTHING COMPARED: 0 {k}")
+    return 1 if wrong or empty else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
