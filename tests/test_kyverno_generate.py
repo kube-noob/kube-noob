@@ -155,13 +155,13 @@ def test_a_secret_is_never_written_and_what_it_holds_is_nowhere(tmp_path: Path) 
            "synchronize": True, "clone": {"namespace": "default", "name": "regcred"}}  # fmt: skip
     report = run(gen, [SPACE, secret])
     row = only(report)
-    assert row.objects == [] and row.secrets[0]["copyOf"] == {"namespace": "default", "name": "regcred"}
+    assert row.objects == [] and row.unwritten[0]["copyOf"] == {"namespace": "default", "name": "regcred"}
     written = kg.write(report, tmp_path / "out", yaml.safe_dump)
     assert written == ["team-a/secret-regcred.secret-not-written.txt"]
     everything = repr(report) + "".join(p.read_text() for p in (tmp_path / "out").rglob("*") if p.is_file())
     assert "hunter2" not in everything and "aHVudGVyMg" not in everything
     made = only(run(config_map(kind="Secret", data={"stringData": {"p": "{{request.object.metadata.name}}"}}), [SPACE]))
-    assert made.objects == [] and made.secrets[0]["copyOf"] is None
+    assert made.objects == [] and made.unwritten[0]["copyOf"] is None
 
 
 def test_a_clone_list_copies_every_source_the_selector_takes() -> None:
@@ -465,7 +465,7 @@ def test_a_cluster_is_read_for_the_kinds_the_rules_name_and_never_for_a_secret()
     clone = {"apiVersion": "v1", "kind": "Secret", "name": "s", "namespace": "{{request.object.metadata.name}}",
              "clone": {"namespace": "default", "name": "s"}}  # fmt: skip
     report = kg.materialize([policy(clone)], source)
-    assert only(report).secrets and kg.check(report, source)["resources"][0]["state"] == "notDetermined"
+    assert only(report).unwritten and kg.check(report, source)["resources"][0]["state"] == "notDetermined"
     assert "secrets" not in world.asked
 
 
@@ -489,9 +489,9 @@ def test_what_the_read_of_a_cluster_masks_is_never_taken_for_the_object() -> Non
              "synchronize": True, "clone": {"namespace": "default", "name": "base"}}  # fmt: skip
     report = kg.materialize([policy(clone)], source)
     row, onto_itself = report["rows"]
-    assert row.objects == [] and row.secrets[0]["kind"] == "ConfigMap"  # a copy of masks is not written
+    assert row.objects == [] and row.unwritten[0]["kind"] == "ConfigMap"  # a copy of masks is not written
     # Mutant M04: Kyverno does not clone a resource onto itself.
-    assert (onto_itself.trigger, onto_itself.outcome, onto_itself.secrets) == ("Namespace/default", "nothing", [])
+    assert (onto_itself.trigger, onto_itself.outcome, onto_itself.unwritten) == ("Namespace/default", "nothing", [])
     assert kg.check(report, source)["resources"][0]["state"] == "missing"
     # RTG-02: a copy that is there is not `present`: what it holds was not compared.
     copy = {"metadata": {"name": "base", "namespace": "team-a", "labels": {"a": "b"}},

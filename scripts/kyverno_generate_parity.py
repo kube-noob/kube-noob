@@ -138,7 +138,7 @@ class Tally:
                 # that pass); its command line runs a foreach rule whatever they say. The controller is followed.
                 self.counts[f"{what}: not compared, the command line runs foreach whatever the preconditions say"] += 1
                 continue
-            if any(row.secrets for row in found):
+            if any(row.unwritten for row in found):
                 self.counts[f"{what}: not compared, a Secret is not written"] += 1
                 continue
             if got and any(

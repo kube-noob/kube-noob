@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -405,7 +406,7 @@ def test_an_exception_that_reads_the_images_has_them_whatever_the_rule_is_made_o
         c = kc.compile_policy(_policy({**pods, "validate": validate}), exceptions=[_exception(conditions=asks)])[0]
         names = [v["name"] for v in c.objects[0]["spec"]["variables"]]
         assert names[0] == "images" and names.count("images") == 1
-        assert any("docker.io" in n for n in c.notes)
+        assert any(re.search(r"\bdocker\.io\b", n) for n in c.notes)
 
 
 def test_an_exception_that_reads_the_images_an_earlier_rule_wrote_leaves_the_rule_out() -> None:
