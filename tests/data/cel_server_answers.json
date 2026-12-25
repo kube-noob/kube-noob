@@ -3172,6 +3172,210 @@
   [
    "{\"a\": 1}[object.spec.s] == 1",
    "error: no such key: abc"
+  ],
+  [
+   "object.spec.rt.kelvin.matches(object.spec.rt.re_si)",
+   true
+  ],
+  [
+   "object.spec.rt.one.matches(object.spec.rt.re_N)",
+   "error: error parsing regexp: invalid escape sequence: `\\N`"
+  ],
+  [
+   "object.spec.rt.A.matches(object.spec.rt.re_u)",
+   "error: error parsing regexp: invalid escape sequence: `\\u`"
+  ],
+  [
+   "object.spec.rt.a.matches(object.spec.rt.re_a)",
+   "error: error parsing regexp: invalid or unsupported Perl syntax: `(?a`"
+  ],
+  [
+   "object.spec.rt.a.matches(object.spec.rt.re_c)",
+   false
+  ],
+  [
+   "object.spec.rt.lit.matches(object.spec.rt.re_c)",
+   true
+  ],
+  [
+   "object.spec.rt.a.matches(object.spec.rt.re_oct)",
+   true
+  ],
+  [
+   "object.spec.rt.a.matches(object.spec.rt.re_x)",
+   true
+  ],
+  [
+   "object.spec.rt.x.matches(object.spec.rt.re_rep)",
+   "error: error parsing regexp: invalid repeat count: `{600}`"
+  ],
+  [
+   "object.spec.rt.x.matches(object.spec.rt.re_brace)",
+   "error: error parsing regexp: missing argument to repetition operator: `{1}`"
+  ],
+  [
+   "object.spec.rt.bs.matches(object.spec.rt.re_10)",
+   true
+  ],
+  [
+   "object.spec.rt.long.matches(object.spec.rt.re_redos)",
+   false
+  ],
+  [
+   "object.spec.rt.long.matches(object.spec.rt.re_alt)",
+   false
+  ],
+  [
+   "object.spec.rt.baac.findAll(object.spec.rt.re_star) == [\"\", \"aa\", \"\"]",
+   true
+  ],
+  [
+   "object.spec.rt.baac.findAll(object.spec.rt.re_star).size() == 4",
+   false
+  ],
+  [
+   "object.spec.rt.baac.find(object.spec.rt.re_lazy) == \"a\"",
+   true
+  ],
+  [
+   "object.spec.rt.baac.findAll(object.spec.rt.re_U) == [\"a\", \"a\"]",
+   true
+  ],
+  [
+   "object.spec.rt.a.matches(object.spec.rt.re_dup)",
+   true
+  ],
+  [
+   "object.spec.rt.a.find(object.spec.rt.re_named) == \"aa\"",
+   true
+  ],
+  [
+   "object.spec.rt.abc.matches(object.spec.rt.re_q)",
+   true
+  ],
+  [
+   "object.spec.rt.a.matches(object.spec.rt.re_nest)",
+   "error: error parsing regexp: invalid nested repetition operator: `**`"
+  ],
+  [
+   "object.spec.rt.ts1.find(object.spec.rt.re_class) == \"2024-01-01\"",
+   true
+  ],
+  [
+   "object.spec.rt.lines.matches(object.spec.rt.re_m)",
+   true
+  ],
+  [
+   "object.spec.rt.lines.matches(object.spec.rt.re_end)",
+   false
+  ],
+  [
+   "object.spec.rt.eacute.matches(object.spec.rt.re_w)",
+   false
+  ],
+  [
+   "object.spec.rt.eacute.matches(object.spec.rt.re_b)",
+   true
+  ],
+  [
+   "object.spec.rt.min % object.spec.rt.m1 == 0",
+   "error: integer overflow"
+  ],
+  [
+   "object.spec.rt.min / object.spec.rt.m1 == 0",
+   "error: integer overflow"
+  ],
+  [
+   "object.spec.rt.ctl.trim() == \"a\"",
+   false
+  ],
+  [
+   "\"%.2f\".format([object.spec.rt.f]) == \"2.68\"",
+   false
+  ],
+  [
+   "\"%.2f\".format([object.spec.rt.f]) == \"2.67\"",
+   true
+  ],
+  [
+   "\"%.1f\".format([object.spec.f]) == \"1.5\"",
+   true
+  ],
+  [
+   "uint(object.spec.rt.arab) == uint(123)",
+   "error: type conversion error from 'string' to 'uint'"
+  ],
+  [
+   "int(object.spec.rt.arab) == 123",
+   "error: type conversion error from 'string' to 'int'"
+  ],
+  [
+   "bool(object.spec.rt.T)",
+   true
+  ],
+  [
+   "timestamp(object.spec.rt.ts1) == timestamp(object.spec.rt.ts2)",
+   false
+  ],
+  [
+   "int(timestamp(object.spec.rt.tsneg)) == -1",
+   true
+  ],
+  [
+   "int(timestamp(object.spec.rt.tsneg)) == 0",
+   false
+  ],
+  [
+   "string(timestamp(object.spec.rt.tshalf)) == \"2024-01-01T00:00:00.5Z\"",
+   true
+  ],
+  [
+   "dyn({true: \"x\"}) == dyn({1: \"x\"})",
+   false
+  ],
+  [
+   "object.spec.rt.abc.split(\"\", 2) == [\"a\", \"bc\"]",
+   true
+  ],
+  [
+   "object.spec.rt.abc.split(\"\", 1) == [\"abc\"]",
+   true
+  ],
+  [
+   "object.spec.rt.abc.split(\"\", 0).size() == 0",
+   true
+  ],
+  [
+   "object.spec.rt.abc.split(\"\", 7) == [\"a\", \"b\", \"c\"]",
+   true
+  ],
+  [
+   "object.spec.rt.abc.indexOf(\"b\", 10) == -1",
+   true
+  ],
+  [
+   "object.spec.rt.abc.lastIndexOf(\"c\", 1) == -1",
+   true
+  ],
+  [
+   "object.spec.rt.abc.lastIndexOf(\"c\", 10) == -1",
+   true
+  ],
+  [
+   "object.spec.rt.abc.indexOf(\"\", 3) == 3",
+   true
+  ],
+  [
+   "object.spec.rt.abc.indexOf(\"\", 9) == 9",
+   true
+  ],
+  [
+   "object.spec.rt.abc.indexOf(\"c\", 3) == -1",
+   true
+  ],
+  [
+   "dyn(object.spec.rt.abc).reverse() == \"cba\"",
+   "refused: spec.validations[4].expression: Invalid value: \"dyn(object.spec.rt.abc).reverse() == \\\"cba\\\"\": compilation failed: ERROR: <input>:1:35: found no matching overload for '_==_' applied to '(list(dyn), string)' | dyn(object.spec.rt.abc).reverse() == \"cba\" | ..................................^"
   ]
  ]
 }

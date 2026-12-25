@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from kube_noob import cel, vap
+from kube_noob import cel, re2, vap
 
 Obj = dict[str, Any]
 
@@ -181,8 +181,15 @@ def wildcard(pattern: str, text: str) -> str:
 
 
 def _wildcard_matches(pattern: str, text: str) -> bool:
-    regex = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
-    return re.fullmatch(regex, text, re.DOTALL) is not None
+    """Kyverno's ``wildcard.Match`` on two texts that are both written in the policy."""
+    if pattern == "":
+        return text == ""
+    if (len(pattern) + 1) * (len(text) + 1) > 4_000_000:
+        raise Refused("a wildcard and a text too long to follow")
+    try:
+        return re2.glob([-2 if c == "*" else -1 if c == "?" else ord(c) for c in pattern], text, re2.Meter())
+    except re2.Re2Unsupported as exc:
+        raise Refused("a wildcard and a text too long to follow") from exc
 
 
 # -- one value against one pattern (pkg/engine/pattern) ----------------------------------------------------------------
@@ -1295,6 +1302,15 @@ def _kyverno_takes(policy: Obj, rule: Obj) -> None:
                     raise Refused("the kind * with a pattern that looks past metadata, which Kyverno does not take")
             if policy.get("kind") == "Policy" and d.get("namespaces"):
                 raise Refused("namespaces in a policy of one namespace, which Kyverno does not take")
+    found = rule.get("match")
+    match: Obj = found if isinstance(found, dict) else {}
+    blocks = match.get("any") or match.get("all")
+    if blocks and match.get("resources"):
+        raise Refused("any or all beside resources in one match, which Kyverno does not take")
+    for block in blocks or [match]:
+        resources = block.get("resources") if isinstance(block, dict) else None
+        if not (isinstance(resources, dict) and resources.get("kinds")):
+            raise Refused("a match block that names no kind, which Kyverno does not take")
     if _matches_nothing(rule):
         raise Refused("an exclude that takes away all the rule matches, which Kyverno does not take")
 
@@ -1306,8 +1322,8 @@ def _matches_nothing(rule: Obj) -> bool:
         return False
     if match.get("any") and exclude.get("any"):
         return any(a == b for a in match["any"] for b in exclude["any"])
-    if not any(exclude.get(k) for k in ("resources", "subjects", "roles", "clusterRoles")):
-        return False
+    if not any(exclude.get(k) for k in ("any", "resources", "subjects", "roles", "clusterRoles")):
+        return False  # an exclude with nothing in it
     wanted, taken = match.get("resources") or {}, exclude.get("resources") or {}
     if not isinstance(wanted, dict) or not isinstance(taken, dict):
         return False
@@ -1625,9 +1641,33 @@ def skip_namespaces(objects: Iterable[Obj], names: Iterable[str]) -> None:
             )
 
 
+#: The kinds Kyverno's default installation is never asked about, in every namespace (its ``resourceFilters``), as
+#: the resources an API server knows them by. Kyverno goes by the kind's name alone; these are Kubernetes' own.
+KYVERNO_SKIPPED_KINDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("", ("events", "nodes", "nodes/*", "bindings", "pods/binding")),
+    ("events.k8s.io", ("events",)),
+    ("apiregistration.k8s.io", ("apiservices", "apiservices/*")),
+    ("authentication.k8s.io", ("tokenreviews",)),
+    ("authorization.k8s.io", ("subjectaccessreviews", "selfsubjectaccessreviews")),
+    ("apps", ("replicasets", "replicasets/*")),
+    ("reports.kyverno.io", ("ephemeralreports", "clusterephemeralreports")),
+)
+
+
+def skip_kinds(objects: Iterable[Obj], kinds: Iterable[tuple[str, tuple[str, ...]]] = KYVERNO_SKIPPED_KINDS) -> None:
+    """Have each policy leave these resources out, whatever else it matches."""
+    for o in objects:
+        if o.get("kind") == "ValidatingAdmissionPolicy":
+            left_out = o["spec"].setdefault("matchConstraints", {}).setdefault("excludeResourceRules", [])
+            for group, resources in kinds:
+                left_out.append(
+                    {"apiGroups": [group], "apiVersions": ["*"], "operations": ["*"], "resources": list(resources)}
+                )
+
+
 def report(
     documents: Iterable[Any], plurals: Mapping[str, str] | None = None, action: str | None = None, cli: bool = False,
-    exclude_namespaces: Iterable[str] = (),
+    exclude_namespaces: Iterable[str] = (), kyverno_kinds: bool = False,
 ) -> dict[str, Any]:  # fmt: skip
     """Every legacy policy among the documents, compiled: the rules with what became of each, and the objects."""
     rules: list[dict[str, Any]] = []
@@ -1659,6 +1699,8 @@ def report(
                 names.add(key)
                 objects.append(o)
     skip_namespaces(objects, exclude_namespaces)
+    if kyverno_kinds:
+        skip_kinds(objects)
     done = sum(1 for r in rules if "compiled" in r)
     why: dict[str, int] = {}
     for r in rules:

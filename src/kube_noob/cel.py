@@ -31,6 +31,7 @@ from fractions import Fraction
 from functools import lru_cache
 from typing import Any
 
+from kube_noob import re2
 from kube_noob.errors import KubeNoobError
 
 MAX_DEPTH = 200
@@ -38,7 +39,11 @@ MAX_SOURCE = 100_000
 #: Steps one evaluation may take. The API server has a cost budget of its own; this only keeps a hostile expression
 #: from running for ever.
 MAX_STEPS = 2_000_000
+#: Steps of matching and searching inside one expression: past them it is not said.
+MAX_WORK = 12_000_000
 _INT_MIN, _INT_MAX, _UINT_MAX = -(2**63), 2**63 - 1, 2**64 - 1
+#: What Go's ``strings.TrimSpace`` takes away. Python's own list is longer by four control characters.
+_GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
 
 
 class CelSyntaxError(KubeNoobError):
@@ -366,7 +371,9 @@ def _equal(a: Any, b: Any) -> bool:
     if isinstance(a, list):
         return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, dict):
-        return a.keys() == b.keys() and all(_equal(v, b[k]) for k, v in a.items())
+        if {(isinstance(k, bool), k) for k in a} != {(isinstance(k, bool), k) for k in b}:
+            return False  # true is no 1
+        return all(_equal(v, b[k]) for k, v in a.items())
     if isinstance(a, Url):
         return (a.scheme, a.host, a.path, a.query) == (b.scheme, b.host, b.path, b.query)
     return bool(a == b)
@@ -431,6 +438,8 @@ def _unquote(token: str) -> Any:
                 out.append(chr(int(body[i + 2 : i + 6], 16)))
                 i += 6
             elif e == "U" and re.fullmatch(r"[0-9a-fA-F]{8}", body[i + 2 : i + 10]):
+                if int(body[i + 2 : i + 10], 16) > 0x10FFFF:
+                    raise CelSyntaxError("an escape past the last character there is")
                 out.append(chr(int(body[i + 2 : i + 10], 16)))
                 i += 10
             elif re.fullmatch(r"[0-3][0-7]{2}", body[i + 1 : i + 4]):
@@ -654,6 +663,8 @@ def _numeral(text: str) -> Any:
     elif re.fullmatch(r"\d+", digits):
         value = int(digits)
     else:
+        if math.isinf(float(digits)):
+            raise CelSyntaxError("a number too large to hold")
         return float(digits)
     if unsigned:
         if value > _UINT_MAX:
@@ -675,85 +686,13 @@ def parse(source: str) -> Node:
 
 # -- regular expressions -------------------------------------------------------------------------------------------
 
-#: What RE2 has and Python's ``re`` cannot be made to read the same way.
-_NOT_THE_SAME = re.compile(r"\\[pPQECGXRhH]|\(\?[a-zA-Z]*[UxLu]|\[[^\]]*\\S")
-#: What Python reads and RE2 refuses: look-around, back-references, conditionals, comments, possessive repeats, `\Z`.
-_NOT_RE2 = re.compile(r"\(\?[=!#(>]|\(\?<[=!]|\(\?P[=>]|\\[1-9]|\\Z|[*+?}]\+")
-_POSIX = {
-    "alpha": "a-zA-Z", "digit": "0-9", "alnum": "0-9a-zA-Z", "upper": "A-Z", "lower": "a-z", "xdigit": "0-9A-Fa-f",
-    "space": r"\t\n\v\f\r ", "punct": r"!-/:-@\[-`{-~", "word": "0-9A-Za-z_", "blank": r"\t ", "print": " -~",
-    "cntrl": r"\x00-\x1f\x7f", "graph": "!-~", "ascii": r"\x00-\x7f",
-}  # fmt: skip
+#: Text or a list longer than this is past what is followed here: the server's own budget ends well before it.
+MAX_SIZE = 4_000_000
 
 
-@lru_cache(maxsize=1024)
-def _regex(pattern: str) -> re.Pattern[str]:
-    """The pattern as Python must be given it to match what RE2 matches, or the reason it cannot be."""
-    bare = pattern.replace("\\\\", "")
-    if _NOT_RE2.search(bare):
-        raise CelError(f"regular expression: RE2 does not take {pattern[:60]!r}")
-    if _NOT_THE_SAME.search(bare) or re.search(r"\{\d{4,}|,\d{4,}\}", bare):
-        raise Unsupported(f"a regular expression that RE2 and Python do not read alike: {pattern[:60]}")
-    multiline = re.search(r"\(\?[a-z]*m", bare) is not None
-    if multiline and not pattern.startswith("(?m)") and "$" in bare:
-        raise Unsupported(f"a regular expression that is multi-line only in part: {pattern[:60]}")
-    out, at, in_class = [], 0, False
-    while at < len(pattern):
-        c = pattern[at]
-        if c == "\\" and at + 1 < len(pattern):
-            nxt = pattern[at + 1]
-            if nxt == "z":
-                out.append(r"\Z")
-            elif nxt == "s":  # RE2's \s has no vertical tab
-                out.append(r"\t\n\f\r " if in_class else r"[\t\n\f\r ]")
-            elif nxt == "S" and not in_class:
-                out.append(r"[^\t\n\f\r ]")
-            else:
-                out.append(c + nxt)
-            at += 2
-            continue
-        if in_class:
-            if c == "[" and pattern.startswith("[:", at):
-                end = pattern.find(":]", at)
-                name = pattern[at + 2 : end] if end > 0 else ""
-                if name.lstrip("^") not in _POSIX or name.startswith("^"):
-                    raise Unsupported(f"a character class RE2 and Python do not read alike: {pattern[:60]}")
-                out.append(_POSIX[name])
-                at = end + 2
-                continue
-            if c == "]":
-                in_class = False
-            out.append("\\[" if c == "[" else c)
-        elif c == "[":
-            in_class = True
-            out.append(c)
-            if pattern.startswith("^", at + 1):
-                out.append("^")
-                at += 1
-            if pattern.startswith("]", at + 1):  # a ] that comes first is itself
-                out.append(r"\]")
-                at += 1
-        elif c == "$" and not multiline:
-            out.append(r"\Z")  # RE2's `$` is the end of the text; Python's also stands before a last line break
-        elif c == "(" and pattern.startswith("(?<", at) and pattern[at + 3 : at + 4] not in {"=", "!"}:
-            out.append("(?P<")
-            at += 3
-            continue
-        else:
-            out.append(c)
-        at += 1
-    try:
-        return re.compile("".join(out), re.ASCII)
-    except re.error as exc:
-        raise CelError(f"regular expression: {exc}") from exc
-
-
-def _search(pattern: Any, text: Any) -> re.Match[str] | None:
-    if not isinstance(pattern, str) or not isinstance(text, str):
-        raise CelError("no such overload: matches")
-    if "(?i" in pattern and not (pattern.isascii() and text.isascii()):
-        raise Unsupported("a case-blind regular expression over text that is not ASCII")
-    return _regex(pattern).search(text)
+def _sized(n: int) -> None:
+    if n > MAX_SIZE:
+        raise Unsupported("a text or a list too long to follow here")
 
 
 # -- evaluation ----------------------------------------------------------------------------------------------------
@@ -828,8 +767,11 @@ def _timestamp(text: Any) -> dt.datetime:
     shape = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)"
     if not isinstance(text, str) or not re.fullmatch(shape, text, re.ASCII):
         raise CelError("timestamp: not an RFC 3339 time")
+    finer = re.search(r"\.[0-9]{6}([0-9]{1,3})", text)
+    if finer and finer.group(1).strip("0"):
+        raise Unsupported("a time finer than a microsecond")
     try:
-        whole = re.sub(r"(\.\d{6})\d+", r"\1", text.replace("Z", "+00:00"))
+        whole = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", text.replace("Z", "+00:00"))
         return dt.datetime.fromisoformat(whole)
     except ValueError as exc:
         raise CelError(f"timestamp: {exc}") from exc
@@ -853,7 +795,9 @@ def _string(v: Any) -> str:
         whole, part = divmod(abs(v.ns), 10**9)
         return ("-" if v.ns < 0 else "") + str(whole) + (f".{part:09d}".rstrip("0") if part else "") + "s"
     if isinstance(v, dt.datetime):
-        return v.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+        utc = v.astimezone(dt.UTC)
+        finer = f".{utc.microsecond:06d}".rstrip("0") if utc.microsecond else ""
+        return f"{utc.replace(microsecond=0, tzinfo=None).isoformat()}{finer}Z"
     raise CelError(f"no such overload: string({type_name(v)})")
 
 
@@ -867,11 +811,12 @@ def _to_int(v: Any) -> int:
             raise CelError("integer overflow")
         return int(v)
     if isinstance(v, str):
-        if not re.fullmatch(r"[+-]?[0-9]+", v, re.ASCII):
+        if not re.fullmatch(r"[+-]?[0-9]+", v, re.ASCII) or len(v.lstrip("+-").lstrip("0")) > 19:
             raise CelError(f"type conversion error from 'string' to 'int': {v[:40]!r}")
         return _int(int(v))
     if isinstance(v, dt.datetime):
-        return int(v.timestamp())
+        since = v - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+        return since.days * 86400 + since.seconds  # the second it is in, as Go's Unix() has it
     raise CelError(f"no such overload: int({type_name(v)})")
 
 
@@ -946,9 +891,9 @@ def _to_bool(v: Any) -> bool:
     if isinstance(v, bool):
         return v
     if isinstance(v, str):
-        if v in {"1", "t", "true", "TRUE", "True"}:
+        if v in {"1", "t", "T", "true", "TRUE", "True"}:
             return True
-        if v in {"0", "f", "false", "FALSE", "False"}:
+        if v in {"0", "f", "F", "false", "FALSE", "False"}:
             return False
         raise CelError(f"bool: {v[:40]!r} is neither true nor false")
     raise CelError(f"no such overload: bool({type_name(v)})")
@@ -977,7 +922,13 @@ def _format(template: str, args: list[Any]) -> str:
             raise Unsupported("%e, which the API server writes with a multiplication sign and raised digits")
         elif spec[-1] == "f" and _number(value):
             digits = int(spec[1:-1]) if spec[0] == "." else 6
-            out.append(f"{Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-digits), ROUND_HALF_EVEN):f}")
+            if digits > 300 or not math.isfinite(float(value)):
+                raise Unsupported("%f of a number that is not finite, or to more places than are followed here")
+            short = f"{Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-digits), ROUND_HALF_EVEN):f}"
+            exact = f"{Decimal(float(value)).quantize(Decimal(1).scaleb(-digits), ROUND_HALF_EVEN):f}"
+            if short != exact:  # rounded from the digits as written or from the number as held: servers differ
+                raise Unsupported("%f of a number that stands halfway between two answers")
+            out.append(short)
         elif spec in "xX" and isinstance(value, int | str) and not isinstance(value, bool):
             text = value.encode().hex() if isinstance(value, str) else f"{int(value):x}"
             out.append(text.upper() if spec == "X" else text)
@@ -1003,6 +954,18 @@ def _show(v: Any) -> str:
 class _Run:
     def __init__(self, names: Mapping[str, Any]) -> None:
         self.names, self.steps = names, 0
+        self.meter = re2.Meter(MAX_WORK)
+
+    def regex(self, how: Callable[..., Any], pattern: Any, text: Any, *more: Any) -> Any:
+        """Go's ``regexp`` on the text: an error where Go refuses the pattern, *cannot say* where it is not followed."""
+        if not isinstance(pattern, str) or not isinstance(text, str):
+            raise CelError("no such overload: matches")
+        try:
+            return how(pattern, text, *more, meter=self.meter)
+        except re2.Re2Error as exc:
+            raise CelError(f"regular expression: {exc}: {pattern[:60]!r}") from exc
+        except re2.Re2Unsupported as exc:
+            raise Unsupported(f"a regular expression with {exc}: {pattern[:60]}") from exc
 
     # -- the tree
 
@@ -1065,6 +1028,8 @@ class _Run:
                         continue
                     value = value.value
                 if key in pairs:
+                    if any(k == key and isinstance(k, bool) != isinstance(key, bool) for k in pairs):
+                        raise Unsupported("a map with true or false beside 1 or 0 as keys")
                     raise CelError(f"a key twice in one map: {key!r}")
                 pairs[key] = value
             return pairs
@@ -1215,6 +1180,8 @@ class _Run:
             if op == "/":
                 return _int(abs(a) // abs(b) * (1 if (a >= 0) == (b >= 0) else -1))
             if op == "%":
+                if a == _INT_MIN and b == -1:
+                    raise CelError("integer overflow")
                 return _int(abs(a) % abs(b) * (1 if a >= 0 else -1))
             return _int({"+": a + b, "-": a - b, "*": a * b}[op])
         if ta == "uint":
@@ -1228,6 +1195,8 @@ class _Run:
                 return a / b
             return float({"+": a + b, "-": a - b, "*": a * b}[op])
         if op == "+" and ta in {"string", "list", "bytes", "google.protobuf.Duration"}:
+            if ta != "google.protobuf.Duration":
+                _sized(len(a) + len(b))
             return a + b
         if op == "-" and ta == "google.protobuf.Duration":
             return a - b
@@ -1360,6 +1329,7 @@ class _Run:
         if name == "strings.quote" and len(args) == 1 and isinstance(args[0], str):
             return '"' + args[0].replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
         if name == "lists.range" and len(args) == 1 and type(args[0]) is int:
+            _sized(args[0])
             return list(range(args[0]))
         if name in {"sets.contains", "sets.intersects", "sets.equivalent"} and len(args) == 2:
             a, b = args
@@ -1383,8 +1353,8 @@ class _Run:
             if name == "uint":
                 if isinstance(one, float) and (math.isnan(one) or one < 0 or one >= 2.0**64):
                     raise CelError("unsigned integer overflow")
-                if isinstance(one, str) and not re.fullmatch(r"\d+", one):
-                    raise CelError(f"uint: {one[:40]!r} is not a number")
+                if isinstance(one, str) and (not re.fullmatch(r"[0-9]+", one) or len(one.lstrip("0")) > 20):
+                    raise CelError(f"type conversion error from 'string' to 'uint': {one[:40]!r}")
                 if isinstance(one, bool) or not isinstance(one, int | float | str):
                     raise CelError(f"no such overload: uint({type_name(one)})")
                 return _uint(int(one))
@@ -1475,13 +1445,11 @@ class _Run:
             if name == "endsWith":
                 return s.endswith(a)
             if name == "matches":
-                return _search(a, s) is not None
+                return self.regex(re2.matches, a, s)
             if name == "find":
-                found = _search(a, s)
-                return found.group(0) if found else ""
+                return self.regex(re2.find, a, s) or ""
             if name == "findAll":
-                _search(a, s)
-                return [m.group(0) for m in _regex(a).finditer(s)]
+                return self.regex(re2.find_all, a, s)
             if name == "split":
                 return s.split(a) if a else list(s)
             if name == "indexOf":
@@ -1496,20 +1464,23 @@ class _Run:
             if name == "upperAscii":
                 return "".join(c.upper() if c.isascii() else c for c in s)
             if name == "trim":
-                return s.strip()
+                return s.strip(_GO_SPACE)
             if name == "reverse":
-                return s[::-1]
+                raise CelError("no such overload: string.reverse")  # the API server reverses lists only
         if name == "replace" and len(args) in {2, 3} and all(isinstance(a, str) for a in args[:2]):
             count = args[2] if len(args) == 3 else -1
             if type(count) is not int:
                 raise CelError("no such overload: replace")
+            turns = s.count(args[0]) if args[0] else len(s) + 1
+            _sized(len(s) + (turns if count < 0 else min(turns, count)) * max(0, len(args[1]) - len(args[0])))
             return s.replace(args[0], args[1], count)
         if name == "split" and len(args) == 2 and isinstance(args[0], str) and type(args[1]) is int:
             limit = args[1]
             if limit == 0:
                 return []
-            pieces = s.split(args[0], limit - 1) if limit > 0 else s.split(args[0])
-            return pieces if args[0] else list(s)
+            if not args[0]:  # Go cuts after each character, and the last piece is what is left
+                return list(s) if limit < 0 or limit >= len(s) else [*s[: limit - 1], s[limit - 1 :]]
+            return s.split(args[0], limit - 1) if limit > 0 else s.split(args[0])
         if name == "substring" and len(args) in {1, 2} and all(type(a) is int for a in args):
             start, end = args[0], args[1] if len(args) == 2 else len(s)
             if not 0 <= start <= end <= len(s):
@@ -1520,13 +1491,13 @@ class _Run:
                 raise CelError("charAt: index out of range")
             return s[args[0] : args[0] + 1]
         if name in {"indexOf", "lastIndexOf"} and len(args) == 2 and isinstance(args[0], str) and type(args[1]) is int:
-            if not 0 <= args[1] <= len(s):
+            if args[1] > len(s) or (args[1] == len(s) and args[0]):
+                raise Unsupported(f"{name} from past the end of the text, which API servers do not answer alike")
+            if args[1] < 0:
                 raise CelError(f"{name}: index out of range")
             return s.find(args[0], args[1]) if name == "indexOf" else s.rfind(args[0], 0, args[1] + len(args[0]))
         if name == "findAll" and len(args) == 2 and isinstance(args[0], str) and type(args[1]) is int:
-            _search(args[0], s)
-            every = [m.group(0) for m in _regex(args[0]).finditer(s)]
-            return every if args[1] < 0 else every[: args[1]]
+            return self.regex(re2.find_all, args[0], s, args[1])
         if name == "format" and len(args) == 1 and isinstance(args[0], list):
             return _format(s, args[0])
         if name in {"contains", "startsWith", "endsWith", "matches", "find", "findAll", "split", "size", "replace",
@@ -1669,6 +1640,9 @@ def evaluate(source: str, names: Mapping[str, Any]) -> Any:
         raise Unsupported("an expression nested too deeply to evaluate here") from exc
     except (OverflowError, ZeroDivisionError, ArithmeticError) as exc:
         raise CelError(f"arithmetic: {exc}") from exc
+    except (ValueError, TypeError, IndexError, KeyError, AttributeError, MemoryError) as exc:
+        # Python's own failure is no answer of the server's. It is said as what it is: not known.
+        raise Unsupported(f"something this reader does not follow ({type(exc).__name__})") from exc
 
 
 def lazy(sources: Mapping[str, str], names: Mapping[str, Any]) -> Lazy:

@@ -36,7 +36,7 @@ RECORD = json.loads((DATA / "cel_server_answers.json").read_text(encoding="utf-8
 ANSWERS: list[tuple[str, Any]] = [(e, a) for e, a in RECORD["answers"]]
 #: Expressions kube-noob does not answer: other libraries of the API server (addresses, versions, bytes, time zones),
 #: who may do what, and three ways of writing that Python has no equal for.
-CANNOT_SAY = 19
+CANNOT_SAY = 27
 
 
 def test_the_record_is_of_the_corpus_as_it_stands() -> None:
@@ -306,3 +306,56 @@ def test_every_policy_on_one_request() -> None:
     bq["spec"]["policyName"], bq["metadata"]["name"] = "q", "bq"
     total = vap.decide_all([a, b], [_binding(), bq], vap.Request(POD))
     assert total.outcome == "denied" and total.matched == ["p", "q"] and len(total.violations) == 1
+
+
+# -- found by an independent review ------------------------------------------------------------------------------------
+
+
+def _says(expression: str, **spec: object) -> object:
+    try:
+        return cel.evaluate(expression, {"object": {"spec": spec}})
+    except cel.Unsupported as exc:
+        return f"cannot say: {exc}"
+    except cel.CelError as exc:
+        return f"error: {exc}"
+
+
+def test_a_pattern_that_python_would_never_finish_is_answered() -> None:
+    assert _says("object.spec.a.matches('^(a+)+$')", a="a" * 71 + "!") is False
+    assert _says("object.spec.a.matches('^(a|aa)+$')", a="a" * 71 + "!") is False
+
+
+def test_what_would_fill_the_memory_is_not_said() -> None:
+    assert str(_says("lists.range(3000000000).size() > 0")).startswith("cannot say")
+    grown = "object.spec.a" + '.replace("a", "aaaaaaaaaa")' * 9
+    assert str(_says(grown, a="aaaaaaaaaa")).startswith("cannot say")
+    assert str(_says("(object.spec.a + object.spec.a).size() > 0", a="a" * 2_500_000)).startswith("cannot say")
+    assert _says('object.spec.a.replace("a", "bb") == "bbbb"', a="aa") is True
+
+
+def test_pythons_own_failures_are_not_the_servers_answers() -> None:
+    assert _says('object.spec.a.split("", 2) == ["a", "bc"]', a="abc") is True
+    assert str(_says("int(object.spec.a) > 0", a="9" * 5000)).startswith("error")  # past 64 bits, as Go says
+    assert str(_says("uint(object.spec.a) > 0u", a="١٢٣")).startswith("error")  # digits, not ASCII's
+    assert str(_says("quantity(object.spec.a).isGreaterThan(quantity('1'))", a="9" * 1_000_000))[:6] in {
+        "cannot",
+        "True",
+    }
+    with pytest.raises(cel.CelSyntaxError):
+        cel.evaluate('"\\UFFFFFFFF" == "x"'.replace("\\\\", "\\"), {})
+
+
+def test_small_things_go_does_its_own_way() -> None:
+    assert str(_says("object.spec.min % object.spec.m1 == 0", min=-(2**63), m1=-1)).startswith("error")
+    assert _says('object.spec.a.trim() == "a"', a="\x1fa") is False  # a control character is no white space to Go
+    assert _says('object.spec.a.trim() == "a"', a="\u00a0a\t") is True
+    assert _says("bool(object.spec.a)", a="T") is True
+    assert _says("int(timestamp(object.spec.a)) == -1", a="1969-12-31T23:59:59.5Z") is True
+    assert _says('string(timestamp(object.spec.a)) == "2024-01-01T00:00:00.5Z"', a="2024-01-01T00:00:00.5Z") is True
+    assert _says('dyn({true: "x"}) == dyn({1: "x"})') is False
+    finer = "timestamp(object.spec.a) == timestamp(object.spec.b)"
+    assert str(_says(finer, a="2024-01-01T00:00:00.0000001Z", b="2024-01-01T00:00:00.0000002Z")).startswith("cannot")
+    assert str(_says('"%.2f".format([object.spec.f]) == "2.68"', f=2.675)).startswith("cannot say")
+    assert _says('"%.2f".format([object.spec.f]) == "2.50"', f=2.5) is True
+    assert str(_says('object.spec.a.reverse() == "cba"', a="abc")).startswith("error")
+    assert _says('object.spec.a.findAll("a*") == ["", "aa", ""]', a="baac") is True

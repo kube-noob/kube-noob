@@ -3586,20 +3586,27 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=[],
         metavar="NS",
         help="a namespace the policies are not asked about; repeat. Kyverno's default installation skips kyverno, "
-        "kube-system, kube-public and kube-node-lease, which no policy says: --exclude-namespace kyverno-defaults "
-        "names those four",
+        "kube-system, kube-public and kube-node-lease, and in every namespace Events, Nodes, ReplicaSets, bindings, "
+        "API services and the access and token reviews, which no policy says: --exclude-namespace kyverno-defaults "
+        "leaves out those namespaces and those kinds",
     )
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
         description="Kyverno's command line from 1.20 on no longer runs the tests of a legacy ClusterPolicy. This "
         "runs them: each policy is compiled, each object of the test is decided from the files, and each expected "
-        "result is ok, differs, or is not determined (a rule that is not compiled, a lookup only a cluster answers). "
+        "result is ok, differs, or is not determined (a rule that is not compiled, a lookup only a cluster answers, "
+        "a test file with no expected result in it, a file named outside --root). "
         "Exit codes: 0 every expected result is met, 1 one differs, 5 none differs and one is not determined, 2 a "
         "usage error. Example: kube-noob policy test -f policies/",
     )
     pte.add_argument(
         "-f", "--file", action="append", required=True, help="a kyverno-test.yaml or a directory to search; repeat"
+    )
+    pte.add_argument(
+        "--root",
+        help="the directory a test may name files in (default: the directory given with -f, or for one test file "
+        "the directory above the one it is in). A test that names a file outside it is not determined",
     )
     pad = psub.add_parser(
         "admit",
@@ -6695,7 +6702,10 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
         ]
         action = None if a.action == "as-written" else a.action
-        rep = kc.report(_objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped)
+        defaults = "kyverno-defaults" in a.exclude_namespaces
+        rep = kc.report(
+            _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults
+        )
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]
@@ -6713,37 +6723,52 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         say = print if a.output else (lambda line: print(line, file=sys.stderr))
         say(f"{summary['compiled']} of {summary['rules']} validate rules compiled to {summary['objects']} objects")
         for reason, count in summary["reasons"].items():
-            say(f"  not compiled ({count}): {reason}")
+            say("  " + sanitize.one_line(f"not compiled ({count}): {reason}"))
         for row in rep["rules"]:
             for note in row.get("notes", []):
-                say(f"  {row['policy']} / {row['rule']}: {note}")
+                say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']}: {note}"))
         if a.output:
             say(f"wrote {a.output}; nothing is applied")
     return 1 if summary["notCompiled"] else 0
+
+
+class _OutsideRoot(Exception):
+    """A test names a file outside the directory it may read in."""
 
 
 def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
     from kube_noob.yamlio import load_documents
 
-    tests: list[Path] = []
+    tests: list[tuple[Path, Path]] = []
     for f in a.file:
         p = Path(f)
-        tests += sorted(p.rglob("kyverno-test.yaml")) if p.is_dir() else [p]
+        # A test names its policies and resources by path, and the library keeps them one directory up. What a
+        # test may reach is the directory the caller named, so a test cannot have another file of the disk read.
+        root = Path(a.root) if a.root else p if p.is_dir() else p.resolve().parent.parent
+        tests += [(t, root) for t in (sorted(p.rglob("kyverno-test.yaml")) if p.is_dir() else [p])]
     if not tests:
         raise ConfigError("no kyverno-test.yaml among the paths")
     files: list[dict[str, Any]] = []
-    for test in tests:
+    for test, root in tests:
         try:
             spec = next(
                 (d.data for d in load_documents(test.read_text(encoding="utf-8")) if isinstance(d.data, dict)), {}
             )
 
-            def beside(names: Any, here: Path = test.parent) -> list[Any]:
-                return _objects_of(_yaml_files([str(here / str(n)) for n in names or []]))
+            def beside(names: Any, here: Path = test.parent, root: Path = root) -> list[Any]:
+                named = [here / str(n) for n in (names if isinstance(names, list) else [])]
+                for path in named:
+                    if not path.resolve().is_relative_to(root.resolve()):
+                        raise _OutsideRoot(f"it names a file outside {root} (--root says where a test may read)")
+                return _objects_of(_yaml_files([str(path) for path in named]))
 
             values = beside([spec["variables"]])[:1] if spec.get("variables") else []
             rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), *values)
+            if not rows:
+                rows = [{"outcome": "not determined", "why": "no expected result in it, so nothing was held to a rule"}]
+        except _OutsideRoot as exc:
+            rows = [{"outcome": "not determined", "why": str(exc)}]
         except (OSError, ManifestError) as exc:
             rows = [{"outcome": "not determined", "why": f"the test could not be read: {exc}"}]
         files.append({"file": str(test), "results": rows})
@@ -6754,10 +6779,12 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     else:
         for f in files:
             for r in f["results"]:
-                if r["outcome"] != "ok":
+                if r["outcome"] != "ok" and "rule" not in r:  # about the file, not about one result in it
+                    _tprint(sanitize.one_line(f"{r['outcome']}: {f['file']}: {r.get('why', '')}"))
+                elif r["outcome"] != "ok":
                     where = f"{r.get('policy')} / {r.get('rule')} on {r.get('kind')}/{r.get('resource')}"
-                    _tprint(f"{r['outcome']}: {f['file']}: {where}: expected {r.get('expected')}, "
-                            f"got {r.get('got', 'nothing')} ({r.get('why', '')})")  # fmt: skip
+                    _tprint(sanitize.one_line(f"{r['outcome']}: {f['file']}: {where}: expected {r.get('expected')}, "
+                                              f"got {r.get('got', 'nothing')} ({r.get('why', '')})"))  # fmt: skip
         _tprint(f"{counts['ok']} expected results met, {counts['differs']} differ, "
                 f"{counts['not determined']} not determined, in {len(files)} test files")  # fmt: skip
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
@@ -6790,20 +6817,21 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
     body = {"summary": {"objects": len(rows), "policies": len(policies), "bindings": len(bindings), **counts},
             "objects": rows, "notes": notes,
-            "limits": ["decided on each object as written: the API server fills in defaults before it asks a policy",
+            "limits": ["decided on each object as written: the API server fills in defaults and writes some values "
+                       "its own way (a memory of 1024Mi becomes 1Gi) before it asks a policy",
                        "each object is a request to create it: an update or a delete is not asked about"]}  # fmt: skip
     if a.format != "text":
         _emit(body, fmt)
     else:
         for r in rows:
             name = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
-            _tprint(f"{r['outcome']}: {name}" + (f" ({r['of']})" if r.get("of") else ""))
+            _tprint(sanitize.one_line(f"{r['outcome']}: {name}" + (f" ({r['of']})" if r.get("of") else "")))
             for v in r.get("refusedBy", []):
-                _tprint(f"    {v['policy']}: {v['message']}")
+                _tprint("    " + sanitize.one_line(f"{v['policy']}: {v['message']}"))
             for why in r.get("notDetermined", []):
-                _tprint(f"    not determined: {why}")
+                _tprint("    " + sanitize.one_line(f"not determined: {why}"))
         for line in [*notes, *body["limits"]]:
-            _tprint(f"note: {line}")
+            _tprint(sanitize.one_line(f"note: {line}"))
     return 1 if counts.get("denied") else 5 if counts.get("undetermined") else 0
 
 
