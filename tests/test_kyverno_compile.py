@@ -180,23 +180,24 @@ def test_a_failure_where_an_anchors_key_was_nowhere_is_what_kyverno_calls_an_err
     assert _says(walked, a=[{"v": 2}, {"k": [{"j": 1}], "v": 1}]) == "error"
 
 
-def test_an_error_refuses_under_audit_unless_the_policy_says_ignore() -> None:
-    rule = _rule({"pattern": {"^(d)": [{"k": "x"}], "b": "yes!"}, "failureAction": "Audit"})
-    audit = _one(_policy(rule))  # an audited rule of a policy that enforces
-    kinds = [(o["kind"], o["spec"].get("validationActions")) for o in audit.objects]
-    assert kinds == [("ValidatingAdmissionPolicy", None), ("ValidatingAdmissionPolicyBinding", ["Audit"]),
-                     ("ValidatingAdmissionPolicy", None), ("ValidatingAdmissionPolicyBinding", ["Deny"])]  # fmt: skip
-    policies, bindings = audit.objects[::2], audit.objects[1::2]
+def test_an_error_refuses_where_the_rule_is_enforced_and_is_recorded_where_it_only_audits() -> None:
+    """Kyverno's webhook asks the enforced rules of a policy alone before it answers, whatever else the policy holds
+    (``policycache.filterPolicies``). A cluster showed it: an audited rule that ends in an error refuses nothing."""
+    pattern = {"^(d)": [{"k": "x"}], "b": "yes!"}
     failing, erring = _probe(d=[{"k": "x"}], b="n"), _probe(b="n")
-    assert vap.decide_all(policies, bindings, vap.Request(failing)).outcome == "audited"
-    assert vap.decide_all(policies, bindings, vap.Request(erring)).outcome == "denied"
-    ignoring = _one(_policy(rule, spec={"failurePolicy": "Ignore"}))
-    assert len(ignoring.objects) == 2
-    # A policy that audits throughout is asked by Kyverno after the answer is given: nothing of it refuses.
-    throughout = _one(_policy(rule, action="Audit"))
-    assert [o["spec"].get("validationActions") for o in throughout.objects] == [None, ["Audit"]]
-    beside = _policy(rule, _rule({"pattern": {"a": "x"}, "failureAction": "Enforce"}, name="other"), action="Audit")
-    assert len(kc.compile_policy(beside)[0].objects) == 4
+    other = _rule({"pattern": {"a": "x"}, "failureAction": "Enforce"}, name="other")
+    audited = _rule({"pattern": pattern, "failureAction": "Audit"})
+    for policy in (_policy(audited), _policy(audited, action="Audit"), _policy(audited, other, action="Audit")):
+        c = kc.compile_policy(policy)[0]
+        assert [o["spec"].get("validationActions") for o in c.objects] == [None, ["Audit"]]
+        for o in (failing, erring):
+            assert vap.decide(c.objects[0], c.objects[1:], vap.Request(o)).outcome == "audited"
+    enforced = _policy(_rule({"pattern": pattern, "failureAction": "Enforce"}), action="Audit")
+    ignoring = _policy(_rule({"pattern": pattern}), spec={"failurePolicy": "Ignore"})
+    for policy, said in ((enforced, "denied"), (ignoring, "allowed")):
+        c = kc.compile_policy(policy)[0]
+        assert vap.decide(c.objects[0], c.objects[1:], vap.Request(erring)).outcome == said
+        assert vap.decide(c.objects[0], c.objects[1:], vap.Request(failing)).outcome == "denied"
 
 
 # -- which requests a rule looks at ------------------------------------------------------------------------------------
@@ -609,7 +610,7 @@ def test_every_name_is_one_the_api_server_takes_and_no_two_rules_share_one() -> 
         )
         c = kc.compile_policy(_policy(errs))[0]
         names = [o["metadata"]["name"] for o in c.objects]
-        assert len(names) == 4 and all(dns.match(n) and len(n) <= 253 for n in names), names
+        assert len(names) == 2 and all(dns.match(n) and len(n) <= 253 for n in names), names
     first, second = (
         _policy(_rule({"pattern": {"a": "x"}}, name="c")),
         _policy(_rule({"pattern": {"a": "x"}}, name="b.c")),

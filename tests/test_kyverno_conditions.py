@@ -6,6 +6,7 @@ rules on made-up objects; ``scripts/kyverno_parity.py --conditions`` writes it a
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -21,6 +22,7 @@ from kube_noob import kyverno_jmespath as kj
 Obj = dict[str, Any]
 RECORD = json.loads((Path(__file__).parent / "data" / "kyverno_cli_conditions.json").read_text(encoding="utf-8"))
 PROBE = {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]}
+AUDITS, ENFORCES = {"failureAction": "Audit"}, {"failureAction": "Enforce"}
 
 
 def _policy(rule: Obj, action: str = "Enforce", **spec: Any) -> Obj:
@@ -114,15 +116,36 @@ def test_an_error_refuses_unless_the_policy_says_ignore() -> None:
     ignoring = kc.compile_policy(_policy(rule, failurePolicy="Ignore"))[0]
     assert vap.decide(refusing.objects[0], refusing.objects[1:2], vap.Request(_probe())).outcome == "denied"
     assert vap.decide(ignoring.objects[0], ignoring.objects[1:2], vap.Request(_probe())).outcome == "allowed"
-    # An audited rule of a policy that enforces another: a failure is reported and an error still refuses, by a second
-    # policy, bound to deny. A policy that audits throughout is asked by Kyverno after the answer is given.
-    throughout = kc.compile_policy(_policy(rule, action="Audit"))[0]
-    assert [o["metadata"]["name"] for o in throughout.objects] == ["p.r", "p.r"]
-    rule["validate"]["failureAction"] = "Audit"
-    audit = kc.compile_policy(_policy(rule))[0]
-    assert [o["metadata"]["name"] for o in audit.objects] == ["p.r", "p.r", "p.r.on-error", "p.r.on-error"]
-    assert audit.objects[1]["spec"]["validationActions"] == ["Audit"]
-    assert audit.objects[3]["spec"]["validationActions"] == ["Deny"]
+    # An audited rule, also one of a policy that enforces another: the webhook asks the enforced rules alone before it
+    # answers, so an error is reported and refuses nothing. Seen in a cluster.
+    for policy in (_policy(rule, action="Audit"), _policy({**rule, "validate": {**rule["validate"], **AUDITS}})):
+        policy["spec"]["rules"].append({**rule, "name": "enforced", "validate": {**rule["validate"], **ENFORCES}})
+        audit, enforced = kc.compile_policy(policy)
+        assert [o["metadata"]["name"] for o in audit.objects] == ["p.r", "p.r"]
+        assert audit.objects[1]["spec"]["validationActions"] == ["Audit"]
+        assert vap.decide(audit.objects[0], audit.objects[1:], vap.Request(_probe())).outcome == "audited"
+        assert vap.decide(enforced.objects[0], enforced.objects[1:], vap.Request(_probe())).outcome == "denied"
+
+
+def test_the_first_rule_is_the_first_of_those_the_webhook_asks_together() -> None:
+    """The first rule reads the whole numbers of an object as floats and the ones after it as integers, so a rule that
+    is not known to be the first is refused where that matters."""
+    asked = {
+        "validate": {"message": "no", "deny": {"conditions": _one("{{ request.object.a > `1` }}", "Equals", True)}}
+    }
+    first, second = ({"name": n, "match": PROBE, **copy.deepcopy(asked)} for n in ("r0", "r1"))
+    first["validate"].update(AUDITS)
+    mutate = {"name": "m", "match": PROBE, "mutate": {"patchStrategicMerge": {"a": 1}}}
+
+    def written(*rules: Obj) -> str:
+        policy = _policy(first)
+        policy["spec"]["rules"] = [*rules]
+        return json.dumps(kc.compile_policy(policy)[-1].objects[0]["spec"]["variables"])
+
+    alone = written(second)
+    assert written(first, second) == alone and written(mutate, second) == alone
+    first["validate"].pop("failureAction")
+    assert written(first, second) != alone
 
 
 def test_projections_filters_and_pipes_read_as_kyvernos_jmespath_reads_them() -> None:
@@ -333,11 +356,8 @@ def test_an_update_on_which_the_rule_ends_in_an_error_is_not_let_through_for_wha
 
 
 def test_an_error_inside_a_larger_expression_is_an_error_the_rule_can_end_in() -> None:
-    # An audited rule of an enforcing policy has its refusing half, and a pattern's preconditions are read on DELETE.
-    policy = _policy(_rule(LONG))
-    policy["spec"]["rules"][0]["validate"]["failureAction"] = "Audit"
-    assert _webhook(policy, _probe(data={"b": "y"})) == {"r": "denied"}
-    assert _webhook(policy, _probe(data={"a": "y"})) == {"r": "audited"}
+    assert _webhook(_policy(_rule(LONG)), _probe(data={"b": "y"})) == {"r": "denied"}
+    # A pattern's preconditions are read on DELETE.
     for asked in (
         "length(request.object.a) > `0`",
         "!(length(request.object.a))",
