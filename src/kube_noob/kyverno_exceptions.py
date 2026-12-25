@@ -92,6 +92,8 @@ def _checked(e: Obj) -> tuple[Obj, Any]:
         raise kc.Refused(f"{about}, which looks at who asks and says nothing of background: false: Kyverno refuses it")
     if conditions is not None and (not isinstance(conditions, dict) or set(conditions) - {"any", "all"}):
         raise kc.Refused(f"{about}, whose conditions are not any and all")
+    if conditions is not None and not conditions.get("any"):
+        conditions = {k: v for k, v in conditions.items() if k != "any"}  # an empty any holds here, not as in a rule
     for one in [c for part in (conditions or {}).values() for c in (part if isinstance(part, list) else [part])]:
         if not isinstance(one, dict) or one.get("operator") not in OPERATORS:
             said = str(one.get("operator") if isinstance(one, dict) else one)[:40]
