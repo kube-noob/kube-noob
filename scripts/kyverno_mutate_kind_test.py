@@ -7,8 +7,9 @@ MutatingAdmissionPolicies (v1beta1), applied to the cluster of the current conte
 `--dry-run=server`. The object the server answers with is compared with the object `kube_noob.mutating` works out from
 the files for the object as the server took it (with its defaults, which is what a policy is shown).
 
-Kinds without a schema (two CRDs this creates) are compared whole. A Pod is compared in what the files say: the server
-fills in defaults again after a mutation, so it may hold more. Where the files say the request is refused, the server
+Kinds without a schema (two CRDs this creates) are compared whole but for their metadata. A Pod, and the metadata of
+every kind, is compared in what the files say: the server fills in defaults again after a mutation and leaves out what
+is empty, so it may hold more. Where the files say the request is refused, the server
 has to refuse it. Everything this creates is named mut-*, in two namespaces of that name, and is deleted at the end.
 
 It needs a cluster of Kubernetes 1.34 or newer that serves admissionregistration.k8s.io/v1beta1
@@ -236,7 +237,11 @@ def main() -> int:
                             listed.append(row)
                     else:
                         mine, theirs = stripped(said.object), stripped(got)
-                        agree = within(mine, theirs) if kind == "Pod" else same(mine, theirs)
+                        if kind == "Pod":
+                            agree = within(mine, theirs)
+                        else:
+                            # The metadata of every kind is the API server's own type: an empty list in it is gone.
+                            agree = within(mine.pop("metadata"), theirs.pop("metadata")) and same(mine, theirs)
                         changed = said.outcome == "mutated"
                         totals[("same: changed" if changed else "same: as it was") if agree else "DIFFERS"] += 1
                         if not agree:

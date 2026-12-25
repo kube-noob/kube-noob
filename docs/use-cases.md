@@ -2470,6 +2470,57 @@ names its policies and resources by path. They are read only inside the director
 file, the directory above the one it is in), and `--root` names another. A test that names a file outside it, or
 that has no expected result in it, is `not determined`.
 
+
+### Keep your Kyverno mutate rules, and see what they change before a cluster does
+
+A mutate rule is the harder half of leaving Kyverno: nobody reads a wrong default, the pods just run with it. The
+mutate rules of each policy are compiled into one MutatingAdmissionPolicy and its binding, and `policy mutate` applies
+them to your manifests from files:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml --mutating-api v1beta1
+kube-noob policy mutate -p policies/ -f k8s/ --diff
+```
+
+`--diff` prints what would change in each object and nothing else; without it the objects are printed as they would
+leave. Exit code 1 means a policy refuses an object, 5 that an object could not be determined. A MutatingAdmissionPolicy
+is `v1` from Kubernetes 1.36 (the default) and `v1beta1` on 1.34 and 1.35, where the API has to be turned on.
+
+Compiled today: `patchStrategicMerge` with `+()`, `()` and `<()`, also on the elements of a list; lists merged by a
+key; the rules Kyverno writes for Deployments, Jobs and CronJobs; preconditions; `patchesJson6902` with `add`, `remove`
+and `replace`. Not compiled, and listed with the reason: `targets` (no admission policy changes an object that is
+already there), a `context`, a `foreach`, a variable inside a patch, and every rule after such a rule in its policy.
+Of the 83 mutate rules in Kyverno's own policy library, 36 compile today.
+
+The rules of one policy stay one policy, in order, because that is the only order the API server keeps. Two policies
+that depend on each other were never in a sure order in Kyverno either.
+
+The claim is that a compiled rule leaves the object Kyverno 1.19 left, so that is what was measured.
+
+- The library's rules on their own test objects and on copies of them with parts changed, against Kyverno's command
+  line: 194 pairs, 186 the same object, 8 refused on purpose, none different.
+- Made-up policies on made-up objects, against the same: 6,024 pairs, 5,274 the same, 750 refused on purpose, none
+  different.
+- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 264 pairs, the same on
+  each. The server takes all 60 objects the library compiles to.
+
+Refused on purpose means the expression fails and the request is refused, with a message that says why; it never
+means the object passes unchanged. It happens where Kyverno itself does something no patch says. Its merge walks every
+list that has a merge key, whether the patch names it or not, and keeps one of two elements with one key: after any
+`patchStrategicMerge`, two environment variables of one name in a container are one, and so are two host aliases of
+one address. A compiled policy does not do that to your pods. It refuses the object instead, and Kyverno would have
+changed it.
+
+What this does not do. The API server reads an object of its own kinds back into that kind between two mutations, so
+a second rule of a policy does not see an empty map the first one left, and a patch that adds a field the kind does
+not have is refused where Kyverno's was dropped in silence. `failurePolicy: Ignore` is compiled as `Fail`. The
+compiled policy runs once in a request (`reinvocationPolicy: Never`); Kyverno ran again where another webhook changed
+the object after it. `v1` could not be tried on a server: 1.35 serves `v1beta1`. And the files do not know the
+defaults the API server fills in before it asks a policy.
+
+`policy test` runs the mutate results of a `kyverno-test.yaml` too: the rule has to change the object, and the policy
+has to leave the object the test names under `patchedResources`.
+
 ### Would the API server take this? Admission policies in CI
 
 A ValidatingAdmissionPolicy is only ever tried by applying to a cluster that has it. From files:

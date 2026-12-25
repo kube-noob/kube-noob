@@ -293,6 +293,13 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`
   reads the files a test names only inside one directory (`--root`). Every name printed is one line. Trust boundary:
   the files given; what a policy reads that only a cluster knows is never filled in.
+- `policy mutate`, and the mutate rules in `policy compile` and `policy test` (CLI; `kube_noob.kyverno_mutate`,
+  `kube_noob.mutating`, `kube_noob.kyverno_merge_keys`) read the same bounded YAML and apply nothing. A mutation is CEL
+  whose value is a JSON patch; `mutating` reads it with `cel`, under the same limits, and applies the patch to a copy,
+  so the object given is never changed. Which lists are merged by a key is a table read off kustomize's own schema
+  (`data/kyverno_merge_keys.json`, written by `scripts/kyverno_merge_keys.py`); it is data, and nothing in it is run.
+  `policy mutate -o` writes one file, the objects as they leave. Trust boundary: the files given; the defaults an API
+  server fills in are not.
 - `policy migrate-check` (CLI and the read-only `policy_migrate_check` tool; `kube_noob.kyverno_migrate`) reads legacy
   Kyverno policies as bounded YAML (the `yamlio` caps, Secret documents skipped unread) and rewrites, applies and
   fetches nothing. Its verdicts come from mapping tables pinned to kyverno/website and kyverno/kyverno commits; a draft
