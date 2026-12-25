@@ -47,6 +47,12 @@ def grype(digest: str = A, days: float = 1, data: float | None = 1, **more: Any)
             "descriptor": {"name": "grype", "timestamp": ago(days), "db": db}, **more}  # fmt: skip
 
 
+def node(name: str, arch: str, *digests: str) -> Obj:
+    names = [*(f"registry.example.com/web@{d}" for d in digests), WEB]
+    status = {"images": [{"names": names}], "nodeInfo": {"architecture": arch}}
+    return {"apiVersion": "v1", "kind": "Node", "metadata": {"name": name}, "status": status}
+
+
 def run(objects: list[Obj], *docs: Any, accept: Any = (), max_age: int = 7) -> Obj:
     files = [("export.json", load_documents(json.dumps({"apiVersion": "v1", "kind": "List", "items": objects})))]
     held = [(f"r{i}.json", reports.parse(json.dumps(d), f"r{i}.json")) for i, d in enumerate(docs)]
@@ -90,12 +96,44 @@ def test_a_scan_of_the_tag_only_settles_nothing() -> None:
 
 
 def test_what_names_the_image_counts() -> None:
-    node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}, "status": {"images": [
-        {"names": [f"registry.example.com/web@{A}", f"registry.example.com/web@{B}", WEB]}]}}  # fmt: skip
-    assert kinds(run([pod(), node], trivy(B))) == {"covered": 1}, "the node gives the image both digests"
+    assert kinds(run([pod(), node("n1", "amd64", A, B)], trivy(B))) == {"covered": 1}, (
+        "the node gives the image both digests"
+    )
     assert kinds(run([pod(digest=C)], grype(B))) == {"covered": 1}, "by the image's own id"
     pinned = pod(image=f"registry.example.com/web@{B}")
-    assert kinds(run([pinned], trivy(B))) == {"covered": 1}, "the digest it was asked for by"
+    r = run([pinned], trivy(B))
+    assert kinds(r) == {"open": 1} and "the digest the pod asks for" in said(r), "the node says another"
+    assert kinds(run([pod(image=f"registry.example.com/web@{A}")], trivy())) == {"covered": 1}
+
+
+def test_one_digest_stands_for_an_image_for_each_processor() -> None:
+    def of(arch: str) -> Obj:
+        doc = trivy()
+        doc["Metadata"]["ImageConfig"] = {"architecture": arch}
+        return doc
+
+    both = [pod(), {**pod("arm"), "spec": {**pod()["spec"], "nodeName": "n2"}}]
+    both += [node("n1", "amd64", A), node("n2", "arm64", A)]
+    assert kinds(run([pod(), node("n1", "amd64", A)], of("amd64"))) == {"covered": 1}
+    r = run([pod(), node("n1", "arm64", A)], of("amd64"))
+    assert kinds(r) == {"open": 1} and "--platform linux/arm64" in said(r)
+    assert kinds(run(both, of("amd64"))) == {"covered": 1, "open": 1}
+    assert kinds(run(both, of("amd64"), of("arm64"))) == {"covered": 2}
+    assert kinds(run([pod()], of("amd64"))) == {"open": 1}, "the node is not in the files"
+    assert kinds(run(both, trivy())) == {"open": 2}, "the report does not say, and there are two"
+    assert kinds(run([pod(), node("n1", "arm64", A)], grype(source={"type": "image", "target": {
+        "manifestDigest": A, "architecture": "arm64"}}))) == {"covered": 1}  # fmt: skip
+
+
+def test_two_images_under_one_index_stay_two() -> None:
+    """Both nodes list the digest of the index beside that of their own image."""
+    held = [pod(digest=B), {**pod("arm", digest=C), "spec": {**pod()["spec"], "nodeName": "n2"}}]
+    r = run([*held, node("n1", "amd64", A, B), node("n2", "arm64", A, C)], trivy(C))
+    assert r["images"] == 2 and kinds(r) == {"open": 2}
+    doc = trivy(C)
+    doc["Metadata"]["ImageConfig"] = {"architecture": "arm64"}
+    r = run([*held, node("n1", "amd64", A, B), node("n2", "arm64", A, C)], doc)
+    assert kinds(r) == {"covered": 1, "open": 1}
 
 
 def test_one_image_in_many_pods_is_one_and_two_builds_are_two() -> None:
@@ -134,7 +172,15 @@ def test_a_time_that_is_missing_or_wrong_is_open() -> None:
 def test_a_scanner_that_read_nothing_is_not_a_clean_image() -> None:
     r = run([pod()], trivy(Metadata={"RepoDigests": [f"x/web@{A}"]}, Results=None))
     assert kinds(r) == {"blind": 1} and r["findings"][0]["severity"] == "high"
-    assert "without its vulnerability scanner" in said(run([pod()], trivy(Results=[{"Class": "secret"}])))
+    r = run([pod()], trivy(Results=[{"Class": "secret"}]))
+    assert kinds(r) == {"blind": 1} and "did not look at its packages" in said(r)
+    assert kinds(run([pod()], trivy(Results=[{"Class": "lang-pkgs"}]))) == {"blind": 1}, "--pkg-types library"
+    fedora = trivy(Results=[{"Class": "lang-pkgs"}])
+    fedora["Metadata"]["OS"] = {"Family": "fedora", "Name": "42"}
+    r = run([pod()], fedora)
+    assert kinds(r) == {"blind": 1} and "fedora, for which Trivy has no list" in said(r)
+    fedora["Metadata"]["OS"] = {"Family": "none"}
+    assert kinds(run([pod()], fedora)) == {"covered": 1}, "an image without a system, and with programs"
     empty = grype(distro={})
     assert kinds(run([pod()], empty)) == {"open": 1}
     empty["descriptor"]["db"]["status"]["valid"] = False
@@ -149,6 +195,21 @@ def test_a_system_without_advisories() -> None:
     assert kinds(r) == {"ended": 1} and "debian 10.13, which gets no more advisories" in said(r)
 
 
+def test_a_system_that_ended_is_not_hidden_by_another_scanner() -> None:
+    doc = trivy()
+    doc["Metadata"]["OS"] = {"Family": "debian", "Name": "10.13", "EOSL": True}
+    assert kinds(run([pod()], doc, grype())) == {"ended": 1}
+
+
+def test_a_report_of_something_that_is_no_image() -> None:
+    for doc in (trivy(ArtifactType="filesystem"), grype(source={"type": "directory", "target": "/src"})):
+        r = run([pod()], doc)
+        assert kinds(r) == {"never": 1} and "and not of an image" in said(r)
+    assert kinds(run([pod()], trivy(ArtifactType="container_image"))) == {"covered": 1}
+    named = {"SchemaVersion": 2, "CreatedAt": ago(1), "ArtifactName": "a" * 64, "Results": [{"Class": "lang-pkgs"}]}
+    assert kinds(run([pod()], named)) == {"never": 1}
+
+
 def test_an_rhacs_image() -> None:
     def of(notes: list[str], components: Any) -> dict[str, int]:
         scan = {"scanTime": ago(1), "operatingSystem": "debian:13", "components": components, "notes": notes}
@@ -158,6 +219,7 @@ def test_an_rhacs_image() -> None:
     assert of([], held) == {"covered": 1} and of([], []) == {"blind": 1}
     assert of(["OS_CVES_UNAVAILABLE"], held) == of(["PARTIAL_SCAN_DATA"], held) == {"blind": 1}
     assert of(["OS_CVES_STALE"], held) == {"open": 1}
+    assert of([3], held) == {"blind": 1} and of([4], held) == {"open": 1}, "notes written as numbers"
 
 
 def test_an_sbom_is_no_scan() -> None:
@@ -166,6 +228,10 @@ def test_an_sbom_is_no_scan() -> None:
         "components": [{"type": "library", "name": "bash", "version": "5"}]}  # fmt: skip
     r = run([pod()], bom)
     assert coverage.exit_code(r) == 5 and "an SBOM, or a scan that found none" in said(r)
+    assert kinds(run([pod()], {**bom, "vulnerabilities": []})) == {"open": 1}, "as Trivy writes an SBOM"
+    hole = {"id": "CVE-2026-1", "ratings": [{"severity": "high"}], "affects": [{"ref": "b"}]}
+    bom["components"][0]["bom-ref"] = "b"
+    assert kinds(run([pod()], {**bom, "vulnerabilities": [hole]})) == {"covered": 1}
 
 
 # -- the Trivy Operator ------------------------------------------------------------------------------------------------
@@ -188,7 +254,8 @@ def test_the_operators_reports_are_read_from_the_export() -> None:
     assert kinds(run([pod(), operator(days=30)])) == {"old": 1}
     assert kinds(run([pod(), operator(B)])) == kinds(run([pod(), operator("")])) == {"open": 1}
     assert kinds(run([pod(), operator(os={"family": "debian", "name": "10", "eosl": True})])) == {"ended": 1}
-    assert kinds(run([pod(), operator(os={})])) == {"open": 1}
+    assert kinds(run([pod(), operator(os={})])) == kinds(run([pod(), operator(os={"family": "none"})])) == {"open": 1}
+    assert kinds(run([pod(), operator(os={"family": "fedora", "name": "42"})])) == {"blind": 1}
     for broken in ({"report": None}, {"report": []}, {"report": {"artifact": 5}}, {"apiVersion": "other/v1"}):
         assert kinds(run([pod(), {**operator(), **broken}])) == {"never": 1}
 
@@ -214,6 +281,30 @@ def test_what_is_accepted_is_that_image() -> None:
     assert coverage.exit_code(run([pod()], trivy(), accept=["x"])) == 5
 
 
+def test_what_is_accepted_is_that_scan_and_that_reason() -> None:
+    old = run([pod()], trivy(days=8))["findings"][0]["acceptAs"]
+    assert run([pod()], trivy(days=8), accept=[old])["verdict"] == "covered"
+    assert coverage.exit_code(run([pod()], trivy(days=900), accept=[old])) == 1
+    ahead = run([pod()], trivy(days=-3))["notDetermined"][0]["acceptAs"]
+    assert coverage.exit_code(run([pod()], trivy(CreatedAt=None), accept=[ahead])) == 5
+
+
+def test_many_images_and_reports() -> None:
+    def digest(i: int) -> str:
+        return f"sha256:{i:064x}"
+
+    pods = [pod(f"p{i}", f"registry.example.com/x{i}:1", digest(i)) for i in range(900)]
+    docs = [trivy(digest(i), f"registry.example.com/x{i}:1") for i in range(0, 900, 2)]
+    assert kinds(run(pods, *docs)) == {"covered": 450, "never": 450}
+
+
+def test_a_pod_without_containers_and_data_from_tomorrow_are_open() -> None:
+    empty = pod()
+    empty["spec"]["containers"] = []
+    assert coverage.exit_code(run([empty], trivy())) == 5
+    assert kinds(run([pod()], grype(data=-30))) == {"open": 1}
+
+
 def test_a_report_of_something_else_is_a_note() -> None:
     r = run([pod()], trivy(), trivy(C, "registry.example.com/old:1"))
     assert r["verdict"] == "covered" and "1 report(s) are of images that do not run here" in said(r)
@@ -231,7 +322,7 @@ def test_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     (tmp_path / "scans" / "bad.json").write_text("{")
     assert main([*given, "-r", str(tmp_path / "scans")]) == 5
     assert main([*given, "-r", str(tmp_path / "scans" / "bad.json")]) == 2
-    assert main([*given, "--max-age", "0"]) == 2
+    assert main([*given, "--max-age", "0"]) == main([*given, "--max-age", "1000000000"]) == 2
 
 
 def test_hostile_names_stay_out_of_the_terminal() -> None:

@@ -65,6 +65,7 @@ class Box:
     named: bool  # and the tag asked for is one of them
     known: bool  # the node has the tag asked for on one of its images
     engine: str
+    arch: str = ""  # the processor of the node, where the Node object says it
 
     @property
     def where(self) -> str:
@@ -76,6 +77,8 @@ class _Node:
 
     def __init__(self, o: Obj) -> None:
         self.images: list[tuple[list[ImageRef], bool]] = []
+        arch = _sub(o, "status", "nodeInfo", "architecture")
+        self.arch = arch if isinstance(arch, str) else ""
         held = _sub(o, "status", "images")
         for x in held if isinstance(held, list) else []:
             names = x.get("names") if isinstance(x, dict) else None
@@ -173,7 +176,8 @@ def _box(who: str, name: str, image: str, raw: str, container: str, node: _Node 
     given = {n.digest for n in of if (n.registry, n.repository) == (want.registry, want.repository)}
     tag = _tag(want)
     named, known = tag in {_tag(n) for n in names if n.tag}, node is not None and node.knows(tag)
-    return Box(who, name, image.strip(), tag, want.digest, digest, frozenset(given), whole, named, known, engine)
+    arch = node.arch if node else ""
+    return Box(who, name, image.strip(), tag, want.digest, digest, frozenset(given), whole, named, known, engine, arch)
 
 
 def _judge_pinned(b: Box, out: _Report) -> bool:

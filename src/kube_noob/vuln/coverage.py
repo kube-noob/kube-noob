@@ -3,7 +3,8 @@
 A scanner's dashboard shows what it scanned. What it did not scan is not on it, and an image it could read nothing in
 is there without a finding. This holds the pods that run to the scan reports and says for each image:
 
-- whether any report is of this very image, by digest: a tag names another image tomorrow;
+- whether any report is of this very image, by digest: a tag names another image tomorrow, and one digest can stand for
+  an image for each processor, of which a scanner reads one;
 - when it was scanned, and how old the data were that it was held to, where the report says so (Grype does, Trivy says
   only when it ran);
 - whether the scanner could read anything in it. An image whose system it does not know has no findings either;
@@ -32,17 +33,33 @@ Obj = dict[str, Any]
 _ORDER = ("high", "medium")
 _DAY = timedelta(days=1)
 
-#: What an RHACS scan says of itself (storage.ImageScan.Note) when it could not look everything up
+#: What an RHACS scan says of itself (storage.ImageScan.Note, by name and by number) when it could not look
+#: everything up
+_ACS_NOTES = {
+    1: "OS_UNAVAILABLE", 2: "PARTIAL_SCAN_DATA", 3: "OS_CVES_UNAVAILABLE", 4: "OS_CVES_STALE",
+    5: "LANGUAGE_CVES_UNAVAILABLE",
+}  # fmt: skip
 _ACS_BLIND = {
     "OS_UNAVAILABLE": "it does not know the image's operating system",
     "PARTIAL_SCAN_DATA": "it read a part of the image",
     "OS_CVES_UNAVAILABLE": "it has no list of holes for the image's operating system",
     "LANGUAGE_CVES_UNAVAILABLE": "it has no list of holes for the image's language packages",
 }
+#: The systems Trivy has advisories for (pkg/detector/ospkg/detect.go, v0.68.2), by its own names and the older ones
+_TRIVY_SYSTEMS = {
+    "alpine", "alma", "amazon", "azurelinux", "bottlerocket", "cbl-mariner", "debian", "ubuntu", "redhat", "centos",
+    "rocky", "oracle", "opensuse", "opensuse-tumbleweed", "opensuse-leap", "sles", "slem", "photon", "wolfi",
+    "chainguard", "echo", "minimos", "coreos", "opensuse.leap", "opensuse.tumbleweed", "suse linux enterprise micro",
+    "suse linux enterprise server",
+}  # fmt: skip
 
 _LIMITS = [
     "It says whether somebody looked, and not what they found: `vuln report` does that.",
     "The time of a scan and the image it is of are the report's word, and what runs is the node's.",
+    "Trivy and Grype say which processor their image was for. A report that does not is taken to be for the one that "
+    "runs, unless the nodes have several.",
+    "A Trivy report with a list of packages and no hole looks the same whether its vulnerability scanner ran or not "
+    "(--scanners secret --list-all-pkgs).",
     "A Trivy report does not say how old its data were. A scan of today can be held to data of last year when the "
     "database could not be downloaded.",
     "A pod that is done is not looked at.",
@@ -63,6 +80,8 @@ class Scan:
     ended: str = ""  # the system that gets no more advisories
     unsure: str = ""  # why the report does not say whether it read anything
     sbom: bool = False
+    arch: str = ""
+    other: str = ""  # what it is a report of, when that is no image
 
 
 @dataclass
@@ -71,7 +90,10 @@ class _Image:
 
     ids: set[str]
     names: set[str]
+    arch: str = ""
     where: list[str] = field(default_factory=list)
+    asked: set[str] = field(default_factory=set)  # digests that were asked for and that the node does not give it
+    bare: bool = False  # it is known by its own id only, which no registry serves
 
     @property
     def label(self) -> str:
@@ -97,12 +119,13 @@ def moment(text: object) -> datetime | None:
     return found if found.year > 1970 else None
 
 
-def _hashes(values: Iterable[object]) -> frozenset[str]:
-    """Every sha256 in a list of digests, references with one and image ids."""
+def _hashes(values: Iterable[object], names: Iterable[object] = ()) -> frozenset[str]:
+    """Every sha256 in a list of digests, references with one and image ids, and in ``names`` only after an @."""
     out = set()
-    for v in values:
-        if isinstance(v, str) and (m := re.search(r"(?:\A|@)(?:sha256:)?([0-9a-f]{64})\Z", v.strip())):
-            out.add(f"sha256:{m[1]}")
+    for held, form in ((values, r"(?:\A|@)(?:sha256:)?([0-9a-f]{64})\Z"), (names, r"@sha256:([0-9a-f]{64})\Z")):
+        for v in held:
+            if isinstance(v, str) and (m := re.search(form, v.strip())):
+                out.add(f"sha256:{m[1]}")
     return frozenset(out)
 
 
@@ -114,31 +137,52 @@ def _tag(text: str) -> str:
     return f"{ref.registry}/{ref.repository}:{ref.tag or 'latest'}"
 
 
+def _trivy_blind(system: str, classes: Iterable[str], found: bool) -> str:
+    """Why Trivy could not have seen a hole. ``classes`` are the kinds of result in the report."""
+    held = set(classes)
+    if system and system not in ("none", "unknown"):
+        if system not in _TRIVY_SYSTEMS:
+            return f"the image's system is {system}, for which Trivy has no list of holes"
+        if "os-pkgs" not in held:
+            return f"it knows the image's system, {system}, and did not look at its packages"
+        return ""
+    return "" if "lang-pkgs" in held or found else "it recognised no package in the image"
+
+
 def of_report(source: str, r: ScanReport) -> Scan:
     says = r.says
-    blind, unsure = "", ""
+    blind, unsure, other = "", "", ""
+    # An SBOM in CycloneDX has a list of holes as well, and it is empty.
+    sbom = r.sbom or (r.format in ("cyclonedx", "spdx") and not r.findings)
+    kind = says.get("artifact")
     if r.format == "trivy":
-        if not says.get("looked"):
-            blind = "it recognised no package in the image"
-            if r.image.distro:
-                blind = "the report has no list of packages: it was run without its vulnerability scanner"
+        if kind not in (None, "", "container_image"):
+            other = str(kind)
+        system = says.get("system")
+        blind = _trivy_blind(system.lower() if isinstance(system, str) else "", says.get("classes") or [], False)
     elif r.format == "grype":
+        if kind not in (None, "", "image"):
+            other = str(kind)
         if says.get("valid") is False:
             blind = "its database was not valid"
         elif not r.findings and not r.suppressed and not r.image.distro:
             unsure = "it names no system and no finding, and Grype does not say which packages it read"
     elif r.format == "rhacs":
-        notes = [str(n) for n in says.get("notes") or []]
+        notes = [_ACS_NOTES.get(n, "") if isinstance(n, int) else str(n) for n in says.get("notes") or []]
         blind = next((_ACS_BLIND[n] for n in notes if n in _ACS_BLIND), "")
         if not blind and not r.packages:
             blind = "it lists no component of the image"
         if "OS_CVES_STALE" in notes:
             unsure = "it says that its list of holes for the image's system is stale"
-    system = " ".join(x for x in r.image.distro or () if x)
+    if r.incomplete:
+        unsure = "it says itself that it is not complete"
+    ended = " ".join(x for x in r.image.distro or () if x)
+    arch = says.get("arch")
     return Scan(
-        source, r.format, _hashes([*r.image.digests, r.image.image_id, *r.image.names, says.get("manifest")]),
+        source, r.format, _hashes([*r.image.digests, r.image.image_id, says.get("manifest")], r.image.names),
         frozenset(t for t in (_tag(n) for n in r.image.names) if t), moment(says.get("made")),
-        moment(says.get("data")), blind, system if says.get("ended") is True else "", unsure, r.sbom,
+        moment(says.get("data")), blind, ended if says.get("ended") is True else "", unsure, sbom,
+        arch if isinstance(arch, str) else "", other,
     )  # fmt: skip
 
 
@@ -158,28 +202,53 @@ def of_object(o: Obj) -> Scan | None:
         name += f":{said['tag']}"
     family, version = (str(running._sub(held, "os", k) or "") for k in ("family", "name"))
     found = held.get("vulnerabilities")
-    blind = ""
-    if not family and not (isinstance(found, list) and found):
-        blind = "it names no system and no finding"
+    rows = [v for v in found if isinstance(v, dict)] if isinstance(found, list) else []
+    blind, unsure = "", ""
+    if family.lower() in ("", "none", "unknown"):
+        unsure = "" if rows else "it names no system and no finding"
+    else:
+        blind = _trivy_blind(family.lower(), ["os-pkgs"], False)
     who = f"{o['kind']} {running._sub(o, 'metadata', 'namespace') or '-'}/{running._sub(o, 'metadata', 'name')}"
     ended = f"{family} {version}".strip() if running._sub(held, "os", "eosl") is True else ""
     made = moment(held.get("updateTimestamp"))
     names = frozenset(t for t in [_tag(name)] if t and said["tag"])
-    return Scan(who, "trivy-operator", _hashes([said["digest"]]), names, made, None, "", ended, blind)
+    return Scan(who, "trivy-operator", _hashes([said["digest"]]), names, made, None, blind, ended, unsure)
 
 
 def _images(boxes: Iterable[running.Box]) -> list[_Image]:
-    """The images that run. Two digests that one node gives one image are one image."""
-    out: list[_Image] = []
+    """The images that run. Two digests that one node gives one image are one image, and so are the same digests on
+    another node, for the same processor: an index stands for an image for each."""
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def root(k: tuple[str, str]) -> tuple[str, str]:
+        parent.setdefault(k, k)
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    held = []
     for b in boxes:
-        ids = set(_hashes([b.ran, b.pinned, *b.given]))
-        mine = [i for i in out if i.ids & ids]
-        merged = _Image(ids, {b.tag if not b.pinned else b.asked}, [b.where])
-        for i in mine:
-            merged = _Image(merged.ids | i.ids, merged.names | i.names, [*i.where, *merged.where])
-        out = [i for i in out if not any(i is m for m in mine)]
-        out.append(merged)
-    return sorted(out, key=lambda i: (i.label, i.digest))
+        own = _hashes([b.ran])
+        # What a node lists beside the digest counts where the processor is known.
+        ids = own | (_hashes(b.given) if b.arch or b.given <= own else frozenset())
+        keys = [(b.arch, i) for i in sorted(ids)]
+        for k in keys[1:]:
+            parent[root(k)] = root(keys[0])
+        held.append((b, ids, keys))
+    out: dict[tuple[str, str], _Image] = {}
+    for b, ids, keys in held:
+        if not keys:
+            continue
+        image = out.setdefault(root(keys[0]), _Image(set(), set(), b.arch))
+        image.ids |= ids
+        image.names.add(b.asked if b.pinned else b.tag)
+        image.where.append(b.where)
+        image.bare |= not b.given
+        image.asked |= _hashes([b.pinned]) if b.pinned else set()
+    for image in out.values():
+        image.asked -= image.ids
+    return sorted(out.values(), key=lambda i: (i.label, i.digest, i.arch))
 
 
 def _ago(then: datetime, now: datetime) -> str:
@@ -194,33 +263,69 @@ class _Verdict:
     title: str = ""
     detail: str = ""
     fix: str = ""
+    of: tuple[str, ...] = ()  # what it rests on: another scan, or another reason, is another verdict
 
 
-def _judge(image: _Image, scans: Sequence[Scan], now: datetime, most: timedelta) -> tuple[_Verdict, list[str]]:
+class _Scans:
+    """The reports, by digest and by tag."""
+
+    def __init__(self, scans: Iterable[Scan]) -> None:
+        self.by_digest: dict[str, list[Scan]] = {}
+        self.by_tag: dict[str, list[Scan]] = {}
+        for s in scans:
+            for d in s.digests:
+                self.by_digest.setdefault(d, []).append(s)
+            for t in s.names:
+                self.by_tag.setdefault(t, []).append(s)
+
+    def of(self, ids: Iterable[str]) -> list[Scan]:
+        return list({id(s): s for i in sorted(ids) for s in self.by_digest.get(i, [])}.values())
+
+    def named(self, names: Iterable[str]) -> list[Scan]:
+        return list({id(s): s for n in sorted(names) for s in self.by_tag.get(_tag(n), [])}.values())
+
+
+def _judge(
+    image: _Image, scans: _Scans, now: datetime, most: timedelta, arches: set[str]
+) -> tuple[_Verdict, list[str]]:
     """What the best of the scans of an image is worth, and what is worth knowing beside it."""
-    mine = [s for s in scans if s.digests & image.ids]
+    mine = scans.of(image.ids)
     if not mine:
-        tags = {_tag(n) for n in image.names} - {""}
-        named = [s for s in scans if s.names & tags]
-        if named:
-            other = any(s.digests for s in named)
+        if held := scans.of(image.asked):
+            why = (
+                f"{held[0].source} is of the digest the pod asks for, and the node says that {image.digest} runs. One "
+                "image can have several, so it may be the same one"
+            )
+            return _Verdict("open", detail=why, of=(why,)), []
+        if named := scans.named(image.names):
             why = (
                 f"names another digest than the one that runs ({image.digest}). An index and the image in it have "
                 "different ones, so it may be the same image, or an older one under the same tag"
-                if other
+                if any(s.digests for s in named)
                 else "names the tag and no digest, and a tag can be moved"
             )
-            return _Verdict("open", detail=f"{named[0].source} {why}. Scan it by its digest"), []
+            return _Verdict("open", detail=f"{named[0].source} {why}. Scan it by its digest", of=(why,)), []
         return _Verdict(
             "never", "high", f"{image.label} runs, and no report is of it",
             "Nobody who reads these scans sees this image, so its holes are in no list.",
-            f"Scan it by its digest: trivy image -f json --list-all-pkgs NAME@{image.digest}",
+            f"Scan it by its digest: trivy image -f json --list-all-pkgs NAME@{image.digest}"
+            + (f" --platform linux/{image.arch}" if image.arch else "") if not image.bare else
+            "Scan it. The node knows it by its own id only, which no registry serves, so scan it there or push it.",
         ), []  # fmt: skip
-    verdicts = [_one(image, s, now, most) for s in mine]
-    rank = ("covered", "ended", "old-data", "old", "open", "blind")
+    verdicts = [_one(image, s, now, most, arches) for s in mine]
+    rank = ("covered", "old-data", "old", "open", "blind")
     best = min(range(len(mine)), key=lambda i: (rank.index(verdicts[i].kind), -(mine[i].made or _LONG_AGO).timestamp()))
+    if verdicts[best].kind != "covered":
+        return verdicts[best], []
+    # That a system has ended is a fact of the image, whichever scanner says so.
+    if ended := next((s for s in mine if s.ended), None):
+        return _Verdict(
+            "ended", "medium", f"{image.label} is {ended.ended}, which gets no more advisories",
+            f"{ended.source} says so. A hole that is found now is in no list for that system.",
+            "Move the image to a release that is supported.", (ended.ended,),
+        ), []  # fmt: skip
     notes = []
-    if verdicts[best].kind == "covered" and mine[best].data is None and mine[best].tool != "rhacs":
+    if mine[best].data is None and mine[best].tool != "rhacs":
         notes.append("the report does not say how old its data were")
     return verdicts[best], notes
 
@@ -228,10 +333,26 @@ def _judge(image: _Image, scans: Sequence[Scan], now: datetime, most: timedelta)
 _LONG_AGO = datetime(1971, 1, 1, tzinfo=UTC)
 
 
-def _one(image: _Image, s: Scan, now: datetime, most: timedelta) -> _Verdict:
+def _one(image: _Image, s: Scan, now: datetime, most: timedelta, arches: set[str]) -> _Verdict:
     label, days = image.label, most // _DAY
+    found = _worth(image, s, now, most, label, days, arches)
+    when = [f"{t:%Y-%m-%dT%H:%M:%SZ}" if t else "" for t in (s.made, s.data)]
+    found.of = (s.source, *when, s.blind, s.unsure, found.detail if found.kind == "open" else "")
+    return found
+
+
+def _worth(image: _Image, s: Scan, now: datetime, most: timedelta, label: str, days: int, arches: set[str]) -> _Verdict:
     if s.sbom:
         return _Verdict("open", detail=f"{s.source} lists packages and no hole: an SBOM, or a scan that found none")
+    if s.arch and image.arch and s.arch != image.arch:
+        why = f"is of the image for {s.arch}, and it runs on {image.arch}. One digest can stand for both"
+        return _Verdict("open", detail=f"{s.source} {why}: scan it with --platform linux/{image.arch}")
+    if s.arch and not image.arch:
+        why = f"is of the image for {s.arch}, and the files do not say which processor it runs on"
+        return _Verdict("open", detail=f"{s.source} {why}: export the Node objects too")
+    if not s.arch and len(arches) > 1:
+        why = f"does not say for which processor, and the nodes have {' and '.join(sorted(arches))}"
+        return _Verdict("open", detail=f"{s.source} {why}")
     if s.blind:
         return _Verdict(
             "blind", "high", f"{label} was scanned, and the scanner could not have seen a hole",
@@ -240,7 +361,7 @@ def _one(image: _Image, s: Scan, now: datetime, most: timedelta) -> _Verdict:
         )  # fmt: skip
     if s.made is None:
         return _Verdict("open", detail=f"{s.source} does not say when it was made")
-    if s.made > now + _DAY:
+    if s.made > now + _DAY or (s.data is not None and s.data > now + _DAY):
         return _Verdict("open", detail=f"{s.source} was made in the future, so one of the two clocks is wrong")
     if now - s.made > most:
         return _Verdict(
@@ -256,12 +377,6 @@ def _one(image: _Image, s: Scan, now: datetime, most: timedelta) -> _Verdict:
         )  # fmt: skip
     if s.unsure:
         return _Verdict("open", detail=f"{s.source}: {s.unsure}")
-    if s.ended:
-        return _Verdict(
-            "ended", "medium", f"{label} is {s.ended}, which gets no more advisories",
-            f"{s.source} says so. A hole that is found now is in no list for that system.",
-            "Move the image to a release that is supported.",
-        )  # fmt: skip
     return _Verdict("covered")
 
 
@@ -284,17 +399,24 @@ def report(
         left.open("no running pod could be read from the files: export them with `kubectl get pods -A -o yaml`", "-")
     scans = list(_scans(objects, reports, left))
     notes: list[str] = []
-    if not scans:
+    if not scans and not reports:
         notes.append("no scan report was given")
-    images = _images(boxes)
+    others = [s for s in scans if s.other]
+    notes += [f"{s.source} is a report of a {s.other}, and not of an image" for s in others]
+    scans = [s for s in scans if not s.other]
+    if pods and not boxes and not left.unsettled:
+        left.open("the pods have no container", "-")
+    images, index = _images(boxes), _Scans(scans)
+    arches = {a for o in objects if o.get("kind") == "Node" and (a := running._Node(o).arch)}
     found, counts = [], dict.fromkeys(("covered", "never", "blind", "old", "old-data", "ended", "open"), 0)
     aside: dict[str, list[str]] = {}
     for image in images:
-        verdict, more = _judge(image, scans, at, most)
+        verdict, more = _judge(image, index, at, most, arches)
         counts[verdict.kind] += 1
         for m in more:
             aside.setdefault(m, []).append(image.label)
-        key = f"{verdict.kind}={image.label}@{digest_of([sorted(image.ids), verdict.kind])[7:19]}"
+        rests_on = digest_of([sorted(image.ids), image.arch, verdict.kind, *verdict.of])[7:19]
+        key = f"{verdict.kind}={image.label}@{rests_on}"
         if verdict.kind == "open":
             for w in image.where:
                 left.open(f"whether {image.label} was scanned: {verdict.detail}", w, key)
@@ -303,7 +425,9 @@ def report(
                 verdict.kind, verdict.severity, verdict.title, verdict.detail, verdict.fix, [], key,
             ) | {"containers": sorted(image.where)})  # fmt: skip
     notes += [f"{m}: {len(who)} image(s), {running._some(sorted(set(who)))}" for m, who in sorted(aside.items())]
-    unused = [s.source for s in scans if not any(s.digests & i.ids or s.names & i.names for i in images)]
+    ids = {d for i in images for d in (*i.ids, *i.asked)}
+    tags = {_tag(n) for i in images for n in i.names}
+    unused = [s.source for s in scans if not s.digests & ids and not s.names & tags]
     if unused:
         notes.append(f"{len(unused)} report(s) are of images that do not run here: {running._some(sorted(unused))}")
     known = {f["acceptAs"] for f in found} | {key for _, key in left.unsettled if key}

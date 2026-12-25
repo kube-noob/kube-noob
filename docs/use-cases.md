@@ -1558,6 +1558,39 @@ CycloneDX report's own analysis (`not_affected`, `resolved`) does not clear its 
 `--trust-report-vex`: whoever wrote the report could otherwise empty it. `--product` takes CPE prefixes down to a
 release (`cpe:/o:redhat:enterprise_linux:9`), so RHEL 8 statements never speak for a RHEL 9 image.
 
+### Which running images has nobody scanned?
+
+The scanner's dashboard is green, and it lists what it scanned. The sidecar somebody added by hand is not on it, and
+neither is the image it could read nothing in.
+
+```bash
+kubectl get pods,nodes -A -o yaml > export.yaml
+kube-noob vuln coverage -f export.yaml -r scans/
+```
+
+```text
+HIGH registry.example.com/db:9 runs, and no report is of it
+MEDIUM registry.example.com/web:1.4 was last scanned on 2026-11-02, 53 days ago
+```
+
+- `-r` takes Trivy and Grype JSON and RHACS images, or a directory of them. With the Trivy Operator, export
+  `vulnerabilityreports` beside the pods and leave `-r` out.
+- An image is held to the reports by its digest. A report that names only the tag, or another digest, settles nothing:
+  scan by digest, as in `trivy image NAME@sha256:... --platform linux/arm64`.
+- One digest can stand for an image for each processor, and a scanner reads one of them. So the report and the node have
+  to agree on it, and the Node objects belong in the export.
+- `--max-age` is how many days old a scan may be, and its data where the report says how old they were. The default is 7.
+  Grype says it, and Trivy does not.
+- A scan that recognised no package is a finding of its own, and so is one of a system the scanner has no list for, such
+  as Fedora with Trivy. Such a report has no holes in it either.
+- An SBOM and a report of a directory are no scan of an image.
+- An image whose system gets no more advisories is one too: a new hole is in no list for it.
+
+It exits 0 when every running image was scanned in time, 1 when one was not and 5 when the files do not settle it. It
+does not say what the scans found: `vuln report` does.
+
+CI runs six public images on a cluster, scans some of them with both scanners, and compares.
+
 ### Two scanners disagree. Which one is right?
 
 Usually neither is wrong. One did not see a package, read another version of it, counts the source package where the

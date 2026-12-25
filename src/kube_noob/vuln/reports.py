@@ -535,8 +535,10 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
                 suppressed.append(Finding(vid, _cve(vid, []), pkg))
     if not isinstance(doc.get("Results"), list) and doc.get("Results") is not None:
         raise ReportError(f"{where}: Trivy Results is not a list")
-    looked = any(_s(res.get("Class"), 40) in {"os-pkgs", "lang-pkgs"} for res in _dicts(doc.get("Results")))
-    says = {"made": doc.get("CreatedAt"), "looked": looked, "ended": os_.get("EOSL")}
+    says = {"made": doc.get("CreatedAt"), "ended": os_.get("EOSL"), "system": os_.get("Family"),
+            "classes": sorted({_s(res.get("Class"), 40) for res in _dicts(doc.get("Results"))}),
+            "artifact": doc.get("ArtifactType"),
+            "arch": _dict(meta.get("ImageConfig")).get("architecture")}  # fmt: skip
     return ScanReport("trivy", image, findings, packages, sbom=False, suppressed=suppressed, says=says)
 
 
@@ -620,7 +622,8 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
     db = _dict(made.get("db"))
     status = _dict(db.get("status")) or db  # Grype before 0.88 has it one level up
     says = {"made": made.get("timestamp"), "data": status.get("built"), "manifest": target.get("manifestDigest"),
-            "valid": status.get("valid")}  # fmt: skip
+            "valid": status.get("valid"), "artifact": _dict(doc.get("source")).get("type"),
+            "arch": target.get("architecture")}  # fmt: skip
     return ScanReport("grype", image, findings, seen, sbom=False, notes=notes, suppressed=suppressed, says=says)
 
 

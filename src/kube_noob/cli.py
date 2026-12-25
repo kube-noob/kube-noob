@@ -1911,8 +1911,8 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             from kube_noob.attack_paths import refuse_if_no_objects
             from kube_noob.vuln import coverage
 
-            if a.max_age < 1:
-                raise ConfigError("--max-age is a number of days, at least 1")
+            if not 1 <= a.max_age <= 3650:
+                raise ConfigError("--max-age is a number of days, from 1 to 3650")
             scans: list[tuple[str, rep.ScanReport | Exception]] = []
             for given in a.report:
                 inside = [given]
