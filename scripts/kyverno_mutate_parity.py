@@ -692,8 +692,8 @@ class Maker:
                 [{}, {"default": "d"}])}}]  # fmt: skip
             mine = "{{ each }}"
         if roll < 0.08:
-            loop["patchStrategicMerge"] = {"metadata": {"annotations": {
-                rng.choice(["{{ element.name }}", "x.io/{{element.name}}", "{{ element.image }}"]): "set"}}}  # fmt: skip
+            key = rng.choice(["{{ element.name }}", "x.io/{{element.name}}", "{{ element.image }}"])
+            loop["patchStrategicMerge"] = {"metadata": {"annotations": {key: "set"}}}
         elif roll < 0.45:
             content: Obj = {rng.choice(["(name)", "name"]): "{{ element.name }}"}
             if rng.random() < 0.3:

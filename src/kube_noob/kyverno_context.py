@@ -181,7 +181,7 @@ def _entry(
         # `kyverno test` asks nobody: such an entry is what the values file says it is, or nothing at all.
         if name not in values:
             raise Unwritten(f"the {kind} {name}, of which the values file of the test says nothing")
-        return _known(values[name])
+        return _given(values[name])
     if kind == "configMap":
         wanted = _config_map(entry, namespace)
         given = config_maps.get((wanted[1], wanted[0]))
@@ -191,7 +191,7 @@ def _entry(
                 f"what the ConfigMap {wanted[1]}/{wanted[0]} holds is written into the policy: compile again when it "
                 "changes"
             )
-            return _known({"data": dict(given.get("data") or {}), "metadata": about})
+            return _given({"data": dict(given.get("data") or {}), "metadata": about})
         if out.param is not None and out.param != wanted:
             raise Unwritten("a second ConfigMap, where an admission policy has one parameter")
         out.param = wanted
@@ -219,7 +219,7 @@ def _floats(value: Any) -> Any:
     return value
 
 
-def _known(value: Any) -> Val:
+def _given(value: Any) -> Val:
     if "{{" in json.dumps(value):
         raise Unwritten("a context value with an escaped variable in it")
     value = _floats(value)
@@ -228,7 +228,7 @@ def _known(value: Any) -> Val:
 
 
 def _said(raw: Any, world: World, names: Any, delete: bool) -> Val:
-    return _known(raw) if not kcond.has_variables(raw) else kcond.operand(_floats(raw), world, names, delete)
+    return _given(raw) if not kcond.has_variables(raw) else kcond.operand(_floats(raw), world, names, delete)
 
 
 def _ok(val: Val, names: Any) -> str:
