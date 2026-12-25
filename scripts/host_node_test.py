@@ -229,6 +229,16 @@ def kubelets() -> None:
     ask("by a flag", {}, "--system-reserved=memory=150Mi,pid=500")
     ask("a flag that takes it away", {"systemReserved": {"memory": "200Mi"}}, "--system-reserved=cpu=100m")
     ask("not enforced", {"systemReserved": {"memory": "200Mi", "pid": "500"}, "enforceNodeAllocatable": []})
+    # The kubelet leaves out of its answer what is empty, and fills in what is not named.
+    without = {k: v for k, v in base.items() if k != "evictionHard"}
+    base.clear()
+    base.update(without)
+    r = ask("its own eviction", {})
+    expect("the default evicts", keys(r, "node:evict") == set(), sorted(keys(r)))
+    r = ask("an empty list of thresholds", {"evictionHard": {}})
+    expect("an empty list evicts nothing", keys(r, "node:evict") != set(), sorted(keys(r)))
+    r = ask("one threshold", {"evictionHard": {"memory.available": "200Mi"}})
+    expect("one switches off the others", keys(r, "node:evict") == {"node:evict:nodefs.available"}, sorted(keys(r)))
     on(node, f"cat > {CONFIG}", stdin=original)
     on(node, f"cat > {EXTRA}", stdin=extra)
     start(node)

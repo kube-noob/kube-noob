@@ -127,7 +127,8 @@ def words(text: str) -> Args:
         name, given, value = word.partition("=")
         one = (name, written(value) if given else None)
         if name in _ANYWHERE and one not in out:
-            out.append(one)
+            # Not every kernel looks there: such a one may switch something off, and takes nothing back.
+            out.insert(0 if one[1] in _ON.get(name, ()) else len(out), one)
     return out
 
 
@@ -346,6 +347,8 @@ def _guards(st: _Report, args: Args, running: set[str] | None, enforces: bool | 
     named = list(dict.fromkeys([*selinux, *apparmor]))
     shown, key = " and ".join(named), "+".join(named)
     fix = f"Take {shown} out of the kernel's arguments, and start the node again."
+    if running is None and enforces is not None:
+        running = {"selinux"}  # the file is there only where SELinux runs
     if running is None:
         if selinux and apparmor:
             st.find(f"kernel:{key}", "high", f"neither SELinux nor AppArmor holds the containers ({shown})", _WITHOUT,
@@ -365,7 +368,7 @@ def _guards(st: _Report, args: Args, running: set[str] | None, enforces: bool | 
         return
     if "selinux" in running and enforces is None and not selinux:
         st.open("kernel:selinux-enforces", "whether SELinux enforces a policy: give what `cat /sys/fs/selinux/enforce` "
-                "prints with --selinux-enforce. Without that file it has none")  # fmt: skip
+                "prints with --selinux-enforce. Where the node has no such file, it has no policy")  # fmt: skip
         return
     st.find(
         f"kernel:{key or 'no-guard'}", "high" if named else "medium",
@@ -635,7 +638,9 @@ def _kubelet_settings(given: kubelet.Sources) -> tuple[Callable[[str], Any], str
             raise NotRead(str(exc)) from exc
         if not live:
             raise NotRead(f"{given.running[0]} is not the answer of /configz, which starts with kubeletconfig")
-        return o.get, " in the running kubelet"
+        # Its answer has every default in it and leaves out what is empty: a list that is not there is an empty one.
+        empty: Obj = {"enforceNodeAllocatable": [], "evictionHard": {}}
+        return (lambda name: empty.get(name) if o.get(name) is None else o[name]), " in the running kubelet"
     held, whole, why = kubelet.added_up(given)
 
     def look(name: str) -> Any:

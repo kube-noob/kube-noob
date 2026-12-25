@@ -25,8 +25,21 @@ def holes(**held: str) -> tuple[str, str]:
     return "holes", "".join(f"/sys/devices/system/cpu/vulnerabilities/{k}:{v}\n" for k, v in lines.items())
 
 
+def configz(**held: Any) -> Obj:
+    """The answer of a running kubelet: its defaults are in it, and what is empty is left out of it."""
+    hard = {"memory.available": "100Mi", "nodefs.available": "10%", "nodefs.inodesFree": "5%"}
+    whole = {
+        "enforceNodeAllocatable": ["pods"],
+        "evictionHard": hard,
+        "cgroupsPerQOS": True,
+        "podPidsLimit": -1,
+        **held,
+    }
+    return {"kubeletconfig": {k: v for k, v in whole.items() if v not in ([], {})}}
+
+
 def running(**held: Any) -> kubelet.Sources:
-    return kubelet.Sources(running=("configz", documents_from_objects([{"kubeletconfig": held}])))
+    return kubelet.Sources(running=("configz", documents_from_objects([configz(**held)])))
 
 
 def files(flags: str = "kubelet --config=/c.yaml", config: Obj | None = None, dropins: Any = None) -> kubelet.Sources:
@@ -170,6 +183,12 @@ def test_whether_selinux_enforces_is_asked_once(line: str) -> None:
     assert unsettled(kernel(line, modules=BY_SELINUX, enforce="Enforcing")) >= {"kernel:enforce"}
 
 
+def test_whether_selinux_enforces_counts_without_the_modules() -> None:
+    assert found(kernel("ro", modules=None, enforce="0")) == {"kernel:no-guard": "medium"}
+    assert list(found(kernel("enforcing=0", modules=None, enforce="0")).values()) == ["high"]
+    assert kernel("ro", modules=None, enforce="1")["verdict"] == "ok"
+
+
 def test_a_node_without_either_and_no_word_of_it() -> None:
     assert found(kernel("ro", modules=WITHOUT)) == {"kernel:no-guard": "medium"}
 
@@ -236,6 +255,7 @@ def test_what_a_switch_for_virtual_machines_opens_to_programs_too() -> None:
 @pytest.mark.parametrize(("arguments", "wanted"), [
     (["mds=off", "mds=on"], 1), (["mds=off", "mds=full"], 0), (["mds=full", "mds=off"], 1),
     (["tsx_async_abort=off", "tsx_async_abort=auto", "retbleed=off", "retbleed=1"], 2),
+    (["pti=off", "-- pti=on"], 1), (["pti=on", "-- pti=off"], 1),
     (["retbleed=off", "retbleed=auto", "pti=off", "pti=on", "kpti=0", "kpti=1"], 0),
 ])  # fmt: skip
 def test_only_a_value_the_kernel_knows_takes_a_switch_back(arguments: list[str], wanted: int) -> None:
@@ -417,7 +437,7 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     (tmp_path / "cmdline").write_text("ro quiet\n")
     (tmp_path / "holes").write_text(holes()[1])
     (tmp_path / "lsm").write_text(ALL)
-    (tmp_path / "configz").write_text(json.dumps({"kubeletconfig": RESERVED}))
+    (tmp_path / "configz").write_text(json.dumps(configz(**RESERVED)))
     (tmp_path / "mc.json").write_text(json.dumps(machine_config("x", ["nokaslr"])[1][0].data))
     node = ["posture", "host", "--kernel-cmdline", str(tmp_path / "cmdline"), "--vulnerabilities",
             str(tmp_path / "holes"), "--security-modules", str(tmp_path / "lsm"),
