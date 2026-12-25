@@ -486,7 +486,7 @@ def _default() -> frozenset[str]:
 
 
 @cache
-def _known(arch: str, small: bool) -> frozenset[str]:
+def _calls_of(arch: str, small: bool) -> frozenset[str]:
     """The calls of a node, with those of its 32-bit programs when ``small``."""
     from kube_noob.containment import syscalls
 
@@ -540,7 +540,7 @@ def _judge(o: Obj, runtime: str) -> _Lets:
         out.default = p.default
         if (one := p.always("clone3")) and _kind(one) == "deny" and out.clone3 is None:
             out.clone3 = one.errno
-        known = _known(arch, small)
+        known = _calls_of(arch, small)
         others = sorted(known - _default() - {"clone", "socket", "personality"} - set(grouped))
         for c in [*grouped, *others]:
             name = _ASKED[c][0] if c in _ASKED else c
@@ -746,7 +746,7 @@ def _wider(g: _Group, judged: dict[str, _Lets], find: Any, unsettled: list[tuple
 
 
 def _more_notes(o: Obj, judged: dict[str, _Lets], notes: list[str]) -> None:
-    known = _default() | _known("amd64", True) | _known("arm64", True) | {c for g in _GROUPS for c in g.calls}
+    known = _default() | _calls_of("amd64", True) | _calls_of("arm64", True) | {c for g in _GROUPS for c in g.calls}
     if strange := sorted(_names(o) - known):
         notes.append(
             f"{_some(strange)}: no call of x86 or Arm up to Linux 7.1 has this name. A misspelled one does nothing, "
