@@ -356,8 +356,8 @@ MAX_KEPT = 64 * 1_048_576
 SHELL_PATHS = ("bin/sh", "bin/bash", "bin/ash", "bin/dash", "bin/busybox", "usr/bin/sh", "usr/bin/bash")
 
 
-#: What a reader wants of the file at a path: nothing, all, or what a function makes of so many first bytes
-Keep = Callable[[str], "bool | tuple[int, Callable[[bytes], bytes]]"]
+#: What a reader wants of the file at a path: nothing, all of it, or what a function makes of the open file
+Keep = Callable[[str], "bool | Callable[[IO[bytes]], bytes]"]
 
 
 @dataclass
@@ -389,6 +389,8 @@ class ImageFiles:
     cwd: str = ""
     #: Whether the config sets PATH at all: an empty one is not the same as none.
     path_set: bool = False
+    #: The names of every variable the config sets
+    env: frozenset[str] = frozenset()
     history: tuple[str, ...] = ()
     #: The config's labels, and the annotations of the manifest and of each index that led to it.
     labels: dict[str, str] = field(default_factory=dict)
@@ -488,7 +490,7 @@ def each(
     """:func:`filesystems` one image at a time, so that a reader of many holds one.
 
     With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, or what
-    its function makes of their first bytes, up to :data:`MAX_KEPT` for the image. A file a later layer deleted stays in
+    the function it gives makes of them, up to :data:`MAX_KEPT` for the image. A file a later layer deleted stays in
     ``kept`` and is no longer in ``files``.
     ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
     as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused.
@@ -586,6 +588,7 @@ def _filesystem(
         # The runtime takes the last of two.
         paths = [e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")]
         out.path, out.path_set = paths[-1] if paths else "", bool(paths)
+        out.env = frozenset(e.partition("=")[0] for e in _words(cfg.get("Env")))
         steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
         out.labels = _pairs(cfg.get("Labels"))
@@ -659,7 +662,7 @@ def _apply_layer(
                 wants = keep(name) if name in files else False
                 if wants is False:
                     continue
-                size = member.size if wants is True else min(member.size, wants[0])
+                size = member.size if wants is True else 0
                 if member.islnk():
                     source = _fs_name(member.linkname)
                     held = kept.get(source, out.kept.get(source))
@@ -671,8 +674,7 @@ def _apply_layer(
                     too_large.append(name)
                 else:
                     stream_of = tar.extractfile(member)
-                    held = stream_of.read(size) if stream_of else b""
-                    kept[name] = held if wants is True else wants[1](held)
+                    kept[name] = b"" if stream_of is None else stream_of.read() if wants is True else wants(stream_of)
                     room -= len(kept[name])
         while counted.read(1 << 20):  # finish the hash over the rest of the blob
             pass

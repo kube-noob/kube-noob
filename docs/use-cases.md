@@ -2065,6 +2065,8 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
   the kubelet does not start that.
 - Of a `sh -c` line it looks for the program only when the line is one plain command.
 - Where a volume is mounted over the place, or the image was not read whole, the answer is not determined.
+- A ConfigMap that is taken whole with `envFrom` could set `PATH`. Give it with `-f` and it is looked at; otherwise the
+  image's own `PATH` is used and the report says so.
 
 It exits 0 when everything is there, 1 when something is missing and 5 when the files do not settle it. An OpenShift SCC
 or an admission webhook can change the user, and this does not see that.

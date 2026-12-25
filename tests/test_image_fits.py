@@ -318,6 +318,93 @@ def test_a_folder_that_was_deleted_gives_no_rights(tmp_path: Path) -> None:
     assert run(tmp_path, o, *layers)["verdict"] == "fits"
 
 
+def test_a_processor_it_does_not_know_is_no_finding(tmp_path: Path) -> None:
+    def of(machine: int, platform: str, order: str = "<") -> Obj:
+        data = bytearray(elf(machine=machine))
+        data[5] = 1 if order == "<" else 2
+        data[16:20] = struct.pack(f"{order}HH", 2, machine)
+        return run(tmp_path, pod(["/opt/x"]), [("opt/x", bytes(data), 0o755)], platforms=(platform,))
+
+    assert of(8, "linux/mips64le")["verdict"] == of(8, "linux/mips64", ">")["verdict"] == "fits"
+    assert of(258, "linux/loong64")["verdict"] == of(99, "linux/new")["verdict"] == "fits"
+    assert ids(of(99, "linux/amd64")) == ["command-other-machine"]
+    narrow = bytearray(elf())
+    narrow[4] = 1
+    r = run(tmp_path, pod(["/opt/x"]), [("opt/x", bytes(narrow), 0o755)])
+    assert fits.exit_code(r) == 5 and "x32" in said(r)
+
+
+def test_a_loader_named_far_into_the_file(tmp_path: Path) -> None:
+    def far(loader: str) -> bytes:
+        data = bytearray(elf(loader))
+        name = loader.encode() + b"\0"
+        data[72:80] = struct.pack("<Q", 100_000)
+        return bytes(data).ljust(100_000, b"\0") + name
+
+    assert run(tmp_path, pod(["/opt/x"]), [("opt/x", far(LOADER), 0o755)])["verdict"] == "fits"
+    assert ids(run(tmp_path, pod(["/opt/x"]), [("opt/x", far("/lib/none"), 0o755)])) == ["command-needs"]
+
+
+def test_a_shell_told_by_the_image_to_read_a_file_first(tmp_path: Path) -> None:
+    env = ["PATH=/usr/bin", "BASH_ENV=/etc/env.sh"]
+    assert fits.exit_code(run(tmp_path, pod(["sh", "-c", "tool"]), Env=env)) == 5
+    zsh: list[Entry] = [("usr/bin/zsh", elf(), 0o755)]
+    assert fits.exit_code(run(tmp_path, pod(["zsh", "-c", "tool"]), zsh)) == 5
+
+
+@pytest.mark.parametrize("name", ["passwd", "group"])
+def test_accounts_that_were_not_read_settle_nothing(tmp_path: Path, name: str) -> None:
+    held: list[Entry] = [
+        (f"etc/{name}", f"-> ../usr/etc/{name}"),
+        (f"usr/etc/{name}", "x:x:5:5"),
+        ("opt/tool", elf(), 0o750, 0, 2000),
+        ("opt/open", elf(), 0o755),
+    ]
+    user = {"securityContext": {"runAsUser": 1000}}
+    assert fits.exit_code(run(tmp_path, pod(["/opt/tool"], **user), held)) == 5
+    assert run(tmp_path, pod(["/opt/open"], **user), held)["verdict"] == "fits"
+    strict = {"securityContext": {"supplementalGroupsPolicy": "Strict"}}
+    user["securityContext"]["runAsGroup"] = 1000
+    assert ids(run(tmp_path, pod(["/opt/tool"], spec=strict, **user), held)) == ["command-denied"]
+
+
+def test_root_that_may_only_read(tmp_path: Path) -> None:
+    held: list[Entry] = [("shut", None, 0o700, 5, 5), ("shut/run", elf(), 0o755), ("shut/no", elf(), 0o700, 5, 5)]
+    caps = {"securityContext": {"capabilities": {"drop": ["ALL"], "add": ["DAC_READ_SEARCH"]}}}
+    assert run(tmp_path, pod(["/shut/run"], **caps), held)["verdict"] == "fits"
+    assert ids(run(tmp_path, pod(["/shut/no"], **caps), held)) == ["command-denied"]
+
+
+def test_env_starts_anew_and_can_lead_back(tmp_path: Path) -> None:
+    chain: list[Entry] = [(f"usr/bin/s{i}", f"#!/usr/bin/env s{i + 1}\n", 0o755) for i in range(8)]
+    assert run(tmp_path, pod(["s0"]), [*chain, ("usr/bin/s8", elf(), 0o755)])["verdict"] == "fits"
+    assert fits.exit_code(run(tmp_path, pod(["s0"]), [*chain, ("usr/bin/s8", "#!/usr/bin/env s0\n", 0o755)])) == 5
+
+
+def test_an_empty_path_is_the_working_directory_to_a_shell(tmp_path: Path) -> None:
+    env = [{"name": "PATH", "value": ""}]
+    o = pod(["/bin/sh", "-c", "web"], env=env, workingDir="/usr/local/bin")
+    assert run(tmp_path, o)["verdict"] == "fits"
+
+
+def test_what_is_taken_whole_may_set_path(tmp_path: Path) -> None:
+    layout = image(tmp_path / "img", BASE)
+
+    def of(command: str, prefix: str = "", *given: Obj) -> Obj:
+        o = pod([command], envFrom=[{"configMapRef": {"name": "x"}, "prefix": prefix}])
+        return fits.report(layout, [o, *given], ["registry.example.com/web:1.4"])
+
+    def held(*names: str) -> Obj:
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"}, "data": dict.fromkeys(names, "/x")}
+
+    r = of("web")
+    assert r["verdict"] == "fits" and "ConfigMap x could set another" in r["containers"][0]["notes"][0]
+    assert fits.exit_code(of("tool")) == 5
+    assert ids(of("tool", "APP_")) == ids(of("tool", "", held("A"))) == ["command-missing"]
+    assert not of("web", "", held("A"))["containers"][0]["notes"]
+    assert fits.exit_code(of("tool", "PA", held("TH"))) == fits.exit_code(of("web", "", held("PATH"))) == 5
+
+
 # -- probes and hooks --------------------------------------------------------------------------------------------------
 
 
@@ -408,6 +495,13 @@ def test_a_large_list_of_users_is_read_once(tmp_path: Path) -> None:
     layout = image(tmp_path / "img", BASE, held, User="app")
     r = fits.report(layout, many, ["registry.example.com/web:1.4"])
     assert fits.exit_code(r) == 5 and "was not read" in said(r)
+
+
+def test_a_pod_for_windows_is_named(tmp_path: Path) -> None:
+    layout = image(tmp_path / "img", BASE)
+    other = pod(["x"], spec={"os": {"name": "windows"}})
+    r = fits.report(layout, [pod(["web"]), other], ["registry.example.com/web:1.4"])
+    assert r["verdict"] == "fits" and "is for Windows" in r["notes"][0]
 
 
 def test_every_platform_is_held_to_the_pod(tmp_path: Path) -> None:
