@@ -1510,6 +1510,15 @@ That takes Docker 25 or later; `skopeo copy docker://IMAGE oci:img` works as wel
   table with a source for each family. Debian's LTS counts; support you pay for is told and does not.
 - **A setuid or setgid program no package owns.**
 - **A program, or a directory on PATH, that anybody in the container may rewrite.**
+- **A label the node's runtime takes for its own.** containerd without the fix for CVE-2026-53488 copies an image's
+  labels to the container, and two of them together name a program it then runs on the node. No image needs a label that
+  starts with `containerd.io/` or `io.cri-containerd`.
+- **A checkpoint in place of an image.** A runtime that restores it brings back the rights the saved process had,
+  whatever the pod says. `posture nodes` names the nodes that lack these fixes.
+
+An image whose config, manifest or index writes a field twice, or in another spelling, is not settled: a runtime reads
+such a file differently from most scanners, so what they show is not what runs. Images for another system than Linux are
+named and not judged, and do not change the exit code.
 
 It also tells what is ready for whoever gets in: a shell, an interpreter, a download tool. It exits 0 when nothing was
 found, 1 for a finding and 5 when something was not settled. An image that names no operating system and keeps no records,
@@ -2080,6 +2089,117 @@ seen and no others.
 - The status is the node's word. This finds a moved tag, not somebody who controls the node.
 
 CI moves a tag between two pods on a real cluster, loads an image by hand and checks that both are found.
+
+### Which rights wait for somebody to take them, and which tokens does nobody use?
+
+A binding may name an account that does not exist, and Kubernetes says nothing. A chart was removed and left its
+binding to `cluster-admin`: whoever may create an account in that namespace has the cluster, and the built-in roles
+`edit` and `admin` may.
+
+```bash
+kubectl get serviceaccounts,namespaces,nodes,pods,replicasets,deployments,roles,rolebindings,clusterroles,clusterrolebindings \
+  -A -o yaml > export.yaml
+kube-noob posture accounts -f export.yaml
+```
+
+```text
+HIGH shop/deployer does not exist, and 1 binding(s) give it rights (ClusterRole cluster-admin)
+  Whoever may create accounts in namespace shop gets it; the built-in roles edit and admin may. That account may do anything in the cluster.
+```
+
+With the API server's audit log it also finds the workloads that hold a token of an account with rights and sent no
+request with it. Such a token is only good for whoever gets into the pod:
+
+```bash
+kube-noob posture accounts -f export.yaml --audit-log audit-1.log --audit-log audit-2.log --every-api-server
+```
+
+- Each API server writes its own log. Without `--every-api-server`, which says that you gave all of them, no token is
+  called unused.
+- The log has to hold reads of some account, and the start of a pod of the workload with a day after it in which no hour
+  is missing: many programs ask once, when they start. It cannot see what the audit policy leaves out, so a pod that
+  only writes Events can look unused.
+- A request names the pod whose token it came with, so two workloads with one account are told apart. One that names no
+  pod, or a pod that is gone, counts for every workload of the account.
+- A pod can show its token to something else, such as Vault. The log then has a TokenReview by whoever asked, and the
+  report names them. Check that before you set `automountServiceAccountToken: false`.
+
+It exits 0 when it finds nothing, 1 for a finding, 4 when it refuses, such as more than 20,000 objects, and 5 when the
+files do not settle it, such as an export without a namespace's accounts. A binding that waits on purpose, for an
+operator still to be installed, is kept with `--accept`, until a binding or a role of that account changes. Rights that
+wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note: whoever can create accounts there runs
+the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
+to the log of a real API server.
+
+### Does this image have what the pod asks it to run?
+
+The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
+cleaner, the image is smaller, and the pod never becomes ready.
+
+```bash
+docker save web:1.4 -o web.tar && mkdir web && tar -x -C web -f web.tar
+kube-noob build fits --image-layout web --image web:1.4 -f deployment.yaml
+```
+
+```text
+HIGH its readinessProbe runs curl in a shell, and the image has no such file: it never gets traffic
+```
+
+- `--image` is the image's name in the manifests. A container that names it by digest needs none.
+- It looks for the command, the exec probes and the `postStart` and `preStop` hooks of every container, init containers
+  too, in the container's own PATH and working directory, and asks whether its user may run them.
+- A script needs its interpreter, and `#!/bin/bash` in an image with only `sh` is a common one. A program built against
+  another libc needs a loader the image does not have. The node says `no such file or directory` about the script or the
+  program itself.
+- It says when the image's `USER` does not exist, and when the pod asks for `runAsNonRoot` and the user is only a name:
+  the kubelet does not start that.
+- Of a `sh -c` line it looks for the program only when the line is one plain command.
+- Where a volume is mounted over the place, or the image was not read whole, the answer is not determined.
+- A ConfigMap that is taken whole with `envFrom` could set `PATH`. Give it with `-f` and it is looked at; otherwise the
+  image's own `PATH` is used and the report says so.
+
+It exits 0 when everything is there, 1 when something is missing and 5 when the files do not settle it. An OpenShift SCC
+or an admission webhook can change the user, and this does not see that.
+
+CI starts the same pods on a real node, and what is said not to fit must fail there.
+
+### What does this seccomp profile let through?
+
+A pod can name a profile of its own, and most start as a copy of Docker's. containerd and CRI-O do not read that file
+the same way: in Docker's format a rule can be for a capability, and containerd drops that part. The rule is then for
+every container.
+
+```bash
+kube-noob posture seccomp -f /var/lib/kubelet/seccomp/profiles/ --runtime containerd
+```
+
+```text
+HIGH on containerd it lets through 40 call(s) that it is written to refuse: unshare, clone (user namespace), clone3, bpf, perf_event_open, init_module, finit_module, delete_module and 32 more
+```
+
+- Without `--runtime` each file is judged for both.
+- It compares with what containerd's own default gives a container without extra capabilities, for both runtimes, and
+  groups what is more: user namespaces and io_uring are high, the rest is medium. CRI-O's default allows a little more.
+- **A comparison can be stepped around.** The filter compares 64 bits of an argument, and for `socket` the kernel takes
+  the lower 32. A profile that allows every family "not equal to" or "greater than" 40 lets AF_VSOCK, which is 40,
+  through with a higher bit set. Docker 28's profile and containerd's default up to 2.4.1 do that. Name the families the
+  program needs instead.
+- `SCMP_ACT_TRACE` counts as letting the call through: a process may trace its own child, and then the call runs.
+- 32-bit programs have calls of their own, such as `umount`. They count where the file lists that architecture.
+  There `socketcall` opens a socket of any family, even when `socket` is allowed for some only, and that is a note.
+- A dangerous call is one of the groups it knows. Another call that the default refuses is a note, and so is a name that
+  is no system call: `unsahre` refuses nothing.
+- In a directory every file is read, whatever its name, because a pod can name any of them.
+- `--accept` keeps a finding that is meant to be so, until the calls behind it change. It holds for the file by
+  the path you gave. What is not determined is accepted for the file as it is, and any change to it asks again. A file that was not read, such
+  as one over 8 MiB, cannot be accepted.
+
+It exits 0 when it finds nothing, 1 for a finding and 5 when the file does not settle it: no JSON, a field written
+twice, a rule that hands the decision to a program on the node, or conditions that meet in a way whose result was not
+seen to hold. It does not say which pod uses a profile, or whether the file is on the node.
+
+CI puts Docker's profile and others on a real containerd node, asks the kernel for these calls from a pod, and compares
+the answers. How CRI-O reads a file is taken from its code and was not run on a node.
 
 ### Which policy exemptions let through more than anybody meant?
 

@@ -341,6 +341,7 @@ def _cli_over_a_directory(d: str, tmp_path: Path) -> dict[str, list[str]]:
         "posture guards": ["posture", "guards", "-f", d],
         "posture nodes": ["posture", "nodes", "-f", d],
         "posture images": ["posture", "images", "-f", d],
+        "posture accounts": ["posture", "accounts", "-f", d],
     }
 
 

@@ -48,6 +48,9 @@ FIXES: tuple[Fix, ...] = (
         "an image with a crafted label",
         (("1.7.0", "1.7.33"), ("2.0.0", "2.0.10"), ("2.1.0", "2.1.9"), ("2.2.0", "2.2.5"), ("2.3.0", "2.3.2")),
         _CONTAINERD + "GHSA-xhf5-7wjv-pqxp",
+        # The advisory starts at 1.7.0. 1.6.39 copies labels the same way (pkg/cri/server/helpers.go, buildLabels).
+        (("0", "1.7.0"),),
+        note="The advisory does not mention containerd before 1.7, whose code copies labels the same way.",
     ),
     Fix(
         "CVE-2026-95837",

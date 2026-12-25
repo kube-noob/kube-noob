@@ -1749,6 +1749,18 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
             raise ConfigError(str(exc)) from exc
         _tprint(contents.text(held)) if a.format == "text" else _emit(held, fmt)
         return contents.exit_code(held)
+    if a.build_cmd == "fits":
+        from kube_noob.build import fits
+        from kube_noob.yamlio import load_documents
+
+        with _whole_cluster("build fits"):
+            pods = [d.data for _, text in _yaml_files(a.file) for d in load_documents(text) if isinstance(d.data, dict)]
+            try:
+                held = fits.report(Path(a.image_layout), pods, a.image, a.image_platform, a.accept)
+            except oci.LayoutError as exc:
+                raise ConfigError(str(exc)) from exc
+        _tprint(fits.text(held)) if a.format == "text" else _emit(held, fmt)
+        return fits.exit_code(held)
     if a.build_cmd == "analytics":
         from kube_noob.build import analytics
 
@@ -2873,6 +2885,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="ID",
         help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
     )
+    bfi = bd_sub.add_parser(
+        "fits",
+        help="Whether an image has the programs and the user that a pod asks it for",
+        description="Holds a built image to the pods that use it, before a node does: whether the command, the exec "
+        "probes and the lifecycle hooks name programs that are in the image, with their interpreter or loader and the "
+        "right to run them, and whether the user exists and passes runAsNonRoot. It runs nothing of the image. Get the "
+        "layout with skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 it fits, "
+        "1 at least one thing is missing, 2 a usage error, 5 not determined. Example: kube-noob build fits "
+        "--image-layout img/ --image registry.example.com/web:1.4 -f deployment.yaml",
+    )
+    bfi.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")
+    bfi.add_argument("-f", "--file", action="append", required=True, help="manifests: file, directory or '-'; repeat")
+    bfi.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="the image's name in the manifests; one that is named by its digest there needs none; repeat",
+    )
+    bfi.add_argument("--image-platform", default=None, help="os/arch to read; without it every platform is read")
+    bfi.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
     ban = bd_sub.add_parser(
         "analytics",
         help="Flaky tests, slow steps and their trend, failure classes over time, from a CI history folder",
@@ -3703,6 +3742,62 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="one you looked into, exactly as the report prints it, such as "
         "'CVE-2026-53488=1.7.27-k3s1 (vendor build)' for a version "
         "your vendor patched: shown and not counted; repeat",
+    )
+
+    pac = posub.add_parser(
+        "accounts",
+        help="Which rights wait for an account that does not exist, and which API tokens nobody uses",
+        description="Finds bindings that name a ServiceAccount, or a namespace, that does not exist: whoever may "
+        "create it gets the rights. With the API server's audit log it also finds workloads that hold a token of an "
+        "account with rights and sent no request with it, so the token can go. It needs a log of at least a day, and "
+        "one from every API server. Offline: it reads files only. Exit codes: 0 nothing found, 1 at least one finding, "
+        "2 a usage error, 4 refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
+        "serviceaccounts,namespaces,nodes,pods,replicasets,deployments,clusterroles,roles,clusterrolebindings,"
+        "rolebindings -A -o yaml > export.yaml && kube-noob posture accounts -f export.yaml",
+    )
+    pac.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pac.add_argument(
+        "--audit-log",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the API server's audit log, one event a line; repeat for several",
+    )
+    pac.add_argument(
+        "--every-api-server",
+        action="store_true",
+        help="you checked that the logs hold the requests of every API server; each writes its own",
+    )
+    pac.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it, such as "
+        "'waiting=shop/deployer@1f0c55ab90de': shown and not counted, until the bindings change; repeat",
+    )
+
+    psc = posub.add_parser(
+        "seccomp",
+        help="What a seccomp profile lets through, as containerd and CRI-O read it",
+        description="Reads seccomp profiles, the JSON files a pod names with seccompProfile type Localhost, and says "
+        "which dangerous calls each lets through that containerd's default refuses. containerd and CRI-O read one "
+        "file differently: Docker's own profile, given to a pod on containerd, allows every container to mount and to "
+        "load kernel modules. Offline: it reads files and applies nothing. Exit codes: 0 nothing found, 1 at least one "
+        "finding, 2 a usage error, 5 not determined. Example: kube-noob posture seccomp -f profiles/app.json",
+    )
+    psc.add_argument(
+        "-f", "--file", action="append", required=True, help="a profile, a directory of profiles, or '-'; repeat"
+    )
+    psc.add_argument(
+        "--runtime", choices=["containerd", "cri-o"], default=None, help="what the nodes run (default: judged for both)"
+    )
+    psc.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
 
     pgd = posub.add_parser(
@@ -8125,6 +8220,76 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     return onenode.exit_code(report)
 
 
+def _lines(path: str) -> Iterable[str]:
+    """A text file line by line: an audit log can be larger than the memory."""
+    if path == "-":
+        yield from sys.stdin
+        return
+    with Path(path).open(encoding="utf-8", errors="replace") as f:
+        yield from f
+
+
+def _posture_seccomp(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture seccomp` (G643)."""
+    from kube_noob import seccomp
+
+    files: list[tuple[str, str | Exception]] = []
+    for given in a.file:
+        path = Path(given)
+        inside = [path]
+        if given != "-" and path.is_dir():
+            inside = [p for p in sorted(path.rglob("*")) if p.is_symlink() or not p.is_dir()]
+            if not inside:
+                raise ConfigError(f"{given} holds no file")
+        for p in inside:
+            name = "stdin" if given == "-" else str(p)
+            if p is not path:  # a pod can name any file there, whatever it is called
+                if p.is_dir():
+                    if not p.resolve().is_relative_to(path.resolve()):
+                        files.append((name, ValueError("it is a link to a directory elsewhere, which is not followed")))
+                    continue
+                if not p.is_file():
+                    files.append((name, ValueError("it is no file that can be read")))
+                    continue
+            try:
+                if given != "-" and p.stat().st_size > seccomp.MOST_BYTES:
+                    files.append(
+                        (name, ValueError(f"it is larger than {seccomp.MOST_BYTES >> 20} MiB and was not read"))
+                    )
+                    continue
+                files.append((name, _read(given if given == "-" else str(p))))
+            except (OSError, UnicodeDecodeError) as exc:
+                if p is path and isinstance(exc, OSError):
+                    raise
+                files.append((name, ValueError(f"it cannot be read: {type(exc).__name__}")))
+    runtime = {"containerd": seccomp.CONTAINERD, "cri-o": seccomp.CRIO}.get(a.runtime or "", "")
+    report = seccomp.report(files, a.accept, runtime)
+    if a.format == "text":
+        _tprint(seccomp.text(report))
+    else:
+        _emit(report, fmt)
+    return seccomp.exit_code(report)
+
+
+def _posture_accounts(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture accounts` (G642)."""
+    from kube_noob import accounts
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    if a.every_api_server and not a.audit_log:
+        raise ConfigError("--every-api-server is about the logs: give them with --audit-log")
+    log = accounts.read_log(line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
+    report = accounts.report(files, log, a.accept, every_api_server=a.every_api_server)
+    if a.format == "text":
+        _tprint(accounts.text(report))
+    else:
+        _emit(report, fmt)
+    return accounts.exit_code(report)
+
+
 def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture applied` (G634)."""
     from kube_noob import applied
@@ -8214,6 +8379,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "off-switch": _posture_off_switch,
         "applied": _posture_applied,
         "images": _posture_images,
+        "accounts": _posture_accounts,
+        "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):
         with _whole_cluster(f"posture {a.posture_cmd}"):

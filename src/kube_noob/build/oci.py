@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
-from kube_noob import sanitize
+from kube_noob import gojson
 from kube_noob.build import secrets
 
 MAX_MANIFEST = 4_000_000
@@ -124,9 +124,26 @@ def _small_blob(root: Path, digest: Any) -> bytes:
     return data
 
 
+#: The fields read of each part of an image, as the image specification spells them.
+_FIELDS = {
+    "index": ("manifests", "annotations"),
+    "manifest": ("config", "layers", "annotations"),
+    "image config": ("config", "history", "rootfs", "os", "architecture"),
+    "descriptor": ("digest", "mediaType", "platform", "annotations"),
+    "platform": ("os", "architecture", "variant"),
+    "config of the image config": ("User", "Env", "Entrypoint", "Cmd", "Labels", "WorkingDir", "Volumes"),
+}
+
+
+def _odd(o: object, what: str) -> list[str]:
+    """Why a runtime reads ``o`` differently from this: see `kube_noob.gojson` (G641)."""
+    bad = gojson.odd(o, _FIELDS[what])
+    return [f"the {what} writes {', '.join(bad)} twice or in another spelling, and a runtime reads both"] if bad else []
+
+
 def _json(data: bytes, what: str) -> dict[str, Any]:
     try:
-        doc = sanitize.loads_bounded(data, sanitize.MAX_JSON_DEPTH_FILE)
+        doc = gojson.loads(data)
     except (ValueError, RecursionError) as exc:
         raise LayoutError(f"{what} is not JSON") from exc
     if not isinstance(doc, dict):
@@ -202,6 +219,11 @@ def scan(layout: Path, platform: str | None = None) -> ImageScan:
         labels=dict(list(labels.items())[:100]),
         layers=0,
     )
+    out.not_read += [
+        *_odd(manifest, "manifest"),
+        *_odd(config, "image config"),
+        *_odd(raw_cfg, "config of the image config"),
+    ]
     for e in env:
         name, _, value = e.partition("=")
         for hit in secrets.scan_text(f"{name}={value}", f"config Env {name}"):
@@ -216,6 +238,7 @@ def scan(layout: Path, platform: str | None = None) -> ImageScan:
             out.config_hits.append(hit.as_dict())
 
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
+    out.not_read += sorted({why for x in layers for why in _odd(x, "descriptor")})
     if len(layers) > MAX_LAYERS:
         out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")
         layers = layers[:MAX_LAYERS]
@@ -333,6 +356,10 @@ MAX_KEPT = 64 * 1_048_576
 SHELL_PATHS = ("bin/sh", "bin/bash", "bin/ash", "bin/dash", "bin/busybox", "usr/bin/sh", "usr/bin/bash")
 
 
+#: What a reader wants of the file at a path: nothing, all of it, or what a function makes of the open file
+Keep = Callable[[str], "bool | Callable[[IO[bytes]], bytes]"]
+
+
 @dataclass
 class ImageFiles:
     """What an image's filesystem holds once every layer is applied in order, whiteouts honoured: the files (path ->
@@ -355,11 +382,19 @@ class ImageFiles:
     platform: str = ""
     #: The layout directory it was read from: every platform of one layout shares it.
     source: str = ""
-    #: The rest is only filled for a reader that asked for it (`filesystems(keep=...)`): USER, PATH and the history of
+    #: The rest is only filled for a reader that asked for it (`each(keep=...)`): USER, PATH, WORKDIR and the history of
     #: the config, (mode, uid, gid, size) of each file and directory, and what the files it named hold.
     user: str = ""
     path: str = ""
+    cwd: str = ""
+    #: Whether the config sets PATH at all: an empty one is not the same as none.
+    path_set: bool = False
+    #: The names of every variable the config sets
+    env: frozenset[str] = frozenset()
     history: tuple[str, ...] = ()
+    #: The config's labels, and the annotations of the manifest and of each index that led to it.
+    labels: dict[str, str] = field(default_factory=dict)
+    annotations: dict[str, str] = field(default_factory=dict)
     meta: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
     kept: dict[str, bytes] = field(default_factory=dict)
 
@@ -412,21 +447,23 @@ def _fs_name(name: str) -> str:
     return posixpath.normpath("/" + name).lstrip("/")
 
 
-#: Index entries that are not an image a container runs (BuildKit's provenance and SBOM attestations).
-_ATTESTATION = "attestation-manifest"
-
-
 def _leaves(
-    root: Path, index: dict[str, Any], chain: tuple[str, ...], out: list[tuple[dict[str, Any], tuple[str, ...]]]
+    root: Path,
+    index: dict[str, Any],
+    chain: tuple[str, ...],
+    out: list[tuple[dict[str, Any], tuple[str, ...]]],
+    odd: list[str],
 ) -> None:
+    odd += _odd(index, "index")
     for m in index.get("manifests") or []:
         if not isinstance(m, dict):
             continue
+        odd += [*_odd(m, "descriptor"), *_odd(m.get("platform"), "platform")]
         digest = str(m.get("digest"))
         if m.get("mediaType") in _INDEX_TYPES:
             if len(chain) >= 3:
                 raise LayoutError("image indexes nested too deeply")
-            _leaves(root, _json(_small_blob(root, digest), "image index"), (*chain, digest), out)
+            _leaves(root, _json(_small_blob(root, digest), "image index"), (*chain, digest), out, odd)
         else:
             out.append((m, (*chain, digest)))
 
@@ -445,40 +482,45 @@ def filesystems(layout: Path) -> list[ImageFiles]:
 
 def each(
     layout: Path,
-    keep: Callable[[str], bool] | None = None,
+    keep: Keep | None = None,
     platform: str | None = None,
     absent: list[str] | None = None,
+    others: list[str] | None = None,
 ) -> Iterator[ImageFiles]:
     """:func:`filesystems` one image at a time, so that a reader of many holds one.
 
-    With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, up to
-    :data:`MAX_KEPT` for the image. A file a later layer deleted stays in ``kept`` and is no longer in ``files``.
+    With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, or what
+    the function it gives makes of them, up to :data:`MAX_KEPT` for the image. A file a later layer deleted stays in
+    ``kept`` and is no longer in ``files``.
     ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
-    as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused."""
+    as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused.
+    An image for another operating system is left out, and named in ``others`` when a list is given."""
     root = layout
     if not (root / "oci-layout").is_file() or not (root / "index.json").is_file():
         raise LayoutError(f"{layout} is not an OCI image layout (no oci-layout and index.json)")
     if (root / "index.json").stat().st_size > MAX_MANIFEST:
         raise LayoutError("index.json is too large")
     leaves: list[tuple[dict[str, Any], tuple[str, ...]]] = []
-    _leaves(root, _json((root / "index.json").read_bytes(), "index.json"), (), leaves)
+    odd: list[str] = []
+    top = _json((root / "index.json").read_bytes(), "index.json")
+    _leaves(root, top, (), leaves, odd)
     found = False
     left_out: list[str] = []
     for desc, chain in leaves:
-        raw_notes = desc.get("annotations")
-        notes: dict[str, Any] = raw_notes if isinstance(raw_notes, dict) else {}
         plat = desc.get("platform")
         named = ""
         if isinstance(plat, dict):
-            os_, arch = str(plat.get("os") or ""), str(plat.get("architecture") or "")
-            variant = f"/{plat['variant']}" if plat.get("variant") else ""
-            named = f"{os_}/{arch}{variant}"
+            os_, arch, variant = _platform(plat)
+            named = f"{os_}/{arch}" + (f"/{variant}" if variant else "")
+            # BuildKit's provenance and SBOM statements are for `unknown/unknown`, which no node is. What only calls
+            # itself one in an annotation is an image a node would run.
             if os_ != "linux" or arch in {"", "unknown"}:
                 left_out.append(f"{chain[-1]} ({named})")
+                notes = desc.get("annotations")
+                said = isinstance(notes, dict) and notes.get("vnd.docker.reference.type") == "attestation-manifest"
+                if others is not None and not (said and "unknown" in (os_, arch)):
+                    others.append(named)
                 continue
-        if notes.get("vnd.docker.reference.type") == _ATTESTATION:
-            left_out.append(f"{chain[-1]} (an attestation)")
-            continue
         if platform and named not in ("", platform) and not named.startswith(f"{platform}/"):
             left_out.append(f"{chain[-1]} ({named})")
             continue
@@ -487,10 +529,29 @@ def each(
             absent.append(named or chain[-1])
             continue
         found = True
-        yield _filesystem(root, desc, chain, named, str(layout), keep)
+        out = _filesystem(root, desc, chain, named, str(layout), keep)
+        out.not_read += odd
+        # `crane push --index` pushes the layout's own list as the index of the image.
+        out.annotations |= _pairs(top.get("annotations"))
+        yield out
     if not found:
         why = ", ".join(left_out[:5]) or "no manifests"
         raise LayoutError(f"{layout} holds no Linux image a pod could run: {why}")
+
+
+def _platform(p: dict[str, Any]) -> tuple[str, str, str]:
+    """(os, architecture, variant) as containerd takes them (containerd/platforms, database.go): in any case, by the
+    other names of an architecture, and its own system where none is named."""
+    # Go lowers a capital I with a dot to a plain i, and Python to an i and a dot.
+    os_, arch, variant = (str(p.get(k) or "").replace("\u0130", "i").lower() for k in ("os", "architecture", "variant"))
+    also = {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64", "i386": "386"}
+    if arch in ("armhf", "armel"):
+        return os_ or "linux", "arm", "v7" if arch == "armhf" else "v6"
+    return os_ or "linux", also.get(arch, arch), variant
+
+
+def _pairs(v: object) -> dict[str, str]:
+    return {str(k): str(x) for k, x in v.items()} if isinstance(v, dict) else {}
 
 
 def _filesystem(
@@ -499,7 +560,7 @@ def _filesystem(
     chain: tuple[str, ...],
     platform: str,
     source: str,
-    keep: Callable[[str], bool] | None,
+    keep: Keep | None,
 ) -> ImageFiles:
     manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
     raw_desc = manifest.get("config")
@@ -514,13 +575,27 @@ def _filesystem(
         cmd=_words(cfg.get("Cmd")),
         platform=platform,
         source=source,
+        not_read=[
+            *_odd(manifest, "manifest"),
+            *_odd(raw_desc, "descriptor"),
+            *_odd(config, "image config"),
+            *_odd(raw_cfg, "config of the image config"),
+        ],
     )
     if keep:
         out.user = str(cfg.get("User") or "")
-        out.path = next((e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")), "")
+        out.cwd = str(cfg.get("WorkingDir") or "")
+        # The runtime takes the last of two.
+        paths = [e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")]
+        out.path, out.path_set = paths[-1] if paths else "", bool(paths)
+        out.env = frozenset(e.partition("=")[0] for e in _words(cfg.get("Env")))
         steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
+        out.labels = _pairs(cfg.get("Labels"))
+        for held in (*(_json(_small_blob(root, d), "image index") for d in chain[:-1]), manifest):
+            out.annotations |= _pairs(held.get("annotations"))
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
+    out.not_read += sorted({why for x in layers for why in _odd(x, "descriptor")})
     if len(layers) > MAX_LAYERS:
         out.not_read.append(f"{len(layers) - MAX_LAYERS} layers after the first {MAX_LAYERS}")
         layers = layers[:MAX_LAYERS]
@@ -542,7 +617,7 @@ def _apply_layer(
     layer: dict[str, Any],
     out: ImageFiles,
     unpacked: list[int],
-    keep: Callable[[str], bool] | None,
+    keep: Keep | None,
 ) -> None:
     digest = str(layer.get("digest"))
     media = str(layer.get("mediaType") or "application/vnd.oci.image.layer.v1.tar")
@@ -584,8 +659,10 @@ def _apply_layer(
                 if keep is None or not name or member.issym() or base.startswith(".wh."):
                     continue
                 meta[name] = (member.mode, member.uid, member.gid, member.size)
-                if name not in files or not keep(name):
+                wants = keep(name) if name in files else False
+                if wants is False:
                     continue
+                size = member.size if wants is True else 0
                 if member.islnk():
                     source = _fs_name(member.linkname)
                     held = kept.get(source, out.kept.get(source))
@@ -593,12 +670,12 @@ def _apply_layer(
                         too_large.append(name)
                     else:
                         kept[name] = held
-                elif member.size > room:
+                elif size > room:
                     too_large.append(name)
                 else:
                     stream_of = tar.extractfile(member)
-                    kept[name] = stream_of.read() if stream_of else b""
-                    room -= member.size
+                    kept[name] = b"" if stream_of is None else stream_of.read() if wants is True else wants(stream_of)
+                    room -= len(kept[name])
         while counted.read(1 << 20):  # finish the hash over the rest of the blob
             pass
     if counted.sha.hexdigest() != digest.split(":", 1)[1]:
@@ -634,6 +711,7 @@ def _remove_below(out: ImageFiles, gone: set[str], opaque: set[str]) -> None:
         out.files.clear()
         out.links.clear()
         out.dirs.clear()
+        out.meta.clear()
         return
 
     def removed(p: str) -> bool:
@@ -648,3 +726,5 @@ def _remove_below(out: ImageFiles, gone: set[str], opaque: set[str]) -> None:
         for p in [p for p in view if removed(p)]:
             del view[p]
     out.dirs -= {d for d in out.dirs if removed(d)}
+    for p in [p for p in out.meta if removed(p)]:
+        del out.meta[p]

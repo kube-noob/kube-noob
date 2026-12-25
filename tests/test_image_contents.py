@@ -539,3 +539,216 @@ def test_a_package_that_points_outside_its_folders_is_refused() -> None:
     into = "INSERT INTO Packages (blob) VALUES (?)"
     assert rpmdb.packages(_database(table, into, blob=header)) is None
     assert rpmdb.packages(_database(table, into, blob=header[:-4] + struct.pack(">I", 0))) == [["/f"]]
+
+
+# -- what the image tells the node's runtime (G641) -----------------------------------------------------------------
+
+
+def annotated(root: Path, where: str, key: str) -> Path:
+    """The image with an annotation on its manifest, or on an index in front of it."""
+    layout = image(root / "img", [DEBIAN, STATUS, *LISTS])
+    index = json.loads((layout / "index.json").read_text())
+    first = index["manifests"][0]
+    blob = layout / "blobs" / "sha256" / first["digest"].removeprefix("sha256:")
+    if where == "manifest":
+        first["digest"] = _blob(
+            layout, json.dumps({**json.loads(blob.read_text()), "annotations": {key: "c"}}).encode()
+        )
+    elif where == "index":
+        held = {"schemaVersion": 2, "manifests": [first], "annotations": {key: "c"}}
+        kind = "application/vnd.oci.image.index.v1+json"
+        index["manifests"] = [{"mediaType": kind, "digest": _blob(layout, json.dumps(held).encode())}]
+    else:  # what `crane push --index` pushes as the index
+        index["annotations"] = {key: "c"}
+    (layout / "index.json").write_text(json.dumps(index))
+    return layout
+
+
+LOG, STATUS_LABEL = "containerd.io/restart.loguri", {"containerd.io/restart.status": "running"}
+
+
+def labelled(root: Path, labels: Any, **kw: Any) -> dict[str, Any]:
+    return run(root, [DEBIAN, STATUS, *LISTS], Labels=labels, **kw)
+
+
+@pytest.mark.parametrize("key", [LOG, "containerd.io/restart.logpath"])
+def test_a_label_that_reaches_the_node_is_critical(tmp_path: Path, key: str) -> None:
+    r = labelled(tmp_path, {key: "binary:///bin/sh?-c=id", **STATUS_LABEL, "maintainer": "x"})
+    first, second = r["images"][0]["findings"]
+    assert first["severity"] == "critical" and first["acceptAs"].startswith(f"runtime-label:{key}@")
+    assert "binary:///bin/sh" in first["detail"] and "a program containerd runs on the node" in first["detail"]
+    assert second["severity"] == "high" and "restart.status" in second["title"]
+    assert "CRITICAL it carries the label" in contents.text(r) and contents.exit_code(r) == 1
+
+
+def test_what_containerd_would_not_act_on_is_not_critical(tmp_path: Path) -> None:
+    alone = labelled(tmp_path / "a", {LOG: "binary:///bin/sh"})["images"][0]["findings"]
+    assert [f["severity"] for f in alone] == ["high"] and "only beside" in alone[0]["detail"]
+    long = labelled(tmp_path / "b", {LOG: "file:///" + "a" * 5000, **STATUS_LABEL})["images"][0]["findings"]
+    assert {f["severity"] for f in long} == {"high"} and "too long for containerd" in str(long)
+
+
+def test_a_long_value_shows_its_end(tmp_path: Path) -> None:
+    value = "file:///var/log/" + "a" * 300 + "/../../../etc/cron.d/evil"
+    said = contents.text(labelled(tmp_path, {LOG: value, **STATUS_LABEL}))
+    assert "/etc/cron.d/evil" in said and f"({len(value)} characters)" in said
+    said = contents.text(labelled(tmp_path / "n", {"containerd.io/" + "n" * 200_000: "x"}))
+    assert len(said) < 5_000
+
+
+@pytest.mark.parametrize("key", ["containerd.io/x", "io.cri-containerd.kind", "io.cri-containerd"])
+def test_the_names_containerd_keeps_for_itself(tmp_path: Path, key: str) -> None:
+    assert keys(labelled(tmp_path, {key: ""})) == [f"runtime-label:{key}@{contents._short('')}"]
+
+
+@pytest.mark.parametrize("key", ["io.containerd.image", "org.containerd.io/x", "Containerd.io/x", "io.k8s.name"])
+def test_other_labels_are_only_labels(tmp_path: Path, key: str) -> None:
+    assert keys(labelled(tmp_path, {key: "binary:///bin/sh"})) == []
+
+
+def test_many_labels_are_told_as_a_number(tmp_path: Path) -> None:
+    r = labelled(tmp_path, {f"containerd.io/{n:03}": "" for n in range(50)})
+    assert len(keys(r)) == 21 and "30 more labels" in contents.text(r)
+
+
+def test_a_label_is_accepted_with_its_value(tmp_path: Path) -> None:
+    for name, held in (("one", {LOG: "a"}), ("odd\nname", {"containerd.io/odd\nname": "a"})):
+        root = tmp_path / name.strip()
+        said = keys(labelled(root / "1", held))
+        assert labelled(root / "2", held, accept=said)["verdict"] == "ok"
+        assert labelled(root / "3", dict.fromkeys(held, "b"), accept=said)["verdict"] == "at-risk"
+    many = {f"containerd.io/{n:03}": "" for n in range(30)}
+    said = keys(labelled(tmp_path / "m", many))
+    assert labelled(tmp_path / "n", {**many, "containerd.io/zzz": ""}, accept=said)["verdict"] == "at-risk"
+
+
+@pytest.mark.parametrize("labels", [None, [], "containerd.io/x", 7])
+def test_labels_of_another_shape_are_none(tmp_path: Path, labels: Any) -> None:
+    assert keys(labelled(tmp_path, labels)) == []
+
+
+def rewritten(root: Path, part: str, change: Any) -> dict[str, Any]:
+    """The report on an image whose config, manifest or list is another text than a JSON writer would make."""
+    layout = image(root / "img", [DEBIAN, STATUS, *LISTS], Labels={"maintainer": "x"})
+    index = json.loads((layout / "index.json").read_text())
+    at = index["manifests"][0]
+    blobs = layout / "blobs" / "sha256"
+    made = json.loads((blobs / at["digest"].removeprefix("sha256:")).read_text())
+    if part == "config":
+        text = (blobs / made["config"]["digest"].removeprefix("sha256:")).read_text()
+        made["config"]["digest"] = _blob(layout, change(text).encode())
+    text = json.dumps(made)
+    at["digest"] = _blob(layout, (change(text) if part == "manifest" else text).encode())
+    text = json.dumps(index)
+    (layout / "index.json").write_text(change(text) if part == "index" else text)
+    return contents.report(layout, today=TODAY)
+
+
+EVIL = '{"containerd.io/restart.loguri": "binary:///x"}'
+
+
+@pytest.mark.parametrize(
+    ("part", "old", "new"),
+    [
+        ("config", '"Labels": ', f'"labels": {EVIL}, "Labels": '),
+        ("config", '"Labels": ', f'"Labels": {EVIL}, "Labels": '),
+        ("config", '"Labels": {"maintainer": "x"}', f'"LABEL\u017f": {EVIL}'),
+        ("config", '"config": ', f'"config": {{"Labels": {EVIL}}}, "config": '),
+        ("config", '"config": ', f'"Config": {{"Labels": {EVIL}}}, "config": '),
+        ("manifest", '"schemaVersion"', '"Annotations": {"org.criu.checkpoint.container.name": "c"}, "schemaVersion"'),
+        ("manifest", '"layers": ', '"layers": [], "layers": '),
+        ("index", '"manifests": ', '"Manifests": [], "manifests": '),
+        ("index", '"digest": ', '"digest": "sha256:0", "digest": '),
+        ("index", '"architecture": ', '"Architecture": "amd64", "architecture": '),
+        ("manifest", '"digest": ', '"digest": "sha256:0", "Digest": "sha256:1", "digest": '),
+        ("manifest", '"layers": [{', '"layers": [{"Digest": "sha256:1", '),
+    ],
+)
+def test_an_image_that_reads_differently_on_the_node_is_not_fine(tmp_path: Path, part: str, old: str, new: str) -> None:
+    """Go takes a field in any case and joins one that is written twice; Python takes one spelling and the last."""
+
+    def change(text: str) -> str:
+        assert old in text
+        return text.replace(old, new, 1)
+
+    r = rewritten(tmp_path, part, change)
+    assert contents.exit_code(r) == 5 and "twice or in another spelling" in open_(r)
+
+
+def test_an_image_written_as_everybody_writes_it_is_fine(tmp_path: Path) -> None:
+    held = '"container_config": {"Labels": null}, "docker_version": "25", "config": '
+    assert rewritten(tmp_path, "config", lambda t: t.replace('"config": ', held, 1))["verdict"] == "ok"
+
+
+def test_an_image_that_calls_itself_an_attestation_is_read(tmp_path: Path) -> None:
+    layout = image(
+        tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/amd64", "linux/arm64"), Labels={LOG: "a"}
+    )
+    index = json.loads((layout / "index.json").read_text())
+    for m in index["manifests"]:
+        m["annotations"] = {"vnd.docker.reference.type": "attestation-manifest"}
+    del index["manifests"][0]["platform"]  # containerd takes one without a platform for any
+    (layout / "index.json").write_text(json.dumps(index))
+    assert len(keys(contents.report(layout, today=TODAY))) == 2
+
+
+@pytest.mark.parametrize(
+    "platform",
+    [
+        {"os": "Linux", "architecture": "amd64"},
+        {"os": "L\u0130NUX", "architecture": "amd64"},
+        {"architecture": "amd64"},
+        {"os": "", "architecture": "AMD64"},
+        {"os": "linux", "architecture": "x86_64"},
+        {"os": "linux", "architecture": "x86-64"},
+    ],
+)
+def test_a_platform_is_read_as_the_runtime_reads_it(tmp_path: Path, platform: Any) -> None:
+    both = ("linux/arm64", "linux/amd64")
+    layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=both, Labels={LOG: "a"})
+    index = json.loads((layout / "index.json").read_text())
+    index["manifests"][1]["platform"] = platform
+    (layout / "index.json").write_text(json.dumps(index))
+    r = contents.report(layout, today=TODAY)
+    assert [i["platform"] for i in r["images"]] == list(both) and len(keys(r)) == 2
+    assert len(keys(contents.report(layout, "linux/amd64", today=TODAY))) == 1
+
+
+@pytest.mark.parametrize("first", ["windows", "unknown"])
+def test_an_image_left_out_by_one_spelling_is_not_forgotten(tmp_path: Path, first: str) -> None:
+    layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/arm64", "linux/amd64"))
+    text = (layout / "index.json").read_text()
+    amd64 = '"os": "linux", "architecture": "amd64"'
+    odd = text.replace(amd64, f'"os": "{first}", "OS": "linux", "architecture": "amd64"')
+    assert odd != text
+    (layout / "index.json").write_text(odd)
+    r = contents.report(layout, today=TODAY)
+    assert contents.exit_code(r) == 5 and "the platform writes os twice" in open_(r)
+
+
+def test_an_attestation_and_a_windows_image_are_left_out(tmp_path: Path) -> None:
+    layout = image(tmp_path / "img", [DEBIAN, STATUS, *LISTS], platforms=("linux/amd64", "windows/amd64"))
+    index = json.loads((layout / "index.json").read_text())
+    nobody = {"digest": _blob(layout, b"{}"), "platform": {"os": "unknown", "architecture": "unknown"}}
+    index["manifests"].append({**nobody, "annotations": {"vnd.docker.reference.type": "attestation-manifest"}})
+    (layout / "index.json").write_text(json.dumps(index))
+    r = contents.report(layout, today=TODAY)
+    assert (r["verdict"], len(r["images"]), r["notForLinux"]) == ("ok", 1, ["windows/amd64"])
+    assert "platform is not Linux: windows/amd64" in contents.text(r)
+    index["manifests"].append(nobody)
+    (layout / "index.json").write_text(json.dumps(index))
+    assert "unknown/unknown" in contents.report(layout, today=TODAY)["notForLinux"]
+
+
+@pytest.mark.parametrize("where", ["manifest", "index", "layout"])
+@pytest.mark.parametrize(
+    "key", ["org.criu.checkpoint.container.name", "io.kubernetes.cri-o.annotations.checkpoint.name"]
+)
+def test_a_checkpoint_is_not_an_image(tmp_path: Path, where: str, key: str) -> None:
+    r = contents.report(annotated(tmp_path, where, key), today=TODAY)
+    assert keys(r) == ["checkpoint"] and key in contents.text(r)
+    assert contents.report(annotated(tmp_path, where, key), accepted=["checkpoint"], today=TODAY)["verdict"] == "ok"
+
+
+def test_other_annotations_say_nothing(tmp_path: Path) -> None:
+    assert keys(contents.report(annotated(tmp_path, "manifest", "org.opencontainers.image.created"), today=TODAY)) == []

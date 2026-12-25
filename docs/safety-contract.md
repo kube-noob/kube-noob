@@ -301,6 +301,7 @@ kube-noob calls no model, but the model that calls kube-noob reads its results, 
 
 Where it is applied (found in the code):
 
+- `kube_noob/accounts.py` `read_log` calls `sanitize.loads_bounded`
 - `kube_noob/admission.py` `_uid_of` calls `sanitize.loads_bounded`
 - `kube_noob/admission.py` `review_bytes` calls `sanitize.loads_bounded`
 - `kube_noob/alert_report.py` `_str` calls `sanitize.clean`
@@ -311,7 +312,6 @@ Where it is applied (found in the code):
 - `kube_noob/audit/exceptions.py` `review` calls `sanitize.safe_load_bounded`
 - `kube_noob/build/analytics.py` `load_history` calls `sanitize.loads_bounded`
 - `kube_noob/build/containerfile.py` `audit` calls `sanitize.loads_bounded`
-- `kube_noob/build/oci.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/cli.py` `_VisibleStream.__init__` calls `sanitize.CommandGuard`
 - `kube_noob/cli.py` `_VisibleStream.workflow_command` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_VisibleStream.write` calls `sanitize.visible_lines`
@@ -358,6 +358,7 @@ Where it is applied (found in the code):
 - `kube_noob/gate.py` `unreadable_reason` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.visible`
+- `kube_noob/gojson.py` `loads` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `_decode` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `_only_ask` calls `sanitize.loads_bounded`
 - `kube_noob/hook.py` `_refuse_to_guess` calls `sanitize.loads_bounded`
@@ -398,6 +399,7 @@ Where it is applied (found in the code):
 - `kube_noob/report_html.py` `_esc` calls `sanitize.visible_lines`
 - `kube_noob/rhacs.py` `load` calls `sanitize.loads_bounded`
 - `kube_noob/schemas/validate.py` `validate_documents` calls `sanitize.one_line`
+- `kube_noob/seccomp.py` `_held` calls `sanitize.loads_bounded`
 - `kube_noob/server/mcp_app.py` `CallFailed.__init__` calls `sanitize.clean`
 - `kube_noob/server/mcp_app.py` `build_server.knowledge_doc` calls `sanitize.clean`
 - `kube_noob/server/rest.py` `_arguments_from_body` calls `sanitize.json_nesting_ok`
