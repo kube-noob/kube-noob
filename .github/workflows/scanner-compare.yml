@@ -10,6 +10,8 @@ on:
       - "src/kube_noob/running.py"
       - "scripts/scanner_compare_test.py"
       - "scripts/coverage_kind_test.py"
+      - "scripts/sbom_diff_test.py"
+      - "scripts/image_diff_test.py"
       - ".github/workflows/scanner-compare.yml"
   schedule:
     - cron: "17 5 * * 3"
@@ -27,7 +29,7 @@ jobs:
     # `vuln compare` against what the scanners really write (G621). Each release is pinned by the hash of its archive, or
     # of its list of hashes: Trivy's v0.69.4 archives and images were replaced with malware in March 2026.
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       GRYPE: "0.121.0"
       GRYPE_SHA256: 64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519
@@ -59,6 +61,9 @@ jobs:
         run: |
           python scripts/scanner_compare_test.py public.ecr.aws/docker/library/debian:12.5-slim \
             public.ecr.aws/docker/library/node:20.10-alpine registry.access.redhat.com/ubi9/python-311:latest
+      - name: What vuln sbom-diff says of two versions of real images (G667)
+        if: always()
+        run: python scripts/sbom_diff_test.py
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         if: always()
         with:

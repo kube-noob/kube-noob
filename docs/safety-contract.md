@@ -439,6 +439,8 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/kev.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/vuln/reports.py` `parse` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/sbom_diff.py` `read` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/sbom_diff.py` `report` calls `sanitize.visible`
 - `kube_noob/vuln/threat.py` `render_markdown` calls `sanitize.visible_lines`
 - `kube_noob/vuln/vex.py` `_corpus_records` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_documents` calls `sanitize.loads_bounded`

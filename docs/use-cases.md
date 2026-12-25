@@ -2353,6 +2353,33 @@ kube-noob build diff --before old --after new --base debian/            # and wh
 It exits 0 when there is nothing to look at, 1 for a finding and 5 when something was not settled. CI holds the packages it
 reads and the order of their versions to dpkg, apk and rpm in real images.
 
+### What does this release bring, when all I have is its SBOM?
+
+A vendor ships version 2.4 with a list of its packages. The release notes say "security fixes". The list says that OpenSSL
+went back a version, and that one npm package has the same version as before and another content.
+
+```bash
+kube-noob vuln sbom-diff shop-2.3.cdx.json shop-2.4.cdx.json
+```
+
+```text
+  < deb openssl 3.0.15-1~deb12u1 -> 3.0.13-1~deb12u1
+HIGH 1 package with the same version and another content
+MEDIUM 1 package went back to an older version
+```
+
+- **It reads** CycloneDX and SPDX 2 in JSON, and Trivy reports made with `--list-all-pkgs`. Make both with the same tool,
+  because tools name packages differently: with two of them the answer is not determined until you accept that.
+- **Another content under one version** shows only for packages whose digest is in both lists. The report says for how
+  many that is. npm's own lists have one for each package, and image scanners for few.
+- **A shorter list is no clean-up.** Where the new one names no package of a kind the old one had, lost most of them, or is
+  declared incomplete, the answer is not determined.
+- It does not say whether a version has a hole: scan the new image for that. With both images at hand, `build diff` also
+  sees changed files, new programs and new rights.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI compares SBOMs that Trivy
+writes of real Debian, Python, Alpine and Red Hat images with what the package manager inside each of them lists.
+
 ### Does this image have what the pod asks it to run?
 
 The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
