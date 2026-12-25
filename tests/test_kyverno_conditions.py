@@ -451,9 +451,19 @@ def test_the_keys_of_a_map_are_not_held_to_a_list_in_an_order() -> None:
         assert kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "AnyIn", ["a", "b"]))))[0].objects
 
 
-def test_a_function_whose_error_kyverno_takes_for_null_is_not_compiled() -> None:
-    c = kc.compile_policy(_policy(_rule(_one("{{ [length(request.object.a) > `0`][] }}", "Equals", "x"))))[0]
-    assert "whose error Kyverno takes for null" in str(c.refused)
+def test_an_error_of_a_function_goes_as_far_as_kyverno_lets_it() -> None:
+    # A flatten and the left of a filter take any error for null; everything else hands it up, and the rule ends in it.
+    inner = "length(request.object.a) > `0`"
+    for asked, ends in ((inner, "error"), (f"[{inner}][]", "pass"), (f"[{inner}][?@]", "pass"),
+                        (f"!({inner})", "error"), (f"({inner}) || 'x'", "error"), (f"request.object.c || ({inner})", "error"),
+                        (f"'x' || ({inner})", "pass"), (f"request.object.c && ({inner})", "pass"),
+                        (f"'x' && ({inner})", "error"), (f"[{inner}] | [0]", "error"),
+                        (f"request.object.list[*].[{inner}]", "error"),
+                        ("request.object.list[*].length(@)", "error"), ("request.object.list[].length(@)[]", "pass"),
+                        ("request.object.list[?length(@) > `1`]", "error")):  # fmt: skip
+        rule = _rule(_one("{{ " + asked + " }}", "Equals", "never"))
+        assert _says(rule, list=["ab", 5]) == ends, asked
+        assert _says(rule, cli=False, list=["ab", 5]) == ends, asked
 
 
 def test_a_values_file_makes_the_request_and_a_rules_own_values_only_what_is_read() -> None:

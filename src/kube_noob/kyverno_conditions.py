@@ -155,6 +155,14 @@ class Operand:
         return self.texts is not None and all(test(t) for t in self.texts)
 
 
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text, parse_constant=_no_constant)
+    except ValueError:
+        return False
+    return True
+
+
 def _no_list(side: Operand) -> bool:
     """Whether it is surely no list of two or more, so that the order of what it is held to is no matter."""
     return side.known and (side.lit is None or isinstance(side.lit, bool | int | float) or side.lit in ([], ""))
@@ -378,9 +386,10 @@ class _Operators:
             return None
         return texts, any(t != "" and t.strip("*") == "" for t in texts)
 
-    def _one_in(self, text: str, value: Operand, sure_plain: bool) -> str:
+    def _one_in(self, text: str, value: Operand, sure_plain: bool, old: bool = False) -> str:
         """``anyKeyExistsInArray`` for a key that is one text: 0 where the value is of a type Kyverno cannot use,
-        2 where the key is in it and 1 where it is not. ``text`` is CEL for the key as a text."""
+        2 where the key is in it and 1 where it is not. ``text`` is CEL for the key as a text. ``old`` is for ``In``
+        and ``NotIn``, to which a text is a pattern or a list written as JSON, and else of no use."""
         v = value.cel
 
         def guard(then: str) -> str:
@@ -414,31 +423,37 @@ class _Operators:
                     f'{v}.contains("*") || {v}.contains("?") || {v}.matches({kc.q(_MAYBE_JSON)}) || '
                     f"{v}.matches({in_range})"
                 )
+                if old:
+                    return f"({text} == {v} ? 2 : ({unsure} ? {UNDECIDED} : 0))"
                 return found(f"({text} == {v} ? true : ({unsure} ? {UNDECIDED} : false))")
             raw = str(value.lit)
             first = kc.wildcard(raw, text)
-            if kc._operator(raw) == "-":
+            if kc._operator(raw) == "-" and not old:
                 return found(_or([first, kc.leaf(raw, f"dyn({text})")]))
             usable = self._as_patterns(raw)
-            if usable is None:
+            if usable is None or (old and not _is_json(raw)):
                 return f"({first} ? 2 : 0)"
             return found(_or([first, *(f"{text} == {kc.q(t)}" for t in dict.fromkeys(usable[0]))]))
 
         return _dispatch(value, cell)
 
-    def _set_in(self, key: Operand, value: Operand, negated: bool) -> str:
-        """``anySetExistsInArray``: a key that is a list, against the value as a set."""
+    def _set_in(self, key: Operand, value: Operand, how: str) -> str:
+        """A key that is a list, against the value as a set (``anySetExistsInArray`` and its like). ``how`` is what is
+        asked of the elements: that any is in it, any is not, all are, or none is."""
         k, v = key.cel, value.cel
         if key.known:  # only the texts of its elements are looked at
             k = "dyn([" + ", ".join(f"dyn({kj.literal(_go_text(x, inside=True))})" for x in key.lit) + "])"
+        old = how in {"in", "not_in"}  # these two compare the texts, and know no wildcard
         e = self.names.new("e")
         text = self._text_of(e, key.objnum)
         wild_key = f'{k}.exists({e}, type({e}) == string && ({e}.contains("*") || {e}.contains("?")))'
+        alone_in = "true" if how in {"any", "all", "in"} else "false"
 
-        def over(match: str) -> str:
-            """Some element in the set (AnyIn), or some element not in it (AnyNotIn)."""
-            hit = f"!({match})" if negated else match
-            return f"({wild_key} ? {UNDECIDED} : {k}.exists({e}, {hit}))"
+        def ask(match: str) -> str:
+            inside = {"any": f"{k}.exists({e}, {match})", "any_not": f"{k}.exists({e}, !({match}))",
+                      "all": f"{k}.all({e}, {match})", "none": f"!{k}.exists({e}, {match})",
+                      "in": f"{k}.all({e}, {match})", "not_in": f"{k}.exists({e}, !({match}))"}[how]  # fmt: skip
+            return inside if old else f"({wild_key} ? {UNDECIDED} : {inside})"
 
         def cell(vk: str) -> str:
             if vk in {"map", "null"}:
@@ -451,15 +466,21 @@ class _Operators:
                     wild = f'{v}.exists({f}, type({f}) == string && ({f}.contains("*") || {f}.contains("?")))'
                     other = self._text_of(f, value.objnum)
                     found = f"{self._comparable(e)} && {v}.exists({f}, {self._comparable(f)} && {other} == {text})"
-                    return f"({wild} ? {UNDECIDED} : {over(found)})"
-                return over(f"{self._comparable(e)} && {text} == {self._text_of(v, value.objnum)}")
+                    return ask(found) if old else f"({wild} ? {UNDECIDED} : {ask(found)})"
+                return ask(f"{self._comparable(e)} && {text} == {self._text_of(v, value.objnum)}")
             raw = value.lit
-            if isinstance(raw, str) and kc._operator(raw) == "-":
-                ranged = raw.replace("-", "!-", 1) if negated else raw
-                one = f"size({k}) == 1 && {self._comparable(f'{k}[0]')} && {self._text_of(f'{k}[0]', key.objnum)} == {kc.q(raw)}"  # noqa: E501
+            first = f"{k}[0]"
+            one = (
+                f"size({k}) == 1 && {self._comparable(first)} && {self._text_of(first, key.objnum)} == {kc.q(str(raw))}"
+            )
+            if isinstance(raw, str) and kc._operator(raw) == "-" and not old:
+                # That any is outside a range is asked with the range turned round, and the rest with the range.
+                ranged = "!-".join(raw.split("-", 1)) if how == "any_not" else raw
                 shown = f'({self._comparable(e)} ? {text} : "")'
-                inside = f"{k}.exists({e}, {self._let(shown, lambda t: kc.leaf(ranged, t))})"
-                return f"({one} ? {'false' if negated else 'true'} : {inside})"
+                hit = self._let(shown, lambda t: kc.leaf(ranged, t))
+                over = {"any": f"{k}.exists({e}, {hit})", "any_not": f"{k}.exists({e}, {hit})",
+                        "all": f"{k}.all({e}, {hit})", "none": f"!{k}.exists({e}, {hit})"}[how]  # fmt: skip
+                return f"({one} ? {alone_in} : {over})"
             usable = self._as_patterns(raw)
             if usable is None:
                 # A text that is JSON and no list of texts is of no use to Kyverno, unless the key is that one text.
@@ -468,12 +489,11 @@ class _Operators:
                 made = "false"
             else:
                 texts, universal = usable
-                match = _or([kc.wildcard(t, text) for t in dict.fromkeys(texts)])
-                match = f"({self._comparable(e)} ? {match} : {'true' if universal else 'false'})"
-                made = over(match)
+                each = [f"{text} == {kc.q(t)}" if old else kc.wildcard(t, text) for t in dict.fromkeys(texts)]
+                other_kind = "true" if universal and not old else "false"
+                made = ask(f"({self._comparable(e)} ? {_or(each)} : {other_kind})")
             if isinstance(raw, str):
-                one = f"size({k}) == 1 && {self._comparable(f'{k}[0]')} && {self._text_of(f'{k}[0]', key.objnum)} == {kc.q(raw)}"  # noqa: E501
-                made = f"({one} ? {'false' if negated else 'true'} : {made})"
+                made = f"({one} ? {alone_in} : {made})"
             return made
 
         return _dispatch(value, cell)
@@ -482,26 +502,141 @@ class _Operators:
         name = self.names.new("t")
         return f"[{value}].map({name}, {body(name)})[0]"
 
-    def any_in(self, key: Operand, value: Operand, negated: bool = False) -> str:
+    def member(self, key: Operand, value: Operand, how: str) -> str:
+        """The operators that ask whether a key is in a set. For a key that is no list ``AnyIn`` and ``AllIn`` are the
+        same, and so are ``AnyNotIn`` and ``AllNotIn``."""
         k = key.cel
+        negated = how in {"any_not", "none", "not_in"}
 
         def cell(kk: str) -> str:
             if kk in {"map", "null"}:
                 return "false"
             if kk == "list":
-                return self._set_in(key, value, negated)
+                return self._set_in(key, value, how)
             if key.known:
                 text, plain = kc.q(str(_go_text(key.lit))), not _wild(str(_go_text(key.lit)))
             elif kk == "string":
                 text, plain = k, key.surely(lambda t: not _wild(t))
             else:
                 text, plain = self._text_of(k, key.objnum), True
-            status = self._one_in(text, value, plain)
+            status = self._one_in(text, value, plain, old=how in {"in", "not_in"})
             if status in {"0", "1", "2"}:
                 return "true" if status == ("1" if negated else "2") else "false"
             return f"{status} == {1 if negated else 2}"
 
         return _dispatch(key, cell)
+
+    # -- GreaterThan and its like (numeric.go, duration.go) ------------------------------------------------------------
+
+    @staticmethod
+    def _seconds(v: str) -> str:
+        """A number as a duration: whole seconds, the fraction cut off."""
+        return f'(double({v}) > -9.0e9 && double({v}) < 9.0e9 ? duration(string(int({v})) + "s") : {UNDECIDED})'
+
+    def _apart(self, a: str, op: str, b: str) -> str:
+        """Two durations compared as Kyverno does it: by their seconds as floats, to which two durations that are long
+        and nearly the same are the same."""
+
+        def small(d: str) -> str:
+            return f'{d} < duration("240h") && {d} > duration("-240h")'
+
+        x, y = self.names.new("d"), self.names.new("d")
+        clear = (
+            f'({small(x)} && {small(y)}) || {x} == {y} || {x} - {y} >= duration("1s") || {y} - {x} >= duration("1s")'
+        )
+        return f"[{a}].map({x}, [{b}].map({y}, {clear} ? {x} {op} {y} : {UNDECIDED})[0])[0]"
+
+    def _number_and_text(self, k: str, op: str, value: Operand) -> str:
+        """A number (``k``, CEL for a double) against a text: a duration, or a number written as a text."""
+        v = value.cel
+        as_number = _if(
+            _text_is(value, "float"), f"{k} {op} double({v})", _if(_text_is(value, "odd"), UNDECIDED, "false")
+        )
+        lasting = self._apart(self._seconds(k), op, f"duration({v})")
+        return _if(_text_is(value, "duration"), lasting, as_number)
+
+    def ordered(self, key: Operand, value: Operand, op: str) -> str:
+        k, v = key.cel, value.cel
+
+        def cell(kk: str, vk: str) -> str:
+            if vk not in {"number", "string"} or kk not in {"number", "string"}:
+                return "false"
+            if kk == "number":
+                if vk == "number":
+                    return f"double({k}) {op} double({v})"
+                return self._number_and_text(f"double({k})", op, value)
+            odd = _text_is(key, "odd")
+            if vk == "number":
+                number = _if(_text_is(key, "float"), f"double({k}) {op} double({v})", _if(odd, UNDECIDED, "false"))
+                return _if(_text_is(key, "duration"), self._apart(f"duration({k})", op, self._seconds(v)), number)
+            versions = _both(_text_is(key, "version"), _text_is(value, "version"))
+            number = _if(
+                _text_is(key, "float"),
+                self._number_and_text(f"double({k})", op, value),
+                _if(odd, UNDECIDED, _if(versions, UNDECIDED, "false")),
+            )
+            size = f"quantity({k}).compareTo(quantity({v})) {op} 0"
+            sized = _if(_both(_text_is(key, "quantity"), _text_is(value, "quantity")), size, number)
+            lasting = self._apart(f"duration({k})", op, f"duration({v})")
+            return _if(_both(_text_is(key, "duration"), _text_is(value, "duration")), lasting, sized)
+
+        return _dispatch(key, lambda kk: _dispatch(value, lambda vk: cell(kk, vk)))
+
+    def lasting(self, key: Operand, value: Operand, op: str) -> str:
+        """``DurationGreaterThan`` and its like: a number is whole seconds, and a text a duration or of no use."""
+
+        def side(kind: str, x: Operand) -> tuple[str, str]:
+            return (
+                ("true", self._seconds(x.cel))
+                if kind == "number"
+                else (_text_is(x, "any duration"), f"duration({x.cel})")
+            )
+
+        def cell(kk: str, vk: str) -> str:
+            if kk not in {"number", "string"} or vk not in {"number", "string"}:
+                return "false"
+            (a_is, a), (b_is, b) = side(kk, key), side(vk, value)
+            return _if(_both(a_is, b_is), f"{a} {op} {b}", "false")
+
+        return _dispatch(key, lambda kk: _dispatch(value, lambda vk: cell(kk, vk)))
+
+
+def _if(test: str, then: str, rest: str) -> str:
+    return then if test == "true" or then == rest else rest if test == "false" else f"({test} ? {then} : {rest})"
+
+
+def _both(a: str, b: str) -> str:
+    if "false" in (a, b):
+        return "false"
+    return b if a == "true" else a if b == "true" else f"{a} && {b}"
+
+
+#: What Go's ParseFloat takes and CEL's double() does not follow, asked of a text that is no plain number.
+_ODD_NUMBER = kc._ODD_FLOAT.replace("(0[xX]", "([iI][nN][fF]([iI][nN][iI][tT][yY])?$|[nN][aA][nN]$|0[xX]")
+_VERSION = "^[0-9]+[.][0-9]+[.][0-9]+([-+].*)?$"
+
+
+def _text_is(side: Operand, what: str) -> str:
+    """Whether a side that is a text is one of a kind, as CEL. What is known of a literal is settled here: the API
+    server works out constants when it stores a policy, and would refuse one for the ``double("a")`` nobody reaches."""
+    tests: dict[str, tuple[str, Any]] = {
+        "duration": (f'{{v}}.matches({kc.q(kc._DURATION_TEXT)}) && {{v}} != "0"', _is_duration),
+        "any duration": (f"{{v}}.matches({kc.q(kc._DURATION_TEXT)})", lambda t: kc._go_duration(t) is not None),
+        "quantity": ("isQuantity({v})", _is_quantity),
+        "float": (f"{{v}}.matches({kc.q(kc._FLOAT_TEXT)})", lambda t: _matches(kc._FLOAT_TEXT, t)),
+        "odd": (f"{{v}}.matches({kc.q(_ODD_NUMBER)})", lambda t: _matches(_ODD_NUMBER, t)),
+        "version": (f"{{v}}.matches({kc.q(_VERSION)})", lambda t: _matches(_VERSION, t)),
+    }
+    asked, known = tests[what]
+    if side.texts is not None:
+        said = {bool(known(t)) for t in side.texts}
+        if len(said) == 1:
+            return "true" if said.pop() else "false"
+    return asked.replace("{v}", side.cel)
+
+
+def _matches(pattern: str, text: str) -> bool:
+    return re.search(pattern.replace("$", "\\Z"), text) is not None
 
 
 def _no_constant(text: str) -> Any:
@@ -510,8 +645,13 @@ def _no_constant(text: str) -> Any:
 
 #: By the names Kyverno's own check of a policy takes: it looks at the case, as the operators themselves do not.
 _OPERATORS = {
-    "Equals": "equals", "Equal": "equals", "NotEquals": "not_equals", "NotEqual": "not_equals",
-    "AnyIn": "any_in", "AnyNotIn": "any_not_in",
+    "Equals": ("equals", ""), "Equal": ("equals", ""), "NotEquals": ("not_equals", ""), "NotEqual": ("not_equals", ""),
+    "AnyIn": ("member", "any"), "AnyNotIn": ("member", "any_not"), "AllIn": ("member", "all"),
+    "AllNotIn": ("member", "none"), "In": ("member", "in"), "NotIn": ("member", "not_in"),
+    "GreaterThan": ("ordered", ">"), "GreaterThanOrEquals": ("ordered", ">="),
+    "LessThan": ("ordered", "<"), "LessThanOrEquals": ("ordered", "<="),
+    "DurationGreaterThan": ("lasting", ">"), "DurationGreaterThanOrEquals": ("lasting", ">="),
+    "DurationLessThan": ("lasting", "<"), "DurationLessThanOrEquals": ("lasting", "<="),
 }  # fmt: skip
 _REQUEST_OPERATIONS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
 
@@ -565,6 +705,8 @@ class _Conditions:
             return
         if method in {"equals", "not_equals"}:
             hit = _whole_number_in(lit)
+        elif method != "member":
+            return
         else:
             hit = isinstance(lit, list) and any(_is_int64(v) and abs(v) >= 1_000_000 for v in lit)
         if hit:
@@ -593,9 +735,9 @@ class _Conditions:
         word = str(condition.get("operator") or "")
         if condition.get("key") is None or condition.get("value") is None or not word:
             raise Unwritten("a condition without a key, an operator or a value, which Kyverno does not take")
-        method = _OPERATORS.get(word)
-        if method is None:
-            raise Unwritten(f"the operator {word or 'that is missing'}")
+        if word not in _OPERATORS:
+            raise Unwritten(f"the operator {word}, which Kyverno does not take")
+        method, how = _OPERATORS[word]
         self._operations(condition.get("key"), condition.get("value"))
         # Each side is worked out once and in Kyverno's order: the key, and only then the value.
         sides: list[Operand] = []
@@ -613,10 +755,7 @@ class _Conditions:
         key, value = sides
         if unordered and method in {"equals", "not_equals"} and not any(_no_list(s) for s in sides):
             raise Unwritten("the keys or values of a map held to a list, whose order Kyverno leaves to chance")
-        if method == "any_not_in":
-            body = self.ops.any_in(key, value, negated=True)
-        else:
-            body = getattr(self.ops, method)(key, value)
+        body = getattr(self.ops, method)(key, value, *([how] if how else []))
         if key.known and value.known:
             # Two literals have one answer, and the API server works out what is constant when it stores a policy: an
             # expression that would never be reached, such as duration("a"), is then an error all the same.

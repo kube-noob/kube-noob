@@ -335,7 +335,9 @@ LITERALS: list[Any] = [
     "a-b", "CREATE", "UPDATE", "DELETE", "BACKGROUND", '["a","b"]', '["1"]', "[1]", '"a"', "null", "true", "{}", "!a",
     ">1", " a", 0, 1, 2, 5, 1.5, 1000, 1000000, True, False,
 ]  # fmt: skip
-OPERATORS = ["Equals", "NotEquals", "AnyIn", "AnyNotIn"]
+OPERATORS = ["Equals", "NotEquals", "AnyIn", "AnyNotIn", "Equals", "NotEquals", "AnyIn", "AnyNotIn", "AllIn",
+             "AllNotIn", "In", "NotIn", "GreaterThan", "GreaterThanOrEquals", "LessThan", "LessThanOrEquals", "DurationGreaterThan",
+             "DurationGreaterThanOrEquals", "DurationLessThan", "DurationLessThanOrEquals"]  # fmt: skip
 
 
 class Conditions:
@@ -347,11 +349,15 @@ class Conditions:
         self.r = random.Random(seed)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
         self.old = old  # how often a path begins at the old object
         self.held: list[Any] = []  # values of the objects the rules are held to
+        self.within = 0  # how many foreach a condition is inside
 
     def expression(self) -> str:
         r, key = self.r, lambda: self.r.choice(KEYS)
         roll = r.random()
         path = ("request.oldObject." if self.old and r.random() < self.old else "request.object.") + key()
+        if self.within and r.random() < 0.8:
+            path = r.choice(["element", "element", f"element{r.randint(0, self.within - 1)}"])
+            path += "." + key() if r.random() < 0.6 else ""
         if roll < 0.10:
             return r.choice(["request.operation", "request.operation || 'BACKGROUND'"])
         if roll < 0.35:
@@ -434,9 +440,42 @@ class Conditions:
             return {"all": some()}
         return {"any": some(), "all": some()} if roll < 0.9 else some()
 
+    def loop(self, patterns: Maker) -> Obj:
+        """One foreach: over a list of the object or what is no list, holding each element to one thing."""
+        r, key = self.r, lambda: self.r.choice(KEYS)
+        path = ("element." if self.within and r.random() < 0.7 else "request.object.") + key()
+        path += r.choice(["", "", "", "[]", "." + key(), "[]." + key(), "[?" + key() + "]", " || `[]`", ".values(@)[]"])
+        made: Obj = {
+            "list": path if r.random() < 0.95 else r.choice(["`[1, 2]`", "request.object", "request.operation"])
+        }
+        self.within += 1
+        if r.random() < 0.3:
+            made["preconditions"] = {r.choice(["any", "all"]): [self.condition()]}
+        if r.random() < 0.15:
+            made["elementScope"] = r.random() < 0.5
+        roll = r.random()
+        if roll < 0.6:
+            made["deny"] = {"conditions": self.block()}
+        elif roll < 0.9:
+            body = patterns.pattern()
+            while not isinstance(body, dict):
+                body = patterns.pattern()
+            made["pattern" if r.random() < 0.8 else "anyPattern"] = body
+            if "anyPattern" in made:
+                made["anyPattern"] = [body]
+        else:
+            made["foreach"] = [self.loop(patterns)] if self.within < 3 else []
+        self.within -= 1
+        return made
+
     def rule(self, name: str, patterns: Maker) -> Obj:
         rule: Obj = {"name": name, "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]}}
-        if self.r.random() < 0.7:
+        if self.r.random() < 0.3:
+            loops = [self.loop(patterns) for _ in range(self.r.choice([1, 1, 2, 3]))]
+            rule["validate"] = {"message": "no", "foreach": loops}
+            if self.r.random() < 0.15:
+                rule["preconditions"] = self.block()
+        elif self.r.random() < 0.7:
             rule["validate"] = {"message": "no", "deny": {"conditions": self.block()} if self.r.random() < 0.95 else {}}
             if self.r.random() < 0.2:
                 rule["preconditions"] = self.block()
@@ -637,7 +676,9 @@ def fuzz_conditions(
                     listed["other"].append([f"seed {seed + n}", "compiled though Kyverno does not take it",
                                             json.dumps(rule)])  # fmt: skip
                 continue
-            theirs_row = [told.get((name, c.rule, "Probe", "default", o["metadata"]["name"]), "none") for o in objects]
+            theirs_row = [
+                told.get((name, c.rule, "Probe", "default", o["metadata"]["name"]), "not matched") for o in objects
+            ]
             kept.append({k: rule[k] for k in ("preconditions", "validate") if k in rule} | {"kyverno": theirs_row})
             totals["made-up condition rules"] += 1
             if not c.objects:

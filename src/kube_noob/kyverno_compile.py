@@ -37,6 +37,8 @@ Obj = dict[str, Any]
 PASS, FAIL, SKIP_HERE, SKIP_BELOW = 0, 1, 2, 3
 #: Failed at a negation anchor, which Kyverno never turns into an error; and the failure it does call an error.
 NEGATED, ERROR = 4, 5
+#: A foreach that found no element to hold to anything.
+NOTHING = 6
 #: A value Kyverno reads in a way that cannot be followed: the expression fails, and a failing policy refuses.
 UNDECIDED = '{}["kube-noob cannot tell how Kyverno 1.19 reads this value, so it is refused"]'
 MATCH = "kube-noob.kyverno.io/match"
@@ -1575,21 +1577,24 @@ SKIPPED = 2  #: a rule whose preconditions are not met, among the ways a pattern
 def _compile_conditional(
     c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str], cli: bool, first: bool, said: str | None = None
 ) -> None:
-    """A rule with preconditions, or with ``deny`` conditions: Kyverno's JMESPath and its operators, as CEL (G655)."""
+    """A rule with preconditions, ``deny`` conditions or a ``foreach``: Kyverno's JMESPath and its operators, as CEL
+    (G655, G659)."""
     from kube_noob import kyverno_conditions as kcond
+    from kube_noob import kyverno_foreach as kfor
     from kube_noob import kyverno_jmespath as kjmes
 
     validate = rule["validate"]
     deny = validate.get("deny")
     c.conditional = True
-    which = "deny" if deny is not None else "pattern" if validate.get("pattern") is not None else "anyPattern"
+    which = next(k for k in ("deny", "pattern", "anyPattern", "foreach") if validate.get(k) is not None)
     if which == "deny" and not (isinstance(deny, dict) and not set(deny) - {"conditions"}):
         raise Refused("a deny that is no map of conditions")
-    if which != "deny" and _has_variables(validate[which]):
+    if which in {"pattern", "anyPattern"} and _has_variables(validate[which]):
         raise Refused("a pattern with a variable {{ }} or a reference $( ) in it")
     pre, body = rule.get("preconditions"), (deny or {}).get("conditions") if which == "deny" else validate[which]
     pattern_errors = which == "pattern" and uses(body, "()", "^")
-    if pattern_errors and any(isinstance(v, list) for v in _values(body)):
+    walked = kfor.patterns(body) if which == "foreach" else [body] if pattern_errors else []
+    if any(isinstance(v, list) for p in walked for v in _values(p)):
         c.notes.append("needs a Kubernetes whose CEL has comprehensions with an index (transformList): 1.33 or newer")
     # How a whole number of the object is held: a float in the first rule of a policy that Kyverno runs, and after
     # that rule an integer or a float, by whether a rule before this one looked at the request.
@@ -1602,21 +1607,29 @@ def _compile_conditional(
 
     def status(world: kjmes.World, delete: bool) -> str:
         names = _Names()
+        ends, held, e2 = "", "", False
+        doing = "preconditions"
         try:
             met, e1 = kcond.written(pre, world, names, delete, asked, quirks)
-            held, e2 = kcond.written(body, world, names, delete, asked, quirks) if which == "deny" else ("", False)
+            doing = "a foreach" if which == "foreach" else "deny conditions"
+            if which == "deny":
+                held, e2 = kcond.written(body, world, names, delete, asked, quirks)
+            elif which == "foreach":
+                ends, e2 = kfor.status(body, world, names, delete, cli, quirks)
         except kjmes.Unwritten as exc:
-            raise Refused(f"{'preconditions' if pre is not None else 'deny conditions'} with {exc}") from exc
+            raise Refused(f"{doing} with {exc}") from exc
         may_error[0] = may_error[0] or e1 or e2
         if which == "deny":
             d = names.new("d")
             ends = f"[{held}].map({d}, {d} == {kcond.ERROR} ? {ERROR} : {d})[0]"
+        elif which == "foreach":
+            pass
         elif delete:
             ends = str(PASS)  # Kyverno does not hold a pattern to an object that is being deleted
         elif which == "pattern":
-            ends = pattern_status(body, str(world.obj), names, Reading(cli))
+            ends = pattern_status(body, world.obj, names, Reading(cli))
         else:
-            ends = any_pattern_status(body, str(world.obj), names, cli)
+            ends = any_pattern_status(body, world.obj, names, cli)
         if met == str(kcond.TRUE):
             return ends
         p = names.new("p")
@@ -1643,7 +1656,7 @@ def _compile_conditional(
         raise Refused("a match that no request can meet")
     # A pattern is not held to an object that is deleted, but its preconditions are read, and can fail to be. Where they
     # cannot, only Kyverno's command line has a word for it (skip), and no request turns on it.
-    deletes = which == "deny" or can_error or cli
+    deletes = which in {"deny", "foreach"} or can_error or cli
     operations = ["CREATE", "UPDATE", "DELETE", "CONNECT"] if deletes else ["CREATE", "UPDATE"]
     rules, notes = resource_rules(rule, operations, plurals)
     c.notes += notes
@@ -1811,12 +1824,11 @@ def compile_policy(
                 _compile_cel(c, policy, rule, plurals or {})
             elif how in {"pattern", "anyPattern"} and rule.get("preconditions") is None:
                 _compile_pattern(c, policy, rule, plurals or {}, cli)
-            elif how in {"pattern", "anyPattern", "deny"}:
+            elif how in {"pattern", "anyPattern", "deny", "foreach"}:
                 leads = source == first and (only_pods or c.rule == source)
                 _compile_conditional(c, policy, rule, plurals or {}, cli, first=leads, said=operation)
             else:
                 reasons = {
-                    "foreach": "a foreach, which is not compiled yet",
                     "podSecurity": "a podSecurity rule: the Pod Security Standards are a namespace label in Kubernetes",
                     "manifests": "a check of signed manifests, which needs a verifier",
                 }
@@ -1865,7 +1877,7 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
         skipped = [n for n in d.unmet if n != MATCH]
         return ("skip", f"{skipped[0]} is not met") if skipped else ("not matched", "")
     if d.outcome != "allowed":
-        if c.how in {"pattern", "deny", "anyPattern"}:
+        if c.how in {"pattern", "deny", "anyPattern", "foreach"}:
             try:
                 if vap.variables(policy, req).get("status") == ERROR:
                     return "error", "Kyverno has an error here: a variable or an anchor's key that is not in the object"
@@ -1875,7 +1887,7 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
             except cel.Unsupported:
                 pass
         return "fail", "; ".join(v.message for v in d.violations)
-    if c.how in {"pattern", "anyPattern", "deny"}:
+    if c.how in {"pattern", "anyPattern", "deny", "foreach"}:
         try:
             ended = vap.variables(policy, req).get("status")
         except (cel.CelError, cel.Unsupported) as exc:
@@ -1884,8 +1896,9 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
             return "error", "Kyverno has an error here: a variable or an anchor's key that is not in the object"
         if ended == FAIL:
             return "skip", "the object failed the rule before this update, and such an update is let through"
-        if ended == PASS and c.how != "deny" and req.operation == "DELETE":
-            return "not matched", ""  # Kyverno does not hold a pattern to an object that is being deleted
+        if ended == NOTHING or (ended == PASS and c.how.endswith("attern") and req.operation == "DELETE"):
+            # Kyverno does not hold a pattern to an object that is being deleted, nor a foreach to no element.
+            return "not matched", ""
         if ended != PASS:
             return "skip", "the preconditions, or an anchor of the pattern, do not apply to this object"
     return "pass", ""
