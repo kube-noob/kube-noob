@@ -61,6 +61,7 @@ def main() -> int:
     original, extra = on(node, f"cat {CONFIG}"), on(node, f"cat {EXTRA}", check=False)
     unit = on(node, "systemctl cat kubelet")
     base = load_documents(original)[0].data
+    on(node, f"mkdir -p {FOLDER}")
     bad = 0
 
     def expect(title: str, ok: bool, detail: str) -> None:

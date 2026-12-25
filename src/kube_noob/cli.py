@@ -8276,6 +8276,7 @@ def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
 def _drop_ins(folder: str) -> list[tuple[str, Any]]:
     """Every file under a copy of the kubelet's drop-in directory, in the order the kubelet walks it: by name, a folder
     in the place of its name. A link is not followed, and what is no YAML counts only where the kubelet reads it."""
+    from kube_noob.errors import InputTooLarge, ManifestError
     from kube_noob.yamlio import load_documents
 
     root = Path(folder)
@@ -8295,8 +8296,8 @@ def _drop_ins(folder: str) -> list[tuple[str, Any]]:
         if at.is_file() and not at.is_symlink():
             try:
                 docs = load_documents(_read(str(at)))
-            except ConfigError:
-                if at.name.endswith(".conf"):
+            except (ManifestError, UnicodeDecodeError) as exc:
+                if at.name.endswith(".conf") or isinstance(exc, InputTooLarge):
                     raise
         out.append((name, docs))
     return out

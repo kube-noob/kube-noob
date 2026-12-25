@@ -117,20 +117,22 @@ _FIELDS = tuple(
         clusterDNS streamingConnectionIdleTimeout nodeStatusUpdateFrequency nodeStatusReportFrequency
         nodeLeaseDurationSeconds imageMinimumGCAge imageMaximumGCAge imageGCHighThresholdPercent
         imageGCLowThresholdPercent volumeStatsAggPeriod kubeletCgroups systemCgroups cgroupRoot cgroupsPerQOS
-        cgroupDriver         cpuManagerPolicy singleProcessOOMKill cpuManagerPolicyOptions cpuManagerReconcilePeriod memoryManagerPolicy
-        topologyManagerPolicy topologyManagerScope topologyManagerPolicyOptions qosReserved runtimeRequestTimeout
-        hairpinMode maxPods podCIDR podPidsLimit resolvConf runOnce cpuCFSQuota cpuCFSQuotaPeriod nodeStatusMaxImages
-        maxOpenFiles contentType kubeAPIQPS kubeAPIBurst serializeImagePulls maxParallelImagePulls evictionHard
-        evictionSoft evictionSoftGracePeriod evictionPressureTransitionPeriod evictionMaxPodGracePeriod
-        evictionMinimumReclaim mergeDefaultEvictionSettings podsPerCore enableControllerAttachDetach protectKernelDefaults
-        makeIPTablesUtilChains iptablesMasqueradeBit iptablesDropBit featureGates failSwapOn memorySwap containerLogMaxSize
-        containerLogMaxFiles containerLogMaxWorkers containerLogMonitorInterval configMapAndSecretChangeDetectionStrategy
-        systemReserved kubeReserved reservedSystemCPUs showHiddenMetricsForVersion systemReservedCgroup kubeReservedCgroup
+        cgroupDriver cpuManagerPolicy singleProcessOOMKill cpuManagerPolicyOptions cpuManagerReconcilePeriod
+        memoryManagerPolicy topologyManagerPolicy topologyManagerScope topologyManagerPolicyOptions qosReserved
+        runtimeRequestTimeout hairpinMode maxPods podCIDR podPidsLimit resolvConf runOnce cpuCFSQuota
+        cpuCFSQuotaPeriod nodeStatusMaxImages maxOpenFiles contentType kubeAPIQPS kubeAPIBurst serializeImagePulls
+        maxParallelImagePulls evictionHard evictionSoft evictionSoftGracePeriod evictionPressureTransitionPeriod
+        evictionMaxPodGracePeriod evictionMinimumReclaim mergeDefaultEvictionSettings podsPerCore
+        enableControllerAttachDetach protectKernelDefaults makeIPTablesUtilChains iptablesMasqueradeBit
+        iptablesDropBit featureGates failSwapOn memorySwap containerLogMaxSize containerLogMaxFiles
+        containerLogMaxWorkers containerLogMonitorInterval configMapAndSecretChangeDetectionStrategy systemReserved
+        kubeReserved reservedSystemCPUs showHiddenMetricsForVersion systemReservedCgroup kubeReservedCgroup
         enforceNodeAllocatable allowedUnsafeSysctls volumePluginDir providerID kernelMemcgNotification logging
         enableSystemLogHandler enableSystemLogQuery shutdownGracePeriod shutdownGracePeriodCriticalPods
-        shutdownGracePeriodByPodPriority crashLoopBackOff reservedMemory enableProfilingHandler enableDebugFlagsHandler
-        seccompDefault memoryThrottlingFactor registerWithTaints registerNode tracing localStorageCapacityIsolation
-        containerRuntimeEndpoint imageServiceEndpoint failCgroupV1 userNamespaces apiVersion kind
+        shutdownGracePeriodByPodPriority crashLoopBackOff reservedMemory enableProfilingHandler
+        enableDebugFlagsHandler seccompDefault memoryThrottlingFactor registerWithTaints registerNode tracing
+        localStorageCapacityIsolation containerRuntimeEndpoint imageServiceEndpoint failCgroupV1 userNamespaces
+        apiVersion kind
         """)
 )
 #: Settings that the kubelet itself changes after it has read them: from the runtime, or before it shows them
@@ -315,9 +317,9 @@ def words(text: str) -> list[str]:
     held = held[:-1] if held and not held[-1] else held
     if not held:
         raise NotRead("the command line is empty")
-    first = held[0].rpartition("/")[2]
-    if first.startswith("-"):
+    if held[0].startswith("-"):
         return held
+    first = held[0].rpartition("/")[2]
     if "kubelet" not in first:
         raise NotRead(f"the command line starts {first}, which is not the kubelet's own program")
     return held[1:]
@@ -470,8 +472,10 @@ def _drop_in(st: _State, name: str, o: Obj) -> None:
         else:
             was = st.held.get(path)
             if isinstance(value, dict) and was is not None and isinstance(was.value, dict):
-                value = {k: v for k, v in {**was.value, **value}.items() if v is not None}
-            st.put(path, value, name)
+                both = {k: v for k, v in {**was.value, **value}.items() if v is not None}
+                st.put(path, both, name)
+            else:
+                st.put(path, value, name)
 
 
 # -- what was declared for the node ------------------------------------------------------------------------------------
@@ -753,7 +757,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
                 f"{source} sets {_name(path)} to {_shown(path, value)}, and that does not count",
                 f"{winner} comes after it" + (f", and {now.source} last" if winner != now.source else "")
                 + f": the kubelet takes {_shown(path, now.value)}, which is weaker.",
-                f"Remove {'the flag ' * now.source.startswith('--') or 'it from '}{now.source}, or set it there as it is meant.",
+                f"Remove {'the flag ' * now.source.startswith('--') or 'it from '}{now.source}, or change it there.",
             )  # fmt: skip
     return _finish(st, running, accepted, visible)
 
