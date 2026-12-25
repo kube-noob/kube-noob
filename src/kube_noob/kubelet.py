@@ -468,7 +468,8 @@ def _one(name: str, docs: Sequence[Document]) -> Obj:
         raise NotRead(f"{name} writes a key twice, and which one counts is not settled")
     if any("<<" in path for path in held[0].lines) or (held[0].lines and _merged(held[0].data, held[0].lines)):
         # The kubelet's YAML reader takes the merged value where the key comes after a setting, and others the setting.
-        raise NotRead(f"{name} merges one mapping into another (<<), and what the kubelet makes of that is not settled")
+        why = "merges one mapping into another (<<), or has a key that is no text"
+        raise NotRead(f"{name} {why}, and what the kubelet makes of that is not settled")
     o = held[0].data
     if not isinstance(o, dict) or o.get("kind") != "KubeletConfiguration":
         raise NotRead(f"{name} is not a KubeletConfiguration")
