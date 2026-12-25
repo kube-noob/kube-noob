@@ -338,7 +338,8 @@ def _parses_back(text: str, documents: list[dict[str, Any]]) -> None:
     try:
         parsed = [d for d in sanitize.safe_load_all_bounded(text) if d is not None]
     except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
-        raise KubeNoobError(f"the generated file does not parse back, refused: {exc}") from exc
+        why = sanitize.yaml_problem(exc)
+        raise KubeNoobError(f"the generated file does not parse back, refused: {why}") from None
     if parsed != documents:
         raise KubeNoobError("the generated file does not hold exactly the generated documents, refused")
 

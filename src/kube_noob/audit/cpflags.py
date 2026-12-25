@@ -20,11 +20,11 @@ from kube_noob.audit.argv import (
     _quoted,
     _shown,
     insecure_serving,
-    shown_value,
 )
 from kube_noob.audit.model import Finding, Severity
 from kube_noob.audit.podspec import has_reader, unread_pod_specs
 from kube_noob.catalog import parse_minor
+from kube_noob.sanitize import kind_of
 from kube_noob.yamlio import Document, PathT
 
 if TYPE_CHECKING:
@@ -328,9 +328,7 @@ def _unread_lists(ctx: AuditContext, r: Rule) -> bool:
         elif not isinstance(d.data, dict):
             seen = True
             ref = f"document {d.index + 1} (line {d.start_line})"
-            ctx.cannot_decide(
-                r.rule_id, f"{ref} is not a mapping ({shown_value(d.data)}), so what it is was not read", ref
-            )
+            ctx.cannot_decide(r.rule_id, f"{ref} is not a mapping ({kind_of(d.data)}), so what it is was not read", ref)
     return seen
 
 

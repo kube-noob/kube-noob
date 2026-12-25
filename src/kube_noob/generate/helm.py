@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from kube_noob import sanitize
 from kube_noob.errors import KubeNoobError
 from kube_noob.generate.blueprint import Blueprint
 from kube_noob.generate.manifests import generate
@@ -240,8 +241,8 @@ def _chart_names(chart: Path, meta: dict[str, Any]) -> list[tuple[str, str]]:
     charts = chart / "charts"
     for sub in sorted(charts.glob("*/Chart.yaml")) if charts.is_dir() else []:
         try:
-            sub_meta = yaml.safe_load(sub.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError):
+            sub_meta = sanitize.safe_load_bounded(sub.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError, sanitize.YamlTooDeep):
             continue
         if isinstance(sub_meta, dict):
             out.append((f"{sub.relative_to(chart)} name", str(sub_meta.get("name") or "")))
@@ -285,14 +286,12 @@ def _chart_yaml(path: Path, name: str) -> Any:
     first. Where it has not (the render is cached, stubbed, or helm was more lenient than this parser), the
     parser's own exception left `helm-audit` as a traceback's last line with no file in it (G442)."""
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
+        return sanitize.safe_load_bounded(path.read_text(encoding="utf-8"))
     except UnicodeDecodeError as exc:
         raise KubeNoobError(f"{name} is not UTF-8 text, so the chart was not checked ({exc.reason})") from exc
-    except yaml.YAMLError as exc:
-        first = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
-        mark = getattr(exc, "problem_mark", None)
-        where = f" (line {mark.line + 1})" if mark is not None else ""
-        raise KubeNoobError(f"{name} cannot be read as YAML, so the chart was not checked: {first}{where}") from exc
+    except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
+        why = sanitize.yaml_problem(exc)
+        raise KubeNoobError(f"{name} cannot be read as YAML, so the chart was not checked: {why}") from None
 
 
 def _values_image_issues(v: Any) -> list[str]:

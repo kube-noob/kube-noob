@@ -30,7 +30,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from kube_noob.errors import ConfigError
+from kube_noob import sanitize
+from kube_noob.errors import ConfigError, refused_arguments
 
 _log = logging.getLogger("kube_noob.config")
 
@@ -75,7 +76,7 @@ class WebSettings(_Base):
             # Entries already match their subdomains, so '*.example.com' means 'example.com'.
             d = d.removeprefix("*.").lstrip(".")
             if "/" in d or ":" in d or " " in d or "*" in d or "." not in d:
-                raise ValueError(f"allowedDomains entries must be bare host names like 'docs.redhat.com', got {raw!r}")
+                raise ValueError("allowedDomains entries must be bare host names like 'docs.redhat.com'")
             cleaned.append(d)
         return cleaned
 
@@ -120,7 +121,7 @@ def check_endpoint(base_url: str | None, allow_insecure: bool, what: str) -> Non
         return
     parts = urlsplit(base_url)
     if parts.scheme not in {"https", "http"} or not parts.hostname:
-        raise ValueError(f"{what}.baseUrl must be an http(s) URL with a host, got {base_url!r}")
+        raise ValueError(f"{what}.baseUrl must be an http(s) URL with a host")
     if parts.username or parts.password:
         raise ValueError(f"{what}.baseUrl must not embed credentials; use apiKeyEnv")
     if parts.scheme == "http" and not allow_insecure:
@@ -131,7 +132,7 @@ def check_endpoint(base_url: str | None, allow_insecure: bool, what: str) -> Non
             local = host == "localhost" or host.endswith(_CLUSTER_LOCAL_SUFFIXES)
         if not local:
             raise ValueError(
-                f"{what}.baseUrl {base_url!r} uses plain http to a non-local host: the API key would travel in "
+                f"{what}.baseUrl uses plain http to a non-local host: the API key would travel in "
                 "clear text. Use https, a loopback / cluster-local (*.svc) endpoint, or set "
                 f"{what}.allowInsecureBaseUrl: true."
             )
@@ -146,7 +147,7 @@ class _LLMEndpoint(_Base):
     @classmethod
     def _key_env(cls, v: str | None) -> str | None:
         if v is not None and not _KEY_VAR.match(v):
-            raise ValueError(f"apiKeyEnv {v!r} must name a model provider key variable (*_API_KEY)")
+            raise ValueError("apiKeyEnv is the name of a model provider key variable (*_API_KEY), and never the key")
         return v
 
 
@@ -258,7 +259,7 @@ class RhacsSettings(_Base):
         v = v.strip().rstrip("/")
         parts = urlsplit(v)
         if parts.scheme != "https" or not parts.hostname:
-            raise ValueError(f"rhacs.endpoint must be an https:// URL with a host, got {v!r}")
+            raise ValueError("rhacs.endpoint must be an https:// URL with a host")
         if parts.username or parts.password or parts.path or parts.query or parts.fragment:
             raise ValueError("rhacs.endpoint must be Central's root (https://host[:port]) without credentials or path")
         return v
@@ -268,8 +269,8 @@ class RhacsSettings(_Base):
     def _token_var(cls, v: str | None) -> str | None:
         if v is not None and not _RHACS_TOKEN_VAR.match(v):
             raise ValueError(
-                f"rhacs.tokenEnv {v!r} must be a KUBE_NOOB_* variable; leave it unset to use the RHACS CLI's token "
-                "variable"
+                "rhacs.tokenEnv must be a KUBE_NOOB_* variable, and never the token; leave it unset to use "
+                "the RHACS CLI's token variable"
             )
         return v
 
@@ -303,7 +304,7 @@ class CiSettings(_Base):
         v = v.strip().rstrip("/")
         parts = urlsplit(v)
         if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.query:
-            raise ValueError(f"ci.githubApiUrl must be an https:// URL without credentials or query, got {v!r}")
+            raise ValueError("ci.githubApiUrl must be an https:// URL without credentials or query")
         if parts.path not in {"", "/api/v3"}:
             raise ValueError(
                 "ci.githubApiUrl must be https://api.github.com or a GitHub Enterprise https://<host>/api/v3"
@@ -314,7 +315,9 @@ class CiSettings(_Base):
     @classmethod
     def _gh_token_var(cls, v: str | None) -> str | None:
         if v is not None and not _RHACS_TOKEN_VAR.match(v):
-            raise ValueError(f"ci.githubTokenEnv {v!r} must be a KUBE_NOOB_* variable; leave it unset for the default")
+            raise ValueError(
+                "ci.githubTokenEnv must be a KUBE_NOOB_* variable, and never the token; leave it unset for the default"
+            )
         return v
 
 
@@ -470,8 +473,9 @@ class AuditSettings(_Base):
         cleaned = [e.strip() for e in v if e.strip()]
         if len(cleaned) > MAX_ALLOWED_REGISTRIES:
             raise ValueError(f"audit.allowedRegistries takes at most {MAX_ALLOWED_REGISTRIES} entries")
-        for entry in cleaned:
-            if not _REGISTRY_ENTRY.fullmatch(entry):
+        for given in cleaned:
+            entry = given if "@" not in given else "with a login or a digest"
+            if not _REGISTRY_ENTRY.fullmatch(given):
                 raise ValueError(
                     f"audit.allowedRegistries {entry!r} is not a registry: write a lower-case host with an "
                     "optional port and optional path, such as quay.io, registry.example.com:5000 or quay.io/my-org"
@@ -571,9 +575,10 @@ def _system_lock() -> bool:
     if not SYSTEM_CONFIG.exists():
         return False
     try:
-        raw = yaml.safe_load(SYSTEM_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
-        _log.warning("system config %s is unreadable (%s); applying the offline lock", SYSTEM_CONFIG, exc)
+        raw = sanitize.safe_load_bounded(SYSTEM_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError, sanitize.YamlTooDeep, UnicodeDecodeError) as exc:
+        why = sanitize.yaml_problem(exc)
+        _log.warning("system config %s is unreadable (%s); applying the offline lock", SYSTEM_CONFIG, why)
         return True
     return isinstance(raw, dict) and _truthy(raw.get("offline"))
 
@@ -609,7 +614,7 @@ def _env_bool(name: str) -> bool | None:
         return True
     if v in _FALSE:
         return False
-    raise ConfigError(f"{name} must be one of true/false/1/0/yes/no/on/off, got {raw!r}")
+    raise ConfigError(f"{name} must be one of true/false/1/0/yes/no/on/off")
 
 
 def _env(name: str) -> str | None:
@@ -678,7 +683,7 @@ def _env_overrides() -> dict[str, Any]:
         try:
             o.setdefault("server", {})["port"] = int(port)
         except ValueError as exc:
-            raise ConfigError(f"KUBE_NOOB_SERVER_PORT must be an integer, got {port!r}") from exc
+            raise ConfigError("KUBE_NOOB_SERVER_PORT must be an integer") from exc
     return o
 
 
@@ -690,9 +695,9 @@ def load_settings(path: str | Path | None = None, overrides: dict[str, Any] | No
     for cand in candidates:
         if cand.is_file():
             try:
-                raw = yaml.safe_load(cand.read_text(encoding="utf-8")) or {}
-            except yaml.YAMLError as exc:
-                raise ConfigError(f"Config file {cand} is not valid YAML: {exc}") from exc
+                raw = sanitize.safe_load_bounded(cand.read_text(encoding="utf-8")) or {}
+            except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
+                raise ConfigError(f"Config file {cand} is not valid YAML: {sanitize.yaml_problem(exc)}") from None
             if not isinstance(raw, dict):
                 raise ConfigError(f"Config file {cand} must contain a mapping at the top level")
             data = raw
@@ -712,6 +717,6 @@ def load_settings(path: str | Path | None = None, overrides: dict[str, Any] | No
     try:
         settings = Settings.model_validate(data)
     except ValidationError as exc:
-        raise ConfigError(f"Invalid kube-noob configuration: {exc}") from exc
+        raise ConfigError(f"Invalid kube-noob configuration: {refused_arguments(exc)}") from None
     settings.source_path = source
     return settings

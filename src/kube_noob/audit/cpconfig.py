@@ -19,7 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from kube_noob.audit.argv import _quoted, _shown, k3s_pairs, shown_value
+from kube_noob.audit.argv import _quoted, _shown, k3s_pairs
+from kube_noob.sanitize import kind_of
 from kube_noob.yamlio import Document, PathT
 
 #: How large an embedded YAML string (a ConfigMap value, a kind patch) is parsed; a larger one is not read.
@@ -436,7 +437,7 @@ def read_config(doc: Document, component: str, minor: tuple[int, int] = (1, 35))
             out.unread.append("machineSelectorConfig is neither a list nor a mapping, so it was not read")
         for sel_path, label, sel in entries:
             if not isinstance(sel, dict):
-                out.unread.append(f"{label} is not a mapping ({shown_value(sel)}), so it was not read")
+                out.unread.append(f"{label} is not a mapping ({kind_of(sel)}), so it was not read")
                 continue
             selector = _get(sel, "machineLabelSelector")
             if not _selects_every_machine(selector) and not _selects_the_control_plane(selector):

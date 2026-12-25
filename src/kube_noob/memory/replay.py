@@ -17,8 +17,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from kube_noob import sanitize
 from kube_noob.memory.importers import Ticket, parse
 from kube_noob.memory.model import MemoryEntry
@@ -36,7 +34,7 @@ def load_labels(text: str) -> Labels:
     """A YAML mapping of ticket ref to true/false (or yes/no, useful/not useful)."""
     if len(text) > 5_000_000:
         raise ValueError("the labels file is larger than 5 MB")
-    doc = yaml.safe_load(text) or {}
+    doc = sanitize.safe_load_bounded(text) or {}
     if not isinstance(doc, dict) or len(doc) > MAX_LABELS:
         raise ValueError("labels are a YAML mapping of ticket ref to true or false (at most 50,000)")
     out: dict[str, bool] = {}
@@ -46,7 +44,7 @@ def load_labels(text: str) -> Labels:
         elif isinstance(v, str) and v.strip().lower() in {"yes", "no", "useful", "not useful", "true", "false"}:
             out[str(k)] = v.strip().lower() in {"yes", "useful", "true"}
         else:
-            raise ValueError(f"label for {k!r} must be true or false, got {v!r}")
+            raise ValueError(f"label for {k!r} must be true or false, and is something else")
     return Labels(out)
 
 

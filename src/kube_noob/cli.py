@@ -2205,9 +2205,16 @@ def _admission_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 0
 
 
+def _blueprint_file(path: str) -> Any:
+    try:
+        return sanitize.safe_load_bounded(_read(path))
+    except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
+        raise ManifestError(f"the blueprint cannot be read: {exc}") from None
+
+
 def _blueprint_from_args(a: argparse.Namespace) -> dict[str, Any]:
     if a.blueprint:
-        data = yaml.safe_load(_read(a.blueprint)) or {}
+        data = _blueprint_file(a.blueprint) or {}
         if not isinstance(data, dict):
             raise ConfigError("blueprint file must contain a mapping")
         return data
@@ -5383,7 +5390,7 @@ def _unexpected(exc: BaseException) -> int:
 
     if os.environ.get("KUBE_NOOB_DEBUG"):
         print("".join(traceback.format_exception(exc)), end="", file=sys.stderr)
-    msg = sanitize.one_line(str(exc))[:500]
+    msg = sanitize.one_line(sanitize.yaml_problem(exc) if isinstance(exc, yaml.YAMLError) else str(exc))[:500]
     print(
         _error_line(
             f"error: unexpected {type(exc).__name__}: {msg} (a bug in kube-noob; set KUBE_NOOB_DEBUG=1 for the "
@@ -5730,7 +5737,7 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return fix_exit
 
     if a.cmd == "protocol":
-        bp = yaml.safe_load(_read(a.blueprint)) if a.blueprint else None
+        bp = _blueprint_file(a.blueprint) if a.blueprint else None
         out = kit.run_protocol(
             tk.ProtocolIn(
                 request=a.request,
