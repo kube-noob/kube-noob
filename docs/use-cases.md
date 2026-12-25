@@ -2883,6 +2883,30 @@ kube-noob policy generate --rule KN-S001 --rule KN-S009 --mode enforce --engine 
 kube-noob policy generate --engine kyverno --exclude-namespace legacy-apps -o kyverno.yaml
 ```
 
+**When may you switch from warning to refusing?** Not while old workloads break the rules, or so it seems: a policy that
+refuses also refuses to scale or patch them, and when a node is drained it refuses the Pods that would replace theirs.
+`--spare-existing` writes policies that ask what a change adds:
+
+```bash
+kube-noob policy generate --mode enforce --spare-existing -o enforce.yaml
+```
+
+- An update passes when what breaks the rule was there before: a container by its name, a volume, a sysctl, a
+  rule of a role or a ConfigMap's value word for word, a single setting such as `hostNetwork` as long as it stays. A second privileged container, another
+  `hostPath` and one more subject of a `cluster-admin` binding are refused, and taking a subject away is not. A ConfigMap's
+  value with a credential in it can be left alone, removed or repaired: a policy cannot tell its lines apart.
+- A new object is judged as without the option, and so is an update of one that broke no rule.
+- A Pod, ReplicaSet or Job that a controller of Kubernetes itself makes passes, because the workload it belongs to was
+  judged. The policy knows it by the account that asks, not by the ownerReference, which anybody may write.
+- **That has a price.** What a webhook adds to a Pod and not to its workload is no longer judged, such as the volumes
+  Istio takes from an annotation, and neither is a Pod of a StatefulSet from a ControllerRevision that somebody wrote by
+  hand. Where users can reach either, keep Pod Security or these policies without the option for Pods.
+- A container that breaks a rule already may break the same rule further, as with one more capability. A Service, Route
+  or Ingress that is open already may be pointed at something else, or get another host or port. And an old workload stays as it is until somebody
+  repairs it: `kube-noob audit` lists them.
+- What makes objects with an account of its own is judged like any user: an Argo Rollout with a new ReplicaSet, and the
+  hook Pods of an OpenShift DeploymentConfig.
+
 Through the MCP or HTTP tool there is no `-o`, so the inline YAML is capped at 128 KiB: every rule on every
 engine renders about 380 KB (~95,000 tokens), which is more than most callers can hold. Over the limit the result
 is the counts, `skipped`, `yamlOmitted: true`, the byte count and how to ask for less -- 14,168 bytes instead of

@@ -1777,6 +1777,8 @@ jobs:
           kubectl get crd validatingpolicies.policies.kyverno.io
       - name: Generated policies on the API server
         run: python scripts/policy_kind_test.py --engine ${{ matrix.engine }}
+      - name: What an old workload may still do under policies that block (G672)
+        run: python scripts/existing_kind_test.py --engine ${{ matrix.engine }}
       - name: What an exemption covers, against Kyverno itself (G615)
         if: matrix.engine == 'kyverno'
         run: python scripts/exemption_kind_test.py
