@@ -230,9 +230,64 @@ def test_a_parameter_that_is_not_given_is_not_assumed() -> None:
     limits = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "limits", "namespace": "shop"},
               "data": {"max": 0}}  # fmt: skip
     assert vap.decide(p, [b], vap.Request(POD), [limits]).outcome == "denied"
-    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "denied"  # named, absent, and the binding says Deny
+    # Files are not the cluster: a parameter that is not among them may be there, and nothing is decided.
+    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "undetermined"
+    # Where the parameters given are all there are, a missing one is missing: Deny refuses and Allow skips.
+    assert vap.decide(p, [b], vap.Request(POD), [], complete=True).outcome == "denied"
     b["spec"]["paramRef"]["parameterNotFoundAction"] = "Allow"
-    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "not-matched"
+    assert vap.decide(p, [b], vap.Request(POD), [], complete=True).outcome == "not-matched"
+    assert vap.decide(p, [b], vap.Request(POD), []).outcome == "undetermined"
+    # A parameter written without a namespace is one of `default`, and not of whichever namespace asks.
+    stray = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "limits"}, "data": {"max": 0}}
+    del b["spec"]["paramRef"]["namespace"]
+    assert vap.decide(p, [b], vap.Request(POD), [stray]).outcome == "undetermined"
+
+
+def test_every_namespace_has_the_label_of_its_own_name() -> None:
+    """The API server sets ``kubernetes.io/metadata.name`` on every namespace, and nobody writes it in a file. A
+    binding that selects a namespace by name selects by it, as every compiled Kyverno ``Policy`` does."""
+    by_name = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "shop"}}}
+    p = _policy("false")
+    assert vap.decide(p, [_binding(matchResources=by_name)], vap.Request(POD, namespace=SHOP)).outcome == "denied"
+    other = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other"}}
+    assert vap.decide(p, [_binding(matchResources=by_name)], vap.Request(POD, namespace=other)).outcome == "not-matched"
+    reads = _policy('namespaceObject.metadata.labels["kubernetes.io/metadata.name"] != "shop"')
+    assert vap.decide(reads, [_binding()], vap.Request(POD, namespace=SHOP)).outcome == "denied"
+
+
+def test_a_policy_for_another_version_of_the_kind_is_not_said_to_look_away() -> None:
+    """``matchPolicy: Equivalent`` is the default: a rule for autoscaling/v2 is asked about a v1 autoscaler too, of
+    the object as converted. What that object holds is not in the file, so nothing is decided."""
+    hpa = {"apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+           "metadata": {"name": "h", "namespace": "shop"}, "spec": {"maxReplicas": 10}}  # fmt: skip
+    p = _policy("object.spec.maxReplicas <= 5")
+    rule = p["spec"]["matchConstraints"]["resourceRules"][0]
+    rule.update(apiGroups=["autoscaling"], apiVersions=["v2"], resources=["horizontalpodautoscalers"])
+    told = vap.decide(p, [_binding()], vap.Request(hpa))
+    assert told.outcome == "undetermined" and "another version" in told.unknown[0]
+    p["spec"]["matchConstraints"]["matchPolicy"] = "Exact"
+    assert vap.decide(p, [_binding()], vap.Request(hpa)).outcome == "not-matched"
+
+
+def test_a_kind_that_is_not_kubernetes_own_and_names_no_namespace_is_not_taken_for_cluster_wide() -> None:
+    widget = {"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "w"}}
+    p = _policy("false")
+    p["spec"]["matchConstraints"]["resourceRules"][0].update(apiGroups=["example.com"], resources=["widgets"])
+    chosen = {"namespaceSelector": {"matchLabels": {"env": "prod"}}}
+    told = vap.decide(p, [_binding(matchResources=chosen)], vap.Request(widget))
+    assert told.outcome == "undetermined" and "lives in a namespace" in told.unknown[0]
+
+
+def test_a_match_condition_that_is_false_wins_over_one_that_failed() -> None:
+    failing, false = {"name": "a", "expression": 'object.spec.nope == "x"'}, {"name": "b", "expression": "false"}
+    assert vap.decide(_policy("false", matchConditions=[failing, false]), [_binding()], vap.Request(POD)).outcome == (
+        "not-matched"
+    )
+    assert vap.decide(_policy("false", matchConditions=[false, failing]), [_binding()], vap.Request(POD)).outcome == (
+        "not-matched"
+    )
+    alone = vap.decide(_policy("true", matchConditions=[failing]), [_binding()], vap.Request(POD))
+    assert alone.outcome == "denied" and "match condition failed" in alone.violations[0].message
 
 
 def test_a_kind_that_is_not_built_in_is_a_guess_and_is_said_to_be() -> None:

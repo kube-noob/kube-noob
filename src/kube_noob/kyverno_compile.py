@@ -163,15 +163,21 @@ def wildcard(pattern: str, text: str) -> str:
     if "*" not in pattern and "?" not in pattern:
         return f"{text} == {q(pattern)}"
     body = pattern.strip("*")
-    if "*" not in body and "?" not in body and body:
-        if pattern == body + "*":
-            return f"{text}.startsWith({q(body)})"
-        if pattern == "*" + body:
-            return f"{text}.endsWith({q(body)})"
-        if pattern == "*" + body + "*":
-            return f"{text}.contains({q(body)})"
-    regex = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) if not c.isalnum() else c for c in pattern)
-    return f"{text}.matches({q('(?s)^' + regex + '$')})"
+    plain = "*" not in body and "?" not in body and body
+    if plain and pattern == body + "*":
+        matched = f"{text}.startsWith({q(body)})"
+    elif plain and pattern == "*" + body:
+        matched = f"{text}.endsWith({q(body)})"
+    elif plain and pattern == "*" + body + "*":
+        matched = f"{text}.contains({q(body)})"
+    else:
+        regex = "".join(
+            ".*" if c == "*" else "." if c == "?" else re.escape(c) if not c.isalnum() else c for c in pattern
+        )
+        matched = f"{text}.matches({q('(?s)^' + regex + '$')})"
+    # Kyverno's matcher gives up after 2^27 steps and then says no. A long pattern on a very long text gets there.
+    most = (1 << 26) // (len(pattern) + 1)
+    return matched if most >= 3_000_000 else f"(size({text}) > {most} ? {UNDECIDED} : {matched})"
 
 
 def _wildcard_matches(pattern: str, text: str) -> bool:
@@ -205,8 +211,11 @@ def _go_duration(text: str) -> int | None:
 def _go_quantity(text: str) -> cel.Quantity | None:
     try:
         return cel.Quantity(text)
-    except (cel.CelError, cel.Unsupported):
+    except cel.CelError:
         return None
+    except cel.Unsupported as exc:
+        # It is a quantity to Kyverno, and one this reader does not hold: compared as a text it would be let through.
+        raise Refused(f"the quantity {text[:40]!r} in a pattern, whose exponent is past what is followed") from exc
 
 
 def _holds(op: str, order: int) -> bool:
@@ -529,6 +538,9 @@ class _Pattern:
                 raise Refused("a pattern with the words Kyverno tells a skip by")
             if kind == "^" and (not isinstance(pattern[key], list) or len(pattern[key]) == 0):
                 raise Refused("an existence anchor ^() without a list of patterns, which Kyverno does not take")
+            if kind == "^" and [p for p in pattern[key] if not isinstance(p, dict)]:
+                # Kyverno walks the maps before it, and what they record decides between a failure and an error.
+                raise Refused("an existence anchor ^() with an item that is no map, which fails whatever the object")
             (anchors if kind in {"()", "^", "=", "X"} else plain).append((str(key), kind, name))
         # What has anchors inside goes first, last key first; the rest follows in order of its keys.
         front = [p for p in plain if p[1] == "<" or _has_anchors(pattern[p[0]])]
@@ -591,8 +603,6 @@ class _Pattern:
         if kind == "X":
             return f"({here} ? {NEGATED} : {PASS})"
         if kind == "^":
-            if [p for p in pattern if not isinstance(p, dict)]:  # Kyverno fails on the one that is no map
-                return f"({here} ? {FAIL} : {PASS})"
             found = str(PASS)
             for one in reversed(pattern):
                 e = self.names.new("e")
@@ -684,8 +694,6 @@ class _Pattern:
         if kind == "X" or (kind == "" and pattern == "*"):
             return self.plain(self.handler(kind, name, pattern, m, in_list))
         if kind == "^":
-            if [p for p in pattern if not isinstance(p, dict)]:
-                return self.plain(f"({here} ? {FAIL} : {PASS})")
 
             def each(at: int, record: str) -> str:
                 """One pattern after the other, each needing one element that meets it; the first without ends it."""
@@ -727,6 +735,42 @@ class _Pattern:
                     if "*" in str(k) or "?" in str(k):
                         raise Refused(f"a wildcard in a key of a {_anchor(str(tag))[1]} pattern")
         del in_list
+
+
+def _beneath(v: str, depth: int, names: _Names) -> str:
+    """Whether a text with the words Kyverno tells a skip by lies in a value or beneath it. Past the depth it may."""
+
+    def said(text: str) -> str:
+        return " || ".join(f"{text}.contains({q(w)})" for w in _SKIP_WORDS)
+
+    text = f"(type({v}) == string && ({said(v)}))"
+    if depth == 0:
+        return f"({text} || type({v}) == list || type({v}) == map)"
+    e, k = names.new("w"), names.new("w")
+    return (
+        f"({text} || (type({v}) == list && {v}.exists({e}, {_beneath(e, depth - 1, names)})) || "
+        f"(type({v}) == map && {v}.exists({k}, {said(k)} || {_beneath(f'{v}[{k}]', depth - 1, names)})))"
+    )
+
+
+def skip_words(pattern: Any, v: str, names: _Names) -> str:
+    """Whether the object holds, where the pattern looks, a text with the words Kyverno tells a skip by.
+
+    Kyverno puts the value that failed into its error and then reads the error's text to tell a skip from a failure,
+    so such an object "skips" a rule it fails. That matters where a failure lets something through: an update of an
+    object that failed before. With the words in it the object did not fail before, to Kyverno."""
+    if isinstance(pattern, dict):
+        parts = []
+        for key, sub in pattern.items():
+            name = _anchor(str(key))[1]
+            parts.append(f"({has(v, name)} && {skip_words(sub, at(v, name), names)})")
+        inside = " || ".join(parts) or "false"
+        return f"(type({v}) == map ? ({inside}) : {_beneath(v, 3, names)})"
+    if isinstance(pattern, list) and pattern:
+        e = names.new("w")
+        inside = " || ".join(skip_words(p, e, names) for p in pattern)
+        return f"(type({v}) == list ? {v}.exists({e}, {inside}) : {_beneath(v, 3, names)})"
+    return _beneath(v, 3, names)
 
 
 def pattern_status(pattern: Any, root: str, names: _Names | None = None, how: Reading | None = None) -> str:
@@ -811,6 +855,18 @@ def _selector(selector: Any, labels: str) -> str:
     if not isinstance(selector, dict):
         raise Refused("a selector that is no map")
     terms = []
+    given = {str(k): str(v) for k, v in (selector.get("matchLabels") or {}).items()}
+    for key, value in given.items():
+        # Kyverno checks the selector with each wildcard read as a 0, and takes no policy whose selector fails that.
+        plain_key, plain_value = (t.replace("*", "0").replace("?", "0") for t in (key, value))
+        if not _label_key(plain_key) or not _LABEL_VALUE.match(plain_value) or len(plain_value) > 63:
+            raise Refused(f"a selector with the label {key[:40]!r}: {value[:40]!r}, which Kubernetes does not take")
+        if any(c in key for c in "*?") and [k for k in given if k != key and _wildcard_matches(key, k)]:
+            raise Refused("a selector whose wildcard fits another of its labels: Kyverno then reads one of the two")
+    for e in selector.get("matchExpressions") or []:
+        key, values = str(e.get("key")), [str(v) for v in e.get("values") or []]
+        if not _label_key(key) or [v for v in values if not _LABEL_VALUE.match(v) or len(v) > 63]:
+            raise Refused(f"a selector with the expression on {key[:40]!r}, which Kubernetes does not take")
     for label, wanted in (selector.get("matchLabels") or {}).items():
         key, value = str(label), str(wanted)
         if any(c in key + value for c in "*?"):
@@ -912,11 +968,34 @@ def _block(block: Any, w: _Where, is_exclude: bool) -> str:
         raise Refused("a match on roles or clusterRoles, which Kyverno works out from the cluster's bindings")
     if who.get("subjects"):
         if w.nobody:
-            return "false"
-        terms.append(_subjects(who["subjects"]))
+            # Kyverno holds the old object to the rule as this user of this group, and a wildcard can fit them.
+            fits = [
+                s for s in who["subjects"]
+                if (s.get("kind") == "User" and _wildcard_matches(str(s.get("name") or ""), _NOBODY[0]))
+                or (s.get("kind") == "Group" and _wildcard_matches(str(s.get("name") or ""), _NOBODY[1]))
+                or (s.get("kind") == "ServiceAccount" and _wildcard_matches(
+                    f"system:serviceaccount:{s.get('namespace') or ''}:{s.get('name') or ''}", _NOBODY[0]))
+            ]  # fmt: skip
+            if not fits:
+                return "false"
+        else:
+            terms.append(_subjects(who["subjects"]))
     del is_exclude
     terms = [t for t in terms if t != "true"]
     return " && ".join(terms) or "true"
+
+
+#: Who Kyverno says asked, when it holds the old object of an update to a rule (handlers/validation/utils.go).
+_NOBODY = ("kyverno:kyverno-invalid-controller", "kyverno:invalidgroup")
+_LABEL_VALUE = re.compile(r"(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?\Z")
+_LABEL_NAME = re.compile(r"([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]\Z")
+
+
+def _label_key(key: str) -> bool:
+    prefix, slash, name = key.rpartition("/")
+    if slash and not (_DNS_NAME.match(prefix) and len(prefix) <= 253):
+        return False
+    return bool(_LABEL_NAME.match(name)) and len(name) <= 63
 
 
 def _bound(name: str, value: str, body: str) -> str:
@@ -1125,16 +1204,17 @@ def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
         is_cel = (rule.get("validate") or {}).get("cel") is not None
         prefix = "" if is_cel else "request."
         others = sorted(c for c in controllers if c != "CronJob" and c in CONTROLLERS)
-        for_controllers: Obj | None = None
-        if others:
-            for_controllers = copy.deepcopy(rule)
-            for_controllers["name"] = f"autogen-{name}"[:63]
-            _for_kinds(for_controllers, others, every_block=False)
-            if _wrap(for_controllers, "template"):
-                # Kyverno replaces object.spec, oldObject.spec, object.metadata and oldObject.metadata, in that order.
-                pairs = [(f"{prefix}{o}.{part}", f"{prefix}{o}.spec.template.{part}")
-                         for part in ("spec", "metadata") for o in ("object", "oldObject")]  # fmt: skip
-                made.append((_replace(for_controllers, pairs), name))
+        # The rule for the controllers is written even where CronJob is the only one named: Kyverno makes the rule
+        # for CronJobs out of it (generateCronJobRule), and so a CronJob alone still gets its rule.
+        written: Obj = copy.deepcopy(rule)
+        written["name"] = f"autogen-{name}"[:63]
+        _for_kinds(written, others or ["CronJob"], every_block=False)
+        for_controllers: Obj | None = written if _wrap(written, "template") else None
+        if for_controllers is not None and others:
+            # Kyverno replaces object.spec, oldObject.spec, object.metadata and oldObject.metadata, in that order.
+            pairs = [(f"{prefix}{o}.{part}", f"{prefix}{o}.spec.template.{part}")
+                     for part in ("spec", "metadata") for o in ("object", "oldObject")]  # fmt: skip
+            made.append((_replace(for_controllers, pairs), name))
         if "CronJob" in controllers and for_controllers is not None:
             for_cron = copy.deepcopy(for_controllers)
             for_cron["name"] = f"autogen-cronjob-{name}"[:63]
@@ -1149,12 +1229,21 @@ def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
 # -- a rule, compiled --------------------------------------------------------------------------------------------------
 
 
+_DNS_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z")
+
+
 def _name(*parts: str) -> str:
-    text = ".".join(p for p in parts if p).lower()
-    clean = re.sub(r"[^a-z0-9.-]+", "-", text).strip("-.")
-    clean = re.sub(r"\.{2,}", ".", clean)
-    if clean != text or len(clean) > 200:
-        clean = clean[:190].rstrip("-.") + "-" + hashlib.sha256(".".join(parts).encode()).hexdigest()[:8]
+    """A name the API server takes, for a policy and a rule whose names it may not: each part on its own, so that no
+    label starts or ends with a hyphen. Where a part had to be changed, or holds a dot of its own, a digest of the
+    parts as written keeps two names apart that would otherwise be one (``a.b`` / ``c`` and ``a`` / ``b.c``)."""
+    given = [p for p in parts if p]
+    labels = [re.sub(r"[^a-z0-9]+", "-", p.lower()).strip("-") for p in given]
+    clean = ".".join(label for label in labels if label)
+    if labels != given or len(clean) > 200 or not clean:
+        digest = hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:8]
+        clean = (clean[:190].rstrip("-.") or "rule") + "-" + digest
+    if not _DNS_NAME.match(clean) or len(clean) > 253:
+        raise Refused(f"a name that cannot be made into one Kubernetes takes: {clean[:60]!r}")
     return clean
 
 
@@ -1180,6 +1269,81 @@ def _unsupported(policy: Obj, rule: Obj) -> None:
     given = [k for k in ("pattern", "anyPattern", "deny", "foreach", "cel") if validate.get(k) is not None]
     if len(given) > 1:
         raise Refused(f"{given[0]} and {given[1]} in one rule, which Kyverno does not take")
+    if validate.get("assert") is not None:
+        raise Refused("an assert, which is not compiled")
+    _kyverno_takes(policy, rule)
+
+
+def _kyverno_takes(policy: Obj, rule: Obj) -> None:
+    """What Kyverno's own check of a policy refuses, so that no cluster ever ran it (pkg/validation/policy,
+    api/kyverno/v1). Not all of that check is here; what is here was met by asking Kyverno."""
+    spec, validate = policy.get("spec") or {}, rule.get("validate") or {}
+    for part in ("match", "exclude"):
+        for d in _descriptions(rule.get(part)):
+            if not isinstance(d, dict):
+                continue
+            kinds = [str(k) for k in d.get("kinds") or []]
+            if "*" in kinds:
+                if len(kinds) > 1:
+                    raise Refused("the kind * beside another kind, which Kyverno does not take")
+                if spec.get("background", True) is not False:
+                    raise Refused(
+                        "the kind * in a policy that also runs in the background, which Kyverno does not take"
+                    )
+                bodies = [validate.get("pattern"), *(validate.get("anyPattern") or [])]
+                if [k for b in bodies if isinstance(b, dict) for k in b if k != "metadata"]:
+                    raise Refused("the kind * with a pattern that looks past metadata, which Kyverno does not take")
+            if policy.get("kind") == "Policy" and d.get("namespaces"):
+                raise Refused("namespaces in a policy of one namespace, which Kyverno does not take")
+    if _matches_nothing(rule):
+        raise Refused("an exclude that takes away all the rule matches, which Kyverno does not take")
+
+
+def _matches_nothing(rule: Obj) -> bool:
+    """``ValidateMatchExcludeConflict``: Kyverno's own test for a rule that "is matching an empty set"."""
+    match, exclude = rule.get("match") or {}, rule.get("exclude")
+    if not isinstance(exclude, dict) or not isinstance(match, dict) or exclude.get("all") or match.get("all"):
+        return False
+    if match.get("any") and exclude.get("any"):
+        return any(a == b for a in match["any"] for b in exclude["any"])
+    if not any(exclude.get(k) for k in ("resources", "subjects", "roles", "clusterRoles")):
+        return False
+    wanted, taken = match.get("resources") or {}, exclude.get("resources") or {}
+    if not isinstance(wanted, dict) or not isinstance(taken, dict):
+        return False
+
+    def covers(key: str, of_match: Obj, of_exclude: Obj) -> bool:
+        """An exclude that names some is no conflict unless the match names only those."""
+        mine, theirs = of_exclude.get(key) or [], of_match.get(key) or []
+        return not mine or (bool(theirs) and all(t in mine for t in theirs))
+
+    if not covers("roles", match, exclude) or not covers("clusterRoles", match, exclude):
+        return False
+    if exclude.get("subjects") and (not match.get("subjects") or not covers("subjects", match, exclude)):
+        return False
+    if taken.get("name") and not _wildcard_matches(str(taken["name"]), str(wanted.get("name") or "")):
+        return False
+    if taken.get("names"):
+        return any(_wildcard_matches(str(e), str(m)) for m in wanted.get("names") or [] for e in taken["names"])
+    if not covers("namespaces", wanted, taken) or not covers("kinds", wanted, taken):
+        return False
+    for which in ("selector", "namespaceSelector"):
+        ours, theirs = wanted.get(which), taken.get(which)
+        if (ours is None) != (theirs is None):
+            return False
+        if isinstance(ours, dict) and isinstance(theirs, dict):
+            if theirs.get("matchExpressions") and (
+                not ours.get("matchExpressions")
+                or [e for e in ours["matchExpressions"] if e not in theirs["matchExpressions"]]
+            ):
+                return False
+            if theirs.get("matchLabels") and (
+                not ours.get("matchLabels")
+                or [k for k, v in ours["matchLabels"].items() if theirs["matchLabels"].get(k) != v]
+            ):
+                return False
+    ours, theirs = wanted.get("annotations"), taken.get("annotations")
+    return (ours is None) == (theirs is None) and (ours is None or ours == theirs)
     for word in ("verifyImages", "mutate", "generate"):
         if rule.get(word):
             raise Refused(f"a {word} rule")
@@ -1235,7 +1399,7 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     # A failure is an error to Kyverno where an anchor's key was in no object it walked. An error refuses whatever
     # the rule's action is, unless the policy says failurePolicy: Ignore; a failure refuses only when it is enforced.
     can_error = which == "pattern" and uses(body, "()", "^")
-    errors_refuse = can_error and str(spec.get("failurePolicy") or "Fail") != "Ignore"
+    errors_refuse = can_error and _failure_policy(spec) != "Ignore"
     if can_error and any(isinstance(v, list) for v in _values(body)):
         c.notes.append("needs a Kubernetes whose CEL has comprehensions with an index (transformList): 1.33 or newer")
 
@@ -1259,7 +1423,16 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
         before = match_expression(rule, _Where("oldObject", "CREATE", nobody=True), namespace)
         if before != "false":
             variables.append({"name": "before", "expression": status("oldObject")})
-            was_wrong = f'request.operation == "UPDATE" && oldObject != null && variables.before == {FAIL}'
+            # ...unless the old object holds the words Kyverno tells a skip by, where the pattern looks: to Kyverno
+            # such an object did not fail, and the update is refused.
+            taint = " || ".join(
+                skip_words(p, "oldObject", _Names()) for p in (body if which == "anyPattern" else [body])
+            )
+            variables.append({"name": "skipwords", "expression": taint})
+            was_wrong = (
+                f'request.operation == "UPDATE" && oldObject != null && variables.before == {FAIL} && '
+                "!variables.skipwords"
+            )
             # Where the rule matches by kind alone, the old object is matched whenever the new one is.
             was_wrong += "" if before in {"true", matched} else f" && ({before})"
             passed = f"{passed} || ({was_wrong})"
@@ -1285,6 +1458,13 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
         refusing["variables"] = variables[:1]
         refusing["validations"] = [{"expression": no_error, "message": _message(validate, c.rule)}]
         c.objects += _objects(c, policy, rule, refusing, ["Deny"], suffix="on-error")
+
+
+def _failure_policy(spec: Obj) -> str:
+    """``GetFailurePolicy``: what the policy says of its webhook comes before what it says of itself."""
+    webhook = spec.get("webhookConfiguration")
+    said = (webhook.get("failurePolicy") if isinstance(webhook, dict) else None) or spec.get("failurePolicy")
+    return "Ignore" if str(said or "Fail") == "Ignore" else "Fail"
 
 
 def _values(pattern: Any) -> Iterable[Any]:
