@@ -525,7 +525,7 @@ class _Conditions:
             body = getattr(self.ops, method)(key, value)
         out = f"({body} ? {TRUE} : {FALSE})"
         for n, val in reversed(held):
-            inner = f"(size({n}) == 0 ? {ERROR} : {out})" if val.miss else out
+            inner = f"(size({n}) != 1 ? {ERROR} : {out})" if val.miss else out
             out = f"[{val.cel}].map({n}, {inner})[0]"
         return out
 

@@ -1508,7 +1508,10 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
             try:
                 if vap.variables(policy, req).get("status") == ERROR:
                     return "error", "Kyverno has an error here: a variable or an anchor's key that is not in the object"
-            except (cel.CelError, cel.Unsupported):
+            except cel.CelError as exc:
+                if "has an error here" in str(exc):
+                    return "error", "Kyverno's JMESPath has an error here: a function given what it does not take"
+            except cel.Unsupported:
                 pass
         return "fail", "; ".join(v.message for v in d.violations)
     if c.how in {"pattern", "anyPattern", "deny"}:

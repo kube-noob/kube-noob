@@ -142,7 +142,9 @@ def test_projections_filters_and_pipes_read_as_kyvernos_jmespath_reads_them() ->
     [
         ("images.containers", "images"),
         ("request.userInfo.username", "request.userInfo"),
-        ("length(request.object.a)", "a function"),
+        ("sum(request.object.a)", "the function sum"),
+        ("length(request.object.a, request.object.b)", "length with 2 arguments"),
+        ("request.object.a.keys(@)[0]", "order is left to chance"),
         ("request.object.a.*", "values of a map"),
         ("request.object.a[0:2]", "a slice"),
         ("request", "request as a value"),

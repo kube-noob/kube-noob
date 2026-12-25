@@ -356,6 +356,15 @@ class Conditions:
             return r.choice(["`5`", "'a'", '`["a", "b"]`', "`null`", "`true`", "`{}`"])
         elif roll < 0.84:
             path = "request.oldObject." + key()
+        elif roll < 0.97:
+            text, json_ = r.choice(["a", "1", "b"]), r.choice(["1", "true", "[]"])
+            path = r.choice([
+                f"length({path})", f"{path}.keys(@)", f"{path}.values(@)", f"keys({path}) | length(@)",
+                f"contains({path}, '{text}')", f"contains({path}, `{json_}`)", f"{path}.keys(@)[?contains(@, 'a')]",
+                f"regex_match('^[a-c]+$', {path})", f"{path}[].regex_match('1', @)", f"length({path}) > `1`",
+                f"{path}.values(@)[]", f"regex_match('[0-9', {path})", f"contains(keys({path}), '{key()}')",
+                f"length({path}[])",
+            ])  # fmt: skip
         if r.random() < 0.45:
             path += " || " + r.choice(["''", "'a'", "`[]`", "`0`", "`false`", "'1'", "`{}`", "request.object." + key()])
         return path
@@ -423,23 +432,38 @@ def fuzz_conditions(
         objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
                     **{k: patterns.value(1) for k in patterns.r.sample(KEYS, patterns.r.randint(0, 4))}}
                    for i in range(60)]  # fmt: skip
+        fell: set[str] = set()
         with tempfile.TemporaryDirectory() as tmp:
             pp, rp = Path(tmp) / "policy.yaml", Path(tmp) / "resources.yaml"
-            pp.write_text("\n---\n".join(json.dumps(p) for p in policies), encoding="utf-8")
             rp.write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
-            told = oracle(kyverno, pp, [rp], None)
-            said = subprocess.run([kyverno, "apply", str(pp), "--resource", str(rp)], capture_output=True, text=True,
-                                  timeout=300, check=False).stdout  # fmt: skip
-        if isinstance(told, str):
-            totals["rounds Kyverno gave no report for"] += 1
-            listed["no report"].append([f"seed {seed + n}", told])
-            continue
+
+            def ask(some: list[Obj], pp: Path = pp, rp: Path = rp) -> tuple[dict[Key, str] | str, str]:
+                pp.write_text("\n---\n".join(json.dumps(p) for p in some), encoding="utf-8")
+                shown = subprocess.run([kyverno, "apply", str(pp), "--resource", str(rp)], capture_output=True,
+                                       text=True, timeout=300, check=False).stdout  # fmt: skip
+                return oracle(kyverno, pp, [rp], None), shown
+
+            told, said = ask(policies)
+            if isinstance(told, str):
+                # One rule can make Kyverno's command line fall over, and it then says nothing of the other 39.
+                told, said = {}, ""
+                for policy in policies:
+                    one, shown = ask([policy])
+                    if isinstance(one, str):
+                        fell.add(policy["metadata"]["name"])
+                        totals["made-up conditions Kyverno's command line falls over on"] += 1
+                        listed["no report"].append([f"seed {seed + n}", json.dumps(policy["spec"]["rules"][0]), one])
+                    else:
+                        told.update(one)
+                        said += shown
         # The policies Kyverno's own check does not take: it names them, and no cluster would have run them.
         refused = set(re.findall(r"^\d+\. (c\d+-\d+): ", said, re.MULTILINE))
         kept = []
         for policy, rule in zip(policies, rules, strict=True):
             name = policy["metadata"]["name"]
             c = kc.compile_policy(policy, cli=True)[0]
+            if name in fell:
+                continue
             if name in refused:
                 totals["made-up conditions Kyverno does not take" + (", and yet compiled" if c.objects else "")] += 1
                 if c.objects:

@@ -354,6 +354,8 @@ def parse(text: str) -> Node:
 
 #: The expression that fails on purpose where Kyverno's answer cannot be followed; a failing policy refuses.
 UNDECIDED = '{}["kube-noob cannot tell how Kyverno 1.19 reads this value, so it is refused"]'
+#: The expression that fails where Kyverno's JMESPath has an error of its own, which ends the rule in an error.
+FAILS = '{}["Kyverno 1.19 has an error here, and so the rule ends in one"]'
 _OPERATIONS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
 
 
@@ -393,6 +395,13 @@ class Val:
     where: str = ""
     #: "map" where it is surely a map, "map?" where it is that or null.
     shape: str = ""
+    #: A list in an order Kyverno leaves to chance: the keys or the values of a map.
+    unordered: bool = False
+    #: It can end in an error of Kyverno's own, which is an error of the rule.
+    fails: bool = False
+    #: With ``miss``: the list can also be of two, which is such an error held as a value. A path hands it up as it
+    #: does a field that is not there, and a filter or a flatten takes it for null.
+    errs: bool = False
 
 
 def _q(text: str) -> str:
@@ -454,7 +463,19 @@ class Writer:
             raise Unwritten("request as a value, with all that Kyverno puts in it")
         if not val.miss:
             return val.cel
+        if val.errs:
+            return self.let(
+                val.cel, lambda o: f"(size({o}) == 0 ? dyn(null) : (size({o}) == 2 ? {FAILS} : {o}[0]))", "o"
+            )
         return self.let(val.cel, lambda o: f"(size({o}) == 0 ? dyn(null) : {o}[0])", "o")
+
+    def swallowed(self, val: Val) -> str:
+        """The value where a filter or a flatten reads it: any error at all is null to them."""
+        if val.where:
+            raise Unwritten("request as a value, with all that Kyverno puts in it")
+        if not val.miss:
+            return val.cel
+        return self.let(val.cel, lambda o: f"(size({o}) == 1 ? {o}[0] : dyn(null))", "o")
 
     def unsure(self, vals: tuple[Val, ...], names: tuple[str, ...], then: str) -> str:
         """``then``, unless a number of the object is in it where Kyverno holds such numbers in more ways than one."""
@@ -470,7 +491,7 @@ class Writer:
         made = getattr(self, "_" + node.kind, None)
         if made is None:
             words = {"valueprojection": "a projection over the values of a map, whose order Kyverno leaves to chance",
-                     "slice": "a slice", "expref": "an expression handed to a function", "function": "a function",
+                     "slice": "a slice", "expref": "an expression handed to a function",
                      "multihash": "a hash", "pair": "a hash"}  # fmt: skip
             raise Unwritten(words.get(node.kind, node.kind))
         return made(node, cur)  # type: ignore[no-any-return]
@@ -511,13 +532,22 @@ class Writer:
             if left.cel.isidentifier():
                 return self.write(right, left)
             name = self.names.new("j")
-            made = self.write(right, Val(name, objnum=left.objnum, shape=left.shape))
-            return Val(f"[{left.cel}].map({name}, {made.cel})[0]", made.miss, made.objnum, made.texts)
+            made = self.write(right, Val(name, objnum=left.objnum, shape=left.shape, unordered=left.unordered))
+            return Val(
+                f"[{left.cel}].map({name}, {made.cel})[0]",
+                made.miss,
+                made.objnum,
+                made.texts,
+                unordered=made.unordered,
+                fails=left.fails or made.fails,
+                errs=made.errs,
+            )
         o, name = self.names.new("o"), self.names.new("j")
-        made = self.write(right, Val(name, objnum=left.objnum))
+        made = self.write(right, Val(name, objnum=left.objnum, unordered=left.unordered))
         inner = made.cel if made.miss else f"[{made.cel}]"
-        cel = f"[{left.cel}].map({o}, size({o}) == 0 ? [] : [{o}[0]].map({name}, {inner})[0])[0]"
-        return Val(cel, True, made.objnum)
+        cel = f"[{left.cel}].map({o}, size({o}) != 1 ? {o} : [{o}[0]].map({name}, {inner})[0])[0]"
+        errs = left.errs or made.errs
+        return Val(cel, True, made.objnum, unordered=made.unordered, fails=left.fails or made.fails, errs=errs)
 
     def _sub(self, node: Node, cur: Val) -> Val:
         return self._chain(self.write(node.children[0], cur), node.children[1])
@@ -535,6 +565,8 @@ class Writer:
     _current = _identity
 
     def _index(self, node: Node, cur: Val) -> Val:
+        if cur.unordered:
+            raise Unwritten("an element by its place among the keys or values of a map, whose order is left to chance")
         c, n = self._value(cur).cel, int(node.value)
         found = (
             f"(size({c}) > {n} ? {c}[{n}] : dyn(null))"
@@ -554,7 +586,13 @@ class Writer:
         texts = None
         if left.texts is not None and right.texts is not None:
             texts = tuple(dict.fromkeys([*(t for t in left.texts if t), *right.texts]))
-        return Val(cel, objnum=left.objnum or right.objnum, texts=texts)
+        return Val(
+            cel,
+            objnum=left.objnum or right.objnum,
+            texts=texts,
+            unordered=left.unordered or right.unordered,
+            fails=left.fails or right.fails,
+        )
 
     def _and(self, node: Node, cur: Val) -> Val:
         left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
@@ -564,11 +602,18 @@ class Writer:
             cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? [{v}] : {right.cel})")
         else:
             cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {v} : {right.cel})")
-        return Val(cel, right.miss, left.objnum or right.objnum)
+        return Val(
+            cel,
+            right.miss,
+            left.objnum or right.objnum,
+            unordered=left.unordered or right.unordered,
+            fails=left.fails or right.fails,
+            errs=right.errs,
+        )
 
     def _not(self, node: Node, cur: Val) -> Val:
         inner = self.write(node.children[0], cur)
-        return Val(self.let(self.plain(inner), lambda v: f"dyn({falsey(v)})"))
+        return Val(self.let(self.plain(inner), lambda v: f"dyn({falsey(v)})"), fails=inner.fails)
 
     def _compare(self, node: Node, cur: Val) -> Val:
         left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
@@ -581,22 +626,30 @@ class Writer:
                 made = f"({is_number(a)} && {is_number(b)} ? dyn({a} {op} {b}) : dyn(null))"
             return self.unsure((left, right), (a, b), made)
 
-        return Val(self.let(self.plain(left), lambda a: self.let(self.plain(right), lambda b: both(a, b))))
+        if op not in {"==", "!="} or not (left.unordered or right.unordered):
+            cel = self.let(self.plain(left), lambda a: self.let(self.plain(right), lambda b: both(a, b)))
+            return Val(cel, fails=left.fails or right.fails)
+        raise Unwritten("a comparison of the keys or values of a map, whose order Kyverno leaves to chance")
 
     def _pipe(self, node: Node, cur: Val) -> Val:
         left = self.write(node.children[0], cur)
         name = self.names.new("j")
-        made = self.write(node.children[1], Val(name, objnum=left.objnum))
-        return Val(f"[{self.plain(left)}].map({name}, {self.plain(made)})[0]", objnum=made.objnum)
+        made = self.write(node.children[1], Val(name, objnum=left.objnum, unordered=left.unordered))
+        return Val(
+            f"[{self.plain(left)}].map({name}, {self.plain(made)})[0]",
+            objnum=made.objnum,
+            unordered=made.unordered,
+            fails=left.fails or made.fails,
+        )
 
     def _flatten(self, node: Node, cur: Val) -> Val:
         inner = self.write(node.children[0], cur)
         e = self.names.new("e")
         cel = self.let(
-            self.plain(inner),
+            self.swallowed(inner),
             lambda v: f"(type({v}) == list ? dyn({v}.map({e}, type({e}) == list ? {e} : [{e}]).flatten()) : dyn(null))",
         )
-        return Val(cel, objnum=inner.objnum)
+        return Val(cel, objnum=inner.objnum, unordered=inner.unordered, fails=inner.fails)
 
     def _each(self, source: str, e: str, made: Val, keep: str = "") -> str:
         """Every element's value, those that are null or not there left out, as a projection gathers them."""
@@ -612,7 +665,7 @@ class Writer:
         e = self.names.new("e")
         made = self.write(node.children[1], Val(e, objnum=left.objnum))
         cel = self.let(self.plain(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made)}) : dyn(null))")
-        return Val(cel, objnum=left.objnum or made.objnum)
+        return Val(cel, objnum=left.objnum or made.objnum, unordered=left.unordered, fails=left.fails or made.fails)
 
     def _filter(self, node: Node, cur: Val) -> Val:
         left = self.write(node.children[0], cur)
@@ -621,16 +674,84 @@ class Writer:
         made, test = self.write(node.children[1], element), self.write(node.children[2], element)
         keep = self.let(self.plain(test), lambda t: f"!{falsey(t)}")
         cel = self.let(
-            self.plain(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made, keep)}) : dyn(null))"
+            self.swallowed(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made, keep)}) : dyn(null))"
         )
-        return Val(cel, objnum=left.objnum or made.objnum)
+        return Val(
+            cel,
+            objnum=left.objnum or made.objnum,
+            unordered=left.unordered,
+            fails=left.fails or made.fails or test.fails,
+        )
+
+    def _function(self, node: Node, cur: Val) -> Val:
+        """The few functions written here. An argument of the wrong type is an error in Kyverno, and fails here."""
+        name, args = str(node.value), [self.write(child, cur) for child in node.children]
+        arity = {"length": 1, "keys": 1, "values": 1, "contains": 2, "regex_match": 2}
+        if name not in arity:
+            raise Unwritten(f"the function {name}")
+        if len(args) != arity[name]:
+            raise Unwritten(f"{name} with {len(args)} arguments, which Kyverno does not take")
+        wrong = "[dyn(null), 1]"  # an argument of a type the function does not take: an error, held as a value
+        if name == "length":
+
+            def sized(v: str) -> str:
+                fits = f"type({v}) == string || type({v}) == list || type({v}) == map"
+                return f"({fits} ? [dyn(double(size({v})))] : {wrong})"
+
+            return Val(self.let(self.plain(args[0]), sized), miss=True, fails=True, errs=True)
+        if name in {"keys", "values"}:
+            k = self.names.new("k")
+
+            def listed(v: str) -> str:
+                each = k if name == "keys" else f"{v}[{k}]"
+                return f"(type({v}) == map ? [dyn({v}.map({k}, {each}))] : {wrong})"
+
+            objnum = name == "values" and args[0].objnum
+            cel = self.let(self.plain(args[0]), listed)
+            return Val(cel, miss=True, objnum=objnum, unordered=True, fails=True, errs=True)
+        if name == "contains":
+            i = self.names.new("i")
+
+            def found(subject: str, wanted: str) -> str:
+                # Go compares two values of an interface: the same type and the same value. A map or a list there
+                # cannot be compared at all.
+                among = self.unsure((args[0], args[1]), (subject, wanted), f"{subject}.exists({i}, {i} == {wanted})")
+                held = f"(type({wanted}) == map || type({wanted}) == list ? {UNDECIDED} : {among})"
+                text = f"(type({wanted}) == string ? {subject}.contains({wanted}) : false)"
+                return (
+                    f"(type({subject}) == string ? [dyn({text})] : (type({subject}) == list ? [dyn({held})] : {wrong}))"
+                )
+
+            cel = self.let(self.plain(args[0]), lambda s: self.let(self.plain(args[1]), lambda w: found(s, w)))
+            return Val(cel, miss=True, fails=True, errs=True)
+        pattern = node.children[0]
+        if pattern.kind != "literal" or not isinstance(pattern.value, str):
+            raise Unwritten("regex_match with a pattern that is not written out")
+        if len(pattern.value) > 1024:
+            raise Unwritten("regex_match with a pattern of more than 1024 characters, which Kyverno does not take")
+        from kube_noob import cel as reader
+
+        try:
+            reader.evaluate(f'"".matches({_q(pattern.value)})', {})
+        except reader.CelError as exc:
+            raise Unwritten(f"regex_match with a pattern Go does not take: {exc}") from exc
+        except reader.Unsupported:
+            pass  # the API server reads it; from files it is then not told
+        regex = _q(pattern.value)
+
+        def matched(v: str) -> str:
+            # A number is written out by Kyverno as a 32-bit float before it is matched: not followed.
+            number = f"(type({v}) == int || type({v}) == double ? {UNDECIDED} : {wrong})"
+            return f"(type({v}) == string ? [dyn({v}.matches({regex}))] : {number})"
+
+        return Val(self.let(self.plain(args[1]), matched), miss=True, fails=True, errs=True)
 
     def _multilist(self, node: Node, cur: Val) -> Val:
         c = self._value(cur)
         items = [self.write(child, c) for child in node.children]
         body = "[" + ", ".join(f"dyn({self.plain(i)})" for i in items) + "]"
         cel = body if c.shape == "map" else f"({c.cel} == null ? dyn(null) : dyn({body}))"
-        return Val(cel, objnum=any(i.objnum for i in items))
+        return Val(cel, objnum=any(i.objnum for i in items), fails=any(i.fails for i in items))
 
 
 def write(text: str, world: World, names: Any) -> Val:
