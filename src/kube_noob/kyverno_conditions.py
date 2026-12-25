@@ -483,7 +483,7 @@ class _Conditions:
     def operand(self, raw: Any) -> Operand | Val:
         """A side of a condition: a literal, or the value of the one ``{{ }}`` it is."""
         if not has_variables(raw):
-            return Operand(f"dyn({kj.literal(raw)})", lit=raw)
+            return Operand(f"dyn({kj.literal(raw)})", lit=raw, texts=(raw,) if isinstance(raw, str) else None)
         if not isinstance(raw, str) or not _WHOLE.match(raw) or "$(" in raw:
             raise Unwritten("a value with a variable inside a longer text, or inside a list or a map")
         text = raw.replace("{{", "").replace("}}", "").strip(kc._GO_SPACE)
