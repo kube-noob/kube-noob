@@ -666,6 +666,13 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     kubelet = tmp_path / "kubelet.json"
     asked = {"apiVersion": "kubelet.config.k8s.io/v1beta1", "kind": "KubeletConfiguration", HOSTILE: 1}
     kubelet.write_text(json.dumps({**asked, "clusterDomain": HOSTILE, "readOnlyPort": 1}))
+    machine = tmp_path / "machine.json"
+    pool = {
+        "apiVersion": "machineconfiguration.openshift.io/v1",
+        "kind": "MachineConfig",
+        "metadata": {"name": HOSTILE},
+    }
+    machine.write_text(json.dumps({**pool, "spec": {"kernelArguments": [f'lsm="{HOSTILE}"']}}))
     signatures = tmp_path / "policy.json"
     accepts = [{"type": "insecureAcceptAnything"}]
     asks = {"default": [{"type": "reject"}], "transports": {"docker": {HOSTILE: accepts}}}
@@ -792,6 +799,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "GD": str(guarded),
         "ND": str(nodes),
         "KU": str(kubelet),
+        "MK": str(machine),
         "SG": str(signatures),
         "PL": str(placed),
         "PD": str(pods),
@@ -888,6 +896,8 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--format", "yaml", "--signature-policy", "SG"],
         ["--format", "json", "--signature-policy", "SG"],
     ],
+    # A MachineConfig with the hostile name, which asks for an argument with it.
+    "posture host": [["-f", "MK"], ["--format", "yaml", "-f", "MK"], ["--format", "json", "-f", "MK"]],
     # A setting with the hostile name, and one with it as its value.
     "posture kubelet": [
         ["--kubelet-config", "KU"],
@@ -1052,6 +1062,7 @@ NOT_DRIVEN: dict[str, str] = {
             "build contents",
             "build audit",
             "build fits",
+            "build diff",
             "build history",
             "code report",
             "exceptions check",

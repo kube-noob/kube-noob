@@ -2209,6 +2209,48 @@ MEDIUM the kubelet does not read 10-pids.yaml
 It exits 0 when nothing was found, 1 for a finding and 5 when a source is missing or cannot be read. CI gives a real
 kubelet different files, drop-in files and flags, and holds the answer to what the kubelet then says it uses.
 
+### What does the machine under the pods leave open?
+
+Somebody measured that the database runs faster with `mitigations=off`, and it went into the MachineConfig of every worker.
+Since then a program in any pod can read the memory of the others. On another cluster one pod with a leak took the whole
+node down, because nothing was set aside for the node itself. No manifest shows either.
+
+```bash
+cat /proc/cmdline > cmdline                                                    # on the node
+grep -H . /sys/devices/system/cpu/vulnerabilities/* > holes.txt                # on the node
+cat /sys/kernel/security/lsm > lsm                                             # on the node
+kubectl get --raw /api/v1/nodes/NODE/proxy/configz > configz.json
+kube-noob posture host --kernel-cmdline cmdline --vulnerabilities holes.txt --security-modules lsm --configz configz.json
+
+oc get machineconfigs -o yaml > mc.yaml && kube-noob posture host -f mc.yaml   # before a node has it
+```
+
+```text
+HIGH mitigations=off switches off protection against holes of the processor
+  The kernel says it is open to: mds, meltdown, spectre_v2. ...
+MEDIUM no memory is set aside for the node itself
+MEDIUM one pod can take every process number of the node
+```
+
+- **The kernel's command line:** switches for holes of the processor, SELinux, AppArmor, auditing, address randomization,
+  write protection of the kernel, SMEP and SMAP. Other arguments are never printed.
+- **Whether a switch matters here:** the kernel says of each hole whether it is open. A switch for a hole this processor
+  does not have is told and is no finding. A hole that is open although no argument explains it, mostly for want of newer
+  microcode, is one low finding. Virtual machines of cloud providers often have one: accept it if it is theirs to mend.
+  Without that file the answer is not determined.
+- **Whether SELinux or AppArmor is left:** `selinux=0` is nothing to a node that runs AppArmor, and `apparmor=1` starts
+  nothing. The list of modules that run settles it. On a node with SELinux add `--selinux-enforce` with a copy of
+  `/sys/fs/selinux/enforce`, which says whether it only writes down what it would refuse.
+- **A node its pods can starve:** no memory in `systemReserved` or `kubeReserved`, no `podPidsLimit` and no `pid` set
+  aside, a limit on all pods that is not enforced, and an `evictionHard` that names some signals and so switches the
+  others off. A cluster as kubeadm makes it has the first two. Whether an amount is enough is not judged.
+- Without `configz`, give the kubelet's own files with `--cmdline`, `--kubelet-config` and `--drop-ins`, as for
+  `posture kubelet`.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI boots a kernel with other
+arguments and holds the answers to what it then says of itself, and holds those about a kubelet to the limits of the
+cgroup that all pods are in.
+
 ### What does this node's container runtime let through?
 
 The manifests are clean and the policies hold. On the node, somebody opened containerd on a TCP port for a debugging
@@ -2280,6 +2322,36 @@ MEDIUM default/miner is started from a file on worker-2, and not on the other no
 
 It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI lets a real node label itself
 with its own credentials and take another node's pod, and holds 18 labels to what the API server allows.
+
+### What does this new version of the image bring?
+
+One line changed in the Containerfile. The base image moved as well, a mirror served an older library, and a script fetched
+an agent that nobody asked for. The scan of the new image says what holes it has and not that any of this happened.
+
+```bash
+skopeo copy docker://registry.example.com/web:1.4 oci:old && skopeo copy docker://registry.example.com/web:1.5 oci:new
+kube-noob build diff --before old --after new
+kube-noob build diff --before old --after new --base debian/            # and what came with the base image
+```
+
+```text
+  dpkg packages: 88 -> 89 (1 added, 12 newer, 1 older)
+    + libpsl5 0.21.2-1 (added above the base image)
+    < libssl3 3.0.15-1~deb12u1 -> 3.0.11-1~deb12u2 (from the base image)
+  HIGH 1 file of a package differ, and the package is the same version
+  MEDIUM 1 new program on PATH that no package owns
+```
+
+- **Packages:** what was added, removed or updated is listed, and one that went back to an older version is a finding.
+- **Files somebody wrote over:** the package has the same version in both images and its program or library differs.
+- **Programs without a package:** a scanner that looks up packages does not see them, and nobody updates them.
+- **Rights, ports and user:** everything `build contents` finds in the new one and not in the old one, a new port, and an
+  image that now runs as root.
+- **Base or app:** `--base` takes the layout of the base image and says which part brought each change.
+- Packages of Python, Node or Java are files here. `build contents --packages` lists what dpkg, apk or rpm installed.
+
+It exits 0 when there is nothing to look at, 1 for a finding and 5 when something was not settled. CI holds the packages it
+reads and the order of their versions to dpkg, apk and rpm in real images.
 
 ### Does this image have what the pod asks it to run?
 
