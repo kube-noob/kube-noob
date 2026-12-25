@@ -1682,8 +1682,14 @@ _ORDER: dict[str, Callable[[float, float], bool]] = {
     "lessthanorequals": operator.le,
 }
 _SETS = ("in", "anyin", "allin", "notin", "anynotin", "allnotin")
-_OLD_DURATIONS = ("durationgreaterthan", "durationgreaterthanorequals", "durationlessthan",
-                  "durationlessthanorequals")  # fmt: skip
+_OLD_DURATIONS: dict[str, Callable[[float, float], bool]] = {
+    "DurationGreaterThan": operator.gt,
+    "DurationGreaterThanOrEquals": operator.ge,
+    "DurationLessThan": operator.lt,
+    "DurationLessThanOrEquals": operator.le,
+}
+#: ``InRangeRegex``: a text such as ``1-10``, which the set operators take for a range.
+_RANGE = re.compile(r"([-|+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)-([-|+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)", re.ASCII)
 
 
 def _is_whole(v: Any) -> bool:
@@ -1848,6 +1854,126 @@ def _ordered(word: str, key: Any, value: Any) -> bool:
     return False
 
 
+def _old_duration(said: str, key: Any, value: Any) -> bool:
+    """``DurationOperatorHandler``: both sides as durations, a number as so many whole seconds."""
+
+    def length(side: Any) -> int | None:
+        if isinstance(side, str):
+            return _duration(side)
+        if _is_whole(side):
+            return _wrap(int(side) * 1_000_000_000)
+        return (
+            _wrap(_go_int(side, "a number compared with a duration") * 1_000_000_000) if type(side) is float else None
+        )
+
+    mine = length(key)
+    theirs = length(value) if mine is not None else None
+    return mine is not None and theirs is not None and bool(_OLD_DURATIONS[said](mine, theirs))
+
+
+def _sprint(value: Any) -> str | None:
+    """``toElement``: a text, a number or a truth value as Go prints it (``%v``); None for what no text stands for."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if _is_whole(value):
+        return str(int(value))
+    if type(value) is float:
+        if value == 0:
+            return "-0" if math.copysign(1.0, value) < 0 else "0"
+        if math.isnan(value) or math.isinf(value):
+            return "NaN" if math.isnan(value) else "+Inf" if value > 0 else "-Inf"
+        digits, _, power = repr(value).partition("e")
+        if not power:
+            return digits.removesuffix(".0")
+        if 0 <= int(power) < 21:  # Python turns to an exponent at 1e16, Go at 1e21
+            head, _, tail = digits.partition(".")
+            return head + tail.ljust(int(power), "0")
+        return f"{digits}e{power[0] if power[0] in '+-' else '+'}{power.lstrip('+-').rjust(2, '0')}"
+    return None
+
+
+def _either_way(a: str | None, b: str | None) -> bool:
+    """``wildcardElements``: each may be the pattern of the other, and what no text stands for meets ``*`` alone."""
+    if a is None or b is None:
+        known = b if a is None else a
+        return known is not None and known != "" and not known.strip("*")
+    return _wildcard(a, b) or _wildcard(b, a)
+
+
+def _within(text: str, span: re.Match[str]) -> bool:
+    """A text held to a range such as ``1-10``. Followed where all three are plain quantities."""
+    sides = [text, span.group(1), span.group(2)]
+    if any(s != "0" and _duration(s) is not None for s in sides):
+        raise NotFollowed("a range of durations in a set")
+    amount, low, high = (_quantity(s) for s in sides)
+    if low is None or high is None:
+        raise NotFollowed("a range in a set whose ends are no quantities")
+    if amount is None:
+        return False
+    return bool(low.amount <= amount.amount <= high.amount)
+
+
+def _in_set(word: str, key: Any, value: Any) -> bool:
+    """The operators In, AnyIn, AllIn and their negations (``pkg/engine/variables/operator``). They agree on a key
+    that is one value. On a list they ask after each element or after any, and In and NotIn know no wildcard there."""
+    negated = "not" in word
+    exact = word in {"in", "notin"}
+    _no_order(key, value)
+    single = _sprint(key)
+    if single is None and not _is_list(key):
+        return False
+    keys = [single] if single is not None else [_sprint(k) for k in key]
+    choices: list[str | None] | None = None  # None: what is no set, where each operator and its negation say no
+    if _is_list(value):
+        choices = [_sprint(v) for v in value]
+        if single is not None:
+            return any(_either_way(v, single) for v in choices) != negated
+    elif not isinstance(value, str):
+        one = _sprint(value)
+        if one is None:
+            return False
+        if single is not None:
+            return _wildcard(one, single) != negated
+        choices = [one]
+    else:
+        if single is not None and _wildcard(value, single):
+            return not negated
+        if single is None and len(keys) == 1 and keys[0] == value:
+            return not negated
+        span = None if exact else _RANGE.fullmatch(value)
+        if span is not None:
+            if single is not None:
+                return _within(single, span) != negated
+            if negated and word == "anynotin":
+                raise NotFollowed("a list held to a range with AnyNotIn")
+            hits = [_within(str(k) if k is not None else "", span) for k in keys]
+            return any(hits) if word == "anyin" else all(hits) if word == "allin" else not any(hits)
+        try:
+            given = _parse_json([value])
+        except KyvernoError:
+            if exact and single is not None:
+                return False  # a text that is no JSON is no set to In and NotIn
+            choices = [value]
+        else:
+            if given is None:
+                choices = []  # Go reads null into no texts
+            elif type(given) is list and all(v is None or isinstance(v, str) for v in given):
+                choices = [v or "" for v in given]
+            else:
+                return False
+        if single is not None:
+            return (single in choices) != negated
+    alike = (lambda a, b: a is not None and a == b) if exact else _either_way
+    found = [any(alike(k, v) for v in choices) for k in keys]
+    if word in {"in", "allin"}:
+        return all(found)
+    if word == "anyin":
+        return any(found)
+    return not any(found) if word == "allnotin" else not all(found)
+
+
 def _one_condition(condition: Any, sub: Callable[[Any], Any]) -> bool:
     if not isinstance(condition, dict):
         raise NotFollowed("a condition that is no map of key, operator and value")
@@ -1861,8 +1987,10 @@ def _one_condition(condition: Any, sub: Callable[[Any], Any]) -> bool:
         return _equal(key, value)[1]
     if word in _ORDER:
         return _ordered(word, key, value)
-    if word in _SETS or word in _OLD_DURATIONS:
-        raise NotFollowed(f"the operator {condition.get('operator')}")
+    if word in _SETS:
+        return _in_set(word, key, value)
+    if condition.get("operator") in _OLD_DURATIONS:
+        return _old_duration(str(condition["operator"]), key, value)
     raise KyvernoError(f"failed to create handler for condition operator {str(condition.get('operator'))[:40]!r}")
 
 
@@ -1872,7 +2000,6 @@ def holds(conditions: Any, context: Any, operation: str = "", now: str | None = 
     The block is a list of conditions, or a map of ``any`` and ``all``; none at all holds. Key and value are
     substituted as `substitute` does, and compared by Kyverno's operator in Kyverno's order, so an ``any`` that has
     held does not ask the condition after it. An error in a variable is `KyvernoError`: the rule ends in one.
-    Equals, NotEquals and the four orders are followed; the set operators (In, AnyIn, ...) are `NotFollowed`.
     ``all_first`` is the order of a cleanup policy, which asks ``all`` before ``any`` and takes an empty ``any``
     for none."""
 

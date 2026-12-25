@@ -269,6 +269,7 @@ FUNCS: dict[str, list[str]] = {
     "time_before": ["t", "t"], "time_after": ["t", "t"], "time_between": ["t", "t", "t"],
     "time_truncate": ["t", "d"], "nosuch": ["*"],
 }  # fmt: skip
+SETS = ["In", "AnyIn", "AllIn", "NotIn", "AnyNotIn", "AllNotIn"]
 OPERATORS = ["Equals", "NotEquals", "Equal", "NotEqual", "GreaterThan", "GreaterThanOrEquals", "LessThan",
              "LessThanOrEquals", "Equals", "NotEquals", "GreaterThan", "In", "AnyIn", "AllNotIn", "DurationGreaterThan",
              "equals", "Nope"]  # fmt: skip
@@ -407,6 +408,72 @@ class Maker:
     def condition(self) -> Any:
         r = self.r
         made = {"key": self.side(), "operator": r.choice(OPERATORS), "value": self.side()}
+        if r.random() < 0.35:
+            # The set operators, on what is in a set and near it: lists, texts that are JSON, wildcards, ranges.
+            def one() -> Any:
+                return r.choice(
+                    [
+                        "a",
+                        "b",
+                        "a*",
+                        "*",
+                        "**",
+                        "?",
+                        "",
+                        "1",
+                        "2.5",
+                        "true",
+                        "10",
+                        "5Mi",
+                        "1h",
+                        1,
+                        2.5,
+                        10,
+                        1e21,
+                        1e16,
+                        1e-7,
+                        True,
+                        None,
+                        {},
+                        {"a": 1},
+                        ["a"],
+                        "{{ name }}",
+                        "{{ a }}",
+                    ]
+                )
+
+            def some() -> Any:
+                if r.random() < 0.45:
+                    return [one() for _ in range(r.randint(0, 3))]
+                if r.random() < 0.4:
+                    return r.choice(
+                        [
+                            '["a","b"]',
+                            '["a*"]',
+                            "[]",
+                            "null",
+                            '["a",1]',
+                            "[null]",
+                            '{"a":1}',
+                            "1-10",
+                            "1Mi-10Mi",
+                            "5-3",
+                            "1h-2h",
+                            "a-b",
+                            "-1-1",
+                            "1!-10",
+                            "0-0",
+                            ">=1",
+                            '"a"',
+                        ]
+                    )
+                return one()
+
+            made = {"key": some(), "operator": r.choice(SETS), "value": some()}
+        elif r.random() < 0.08:
+            made["operator"] = r.choice(
+                ["DurationGreaterThan", "DurationGreaterThanOrEquals", "DurationLessThan", "DurationLessThanOrEquals"]
+            )
         if r.random() < 0.03:
             del made[r.choice(["key", "value", "operator"])]
         return made
