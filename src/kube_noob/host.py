@@ -68,11 +68,18 @@ _ANYWHERE = {
     "nokaslr", "clearcpuid", "nospectre_v2", "spectre_v2", "spectre_v2_user", "spec_store_bypass_disable",
     "nospec_store_bypass_disable", "nopti", "pti",
 }  # fmt: skip
-#: Values that switch a protection on again after an earlier argument switched it off. `mitigations=auto` does not.
-_ON = {
-    "on", "auto", "auto,nosmt", "full", "full,nosmt", "flush", "flush,nosmt", "force", "retpoline", "retpoline,generic",
-    "retpoline,amd", "eibrs", "eibrs,retpoline", "ibrs", "ibpb", "ibpb,nosmt", "unret", "stuff", "prctl", "seccomp",
-    "safe-ret", "user", "mitigate", "1",
+#: The values with which each of them switches its protection on again after an earlier one switched it off. The kernel
+#: passes over any other value. `mitigations=auto` does not take `mitigations=off` back from Linux 6.17 on.
+_FULL = ("full", "full,nosmt")
+_ON: dict[str, tuple[str, ...]] = {
+    "pti": ("on", "auto"), "mds": _FULL, "tsx_async_abort": _FULL, "mmio_stale_data": _FULL,
+    "reg_file_data_sampling": ("on",), "gather_data_sampling": ("force",), "srbds": ("on",),
+    "retbleed": ("auto", "auto,nosmt", "unret", "unret,nosmt", "ibpb", "ibpb,nosmt", "stuff"),
+    "indirect_target_selection": ("on", "force", "stuff"), "tsa": ("on", "user"),
+    "spec_rstack_overflow": ("safe-ret", "ibpb"), "spectre_bhi": ("on",), "nobp": ("1",),
+    "spectre_v2": ("on", "auto", "retpoline", "retpoline,generic", "eibrs", "eibrs,retpoline", "ibrs"),
+    "spectre_v2_user": ("on", "auto", "prctl", "prctl,ibpb", "seccomp", "seccomp,ibpb"),
+    "spec_store_bypass_disable": ("on", "auto", "prctl", "seccomp"), "ssbd": ("force-on", "kernel"),
 }  # fmt: skip
 _ONLY_FOR_GUESTS = {"vmscape", "itlb_multihit"}
 _SINCE_THE_FIRST = {"meltdown", "spectre_v1", "spectre_v2"}  # every kernel that has the directory has these
@@ -81,6 +88,7 @@ _ALWAYS_SO = "Mitigation: __user pointer sanitization"  # what arm64 says of Spe
 _HALF = re.compile(r"IBPB: disabled|but not BHB|on VMEXIT only")
 
 Args = list[tuple[str, str | None]]
+_BLANKS = dict.fromkeys(range(32), " ")  # to that search every character up to the space ends a word
 
 
 @dataclass
@@ -90,6 +98,7 @@ class Sources:
     cmdline: tuple[str, str] | None = None
     holes: tuple[str, str] | None = None
     modules: tuple[str, str] | None = None
+    enforce: tuple[str, str] | None = None
     kubelet: kubelet.Sources | None = None
     machine_configs: Sequence[tuple[str, Sequence[Document]]] = ()
 
@@ -102,17 +111,21 @@ def words(text: str) -> Args:
     count, ``-`` and ``_`` in a name are the same, and what comes after ``--`` is for the first program."""
     # The kernel looks at bytes: 0xA0 is a space to it, and no other space of Unicode is one.
     line = text.encode("utf-8", "surrogateescape").decode("latin-1")
+
+    def written(value: str) -> str:
+        return value.encode("latin-1").decode("utf-8", "replace")
+
     out: Args = []
     for found in re.finditer(r'(?:"[^"]*(?:"|\Z)|[^ \t-\r\xa0"])+', line):
         word = found.group()
         if word == "--":
             break
         name, given, value = word.partition("=")
-        out.append((name.replace("-", "_").strip('"'), value.strip('"') if given else None))
+        out.append((name.replace("-", "_").strip('"'), written(value.strip('"')) if given else None))
     # And some it looks for itself, before and apart from that
-    for word in re.findall(r"[!-\xff]+", line):
+    for word in line.translate(_BLANKS).split(" "):
         name, given, value = word.partition("=")
-        one = (name, value if given else None)
+        one = (name, written(value) if given else None)
         if name in _ANYWHERE and one not in out:
             out.append(one)
     return out
@@ -168,7 +181,7 @@ def _holes(name: str, text: str) -> dict[str, str]:
 def _open_parts(value: str) -> list[str]:
     """The parts of what the kernel says of a hole that call it open to a program. `SMT vulnerable` is another matter,
     and so is what a virtual machine on the node may do."""
-    parts = (p.strip() for p in re.split(r"[;,]", value))
+    parts = (p.strip() for p in re.split(r";|, (?=KVM: )", value))
     return [
         p for p in parts if re.search(r"\bvulnerable\b", p, re.IGNORECASE)
         and not re.match(r"SMT |VMX: |KVM: ", p)
@@ -182,13 +195,19 @@ def _shown(name: str, value: str | None) -> str:
 def _switched_off(args: Args) -> list[tuple[str, tuple[str, ...] | None, bool]]:
     """(the argument as written, the holes it leaves open or None for all of them, whether a later one takes it back)"""
     out: dict[str, tuple[tuple[str, ...] | None, bool]] = {}
-    for n, (name, value) in enumerate(args):
+    on_again: set[str] = set()
+    for name, value in reversed(args):
         files: tuple[str, ...] | None
+        if value in _ON.get(name, ()) or (name == "kpti" and _yes(value)):
+            on_again.add(name)
         if name == "mitigations":
             parts = (value or "").split(",")
-            if not parts[0].startswith("off") and not {"no_user_kernel", "no_user_user"} & set(parts):
+            if parts[0].startswith("off") or {"no_user_kernel", "no_user_user"} & set(parts):
+                files = None
+            elif "no_guest_host" in parts:  # with it goes what keeps a program from the branch history of the kernel
+                files = ("spectre_v2",)
+            else:
                 continue
-            files = None
         elif name == "kpti":  # a yes or no of its own on arm64
             if _yes(value) != 0:
                 continue
@@ -199,10 +218,14 @@ def _switched_off(args: Args) -> list[tuple[str, tuple[str, ...] | None, bool]]:
                 continue
         else:
             continue
-        later = [v for k, v in args[n + 1 :] if k == name]
-        back = name != "mitigations" and any(v in _ON or (name == "kpti" and _yes(v)) for v in later)
-        out[_shown(name, value)] = (files, back)
-    return [(word, files, back) for word, (files, back) in out.items()]
+        out.setdefault(_shown(name, value), (files, name in on_again))
+    return [(word, files, back) for word, (files, back) in reversed(out.items())]
+
+
+def _for_guests(word: str) -> bool:
+    """Whether an argument gives up only what keeps virtual machines apart, as far as its own text goes."""
+    parts = set(word.partition("=")[2].split(","))
+    return word.startswith("mitigations=auto") and not {"no_user_kernel", "no_user_user"} & parts
 
 
 def _processor(st: _Report, args: Args | None, holes: dict[str, str] | None, key: str) -> None:
@@ -214,12 +237,14 @@ def _processor(st: _Report, args: Args | None, holes: dict[str, str] | None, key
         if holes is not None:
             about = {k: v for k, v in holes.items() if k not in _ONLY_FOR_GUESTS and (files is None or k in files)}
             reached = {k for k, v in about.items() if k in vulnerable or (files is not None and _HALF.search(v))}
-            closed = all(v in ("Not affected", _ALWAYS_SO) for v in about.values())
-            if not reached and files != () and (closed or back):
+            unclear = [v for v in about.values() if v not in ("Not affected", _ALWAYS_SO)]
+            if not reached and files != () and (not unclear or back or _for_guests(word)):
                 st.notes.append(f"{word} is on the kernel's command line and leaves nothing open here: " + (
                     "a later argument takes it back" if back else
+                    "it is about virtual machines, and the kernel calls nothing else open" if _for_guests(word) else
                     "this kernel does not know that hole" if not about else
-                    "the kernel says that this processor does not have the hole. On another one it can"))  # fmt: skip
+                    "the kernel says that this processor does not have the hole, or that it is closed in any case. On "
+                    "another processor it can"))  # fmt: skip
                 continue
             if not reached and files != ():
                 said = "; ".join(f"{k}: {v}" for k, v in sorted(about.items()) if v != "Not affected")
@@ -231,6 +256,13 @@ def _processor(st: _Report, args: Args | None, holes: dict[str, str] | None, key
                     "says that value leaves out",
                 )
                 continue
+        elif _for_guests(word):
+            st.open(
+                f"{key}:{word}",
+                f"what {word} leaves open to a program in a pod: on some processors that is Spectre v2 by the branch "
+                "history (BHI), and only /sys/devices/system/cpu/vulnerabilities on the node says so",
+            )
+            continue
         elif back:
             st.notes.append(f"{word} is on the kernel's command line, and a later argument takes it back")
             continue
@@ -301,8 +333,15 @@ def _modules(name: str, text: str) -> set[str]:
     return set(held)
 
 
-def _guards(st: _Report, args: Args, running: set[str] | None) -> None:
-    """Whether SELinux or AppArmor is left of what the command line says, held to the modules that run."""
+def _enforce(name: str, text: str) -> bool:
+    if text.strip() not in ("0", "1"):
+        raise NotRead(f"{name} is not what /sys/fs/selinux/enforce says, which is 0 or 1")
+    return text.strip() == "1"
+
+
+def _guards(st: _Report, args: Args, running: set[str] | None, enforces: bool | None) -> None:
+    """Whether SELinux or AppArmor is left of what the command line says, held to the modules that run and to whether
+    SELinux enforces now."""
     selinux, apparmor = _against_guards(args)
     named = list(dict.fromkeys([*selinux, *apparmor]))
     shown, key = " and ".join(named), "+".join(named)
@@ -320,18 +359,19 @@ def _guards(st: _Report, args: Args, running: set[str] | None) -> None:
         if named:
             st.notes.append(f"{shown} is on the kernel's command line, and AppArmor runs")
         return
-    if "selinux" in running and not selinux:
-        what = "whether SELinux enforces a policy: `getenforce` on the node says so"
-        if named:  # somebody chose it: a system that is made for AppArmor has no policy for it
-            st.open(f"kernel:{key}", what)
-        else:
-            st.notes.append(f"SELinux runs. Not looked at: {what}")
+    if "selinux" in running and enforces:
+        if selinux:
+            st.notes.append(f"{shown} is on the kernel's command line, and SELinux enforces now")
+        return
+    if "selinux" in running and enforces is None and not selinux:
+        st.open("kernel:selinux-enforces", "whether SELinux enforces a policy: give what `cat /sys/fs/selinux/enforce` "
+                "prints with --selinux-enforce. Without that file it has none")  # fmt: skip
         return
     st.find(
         f"kernel:{key or 'no-guard'}", "high" if named else "medium",
         f"neither SELinux nor AppArmor holds the containers{f' ({shown})' if named else ''}",
         f"{_WITHOUT} The modules that run are: {', '.join(sorted(running))}."
-        + (" `getenforce` says whether somebody switched SELinux on since." if "selinux" in running else ""),
+        + (" SELinux only writes down what it would refuse." if "selinux" in running else ""),
         fix if named else "Switch on the one the node's system is made for.", _ARGS,
     )  # fmt: skip
 
@@ -341,15 +381,19 @@ def _others(st: _Report, args: Args) -> None:
         fix = f"Take {word} out of the kernel's arguments, and start the node again."
         st.find(f"kernel:{word}", severity, title, detail, fix, _ARGS)
 
-    writable = {"off": 0, "0": 0, "n": 0, "no": 0, "false": 0, "on": 1, "1": 1, "y": 1, "yes": 1, "full": 1, "true": 1}
-    number, word = _last(args, ("rodata", lambda v: writable.get((v or "").lower())))
+    def writable(value: str | None) -> int | None:
+        if re.match(r"[nN0]|[oO][fF]", value or ""):  # as kernels up to 5.x read it, by its first letters
+            return 0
+        return 1 if re.match(r"[yY1]|[oO][nN]|full|noalias", value or "") else None
+
+    number, word = _last(args, ("rodata", writable))
     if number == 0:
         newer = "" if word == "rodata=off" else " Newer kernels take only off for that, and pass over this value."
-        find(word, "high" if not newer else "medium", "the kernel's own code can be overwritten",
+        find(word, "medium" if newer else "high", "the kernel's own code can be overwritten",
              f"Memory of the kernel that is meant to be read only is not protected.{newer}")  # fmt: skip
     for name, value in dict.fromkeys(args):
         word = _shown(name, value)
-        setting = name.removeprefix("sysctl.").replace("/", ".") if name.startswith("sysctl.") else ""
+        setting = name[7:].replace("/", ".") if name.startswith(("sysctl.", "sysctl/")) else ""
         if name == "audit" and (value or "").lower() in ("0", "off"):
             find(word, "low", "the kernel's audit is switched off until the next start",
                  "What SELinux, AppArmor and seccomp refuse is then not in the audit log, and a tool that reads it "
@@ -407,8 +451,9 @@ def _kernel(st: _Report, given: Sources) -> None:
     running = None
     if given.modules is not None:
         running = read("modules", given.modules, _modules, "")
+    enforces = read("enforce", given.enforce, _enforce, "") if given.enforce is not None else None
     if args is not None or running is not None:
-        _guards(st, args or [], running)
+        _guards(st, args or [], running, enforces)
     _others(st, args or [])
     _processor(st, args, holes, "kernel")
 
@@ -441,9 +486,9 @@ def _declared(st: _Report, files: Sequence[tuple[str, Sequence[Document]]]) -> N
         held = spec.get("kernelArguments") if isinstance(spec, dict) else None
         if twice or not isinstance(spec, dict) or not (held is None or isinstance(held, list)) or not all(
             isinstance(x, str) for x in held or []
-        ):  # fmt: skip
+        ) or sum(map(len, held or [])) > _LARGEST:  # fmt: skip
             st.open(f"declared:{name}@{kubelet._digest(held)}", f"what kernel arguments MachineConfig {name} asks for: "
-                    "it is not in the form the API server gives it out")  # fmt: skip
+                    "it is not in the form the API server gives it out, or too long for a kernel")  # fmt: skip
             continue
         args = words(" ".join(held or []))
         own = _Report()
@@ -610,7 +655,7 @@ def _kubelet_settings(given: kubelet.Sources) -> tuple[Callable[[str], Any], str
 
 def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
     st = _Report()
-    if given.cmdline is not None or given.holes is not None or given.modules is not None:
+    if given.cmdline is not None or given.holes is not None or given.modules is not None or given.enforce:
         _kernel(st, given)
     elif not given.machine_configs:
         st.notes.append("not looked at, as no file for it was given: the kernel's command line and the processor's "

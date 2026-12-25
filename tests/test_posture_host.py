@@ -43,9 +43,17 @@ def machine_config(name: str, arguments: Any) -> tuple[str, Any]:
 ALL = "lockdown,capability,landlock,yama,apparmor,bpf"
 
 
-def kernel(line: str, says: tuple[str, str] | None = None, accept: Any = (), modules: str | None = ALL) -> Obj:
+def kernel(
+    line: str,
+    says: tuple[str, str] | None = None,
+    accept: Any = (),
+    modules: str | None = ALL,
+    enforce: str | None = None,
+) -> Obj:
     lsm = ("lsm", modules + "\n") if modules else None
-    return host.report(host.Sources(cmdline=("cmdline", line + "\n"), holes=says or holes(), modules=lsm), accept)
+    now = ("enforce", enforce) if enforce is not None else None
+    given = host.Sources(cmdline=("cmdline", line + "\n"), holes=says or holes(), modules=lsm, enforce=now)
+    return host.report(given, accept)
 
 
 def unsettled(r: Obj) -> set[str]:
@@ -91,7 +99,8 @@ def test_an_ordinary_line_is_fine() -> None:
     ("sysctl.kernel.randomize_va_space=0", "kernel:sysctl.kernel.randomize_va_space=0", "medium"),
     ("sysctl.kernel/randomize_va_space=0", "kernel:sysctl.kernel/randomize_va_space=0", "medium"),
     ("rodata=off", "kernel:rodata=off", "high"),
-    ("rodata=0", "kernel:rodata=0", "medium"),
+    ("rodata=0", "kernel:rodata=0", "medium"), ("rodata=nope", "kernel:rodata=nope", "medium"),
+    ("sysctl/kernel/randomize_va_space=0", "kernel:sysctl/kernel/randomize_va_space=0", "medium"),
     ("nosmep", "kernel:nosmep", "medium"),
     ("clearcpuid=smap", "kernel:clearcpuid=smap", "medium"),
     ("-- clearcpuid=100,308", "kernel:clearcpuid=100,308", "medium"),
@@ -144,16 +153,21 @@ def test_a_guard_that_was_never_the_nodes_own(line: str) -> None:
 
 
 def test_one_that_runs_and_only_writes_down() -> None:
-    assert list(found(kernel("enforcing=0", modules=BY_SELINUX)).values()) == ["high"]
+    for enforce in (None, "0"):
+        assert list(found(kernel("enforcing=0", modules=BY_SELINUX, enforce=enforce)).values()) == ["high"]
+    assert found(kernel("ro", modules=BY_SELINUX, enforce="0\n")) == {"kernel:no-guard": "medium"}
+    assert kernel("enforcing=0", modules=BY_SELINUX, enforce="1")["verdict"] == "ok", "switched on since"
     assert list(found(kernel("apparmor.mode=complain", modules=ALL)).values()) == ["high"]
     assert kernel("apparmor.mode=complain apparmor.mode=enforce", modules=ALL)["verdict"] == "ok"
 
 
-def test_selinux_that_somebody_chose_may_have_no_policy() -> None:
-    r = kernel("apparmor=0 security=selinux", modules=BY_SELINUX)
-    assert (found(r), r["verdict"]) == ({}, "not-determined")
-    r = kernel("ro", modules=BY_SELINUX)
-    assert r["verdict"] == "ok" and any("getenforce" in n for n in r["notes"])
+@pytest.mark.parametrize("line", ["ro", "selinux=1 security=selinux", "apparmor=0 security=selinux",
+                                  "lsm=lockdown,yama,selinux"])  # fmt: skip
+def test_whether_selinux_enforces_is_asked_once(line: str) -> None:
+    r = kernel(line, modules=BY_SELINUX)
+    assert (found(r), unsettled(r)) == ({}, {"kernel:selinux-enforces"})
+    assert kernel(line, modules=BY_SELINUX, enforce="1\n")["verdict"] == "ok"
+    assert unsettled(kernel(line, modules=BY_SELINUX, enforce="Enforcing")) >= {"kernel:enforce"}
 
 
 def test_a_node_without_either_and_no_word_of_it() -> None:
@@ -164,6 +178,10 @@ def test_without_the_modules_one_switch_is_not_settled_and_two_are() -> None:
     assert kernel("selinux=0", modules=None)["verdict"] == "not-determined"
     assert list(found(kernel("selinux=0 apparmor=0", modules=None)).values()) == ["high"]
     assert unsettled(kernel("ro", modules="Permissive")) == {"kernel:modules"}
+
+
+def test_a_value_is_shown_as_it_was_written() -> None:
+    assert host.words('x=\u00fc "y=a \u00fc"') == [("x", "\u00fc"), ("y", "a \u00fc")]
 
 
 def test_what_else_is_on_the_line_is_never_shown() -> None:
@@ -200,9 +218,33 @@ def test_a_hole_that_is_open_in_other_words(line: str, says: dict[str, str]) -> 
 
 def test_a_switch_that_leaves_nothing_open_is_only_told() -> None:
     clean = dict.fromkeys(SAFE, "Not affected") | {"spectre_v1": "Mitigation: __user pointer sanitization"}
-    for line in ("mitigations=off", "nopti", "retbleed=off", "mds=off mds=full"):
+    for line in ("mitigations=off", "nopti", "retbleed=off", "mds=off mds=full", "mitigations=auto,no_guest_host"):
         r = kernel(line, holes(**clean))
         assert r["verdict"] == "ok" and any(line.split()[0] in n and "nothing open" in n for n in r["notes"])
+
+
+def test_what_a_switch_for_virtual_machines_opens_to_programs_too() -> None:
+    line = "mitigations=auto,no_guest_host,no_guest_guest"
+    assert found(kernel(line, holes(spectre_v2="Mitigation: Enhanced IBRS; BHI: Vulnerable"))) == {
+        f"kernel:{line}": "high"
+    }
+    assert kernel(line)["verdict"] == "ok"
+    r = host.report(host.Sources(machine_configs=[machine_config("x", [line])]))
+    assert (found(r), r["verdict"]) == ({}, "not-determined")
+
+
+@pytest.mark.parametrize(("arguments", "wanted"), [
+    (["mds=off", "mds=on"], 1), (["mds=off", "mds=full"], 0), (["mds=full", "mds=off"], 1),
+    (["tsx_async_abort=off", "tsx_async_abort=auto", "retbleed=off", "retbleed=1"], 2),
+    (["retbleed=off", "retbleed=auto", "pti=off", "pti=on", "kpti=0", "kpti=1"], 0),
+])  # fmt: skip
+def test_only_a_value_the_kernel_knows_takes_a_switch_back(arguments: list[str], wanted: int) -> None:
+    assert len(found(host.report(host.Sources(machine_configs=[machine_config("x", arguments)])))) == wanted
+
+
+def test_more_arguments_than_a_kernel_takes_are_not_read() -> None:
+    r = host.report(host.Sources(machine_configs=[machine_config("x", [f"mds=off,{n}" for n in range(20_000)])]))
+    assert (r["verdict"], found(r)) == ("not-determined", {})
 
 
 def test_a_switch_the_kernel_says_nothing_of_is_not_settled() -> None:

@@ -3967,6 +3967,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "AppArmor away, to say whether the other one is there",
     )
     pho.add_argument(
+        "--selinux-enforce", default=None, metavar="FILE", help="on a node with SELinux: cat /sys/fs/selinux/enforce"
+    )
+    pho.add_argument(
         "--configz",
         default=None,
         metavar="FILE",
@@ -8743,7 +8746,8 @@ def _posture_host(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob.yamlio import load_documents
 
     files_of_it = a.cmdline or a.kubelet_config or a.drop_ins
-    if not (a.kernel_cmdline or a.vulnerabilities or a.security_modules or a.configz or files_of_it or a.file):
+    node = [a.kernel_cmdline, a.vulnerabilities, a.security_modules, a.selinux_enforce]
+    if not (any(node) or a.configz or files_of_it or a.file):
         raise ConfigError(
             "give what you saved of the node: --kernel-cmdline, --vulnerabilities, --configz, or several of them; or "
             "MachineConfigs with -f"
@@ -8767,7 +8771,12 @@ def _posture_host(a: argparse.Namespace, fmt: str) -> int:
             )
         report = host.report(
             host.Sources(
-                _dump(a.kernel_cmdline), _dump(a.vulnerabilities), _dump(a.security_modules), given, machine_configs
+                cmdline=_dump(a.kernel_cmdline),
+                holes=_dump(a.vulnerabilities),
+                modules=_dump(a.security_modules),
+                enforce=_dump(a.selinux_enforce),
+                kubelet=given,
+                machine_configs=machine_configs,
             ),
             a.accept,
         )

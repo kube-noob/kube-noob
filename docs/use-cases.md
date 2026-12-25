@@ -2239,7 +2239,8 @@ MEDIUM one pod can take every process number of the node
   microcode, is one low finding. Virtual machines of cloud providers often have one: accept it if it is theirs to mend.
   Without that file the answer is not determined.
 - **Whether SELinux or AppArmor is left:** `selinux=0` is nothing to a node that runs AppArmor, and `apparmor=1` starts
-  nothing. The list of modules that run settles it. Whether SELinux enforces is what `getenforce` says.
+  nothing. The list of modules that run settles it. On a node with SELinux add `--selinux-enforce` with a copy of
+  `/sys/fs/selinux/enforce`, which says whether it only writes down what it would refuse.
 - **A node its pods can starve:** no memory in `systemReserved` or `kubeReserved`, no `podPidsLimit` and no `pid` set
   aside, a limit on all pods that is not enforced, and an `evictionHard` that names some signals and so switches the
   others off. A cluster as kubeadm makes it has the first two. Whether an amount is enough is not judged.

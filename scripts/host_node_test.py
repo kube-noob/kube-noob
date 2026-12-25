@@ -34,7 +34,7 @@ def expect(title: str, ok: bool, detail: object) -> None:
 
 
 def keys(r: Obj, *starts: str) -> set[str]:
-    return {f["acceptAs"] for f in r["findings"] if f["acceptAs"].startswith(starts)}
+    return {f["acceptAs"] for f in r["findings"] if not starts or f["acceptAs"].startswith(starts)}
 
 
 # -- the kernel -------------------------------------------------------------------------------------------------------
@@ -137,7 +137,6 @@ def kernels(kernel: str, busybox: str) -> None:
             ("mitigations=off", "meltdown"), ("nopti", "meltdown"), ("pti=off", "meltdown"),
             ("nospectre_v1", "spectre_v1"), ("spectre_v2=off", "spectre_v2"), ("nospectre_v2", "spectre_v2"),
             ("mitigations=auto mitigations=off", "spectre_v1"), ("mitigations=off mitigations=auto", "spectre_v1"),
-            ("srbds=off", "srbds"),
         ):  # fmt: skip
             r, says, vulnerable = ask(arguments)
             named = " ".join(f["detail"] for f in r["findings"] if f["acceptAs"] in switches(r))
@@ -146,12 +145,13 @@ def kernels(kernel: str, busybox: str) -> None:
         # And nothing is named where nothing is open, wherever this kernel looks for its switches.
         for arguments in ('dyndbg="file a.c nospectre_v1 mitigations=off +p"', "ro -- mitigations=off nospectre_v1",
                           "ro -- nospectre_v2", 'dyndbg="file a.c nospectre_v2 +p"',
-                          "nospectre-v2 spectre_v2=auto", "srbds=off srbds=on"):  # fmt: skip
+                          "nospectre-v2 spectre_v2=auto", "pti=off pti=on",
+                          "mitigations=auto,no_guest_host"):  # fmt: skip
             r, says, vulnerable = ask(arguments)
             new = vulnerable - before
             expect(arguments, bool(switches(r)) == bool(new), f"named {sorted(switches(r))}; newly open {sorted(new)}")
 
-        # AppArmor says by itself whether it is on. SELinux has no policy here: where it is chosen that stays open.
+        # AppArmor says by itself whether it is on. SELinux has no policy here, and whether it enforces stays open.
         for arguments, wanted in (
             ("apparmor=0", "at-risk"), ("apparmor.enabled=0", "at-risk"), ("security=none", "at-risk"),
             ("security=nosuch", "at-risk"), ("lsm=lockdown,yama", "at-risk"), ("apparmor=0 apparmor=x", "at-risk"),
