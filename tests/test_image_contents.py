@@ -895,7 +895,7 @@ def test_a_repository_left_in_an_image(tmp_path: Path) -> None:
             False,
         ),
         ("[remote]\n\turl = https://0123456789abcdef0123456789abcdef01234567@example.com/a/b\n", True),
-        ("[remote]\n\turl = git@github.com:a/b.git\n", False),
+        ("[remote]\n\turl = git@git.example:a/b.git\n", False),
         ("[remote]\n\turl = ssh://git@github.com:22/a/b.git\n", False),
         ("[remote]\n\turl = https://example.com:8443/a@b\n", False),
     ],
@@ -1091,9 +1091,9 @@ def test_a_loader_for_glibc_programs_is_no_glibc(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "more",
     [
-        "\tpushurl = git@github.com:corp/secret.git\n",
+        "\tpushurl = git@git.example:corp/secret.git\n",
         '[url "git@corp.example:secret/"]\n\tinsteadOf = https://github.com/nvm-sh/\n',
-        '[remote "corp"] url = git@github.com:corp/secret.git\r\n',
+        '[remote "corp"] url = git@git.example:corp/secret.git\r\n',
         "[include]\n\tpath = more\n",
     ],
 )
