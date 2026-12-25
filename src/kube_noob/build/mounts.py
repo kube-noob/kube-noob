@@ -4,9 +4,9 @@ A mount path is only a wish. The runtime follows the links that the image has on
 somewhere else than the manifest says; it hides what the image has there; and where the two do not go together the
 container does not start, with a message such as ``not a directory`` or ``read-only file system``.
 
-This lays the mounts of one container over the image in the order the runtime takes: containerd and CRI-O sort them by
-how many parts their path has, and keep the order of the manifest among equals. What is said of a start was tried with
-runc, which containerd uses, and with crun, which CRI-O mostly does. Where the two differ nothing is settled.
+This lays the mounts of one container over the image in the order containerd takes: by how many parts their path has,
+and as in the manifest among equals. What is said of a start was tried with runc, which containerd uses, and with crun,
+which CRI-O mostly does. Where the two differ nothing is settled.
 """
 
 from __future__ import annotations
@@ -23,12 +23,15 @@ from kube_noob.build import oci
 
 Obj = dict[str, Any]
 
-#: The kinds of volume that a node mounts read-only whatever the pod says, and those that can only be a directory
+_PATH_MAX = 4096  # the longest path the kernel takes
+MOST_STEPS = 20_000_000  # what following paths may cost for all the containers of one image
+#: The kinds of volume that a node mounts read-only whatever the pod says
 _FIXED = {"configMap", "secret", "projected", "downwardAPI", "image"}
 _FILE_TYPES = {"File", "FileOrCreate", "Socket", "CharDevice", "BlockDevice"}
 _TOKEN = "var/run/secrets/kubernetes.io/serviceaccount"  # noqa: S105 - where it is, not what it is
 #: What the node mounts into every container after the pod's own, unless the pod has one at the same path
 _NODES = ("etc/hosts", "etc/hostname", "etc/resolv.conf")
+_ENDS = "dev/termination-log"
 #: The files of /proc that runc lets a volume cover (checkProcMount)
 _PROC = {
     "proc/cpuinfo", "proc/diskstats", "proc/meminfo", "proc/stat", "proc/swaps", "proc/uptime", "proc/loadavg",
@@ -40,7 +43,8 @@ _SYSTEM = {"etc", "usr", "bin", "sbin", "lib", "lib64", "usr/bin", "usr/sbin", "
 
 @dataclass
 class File:
-    """One file that a volume brings: its rights, its group, and what the kernel looks at first."""
+    """One file that a volume brings: its rights, its group, and what the kernel looks at first. The kubelet links every
+    name to one in ``..data``, so each file is there under both."""
 
     mode: int
     group: int
@@ -57,9 +61,11 @@ class Mount:
     files: dict[str, File] | None = None  # what it holds, "" for a mount that is a file; None for nobody knows
     fixed: bool = False  # it is mounted read-only
     fresh: bool = False  # an emptyDir that no other container has: empty until this one has started
-    procfs: bool = False  # the node's own /proc, or a part of it
+    source: str = ""  # the node's path, of a hostPath
+    written: bool = True  # whether the node can make something in it, though the container cannot
     own: bool = False  # the node's, and not the pod's
     maybe: bool = False  # the pod's account may switch it off
+    declared: bool = False  # a VOLUME of the image
     at: str = ""  # where it came to lie
 
 
@@ -100,27 +106,39 @@ class _Volumes:
         self.pod, self.space, self.given, self.facts = pod, space, given, facts
         self.named = {str(v.get("name")): v for v in _list(pod.get("volumes")) if isinstance(v, dict)}
         group = _dict(pod.get("securityContext")).get("fsGroup")
+        self.odd: list[str] = []  # volumes with a mode that is no plain number
+        self.lacks: list[tuple[str, str]] = []  # and those that name a key which is not there
         self.group = group if isinstance(group, int) and not isinstance(group, bool) else None
         self.users: dict[str, int] = {}
+        self.filled: set[str] = set()  # those an init container has
         for part in ("initContainers", "containers", "ephemeralContainers"):
             for c in _list(pod.get(part)):
                 mounts = _list(c.get("volumeMounts")) if isinstance(c, dict) else []
                 for name in {str(m.get("name")) for m in mounts if isinstance(m, dict)}:
                     self.users[name] = self.users.get(name, 0) + 1
+                    self.filled |= {name} if part == "initContainers" else set()
 
-    def _keys(self, kind: str, held: Obj, name: str, mode: int) -> dict[str, File] | None:
+    def _keys(self, kind: str, held: Obj, name: str, mode: int | None) -> dict[str, File] | None:
         """The files of a ConfigMap or Secret: all of its keys, or those of ``items`` under the names given there."""
         have = self.given.get((kind, self.space, name))
         items = [_dict(i) for i in _list(held.get("items"))]
+        modes = [_mode(i.get("mode"), mode) for i in items] or [mode]
+        if None in modes:
+            self.odd.append(f"{kind} {name}")
+            return None
         if not items:
-            return None if have is None else {k: self._file(mode, v) for k, v in have.items()}
-        if have is not None and any(str(i.get("key")) not in have for i in items):
+            return None if have is None else {k: self._file(mode or 0, v) for k, v in have.items()}
+        lacks = [str(i.get("key")) for i in items if have is not None and str(i.get("key")) not in have]
+        if held.get("optional") is True:
+            if have is None:
+                return None
+        elif lacks:
+            self.lacks.append((f"{kind} {name}", lacks[0]))
             return None
         return {
-            posixpath.normpath(str(i.get("path"))): self._file(
-                _mode(i.get("mode"), mode), (have or {}).get(str(i.get("key")))
-            )
-            for i in items
+            posixpath.normpath(str(i.get("path"))): self._file(m or 0, (have or {}).get(str(i.get("key"))))
+            for i, m in zip(items, modes, strict=True)
+            if str(i.get("key")) not in lacks
         }
 
     def _file(self, mode: int, data: bytes | None) -> File:
@@ -130,13 +148,16 @@ class _Volumes:
 
     def files(self, kind: str, held: Obj) -> dict[str, File] | None:
         mode = _mode(held.get("defaultMode"), 0o644)
+        if mode is None or None in [_mode(_dict(i).get("mode"), 0) for i in _list(held.get("items"))]:
+            self.odd.append(str(held.get("name") or held.get("secretName") or f"a {kind} volume"))
+            return None
         if kind == "configMap":
             return self._keys("ConfigMap", held, str(held.get("name")), mode)
         if kind == "secret":
             return self._keys("Secret", held, str(held.get("secretName")), mode)
         if kind == "downwardAPI":
             return {
-                posixpath.normpath(str(i.get("path"))): self._file(_mode(i.get("mode"), mode), None)
+                posixpath.normpath(str(i.get("path"))): self._file(_mode(i.get("mode"), mode) or 0, None)
                 for i in (_dict(x) for x in _list(held.get("items")))
             }
         if kind != "projected":
@@ -152,7 +173,7 @@ class _Volumes:
             elif sort == "downwardAPI":
                 more = self.files("downwardAPI", {"defaultMode": mode, **one})
             elif sort in ("serviceAccountToken", "clusterTrustBundle"):
-                more = {posixpath.normpath(str(one.get("path"))): self._file(mode, None)}
+                more = {posixpath.normpath(str(one.get("path"))): self._file(mode or 0, None)}
             else:
                 more = None
             if more is None:
@@ -164,20 +185,23 @@ class _Volumes:
         """One volumeMount, and what is to be said of the part of the volume it names."""
         name, path = str(asked.get("name")), posixpath.normpath("/" + str(asked["mountPath"])).strip("/")
         volume = self.named.get(name, {})
-        kind = next((k for k in volume if k != "name"), "emptyDir" if name in self.named else "")
+        kind = next((k for k, v in volume.items() if k != "name" and v is not None), "emptyDir" if volume else "")
         held = _dict(volume.get(kind)) if kind else {}
         said = {"configMap": f"ConfigMap {held.get('name')}", "secret": f"Secret {held.get('secretName')}"}
-        fixed = kind in _FIXED or asked.get("readOnly") is True
+        fixed = kind in _FIXED or asked.get("readOnly") is True or held.get("readOnly") is True
         out = Mount(said.get(kind, f"volume {name}"), path, True, fixed=fixed)
         if kind == "emptyDir":
             out.fresh = self.users.get(name, 0) < 2
             out.files = {} if out.fresh else None
         elif kind in _FIXED:
-            out.files = self.files(kind, held)
+            files = self.files(kind, held)
+            out.files = None if files is None else files | {f"..data/{k}": v for k, v in files.items()}
         elif kind == "hostPath":
             sort = held.get("type")
             out.folder = False if sort in _FILE_TYPES else True if sort else None
-            out.procfs = posixpath.normpath(str(held.get("path"))).strip("/").split("/")[0] == "proc"
+            out.source = posixpath.normpath(str(held.get("path"))).strip("/")
+        else:
+            out.written = asked.get("readOnly") is True and held.get("readOnly") is not True
         part = asked.get("subPath")
         if asked.get("subPathExpr"):
             out.folder, out.files, out.fresh = None, None, False
@@ -187,13 +211,17 @@ class _Volumes:
         part = posixpath.normpath(str(part))
         if part == ".":
             return out, ""
-        if kind == "emptyDir":
+        if kind == "hostPath":
+            out.source = f"{out.source}/{part}"
+        if kind == "emptyDir" and out.fresh:
             return out, ""  # the kubelet makes a directory of that name
         if out.files is None:
             out.folder = None
-            return out, f"{out.name} is held to have {part}, the part that is mounted: it is not in the files" * (
-                kind in ("configMap", "secret")
-            )
+            if kind == "emptyDir" and name in self.filled:
+                return out, f"{out.name} is held to have {part}, the part that is mounted, from an init container"
+            if kind in ("configMap", "secret"):
+                return out, f"{out.name} is held to have {part}, the part that is mounted. Give it with -f to be sure"
+            return out, ""
         if part in out.files:
             out.folder, out.files = False, {"": out.files[part]}
             return out, ""
@@ -202,8 +230,12 @@ class _Volumes:
         return out, "" if below else "lacks"
 
 
-def _mode(v: object, other: int) -> int:
-    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0o777 else other
+def _mode(v: object, other: int | None) -> int | None:
+    """A mode, None for one that not everything reads alike: the API takes only a number up to 0777, and 0o755 is one
+    for some readers of YAML and a text for others."""
+    if v is None:
+        return other
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0o777 else None
 
 
 # -- laying them over the image ----------------------------------------------------------------------------------------
@@ -219,16 +251,26 @@ class Way:
     links: tuple[str, ...] = ()
     loose: bool = False  # one of the links leads to nothing
     inside: bool = False  # and the path goes on from there
+    last: str = ""  # what the last of the links holds
 
 
 class View:
     """The files of one container: the image, and the mounts that lie over it so far."""
 
-    def __init__(self, fs: oci.ImageFiles, tree: set[str], sorted_files: Sequence[str]) -> None:
+    def __init__(
+        self, fs: oci.ImageFiles, tree: set[str], sorted_files: Sequence[str], work: list[int] | None = None
+    ) -> None:
         self.fs, self.tree, self.names = fs, tree, sorted_files
+        self.work = work if work is not None else [MOST_STEPS]
         self.placed = [Mount("", p, True, at=fs.resolve(p) or p, own=True) for p in ("proc", "sys", "dev")]
         #: Whether the container has not started yet, so that nobody has written to its emptyDirs
         self.first = True
+
+    def pay(self, done: Sequence[str], left: Sequence[object]) -> None:
+        """One more step along a path. A small file can hold paths that take hours."""
+        self.work[0] -= 2 + (len(done) + len(left)) // 8 + len(self.placed) // 8
+        if self.work[0] < 0 or len(left) > _PATH_MAX:
+            raise oci.LayoutError("its paths and links take too long to follow")
 
     def top(self, path: str) -> tuple[Mount | None, int]:
         """The mount that a path is in, and its number."""
@@ -269,8 +311,9 @@ class View:
         parts = [(p, False) for p in path.split("/") if p not in ("", ".")]
         done: list[str] = []
         links: list[str] = []
-        how, loose, inside = "dir", False, False
+        how, loose, inside, last = "dir", False, False, ""
         while parts:
+            self.pay(done, parts)
             part, by_link = parts.pop(0)
             if part == "..":
                 done = done[:-1]
@@ -284,7 +327,7 @@ class View:
                 links.append(here)
                 if len(links) > oci.MAX_HOPS:
                     return Way("loop", here, tuple(links))
-                target = self.fs.links[here]
+                last = target = self.fs.links[here]
                 done = [] if target.startswith("/") else done
                 parts = [(p, True) for p in target.split("/") if p not in ("", ".")] + parts
                 how = "dir"
@@ -292,7 +335,11 @@ class View:
             inside |= loose and not by_link
             loose |= how in ("none", "unknown") and by_link
             done.append(part)
-        return Way(how, "/".join(done), tuple(links), loose, inside)
+        return Way(how, "/".join(done), tuple(links), loose, inside, last)
+
+    def put(self, m: Mount) -> None:
+        """Lay one more over the rest. What it hides will not be seen again."""
+        self.placed = [x for x in self.placed if x.at != m.at and not x.at.startswith(f"{m.at}/")] + [m]
 
     def hides(self, folder: str) -> tuple[int, list[str]]:
         """How many files of the image a mount over this directory hides, and some of them."""
@@ -316,13 +363,19 @@ def _parts(m: Mount) -> int:
     return m.path.count("/")
 
 
-def of(spec: Obj, pod: Obj, space: str, given: Given, facts: Callable[[bytes], bytes]) -> tuple[list[Mount], Told]:
-    """The mounts of one container in the order a runtime takes, and what is wrong with the parts they name."""
+def of(
+    spec: Obj, pod: Obj, space: str, given: Given, facts: Callable[[bytes], bytes], declared: Sequence[str] = ()
+) -> tuple[list[Mount], Told]:
+    """The mounts of one container in the order containerd takes, and what is wrong with the parts they name.
+    ``declared`` are the VOLUMEs of the image."""
     volumes, told, out = _Volumes(pod, space, given, facts), Told(), []
     for asked in _list(spec.get("volumeMounts")):
         if not isinstance(asked, dict) or not isinstance(asked.get("mountPath"), str) or not asked["mountPath"]:
             continue
         m, said = volumes.mount(asked)
+        if len(asked["mountPath"]) >= _PATH_MAX:
+            told.open.append(("mount-path", f"where {m.name} is mounted: its path is longer than a path can be"))
+            continue
         if ".." in asked["mountPath"].split("/"):
             told.open.append(("mount-path", f"where {m.name} is mounted: its path {asked['mountPath']} goes up again"))
         if said == "lacks":
@@ -335,13 +388,32 @@ def of(spec: Obj, pod: Obj, space: str, given: Given, facts: Callable[[bytes], b
         elif said:
             told.notes.append(said)
         out.append(m)
+    for what, key in dict.fromkeys(volumes.lacks):
+        told.findings.append((
+            "mount-no-such-key", "high", f"a volume asks for the key {key}, which {what} does not have: the pod never "
+            "starts", "The kubelet makes no volume of a key that is not there, and waits.",
+            "Name a key that is there under items, or set optional: true.",
+        ))  # fmt: skip
+    for what in dict.fromkeys(volumes.odd):
+        told.open.append((
+            "mount-mode", f"the mode of the files of {what}: it is no plain number from 0 to 0777. Write it as 0755",
+        ))  # fmt: skip
+    ends = spec.get("terminationMessagePath")
+    ends = posixpath.normpath("/" + (ends if isinstance(ends, str) and ends else _ENDS)).strip("/")
     taken = {m.path for m in out}
     if pod.get("automountServiceAccountToken") is not False and _TOKEN not in taken:
         sure = pod.get("automountServiceAccountToken") is True
         out.append(Mount("the account's token", _TOKEN, True, fixed=True, own=True, maybe=not sure))
-    for path in _NODES:
+    if _NODES[0] not in taken:
+        out.append(Mount(f"the node's /{_NODES[0]}", _NODES[0], False, own=True))
+    if len(ends) < _PATH_MAX:
+        out.append(Mount("the file for its last words (terminationMessagePath)", ends, False, own=True))
+    for path in _NODES[1:]:
         if path not in taken:
             out.append(Mount(f"the node's /{path}", path, False, own=True))
+    for path in dict.fromkeys(posixpath.normpath(f"/{v}").strip("/") for v in declared):
+        if path and path not in taken and len(path) < _PATH_MAX:
+            out.append(Mount(f"the image's VOLUME /{path}", path, True, own=True, declared=True))
     return sorted(out, key=_parts), told
 
 
@@ -369,10 +441,41 @@ def lay(view: View, mounts: list[Mount], told: Told) -> None:
         told.open.append(("image-dev", "whether it starts: the image has a link at /dev, and runtimes differ on that"))
     for m in mounts:
         before = len(told.findings)
+        if m.declared:
+            _declared(view, m, told)
+            continue
         _place(view, m, told)
         if m.maybe and before < len(told.findings):
             told.open += [(f[0], f"{f[2]}, unless its account gets no token") for f in told.findings[before:]]
             del told.findings[before:]
+
+
+def _declared(view: View, m: Mount, told: Told) -> None:
+    """A VOLUME of the image. containerd mounts a directory of its own there, with a copy of what the image has, and
+    CRI-O only makes the directory. That changes nothing until it meets a volume of the pod."""
+    way = view.walk(m.path)
+    under, _ = view.top(way.at)
+    hidden = [x for x in view.placed if x.name and (x.at == way.at or x.at.startswith(f"{way.at}/"))]
+    if under is None or under.own:
+        if not hidden:
+            return
+        under = hidden[0]
+    if under.fixed and way.how in ("none", "unknown") and under.at != way.at:
+        told.open.append((
+            "image-volume",
+            f"whether it starts: containerd mounts a volume of its own at /{m.path}, because the image has a VOLUME "
+            f"there. That is inside {under.name}, which is read-only: without a directory there the container does not "
+            "start. CRI-O mounts nothing there",
+        ))  # fmt: skip
+    else:
+        told.open.append((
+            "image-volume",
+            f"what is at /{m.path}: the image has a VOLUME there, and {under.name} is mounted "
+            f"{'over it or in it' if hidden else 'above it'}. containerd mounts a directory of its own at the VOLUME, "
+            f"so what the program writes there is not in {under.name} and is gone with the container. CRI-O does not",
+        ))  # fmt: skip
+    m.at = way.at
+    view.put(m)
 
 
 def _place(view: View, m: Mount, told: Told) -> None:
@@ -401,7 +504,7 @@ def _place(view: View, m: Mount, told: Told) -> None:
     if way.at == "proc" or way.at.startswith("proc/"):
         _in_proc(m, way, there, told)
         m.at = way.at
-        view.placed.append(m)
+        view.put(m)
         return
     if way.how in ("file", "dir") and m.folder is not None and m.folder is not (way.how == "dir"):
         a, b = ("a directory", "a file") if m.folder else ("a file", "a directory")
@@ -421,13 +524,26 @@ def _place(view: View, m: Mount, told: Told) -> None:
         told.notes.append(_HELD.format(m.name, f"it is mounted at {there}, which is one"))
     _over(view, m, way, there, told)
     m.at = way.at
-    view.placed.append(m)
+    view.put(m)
+
+
+def _source_of(under: Mount, path: str) -> str:
+    """The node's path of a place in a hostPath, or in /sys, which is the node's too."""
+    base = "sys" if under.own and under.path == "sys" else under.source
+    return base + path[len(under.at) :] if base else ""
 
 
 def _in_proc(m: Mount, way: Way, there: str, told: Told) -> None:
-    if way.at in _PROC and m.folder is not True:
+    if way.at == "proc" and m.source.split("/")[0] == "proc":
         return
-    if m.procfs:
+    if way.at in _PROC:
+        if m.folder:
+            told.findings.append((
+                "mount-kind", "high",
+                f"{m.name} is mounted at {there} as a directory, where there is a file: the container never starts",
+                "The runtime mounts a file on a file and a directory on a directory: not a directory.",
+                "Mount one file there.",
+            ))  # fmt: skip
         return
     how = _BOTH.format(": it cannot be mounted because it is inside /proc")
     told.open.append((
@@ -442,7 +558,16 @@ def _over(view: View, m: Mount, way: Way, there: str, told: Told) -> None:
     if under and under.folder is None and under.at != way.at:
         held = _HELD.format(under.name, "another volume is mounted in it")
         told.notes += [held] * (held not in told.notes)
-    if under and under.own and under.path == "sys" and way.at != under.at:
+    # The volume is the node's own directory of that place, so it is there.
+    same = bool(under and m.source and m.source == _source_of(under, way.at))
+    if under and not under.fixed and not under.own and way.how == "unknown" and not m.own and under.at != way.at:
+        kind = {True: "no file", False: "no directory", None: "nothing of another kind"}[m.folder]
+        told.notes.append(
+            f"{under.name} is held to have {kind} at {way.at[len(under.at) :]}, where {m.name} is mounted"
+        )
+    if same:
+        pass
+    elif under and under.own and under.path == "sys" and way.at != under.at:
         told.open.append((
             "mount-in-sys",
             f"whether it starts: {m.name} is mounted at {there}, and nothing can be made in /sys. The container never "
@@ -451,18 +576,22 @@ def _over(view: View, m: Mount, way: Way, there: str, told: Told) -> None:
     elif way.how in ("none", "unknown") and under and under.fixed and under.at != way.at:
         unless = f", unless it has {way.at[len(under.at) :]}" * (way.how == "unknown")
         how = _BOTH.format(f"{unless}: read-only file system")
+        how += "" if under.written else ", where the node can write to it"
         told.open.append((
             "mount-in-read-only",
             f"whether it starts: {m.name} is mounted at {there}, inside {under.name}, which is read-only and has "
             f"nothing there to mount it on. {how}",
         ))  # fmt: skip
-    if way.loose and (way.inside or m.folder is not False):
+    # crun makes a file at the end of a link as if the link were in the root
+    straight = len(way.links) == 1 and posixpath.normpath(f"/{way.last}").strip("/") == way.at
+    if way.loose and (way.inside or m.folder is not False or not straight):
         unless = f", unless {under.name or 'the node'} has it" if way.how == "unknown" and under else ""
+        sort = " if it is a directory" if m.folder is None and straight and not way.inside else ""
         told.open.append((
             "mount-loose",
             f"whether it starts: {m.name} is mounted at /{m.path}, and /{way.links[-1]} is a link to a place that is "
             f"not there{unless}. runc, which containerd uses, makes it. crun, which CRI-O mostly uses, does not start "
-            "the container",
+            f"the container{sort}",
         ))  # fmt: skip
     if any(x == way.at or x.startswith(f"{way.at}/") for x in way.links):
         told.findings.append((

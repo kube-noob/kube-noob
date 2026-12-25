@@ -39,7 +39,7 @@ RUN cd /srv/bin && for f in low later far raw; do cp static caps-$f; done \
  && ln caps-low caps-twin && rm give
 RUN echo image > /etc/app.conf && mkdir -p /etc/app.d /srv/data /srv/app/data && echo x > /etc/app.d/x \
  && ln -s /srv/data /moved && ln -s /srv/app/data /moved-in && ln -s /nowhere /hollow && ln -s /nofile /hollow-file \
- && ln -s /proc/sys /state && ln -s /round /round && ln -s /srv /srv/back
+ && ln -s none.conf /etc/linked.conf && ln -s /proc/sys /state && ln -s /round /round && ln -s /srv /srv/back
 ENV PATH=/srv/bin:/bin:/usr/bin
 WORKDIR /srv
 """
@@ -64,6 +64,8 @@ IMAGES = {
     "large": "USER 3000000000\n",
     "nopath": "ENV PATH=\n",
     "silent": "CMD []\n",
+    "volume": "RUN mkdir -p /kept/in /srv/deep && cp /app/static /kept/in/ && ln -s /srv/data /srv/deep/link\n"
+    "VOLUME /kept/in /srv/deep/link\n",
     "entry": 'ENTRYPOINT ["ok"]\nCMD ["x"]\n',
 }
 WAITS = ["sleep", "600"]
@@ -71,7 +73,11 @@ WAITS = ["sleep", "600"]
 EITHER = {
     "cap-of-one-runtime": True, "cap-prefixed": False, "mount-to-nothing": True, "mount-in-proc": False,
     "mount-inside-fixed": False, "mount-fixed-over-etc": False, "mount-filled-by-another": True,
+    "volume-in-fixed": False, "volume-over-the-program": True, "volume-in-empty": True, "volume-behind-a-link": False,
+    "mount-part-of-proc": False, "mount-last-words-in-fixed": False, "mount-written-by-init": True,
+    "mount-relative-link": True,
 }  # fmt: skip
+HOST = {"net": "/proc/sys/net", "proc": "/proc", "bpf": "/sys/fs/bpf"}
 CONF = {
     "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "conf", "namespace": SPACE},
     "data": {"app.conf": "mounted\n", "run": "#!/bin/sh\nexit 0\n"},
@@ -214,7 +220,9 @@ def cases() -> dict[str, tuple[str, Obj]]:
 def mount_cases() -> dict[str, tuple[str, Obj]]:
     """Pods with volumes. Where a container starts and finds no file, its command says so."""
 
-    def case(command: Any, *mounts: tuple[str, str], mode: int | None = None, **pod: Any) -> tuple[str, Obj]:
+    def case(
+        command: Any, *mounts: tuple[str, str], mode: int | None = None, image: str = "base", ends: str = "", **pod: Any
+    ) -> tuple[str, Obj]:
         """Each mount is (the volume, or volume:subPath, and where)."""
         words = command if isinstance(command, list) else ["sh", "-c", command]
         conf: Obj = {"name": "conf", **({"defaultMode": mode} if mode is not None else {})}
@@ -227,11 +235,35 @@ def mount_cases() -> dict[str, tuple[str, Obj]]:
         for what, where in mounts:
             name, _, part = what.partition(":")
             rows.append({"name": name, "mountPath": where, **({"subPath": part} if part else {})})
-        return "base", {"command": words, "volumeMounts": rows, "pod": {"volumes": held, **pod}}
+        held += [{"name": n, "hostPath": {"path": p}} for n, p in HOST.items()]
+        lacks: Obj = {"name": "conf", "items": [{"key": "gone", "path": "x"}]}
+        held += [{"name": "lost", "configMap": lacks}, {"name": "may", "configMap": {**lacks, "optional": True}}]
+        last = {"terminationMessagePath": ends} if ends else {}
+        used = {r["name"] for r in rows} | ({"empty"} if pod.get("initContainers") else set())
+        volumes = [v for v in held if v["name"] in used]
+        return image, {"command": words, "volumeMounts": rows, "pod": {"volumes": volumes, **pod}, **last}
 
     copy: Obj = {"name": "copy", "image": f"{NAME}:base", "imagePullPolicy": "Never"}
     copy |= {"command": ["cp", "/app/static", "/to"], "volumeMounts": [{"name": "empty", "mountPath": "/to"}]}
+    render = {**copy, "command": ["sh", "-c", "echo mounted > /to/app.conf"]}
     return {
+        "volume-alone": case(["/kept/in/static"], image="volume"),
+        "volume-in-fixed": case(["ok"], ("conf", "/kept"), image="volume"),
+        "volume-in-empty": case(["ok"], ("empty", "/kept"), image="volume"),
+        "volume-over-the-program": case(["/kept/in/static"], ("empty", "/kept"), image="volume"),
+        "volume-behind-a-link": case("test -f /srv/data/app.conf", ("conf", "/srv/data"), image="volume"),
+        "mount-no-such-key": case(WAITS, ("lost", "/x")),
+        "mount-no-such-key-but-optional": case(["ok"], ("may", "/x")),
+        "mount-part-of-proc": case(["ok"], ("net", "/proc/sys/net")),
+        "mount-proc": case(["ok"], ("proc", "/proc")),
+        "mount-bpf": case(["ok"], ("bpf", "/sys/fs/bpf")),
+        "mount-on-a-file-of-proc": case(["ok"], ("empty", "/proc/cpuinfo")),
+        "mount-last-words-on-a-folder": case(["ok"], ends="/srv"),
+        "mount-last-words-in-fixed": case(["ok"], ("conf", "/conf"), ends="/conf/term"),
+        "mount-written-by-init": case(
+            "grep -q mounted /etc/app.conf", ("empty:app.conf", "/etc/app.conf"), initContainers=[render]
+        ),
+        "mount-relative-link": case("test -f /etc/none.conf", ("conf:app.conf", "/etc/linked.conf")),
         "mount-all-on-a-file": case(["ok"], ("conf", "/etc/app.conf")),
         "mount-key-on-a-file": case("grep -q mounted /etc/app.conf", ("conf:app.conf", "/etc/app.conf")),
         "mount-no-key-on-a-file": case(["ok"], ("conf:gone", "/etc/app.conf")),

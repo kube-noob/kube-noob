@@ -50,7 +50,7 @@ MORE = [
 ]  # fmt: skip
 TARGETS = [
     "/etc", "/srv/x", "/a", "b", "../b", "/nowhere", "/srv/none/deep", "/proc", "/proc/sys", "/sys", "/dev", "../../..",
-    "/", "/run", "x", "/b/c", "/etc/conf",
+    "/", "/run", "x", "/b/c", "/etc/conf", "none.conf", "./none/y", "../srv/none", "../none/z",
 ]  # fmt: skip
 
 
@@ -160,6 +160,7 @@ def differs(seed: int, home: Path, base: Obj, seen: collections.Counter[str]) ->
     files = fits._Files(held, view, fits._User(uid=0))
     sure, either = {f[0] for f in told.findings}, {o[0] for o in told.open}
     vague = {i for i, why in told.open if ", unless " in why} - sure
+    guessed = any(" is held to have no" in note for note in told.notes)
     seen.update(sure | either)
     paths = sorted(
         {p + s for p in [*PLACES, *MORE] for s in ("", "/f", "/k", "/x") if p[:4] not in ("proc", "sys/", "dev/")}
@@ -173,6 +174,8 @@ def differs(seed: int, home: Path, base: Obj, seen: collections.Counter[str]) ->
         wrong = ""
         if ran and refused & ((sure | either) - vague):
             wrong = "it was said not to start"
+        elif not ran and guessed and "ot a directory" in done.stderr:
+            seen["a guess was wrong, and was told as one"] += 1
         elif not ran and not refused & (sure | either):
             # /proc has no such path, which crun wants; and a link at /dev leads runc wherever it does
             if not (runtime == "crun" and "mount-proc" in either) and "image-dev" not in sure | either:

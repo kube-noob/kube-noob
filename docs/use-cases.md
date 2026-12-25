@@ -2424,13 +2424,16 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
 - A volume hides what the image has in that directory, and Kubernetes copies nothing into it, unlike Docker. An
   `emptyDir` over the program is a finding when no other container could have filled it. For another volume over it the
   answer is not determined. What else is hidden is only told.
+- **A `VOLUME` in the image can take data away from yours.** With a claim at `/var/lib/postgresql` and an image that has
+  `VOLUME /var/lib/postgresql/data`, containerd mounts a directory of its own over `data`. What the database writes is
+  then not in the claim and is gone with the container. Mount the claim at the `VOLUME` itself.
 - A script from a ConfigMap has the mode 0644 unless `defaultMode` says otherwise, and then nobody may start it.
 - The runtime follows the links in the image. With `/data -> /srv/data` a volume at `/data` lies at `/srv/data`, and
   another one at `/srv` is mounted later and hides it.
 - runc, which containerd uses, and crun, which CRI-O mostly uses, do not agree on everything. A volume inside a
   read-only one, or one at a link into `/proc`, starts with crun only; a directory at a link to nothing with runc only.
   Then the answer is not determined, and it says which of them refuses.
-- What a Secret holds is not looked at, only the names of its keys. Where the image was not read whole, the answer is
+- What a Secret holds is not used, only the names of its keys. Where the image was not read whole, the answer is
   not determined.
 - A ConfigMap that is taken whole with `envFrom` could set `PATH`. Give it with `-f` and it is looked at; otherwise the
   image's own `PATH` is used and the report says so.

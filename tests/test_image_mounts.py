@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from kube_noob.build import fits
-from kube_noob.build.mounts import contents
+from kube_noob.build import fits, oci
+from kube_noob.build.mounts import View, contents
 from tests.test_image_contents import Entry
 from tests.test_image_fits import elf, ids, pod, run, said
 
@@ -36,11 +36,11 @@ CLAIM: Obj = {"name": "v", "persistentVolumeClaim": {"claimName": "c"}}
 CONF: Obj = {"name": "v", "configMap": {"name": "conf"}}
 
 
-def go(tmp_path: Path, o: Obj, *more: list[Entry], given: tuple[Obj, ...] = ()) -> Obj:
+def go(tmp_path: Path, o: Obj, *more: list[Entry], given: tuple[Obj, ...] = (), **config: Any) -> Obj:
     from tests.test_image_contents import image
     from tests.test_image_fits import BASE
 
-    layout = image(tmp_path / "img", BASE, *more)
+    layout = image(tmp_path / "img", BASE, *more, **config)
     return fits.report(layout, [o, *given], ["registry.example.com/web:1.4"])
 
 
@@ -296,3 +296,160 @@ def test_odd_volumes_break_nothing(tmp_path: Path, spec: Obj) -> None:
     mounts = [at("/s", subPath="../.."), at("/t", subPathExpr="$(X)"), {"mountPath": 3}, None, at("//a//./b/../c")]
     r = run(tmp_path, pod(["web"], spec=spec, volumeMounts=mounts))
     assert fits.exit_code(r) in (0, 1, 5) and fits.text(r)
+
+
+# -- what an independent review found ----------------------------------------------------------------------------------
+
+
+def test_an_init_container_can_have_written_the_file(tmp_path: Path) -> None:
+    init = [{"name": "render", "image": "busybox", "volumeMounts": [at("/to")]}]
+    more: list[Entry] = [("etc/app.conf", "a")]
+    o = with_volumes(["/tool"], at("/etc/app.conf", subPath="app.conf"), at("/tool", subPath="tool"), volumes=[EMPTY],
+                     spec={"initContainers": init})  # fmt: skip
+    r = go(tmp_path, o, more)
+    assert (ids(r), fits.exit_code(r)) == ([], 5) and "from an init container" in notes(r)
+    alone = with_volumes(["web"], at("/etc/app.conf", subPath="app.conf"), volumes=[EMPTY])
+    assert ids(go(tmp_path, alone, more)) == ["mount-kind"], "nobody else has it, so the kubelet makes a directory"
+
+
+def test_the_volumes_an_image_declares(tmp_path: Path) -> None:
+    volumes: Any = {"Volumes": {"/app/bin": {}}}
+    app: list[Entry] = [("app/bin/server", elf(), 0o755)]
+    assert go(tmp_path, with_volumes(["/app/bin/server"], volumes=[]), app, **volumes)["verdict"] == "fits"
+    r = go(tmp_path, with_volumes(["/app/bin/server"], at("/app"), volumes=[EMPTY]), app, **volumes)
+    assert (ids(r), opened(r)) == ([], ["command", "image-volume"]), "containerd puts the image's copy there"
+    r = go(tmp_path, with_volumes(["web"], at("/app"), volumes=[CLAIM]), app, **volumes)
+    assert opened(r) == ["image-volume"] and "is gone with the container" in said(r)
+    r = go(tmp_path, with_volumes(["web"], at("/app"), volumes=[CONF]), app, given=(held(a="b"),), **volumes)
+    assert opened(r) == ["image-volume"] and "is read-only" in said(r)
+    r = go(tmp_path, with_volumes(["web"], at("/app/bin"), volumes=[CLAIM]), app, **volumes)
+    assert r["verdict"] == "fits", "the pod's own takes its place"
+    r = go(tmp_path, with_volumes(["web"], at("/app/bin/data"), volumes=[CLAIM]), app, **volumes)
+    assert r["verdict"] == "fits"
+    behind: Any = {"Volumes": {"/data": {}}}
+    r = go(tmp_path, with_volumes(["web"], at("/srv"), volumes=[CLAIM]), [("data", "-> /srv")], **behind)
+    assert opened(r) == ["image-volume"]
+
+
+def test_only_proc_itself_goes_to_proc(tmp_path: Path) -> None:
+    host: Obj = {"name": "v", "hostPath": {"path": "/proc/sys/net"}}
+    r = go(tmp_path, with_volumes(["web"], at("/proc/sys/net"), volumes=[host]))
+    assert opened(r) == ["mount-proc"]
+    assert ids(go(tmp_path, with_volumes(["web"], at("/proc/cpuinfo"), volumes=[EMPTY]))) == ["mount-kind"]
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        {"persistentVolumeClaim": {"claimName": "c", "readOnly": True}},
+        {"csi": {"driver": "secrets-store.csi.k8s.io", "readOnly": True}},
+        {"nfs": {"server": "nfs", "path": "/", "readOnly": True}},
+    ],
+)
+def test_a_volume_can_be_read_only_by_itself(tmp_path: Path, volume: Obj) -> None:
+    more: Obj = {"name": "more", "emptyDir": {}}
+    o = with_volumes(["web"], at("/d"), at("/d/x", "more"), volumes=[{"name": "v", **volume}, more])
+    r = go(tmp_path, o)
+    assert opened(r) == ["mount-in-read-only"] and "where the node can write to it" in said(r)
+
+
+def test_the_termination_log_is_a_mount_too(tmp_path: Path) -> None:
+    assert ids(go(tmp_path, with_volumes(["web"], volumes=[], terminationMessagePath="/srv"))) == ["mount-kind"]
+    o = with_volumes(["web"], at("/conf"), volumes=[CONF], terminationMessagePath="/conf/term")
+    assert opened(go(tmp_path, o, given=(held(a="b"),))) == ["mount-in-read-only"]
+    dev: Obj = {"name": "v", "hostPath": {"path": "/dev"}}
+    assert opened(go(tmp_path, with_volumes(["web"], at("/dev", readOnly=True), volumes=[dev]))) == [
+        "mount-in-read-only"
+    ]
+    assert go(tmp_path, with_volumes(["web"], at("/dev"), volumes=[dev]))["verdict"] == "fits"
+
+
+def test_a_key_that_is_not_there(tmp_path: Path) -> None:
+    items = [{"key": "gone", "path": "a.conf"}]
+    file: list[Entry] = [("etc/a.conf", "x")]
+
+    def ask(given: tuple[Obj, ...], **more: Any) -> Obj:
+        volume: Obj = {"name": "v", "configMap": {"name": "conf", "items": items, **more}}
+        return go(
+            tmp_path, with_volumes(["web"], at("/etc/a.conf", subPath="a.conf"), volumes=[volume]), file, given=given
+        )
+
+    r = ask((held(a="b"),))
+    assert "mount-no-such-key" in ids(r) and fits.exit_code(r) == 1
+    assert ids(ask((held(gone="b"),))) == [] and ask((held(gone="b"),))["verdict"] == "fits"
+    assert opened(ask((), optional=True)) == ["mount-kind"], "it may not be there, and then it is a directory"
+    assert ids(ask((held(a="b"),), optional=True)) == ["mount-kind", "mount-part-missing"]
+
+
+def test_a_part_that_is_not_in_the_files_is_open_over_a_file(tmp_path: Path) -> None:
+    o = with_volumes(["web"], at("/etc/a.conf", subPath="a.conf"), volumes=[CONF])
+    r = go(tmp_path, o, [("etc/a.conf", "x")])
+    assert opened(r) == ["mount-kind"] and "Give it with -f" in notes(r)
+    assert go(tmp_path, o)["verdict"] == "fits"
+
+
+@pytest.mark.parametrize("mode", ["0o755", "0755", 755, -1, True, [1]])
+def test_a_mode_that_is_no_number_is_open(tmp_path: Path, mode: object) -> None:
+    volume: Obj = {"name": "v", "configMap": {"name": "conf", "defaultMode": mode}}
+    r = go(tmp_path, with_volumes(["/s/run"], at("/s"), volumes=[volume]), given=(held(run=SCRIPT),))
+    assert (ids(r), opened(r)) == ([], ["command", "mount-mode"])
+
+
+def test_a_file_at_a_link_that_does_not_go_up(tmp_path: Path) -> None:
+    given = (held(a="b"),)
+    o = with_volumes(["web"], at("/etc/app.conf", subPath="a"), volumes=[CONF])
+    assert opened(go(tmp_path, o, [("etc/app.conf", "-> app.conf.default")], given=given)) == ["mount-loose"]
+    assert go(tmp_path, o, [("etc/app.conf", "-> ../run/app.conf")], given=given)["verdict"] == "fits"
+    o = with_volumes(["web"], at("/opt/x/app.conf", subPath="a"), volumes=[CONF])
+    assert opened(go(tmp_path, o, [("opt/x/app.conf", "-> ../app.conf")], given=given)) == ["mount-loose"]
+
+
+def test_the_links_of_the_kubelet_are_known(tmp_path: Path) -> None:
+    conf: Obj = {"name": "v", "configMap": {"name": "conf", "defaultMode": 0o755}}
+    given = (held(run=SCRIPT),)
+    assert go(tmp_path, with_volumes(["/s/..data/run"], at("/s"), volumes=[conf]), given=given)["verdict"] == "fits"
+    o = with_volumes(["web"], at("/etc/passwd", subPath="..data/run"), volumes=[conf])
+    assert go(tmp_path, o, given=given)["verdict"] == "fits"
+
+
+def test_the_nodes_own_directories_are_there(tmp_path: Path) -> None:
+    def host(name: str, path: str) -> Obj:
+        return {"name": name, "hostPath": {"path": path, "type": "Directory"}}
+
+    o = with_volumes(["web"], at("/sys/fs/bpf"), volumes=[host("v", "/sys/fs/bpf")])
+    assert go(tmp_path, o)["verdict"] == "fits"
+    o = with_volumes(["web"], at("/sys/fs/bpf"), volumes=[host("v", "/var/bpf")])
+    assert opened(go(tmp_path, o)) == ["mount-in-sys"]
+    logs = [host("v", "/var/log"), host("pods", "/var/log/pods")]
+    o = with_volumes(["web"], at("/logs", readOnly=True), at("/logs/pods", "pods"), volumes=logs)
+    assert go(tmp_path, o)["verdict"] == "fits"
+    o = with_volumes(["web"], at("/logs", readOnly=True), at("/logs/other", "pods"), volumes=logs)
+    assert opened(go(tmp_path, o)) == ["mount-in-read-only"]
+
+
+def test_what_a_claim_may_hold_is_told(tmp_path: Path) -> None:
+    o = with_volumes(["web"], at("/d"), at("/d/x", "more"), volumes=[CLAIM, {"name": "more", "emptyDir": {}}])
+    r = go(tmp_path, o)
+    assert r["verdict"] == "fits" and "is held to have no file at /x" in notes(r)
+
+
+def test_a_source_that_is_null_is_no_source(tmp_path: Path) -> None:
+    volume: Obj = {"name": "v", "emptyDir": None, "configMap": {"name": "conf", "defaultMode": 0o755}}
+    r = go(tmp_path, with_volumes(["/s/run"], at("/s"), volumes=[volume]), given=(held(run=SCRIPT),))
+    assert r["verdict"] == "fits"
+
+
+def test_many_mounts_at_one_place_are_told_once_each(tmp_path: Path) -> None:
+    many = 300
+    volumes = [{"name": f"v{i}", "emptyDir": {}} for i in range(many)]
+    r = go(tmp_path, with_volumes(["web"], *(at("/x", f"v{i}") for i in range(many)), volumes=volumes))
+    assert ids(r) == ["mount-hidden"] * (many - 1)
+
+
+def test_paths_that_take_too_long(tmp_path: Path) -> None:
+    r = go(tmp_path, with_volumes(["web"], at("/x" * 5000), volumes=[EMPTY]))
+    assert opened(r) == ["mount-path"]
+    fs = oci.ImageFiles("m", frozenset(), (), (), dirs={"a"})
+    view = View(fs, {"a"}, [], [100])
+    with pytest.raises(oci.LayoutError, match="too long"):
+        view.walk("a/../" * 100)

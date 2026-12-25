@@ -71,7 +71,8 @@ _LIMITS = [
     "A ConfigMap or Secret that is taken whole with envFrom is held to set no PATH, unless it is in the files.",
     "Of a volume it knows what a ConfigMap or Secret of the files holds, and that an emptyDir is empty when the only "
     "container that has it starts. A program that another volume may bring is not determined.",
-    "How a runtime mounts was tried with runc 1.5 and crun 1.14, and other versions may differ.",
+    "How a runtime mounts was tried with runc 1.5 and crun 1.14, and other versions may differ. The order of the "
+    "mounts is containerd's; that of CRI-O was not tried.",
     "An admission webhook or OpenShift's SCC can change the pod. OpenShift gives it a user of its own and may drop its "
     "capabilities, and what is said of them here then does not hold.",
     "Only the first program of a sh -c line is looked for, and only where the line is one plain command.",
@@ -198,6 +199,7 @@ class _Image:
 
     def __init__(self, fs: oci.ImageFiles) -> None:
         self.fs, self.names = fs, sorted(fs.files)
+        self.work = [mounts.MOST_STEPS]
         #: Every directory, those that no layer names included
         self.tree = {p[:i] for held in (fs.files, fs.links, fs.dirs) for p in held for i in _slashes(p)} | set(fs.dirs)
         self.users, self.odd = self._users()
@@ -289,6 +291,7 @@ class _Files:
         done: list[str] = []
         hops, denied, what = 0, False, "dir"
         while parts:
+            self.view.pay(done, parts)
             part = parts.pop(0)
             if part == "..":
                 done, what = done[:-1], "dir"
@@ -373,7 +376,7 @@ class _Judge:
         self.bounds = filecaps.bounding(box.spec), filecaps.bounding(box.spec, True)
         self.user = _User()
         self._who()
-        self.files = _Files(image, mounts.View(self.fs, image.tree, image.names), self.user)
+        self.files = _Files(image, mounts.View(self.fs, image.tree, image.names, image.work), self.user)
         cwd = box.spec.get("workingDir") or self.fs.cwd or "/"
         self.cwd = str(cwd) if str(cwd).startswith("/") else f"/{cwd}"
         self.path, self.path_known = self._path()
@@ -507,7 +510,9 @@ class _Judge:
 
     def _mounts(self) -> None:
         box = self.box
-        laid, told = mounts.of(box.spec, box.pod, box.space, box.given, lambda data: _facts(io.BytesIO(data)))
+        laid, told = mounts.of(
+            box.spec, box.pod, box.space, box.given, lambda data: _facts(io.BytesIO(data)), self.fs.volumes
+        )
         mounts.lay(self.files.view, laid, told)
         for row in told.findings:
             self.find(*row)
