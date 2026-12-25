@@ -395,6 +395,9 @@ class ScanReport:
     suppressed: list[Finding] = field(default_factory=list)
     #: Entries of the report that could not be read as a finding.
     unread: int = 0
+    #: What the report says of the scan itself, for `vuln coverage` (G651): when it was made, how old its data were,
+    #: whether it looked for packages at all, and the like. Each value is as the report has it.
+    says: dict[str, Any] = field(default_factory=dict)
 
 
 def distro_id(value: Any) -> str:
@@ -532,7 +535,9 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
                 suppressed.append(Finding(vid, _cve(vid, []), pkg))
     if not isinstance(doc.get("Results"), list) and doc.get("Results") is not None:
         raise ReportError(f"{where}: Trivy Results is not a list")
-    return ScanReport("trivy", image, findings, packages, sbom=False, suppressed=suppressed)
+    looked = any(_s(res.get("Class"), 40) in {"os-pkgs", "lang-pkgs"} for res in _dicts(doc.get("Results")))
+    says = {"made": doc.get("CreatedAt"), "looked": looked, "ended": os_.get("EOSL")}
+    return ScanReport("trivy", image, findings, packages, sbom=False, suppressed=suppressed, says=says)
 
 
 # -- Grype -----------------------------------------------------------------------------------------------------------
@@ -611,7 +616,12 @@ def _grype(doc: dict[str, Any], where: str) -> ScanReport:
         if vid and pkg.name:
             suppressed.append(Finding(vid, _cve(vid, ids), pkg, aliases=tuple(ids)))
     seen = [f.package for f in findings]
-    return ScanReport("grype", image, findings, seen, sbom=False, notes=notes, suppressed=suppressed)
+    made = _dict(doc.get("descriptor"))
+    db = _dict(made.get("db"))
+    status = _dict(db.get("status")) or db  # Grype before 0.88 has it one level up
+    says = {"made": made.get("timestamp"), "data": status.get("built"), "manifest": target.get("manifestDigest"),
+            "valid": status.get("valid")}  # fmt: skip
+    return ScanReport("grype", image, findings, seen, sbom=False, notes=notes, suppressed=suppressed, says=says)
 
 
 # -- CycloneDX -------------------------------------------------------------------------------------------------------
@@ -813,7 +823,10 @@ def _cdx(doc: dict[str, Any], where: str) -> ScanReport:
                 )
                 continue
             _add(findings, finding, where)
-    return ScanReport("cyclonedx", image, findings, packages, sbom=False, own_vex=excluded, incomplete=incomplete)
+    says = {"made": _dict(doc.get("metadata")).get("timestamp")}
+    return ScanReport(
+        "cyclonedx", image, findings, packages, sbom=False, own_vex=excluded, incomplete=incomplete, says=says
+    )
 
 
 # -- SPDX ------------------------------------------------------------------------------------------------------------
@@ -892,7 +905,8 @@ def _rhacs(doc: dict[str, Any], where: str) -> ScanReport:
                 ),
                 where,
             )
-    return ScanReport("rhacs", image, findings, packages, sbom=False)
+    says = {"made": scan.get("scanTime"), "notes": _list(scan.get("notes"))}
+    return ScanReport("rhacs", image, findings, packages, sbom=False, says=says)
 
 
 # -- detection -------------------------------------------------------------------------------------------------------
