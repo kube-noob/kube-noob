@@ -40,6 +40,7 @@ from typing import Any
 from kube_noob import kyverno_compile as kc
 from kube_noob import kyverno_conditions as kcond
 from kube_noob import kyverno_context as kctx
+from kube_noob import kyverno_exceptions as kexc
 from kube_noob import kyverno_image_parts as kimg
 from kube_noob import kyverno_jmespath as kj
 from kube_noob.kyverno_merge_keys import ROOTS, TYPES
@@ -99,6 +100,9 @@ class Compiled:
     images: Places = frozenset()
     #: The ConfigMap it reads as the parameter of the policy: its name, and its namespace ("": that of the request).
     param: tuple[str, str] | None = None
+    #: The PolicyExceptions that name it, and the places their match blocks look at, on the object as it was sent.
+    exceptions: list[str] = field(default_factory=list)
+    as_sent: Places = frozenset()
 
 
 @dataclass
@@ -2192,8 +2196,17 @@ def _patches(how: str, mutate: Obj, kinds: list[str], names: kc._Names, world: k
     raise Refused(f"mutate.{how}, which is not compiled")
 
 
+def _excepted(mine: list[Obj], rule: Obj, plurals: Mapping[str, str], cli: bool, namespace: str,
+              config_maps: Mapping[tuple[str, str], Obj] | None = None) -> str:  # fmt: skip
+    """CEL for whether one of these exceptions applies, or nothing where none can."""
+    got = kexc.written(mine, rule, plurals, rule.get("context"), cli=cli, root="object", deletes=False,
+                       namespace=namespace, config_maps=config_maps) if mine else "false"  # fmt: skip
+    return "" if got == "false" else got
+
+
 def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str], cli: bool,
-                  config_maps: Mapping[tuple[str, str], Obj] | None = None) -> None:  # fmt: skip
+                  config_maps: Mapping[tuple[str, str], Obj] | None = None,
+                  exceptions: Iterable[Obj] = ()) -> None:  # fmt: skip
     _refusals(policy, rule)
     mutate = rule["mutate"]
     names = kc._Names()
@@ -2216,6 +2229,12 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
         *known.values(),
         {("metadata",)} if "object" in matched.replace("namespaceObject", "") else (),
     )
+    mine = kexc.for_rule(exceptions, policy, c.rule)
+    excepted = _excepted(mine, rule, plurals, cli, namespace, config_maps)
+    if excepted:
+        c.exceptions, c.as_sent = [kexc.called(e) for e in mine], kexc.match_reads(mine)
+        conditions = [(e.get("spec") or {}).get("conditions") for e in mine]
+        asked = asked.union(c.as_sent, *_reads(_looked_up(conditions), known))
     always = [pre]
     if isinstance(pre, dict):
         some = pre.get("any")
@@ -2237,10 +2256,11 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
             "and the object the second one sees is no longer the one it asked about"
         )
     for patch in patches:
-        made = patch
+        # After the rule's own preconditions, and before it is read any further (`mutate_resource.go`).
+        made = then = f"(({excepted}) ? [] : {patch})" if excepted else patch
         if met != str(kcond.TRUE):
             p = names.new("p")
-            made = kc.let(p, met, f"({p} == {kcond.ERROR} ? {FAILS} : ({p} == {kcond.FALSE} ? [] : {patch}))")
+            made = kc.let(p, met, f"({p} == {kcond.ERROR} ? {FAILS} : ({p} == {kcond.FALSE} ? [] : {then}))")
         whole = f"({made if matched == 'true' else f'({matched}) ? {made} : []'}){_TYPED}"
         if len(whole) > kc.MAX_EXPRESSION:
             raise Refused(f"an expression of {len(whole)} characters, where an API server takes {kc.MAX_EXPRESSION}")
@@ -2249,17 +2269,19 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
 
 def compile_policy(
     policy: Obj, plurals: Mapping[str, str] | None = None, cli: bool = False, version: str = "v1",
-    config_maps: Mapping[tuple[str, str], Obj] | None = None,
+    config_maps: Mapping[tuple[str, str], Obj] | None = None, exceptions: Iterable[Obj] = (),
 ) -> CompiledPolicy:  # fmt: skip
     """The mutate rules of a Kyverno ClusterPolicy or Policy as one MutatingAdmissionPolicy and its binding.
 
     ``cli`` compiles for what ``kyverno apply`` says, which holds the numbers of an object as floats. ``version`` is the
-    API version the objects are written in. A rule that is not compiled is left out and named with the reason, and so
+    API version the objects are written in. A rule that one of the ``exceptions`` (PolicyException) names changes
+    nothing where the exception applies. A rule that is not compiled is left out and named with the reason, and so
     is every rule after it: Kyverno would have handed those the object the missing rule left."""
     if version not in VERSIONS:
         raise Refused(f"the API version {version!r}: a MutatingAdmissionPolicy is v1 or v1beta1")
     meta = policy.get("metadata") or {}
     out = CompiledPolicy(str(meta.get("name") or ""))
+    exceptions = list(exceptions)
     broken: list[tuple[str, list[str]]] = []
     param: tuple[str, str] | None = None
     changed: list[tuple[list[str], Places]] = []
@@ -2278,7 +2300,13 @@ def compile_policy(
             broken.append((c.rule, mine))
             continue
         try:
-            _compile_rule(c, policy, rule, plurals or {}, cli, config_maps)
+            _compile_rule(c, policy, rule, plurals or {}, cli, config_maps, exceptions)
+            if any(_may_share(kinds, mine) and _touch(places, c.as_sent) for kinds, places in changed):
+                raise Refused(
+                    f"the exception {', '.join(c.exceptions)}, which matches by what a rule before it changes: Kyverno "
+                    "holds the match of an exception to the object as it was sent, and an admission policy has it as "
+                    "it is by then"
+                )
             if any(_may_share(kinds, mine) and _touch(places, c.images) for kinds, places in changed):
                 raise Refused(
                     "images after a rule that changes them: Kyverno has them as they were sent, and an admission "
@@ -2301,7 +2329,7 @@ def compile_policy(
     spec = policy.get("spec") or {}
     name = kc._name(str(meta.get("namespace") or "") if kind == "Policy" else "", out.policy, "mutate")
     where = f"{meta.get('namespace')}/{out.policy}" if kind == "Policy" else out.policy
-    made_meta = {
+    made_meta: Obj = {
         "name": name,
         "labels": {"app.kubernetes.io/managed-by": "kube-noob"},
         "annotations": {"kube-noob.com/compiled-from": f"{kind} {where}, rules {', '.join(c.rule for c in done)}"},
@@ -2309,6 +2337,10 @@ def compile_policy(
     rules: list[Obj] = []
     for c in done:
         rules += [r for r in c.resource_rules if r not in rules]
+        if c.exceptions:
+            c.notes.append(f"changes nothing where a PolicyException applies: {', '.join(c.exceptions)}")
+    if excepting := list(dict.fromkeys(e for c in done for e in c.exceptions)):
+        made_meta["annotations"]["kube-noob.com/exceptions"] = ", ".join(excepting)
     made: Obj = {
         "failurePolicy": "Fail",
         # Never again in one request: the API server runs an IfNeeded policy a second time on the object it changed
@@ -2382,6 +2414,9 @@ class Existing:
     #: CEL over the admitted object: whether the rule is for it, and how its preconditions end.
     matched: str = "true"
     met: str = str(kcond.TRUE)
+    #: CEL over the admitted object for whether a PolicyException applies, and the exceptions that name the rule.
+    excepted: str = "false"
+    exceptions: list[str] = field(default_factory=list)
     targets: list[_Target] = field(default_factory=list)
     #: CEL for the JSON patches of the object ``target``, each made on what the one before it left.
     patches: list[str] = field(default_factory=list)
@@ -2390,7 +2425,7 @@ class Existing:
     kinds: list[str] = field(default_factory=list)
 
 
-def compile_existing(policy: Obj, cli: bool = False) -> list[Existing]:
+def compile_existing(policy: Obj, cli: bool = False, exceptions: Iterable[Obj] = ()) -> list[Existing]:
     """Each rule of a policy with ``mutate.targets``, or why it is not followed.
 
     Kyverno reads such a rule when an object is admitted, with that object as ``request.object``. It looks up the
@@ -2399,6 +2434,7 @@ def compile_existing(policy: Obj, cli: bool = False) -> list[Existing]:
     meta = policy.get("metadata") or {}
     space = str(meta.get("namespace") or "") if policy.get("kind") == "Policy" else ""
     out: list[Existing] = []
+    exceptions = list(exceptions)
     for rule, source in autogen_rules(policy):
         mutate = rule["mutate"]
         if not mutate.get("targets"):
@@ -2417,6 +2453,9 @@ def compile_existing(policy: Obj, cli: bool = False) -> list[Existing]:
             how = _how({k: v for k, v in mutate.items() if k != "targets"})
             if rule.get("preconditions") is not None:
                 e.met = _conditions(rule["preconditions"], world, names, "preconditions")
+            mine = kexc.for_rule(exceptions, policy, e.rule)
+            e.excepted = _excepted(mine, rule, {}, cli, space) or "false"
+            e.exceptions = [kexc.called(x) for x in mine]
             if not isinstance(mutate["targets"], list):
                 raise Refused("targets that are no list")
             kinds: list[str] = []
@@ -2492,7 +2531,7 @@ def existing(rules: Iterable[Existing], trigger: Obj, others: Iterable[Obj], nam
             ended = cel.evaluate(e.met, names)
             if ended == kcond.ERROR:
                 told(e, None, "refused", "Kyverno has an error in the rule's preconditions")
-            if ended != kcond.TRUE:
+            if ended != kcond.TRUE or cel.evaluate(e.excepted, names) is True:
                 continue
             for t in e.targets:
                 api, kind, space, name = (str(cel.evaluate(x, names)) for x in (t.api, t.kind, t.namespace, t.name))
@@ -2568,7 +2607,7 @@ def keepers(objects: Iterable[Obj], version: str) -> list[Obj]:
 def report(
     documents: Iterable[Any], plurals: Mapping[str, str] | None = None, cli: bool = False, version: str = "v1",
     exclude_namespaces: Iterable[str] = (), kyverno_kinds: bool = False,
-    config_maps: Mapping[tuple[str, str], Obj] | None = None,
+    config_maps: Mapping[tuple[str, str], Obj] | None = None, exceptions: Iterable[Obj] = (),
 ) -> dict[str, Any]:  # fmt: skip
     """Every legacy policy among the documents with a mutate rule, compiled: the rules with what became of each, and
     the objects. The same shape as `kyverno_compile.report`, so that one command can give both."""
@@ -2577,10 +2616,10 @@ def report(
     names: set[str] = set()
     skipped = sorted(set(exclude_namespaces))
     every: list[Compiled] = []
-    documents = list(documents)
+    documents, exceptions = list(documents), list(exceptions)
     for d in documents:
         if kc.is_legacy(d):
-            every += compile_policy(d, plurals, cli, version, config_maps).rules
+            every += compile_policy(d, plurals, cli, version, config_maps, exceptions).rules
     for first, second, place in both_write(every):
         for mine, other in ((first, second), (second, first)):
             said = (
@@ -2593,7 +2632,7 @@ def report(
     for d in documents:
         if not kc.is_legacy(d):
             continue
-        made = compile_policy(d, plurals, cli, version, config_maps)
+        made = compile_policy(d, plurals, cli, version, config_maps, exceptions)
         for c in made.rules:
             c.notes = held.get((c.policy, c.rule), c.notes)
             row: dict[str, Any] = {"policy": c.policy, "rule": c.rule, "written": f"mutate.{c.how}", "action": "Mutate"}
@@ -2668,8 +2707,9 @@ def rule_status(made: CompiledPolicy, rule: str, o: Obj, namespace: Obj | None =
 
 
 def run_test(
-    spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patched: Any, values: Obj | None = None
-) -> list[dict[str, Any]]:
+    spec: Obj, policies: Iterable[Any], resources: Iterable[Any], patched: Any, values: Obj | None = None,
+    exceptions: Iterable[Obj] = (),
+) -> list[dict[str, Any]]:  # fmt: skip
     """The results of a ``kyverno-test.yaml`` that are about mutate rules, against the compiled policies.
 
     ``patched`` reads the objects of a file the test names under ``patchedResources``, and ``values`` is the file it
@@ -2677,12 +2717,13 @@ def run_test(
     rule changed the object and the policy left the object in that file, or where a ``skip`` was expected and the rule
     changed nothing; ``differs``; or ``not determined`` with the reason."""
     labels = {str(n.get("name")): dict(n.get("labels") or {}) for n in (values or {}).get("namespaceSelector") or []}
+    exceptions = list(exceptions)
     compiled: dict[str, CompiledPolicy] = {}
     for p in policies:
         if kc.is_legacy(p) and any(isinstance(r, dict) and isinstance(r.get("mutate"), dict)
                                    for r in (p.get("spec") or {}).get("rules") or []):  # fmt: skip
             meta = p.get("metadata") or {}
-            made = compile_policy(p, cli=True)
+            made = compile_policy(p, cli=True, exceptions=exceptions)
             compiled[str(meta.get("name"))] = made
             if meta.get("namespace"):
                 compiled[f"{meta['namespace']}/{meta.get('name')}"] = made

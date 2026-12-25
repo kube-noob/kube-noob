@@ -828,7 +828,11 @@ def fuzz_conditions(
             theirs_row = [
                 told.get((name, c.rule, "Probe", "default", o["metadata"]["name"]), "not matched") for o in objects
             ]
-            kept.append({k: rule[k] for k in ("preconditions", "validate") if k in rule} | {"kyverno": theirs_row})
+            its_own = [e["spec"] for e in exceptions if e["metadata"]["name"] == f"e-{name}"]
+            kept.append({k: rule[k] for k in ("context", "preconditions", "validate") if k in rule}
+                        | ({"exception": {k: v for k, v in its_own[0].items() if k != "exceptions"},
+                            "ruleNames": its_own[0]["exceptions"][0]["ruleNames"]} if its_own else {})
+                        | {"rule": c.rule, "kyverno": theirs_row})  # fmt: skip
             totals["made-up condition rules"] += 1
             if not c.objects:
                 totals[f"made-up conditions not compiled: {c.refused[:60]}"] += 1
@@ -849,7 +853,7 @@ def fuzz_conditions(
                         theirs,
                         mine,
                         why[:200],
-                        *(json.dumps(e["spec"]) for e in exceptions if e["metadata"]["name"] == f"e-{name}"),
+                        *map(json.dumps, its_own),
                     ]
                     listed[kind].append(row)  # fmt: skip
         if record is not None:
@@ -870,6 +874,7 @@ def main() -> int:
     ap.add_argument("--conditions", type=int, default=0, help="rounds of 40 made-up rules with conditions")
     ap.add_argument("--record-conditions", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--exceptions", type=int, default=0, help="rounds of 40 such rules, each with a PolicyException")
+    ap.add_argument("--record-exceptions", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--operations", type=int, default=0, help="rounds of 30 made-up rules on an update and a deletion")
     ap.add_argument("--record-operations", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--record", type=Path, help="write what Kyverno said of the made-up rounds, for tests to replay")
@@ -886,18 +891,24 @@ def main() -> int:
         version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
         doc = {"kyverno": version, "anchors": args.anchors, "rounds": record}
         args.record.write_text(json.dumps(doc, separators=(",", ":")) + "\n", encoding="utf-8")
-    for ask, times, path in ((fuzz_conditions, args.conditions, args.record_conditions),
-                             (fuzz_operations, args.operations, args.record_operations)):  # fmt: skip
-        held: list[Any] | None = [] if path else None
-        ask(args.kyverno, times, args.seed, totals, listed, held)
+
+    def write(path: Path | None, held: list[Any] | None) -> None:
         if path and held is not None:
             said = subprocess.run([args.kyverno, "version"], capture_output=True, text=True, check=False).stdout
             version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
             text = json.dumps({"kyverno": version, "rounds": held}, separators=(",", ":"))
             path.write_text(text + "\n", encoding="utf-8")
+
+    for ask, times, path in ((fuzz_conditions, args.conditions, args.record_conditions),
+                             (fuzz_operations, args.operations, args.record_operations)):  # fmt: skip
+        held: list[Any] | None = [] if path else None
+        ask(args.kyverno, times, args.seed, totals, listed, held)
+        write(path, held)
     if args.exceptions:
         beside: Counter[str] = Counter()
-        fuzz_conditions(args.kyverno, args.exceptions, args.seed + 500, beside, listed, excepted=True)
+        kept: list[Any] | None = [] if args.record_exceptions else None
+        fuzz_conditions(args.kyverno, args.exceptions, args.seed + 500, beside, listed, kept, excepted=True)
+        write(args.record_exceptions, kept)
         for k, count in beside.items():
             totals[k.replace("made-up condition", "made-up rules with an exception: condition")] += count
     for n, test in enumerate(tests):

@@ -2271,6 +2271,18 @@ class _OneFile(argparse._StoreAction):
         super().__call__(parser, namespace, values, option_string)
 
 
+def _exception_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--exception",
+        dest="exceptions",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a file of Kyverno PolicyExceptions to follow in the legacy policies; repeat. One that lies among the "
+        "policies is named and not used, since it takes a guard away",
+    )
+
+
 def _one_file_each(parser: argparse.ArgumentParser) -> None:
     """Make every single-value `-f` in the tree a `_OneFile`, subcommands of subcommands included."""
     for action in parser._actions:
@@ -3665,6 +3677,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="a file of ConfigMaps whose data is written into the policies that read them by a context; repeat. "
         "Without it such a policy reads the ConfigMap in the cluster, as its parameter",
     )
+    _exception_option(pco)
     pco.add_argument(
         "--mutating-api",
         choices=["v1", "v1beta1"],
@@ -3691,6 +3704,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "-p", "--policy", action="append", required=True, help="policies and bindings: YAML or a directory"
     )
     pmu.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    _exception_option(pmu)
     pmu.add_argument("--diff", action="store_true", help="print a unified diff of each object that changes")
     pmu.add_argument("-o", "--output", help="write the objects as they leave here as YAML (default: stdout)")
     pte = psub.add_parser(
@@ -3726,6 +3740,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "-p", "--policy", action="append", required=True, help="policies and bindings: YAML or a directory"
     )
     pad.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    _exception_option(pad)
     pad.add_argument("--no-pods", action="store_true", help="do not ask about the pod of each controller")
     pma = psub.add_parser(
         "materialize",
@@ -7077,19 +7092,22 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         if a.config_maps and not held:
             raise ConfigError("no ConfigMap among the files of --config-map")
         defaults = "kyverno-defaults" in a.exclude_namespaces
+        written = _objects_of(_yaml_files(a.file))
+        excepting, about = _policy_exceptions(a.exceptions, written)
         rep = kc.report(
-            _objects_of(_yaml_files(a.file)),
+            written,
             plurals,
             action,
             exclude_namespaces=skipped,
             kyverno_kinds=defaults,
             config_maps=held,
+            exceptions=excepting,
         )
         from kube_noob import kyverno_mutate as km
 
         changing = km.report(
-            _objects_of(_yaml_files(a.file)), plurals, version=a.mutating_api, exclude_namespaces=skipped,
-            kyverno_kinds=defaults, config_maps=held,
+            written, plurals, version=a.mutating_api, exclude_namespaces=skipped,
+            kyverno_kinds=defaults, config_maps=held, exceptions=excepting,
         )  # fmt: skip
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
@@ -7111,7 +7129,7 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
     if a.output:
         Path(a.output).write_bytes(text.encode("utf-8"))
     if a.format != "text":
-        body = {"summary": summary, "rules": rep["rules"]}
+        body = {"summary": summary, "rules": rep["rules"], **({"notes": about} if about else {})}
         _emit({**body, "output": a.output} if a.output else {**body, "objects": rep["objects"]}, fmt)
     else:
         if not a.output:
@@ -7131,6 +7149,8 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         for row in rep["rules"]:
             for note in row.get("notes", []):
                 say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']}: {note}"))
+        for note in about:
+            say("  " + sanitize.one_line(f"note: {note}"))
         if a.output:
             say(f"wrote {a.output}; nothing is applied")
     return 1 if summary["notCompiled"] else 0
@@ -7142,6 +7162,7 @@ class _OutsideRoot(Exception):
 
 def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_exceptions as kexc
     from kube_noob.yamlio import load_documents
 
     tests: list[tuple[Path, Path]] = []
@@ -7172,14 +7193,16 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
                         raise _OutsideRoot(f"it names a file outside {root} (--root says where a test may read)")
                 return _objects_of(_yaml_files([str(path) for path in named]))
 
-            values = beside([spec["variables"]])[:1] if spec.get("variables") else []
-            rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), *values)
+            values = beside([spec["variables"]])[0] if spec.get("variables") else None
+            excepting = [e for e in beside(spec.get("exceptions")) if kexc.is_exception(e)]
+            rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), values, excepting)
             from kube_noob import kyverno_mutate as km
 
             # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
             about_mutate = km.run_test(
-                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name]), *values
-            )
+                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name]), values,
+                excepting,
+            )  # fmt: skip
             taken = {(m["policy"], m["rule"], m["resource"], str(m.get("kind"))) for m in about_mutate}
             rows = [r for r in rows if (r.get("policy"), r.get("rule"), r.get("resource"), str(r.get("kind")))
                     not in taken] + about_mutate  # fmt: skip
@@ -7208,6 +7231,32 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
 
 
+def _policy_exceptions(paths: list[str], policies: list[Any]) -> tuple[list[Any], list[str]]:
+    """The PolicyExceptions of ``--exception``, and what a reader of the answer has to know of them. One that lies
+    among the policies is not used: it takes a rule away, and Kyverno heeds only those its configuration lets it."""
+    from kube_noob import kyverno_exceptions as kexc
+
+    given = _objects_of(_yaml_files(paths)) if paths else []
+    used = [d for d in given if kexc.is_exception(d)]
+    for d in given:
+        if isinstance(d, dict) and d.get("kind") == "PolicyException" and d not in used:
+            raise ConfigError(
+                f"a PolicyException of {d.get('apiVersion')}: one for a ClusterPolicy or a Policy is "
+                f"{' or '.join(kexc.VERSIONS)}"
+            )
+    if paths and not used:
+        raise ConfigError("no PolicyException among the files of --exception")
+    names = {kexc.called(e) for e in used}
+    beside = [kexc.called(d) for d in policies if kexc.is_exception(d) and kexc.called(d) not in names]
+    notes = kexc.reach(used, policies)
+    if beside:
+        notes.append(
+            f"PolicyException {', '.join(beside)} is among the policies and is not used: whether Kyverno heeds an "
+            "exception is its configuration. Give its file with --exception to have it followed"
+        )
+    return used, notes
+
+
 def _config_maps(objects: list[Any]) -> dict[tuple[str, str], Any]:
     """The ConfigMaps among some objects, by namespace and name."""
     return {
@@ -7230,19 +7279,19 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
     among = [d for d in [*given, *_objects_of(_yaml_files(a.file))] if isinstance(d, dict)]
     held = _config_maps(among)
     native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(km.GROUP + "/")]
-    notes = []
+    excepting, notes = _policy_exceptions(a.exceptions, given)
     afterwards: list[Any] = []
     left_out: list[Any] = []
     for d in given:
         if kc.is_legacy(d):
-            made = km.compile_policy(d, config_maps=held)
+            made = km.compile_policy(d, config_maps=held, exceptions=excepting)
             native += made.objects
             left_out += [c for c in made.rules if c.refused and c.how != "targets"]
             notes += [f"{c.policy} / {c.rule} is not compiled, so it changes nothing here: {c.refused}"
                       for c in made.rules if c.refused and c.how != "targets"]  # fmt: skip
             # A rule with targets changes objects that are already there. No admission policy does that, and from
             # files it can still be said which of the objects given it would change.
-            for e in km.compile_existing(d):
+            for e in km.compile_existing(d, exceptions=excepting):
                 afterwards.append(e)
                 if e.refused:
                     notes.append(f"{e.policy} / {e.rule} is not followed, so it changes nothing here: {e.refused}")
@@ -7363,10 +7412,10 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
 
     given = _objects_of(_yaml_files(a.policy))
     native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(kc.ADMISSION[:28])]
-    notes = []
+    excepting, notes = _policy_exceptions(a.exceptions, given)
     for d in given:
         if kc.is_legacy(d):
-            for c in kc.compile_policy(d):
+            for c in kc.compile_policy(d, exceptions=excepting):
                 native += c.objects
                 if not c.objects:
                     notes.append(f"{c.policy} / {c.rule} is not compiled, so it decides nothing here: {c.refused}")

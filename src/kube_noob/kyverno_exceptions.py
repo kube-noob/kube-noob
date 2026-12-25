@@ -76,6 +76,46 @@ def for_rule(exceptions: Iterable[Obj], policy: Obj, rule: str) -> list[Obj]:
     return out
 
 
+def reach(exceptions: Iterable[Obj], policies: Iterable[Any]) -> list[str]:
+    """What these exceptions do not take out of a rule although they read as if they did: a policy or a rule that is
+    not there, and a rule Kyverno writes for the controllers of pods, whose name the exception does not give."""
+    from kube_noob import kyverno_mutate as km
+
+    names: dict[str, dict[str, str]] = {}
+    for p in policies:
+        if kc.is_legacy(p):
+            meta = p.get("metadata") or {}
+            of_one = p.get("kind") == "Policy" and meta.get("namespace")
+            name = f"{meta['namespace']}/{meta.get('name')}" if of_one else str(meta.get("name"))
+            every = [*kc.autogen_rules(p), *km.autogen_rules(p)]
+            others = (p.get("spec") or {}).get("rules") or []
+            names[name] = {str(r.get("name")): str(r.get("name")) for r in others if isinstance(r, dict)}
+            names[name].update({str(r.get("name")): source for r, source in every})
+    out = []
+    for e in exceptions:
+        spec = e.get("spec") or {}
+        for one in spec.get("exceptions") or [] if isinstance(spec, dict) else []:
+            if not isinstance(one, dict):
+                continue
+            policy, rules = str(one.get("policyName")), one.get("ruleNames")
+            told = f"the exception {called(e)}"
+            if policy not in names:
+                out.append(f"{told} is for the policy {policy}, which is not among the files")
+                continue
+            given = [str(r) for r in rules] if isinstance(rules, list) else []
+            hit = {n for n in names[policy] if any(kc._wildcard_matches(g, n) for g in given)}
+            for g in given:
+                if not any(kc._wildcard_matches(g, n) for n in names[policy]):
+                    out.append(f"{told} is for the rule {g} of {policy}, which has none of that name")
+            left = [n for n, source in names[policy].items() if n != source and source in hit and n not in hit]
+            if left:
+                out.append(
+                    f"{told} is not for {', '.join(sorted(left))} of {policy}: Kyverno writes those for the "
+                    "controllers of pods, and they are still asked"
+                )
+    return out
+
+
 def _checked(e: Obj) -> tuple[Obj, Any]:
     """The match block and the conditions of an exception, or the refusal of one Kyverno does not take."""
     about = f"the exception {called(e)}"
@@ -101,6 +141,28 @@ def _checked(e: Obj) -> tuple[Obj, Any]:
                 f"{about}, with the operator {said!r} in its conditions, which Kyverno does not take there"
             )
     return match, conditions
+
+
+#: What each part of a match block reads of the object. A selector of namespaces reads the namespace's own labels.
+_READ = {
+    "name": ("name", "generateName"),
+    "names": ("name", "generateName"),
+    "namespaces": ("name", "namespace"),
+    "annotations": ("annotations",),
+    "selector": ("labels",),
+}
+
+
+def match_reads(exceptions: Iterable[Obj]) -> frozenset[tuple[str, ...]]:
+    """The places of the object the match blocks of these exceptions look at."""
+    out: set[tuple[str, ...]] = set()
+    for e in exceptions:
+        match, _ = _checked(e)
+        for block in match.get("any") or match.get("all") or []:
+            described = block.get("resources")
+            for part in described if isinstance(described, dict) else ():
+                out |= {("metadata", key) for key in _READ.get(part, ())}
+    return frozenset(out)
 
 
 def written(

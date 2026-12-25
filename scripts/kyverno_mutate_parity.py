@@ -66,22 +66,31 @@ def key_of(o: Obj) -> str:
     return f"{space}/{o.get('kind')}/{meta.get('name')}" if space else f"{o.get('kind')}/{meta.get('name')}"
 
 
-def oracle(kyverno: str, policy: Obj, objects: list[Obj]) -> dict[str, Any] | str:
+def excepting(exceptions: list[Obj] | None, directory: str) -> list[str]:
+    """What the command line is given for some exceptions, written to a file there."""
+    if not exceptions:
+        return []
+    path = Path(directory) / "exceptions.yaml"
+    path.write_text("\n---\n".join(json.dumps(e) for e in exceptions), encoding="utf-8")
+    return ["--exception", str(path)]
+
+
+def oracle(kyverno: str, policy: Obj, objects: list[Obj], exceptions: list[Obj] | None = None) -> dict[str, Any] | str:
     """The object `kyverno apply` leaves of each object, ERROR where the policy ends in one, or why it said nothing."""
     with tempfile.TemporaryDirectory() as d:
         pp, rp = Path(d) / "policy.yaml", Path(d) / "objects.yaml"
         pp.write_text(json.dumps(policy), encoding="utf-8")
         rp.write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
         try:
-            done = subprocess.run([kyverno, "apply", str(pp), "-r", str(rp)], capture_output=True, text=True,
-                                  timeout=300, check=False)  # fmt: skip
+            done = subprocess.run([kyverno, "apply", str(pp), "-r", str(rp), *excepting(exceptions, d)],
+                                  capture_output=True, text=True, timeout=300, check=False)  # fmt: skip
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"kyverno did not run: {exc}"
     if "panic:" in done.stderr or "goroutine " in done.stderr:
         if len(objects) > 1:  # one object makes Kyverno fall over: ask about each on its own
             out_each: dict[str, Any] = {}
             for o in objects:
-                one = oracle(kyverno, policy, [o])
+                one = oracle(kyverno, policy, [o], exceptions)
                 if isinstance(one, dict):
                     out_each.update(one)
             return out_each
@@ -245,8 +254,9 @@ def whole(policy: Obj) -> tuple[Obj | None, km.CompiledPolicy, list[km.Compiled]
 
 
 def compare(kyverno: str, policy: Obj, compiled: km.CompiledPolicy, objects: list[Obj], totals: Counter[str],
-            listed: dict[str, list[Any]], where: str, record: list[Any] | None = None) -> None:  # fmt: skip
-    said = oracle(kyverno, policy, objects)
+            listed: dict[str, list[Any]], where: str, record: list[Any] | None = None,
+            exceptions: list[Obj] | None = None) -> None:  # fmt: skip
+    said = oracle(kyverno, policy, objects, exceptions)
     if isinstance(said, str):
         totals["kyverno said nothing"] += 1
         listed.setdefault("kyverno said nothing", []).append([where, said])
@@ -280,10 +290,17 @@ def compare(kyverno: str, policy: Obj, compiled: km.CompiledPolicy, objects: lis
         else:
             totals["DIFFERS"] += 1
             listed.setdefault("DIFFERS", []).append(
-                {"where": where, "policy": policy, "object": o, "kyverno": theirs, "compiled": mine}
+                {
+                    "where": where,
+                    "policy": policy,
+                    "object": o,
+                    "kyverno": theirs,
+                    "compiled": mine,
+                    "exceptions": exceptions or [],
+                }
             )
     if record is not None:
-        record.append({"policy": policy, "answers": answers})
+        record.append({"policy": policy, "answers": answers, **({"exceptions": exceptions} if exceptions else {})})
 
 
 # -- the library -------------------------------------------------------------------------------------------------------
@@ -657,6 +674,36 @@ class Maker:
             some.append({"key": "{{ length(vols) }}", "operator": "GreaterThan", "value": 0})
         return {rng.choice(["all", "all", "any"]): rng.sample(some, rng.randint(1, 2))}
 
+    def exceptions(self, policy: Obj, kind: str) -> list[Obj]:
+        """A PolicyException for one or two rules of a policy: by what the object is called or carries, and at times
+        under conditions, which may read an entry of the rule's own context."""
+        rng = self.rng
+        base = "request.object.spec.template.spec" if kind == "Deployment" else "request.object.spec"
+        out: list[Obj] = []
+        for n in range(rng.choice([1, 1, 2])):
+            blocks = []
+            for _ in range(rng.choice([1, 1, 2])):
+                about: Obj = {"kinds": [rng.choice([kind, kind, "*", "Secret"])]}
+                if rng.random() < 0.5:
+                    about["names"] = rng.sample(["o1*", "o2", "o?", "*3*"], rng.choice([1, 2]))
+                if rng.random() < 0.3:
+                    about["selector"] = {"matchLabels": {"a": rng.choice(["x", "a", "1"])}}
+                if rng.random() < 0.2:
+                    about["annotations"] = {"a": rng.choice(["?*", "x"])}
+                blocks.append({"resources": about})
+            rule = rng.choice(policy["spec"]["rules"])
+            self.known = [e["name"] for e in rule.get("context") or []]
+            spec: Obj = {
+                "exceptions": [{"policyName": policy["metadata"]["name"],
+                                "ruleNames": [rng.choice([rule["name"], rule["name"], "r*"])]}],
+                "match": {rng.choice(["any", "any", "all"]): blocks},
+            }  # fmt: skip
+            if rng.random() < 0.5:
+                spec["conditions"] = self.asked(base)
+            out.append({"apiVersion": "kyverno.io/v2", "kind": "PolicyException",
+                        "metadata": {"name": f"e{n}", "namespace": "default"}, "spec": spec})  # fmt: skip
+        return out
+
     def loops(self, kind: str) -> list[Obj]:
         """Two entries of a foreach, where the second may read what the first changes."""
         if self.rng.random() < 0.5:
@@ -803,14 +850,17 @@ class Maker:
 
 def fuzz(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
          record: list[Any] | None, policies: int = 30, objects: int = 24,
-         kinds: tuple[str, ...] = ("Pod", "Pod", "Deployment", "Thing", "Free")) -> None:  # fmt: skip
+         kinds: tuple[str, ...] = ("Pod", "Pod", "Deployment", "Thing", "Free"),
+         excepted: bool = False) -> None:  # fmt: skip
     for n in range(rounds):
         maker = Maker(seed + n)
         for p in range(policies):
             kind = maker.rng.choice(kinds)
             policy = maker.policy(f"made-{seed + n}-{p}", kind, maker.rng.choice([1, 1, 1, 2]))
             totals["made-up rules"] += len(policy["spec"]["rules"])
-            compiled = km.compile_policy(policy, cli=CLI)
+            exceptions = maker.exceptions(policy, kind) if excepted else []
+            totals["made-up exceptions"] += len(exceptions)
+            compiled = km.compile_policy(policy, cli=CLI, exceptions=exceptions)
             refused = [c for c in compiled.rules if c.refused]
             if refused:
                 for c in refused:
@@ -819,7 +869,9 @@ def fuzz(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dic
                 continue
             things = [maker.thing(f"o{i}", kind) for i in range(objects)]
             keep = record if record is not None and p % 6 == 0 else None
-            compare(kyverno, policy, compiled, things, totals, listed, f"seed {seed + n}, policy {p}", keep)
+            compare(
+                kyverno, policy, compiled, things, totals, listed, f"seed {seed + n}, policy {p}", keep, exceptions
+            )  # fmt: skip
 
 
 def fuzz_existing(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
@@ -860,6 +912,7 @@ def main() -> int:
     )
     ap.add_argument("--kinds", default="Pod,Pod,Deployment,Thing,Free", help="the kinds made-up policies are for")
     ap.add_argument("--existing", type=int, default=0, help="rounds of 20 made-up rules with targets")
+    ap.add_argument("--exceptions", type=int, default=0, help="rounds of 30 such policies, each with PolicyExceptions")
     ap.add_argument("--json", type=Path, help="write every count and every listed pair to this file")
     ap.add_argument("--record", type=Path, help="write what Kyverno said, for tests to replay")
     ap.add_argument("--least-decided", type=float, default=0.6, help="the share of pairs that must be decided")
@@ -873,6 +926,9 @@ def main() -> int:
         library(a.kyverno, a.library, totals, listed, a.only, record)
     if a.fuzz:
         fuzz(a.kyverno, a.fuzz, a.seed, totals, listed, record, kinds=tuple(a.kinds.split(",")))
+    if a.exceptions:
+        fuzz(a.kyverno, a.exceptions, a.seed + 700, totals, listed, record, kinds=tuple(a.kinds.split(",")),
+             excepted=True)  # fmt: skip
     existing_record: list[Any] | None = [] if a.record else None
     if a.existing:
         fuzz_existing(a.kyverno, a.existing, a.seed, totals, listed, existing_record)

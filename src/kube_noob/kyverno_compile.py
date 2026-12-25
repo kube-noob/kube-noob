@@ -2339,13 +2339,15 @@ def test_request(o: Obj, operation: str, namespace: Obj | None) -> vap.Request:
 
 
 def run_test(
-    spec: Obj, policies: Iterable[Any], resources: Iterable[Any], values: Obj | None = None
-) -> list[dict[str, Any]]:
+    spec: Obj, policies: Iterable[Any], resources: Iterable[Any], values: Obj | None = None,
+    exceptions: Iterable[Obj] = (),
+) -> list[dict[str, Any]]:  # fmt: skip
     """One ``kyverno-test.yaml``: each result it expects, against what the compiled rules say.
 
     The rules are compiled for what ``kyverno test`` says, which is not in every case what the webhook says (it holds
     the numbers of an object as floats). A row is ``ok``, ``differs``, or ``not determined`` with the reason: a rule
     that is not compiled, an object the file does not have, or something only a cluster knows."""
+    exceptions = list(exceptions)
     written: dict[str, Obj] = {}
     for p in policies:
         if is_legacy(p):
@@ -2360,8 +2362,9 @@ def run_test(
         if key not in held:
             told = {rule: given} if given else None
             held[key] = (
-                compile_policy(written[policy], cli=True, operation=says, values=told) if policy in written else []
-            )
+                compile_policy(written[policy], cli=True, operation=says, values=told, exceptions=exceptions)
+                if policy in written else []
+            )  # fmt: skip
         return held[key]
 
     objects = [o for o in resources if isinstance(o, dict) and o.get("kind") and isinstance(o.get("metadata"), dict)]
