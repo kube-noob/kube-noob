@@ -3672,9 +3672,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "key, wrong identity, wrong issuer, digest differs, attestation missing, condition false, not enough "
         "attestors) or not determined (a tag whose digest only the registry knows, no log entry stored with the "
         "signature, no trusted root given). With -o it writes a ValidatingAdmissionPolicy and binding per rule that "
-        "admit, for the images the rule covers, only the digests just verified. Nothing is applied. Exit codes: 0 "
-        "every covered image is verified, 1 one is not verified or a rule is not compiled or not written, 5 "
-        "something is not determined or evidence could not be read, 2 a usage error, 4 refused input. Example: "
+        "admit, for the images the rule covers and does not skip, only the digests just verified. Nothing is applied. "
+        "Exit codes: 0 at least one image is verified and none is anything worse than skipped, 1 one is not verified "
+        "or a rule is not compiled or not written, 5 something is not determined, evidence could not be read, or no "
+        "image was checked at all, 2 a usage error, 4 refused input. Example: "
         "kube-noob policy verify-images -p policies/ -f k8s/ --evidence evidence/ --trusted-root trusted_root.json",
     )
     pvi.add_argument("-p", "--policy", action="append", required=True, help="Kyverno policies: YAML or a directory")
@@ -3702,7 +3703,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--action",
         choices=["as-written", "enforce", "audit"],
         default="as-written",
-        help="refuse (enforce) or only record (audit) whatever each policy says (default as-written)",
+        help="what the written policies do, whatever each policy says: refuse (enforce) or only record (audit). "
+        "enforce also reads each rule as it is once its policy enforces (default as-written)",
     )
     pvi.add_argument(
         "--digest-list",
@@ -7268,6 +7270,8 @@ def _policy_verify_images(a: argparse.Namespace, fmt: str) -> int:
         _tprint(sanitize.one_line(f"not determined: {r['kind']}/{r['name']}: {r['why']}"))
     for why in rep["evidenceProblems"]:
         _tprint(sanitize.one_line(f"evidence not read: {why}"))
+    for r in rep["policiesNotRead"]:
+        _tprint(sanitize.one_line(f"policy not read: {r['kind'] or 'a document'}/{r['name']}: {r['why']}"))
     for d in rep["digests"]:
         _tprint(sanitize.one_line(f"digest: {d['image']} -> {d['pinned']}"))
     _tprint(
@@ -7275,6 +7279,8 @@ def _policy_verify_images(a: argparse.Namespace, fmt: str) -> int:
         f"determined, {summary['skipped']} skipped, {summary['notCovered']} not covered by any rule; "
         f"{summary['rules'] - summary['notCompiled']} of {summary['rules']} rules followed; checked for {stamp}"
     )
+    if ki.exit_code(rep) == 5 and not summary["verified"] and not summary["notDetermined"]:
+        _tprint("no signature was checked: no image of these manifests is one that a rule asks a signature of")
     if a.output:
         _tprint(sanitize.one_line(f"wrote {len(objects)} objects to {a.output}; nothing is applied"))
     return ki.exit_code(rep)

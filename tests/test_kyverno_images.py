@@ -3,13 +3,17 @@
 The evidence is what real cosign binaries saved (``tests/data/cosign/layouts.json``, see ``test_cosign_verify.py``).
 How an image reference is read is held to Kyverno's own Go code by ``scripts/verify_images_refs.py`` on twenty
 thousand made-up references, and the written policy to an API server by ``scripts/verify_images_apiserver.py``; the
-tests here keep a part of both tables.
+tests here keep a part of both tables. What a rule makes of an image is held to Kyverno's own command line by
+``scripts/verify_images_parity.py`` on made-up policies and evidence; where a test here says what Kyverno answers, it
+was asked.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +24,9 @@ from kube_noob import cosign_verify as cv
 from kube_noob import kyverno_images as ki
 from kube_noob import vap
 from kube_noob.cli import main
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import verify_images_maker as made
 
 DATA = Path(__file__).parent / "data" / "cosign"
 LAYOUTS: dict[str, dict[str, str]] = json.loads((DATA / "layouts.json").read_text())
@@ -222,7 +229,8 @@ def test_a_rule_is_read_with_the_defaults_the_api_server_fills_in() -> None:
         ("autogen-cronjob-images", "images", ""),
     ]
     entry = rules[0].entries[0]
-    assert (entry.mutate_digest, entry.verify_digest, entry.required, entry.action) == (True, True, True, "Enforce")
+    assert (entry.mutate_digest, entry.verify_digest, entry.required) == (True, True, True)
+    assert (rules[0].action, rules[0].bound) == ("Enforce", "Enforce")
     options = entry.attestors[0].entries[0].options
     assert options is not None and options.ignore_tlog is True and options.ignore_sct is False
 
@@ -279,22 +287,6 @@ REFUSED: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
     ),
     ("an attestation without attestors", {"imageReferences": ["*"], "attestations": [{"type": SLSA}]}, {}),
     ("an attestation without a type", {"imageReferences": ["*"], "attestations": [{"attestors": []}]}, {}),
-    (
-        "reads the request",
-        {
-            "imageReferences": ["*"],
-            "attestations": [
-                {
-                    "type": SLSA,
-                    "attestors": [{"entries": [{"keys": {"publicKeys": "-----BEGIN PUBLIC KEY-----"}}]}],
-                    "conditions": [
-                        {"all": [{"key": "{{ request.object.metadata.name }}", "operator": "Equals", "value": "x"}]}
-                    ],
-                }
-            ],
-        },
-        {},
-    ),
     (
         "a nested attestor under an attestation",
         {
@@ -382,7 +374,7 @@ def test_each_image_is_verified_not_verified_or_not_determined_and_none_is_passe
         (ki.VERIFIED, ""),
         (ki.FAILED, cv.WRONG_KEY),
         (ki.FAILED, ki.NO_DIGEST),
-        (ki.FAILED, cv.NO_SIGNATURE),
+        (ki.UNDETERMINED, cv.EVIDENCE),  # nobody saved evidence for it, and Kyverno would have asked the registry
     ]
     assert [r["image"] for r in rep["notCovered"]] == ["nginx"]
     assert rep["summary"] | {"rules": 3} == rep["summary"] and ki.exit_code(rep) == 1
@@ -402,7 +394,7 @@ def test_a_tag_is_not_determined_until_its_digest_is_given_and_then_it_is_said_t
     assert statuses(rep) == [(ki.VERIFIED, "")] and "a tag can move" in rep["images"][0]["resolved"]
     assert rep["digests"] == [{"image": "ghcr.io/org/app:v1", "pinned": signed}]
     moved = run(rule, [pod("ghcr.io/org/app:v1")], tmp_path, digests={"ghcr.io/org/app:v1": B})
-    assert statuses(moved) == [(ki.FAILED, cv.NO_SIGNATURE)]
+    assert statuses(moved) == [(ki.UNDETERMINED, cv.EVIDENCE)]
 
 
 def test_the_rule_for_pods_is_held_to_the_controllers_kyverno_writes_it_for(tmp_path: Path) -> None:
@@ -420,7 +412,7 @@ def test_the_rule_for_pods_is_held_to_the_controllers_kyverno_writes_it_for(tmp_
     rep = run(rule, [deployment(signed), cron], tmp_path)
     assert [(r["kind"], r["rule"], r["status"]) for r in rep["images"]] == [
         ("Deployment", "autogen-images", ki.VERIFIED),
-        ("CronJob", "autogen-cronjob-images", ki.FAILED),
+        ("CronJob", "autogen-cronjob-images", ki.UNDETERMINED),
     ]
 
 
@@ -478,7 +470,7 @@ def test_an_attestation_is_held_to_its_type_its_attestor_and_its_conditions(tmp_
     week = {"key": "{{ time_since('', '{{ metadata.scanFinishedOn }}', '') }}", "operator": "LessThanOrEquals"}
     assert said(attested, kind="https://example.test/custom", **week, value="168h") == (
         ki.UNDETERMINED,
-        cv.CONDITION_FALSE,
+        cv.CONDITION_OPEN,
     )
     fixed = {"key": "{{ time_since('', '{{ metadata.scanFinishedOn }}', '2026-12-01T00:00:00Z') }}"}
     assert said(attested, kind="https://example.test/custom", **fixed, operator="LessThanOrEquals", value="168h") == (
@@ -487,7 +479,7 @@ def test_an_attestation_is_held_to_its_type_its_attestor_and_its_conditions(tmp_
     )
     # A set operator is one the reader of conditions does not follow: not determined, and not a pass.
     among = {"key": "{{ buildType }}", "operator": "AnyIn", "value": ["test"]}
-    assert said(attested, **among) == (ki.UNDETERMINED, cv.CONDITION_FALSE)
+    assert said(attested, **among) == (ki.UNDETERMINED, cv.CONDITION_OPEN)
 
 
 def test_a_keyless_attestor_with_its_own_roots_and_log_keys_or_with_the_trusted_root_file(tmp_path: Path) -> None:
@@ -545,7 +537,7 @@ def test_skipped_images_no_attestor_and_a_repository_of_the_signatures(tmp_path:
     )
     assert statuses(run(elsewhere, [pod(image)], tmp_path)) == [(ki.VERIFIED, "")]
     here = policy({"imageReferences": ["ghcr.io/org/*"], "attestors": [keys("a")]})
-    assert statuses(run(here, [pod(image)], tmp_path)) == [(ki.FAILED, cv.NO_SIGNATURE)]
+    assert statuses(run(here, [pod(image)], tmp_path)) == [(ki.UNDETERMINED, cv.EVIDENCE)]
     skipping = policy(
         {"imageReferences": ["ghcr.io/*"], "skipImageReferences": ["ghcr.io/sigs/*"], "attestors": [keys("b")]}
     )
@@ -698,10 +690,9 @@ def test_two_entries_each_ask_and_an_entry_without_attestors_asks_for_a_digest_a
     skipping = written(
         policy({"imageReferences": ["*"], "skipImageReferences": ["ghcr.io/skip/*"], "attestors": [keys("a")]}), {}
     )
-    assert (
-        decided(skipping, pod("ghcr.io/skip/x:1")) == "allowed"
-        and decided(skipping, pod("ghcr.io/other/x:1")) == "denied"
-    )
+    assert decided(skipping, pod(f"ghcr.io/skip/x@{A}")) == "allowed"
+    assert decided(skipping, pod("ghcr.io/skip/x:1")) == "denied"  # verifyDigest asks a skipped image for its digest
+    assert decided(skipping, pod("ghcr.io/other/x:1")) == "denied"
 
 
 def test_an_audit_rule_only_records_and_what_the_policy_does_not_do_as_kyverno_is_said() -> None:
@@ -765,9 +756,10 @@ def test_the_command_exits_0_1_and_5_and_writes_the_policy(tmp_path: Path, capsy
     assert "wrote 6 objects" in said and "BEGIN PUBLIC KEY" not in said
     kinds = [d["kind"] for d in yaml.safe_load_all(out.read_text())]
     assert kinds == ["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"] * 3
-    p, m = files(tmp_path, rule, pod(signed), pod(f"ghcr.io/org/app@{A}", name="q"))
+    other = save(evidence, "ghcr.io/org/other", "key-ed")
+    p, m = files(tmp_path, rule, pod(signed), pod(other, name="q"))
     assert main(["policy", "verify-images", "-p", p, "-f", m, "--evidence", str(evidence)]) == 1
-    assert "not verified: ghcr.io/org/app@sha256:aaaa" in capsys.readouterr().out
+    assert f"not verified: {other}" in capsys.readouterr().out
     p, m = files(tmp_path, rule, pod("ghcr.io/org/app:v1"))
     assert main(["policy", "verify-images", "-p", p, "-f", m, "--evidence", str(evidence)]) == 5
     assert "not determined: ghcr.io/org/app:v1" in capsys.readouterr().out
@@ -824,3 +816,443 @@ def test_a_rule_that_is_not_compiled_is_exit_1_and_listed_with_its_reason(
     said = capsys.readouterr().out
     assert "not compiled: verify-image-with-multi-keys / check-image-with-two-keys: a context" in said
     assert "not covered by any rule: ghcr.io/myorg/myimage:v1" in said and "0 of 3 rules followed" in said
+
+
+# -- made-up signatures: what Kyverno 1.19.2 answered to the same policies and images ----------------------------------
+
+KEY_A, KEY_B = made.Key("a"), made.Key("b")
+TYPED = "https://example.com/scan/v1"
+
+
+def by(key: made.Key, **more: Any) -> dict[str, Any]:
+    return {"entries": [{"keys": {"publicKeys": key.pem, "rekor": {"ignoreTlog": True}}}], **more}
+
+
+def signed_by(root: Path, repository: str, *keys: made.Key, predicate: Any = None, seed: int = 0) -> str:
+    """An image signed by these keys, with an attestation by the first where a predicate is given. Its reference."""
+    saved = made.Saved(root, count=seed)
+    attested = None if predicate is None else lambda d: [made.attestation(keys[0], made.statement(d, predicate))]
+    return f"{repository}@{saved.image(repository, lambda d: [made.signature(k, d) for k in keys], attested)}"
+
+
+def named(kind: str, name: str, namespace: str, *entries: dict[str, Any]) -> dict[str, Any]:
+    one = policy(*entries, name=name)
+    one["kind"] = kind
+    if namespace:
+        one["metadata"]["namespace"] = namespace
+    return one
+
+
+def in_space(resource: dict[str, Any], namespace: str) -> dict[str, Any]:
+    moved = copy.deepcopy(resource)
+    moved["metadata"]["namespace"] = namespace
+    return moved
+
+
+def test_two_policies_of_one_name_each_admit_what_was_verified_for_them(tmp_path: Path) -> None:
+    """Two teams with a Policy from one template: the digests of the one were written into the other's policy too."""
+    one = signed_by(tmp_path, "ghcr.io/org/one", KEY_A)
+    two = signed_by(tmp_path, "ghcr.io/org/two", KEY_B, seed=1)
+    pair = [
+        named("Policy", "signed", "team-a", {"imageReferences": ["*"], "attestors": [by(KEY_A)]}),
+        named("Policy", "signed", "team-b", {"imageReferences": ["*"], "attestors": [by(KEY_B)]}),
+    ]
+    manifests = [in_space(pod(one, name="a"), "team-a"), in_space(pod(two, name="b"), "team-b")]
+    rep = run(pair, manifests, tmp_path, write=True)
+    assert [(r["status"], r["policy"]) for r in rep["images"]] == [
+        (ki.VERIFIED, "team-a/signed"),
+        (ki.VERIFIED, "team-b/signed"),
+    ]
+    assert [decided(rep["objects"], m) for m in manifests] == ["allowed", "allowed"]
+    assert decided(rep["objects"], in_space(pod(two), "team-a")) == "denied"
+    assert decided(rep["objects"], in_space(pod(one), "team-b")) == "denied"
+    # A ClusterPolicy and a Policy of one name are two policies as well.
+    mixed = [pair[0], named("ClusterPolicy", "signed", "", {"imageReferences": ["*two*"], "attestors": [by(KEY_B)]})]
+    rep = run(mixed, manifests, tmp_path, write=True)
+    listed = [o for o in rep["objects"] if o["kind"].endswith("Policy") and one.split("@")[1] in str(o)]
+    assert listed and all("team-a" in str(o["metadata"]) for o in listed)
+
+
+def test_two_rules_that_would_write_one_object_write_none(tmp_path: Path) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/one", KEY_A)
+    twice = policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]})
+    rep = run([twice, copy.deepcopy(twice)], [pod(signed)], tmp_path, write=True)
+    assert rep["objects"] == [] and ki.exit_code(rep) == 1
+    assert all("two policies of one kind and name" in r["notWritten"] for r in rep["rules"])
+    # The names of the rules for controllers are cut at 63 characters, where two of them can become one.
+    long = policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]})
+    first = long["spec"]["rules"][0]
+    first["name"] = "x" * 57 + "-a"
+    long["spec"]["rules"].append({**copy.deepcopy(first), "name": "x" * 57 + "-b"})
+    rep = run(long, [pod(signed)], tmp_path, write=True)
+    assert [("notWritten" in r) for r in rep["rules"]] == [False, False, True, True, True, True]
+    assert len(rep["objects"]) == 4
+
+
+def attested(tmp_path: Path, predicate: dict[str, Any], conditions: Any, **more: Any) -> cv.Outcome:
+    name = f"ghcr.io/org/app{len(list(tmp_path.iterdir()))}"
+    image = signed_by(tmp_path / name.rpartition("/")[2], name, KEY_A, predicate=predicate)
+    rule = policy(
+        {
+            "imageReferences": ["*"],
+            "attestations": [{"type": TYPED, "attestors": [by(KEY_A)], "conditions": conditions, **more}],
+        }
+    )
+    rows = run(rule, [pod(image)], tmp_path / name.rpartition("/")[2])["images"]
+    assert len(rows) == 1, ki.rules_of(rule)[0].refused
+    return cv.Outcome(rows[0]["status"], rows[0].get("reason", ""), rows[0].get("detail", ""))
+
+
+def says(key: Any, value: Any, operator: str = "Equals", **more: Any) -> dict[str, Any]:
+    return {"key": key, "operator": operator, "value": value, **more}
+
+
+def test_every_variable_of_the_conditions_is_worked_out_before_any_is_asked(tmp_path: Path) -> None:
+    """Kyverno 1.19.2: failed to substitute variables in attestation conditions: failed to resolve grype.high at path
+    /0/any/1/key. A rule that takes a report of either scanner verified here and is refused there."""
+    either = [{"any": [says("{{ trivy.high }}", 0), says("{{ grype.high }}", 0)]}]
+    assert attested(tmp_path, {"trivy": {"high": 0}, "grype": {"high": 9}}, either).verified
+    for predicate, conditions in (
+        ({"trivy": {"high": 0}}, either),
+        ({"a": 1}, [{"all": [says("{{ a }}", 1, message="found {{ b }}")]}]),
+        ({"a": 1}, [{"all": [says("{{ a }}", 2)]}, {"all": [says("{{ b }}", 1)]}]),
+        ({"a": 1}, [{"all": [says("{{ a }}", 1, message="{{ a }}")]}]),  # a message that is a number is no message
+    ):
+        got = attested(tmp_path, predicate, conditions)
+        assert (got.status, got.reason) == (cv.FAILED, cv.CONDITION_FALSE), (conditions, got)
+        assert "failed to check attestations" in got.detail
+
+
+def test_the_conditions_are_worked_out_twice(tmp_path: Path) -> None:
+    """The predicate can bring a {{ }}, and Kyverno follows it: the status below is "failed" to it."""
+    passing = [{"all": [says("{{ status }}", "failed", "NotEquals")]}]
+    assert attested(tmp_path, {"status": "passed"}, passing).verified
+    assert attested(tmp_path, {"status": "{{ real }}", "real": "failed"}, passing).status == cv.FAILED
+    assert attested(tmp_path, {"status": "{{ real }}", "real": "passed"}, passing).verified
+    assert attested(tmp_path, {"status": "{{ gone }}"}, passing).status == cv.FAILED
+
+
+def test_an_empty_any_is_dropped_when_the_conditions_are_written_to_json(tmp_path: Path) -> None:
+    assert attested(tmp_path, {"a": 1}, [{"any": [], "all": [says("{{ a }}", 1)]}]).verified
+    assert attested(tmp_path, {"a": 1}, [{"any": [], "all": [says("{{ a }}", 2)]}]).status == cv.FAILED
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["{{ image.registry || 'none' }}", "{{ scan || 'none' }}", "{{ @.request.namespace || 'none' }}",
+     "{{ images || 'none' }}", "{{ serviceAccountName || 'none' }}", "{{ keys(@) | length(@) }}",
+     "{{ \"re\\u0071uest\".namespace || 'none' }}"],
+)  # fmt: skip
+def test_what_kyverno_holds_beside_the_predicate_is_not_taken_for_missing(key: str, tmp_path: Path) -> None:
+    got = attested(tmp_path, {"a": 1}, [{"all": [says(key, "none")]}], name="scan")
+    assert (got.status, got.reason) == (cv.UNDETERMINED, cv.CONDITION_OPEN), got
+
+
+def test_a_field_of_the_predicate_that_only_sounds_like_one_of_kyvernos_is_read(tmp_path: Path) -> None:
+    conditions = [
+        {"all": [says("{{ imageDigest }}", "x"), says("{{ builder.image }}", "y"), says("request", "request")]}
+    ]
+    assert attested(tmp_path, {"imageDigest": "x", "builder": {"image": "y"}}, conditions, name="scan").verified
+
+
+def test_an_attestation_set_without_a_predicate_is_none(tmp_path: Path) -> None:
+    """Kyverno 1.19.2: predicate not found in any statement, also for a rule that has no condition."""
+    saved = made.Saved(tmp_path)
+    image = saved.image("ghcr.io/org/app", attestations=lambda d: [made.attestation(KEY_A, made.statement(d, None))])
+    rule = policy({"imageReferences": ["*"], "attestations": [{"type": TYPED, "attestors": [by(KEY_A)]}]})
+    assert statuses(run(rule, [pod(f"ghcr.io/org/app@{image}")], tmp_path)) == [(ki.FAILED, cv.NO_ATTESTATION)]
+
+
+def test_an_image_skipped_by_its_tag_is_asked_about_again_by_its_digest(tmp_path: Path) -> None:
+    """Kyverno 1.19.2: unverified image ...@sha256:...: its first webhook writes the digest in, also where the entry
+    skips the image, and the pattern for the tag does not match in the second."""
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    digests = {"ghcr.io/org/app:v1": signed.split("@")[1]}
+    entry = {"imageReferences": ["ghcr.io/org/*"], "mutateDigest": True, "attestors": [by(KEY_B)]}
+    by_tag = policy({**entry, "skipImageReferences": ["ghcr.io/org/app:v1"]})
+    rep = run(by_tag, [pod("ghcr.io/org/app:v1")], tmp_path, digests=digests, write=True)
+    assert statuses(rep) == [(ki.FAILED, cv.WRONG_KEY)] and "asked again by its digest" in rep["images"][0]["detail"]
+    assert decided(rep["objects"], pod("ghcr.io/org/app:v1")) == "denied"
+    rep = run(by_tag, [pod("ghcr.io/org/app:v1")], tmp_path, write=True)  # without --digests
+    assert statuses(rep) == [(ki.UNDETERMINED, ki.NO_DIGEST)] and ki.exit_code(rep) == 5
+    assert decided(rep["objects"], pod("ghcr.io/org/app:v1")) == "denied"
+    # A pattern that also matches the digest, whatever it is, skips the image in both.
+    both = policy({**entry, "skipImageReferences": ["ghcr.io/org/app*"]})
+    assert statuses(run(both, [pod("ghcr.io/org/app:v1")], tmp_path)) == [(ki.SKIPPED, "skipImageReferences")]
+    # One that matches some digests and not others leaves it open.
+    some = policy({**entry, "skipImageReferences": ["ghcr.io/org/app:v1", "ghcr.io/org/app@sha256:a*"]})
+    assert statuses(run(some, [pod("ghcr.io/org/app:v1")], tmp_path)) == [(ki.UNDETERMINED, ki.NO_DIGEST)]
+    # Without mutateDigest the rule asks for a digest before it looks at what it skips.
+    plain = policy({**entry, "mutateDigest": False, "skipImageReferences": ["ghcr.io/org/app:v1"]})
+    rep = run(plain, [pod("ghcr.io/org/app:v1")], tmp_path, write=True)
+    assert (
+        statuses(rep) == [(ki.FAILED, ki.NO_DIGEST)] and decided(rep["objects"], pod("ghcr.io/org/app:v1")) == "denied"
+    )
+    # And where it asks for none, the tag is left out, and the written policy lets it in as Kyverno does.
+    loose = policy(
+        {**entry, "mutateDigest": False, "verifyDigest": False, "skipImageReferences": ["ghcr.io/org/app:v1"]}
+    )
+    rep = run(loose, [pod("ghcr.io/org/app:v1")], tmp_path, write=True)
+    assert statuses(rep) == [(ki.SKIPPED, "skipImageReferences")] and ki.exit_code(rep) == 5
+    assert decided(rep["objects"], pod("ghcr.io/org/app:v1")) == "allowed"
+
+
+def test_an_entry_for_the_digest_alone_is_asked_about_an_image_named_by_its_tag(tmp_path: Path) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    digests = {"ghcr.io/org/app:v1": signed.split("@")[1]}
+    two = policy(
+        {"imageReferences": ["ghcr.io/org/app:*"], "mutateDigest": True, "attestors": [by(KEY_A)]},
+        {"imageReferences": ["ghcr.io/org/app@*"], "mutateDigest": True, "attestors": [by(KEY_B)]},
+    )
+    rep = run(two, [pod("ghcr.io/org/app:v1")], tmp_path, digests=digests, write=True)
+    assert statuses(rep) == [(ki.VERIFIED, ""), (ki.FAILED, cv.WRONG_KEY)] and ki.exit_code(rep) == 1
+    assert decided(rep["objects"], pod("ghcr.io/org/app:v1")) == decided(rep["objects"], pod(signed)) == "denied"
+    # An entry with no attestor writes the digest in as well, and lets no tag past the other one.
+    pins = {"imageReferences": ["ghcr.io/org/app:*"], "mutateDigest": True, "verifyDigest": False, "required": False}
+    rule = policy(pins, two["spec"]["rules"][0]["verifyImages"][1])
+    rep = run(rule, [pod("ghcr.io/org/app:v1")], tmp_path, digests=digests, write=True)
+    assert statuses(rep) == [(ki.SKIPPED, "no attestor"), (ki.FAILED, cv.WRONG_KEY)]
+    assert decided(rep["objects"], pod("ghcr.io/org/app:v1")) == "denied"
+
+
+def test_a_digest_written_in_by_one_policy_is_what_every_other_policy_is_asked_about(tmp_path: Path) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    digests = {"ghcr.io/org/app:v1": signed.split("@")[1]}
+    pins = policy({"imageReferences": ["*"], "mutateDigest": True, "attestors": [by(KEY_A)]}, name="pins")
+    skips = policy(
+        {"imageReferences": ["*"], "skipImageReferences": ["ghcr.io/org/app:v1"], "verifyDigest": False,
+         "attestors": [by(KEY_B)]}, name="skips")  # fmt: skip
+    alone = run(skips, [pod("ghcr.io/org/app:v1")], tmp_path, digests=digests, write=True)
+    assert statuses(alone) == [(ki.SKIPPED, "skipImageReferences")]
+    both = run([pins, skips], [pod("ghcr.io/org/app:v1")], tmp_path, digests=digests, write=True)
+    assert statuses(both) == [(ki.VERIFIED, ""), (ki.FAILED, cv.WRONG_KEY)]
+    mine = [o for o in both["objects"] if o["metadata"]["name"].startswith("skips")]
+    assert decided(mine, pod("ghcr.io/org/app:v1")) == "denied"
+    assert decided(alone["objects"], pod("ghcr.io/org/app:v1")) == "allowed"
+
+
+def test_one_entry_that_enforces_makes_the_whole_rule_enforced(tmp_path: Path) -> None:
+    """Kyverno 1.19.2: fail, not warn, for an image that fails the entry that says Audit. ``ruleAction`` of
+    pkg/engine/api: "Enforce wins if any entry enforces"."""
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_B)
+    entry = {"imageReferences": ["*"], "attestors": [by(KEY_A)]}
+    for first, second, whole, bound in (
+        ("Audit", "Enforce", "Audit", "Deny"),
+        (None, "Enforce", "Audit", "Deny"),
+        ("Audit", None, "Enforce", "Audit"),
+        (None, None, "Enforce", "Deny"),
+        (None, None, "Audit", "Audit"),
+    ):
+        entries = [
+            {**entry, **({"failureAction": said} if said else {}), "attestors": [by(key)]}
+            for said, key in ((first, KEY_A), (second, KEY_B))
+        ]
+        rep = run(policy(*entries, action=whole), [pod(signed)], tmp_path, write=True)
+        actions = [o["spec"]["validationActions"] for o in rep["objects"] if o["kind"].endswith("Binding")]
+        assert actions == [[bound]] * len(actions) and actions, (first, second, whole)
+        assert decided(rep["objects"], pod(signed)) == ("denied" if bound == "Deny" else "audited")
+
+
+def test_told_to_audit_only_the_written_policy_audits(tmp_path: Path) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    rule = policy({"imageReferences": ["*"], "mutateDigest": True, "attestors": [by(KEY_A)]})
+    rep = run(rule, [pod(signed)], tmp_path, action="audit", write=True)
+    assert statuses(rep) == [(ki.VERIFIED, "")] and ki.exit_code(rep) == 0
+    assert decided(rep["objects"], pod(f"ghcr.io/org/app@{A}")) == "audited"
+    # The check Kyverno makes of a policy goes from entry to entry: one that says nothing is as the one before it.
+    after = policy(
+        {"imageReferences": ["*"], "failureAction": "Audit", "attestors": [by(KEY_A)]},
+        {"imageReferences": ["*"], "mutateDigest": True, "attestors": [by(KEY_A)]},
+    )
+    assert "mutateDigest" in ki.rules_of(after)[0].refused
+
+
+@pytest.mark.parametrize(
+    ("kinds", "resource", "looks"),
+    [
+        (["Po*"], "Pod", True), (["Po?"], "Pod", True), (["v1/Po*"], "Pod", True), (["Po*"], "Deployment", False),
+        (["apps/v1/Deploy*"], "Deployment", True), (["Deploy*"], "Pod", False), (["Pod/*"], "Pod", True),
+        (["Pod/ephemeralcontainers"], "Pod", False), (["*/*"], "Pod", True),
+        (["Deployment/scale"], "Deployment", False),
+    ],
+)  # fmt: skip
+def test_a_kind_with_a_wildcard_is_matched_as_kyverno_matches_it(
+    kinds: list[str], resource: str, looks: bool, tmp_path: Path
+) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    rule = policy({"imageReferences": ["*"], "attestors": [by(KEY_B)]})
+    rule["spec"]["rules"][0]["match"] = {"any": [{"resources": {"kinds": kinds}}]}
+    rep = run(rule, [pod(signed) if resource == "Pod" else deployment(signed)], tmp_path)
+    assert statuses(rep) == ([(ki.FAILED, cv.WRONG_KEY)] if looks else [])
+    assert ki.exit_code(rep) == (1 if looks else 5)
+
+
+@pytest.mark.parametrize(
+    ("said", "names"),
+    [
+        ("Deployment, CronJob", ["images", "autogen-images", "autogen-cronjob-images"]),
+        ("Deployment,CronJob", ["images", "autogen-images", "autogen-cronjob-images"]),
+        ("CronJob", ["images", "autogen-cronjob-images"]),
+        ("Deployment", ["images", "autogen-images"]),
+        ("none", ["images"]),
+    ],
+)
+def test_the_controllers_of_the_annotation_are_read_as_kyverno_reads_them(said: str, names: list[str]) -> None:
+    rule = policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]})
+    rule["metadata"]["annotations"] = {"pod-policies.kyverno.io/autogen-controllers": said}
+    assert [r.name for r in ki.rules_of(rule)] == names
+
+
+def test_the_rules_for_controllers_find_their_images_without_the_extractors_of_the_rule(tmp_path: Path) -> None:
+    """``createRule`` of pkg/autogen does not copy them. Kyverno 1.19.2 verifies the containers of a Deployment by
+    ``autogen-r`` whatever the extractors of ``r`` say of a Deployment."""
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    nowhere = {"Deployment": [{"path": "/spec/nothing/*/image"}]}
+    rule = policy({"imageReferences": ["*"], "attestors": [by(KEY_B)]}, imageExtractors=nowhere)
+    assert statuses(run(rule, [deployment(signed)], tmp_path)) == [(ki.FAILED, cv.WRONG_KEY)]
+
+
+ONE_TEXT = [
+    ("imageReferences", "ghcr.io/org/*"), ("skipImageReferences", "ghcr.io/org/base-*"), ("skipImageReferences", ""),
+    ("attestors", {}), ("attestors", ""), ("attestations", {}), ("annotations", ["a"]), ("mutateDigest", "false"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("name", "value"), ONE_TEXT, ids=[f"{n}={v!r}" for n, v in ONE_TEXT])
+def test_a_field_of_another_type_refuses_the_rule(name: str, value: Any, tmp_path: Path) -> None:
+    """A text in the place of a list was read letter by letter: the ``*`` in it skipped every image there is."""
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    entry = {"imageReferences": ["*"], "attestors": [by(KEY_B)], name: value}
+    rep = run(policy(entry), [pod(signed)], tmp_path, write=True)
+    assert rep["summary"]["notCompiled"] == 3 and rep["objects"] == [] and ki.exit_code(rep) == 1
+
+
+PATHS = [
+    ("spec",), ("spec", "rules"), ("spec", "rules", 0), ("spec", "rules", 0, "match"), ("spec", "rules", 0, "exclude"),
+    ("spec", "rules", 0, "match", "any"), ("spec", "rules", 0, "match", "any", 0),
+    ("spec", "rules", 0, "match", "any", 0, "resources"), ("spec", "rules", 0, "match", "any", 0, "resources", "kinds"),
+    ("spec", "rules", 0, "verifyImages"), ("spec", "rules", 0, "verifyImages", 0),
+    ("spec", "rules", 0, "verifyImages", 0, "attestors"), ("spec", "rules", 0, "verifyImages", 0, "attestors", 0),
+    ("spec", "rules", 0, "verifyImages", 0, "attestors", 0, "entries"),
+    ("spec", "rules", 0, "verifyImages", 0, "attestors", 0, "entries", 0),
+    ("spec", "rules", 0, "verifyImages", 0, "attestors", 0, "entries", 0, "keys"),
+    ("spec", "rules", 0, "verifyImages", 0, "attestations"), ("spec", "rules", 0, "imageExtractors"),
+    ("spec", "webhookConfiguration"), ("spec", "validationFailureAction"), ("metadata",), ("metadata", "annotations"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("path", PATHS, ids=[".".join(map(str, p)) for p in PATHS])
+def test_a_policy_of_another_shape_is_refused_and_the_others_are_still_answered(path: Any, tmp_path: Path) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    good = policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]}, name="good")
+    for value in ("x", 5, True, [], [None], ["x"], [5], [[]], {"a": None}):
+        odd: Any = copy.deepcopy(good)
+        odd["metadata"]["name"] = "odd"
+        odd["spec"]["rules"][0]["verifyImages"][0]["attestors"] = [by(KEY_B)]
+        at = odd
+        for step in path[:-1]:
+            at = at[step]
+        at[path[-1]] = value
+        rep = run([odd, good], [pod(signed)], tmp_path)
+        rows = [r for r in rep["images"] if r["policy"] == "good"]
+        assert [r["status"] for r in rows] == [ki.VERIFIED], (path, value)
+        assert not [r for r in rep["images"] if r["policy"] != "good" and r["status"] == ki.VERIFIED], (path, value)
+
+
+def test_a_match_that_only_a_cluster_can_answer_refuses_that_rule_alone(tmp_path: Path) -> None:
+    """A common way to exempt administrators. It ended the whole run in "a bug in kube-noob"."""
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    entry = {"imageReferences": ["*"], "attestors": [by(KEY_A)]}
+    exempt = policy(entry, name="exempt", exclude={"any": [{"clusterRoles": ["cluster-admin"]}]})
+    rep = run([exempt, policy(entry)], [pod(signed)], tmp_path)
+    assert "roles or clusterRoles" in rep["rules"][0]["notCompiled"]
+    assert statuses(rep) == [(ki.VERIFIED, "")] and ki.exit_code(rep) == 1
+
+
+def test_a_run_in_which_nothing_was_checked_is_no_clean_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    signed = signed_by(tmp_path / "evidence", "ghcr.io/org/app", KEY_A)
+    rule = policy({"imageReferences": ["ghcr.io/orgg/*"], "attestors": [by(KEY_A)]})  # a pattern with a typo
+    for manifests in ([pod(signed)], [], [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}}]):
+        assert ki.exit_code(run(rule, manifests, tmp_path / "evidence")) == 5
+    p, m = files(tmp_path, rule, pod(signed))
+    assert main(["policy", "verify-images", "-p", p, "-f", m, "--evidence", str(tmp_path / "evidence")]) == 5
+    assert "no signature was checked" in capsys.readouterr().out
+
+
+def test_what_is_left_out_is_listed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    signed = signed_by(tmp_path / "evidence", "ghcr.io/org/app", KEY_A)
+    good = policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]})
+    newer = {"apiVersion": "policies.kyverno.io/v1", "kind": "ImageValidatingPolicy", "metadata": {"name": "newer"}}
+    plain = {
+        "apiVersion": "kyverno.io/v1",
+        "kind": "ClusterPolicy",
+        "metadata": {"name": "plain"},
+        "spec": {"rules": []},
+    }
+    nameless = {k: v for k, v in pod(f"ghcr.io/org/none@{A}").items() if k != "metadata"}
+    odd = {**pod(signed), "metadata": "x"}
+    rep = run([good, newer, plain], [pod(signed), nameless, odd], tmp_path / "evidence")
+    assert [(r["kind"], r["name"]) for r in rep["policiesNotRead"]] == [
+        ("ImageValidatingPolicy", "newer"), ("ClusterPolicy", "plain")]  # fmt: skip
+    assert statuses(rep) == [(ki.VERIFIED, ""), (ki.UNDETERMINED, cv.EVIDENCE)]  # the Pod without metadata too
+    assert "metadata is not a map" in rep["unread"][0]["why"] and ki.exit_code(rep) == 5
+    p, m = files(tmp_path, good, pod(signed))
+    (tmp_path / "newer.yaml").write_text(yaml.safe_dump(newer))
+    argv = ["policy", "verify-images", "-p", p, "-p", str(tmp_path / "newer.yaml"), "-f", m]
+    assert main([*argv, "--evidence", str(tmp_path / "evidence")]) == 0
+    assert "policy not read: ImageValidatingPolicy/newer" in capsys.readouterr().out
+
+
+def test_a_container_another_one_hides_by_its_name_is_not_passed_over(tmp_path: Path) -> None:
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    twice = pod(f"ghcr.io/org/none@{A}", signed)
+    for c in twice["spec"]["containers"]:
+        c["name"] = "same"
+    rep = run(policy({"imageReferences": ["*"], "attestors": [by(KEY_A)]}), [twice], tmp_path)
+    assert statuses(rep) == [(ki.VERIFIED, "")] and ki.exit_code(rep) == 5
+    assert "ghcr.io/org/none" in rep["unread"][0]["why"] and "same name" in rep["unread"][0]["why"]
+
+
+@pytest.mark.parametrize(
+    ("why", "attestor"),
+    [
+        ("both keys and keyless", {"keys": {"publicKeys": "k"}, "keyless": {}}),
+        ("not Kyverno 1.19's: anotations", {"keys": {"publicKeys": KEY_A.pem}, "anotations": {"a": "b"}}),
+        ("not Kyverno 1.19's: ignoreTlogs", {"keys": {"publicKeys": KEY_A.pem, "rekor": {"ignoreTlogs": True}}}),
+        ("not Kyverno 1.19's: subjct", {"keyless": {"subjct": "me", "roots": "r"}}),
+        ("without a public key", {"keys": {}}),
+        ("without cert or certChain", {"certificates": {}}),
+    ],
+)
+def test_a_misspelt_field_of_an_attestor_is_not_a_condition_nobody_asks(why: str, attestor: dict[str, Any]) -> None:
+    rule = ki.rules_of(policy({"imageReferences": ["*"], "attestors": [{"entries": [attestor]}]}))[0]
+    assert why in rule.refused, rule.refused
+
+
+def test_the_count_of_a_set_is_held_to_its_entries_as_written() -> None:
+    """Kyverno's check of a policy counts them before several keys in one text become several attestors."""
+    three = {"keys": {"publicKeys": KEY_A.pem + KEY_B.pem + made.Key("c").pem}}
+    for count, why in ((2, "a count above"), (0, "above 0"), (-1, "above 0"), (1, "")):
+        sets = [{"count": count, "entries": [three]}]
+        refused = ki.rules_of(policy({"imageReferences": ["*"], "attestors": sets}))[0].refused
+        assert (why in refused) and bool(refused) == bool(why), (count, refused)
+
+
+def test_the_written_policies_use_no_function_kubernetes_1_33_refuses(tmp_path: Path) -> None:
+    """An API server takes a new policy only with what the version before its own had: 1.33 and 1.34 refuse these."""
+    signed = signed_by(tmp_path, "ghcr.io/org/app", KEY_A)
+    entries = [
+        {"imageReferences": ["ghcr.io/*", "*app?:v*"], "skipImageReferences": ["*/skip*"], "attestors": [by(KEY_A)]},
+        {"imageReferences": ["*"], "mutateDigest": True, "required": False},
+    ]
+    matched = {
+        "match": {
+            "any": [{"resources": {"kinds": ["Pod"], "names": ["a*"], "selector": {"matchLabels": {"a": "b*"}}}}]
+        },
+        "exclude": {"any": [{"resources": {"namespaces": ["kube-*"]}}]},
+    }
+    newer = re.compile(r"\.(flatten|distinct|reverse|sort|sortBy|slice|first|last)\(|lists\.range")
+    for where in ("never", "always"):
+        for rule in (policy(*entries), {**policy(*entries), "kind": "Policy"}, policy(*entries, **matched)):
+            rep = run(rule, [pod(signed)], tmp_path, write=True, configmap=where)
+            assert rep["objects"] and not newer.search(yaml.safe_dump(rep["objects"], width=10**6)), rep["rules"]
