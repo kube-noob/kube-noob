@@ -519,6 +519,8 @@ class Outcome:
 class _Stop(Exception):
     """One signature that does not verify (``status`` FAILED) or cannot be decided (UNDETERMINED)."""
 
+    loads = False  #: of a bundle: sigstore-go would load it, so that it is no error of the other ones
+
     def __init__(self, status: str, reason: str, detail: str) -> None:
         super().__init__(detail)
         self.status, self.reason, self.detail = status, reason, detail
@@ -1400,6 +1402,10 @@ def _read_bundle(raw: bytes) -> _Bundle:
         if not isinstance(doc, dict):
             raise ValueError("not an object")
         media = str(doc.get("mediaType", ""))
+        if "media_type" not in doc and not re.match(
+            re.escape(BUNDLE_PREFIX) + r"(\+json;version=0\.[123]\Z|\.v)", media
+        ):
+            raise ValueError(f"the media type {media[:60]!r}")
         if media != BUNDLE_V03:
             raise _unknown(EVIDENCE, f"a bundle of the media type {media[:60]!r}; {BUNDLE_V03} is followed")
         material = doc.get("verificationMaterial")
@@ -1429,8 +1435,10 @@ def _read_bundle(raw: bytes) -> _Bundle:
         if not content:
             raise ValueError("bundle content must be either a message signature or dsse envelope")
         if content == "messageSignature":
-            raise _unknown(EVIDENCE, "a bundle that is a signature over a message, not an envelope: cosign signs "
-                                     "an image with an envelope")  # fmt: skip
+            stop = _unknown(EVIDENCE, "a bundle that is a signature over a message, not an envelope: cosign signs "
+                                      "an image with an envelope")  # fmt: skip
+            stop.loads = True
+            raise stop
         stamps = (material.get("timestampVerificationData") or {}).get("rfc3161Timestamps") or []
         return _Bundle(cert, _envelope(doc["dsseEnvelope"], _proto_bytes), read, len(stamps))
     except sanitize.DuplicateKey as exc:
@@ -1656,6 +1664,7 @@ def _verify_bundles(evidence: ImageEvidence | None, digest: str, o: Options, wan
     statements: list[dict[str, Any]] = []
     stops: list[_Stop] = []
     loaded: list[_Bundle] = []
+    open_: _Stop | None = None
     for raw in evidence.bundles:
         try:
             loaded.append(_read_bundle(raw))
@@ -1663,7 +1672,12 @@ def _verify_bundles(evidence: ImageEvidence | None, digest: str, o: Options, wan
             if stop.status == FAILED:
                 # ``fetchBundles`` answers an error for the image when one attached bundle does not load.
                 return Outcome(FAILED, EVIDENCE, f"Kyverno stops at a bundle it cannot load: {stop.detail}")
+            if not stop.loads:
+                open_ = open_ or stop
             stops.append(stop)
+    if open_ is not None:
+        # It may be one that Kyverno does not load, which ends the image whatever the other bundles say.
+        return Outcome(UNDETERMINED, open_.reason, open_.detail)
     for one in loaded:
         try:
             if wanted and (one.envelope.payload_type != IN_TOTO or statement(one.envelope.payload)["type"] != wanted):

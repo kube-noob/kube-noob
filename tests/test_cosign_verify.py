@@ -891,9 +891,21 @@ def test_a_bundle_that_does_not_load_ends_the_image_whatever_the_others_say(tmp_
         changed(publicKey={"hint": "x"}),  # a certificate and a key: one or the other
         lambda d: {**good(d), "messageSignature": {"signature": "AAAA"}},
         lambda d: json.dumps(good(d)).encode() + b" " * cv.MAX_BUNDLE,  # over Kyverno's 10,000,000 bytes
+        lambda d: {**good(d), "mediaType": "x"},
     ):
         got = bundled(tmp_path, good, bad)
         assert (got.status, got.reason) == (cv.FAILED, cv.EVIDENCE), got
+    # Of these it is not known here whether sigstore-go loads them, so the good one beside them proves nothing.
+    for unknown in (
+        lambda d: {**good(d), "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.2"},
+        lambda d: {**good(d), "newField": 1},
+        lambda d: json.dumps(good(d)).replace('"mediaType"', '"mediaType": "x", "mediaType"', 1).encode(),
+    ):
+        assert bundled(tmp_path, good, unknown).status == cv.UNDETERMINED
+    # A signature over a message loads, and says nothing about the envelope beside it.
+    message = {"messageSignature": {"messageDigest": {}, "signature": "AAAA"}}
+    plain = lambda d: {**{k: v for k, v in good(d).items() if k != "dsseEnvelope"}, **message}  # noqa: E731
+    assert bundled(tmp_path, good, plain).verified and bundled(tmp_path, plain).status == cv.UNDETERMINED
 
 
 def test_a_signature_in_a_bundle_that_names_another_key_is_passed_over(tmp_path: Path) -> None:
