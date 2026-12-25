@@ -1459,9 +1459,19 @@ def evaluate(tree: Node, context: Any, now: str | None = None) -> Any:
     return value
 
 
+class Deferred:
+    """A context of which a part is worked out when an expression first names it (``deferredLoaders``)."""
+
+    def ready(self, text: str) -> Any:
+        """The context as it is once everything the text names is there; an error of a name is one of the query."""
+        raise NotImplementedError
+
+
 def elements(text: str, context: Any, now: str | None = None) -> list[Any]:
     """Kyverno's ``EvaluateList`` for a foreach: what the expression finds, as a list (one value is a list of one).
     A list of which Kyverno holds more than is known here is gone through all the same, element by element."""
+    if isinstance(context, Deferred):
+        context = context.ready(text)
     text = text.strip(_GO_SPACE)
     if text == "":
         raise KyvernoError("invalid query (nil)")
@@ -1516,6 +1526,8 @@ def with_element(context: Any, element: Any, index: int) -> Any:
 
 def search(text: str, context: Any, now: str | None = None) -> Any:
     """`evaluate` of a text: Kyverno's ``context.Query``. A text that is no JMESPath is an error of Kyverno's."""
+    if isinstance(context, Deferred):
+        context = context.ready(text)
     text = text.strip(_GO_SPACE)
     if text == "":
         raise KyvernoError("invalid query (nil)")

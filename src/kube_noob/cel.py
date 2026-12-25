@@ -332,6 +332,8 @@ _TYPES = {
 
 
 def type_name(v: Any) -> str:
+    if isinstance(v, Unknown):
+        raise Unsupported(v.why)
     if v is None:
         return "null_type"
     if isinstance(v, bool):
