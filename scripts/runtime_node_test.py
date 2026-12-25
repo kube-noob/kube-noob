@@ -103,6 +103,7 @@ def kind() -> None:
     # kind writes its file in the second form, and an import may not be in a later one.
     more = '[grpc]\ntcp_address = "0.0.0.0:2375"\n[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]\n'
     more += "cgroup_writable = true\n" if two else ""
+    more += '[plugins."io.containerd.grpc.v1.cri".registry]\nconfig_path = "/etc/containerd/certs.d"\n'
     on("cat > /etc/containerd/kn/more.toml", f"version = 2\n{more}")
     on(f"cat > {CONFIG}", f'imports = ["/etc/containerd/kn/*.toml"]\n{before}')
     found, open_ = said(ask())
