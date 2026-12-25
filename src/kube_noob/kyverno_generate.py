@@ -440,8 +440,13 @@ def held(obj: Obj, live: bool, whole: bool, what: str = "the trigger") -> Any:
     puts on it; from a cluster it lacks what kube-noob's read leaves out or masks. What it lacks is marked, so
     that a rule which reads it is not followed."""
     value = kv.read(_integral(obj) if whole else obj, whole=whole)
+    kept_out: dict[str, str] = {}
+    if obj.get("kind") == "Secret" and str(obj.get("apiVersion") or "v1") == "v1":
+        # What a Secret holds goes nowhere from here, a generated resource least of all.
+        kept_out = dict.fromkeys(("data", "stringData"), "what a Secret holds, which kube-noob does not use")
+        value = {k: v for k, v in value.items() if k not in kept_out}
     if live:
-        gone = {}
+        gone = dict(kept_out)
         if obj.get("kind") == "ConfigMap":
             gone = dict.fromkeys(("data", "binaryData"), _HELD_BACK)
             value = {k: v for k, v in value.items() if k not in gone}
@@ -459,7 +464,7 @@ def held(obj: Obj, live: bool, whole: bool, what: str = "the trigger") -> Any:
                    for k in SERVER_METADATA if k not in meta}  # fmt: skip
         value["metadata"] = kv.Partial(meta, missing, f"{what}'s metadata")
     gone = {} if "status" in value else {"status": f"the status of {what}, which the file does not hold"}
-    return kv.Partial(value, gone, what)
+    return kv.Partial(value, {**gone, **kept_out}, what)
 
 
 class _Reading:

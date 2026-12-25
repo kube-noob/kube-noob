@@ -431,3 +431,17 @@ def test_when_kyverno_generates_and_what_it_deletes_are_notes_on_the_rule() -> N
     made["spec"]["generateExisting"] = True  # the older place for it, which the library still uses
     said = kg.materialize([made], kg.FileSource([SPACE]))["rules"][0]
     assert said["generateExisting"] and said["orphanDownstreamOnPolicyDelete"] and said["notes"] == []
+
+
+def test_what_a_secret_that_is_a_trigger_holds_reaches_no_generated_resource() -> None:
+    secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "db", "namespace": "shop"},
+              "data": {"password": "aHVudGVyMg=="}, "stringData": {"plain": "hunter2"}, "type": "Opaque"}  # fmt: skip
+    gen = {"apiVersion": "v1", "kind": "ConfigMap", "name": "leak", "namespace": "shop"}
+    for read in ("{{request.object.data.password}}", "{{request.object.stringData.plain}}", "{{request.object}}",
+                 "{{ to_string(request.object) }}", "{{ request.object.* | [0] }}"):  # fmt: skip
+        report = run({**gen, "data": {"data": {"v": read}}}, [secret], ["Secret"])
+        assert only(report).outcome == "refused", read
+        assert "hunter2" not in repr(report) and "aHVudGVyMg" not in repr(report)
+    named = only(run({**gen, "data": {"data": {"v": "{{request.object.metadata.name}}-{{request.object.type}}"}}},
+                     [secret], ["Secret"]))  # fmt: skip
+    assert named.objects[0]["data"] == {"v": "db-Opaque"}
