@@ -1749,6 +1749,18 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
             raise ConfigError(str(exc)) from exc
         _tprint(contents.text(held)) if a.format == "text" else _emit(held, fmt)
         return contents.exit_code(held)
+    if a.build_cmd == "fits":
+        from kube_noob.build import fits
+        from kube_noob.yamlio import load_documents
+
+        with _whole_cluster("build fits"):
+            pods = [d.data for _, text in _yaml_files(a.file) for d in load_documents(text) if isinstance(d.data, dict)]
+            try:
+                held = fits.report(Path(a.image_layout), pods, a.image, a.image_platform, a.accept)
+            except oci.LayoutError as exc:
+                raise ConfigError(str(exc)) from exc
+        _tprint(fits.text(held)) if a.format == "text" else _emit(held, fmt)
+        return fits.exit_code(held)
     if a.build_cmd == "analytics":
         from kube_noob.build import analytics
 
@@ -2839,6 +2851,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     bco.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")
     bco.add_argument("--image-platform", default=None, help="os/arch to read; without it every platform is read")
     bco.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
+    bfi = bd_sub.add_parser(
+        "fits",
+        help="Whether an image has the programs and the user that a pod asks it for",
+        description="Holds a built image to the pods that use it, before a node does: whether the command, the exec "
+        "probes and the lifecycle hooks name programs that are in the image, with their interpreter or loader and the "
+        "right to run them, and whether the user exists and passes runAsNonRoot. It runs nothing of the image. Get the "
+        "layout with skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 it fits, "
+        "1 at least one thing is missing, 2 a usage error, 5 not determined. Example: kube-noob build fits "
+        "--image-layout img/ --image registry.example.com/web:1.4 -f deployment.yaml",
+    )
+    bfi.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")
+    bfi.add_argument("-f", "--file", action="append", required=True, help="manifests: file, directory or '-'; repeat")
+    bfi.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="the image's name in the manifests; one that is named by its digest there needs none; repeat",
+    )
+    bfi.add_argument("--image-platform", default=None, help="os/arch to read; without it every platform is read")
+    bfi.add_argument(
         "--accept",
         action="append",
         default=[],

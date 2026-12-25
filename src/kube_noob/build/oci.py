@@ -378,10 +378,11 @@ class ImageFiles:
     platform: str = ""
     #: The layout directory it was read from: every platform of one layout shares it.
     source: str = ""
-    #: The rest is only filled for a reader that asked for it (`filesystems(keep=...)`): USER, PATH and the history of
+    #: The rest is only filled for a reader that asked for it (`each(keep=...)`): USER, PATH, WORKDIR and the history of
     #: the config, (mode, uid, gid, size) of each file and directory, and what the files it named hold.
     user: str = ""
     path: str = ""
+    cwd: str = ""
     history: tuple[str, ...] = ()
     #: The config's labels, and the annotations of the manifest and of each index that led to it.
     labels: dict[str, str] = field(default_factory=dict)
@@ -473,15 +474,16 @@ def filesystems(layout: Path) -> list[ImageFiles]:
 
 def each(
     layout: Path,
-    keep: Callable[[str], bool] | None = None,
+    keep: Callable[[str], bool | int] | None = None,
     platform: str | None = None,
     absent: list[str] | None = None,
     others: list[str] | None = None,
 ) -> Iterator[ImageFiles]:
     """:func:`filesystems` one image at a time, so that a reader of many holds one.
 
-    With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, up to
-    :data:`MAX_KEPT` for the image. A file a later layer deleted stays in ``kept`` and is no longer in ``files``.
+    With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, or as
+    many bytes from their start as it says, up to :data:`MAX_KEPT` for the image. A file a later layer deleted stays in
+    ``kept`` and is no longer in ``files``.
     ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
     as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused.
     An image for another operating system is left out, and named in ``others`` when a list is given."""
@@ -550,7 +552,7 @@ def _filesystem(
     chain: tuple[str, ...],
     platform: str,
     source: str,
-    keep: Callable[[str], bool] | None,
+    keep: Callable[[str], bool | int] | None,
 ) -> ImageFiles:
     manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
     raw_desc = manifest.get("config")
@@ -574,6 +576,7 @@ def _filesystem(
     )
     if keep:
         out.user = str(cfg.get("User") or "")
+        out.cwd = str(cfg.get("WorkingDir") or "")
         out.path = next((e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")), "")
         steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
@@ -603,7 +606,7 @@ def _apply_layer(
     layer: dict[str, Any],
     out: ImageFiles,
     unpacked: list[int],
-    keep: Callable[[str], bool] | None,
+    keep: Callable[[str], bool | int] | None,
 ) -> None:
     digest = str(layer.get("digest"))
     media = str(layer.get("mediaType") or "application/vnd.oci.image.layer.v1.tar")
@@ -645,8 +648,10 @@ def _apply_layer(
                 if keep is None or not name or member.issym() or base.startswith(".wh."):
                     continue
                 meta[name] = (member.mode, member.uid, member.gid, member.size)
-                if name not in files or not keep(name):
+                wants = keep(name) if name in files else False
+                if wants is False:
                     continue
+                size = member.size if wants is True else min(member.size, int(wants))
                 if member.islnk():
                     source = _fs_name(member.linkname)
                     held = kept.get(source, out.kept.get(source))
@@ -654,12 +659,12 @@ def _apply_layer(
                         too_large.append(name)
                     else:
                         kept[name] = held
-                elif member.size > room:
+                elif size > room:
                     too_large.append(name)
                 else:
                     stream_of = tar.extractfile(member)
-                    kept[name] = stream_of.read() if stream_of else b""
-                    room -= member.size
+                    kept[name] = stream_of.read(size) if stream_of else b""
+                    room -= size
         while counted.read(1 << 20):  # finish the hash over the rest of the blob
             pass
     if counted.sha.hexdigest() != digest.split(":", 1)[1]:

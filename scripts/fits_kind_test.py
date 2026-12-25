@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Hold `kube-noob build fits` to a real node (G647).
+
+It builds a few images, asks the command about pods that use them, and then starts the same pods on a kind cluster. What
+it says does not fit must not run there, and what it says fits must.
+
+Usage: python scripts/fits_kind_test.py --cluster kn   (needs docker, gcc, kind and kubectl)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from kube_noob.build import fits
+
+Obj = dict[str, Any]
+SPACE, NAME = "kn-fits", "kn-fits"
+BASE = "mirror.gcr.io/library/busybox:1.36"
+DOCKERFILE = f"""FROM {BASE}
+COPY files/ /srv/bin/
+RUN adduser -D -u 1000 app && addgroup -g 2000 more && addgroup app more \\
+ && chmod 0755 /srv/bin/* && chmod 0644 /srv/bin/plain && chown 1000:1000 /srv/bin/mine && chmod 0700 /srv/bin/mine \\
+ && chgrp 2000 /srv/bin/ours && chmod 0750 /srv/bin/ours && mkdir -m 0700 /closed && cp /srv/bin/ok /closed/ok
+ENV PATH=/srv/bin:/bin:/usr/bin
+WORKDIR /srv
+"""
+#: What each image adds to the first one
+IMAGES = {
+    "base": "",
+    "app": "USER app\n",
+    "number": "USER 1000\n",
+    "gone": "USER gone\n",
+    "group": "USER app:nobodys\n",
+    "silent": "CMD []\n",
+    "entry": 'ENTRYPOINT ["ok"]\nCMD ["x"]\n',
+}
+WAITS = ["sleep", "600"]
+
+
+def run(*words: str, cwd: Path | None = None, stdin: str | None = None) -> str:
+    tool = shutil.which(words[0]) or words[0]
+    p = subprocess.run([tool, *words[1:]], capture_output=True, text=True, timeout=300, check=False, cwd=cwd,
+                       input=stdin)  # fmt: skip
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(words)[:200]}: {p.stderr.strip()[-800:]}")
+    return p.stdout
+
+
+def files(home: Path) -> None:
+    """The programs of the images. Each of them does nothing and ends well, when it can start."""
+    at = home / "files"
+    at.mkdir()
+    (home / "ok.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    run("gcc", "-static", "-o", str(at / "static"), "ok.c", cwd=home)
+    run("gcc", "-o", str(at / "linked"), "ok.c", cwd=home)
+    other = bytearray((at / "static").read_bytes())
+    other[18:20] = b"\xb7\x00"  # says it is for arm64
+    (at / "other").write_bytes(other)
+    for name, text in {
+        "ok": "#!/bin/sh\nexit 0\n", "plain": "#!/bin/sh\nexit 0\n", "mine": "#!/bin/sh\nexit 0\n",
+        "ours": "#!/bin/sh\nexit 0\n", "bash": "#!/bin/bash\nexit 0\n", "env": "#!/usr/bin/env sh\nexit 0\n",
+        "python": "#!/usr/bin/env python3\n", "windows": "#!/bin/sh\r\nexit 0\r\n", "bare": "exit 0\n", "empty": "",
+    }.items():  # fmt: skip
+        (at / name).write_bytes(text.encode())
+
+
+def cases() -> dict[str, tuple[str, Obj]]:
+    """name -> (the image, what the container adds). Its command ends at once and well, or it waits to become ready."""
+
+    def user(uid: int, **more: Any) -> Obj:
+        return {"securityContext": {"runAsUser": uid, **more}}
+
+    def ready(*command: str, probe: str = "readinessProbe") -> Obj:
+        return {"command": WAITS, probe: {"exec": {"command": list(command)}, "periodSeconds": 1}}
+
+    path = [{"name": "PATH", "value": "/bin"}]
+    commands = {
+        "found": ["ok"], "absolute": ["/srv/bin/ok"], "relative": ["bin/ok"], "dot": ["./bin/ok"], "missing": ["gone"],
+        "missing-path": ["/bin/gone"], "folder": ["/srv"], "static": ["static"], "linked": ["linked"],
+        "other": ["other"], "bash": ["bash"], "env": ["env"], "python": ["python"], "windows": ["windows"],
+        "bare": ["bare"], "empty": ["empty"], "plain": ["plain"], "in-shell": ["sh", "-c", "ok"],
+        "in-shell-missing": ["sh", "-c", "gone --now"],
+    }  # fmt: skip
+    out: dict[str, tuple[str, Obj]] = {k: ("base", {"command": v}) for k, v in commands.items()}
+    out |= {
+        "own-path": ("base", {"command": ["ok"], "env": path}),
+        "own-path-found": ("base", {"command": ["true"], "env": path}),
+        "mine": ("base", {"command": ["mine"], **user(1000)}),
+        "not-mine": ("base", {"command": ["mine"], **user(1001)}),
+        "ours-by-image": ("base", {"command": ["ours"], **user(1000)}),
+        "not-ours": ("base", {"command": ["ours"], **user(1001)}),
+        "ours-by-pod": ("base", {"command": ["ours"], **user(1001, runAsGroup=2000)}),
+        "closed": ("base", {"command": ["/closed/ok"], **user(1000)}),
+        "closed-to-root": ("base", {"command": ["/closed/ok"]}),
+        "user-name": ("app", {"command": ["ok"]}),
+        "user-gone": ("gone", {"command": ["ok"]}),
+        "user-gone-overruled": ("gone", {"command": ["ok"], **user(5)}),
+        "group-gone": ("group", {"command": ["ok"]}),
+        "nonroot-name": ("app", {"command": ["ok"], "securityContext": {"runAsNonRoot": True}}),
+        "nonroot-number": ("number", {"command": ["ok"], "securityContext": {"runAsNonRoot": True}}),
+        "nonroot-root": ("base", {"command": ["ok"], "securityContext": {"runAsNonRoot": True}}),
+        "silent": ("silent", {}),
+        "entry": ("entry", {}),
+        "entry-args": ("entry", {"args": ["gone"]}),
+        "args-only": ("silent", {"args": ["ok"]}),
+        "ready": ("base", ready("ok")),
+        "ready-missing": ("base", ready("gone")),
+        "ready-line": ("base", ready("sh", "-c", "ok || exit 1")),
+        "ready-line-missing": ("base", ready("sh", "-c", "curl -f http://localhost || exit 1")),
+        "startup-missing": ("base", ready("gone", probe="startupProbe")),
+        "hook": ("base", {"command": WAITS, "lifecycle": {"postStart": {"exec": {"command": ["ok"]}}}}),
+        "hook-missing": ("base", {"command": WAITS, "lifecycle": {"postStart": {"exec": {"command": ["gone"]}}}}),
+    }
+    return out
+
+
+def pod(name: str, image: str, more: Obj) -> Obj:
+    box = {"name": "c", "image": f"{NAME}:{image}", "imagePullPolicy": "Never", **more}
+    spec = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 0, "containers": [box]}
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": SPACE}, "spec": spec}
+
+
+def works(status: Obj, waits: bool) -> bool | None:
+    """Whether the container did what it was started for, None while that is open."""
+    held = (status.get("containerStatuses") or [{}])[0]
+    state = held.get("state", {})
+    if done := state.get("terminated"):
+        return bool(done.get("exitCode") == 0 and not waits)
+    if state.get("waiting", {}).get("reason") in (
+        "CreateContainerError", "CreateContainerConfigError", "RunContainerError", "CrashLoopBackOff",
+    ):  # fmt: skip
+        return False
+    return True if waits and held.get("ready") else None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--cluster", required=True)
+    cluster = parser.parse_args().cluster
+    home = Path(tempfile.mkdtemp(prefix="fits-kind-"))
+    files(home)
+    for tag, more in IMAGES.items():
+        (home / "Dockerfile").write_text(DOCKERFILE + more, encoding="utf-8")
+        run("docker", "build", "-q", "-t", f"{NAME}:{tag}", str(home))
+        run("docker", "save", "-o", str(home / f"{tag}.tar"), f"{NAME}:{tag}")
+        with tarfile.open(home / f"{tag}.tar") as tar:
+            tar.extractall(home / tag, filter="data")
+    run("kind", "load", "docker-image", *(f"{NAME}:{t}" for t in IMAGES), "--name", cluster)
+    pods = {k: pod(k, image, more) for k, (image, more) in cases().items()}
+    said = {k: fits.report(home / image, [pods[k]], [f"{NAME}:{image}"]) for k, (image, _) in cases().items()}
+    run("kubectl", "create", "namespace", SPACE)
+    for _ in range(60):  # its default account follows the namespace
+        if "default" in run("kubectl", "-n", SPACE, "get", "serviceaccounts", "-o", "name"):
+            break
+        time.sleep(1)
+    run(
+        "kubectl", "apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": [*pods.values()]})
+    )
+    waits = {k for k, (_, more) in cases().items() if more.get("command") == WAITS}
+    got: dict[str, bool | None] = {}
+    first = 0.0
+    while len(got) < len(pods):
+        held = json.loads(run("kubectl", "-n", SPACE, "get", "pods", "-o", "json"))["items"]
+        for p in held:
+            name = p["metadata"]["name"]
+            if name not in got and (now := works(p.get("status", {}), name in waits)) is not None:
+                got[name] = now
+        left = set(pods) - set(got)
+        if left <= waits:  # these have run for a while and are not ready: they will not be
+            first = first or time.monotonic()
+            if time.monotonic() - first > 45:
+                got |= dict.fromkeys(left, False)
+        time.sleep(2)
+    differ = 0
+    for name in pods:
+        verdict = said[name]["verdict"]
+        right = verdict == ("fits" if got[name] else "does-not-fit")
+        differ += not right
+        found = [
+            f["title"] for c in said[name]["containers"] for f in (*c["findings"], *c["notDetermined"]) if "title" in f
+        ]
+        print(
+            f"{'ok  ' if right else 'FAIL'} {name}: {verdict}, and it {'works' if got[name] else 'does not'} {found[:1]}"
+        )
+        if not right:
+            print(
+                f"::error title=build fits::{name}: {verdict}, and on the node it {'works' if got[name] else 'does not'}"
+            )
+    print(f"{len(pods)} pods, {differ} differ")
+    return 1 if differ or not any(got.values()) or all(got.values()) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
