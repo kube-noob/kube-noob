@@ -29,6 +29,7 @@ Kyverno let through, and never leaves unchanged what Kyverno would have changed.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import math
 import re
@@ -210,6 +211,118 @@ def _there(m: str, key: str) -> str:
     return f"({kc.has(m, key)} && {kc.at(m, key)} != null)"
 
 
+# -- variables (pkg/engine/variables) ----------------------------------------------------------------------------------
+
+#: A text Kyverno's patterns read as itself and nothing else: no wildcard, no operator, no number, no quantity.
+_PLAIN_WORD = "^[A-Za-z][A-Za-z0-9_./:-]*$"
+#: What may stand between double quotes, and between single ones, in YAML without meaning anything but itself.
+_IN_DOUBLE = "^[ !#-\\[\\]-~]*$"
+_IN_SINGLE = "^[ -&(-~]*$"
+_INDEX_NAME = re.compile(r"elementIndex[0-9]*\Z")
+
+
+def _dynamic(value: Any) -> bool:
+    return isinstance(value, str) and ("{{" in value or "$(" in value)
+
+
+class _Vars:
+    """Kyverno's ``{{ }}`` in a patch, written as CEL. A variable that names a field that is not there is an error of
+    the rule. A leaf that is one variable and nothing else takes its value as it is; in a longer text a number is
+    written as Go writes a float, a truth value as ``true`` or ``false``, and a null as ``null``."""
+
+    def __init__(self, world: kj.World, names: kc._Names) -> None:
+        self.world, self.names = world, names
+        #: Each variable that can name a field that is not there. Kyverno puts every value in before it reads the
+        #: patch, so one that is missing ends the rule in an error wherever in the patch it stands.
+        self.forced: list[str] = []
+
+    def first(self, patch: str) -> str:
+        """The patch, read only once every variable has been: a missing one is the rule's error whatever else is."""
+        if not self.forced:
+            return patch
+        u = self.names.new("u")
+        return kc.let(u, "[" + ", ".join(f"dyn({v})" for v in dict.fromkeys(self.forced)) + "]", patch)
+
+    def parts(self, raw: str) -> list[tuple[bool, str]]:
+        """The text cut into what is written (False) and the JMESPath of each variable (True)."""
+        if "$(" in raw:
+            raise Refused("a reference $( ) to another part of the patch")
+        if "\\{{" in raw or "\\}}" in raw:
+            raise Refused("an escaped \\{{ in a patch")
+        out: list[tuple[bool, str]] = []
+        at = 0
+        for m in kcond._VARIABLE.finditer(raw):
+            start = m.start(2)
+            if start > at:
+                out.append((False, raw[at:start]))
+            out.append((True, m.group(2)[2:-2].strip(kc._GO_SPACE)))
+            at = m.end(2)
+        if at < len(raw):
+            out.append((False, raw[at:]))
+        if any(not dynamic and "{{" in text for dynamic, text in out):
+            raise Refused(f"the text {raw[:60]!r}, whose braces Kyverno does not read as a variable")
+        return out
+
+    def value(self, text: str) -> str:
+        """One variable's value, or the failure Kyverno has where its field is not there."""
+        if text.startswith("-") or text == "@" or not text or not kcond._ALLOWED.search(text):
+            raise Refused(f"the variable {{{{ {text[:60]} }}}}, which Kyverno does not take")
+        try:
+            val = kj.write(text, self.world, self.names)
+        except kj.JmesSyntaxError as exc:
+            raise Refused(f"a variable that is no JMESPath Kyverno takes: {exc}") from exc
+        except kj.Unwritten as exc:
+            raise Refused(f"a variable with {exc}") from exc
+        if not val.miss:
+            return val.cel
+        o = self.names.new("o")
+        made = kc.let(o, val.cel, f"(size({o}) == 1 ? {o}[0] : {FAILS})")
+        self.forced.append(made)
+        return made
+
+    def as_text(self, v: str) -> str:
+        """``substituteVarInPattern``: a value where it stands inside a longer text."""
+        # A number is written as JSON has it: a whole one in digits. One with a fraction is followed where CEL
+        # writes it the same, without an exponent.
+        whole = f"{v} == double(int({v})) && {v} < 1e15 && {v} > -1e15"
+        other = f'(string({v}).contains("e") ? {UNDECIDED} : string({v}))'
+        number = f"(type({v}) == int ? string({v}) : ({whole} ? string(int({v})) : {other}))"
+        return (
+            f'(type({v}) == string ? {v} : type({v}) == bool ? string({v}) : {v} == null ? "null" : '
+            f"type({v}) == int || type({v}) == double ? {number} : {UNDECIDED})"
+        )
+
+    def whole(self, raw: str) -> str | None:
+        """The value of a text that is one variable and nothing else, or None."""
+        parts = self.parts(raw)
+        return self.value(parts[0][1]) if len(parts) == 1 and parts[0][0] else None
+
+    def text(self, raw: str, fits: str = "") -> str:
+        """A text with variables in it, as a CEL text. ``fits`` is a pattern every value put in has to meet, for a
+        text that is read again after the values are in."""
+        out = []
+        for dynamic, part in self.parts(raw):
+            if not dynamic:
+                out.append(kc.q(part))
+                continue
+            x, t = self.names.new("x"), self.names.new("t")
+            written = self.as_text(x)
+            if fits:
+                written = kc.let(t, written, f"({t}.matches({kc.q(fits)}) ? {t} : {UNDECIDED})")
+            out.append(kc.let(x, f"dyn({self.value(part)})", written))
+        return "(" + " + ".join(out) + ")" if len(out) > 1 else out[0]
+
+    def leaf(self, raw: str) -> str:
+        """A plain value of an overlay: of one variable its value where that is a text, a number or a truth value
+        (a map, a list or a null changes what the overlay is, and is not followed), else the text."""
+        one = self.whole(raw)
+        if one is None:
+            return self.text(raw)
+        x = self.names.new("x")
+        plain = f"type({x}) == string || type({x}) == int || type({x}) == double || type({x}) == bool"
+        return kc.let(x, f"dyn({one})", f"({plain} ? {x} : {UNDECIDED})")
+
+
 # -- the overlay, checked ----------------------------------------------------------------------------------------------
 
 
@@ -263,6 +376,8 @@ def _check(node: Any, where: str = "the patch", under_plus: bool = False, in_ele
                 )
             if name in names:
                 raise Refused(f"the key {name[:40]!r} twice in one map, once with an anchor")
+            if "{{" in key or "$(" in key:
+                raise Refused(f"the key {key[:40]!r}, with a variable in it")
             names.add(name)
             if tag in {"()", "<"}:
                 if under_plus:
@@ -273,7 +388,10 @@ def _check(node: Any, where: str = "the patch", under_plus: bool = False, in_ele
                     raise Refused(f"the anchor {key[:40]!r} over a value that Kyverno also merges into the object")
                 if value is None:
                     raise Refused("a null in the patch, with which Kyverno 1.19 ends in an error")
-                kc._Pattern(kc._Names(), kc.Reading(True, True)).element(_as_pattern(value), "v")
+                if not _dynamic(value):
+                    if kcond.has_variables(value):
+                        raise Refused(f"the anchor {key[:40]!r} over a map or a list with a variable in it")
+                    kc._Pattern(kc._Names(), kc.Reading(True, True)).element(_as_pattern(value), "v")
             elif tag == "+":
                 _check(value, where, True, "cond" if in_element in {"cond", "top"} else in_element)
             else:
@@ -300,7 +418,8 @@ def _check(node: Any, where: str = "the patch", under_plus: bool = False, in_ele
                 if isinstance(e, dict) and not _keeps(e):
                     raise Refused("an element of a list that Kyverno would take out of it as empty")
         return
-    _literal(node)
+    if not _dynamic(node):
+        _literal(node)
 
 
 def _keeps(node: Any) -> bool:
@@ -351,8 +470,15 @@ class _Overlay:
     """Writes what one ``patchStrategicMerge`` does to an object as CEL: how Kyverno's reading of it ends, and the
     JSON patch of the merge."""
 
-    def __init__(self, names: kc._Names) -> None:
+    def __init__(self, names: kc._Names, variables: _Vars | None = None, root: str = "object") -> None:
         self.names = names
+        self.vars = variables or _Vars(kj.World(), names)
+        #: CEL for the object that is patched.
+        self.root = root
+
+    def leaf(self, value: Any) -> str:
+        """A plain value of the overlay as CEL: what is written, or what its variables come to."""
+        return self.vars.leaf(value) if _dynamic(value) else _literal(value)
 
     # -- how the reading ends (preProcessRecursive) ----------------------------------------------------------------
 
@@ -367,6 +493,13 @@ class _Overlay:
     def _met(self, value: Any, v: str) -> str:
         """``checkCondition``: whether the object's value meets the value of a conditional anchor."""
         t = self.names.new("t")
+        if _dynamic(value):
+            # Kyverno puts the value in and then reads the text as a pattern, with its wildcards and operators. It is
+            # followed where the text is a plain word, which is a pattern for itself.
+            p = self.names.new("p")
+            same = f"(type({t}) == string ? {t} == {p} : type({t}) == map || type({t}) == list ? {UNDECIDED} : false)"
+            held = f"({p}.matches({kc.q(_PLAIN_WORD)}) ? {same} : {UNDECIDED})"
+            return kc.let(p, self.vars.text(value), kc.let(t, f"dyn({self._text(v)})", held))
         walk = kc._Pattern(self.names, kc.Reading(True, True))
         walk.typed = 1  # whether a failure is a skip or not is all the same here: either is no match
         return kc.let(t, f"dyn({self._text(v)})", f"{walk.element(_as_pattern(value), t)} == {kc.PASS}")
@@ -469,7 +602,7 @@ class _Overlay:
             return "{" + ", ".join(entries) + "}", any_kept
         if isinstance(node, list):
             return self._clean_list(node, None)
-        return _literal(node), "true"
+        return self.leaf(node), "true"
 
     def _clean_list(self, node: list[Any], found: tuple[str, int, tuple[str, ...] | None] | None) -> tuple[str, str]:
         plain = [e for e in node if not _anchored(e)]
@@ -485,7 +618,7 @@ class _Overlay:
             self._mergeable(plain, keys)
         if not keys:
             texts = list(dict.fromkeys(plain))
-            return "[" + ", ".join(f"dyn({_literal(e)})" for e in texts) + "]", "true"
+            return "[" + ", ".join(f"dyn({_literal(e)})" for e in texts) + "]", "true"  # no variable: _mergeable
         below = _below(("", found[1], None)) if found is not None else None
         return "[" + ", ".join(f"dyn({self.clean(e, below)[0]})" for e in plain) + "]", "true"
 
@@ -496,7 +629,7 @@ class _Overlay:
 
         def said(e: Any, key: str) -> str:
             v = e.get(key) if isinstance(e, dict) else None
-            return "" if isinstance(v, dict | list) or v is None or isinstance(v, float) else str(v)
+            return "" if isinstance(v, dict | list) or v is None or isinstance(v, float) or _dynamic(v) else str(v)
 
         firsts = [said(e, keys[0]) for e in plain]
         every = [tuple(said(e, k) for k in keys) for e in plain]
@@ -513,11 +646,11 @@ class _Overlay:
         if len(keys) > 1:
             raise _Undecided("a list merged by more than one key")
         if not keys:
-            if any(not isinstance(e, str) for e in plain):
+            if any(not isinstance(e, str) or _dynamic(e) for e in plain):
                 raise _Undecided("a merged list of values that are no texts")
             return
         said = [e.get(keys[0]) if isinstance(e, dict) else None for e in plain]
-        if any(not isinstance(s, str) or not s for s in said) or len(set(said)) != len(said):
+        if any(not isinstance(s, str) or not s or _dynamic(s) for s in said) or len(set(said)) != len(said):
             raise _Undecided("a merged list with an element that has no merge key, or two with one")
 
     # -- the merge, as a JSON patch --------------------------------------------------------------------------------
@@ -592,6 +725,17 @@ class _Overlay:
             return f"({there} ? (type({v}) == map ? {inside} : {wrong}) : {added})"
         if isinstance(value, list):
             return self._list(value, d, name, here, found)
+        if _dynamic(value):
+            x = self.names.new("x")
+            whole = f"({x} == double(int({x})) && {x} < 1e15 && {x} > -1e15 ? string(int({x})) : {UNDECIDED})"
+            as_text = f"(type({x}) == double ? {whole} : string({x}))"
+            put = (
+                f"({kc.has(d, name)} && type({v}) == string && type({x}) != string ? "
+                f"[{_add(here, as_text)}] : [{_add(here, x)}])"
+            )
+            # What the variable comes to is settled first: a null would take the key away, whatever is there.
+            wrong = f"({kc.has(d, name)} && (type({v}) == map || type({v}) == list) ? {FAILS} : {put})"
+            return kc.let(x, f"dyn({self.leaf(value)})", wrong)
         put = f"[{_add(here, _literal(value))}]"
         if not isinstance(value, str):
             # kustomize writes the new value the way the old one was written: over a text, a number is its text.
@@ -690,6 +834,20 @@ class _Overlay:
         body = kc.let(spots, where, body)
         return kc.let(items, v, f"({sure} ? {body} : {UNDECIDED})")
 
+    def _flags(self, node: Obj, at: tuple[str, ...], reach: str, plus: dict[tuple[str, ...], str], top: str = ""
+               ) -> None:  # fmt: skip
+        """For each outermost ``+()`` of an element's overlay, CEL for whether it is added: whether the element of
+        the object that decides (``reach``; ``top`` for one at the top of the overlay) lacks the key."""
+        for k in sorted(node):
+            tag, name = _tag(k)
+            if tag == "+":
+                base = top or reach
+                plus[(*at, k)] = f"!({base} != null && type({base}) == map && {kc.has(base, name)})"
+            elif tag == "" and isinstance(node[k], dict):
+                inner = kc.at(reach, name)
+                there = f"({reach} != null && type({reach}) == map && {kc.has(reach, name)} ? {inner} : null)"
+                self._flags(node[k], (*at, k), there, plus)
+
     def _copies(self, marked: Obj, items: str, passing: str, met: str, here: _Path, below: Context, key: str,
                 listed: str) -> tuple[str, str, str]:  # fmt: skip
         """An element with conditions (or with nothing but ``+()``): the indexes of the elements of the object that
@@ -698,21 +856,9 @@ class _Overlay:
         names = self.names
         first = f"{items}[{met}[0]]"
         plus: dict[tuple[str, ...], str] = {}
-
-        def find(node: Obj, at: tuple[str, ...], reach: str, top: bool) -> None:
-            for k in sorted(node):
-                tag, name = _tag(k)
-                if tag == "+":
-                    # At the top of the element the first element of the list decides, and below it the first one
-                    # that met the conditions: Kyverno keeps what it decided for all that follow.
-                    base = f"{items}[0]" if top else reach
-                    plus[(*at, k)] = f"!({base} != null && type({base}) == map && {kc.has(base, name)})"
-                elif tag == "" and isinstance(node[k], dict):
-                    inner = kc.at(reach, name)
-                    there = f"({reach} != null && type({reach}) == map && {kc.has(reach, name)} ? {inner} : null)"
-                    find(node[k], (*at, k), there, False)
-
-        find(marked, (), first, True)
+        # At the top of the element the first element of the list decides, and below it the first one that met the
+        # conditions: Kyverno keeps what it decided for all that follow.
+        self._flags(marked, (), first, plus, f"{items}[0]")
         flags = names.new("fl")
         order = list(plus)
 
@@ -815,33 +961,45 @@ class _Overlay:
         """The mutation for one ``patchStrategicMerge``: the JSON patch, nothing where a condition ends the rule, and
         a failure where Kyverno has an error. kustomize picks its schema by the object's apiVersion and kind, so the
         merge is written for each schema the rule's kinds can have, and for none."""
-        ended = self.ends(overlay, "object")
-        saved = self.names.n
+        ended = self.ends(overlay, self.root)
 
         def one(root: int | None) -> str:
-            self.names.n = saved  # the same names in each, so that what is the same is written the same
-            merged = self.merge(overlay, "object", _Path(), root)
+            merged = self.merge(overlay, self.root, _Path(), root)
             if ended != "0":
                 s = self.names.new("s")
                 merged = kc.let(s, ended, f"({s} == 0 ? {merged} : ({s} == {_ERROR} ? {FAILS} : []))")
-            same = self.loose("object") if root is None else self.fixed(root, "object")
-            return merged if same == "true" else f"({same} ? {merged} : {UNDECIDED})"
+            return self.as_it_is(root, merged)
 
-        out = one(None)
+        return self.by_schema(one, kinds)
+
+    def as_it_is(self, root: int | None, merged: str) -> str:
+        """The patch, where kustomize's walk leaves the rest of the object as it is; else the failure on purpose."""
+        same = self.loose(self.root) if root is None else self.fixed(root, self.root)
+        return merged if same == "true" else f"({same} ? {merged} : {UNDECIDED})"
+
+    def by_schema(self, one: Callable[[int | None], str], kinds: list[str]) -> str:
+        """What ``one`` writes for each schema the rule's kinds can have, picked by the object's apiVersion and kind."""
+        saved = self.names.n
+
+        def made(root: int | None) -> str:
+            self.names.n = saved  # the same names in each, so that what is the same is written the same
+            return one(root)
+
+        out = made(None)
         by_text: dict[str, list[str]] = {}
         for gvk, root in sorted(ROOTS.items()):
             kind = gvk.rpartition("/")[2]
             if not kinds or any(kc._wildcard_matches(k, kind) for k in kinds):
-                by_text.setdefault(one(root) if len(by_text) < MAX_SCHEMAS else UNDECIDED, []).append(gvk)
+                by_text.setdefault(made(root) if len(by_text) < MAX_SCHEMAS else UNDECIDED, []).append(gvk)
+        by_text.pop(out, None)
         for text, gvks in by_text.items():
             listed = "[" + ", ".join(kc.q(g) for g in gvks) + "]"
-            out = f'((object.apiVersion + "/" + object.kind) in {listed} ? {text} : {out})'
+            out = f'(({self.root}.apiVersion + "/" + {self.root}.kind) in {listed} ? {text} : {out})'
         return out
 
 
-def strategic(overlay: Any, kinds: list[str] | None = None, names: kc._Names | None = None) -> str:
-    """CEL for the JSON patch Kyverno's ``patchStrategicMerge`` with this overlay comes to on ``object``. ``kinds`` are
-    the kinds the rule is for, as it names them: the merge keys of no other kind are written out."""
+def _checked(overlay: Any) -> Obj:
+    """The overlay of a ``patchStrategicMerge``, or the refusal of what is not compiled in it."""
     if not isinstance(overlay, dict):
         raise Refused("a patchStrategicMerge that is no map")
     if "apiVersion" in overlay or "kind" in overlay:
@@ -853,7 +1011,21 @@ def strategic(overlay: Any, kinds: list[str] | None = None, names: kc._Names | N
             held = meta.get(word) if isinstance(meta, dict) else None
             if isinstance(held, dict) and any(not isinstance(v, str) for v in held.values()):
                 raise Refused(f"{word} with a value that is no text, which Kyverno does not take")
-    return _Overlay(names or kc._Names()).patch(overlay, [kc._kind_only(k) for k in kinds or []])
+    return overlay
+
+
+def strategic(
+    overlay: Any,
+    kinds: list[str] | None = None,
+    names: kc._Names | None = None,
+    world: kj.World | None = None,
+    root: str = "object",
+) -> str:
+    """CEL for the JSON patch Kyverno's ``patchStrategicMerge`` with this overlay comes to on ``object``. ``kinds`` are
+    the kinds the rule is for, as it names them: the merge keys of no other kind are written out."""
+    names = names or kc._Names()
+    made = _Overlay(names, _Vars(world or kj.World(), names), root)
+    return made.vars.first(made.patch(_checked(overlay), [kc._kind_only(k) for k in kinds or []]))
 
 
 # -- patchesJson6902 ---------------------------------------------------------------------------------------------------
@@ -874,77 +1046,109 @@ def _any_literal(value: Any) -> str:
     return _literal(value)
 
 
-def _made(tokens: list[str], value: str) -> str:
+@dataclass(frozen=True)
+class _Token:
+    """One part of a JSON pointer: as the path writes it, or the index a foreach gives it (CEL for a number)."""
+
+    raw: str = ""
+    index: str = ""
+
+    @property
+    def key(self) -> str:
+        return self.raw.replace("~1", "/").replace("~0", "~")
+
+    @property
+    def number(self) -> str:
+        """CEL for the index this part is in a list, or "" where it can be none."""
+        return self.index or (str(int(self.key)) if _INDEX.match(self.key) else "")
+
+    @property
+    def text(self) -> str:
+        return f"string({self.index})" if self.index else kc.q(self.key)
+
+
+@dataclass
+class _Tpl:
+    """A scalar of a patchesJson6902 with variables in it: its text, and how it is quoted."""
+
+    text: str
+    style: str
+
+
+def _path_of(tokens: list[_Token]) -> str:
+    out: list[str] = []
+    text = ""
+    for t in tokens:
+        if t.index:
+            out += [kc.q(text + "/"), t.text]
+            text = ""
+        else:
+            text += "/" + t.raw
+    if text or not out:
+        out.append(kc.q(text))
+    return " + ".join(out)
+
+
+def _made(tokens: list[_Token], value: str) -> str:
     """What Kyverno puts where a path ends in nothing: a list for an index, padded with nulls, and a map for a key."""
     out = value
     for part in reversed(tokens):
-        if part == "-":
+        if part.key == "-" and not part.index:
             out = f"[dyn({out})]"
-        elif _INDEX.match(part):
-            out = "[" + ", ".join(["dyn(null)"] * int(part) + [f"dyn({out})"]) + "]"
+        elif part.index:
+            out = f"(lists.range({part.index}).map(i, dyn(null)) + [dyn({out})])"
+        elif part.number:
+            out = "[" + ", ".join(["dyn(null)"] * int(part.number) + [f"dyn({out})"]) + "]"
         else:
-            out = f"{{{kc.q(part)}: dyn({out})}}"
+            out = f"{{{kc.q(part.key)}: dyn({out})}}"
     return out
 
 
-def _operation(op: Obj, names: kc._Names) -> str:
+def _operation(kind: str, tokens: list[_Token], value: str, names: kc._Names, own: int = -1, root: str = "object"
+               ) -> str:  # fmt: skip
     """One operation of a ``patchesJson6902`` as the JSON patch that does to ``object`` what Kyverno's does: it makes
-    the path of an ``add`` where it is missing, and lets a ``remove`` of what is not there through."""
-    kind, path = op.get("op"), op.get("path")
-    if kind not in {"add", "remove", "replace"}:
-        raise Refused(f"the operation {str(kind)[:20]!r} in a patchesJson6902")
-    if not isinstance(path, str) or not path.startswith("/") or not _PLAIN_KEY.match(path):
-        raise Refused(f"the path {str(path)[:60]!r} in a patchesJson6902")
-    if kind != "remove" and "value" not in op:
-        raise Refused(f"{kind} without a value in a patchesJson6902, which Kyverno does not take")
-    if set(op) - {"op", "path", "value"}:
-        raise Refused(f"{sorted(set(op) - {'op', 'path', 'value'})[0]!r} in an operation of a patchesJson6902")
-    raw = path[1:].split("/")
-    tokens = [t.replace("~1", "/").replace("~0", "~") for t in raw]
-    if any(t.startswith("-") and t != "-" for t in tokens) or "-" in tokens[: -1 if kind == "add" else None]:
-        raise Refused(f"the path {path[:60]!r}: an index counted from the end, or - where nothing is added")
-    if "" in tokens:
-        raise Refused(f"the path {path[:60]!r}: an empty key")
-    value = _any_literal(op.get("value")) if kind != "remove" else ""
-    escaped = any("~" in t for t in raw)
+    the path of an ``add`` where it is missing, and lets a ``remove`` of what is not there through.
 
-    def pointer(upto: int) -> str:
-        return kc.q("/" + "/".join(raw[:upto]))
+    ``own`` is where the path has the index of a foreach's element. Up to there the object is shared by the elements,
+    and an ``add`` that would make something there is not followed: the next element would find it made."""
+    escaped = any("~" in t.raw for t in tokens)
 
     def write(word: str, upto: int, what: str) -> str:
-        return f"[JSONPatch{{op: {kc.q(word)}, path: {pointer(upto)}" + (f", value: {what}}}]" if what else "}]")
+        path = _path_of(tokens[:upto])
+        return f"[JSONPatch{{op: {kc.q(word)}, path: {path}" + (f", value: {what}}}]" if what else "}]")
 
     missing = {"add": "", "remove": "[]", "replace": FAILS}[kind]
 
     def level(cur: str, i: int) -> str:
         token = tokens[i]
         last = i == len(tokens) - 1
-        index = int(token) if _INDEX.match(token) else None
-        held = f"({kc.q(token)} in {cur})"
+        index = token.number
+        held = f"({token.text} in {cur})"
         if last:
             if kind == "add":
                 in_map = write("add", i + 1, value)
                 in_list = FAILS
-                if token == "-":  # noqa: S105  # a part of a JSON pointer
+                if token.key == "-" and not token.index:
                     in_list = in_map
-                elif index is not None:
+                elif index:
                     in_list = f"({index} <= size({cur}) ? {in_map} : {FAILS})"
                 other = FAILS
             else:
                 found = write(kind, i + 1, value)
                 in_map = f"({held} ? {found} : {missing})"
-                in_list = f"({index} < size({cur}) ? {found} : {missing})" if index is not None else FAILS
+                in_list = f"({index} < size({cur}) ? {found} : {missing})" if index else FAILS
                 other = missing
             return f"(type({cur}) == map ? {in_map} : type({cur}) == list ? {in_list} : {other})"
         n = names.new("n")
-        below = kc.let(n, f"{cur}[{kc.q(token)}]", level(n, i + 1))
+        below = kc.let(n, f"{cur}[{token.text}]", level(n, i + 1))
+        shared = i <= own
         if kind == "add":
             # A path that ends in nothing, or in a null, is made. Kyverno 1.19 fails to make one written with ~.
-            nothing = UNDECIDED if escaped else write("add", i + 1, _made(tokens[i + 1 :], value))
+            nothing = UNDECIDED if escaped or shared else write("add", i + 1, _made(tokens[i + 1 :], value))
         else:
             nothing = missing
-        in_map = f"({held} && {cur}[{kc.q(token)}] != null ? {below} : {nothing})"
-        if index is None:
+        in_map = f"({held} && {cur}[{token.text}] != null ? {below} : {nothing})"
+        if not index:
             in_list = FAILS if kind != "remove" else UNDECIDED
         else:
             e = names.new("n")
@@ -952,33 +1156,390 @@ def _operation(op: Obj, names: kc._Names) -> str:
             beyond = missing
             if kind == "add":
                 # An index past the end of a list on the way: Kyverno fills the list up to it with nulls.
-                end = f'{pointer(i)} + "/-"'
+                end = f'{_path_of(tokens[:i])} + "/-"'
                 fill = f'lists.range({index} - size({cur})).map(i, JSONPatch{{op: "add", path: {end}, value: null}})'
                 last_one = f'[JSONPatch{{op: "add", path: {end}, value: {_made(tokens[i + 1 :], value)}}}]'
-                beyond = UNDECIDED if escaped else f"({fill} + {last_one})"
+                beyond = UNDECIDED if escaped or shared else f"({fill} + {last_one})"
             in_list = f"({index} < size({cur}) ? {inside} : {beyond})"
         other = "[]" if kind == "remove" else FAILS
         return f"(type({cur}) == map ? {in_map} : type({cur}) == list ? {in_list} : {other})"
 
-    return level("object", 0)
+    return level(root, 0)
 
 
-def json6902(text: Any, names: kc._Names | None = None) -> list[str]:
-    """CEL for each operation of a ``patchesJson6902``, in order. Each one reads the object the one before it left, so
-    each is a mutation of its own."""
+def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list[tuple[str, list[_Token], str]]:
+    """The operations of a ``patchesJson6902``: the word, the path and CEL for the value of each.
+
+    Kyverno puts the values of the variables into the text and reads the text as YAML after that. So a value is
+    followed where it stands between quotes and has nothing in it that ends them; the index of a foreach, which is a
+    number, is followed anywhere."""
     import yaml
+
+    from kube_noob.goyaml import GoLoader
 
     if not isinstance(text, str) or not text.strip():
         raise Refused("a patchesJson6902 that is no text")
-    if kcond.has_variables(text):
-        raise Refused("a variable {{ }} or a reference $( ) in a patchesJson6902")
+    held: list[str] = []
+    plain = ""
+    for dynamic, part in variables.parts(text):
+        if dynamic:
+            plain += f"KNV{len(held)}Z"
+            held.append(part)
+        else:
+            plain += part
+    mark = re.compile(r"KNV([0-9]+)Z")
+    if mark.search(text):
+        raise Refused("a patchesJson6902 with the letters this reader marks a variable by")
+    loader = GoLoader(plain)
     try:
-        operations = yaml.safe_load(text)
+        top = loader.get_single_node()
+
+        def build(node: Any) -> Any:
+            if isinstance(node, yaml.MappingNode):
+                out = {}
+                for k, v in node.value:
+                    key = loader.construct_object(k, deep=True)
+                    if not isinstance(key, str) or mark.search(key):
+                        raise Refused("a patchesJson6902 with a key that is no plain text")
+                    out[key] = build(v)
+                return out
+            if isinstance(node, yaml.SequenceNode):
+                return [build(v) for v in node.value]
+            if isinstance(node, yaml.ScalarNode) and mark.search(node.value):
+                return _Tpl(node.value, node.style or "")
+            return loader.construct_object(node, deep=True)
+
+        operations = build(top) if top is not None else None
     except yaml.YAMLError as exc:
         raise Refused("a patchesJson6902 that is not YAML") from exc
+    finally:
+        loader.dispose()
     if not isinstance(operations, list) or not operations or any(not isinstance(op, dict) for op in operations):
         raise Refused("a patchesJson6902 that is no list of operations")
-    return [_operation(op, names or kc._Names()) for op in operations]
+
+    def index_of(text: str) -> str:
+        m = mark.fullmatch(text)
+        return indexes.get(held[int(m.group(1))], "") if m else ""
+
+    def restored(text: str) -> str:
+        return mark.sub(lambda m: "{{" + held[int(m.group(1))] + "}}", text)
+
+    def value(v: Any) -> str:
+        if isinstance(v, _Tpl):
+            if index_of(v.text):
+                return index_of(v.text) if v.style == "" else f"string({index_of(v.text)})"
+            if v.style not in {'"', "'"}:
+                raise Refused(
+                    "a variable outside quotes in a patchesJson6902: Kyverno reads the text again as YAML once the "
+                    "value is in, and what the value then is depends on its letters"
+                )
+            return variables.text(restored(v.text), _IN_DOUBLE if v.style == '"' else _IN_SINGLE)
+        if isinstance(v, list):
+            return "[" + ", ".join(f"dyn({value(x)})" for x in v) + "]"
+        if isinstance(v, dict):
+            return "{" + ", ".join(f"{kc.q(k)}: dyn({value(x)})" for k, x in v.items()) + "}"
+        return _any_literal(v)
+
+    out = []
+    for op in operations:
+        kind, path = op.get("op"), op.get("path")
+        if kind not in {"add", "remove", "replace"}:
+            raise Refused(f"the operation {str(kind)[:20]!r} in a patchesJson6902")
+        written = path.text if isinstance(path, _Tpl) else path
+        if not isinstance(written, str) or not written.startswith("/") or not _PLAIN_KEY.match(written):
+            raise Refused(f"the path {str(written)[:60]!r} in a patchesJson6902")
+        if kind != "remove" and "value" not in op:
+            raise Refused(f"{kind} without a value in a patchesJson6902, which Kyverno does not take")
+        if set(op) - {"op", "path", "value"}:
+            raise Refused(f"{sorted(set(op) - {'op', 'path', 'value'})[0]!r} in an operation of a patchesJson6902")
+        tokens = []
+        for raw in written[1:].split("/"):
+            if mark.search(raw):
+                if not index_of(raw):
+                    raise Refused(
+                        f"the path {restored(written)[:60]!r}: a variable in a path that is not the index of a foreach"
+                    )
+                tokens.append(_Token(index=index_of(raw)))
+            else:
+                tokens.append(_Token(raw))
+        keys = [t.key for t in tokens if not t.index]
+        if any(k.startswith("-") and k != "-" for k in keys) or any(
+            t.key == "-" and not t.index for t in tokens[: -1 if kind == "add" else None]
+        ):
+            raise Refused(
+                f"the path {restored(written)[:60]!r}: an index counted from the end, or - where nothing is added"
+            )
+        if "" in keys:
+            raise Refused(f"the path {restored(written)[:60]!r}: an empty key")
+        out.append((str(kind), tokens, value(op.get("value")) if kind != "remove" else ""))
+    return out
+
+
+def json6902(text: Any, names: kc._Names | None = None, world: kj.World | None = None) -> list[str]:
+    """CEL for each operation of a ``patchesJson6902``, in order. Each one reads the object the one before it left, so
+    each is a mutation of its own."""
+    names = names or kc._Names()
+    variables = _Vars(world or kj.World(), names)
+    operations = _operations(text, variables, {})
+    if len(operations) > 1 and kcond.has_variables(text):
+        raise Refused(
+            "several operations with variables in one patchesJson6902: Kyverno works every value out before the first "
+            "operation, and the second operation here would read the object the first one left"
+        )
+    return [variables.first(_operation(k, t, v, names)) for k, t, v in operations]
+
+
+# -- foreach (pkg/engine/handlers/mutation/common.go) ------------------------------------------------------------------
+
+_LOOP_KEYS = {"list", "context", "preconditions", "patchStrategicMerge", "patchesJson6902", "foreach", "order"}
+
+
+class _Loops:
+    """Writes a ``mutate.foreach`` as CEL.
+
+    Kyverno works out the list once, from the object as the rule found it, and so every ``{{ element }}``. Then it
+    patches the object once for each element, one after another, each patch on the object the one before it left. A
+    JSON patch written from the object as it was is the same only where the patches of two elements cannot meet, and
+    that is what is compiled:
+
+    - a ``patchesJson6902`` of one operation whose path goes through the element's own index
+      (``/spec/containers/{{elementIndex}}/...``), so that each element changes a part of its own. An operation on
+      the place of the element itself (a ``remove`` of it, an ``add`` before it) moves what comes after it, and is
+      followed where the elements are taken from the last to the first (``order: Descending``);
+    - a ``patchStrategicMerge`` that is one element of one list, picked by ``(name): "{{ element.name }}"``, so that
+      each element of the foreach is merged into the one element of the object with its name.
+
+    Anything else of a foreach is refused when the policy is compiled.
+    """
+
+    def __init__(self, names: kc._Names, kinds: list[str], cli: bool) -> None:
+        self.names, self.kinds, self.cli = names, kinds, cli
+
+    def entry(self, loop: Any, world: kj.World, depth: int = 0, outer: tuple[str, ...] = ()) -> str:
+        """One entry of a foreach: the JSON patch of all its elements."""
+        if not isinstance(loop, dict):
+            raise Refused("a foreach that is no list of maps")
+        if set(loop) - _LOOP_KEYS:
+            raise Refused(f"a foreach with {sorted(set(loop) - _LOOP_KEYS)[0]}, which Kyverno does not take")
+        if loop.get("context"):
+            raise Refused("a context in a foreach: a lookup of a ConfigMap, of the API server or of a registry")
+        text = loop.get("list")
+        if not isinstance(text, str) or not text.strip():
+            raise Refused("a foreach without a list")
+        bodies = [k for k in ("patchStrategicMerge", "patchesJson6902", "foreach") if loop.get(k) not in (None, "", [])]
+        if len(bodies) != 1:
+            raise Refused("a foreach with not just one of patchStrategicMerge, patchesJson6902 and foreach")
+        order = loop.get("order")
+        if order not in (None, "Ascending", "Descending"):
+            raise Refused(f"the order {str(order)[:20]!r} of a foreach")
+        # Kyverno takes the elements from the last for a patchStrategicMerge, and from the first otherwise.
+        backwards = order == "Descending" or (order is None and bodies[0] == "patchStrategicMerge")
+        names = self.names
+        try:
+            listed = kj.write(text.strip(kc._GO_SPACE), world, names)
+        except kj.JmesSyntaxError as exc:
+            raise Refused(f"a foreach over a list that is no JMESPath Kyverno takes: {exc}") from exc
+        except kj.Unwritten as exc:
+            raise Refused(f"a foreach over a list with {exc}") from exc
+        if listed.unordered:
+            raise Refused("a foreach over the keys or values of a map, whose order Kyverno leaves to chance")
+        o, items, i = names.new("o"), names.new("fe"), names.new("i")
+        element = kj.Val(f"{items}[{i}]", objnum=True)
+        index = kj.Val(f"double({i})")
+        bound = {**world.bound, "element": element, f"element{depth}": element, "elementIndex": index,
+                 f"elementIndex{depth}": index}  # fmt: skip
+        inner = dataclasses.replace(world, bound=bound)
+        indexes = {**{f"elementIndex{d}": n for d, n in enumerate(outer)}, "elementIndex": i, f"elementIndex{depth}": i}
+        met = str(kcond.TRUE)
+        pre = loop.get("preconditions")
+        if pre is not None:
+            try:
+                met, _ = kcond.written(pre, inner, names)
+            except kj.Unwritten as exc:
+                raise Refused(f"preconditions of a foreach with {exc}") from exc
+        taken = f"lists.range(size({items})).filter({i}, {items}[{i}] != null)"
+        if backwards:
+            taken += ".reverse()"
+        if met != str(kcond.TRUE):
+            # A condition that ends in an error ends the rule in one, whichever element it is.
+            m = names.new("m")
+            taken += f".filter({i}, {kc.let(m, met, f'({m} == {kcond.ERROR} ? {FAILS} : {m} == {kcond.TRUE})')})"
+        if bodies[0] == "patchStrategicMerge":
+            if depth:
+                raise Refused("a patchStrategicMerge in a foreach within a foreach")
+            body = _OwnElement(names, _Vars(inner, names), self.kinds, items, i, backwards).patch(
+                _checked(loop["patchStrategicMerge"]), taken
+            )
+        else:
+            if bodies[0] == "foreach":
+                within = loop["foreach"]
+                if not isinstance(within, list) or not within:
+                    raise Refused("a foreach that is no list of maps")
+                if len(within) != 1:
+                    raise Refused(
+                        "several entries in a foreach within a foreach: each reads the object the one before it left"
+                    )
+                one = self.entry(within[0], inner, depth + 1, (*outer, i))
+            else:
+                one = self._one_operation(loop["patchesJson6902"], inner, indexes, depth, outer, backwards)
+            body = f"{taken}.map({i}, {one}).flatten()"
+        whole = f"dyn(type({o}) == list ? dyn({o}) : dyn([{o}]))"
+        found = f"({o} == null ? [] : {kc.let(items, whole, body)})"
+        if not listed.miss:
+            return kc.let(o, f"dyn({listed.cel})", found)
+        # A list that is not there, or that ends in an error, is an error of the rule.
+        h = names.new("h")
+        return kc.let(h, listed.cel, f"(size({h}) == 1 ? {kc.let(o, f'dyn({h}[0])', found)} : {FAILS})")
+
+    def _one_operation(self, text: Any, world: kj.World, indexes: Mapping[str, str], depth: int,
+                       outer: tuple[str, ...], backwards: bool) -> str:  # fmt: skip
+        variables = _Vars(world, self.names)
+        operations = _operations(text, variables, indexes)
+        if len(operations) != 1:
+            raise Refused(
+                "several operations in the patchesJson6902 of a foreach: each reads the object the one before it left"
+            )
+        kind, tokens, value = operations[0]
+        mine = indexes[f"elementIndex{depth}"]
+        at = [n for n, t in enumerate(tokens) if t.index == mine]
+        if len(at) != 1:
+            raise Refused(
+                "a patchesJson6902 in a foreach whose path does not go through {{elementIndex}}: every element would "
+                "change the same place, each on what the one before it left"
+            )
+        for n in outer:
+            if not any(t.index == n for t in tokens[: at[0]]):
+                raise Refused(
+                    "a patchesJson6902 in a foreach within a foreach whose path does not go through the index of the "
+                    "outer element first"
+                )
+        if at[0] == len(tokens) - 1 and kind != "replace" and not backwards:
+            raise Refused(
+                f"a foreach that makes a {kind} at the place of each element from the first to the last: each moves "
+                "the ones after it, and Kyverno then finds another element under the next index. With "
+                "order: Descending it does not"
+            )
+        return variables.first(_operation(kind, tokens, value, self.names, own=at[0]))
+
+
+class _OwnElement(_Overlay):
+    """The ``patchStrategicMerge`` of a foreach that is one element of one list, picked by the name of the foreach's
+    element: each is merged into the element of the object that has its name, and none into another's."""
+
+    def __init__(self, names: kc._Names, variables: _Vars, kinds: list[str], items: str, i: str, backwards: bool
+                 ) -> None:  # fmt: skip
+        super().__init__(names, variables)
+        self.kinds, self.items, self.i, self.backwards = kinds, items, i, backwards
+
+    _SHAPE = (
+        "a patchStrategicMerge in a foreach that is not one element of one list picked by "
+        '(name): "{{ element.name }}": each element\'s patch is made on the object the one before it left, and only '
+        "patches that each change an element of their own are followed"
+    )
+
+    def patch(self, overlay: Obj, taken: str) -> str:  # type: ignore[override]
+        chain: list[str] = []
+        node: Any = overlay
+        while isinstance(node, dict):
+            if len(node) != 1 or _tag(next(iter(node)))[0]:
+                raise Refused(self._SHAPE)
+            chain.append(next(iter(node)))
+            node = node[chain[-1]]
+        if not isinstance(node, list) or len(node) != 1 or not isinstance(node[0], dict) or not chain:
+            raise Refused(self._SHAPE)
+        marked = node[0]
+        said = marked.get("(name)")
+        if not isinstance(said, str) or self.vars.parts(said) != [(True, "element.name")]:
+            raise Refused(self._SHAPE)
+        if any(_tag(k)[0] == "+" for k in marked) or _uses(marked, "<"):
+            raise Refused("a +() at the top of the element of a foreach's patch, or a global anchor in it")
+        names = self.names
+        processed = names.new("pr")
+
+        def one(root: int | None) -> str:
+            ctx: Context = root
+            found = None
+            for key in chain:
+                found = _field(ctx, key)
+                ctx = _below(found)
+            keyed = found is not None and found[0] == "list" and found[2] == ("name",)
+            here = _Path()
+            for key in chain:
+                here = here.key(key)
+            v, rows = names.new("l"), names.new("rs")
+            if keyed:
+                body = self._rows(marked, v, here, _below(("", found[1], None)) if found else None, processed, rows)
+            else:
+                # Without a merge by name the patch's list takes the place of the object's, which is not followed.
+                body = f"(size({v}) > 0 ? {UNDECIDED} : [])"
+            # The way to the list: a part that is not there, or is no map, leaves the patch with nothing to do.
+            cur = self.root
+            steps = []
+            for key in chain[:-1]:
+                steps.append((cur, key))
+                cur = kc.at(cur, key)
+            last = chain[-1]
+            inner = (
+                f"({_there(cur, last)} ? (type({kc.at(cur, last)}) == list ? "
+                f"{kc.let(v, kc.at(cur, last), body)} : {FAILS}) : [])"
+            )
+            for d, key in reversed(steps):
+                inner = f"({_there(d, key)} && type({kc.at(d, key)}) == map ? {inner} : [])"
+            return self.as_it_is(root, inner)
+
+        made = self.by_schema(one, self.kinds)
+        # Where no element is patched Kyverno does not touch the object at all.
+        return kc.let(processed, taken, f"(size({processed}) == 0 ? [] : {made})")
+
+    def _rows(self, marked: Obj, v: str, here: _Path, below: Context, processed: str, rows: str) -> str:
+        names, i = self.names, self.i
+        got = kc.at("e", "name")
+        sure = (
+            f'{v}.all(e, type(e) == map && has(e.name) && type({got}) == string && {got} != "") && '
+            f"{v}.map(e, {got}).distinct().size() == size({v})"
+        )
+        name, j, r = names.new("nm"), names.new("j"), names.new("r")
+        rest = {k: val for k, val in marked.items() if k != "(name)"}
+        content = {k: val for k, val in rest.items() if _tag(k)[0] == "" and k != "name"}
+        plus: dict[tuple[str, ...], str] = {}
+        self._flags(content, (), r, plus)
+        order = list(plus)
+        flags = names.new("fl")
+
+        def state(at: tuple[str, ...]) -> str:
+            return f"{flags}[{order.index(at)}]"
+
+        try:
+            kept = self.clean(content, below, state)[1]
+        except _Undecided:
+            kept = "true"
+        ended = self.ends(rest, r)
+        inside = self.merge(content, r, here.index(j), below, state)
+        hit = f"[dyn({j}), dyn({inside})]"
+        if kept != "true":
+            hit = f"({kept} ? {hit} : [dyn(-1), dyn([])])"
+        if order:
+            hit = kc.let(flags, "[" + ", ".join(plus[a] for a in order) + "]", hit)
+        s = names.new("s")
+        held = kc.let(s, ended, f"({s} == {_ERROR} ? {FAILS} : {s} == 0 ? {hit} : [dyn(-1), dyn([])])")
+        held = kc.let(r, f"{v}[{j}]", held)
+        where = f"lists.range(size({v})).filter(x, {v}[x].name == {name})"
+        row = kc.let(j, f"[{where}].map(f, size(f) > 0 ? f[0] : -1)[0]", f"({j} >= 0 ? {held} : [dyn(-1), dyn([])])")
+        # The name is a pattern to Kyverno once it is put in: a plain word is a pattern for itself and no other.
+        plain = f"type({name}) == string && {name}.matches({kc.q(_PLAIN_WORD)})"
+        row = kc.let(name, f"dyn({self.vars.value('element.name')})", f"({plain} ? {row} : {UNDECIDED})")
+        row = self.vars.first(row)
+        front = names.new("ff")
+        behind = f"lists.range(size({front})).filter(u, u > t && {front}[u] > {front}[t]).size()"
+        moves = (
+            f'lists.range(size({front})).map(q, size({front}) - 1 - q).map(t, JSONPatch{{op: "move", '
+            f'from: {here.cel()} + "/" + string({front}[t] + {behind}), path: {here.cel()} + "/0"}})'
+        )
+        # Each element that is merged goes to the front of the list, so the last one Kyverno takes ends up first.
+        moved = kc.let(front, f"{rows}.filter(w, w[0] >= 0).map(w, w[0]).reverse()", moves)
+        apart = f"{processed}.map({i}, {self.items}[{i}].name).distinct().size() == size({processed})"
+        body = kc.let(rows, f"{processed}.map({i}, {row})", f"({rows}.map(w, w[1]).flatten() + {moved})")
+        return f"({sure} && {apart} ? {body} : {UNDECIDED})"
 
 
 # -- the controllers of pods (pkg/autogen) -----------------------------------------------------------------------------
@@ -1096,27 +1657,31 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
     c.resource_rules, notes = kc.resource_rules(rule, ["CREATE", "UPDATE"], plurals)
     c.notes += notes
     kinds = kc._kinds(rule)
+    world = kj.World(ints="float" if cli else "either", old_missing=cli)
     if c.how == "patchStrategicMerge":
-        if kcond.has_variables(mutate["patchStrategicMerge"]):
-            raise Refused("a variable {{ }} or a reference $( ) in a patchStrategicMerge")
-        patches = [strategic(mutate["patchStrategicMerge"], kinds, names)]
+        patches = [strategic(mutate["patchStrategicMerge"], kinds, names, world)]
     elif c.how == "patchesJson6902":
-        patches = json6902(mutate["patchesJson6902"], names)
+        patches = json6902(mutate["patchesJson6902"], names, world)
+    elif c.how == "foreach":
+        if not isinstance(mutate["foreach"], list):
+            raise Refused("a foreach that is no list of maps")
+        loops = _Loops(names, [kc._kind_only(k) for k in kinds], cli)
+        patches = [loops.entry(loop, world) for loop in mutate["foreach"]]
     else:
         raise Refused(f"mutate.{c.how}, which is not compiled")
     pre = rule.get("preconditions")
     met = str(kcond.TRUE)
     if pre is not None:
-        world = kj.World(ints="float" if cli else "either", old_absent=cli)
         try:
             met, _ = kcond.written(pre, world, names)
         except kj.Unwritten as exc:
             raise Refused(f"preconditions with {exc}") from exc
     if len(patches) > 1 and (met != str(kcond.TRUE) or "object" in matched):
         # Each operation is a mutation of its own, and each mutation asks again whether the rule is for the object.
+        what = "entries in one foreach" if c.how == "foreach" else "operations in one patchesJson6902"
         raise Refused(
-            "several operations in one patchesJson6902, in a rule with preconditions or a match on what the object "
-            "holds: Kyverno asks once, and the object the second operation sees is no longer the one it asked about"
+            f"several {what}, in a rule with preconditions or a match on what the object holds: Kyverno asks once, "
+            "and the object the second one sees is no longer the one it asked about"
         )
     for patch in patches:
         made = patch

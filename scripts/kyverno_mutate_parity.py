@@ -42,6 +42,8 @@ import yaml
 from kube_noob import kyverno_compile as kc
 from kube_noob import kyverno_mutate as km
 from kube_noob import mutating, vap
+from kube_noob.errors import ManifestError
+from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
 _HEAD = re.compile(r"^policy (\S+) applied to (\S+):[ \t]*$", re.M)
@@ -49,9 +51,11 @@ ERROR = "error"
 
 
 def load(path: Path) -> list[Obj]:
+    """The objects of a file, with the types kubectl and Kyverno give what is written without quotes."""
     try:
-        return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
-    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        return [d.data for d in load_documents(path.read_text(encoding="utf-8"), as_kubectl=True)
+                if isinstance(d.data, dict)]  # fmt: skip
+    except (OSError, ManifestError, yaml.YAMLError, UnicodeDecodeError):
         return []
 
 
@@ -497,17 +501,93 @@ class Maker:
             kind = rng.choice(["add", "add", "add", "remove", "replace"])
             op: Obj = {"op": kind, "path": path}
             if kind != "remove":
-                op["value"] = rng.choice(["v", 2, True, {"k": "v"}, ["v"], {}, [], None, {"a": {"b": [1]}}])
+                op["value"] = rng.choice(["v", 2, True, {"k": "v"}, ["v"], {}, [], None, {"a": {"b": [1]}},
+                                          "{{ request.object.metadata.name }}", "p-{{ request.object.spec.a }}",
+                                          {"k": "{{ request.object.spec.b }}", "l": ["{{request.object.kind}}"]},
+                                          ])  # fmt: skip
             ops.append(op)
         return json.dumps(ops)
+
+    def variable(self) -> str:
+        """A text with a variable in it: a name every object has, or a field that may be anything or not there."""
+        rng = self.rng
+        path = rng.choice(["metadata.name", "metadata.name", "spec.a", "spec.b", "spec.c", "kind"])
+        return rng.choice(["{{ request.object.%s }}", "{{request.object.%s}}", "v-{{ request.object.%s }}",
+                           "{{ request.object.%s }}/{{ request.operation }}"]) % path  # fmt: skip
+
+    def with_variables(self, node: Any) -> Any:
+        """The overlay with some of its plain texts made of variables."""
+        if isinstance(node, dict):
+            return {k: self.with_variables(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [self.with_variables(v) for v in node]
+        return self.variable() if isinstance(node, str) and self.rng.random() < 0.3 else node
+
+    def loop(self, kind: str) -> Obj:
+        """A foreach over a list of the object, with a patch for each element."""
+        rng = self.rng
+        where = rng.choice(["containers", "containers", "initContainers", "volumes"])
+        base = "request.object.spec.template.spec" if kind == "Deployment" else "request.object.spec"
+        loop: Obj = {"list": rng.choice([f"{base}.{where}", f"{base}.{where}", f"{base}.{where} || `[]`",
+                                         f"{base}.{where}[]"])}  # fmt: skip
+        if rng.random() < 0.4:
+            loop["order"] = rng.choice(["Ascending", "Descending"])
+        if rng.random() < 0.4:
+            key = rng.choice(["{{ element.name }}", "{{ element.image }}", "{{ elementIndex }}"])
+            value: Any = 1 if "Index" in key else rng.choice(["a", "b", "nginx", "nginx:latest"])
+            op = rng.choice(["Equals", "NotEquals"])
+            loop["preconditions"] = {rng.choice(["all", "any"]): [{"key": key, "operator": op, "value": value}]}
+        at = "/spec/template/spec" if kind == "Deployment" else "/spec"
+        roll = rng.random()
+        if roll < 0.45:
+            content: Obj = {"(name)": "{{ element.name }}"}
+            if rng.random() < 0.3:
+                content["(image)"] = rng.choice(["nginx*", "*:latest", "?*"])
+            for k in rng.sample(["image", "imagePullPolicy", "securityContext", "env", "resources"], rng.randint(1, 3)):
+                if k == "securityContext":
+                    content[k] = self.leaf_map(0.5)
+                elif k == "resources":
+                    content[k] = {"limits": self.leaf_map(0.5)}
+                elif k == "env":
+                    content[k] = [
+                        {"name": n, "value": "{{ element.name }}"} for n in rng.sample(_NAMES, rng.randint(1, 2))
+                    ]
+                else:
+                    content[k] = rng.choice(["reg/{{ element.image }}", "{{ element.name }}", "Always", "x"])
+            spec: Obj = {where: [content]}
+            loop["patchStrategicMerge"] = {"spec": {"template": {"spec": spec}} if kind == "Deployment" else spec}
+        elif roll < 0.9:
+            tail, op, value = rng.choice([
+                ("/tag", "add", "{{ element.image }}:v"), ("/env/-", "add", {"name": "I", "value": "{{element.name}}"}),
+                ("", "remove", None), ("/image", "replace", "r/{{ element.image }}"), ("/image", "remove", None),
+                ("/securityContext/a", "add", "{{ elementIndex }}"), ("", "add", {"name": "n-{{ element.name }}"}),
+                ("/args/0", "add", "{{ element.name }}"),
+            ])  # fmt: skip
+            one: Obj = {"op": op, "path": f"{at}/{where}/{{{{elementIndex}}}}{tail}"}
+            if op != "remove":
+                one["value"] = value
+            loop["patchesJson6902"] = json.dumps([one])
+        else:
+            path = f"{at}/{where}/{{{{elementIndex0}}}}/env/{{{{elementIndex1}}}}"
+            inner = {"list": "element.env", "order": "Descending",
+                     "patchesJson6902": json.dumps([{"op": "remove", "path": path}])}  # fmt: skip
+            if rng.random() < 0.5:
+                inner["preconditions"] = {"all": [{"key": "{{ element.name }}", "operator": "Equals", "value": "a"}]}
+            loop["foreach"] = [inner]
+        return loop
 
     def policy(self, name: str, kind: str, rules: int) -> Obj:
         made = []
         for i in range(rules):
             rule: Obj = {"name": f"r{i}", "match": {"any": [{"resources": {"kinds": [kind]}}]},
                          "mutate": {"patchStrategicMerge": self.overlay(kind)}}  # fmt: skip
+            roll = self.rng.random()
             if kind == "Free":
                 rule["mutate"] = {"patchesJson6902": self.operations()}
+            elif roll < 0.25:
+                rule["mutate"] = {"foreach": [self.loop(kind)]}
+            elif roll < 0.45:
+                rule["mutate"] = {"patchStrategicMerge": self.with_variables(rule["mutate"]["patchStrategicMerge"])}
             made.append(rule)
         return {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy",
                 "metadata": {"name": name, "annotations": {"pod-policies.kyverno.io/autogen-controllers": "none"}},

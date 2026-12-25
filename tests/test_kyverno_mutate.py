@@ -197,11 +197,11 @@ def test_rules_of_one_policy_are_mutations_of_one_policy_in_their_order() -> Non
 
 
 def test_a_rule_after_one_that_is_not_compiled_is_not_compiled_either() -> None:
-    lookup = {"patchStrategicMerge": {"metadata": {"labels": {"a": "{{ request.object.metadata.name }}"}}}}
+    lookup = {"patchStrategicMerge": {"metadata": {"labels": {"a": "$(./../b)"}}}}
     plain = {"patchStrategicMerge": {"metadata": {"labels": {"b": "c"}}}}
     made = km.compile_policy(_policy(plain, lookup, plain))
     assert [bool(c.expressions) for c in made.rules] == [True, False, False]
-    assert "variable" in made.rules[1].refused and "comes after the rule r1" in made.rules[2].refused
+    assert "reference" in made.rules[1].refused and "comes after the rule r1" in made.rules[2].refused
     assert len(made.objects[0]["spec"]["mutations"]) == 1
 
 
@@ -223,7 +223,7 @@ def test_a_rule_after_one_that_is_not_compiled_is_not_compiled_either() -> None:
         ({"patchStrategicMerge": {"spec": {"+(a)": {"(b)": "c", "d": "e"}}}}, "under a +()"),
         ({"patchesJson6902": "- op: test\n  path: /a\n  value: 1\n"}, "test"),
         ({"patchesJson6902": "- op: add\n  path: /spec/a/-1\n  value: 1\n"}, "counted from the end"),
-        ({"foreach": [{"list": "request.object.spec.containers", "patchStrategicMerge": {}}]}, "foreach"),
+        ({"foreach": [{"list": "request.object.spec.containers", "patchStrategicMerge": {"a": "b"}}]}, "picked by"),
     ],
 )
 def test_what_is_not_followed_is_refused_with_its_name(mutate: Obj, word: str) -> None:
