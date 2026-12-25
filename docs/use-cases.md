@@ -2250,6 +2250,37 @@ It exits 0 when nothing was found, 1 for a finding and 5 when something was not 
 containerd and a real CRI-O and holds the answers to them, asks containerd 1.6 to 2.x at its TCP address, and holds each
 rule about signatures to what `skopeo` does.
 
+### Does what should keep these pods apart really do it?
+
+The payment pods have nodes of their own, untrusted code runs in a sandbox, and nothing runs beside the control plane.
+Each of these rests on a label, a class or a taint, and each can be there and do nothing.
+
+```bash
+kubectl get nodes,pods,deployments,daemonsets,statefulsets,services,runtimeclasses -A -o yaml > export.yaml
+containerd config dump > containerd.toml                               # on a node, to know what a handler starts
+kube-noob posture placement -f export.yaml --containerd containerd.toml
+```
+
+```text
+HIGH the RuntimeClass gvisor is no sandbox: it starts runc
+MEDIUM another node can have Deployment/pay/api sent to it
+MEDIUM default/miner is started from a file on worker-2, and not on the other nodes of its kind
+```
+
+- **Beside the control plane:** which workloads tolerate its taint or name such a node, and whether they run there now.
+  Those of the system's own namespaces are counted in a note.
+- **Nodes of their own:** the API server lets a node set most labels on itself. Whoever holds one node sets the label the
+  payment pods look for and gets the next one, with its Secrets. A label under `node-restriction.kubernetes.io/` is not
+  the node's to set. Workloads that choose hardware by a label are a note.
+- **Sandboxes:** the handler of a RuntimeClass is a name in the runtime's configuration, and may start plain `runc`. It
+  also says when a handler is missing on a node that may get the pod (nodes name their handlers from Kubernetes 1.31 on).
+- **Pods from a file on a node:** the kubelet starts them without asking the API server, so no policy sees them. One that
+  is on every node of its kind is taken for a part of the set-up.
+- **Public addresses:** host ports and NodePorts on nodes that have one. A firewall before them is not in the files.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI lets a real node label itself
+with its own credentials and take another node's pod, and holds 18 labels to what the API server allows.
+
 ### Does this image have what the pod asks it to run?
 
 The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is
