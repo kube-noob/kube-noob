@@ -12,7 +12,9 @@ on:
       - "src/kube_noob/kyverno_conditions.py"
       - "src/kube_noob/kyverno_jmespath.py"
       - "src/kube_noob/re2.py"
+      - "src/kube_noob/goyaml.py"
       - "scripts/regexp_parity.py"
+      - "scripts/yaml_parity.py"
       - "scripts/cel_kind_test.py"
       - "scripts/kyverno_parity.py"
       - "scripts/kyverno_kind_test.py"
@@ -81,10 +83,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e .
-      - name: Made-up patterns on made-up texts, answered by Go's regexp and by kube-noob
+      - name: Made-up patterns and made-up YAML, answered by Go's regexp and kubectl's reader and by kube-noob
         run: |
           go version
           python scripts/regexp_parity.py --rounds 8000 --seed "${GITHUB_RUN_NUMBER}"
+          python scripts/yaml_parity.py --rounds 40000 --seed "${GITHUB_RUN_NUMBER}"
 
   command-line:
     name: against Kyverno's command line
@@ -109,10 +112,10 @@ jobs:
           git -C /tmp/policies init -q
           git -C /tmp/policies fetch -q --depth 1 https://github.com/kyverno/policies "${POLICIES_COMMIT}"
           git -C /tmp/policies checkout -q FETCH_HEAD
-      - name: Every policy of the library with its test objects, and made-up rules with patterns and with conditions
+      - name: Every policy of the library with its test objects, and made-up rules, on objects made, updated and deleted
         run: |
           python scripts/kyverno_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
-            --fuzz 60 --conditions 25 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
+            --fuzz 60 --conditions 25 --operations 15 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
             --json parity.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

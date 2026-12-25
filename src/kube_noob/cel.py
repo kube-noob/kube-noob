@@ -28,10 +28,11 @@ import datetime as dt
 import itertools
 import math
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from decimal import ROUND_HALF_EVEN, Decimal
 from fractions import Fraction
-from functools import lru_cache
 from typing import Any
 
 from kube_noob import re2
@@ -681,13 +682,46 @@ def _numeral(text: str) -> Any:
     return value
 
 
-@lru_cache(maxsize=4096)
+#: Trees already made, the one asked for last at the end. A tree takes some eight times the memory of its text, so what
+#: is kept goes by the length of the texts and not by their number.
+_MAX_PARSED = 8_000_000
+
+
+class _Parsed:
+    def __init__(self) -> None:
+        self.trees: OrderedDict[str, Node] = OrderedDict()
+        self.size = 0
+        self.lock = threading.Lock()
+
+    def get(self, source: str) -> Node | None:
+        with self.lock:
+            tree = self.trees.get(source)
+            if tree is not None:
+                self.trees.move_to_end(source)
+            return tree
+
+    def put(self, source: str, tree: Node) -> None:
+        with self.lock:
+            if source not in self.trees:
+                self.trees[source] = tree
+                self.size += len(source)
+            while self.size > _MAX_PARSED and len(self.trees) > 1:
+                self.size -= len(self.trees.popitem(last=False)[0])
+
+
+_parsed = _Parsed()
+
+
 def parse(source: str) -> Node:
     """The expression as a tree. :class:`CelSyntaxError` where the server would refuse the policy."""
-    try:
-        return _Parser(source).parse()
-    except RecursionError as exc:
-        raise CelSyntaxError("the expression is nested too deeply") from exc
+    tree = _parsed.get(source)
+    if tree is None:
+        try:
+            tree = _Parser(source).parse()
+        except RecursionError as exc:
+            raise CelSyntaxError("the expression is nested too deeply") from exc
+        _parsed.put(source, tree)
+    return tree
 
 
 # -- regular expressions -------------------------------------------------------------------------------------------
