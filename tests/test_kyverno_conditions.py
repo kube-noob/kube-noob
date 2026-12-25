@@ -286,3 +286,12 @@ def test_a_list_the_writer_makes_has_one_type() -> None:
     written = " ".join(v["expression"] for v in c.objects[0]["spec"].get("variables", []))
     written += " ".join(v["expression"] for v in c.objects[0]["spec"]["validations"])
     assert "[dyn(null), dyn(1)]" in written and "[dyn(null), 1]" not in written
+
+
+def test_preconditions_on_a_cel_rule_are_not_dropped() -> None:
+    # Found by a review: the rule was compiled without them, and the CEL alone decided.
+    rule = {"name": "r", "match": PROBE,
+            "preconditions": {"all": [{"key": "{{ request.object.a }}", "operator": "Equals", "value": "x"}]},
+            "validate": {"cel": {"expressions": [{"expression": "object.b == 1"}]}}}  # fmt: skip
+    c = kc.compile_policy(_policy(rule))[0]
+    assert not c.objects and "preconditions on a validate.cel rule" in c.refused

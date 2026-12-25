@@ -1741,6 +1741,9 @@ def compile_policy(policy: Obj, plurals: Mapping[str, str] | None = None, cli: b
         c = Compiled(name, str(rule.get("name")), source, how, _action(policy, rule))
         try:
             _unsupported(policy, rule)
+            if how == "cel" and rule.get("preconditions") is not None:
+                # Without them the CEL alone would decide, where Kyverno skips the rule or ends it in an error.
+                raise Refused("preconditions on a validate.cel rule, which are not compiled")
             if how == "cel":
                 _compile_cel(c, policy, rule, plurals or {})
             elif how in {"pattern", "anyPattern"} and rule.get("preconditions") is None:
