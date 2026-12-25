@@ -500,7 +500,7 @@ def test_a_selector_is_printed_as_yaml_not_a_python_repr_and_a_scalar_entry_is_n
     assert "{'" not in line and "machineLabelSelector '{" in line
     report = _r("q7-09-selector-entry-scalar.yaml", version="1.31")
     assert [h.severity for h in _hits(report, KAS)] == [Severity.CRITICAL]
-    assert "machineSelectorConfig[0] is not a mapping (7)" in _declined(report, KAS)
+    assert "machineSelectorConfig[0] is not a mapping (a number)" in _declined(report, KAS)
 
 
 def test_an_empty_files_list_is_nothing_to_read() -> None:

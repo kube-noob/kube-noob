@@ -320,7 +320,7 @@ def test_the_branch_that_read_furthest_names_the_error() -> None:
     """`dependencies.a: [1]` is a list, so the list branch got to its element; the finding is on the element."""
     found = v007(crd({"type": "object", "dependencies": {"a": [1]}}))
     assert [p for p, _ in found] == ["spec.versions[0].schema.openAPIV3Schema.dependencies.a[0]"]
-    assert found[0][1].startswith("1 is not of type 'string'")
+    assert found[0][1].startswith("a number is not of type 'string'")
 
 
 @pytest.mark.parametrize("value", [True, False, {"type": "string"}])

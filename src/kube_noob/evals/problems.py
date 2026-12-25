@@ -149,7 +149,7 @@ def parse(text: str, name: str = "") -> list[Case]:
         blocks = [b.strip() for b in text.split("\n---\n")] if "\n---\n" in text else text.splitlines()
         raw = [{"input": b} for b in blocks if b.strip() and not b.lstrip().startswith("#")]
     else:
-        doc = yaml.safe_load(text)
+        doc = sanitize.safe_load_bounded(text)
         raw = doc.get("cases", []) if isinstance(doc, dict) else doc if isinstance(doc, list) else []
     if not isinstance(raw, list) or not raw:
         raise ValueError(f"{name or 'the file'} holds no cases")
@@ -182,8 +182,8 @@ def load(path: Path) -> list[Case]:
 
 def _looks_like_manifests(text: str) -> bool:
     try:
-        docs = [d for d in yaml.safe_load_all(text) if d is not None]
-    except yaml.YAMLError:
+        docs = [d for d in sanitize.safe_load_all_bounded(text) if d is not None]
+    except (yaml.YAMLError, sanitize.YamlTooDeep):
         return False
     return bool(docs) and all(isinstance(d, dict) and "apiVersion" in d and "kind" in d for d in docs)
 
