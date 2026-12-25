@@ -395,10 +395,7 @@ def unreadable_reason(text: str) -> str | None:
         # Not read, and the reason is the depth rather than a syntax error, so say that and name no line.
         return str(exc)
     except yaml.YAMLError as exc:
-        first = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
-        mark = getattr(exc, "problem_mark", None)
-        where = f" (line {mark.line + 1})" if mark is not None else ""
-        return f"{first}{where}"
+        return sanitize.yaml_problem(exc)
     except RecursionError:
         return "YAML nesting is too deep to read safely"
     return None

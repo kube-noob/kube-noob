@@ -30,6 +30,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
+from kube_noob import sanitize
 from kube_noob.errors import ConfigError
 
 _log = logging.getLogger("kube_noob.config")
@@ -573,7 +574,8 @@ def _system_lock() -> bool:
     try:
         raw = yaml.safe_load(SYSTEM_CONFIG.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
-        _log.warning("system config %s is unreadable (%s); applying the offline lock", SYSTEM_CONFIG, exc)
+        why = sanitize.yaml_problem(exc)
+        _log.warning("system config %s is unreadable (%s); applying the offline lock", SYSTEM_CONFIG, why)
         return True
     return isinstance(raw, dict) and _truthy(raw.get("offline"))
 
@@ -692,7 +694,7 @@ def load_settings(path: str | Path | None = None, overrides: dict[str, Any] | No
             try:
                 raw = yaml.safe_load(cand.read_text(encoding="utf-8")) or {}
             except yaml.YAMLError as exc:
-                raise ConfigError(f"Config file {cand} is not valid YAML: {exc}") from exc
+                raise ConfigError(f"Config file {cand} is not valid YAML: {sanitize.yaml_problem(exc)}") from None
             if not isinstance(raw, dict):
                 raise ConfigError(f"Config file {cand} must contain a mapping at the top level")
             data = raw

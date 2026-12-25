@@ -5373,7 +5373,7 @@ def _unexpected(exc: BaseException) -> int:
 
     if os.environ.get("KUBE_NOOB_DEBUG"):
         print("".join(traceback.format_exception(exc)), end="", file=sys.stderr)
-    msg = sanitize.one_line(str(exc))[:500]
+    msg = sanitize.one_line(sanitize.yaml_problem(exc) if isinstance(exc, yaml.YAMLError) else str(exc))[:500]
     print(
         _error_line(
             f"error: unexpected {type(exc).__name__}: {msg} (a bug in kube-noob; set KUBE_NOOB_DEBUG=1 for the "

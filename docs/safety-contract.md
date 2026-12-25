@@ -310,6 +310,7 @@ Where it is applied (found in the code):
 - `kube_noob/audit/engine.py` `_not_audited_row` calls `sanitize.one_line`
 - `kube_noob/audit/engine.py` `analyze` calls `sanitize.one_line`
 - `kube_noob/audit/exceptions.py` `review` calls `sanitize.safe_load_bounded`
+- `kube_noob/audit/exceptions.py` `review` calls `sanitize.yaml_problem`
 - `kube_noob/build/analytics.py` `load_history` calls `sanitize.loads_bounded`
 - `kube_noob/build/containerfile.py` `audit` calls `sanitize.loads_bounded`
 - `kube_noob/cli.py` `_VisibleStream.__init__` calls `sanitize.CommandGuard`
@@ -326,6 +327,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_policy_test` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_posture_drift` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`
+- `kube_noob/cli.py` `_unexpected` calls `sanitize.yaml_problem`
 - `kube_noob/cli.py` `_vuln_cmd` calls `sanitize.one_line`
 - `kube_noob/cli.py` `for_model` calls `sanitize.result`
 - `kube_noob/cli.py` `not_audited_lines` calls `sanitize.visible`
@@ -334,14 +336,19 @@ Where it is applied (found in the code):
 - `kube_noob/code/sarif.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/code/sarif.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/code/ship.py` `_args` calls `sanitize.loads_bounded`
+- `kube_noob/config.py` `_system_lock` calls `sanitize.yaml_problem`
+- `kube_noob/config.py` `load_settings` calls `sanitize.yaml_problem`
 - `kube_noob/containment/attestation.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/containment/guardrails.py` `_parses_back` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/containment/guardrails.py` `_parses_back` calls `sanitize.yaml_problem`
 - `kube_noob/containment/harden.py` `seccomp_text` calls `sanitize.loads_bounded`
 - `kube_noob/containment/html.py` `_text` calls `sanitize.one_line`
 - `kube_noob/containment/observed.py` `holds_only_the_policies` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/containment/observed.py` `holds_only_the_policies` calls `sanitize.yaml_problem`
 - `kube_noob/containment/since.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/containment/syscalls.py` `table` calls `sanitize.loads_bounded`
 - `kube_noob/containment/tripwires.py` `_holds_only_the_policies` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/containment/tripwires.py` `_holds_only_the_policies` calls `sanitize.yaml_problem`
 - `kube_noob/containment/tripwires.py` `_schema` calls `sanitize.loads_bounded`
 - `kube_noob/debug/diagnose.py` `_selector` calls `sanitize.loads_bounded`
 - `kube_noob/debug/diagnose.py` `bundle_markdown` calls `sanitize.visible_lines`
@@ -359,6 +366,8 @@ Where it is applied (found in the code):
 - `kube_noob/gate.py` `_kustomize_file` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/gate.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/gate.py` `unreadable_reason` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/gate.py` `unreadable_reason` calls `sanitize.yaml_problem`
+- `kube_noob/generate/helm.py` `_chart_yaml` calls `sanitize.yaml_problem`
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.visible`
 - `kube_noob/gojson.py` `loads` calls `sanitize.loads_bounded`
@@ -446,6 +455,8 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/vex.py` `_corpus_records` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_documents` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `load` calls `sanitize.loads_bounded`
+- `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_problem`
+- `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_values`
 
 Finding kinds it reports (read from its source): `instruction`, `instruction-hint`, `markdown-image`, `markdown-link`, `role-marker`, `tool-call`.
 

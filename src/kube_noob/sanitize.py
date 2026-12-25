@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import functools
 import html
 import json
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -139,18 +141,64 @@ def yaml_nesting_ok(text: str, limit: int = MAX_YAML_DEPTH) -> bool:
     return True
 
 
+#: What PyYAML quotes in a message that is its own word and none of the file: one character, or the name of a token
+_ITS_OWN = re.compile(r"'(?:[^']|\\?'|\\x[0-9a-f]{2}|\\[tnr]|<[a-z ]{1,40}>)'")
+
+
+def yaml_problem(exc: BaseException) -> str:
+    """What is wrong with a text that is no YAML, and where, without anything the text holds.
+
+    PyYAML's own message prints the line it stopped at, and quotes names from it. In a Secret that line is the value,
+    and an error ends up in a terminal, a build log or an agent's transcript (G669). The line's number is enough to
+    find it."""
+    if isinstance(exc, (YamlTooDeep, OSError, UnicodeError, RecursionError)):  # these name nothing of the text
+        return str(exc)
+    if isinstance(exc, yaml.reader.ReaderError):
+        char = f"#x{exc.character:04x}" if isinstance(exc.character, int) else "a byte"
+        return f"unacceptable character {char}: {_unquoted(str(exc.reason))} (position {exc.position})"
+    said = [_unquoted(str(x)) for x in (getattr(exc, "problem", None), getattr(exc, "context", None)) if x]
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    where = f" (line {mark.line + 1}, column {mark.column + 1})" if mark is not None else ""
+    return (", ".join(said) or "it cannot be read") + where
+
+
+def _unquoted(said: str) -> str:
+    """A message of PyYAML up to the first thing it quotes from the text."""
+    at = 0
+    while (quote := re.compile("['\"]").search(said, at)) is not None:
+        own = _ITS_OWN.match(said, quote.start())
+        if own is None:
+            return said[: quote.start()].rstrip() + " ..."
+        at = own.end()
+    return said
+
+
+@contextlib.contextmanager
+def yaml_values() -> Iterator[None]:
+    """A value that does not fit its tag, such as ``!!int x`` or a date without such a day, as an error of the YAML.
+    PyYAML lets Python's own error through, and that one names the value."""
+    try:
+        yield
+    except (YamlTooDeep, yaml.YAMLError):
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        raise yaml.constructor.ConstructorError(None, None, "a value does not fit its tag or type", None) from None
+
+
 def safe_load_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> Any:
     """``yaml.safe_load`` with the nesting counted first. Raises ``YamlTooDeep`` (a ``ValueError``)."""
     if not yaml_nesting_ok(text, limit):
         raise YamlTooDeep(f"YAML nested too deeply (more than {limit} levels)")
-    return yaml.safe_load(text)
+    with yaml_values():
+        return yaml.safe_load(text)
 
 
 def safe_load_all_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> list[Any]:
     """``yaml.safe_load_all`` with the nesting counted first, returned as a list so the count cannot be skipped."""
     if not yaml_nesting_ok(text, limit):
         raise YamlTooDeep(f"YAML nested too deeply (more than {limit} levels)")
-    return list(yaml.safe_load_all(text))
+    with yaml_values():
+        return list(yaml.safe_load_all(text))
 
 
 class DuplicateKey(ValueError):

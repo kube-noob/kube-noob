@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from kube_noob import limits
+from kube_noob import limits, sanitize
 from kube_noob.errors import ManifestError
 from kube_noob.sanitize import has_invisible, replace_surrogates
 
@@ -206,7 +206,7 @@ def load_documents(text: str) -> list[Document]:
         # input it cannot parse. A caller cannot act on a 500.
         loader = (_TimedLoader if limits.current_budget() is not None else yaml.SafeLoader)(text)
     except yaml.YAMLError as exc:
-        raise ManifestError(f"Invalid YAML: {exc}") from exc
+        raise ManifestError(f"Invalid YAML: {sanitize.yaml_problem(exc)}") from None
     docs: list[Document] = []
     # The run's own caps when it set a budget (`posture contain`, G524), else this module's.
     budget = [limits.max_nodes(MAX_NODE_VISITS)]
@@ -226,7 +226,8 @@ def load_documents(text: str) -> list[Document]:
             lines: dict[PathT, int] = {}
             dups: list[tuple[PathT, int]] = []
             _walk(node, (), lines, budget, None, dups)
-            data = loader.construct_document(node)
+            with sanitize.yaml_values():
+                data = loader.construct_document(node)
             if data is None:
                 continue
             if len(docs) >= cap:
@@ -244,7 +245,7 @@ def load_documents(text: str) -> list[Document]:
                 )
             )
     except yaml.YAMLError as exc:
-        raise ManifestError(f"Invalid YAML: {exc}") from exc
+        raise ManifestError(f"Invalid YAML: {sanitize.yaml_problem(exc)}") from None
     except RecursionError as exc:
         raise ManifestError(f"YAML nesting is too deep to process safely (limit {MAX_DEPTH} levels).") from exc
     finally:

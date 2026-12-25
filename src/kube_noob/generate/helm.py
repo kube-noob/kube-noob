@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from kube_noob import sanitize
 from kube_noob.errors import KubeNoobError
 from kube_noob.generate.blueprint import Blueprint
 from kube_noob.generate.manifests import generate
@@ -289,10 +290,8 @@ def _chart_yaml(path: Path, name: str) -> Any:
     except UnicodeDecodeError as exc:
         raise KubeNoobError(f"{name} is not UTF-8 text, so the chart was not checked ({exc.reason})") from exc
     except yaml.YAMLError as exc:
-        first = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
-        mark = getattr(exc, "problem_mark", None)
-        where = f" (line {mark.line + 1})" if mark is not None else ""
-        raise KubeNoobError(f"{name} cannot be read as YAML, so the chart was not checked: {first}{where}") from exc
+        why = sanitize.yaml_problem(exc)
+        raise KubeNoobError(f"{name} cannot be read as YAML, so the chart was not checked: {why}") from None
 
 
 def _values_image_issues(v: Any) -> list[str]:

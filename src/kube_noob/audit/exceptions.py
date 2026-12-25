@@ -312,7 +312,7 @@ def review(text: str, today: dt.date | None = None) -> Review:
     except sanitize.YamlTooDeep as exc:
         raise ExceptionsError(str(exc)) from exc
     except (yaml.YAMLError, RecursionError) as exc:
-        raise ExceptionsError(f"not YAML: {str(exc)[:200]}") from exc
+        raise ExceptionsError(f"not YAML: {sanitize.yaml_problem(exc)}") from None
     if not isinstance(doc, dict) or doc.get("apiVersion") != "kube-noob.io/v1" or doc.get("kind") != "ExceptionList":
         raise ExceptionsError("expected apiVersion: kube-noob.io/v1 and kind: ExceptionList")
     unknown = sorted(set(doc) - {"apiVersion", "kind", "exceptions", "metadata"})
