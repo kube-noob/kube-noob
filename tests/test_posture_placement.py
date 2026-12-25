@@ -120,8 +120,51 @@ def test_who_is_there_and_who_belongs_there() -> None:
     assert keys(ask(pod("x-1", "w1", ("ReplicaSet", "x"), tolerations=ANY))) == ["control-plane:ReplicaSet/shop/x"]
     assert keys(ask(pod("alone", "w1", tolerations=ANY))) == []  # it stays where it is
     idle = deploy(tolerations=ANY)
-    idle["spec"]["replicas"] = 0
-    assert ask(idle)["verdict"] == "ok"
+    idle["spec"]["replicas"] = 0  # an autoscaler may bring it back
+    assert keys(ask(idle)) == ["control-plane:Deployment/shop/web"]
+    idle |= {"kind": "ReplicaSet"}
+    idle["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": "web", "controller": True}]
+    assert ask(idle, deploy())["verdict"] == "ok"  # an earlier version of it
+
+
+@pytest.mark.parametrize(
+    ("owner", "labels", "ref"),
+    [
+        (("ReplicaSet", "web-7dc84"), {"pod-template-hash": "7dc84"}, "Deployment/shop/web"),
+        (("ReplicaSet", "web-7dc84"), {"rollouts-pod-template-hash": "7dc84"}, "Rollout/shop/web"),
+        (("ReplicaSet", "web-7dc84"), {}, "ReplicaSet/shop/web-7dc84"),
+        (("Job", "web-29384756"), {}, "CronJob/shop/web"),
+        (("Job", "web"), {}, "Job/shop/web"),
+        (
+            ("ReplicationController", "web-3"),
+            {"openshift.io/deployment-config.name": "web"},
+            "DeploymentConfig/shop/web",
+        ),
+    ],
+)
+def test_a_pod_whose_owner_is_not_in_the_export(owner: tuple[str, str], labels: Obj, ref: str) -> None:
+    p = pod("web-7dc84-x", "cp", owner, tolerations=ANY)
+    p["metadata"]["labels"] = labels
+    r = ask(p, *([deploy(tolerations=ANY)] if ref.startswith("Deployment/") else []))
+    assert keys(r) == [f"control-plane:{ref}"] and "It runs on cp now" in str(r["findings"])
+
+
+def test_how_a_control_plane_node_is_known() -> None:
+    old = {"node-role.kubernetes.io/controlplane": "true"}
+    etcd = {"key": "node-role.kubernetes.io/etcd", "effect": "NoExecute"}
+    for n in (
+        node("cp", old, [etcd]),
+        node("cp", {}, [CP_TAINT]),
+        node("cp", {"node-role.kubernetes.io/etcd": ""}, [etcd]),
+    ):
+        assert keys(ask(deploy(tolerations=ANY), nodes=[n, node("w1")])) == ["control-plane:Deployment/shop/web"]
+    unmarked = [node("cp", {}, [{"key": "x", "effect": "NoSchedule"}]), node("w1"), node("w2")]
+    r = ask(deploy(tolerations=ANY), static("kube-apiserver", "cp"), static("etcd", "cp"), nodes=unmarked)
+    assert keys(r) == ["control-plane:Deployment/shop/web"]
+    assert keys(ask(static("etcd", "w1"), static("kube-apiserver", "w1"))) == [
+        "static:kube-system/etcd",
+        "static:kube-system/kube-apiserver",
+    ]  # a name does not make a worker one of them
 
 
 def test_control_plane_nodes_without_a_taint() -> None:
@@ -187,10 +230,29 @@ def test_what_a_label_does_not_decide() -> None:
     assert ask(deploy(tolerations=TOLERATES, nodeSelector=chosen, containers=device), nodes=nodes)["verdict"] == "ok"
     one_way = affinity(has("node-restriction.kubernetes.io/team", "pay"), has("team", "pay"))
     assert keys(ask(deploy(tolerations=TOLERATES, **one_way), nodes=nodes)) == ["label:Deployment/shop/web"]
+    broad = ask(deploy(tolerations=ANY[:], nodeSelector=chosen), nodes=nodes)
+    assert "label:Deployment/shop/web" in keys(broad)
+    gone = ask(deploy(tolerations=TOLERATES, nodeSelector=chosen))  # its nodes are scaled to none
+    assert keys(gone) == ["label:Deployment/shop/web"] and "none now" in str(gone["findings"])
     named = affinity({"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["pay"]}]})
     assert ask(deploy(tolerations=TOLERATES, **named), nodes=nodes)["verdict"] == "ok"
     closed = [node("w1", taints=[{"key": "x", "effect": "NoSchedule"}]), node("pay", {"team": "pay"}, [TAINT])]
     assert ask(deploy(tolerations=TOLERATES, nodeSelector=chosen), nodes=closed)["verdict"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("label", "taint"),
+    [
+        ("nvidia.com/gpu.deploy.driver", "nvidia.com/gpu"), ("kubernetes.io/os", "os"), ("kubernetes.io/arch", "team"),
+        ("kubernetes.azure.com/scalesetpriority", "kubernetes.azure.com/scalesetpriority"), ("pool", "example.com/gpu"),
+        ("pool", "spot"),
+    ],
+)  # fmt: skip
+def test_a_label_that_says_what_a_node_is(label: str, taint: str) -> None:
+    held = {"key": taint, "value": "x", "effect": "NoSchedule"}
+    nodes = [*NODES, node("special", {label: "x"}, [held])]
+    asks = deploy(tolerations=[{"key": taint, "operator": "Exists"}], nodeSelector={label: "x"})
+    assert ask(asks, nodes=nodes)["verdict"] == "ok"
 
 
 # -- runtime classes ---------------------------------------------------------------------------------------------------
@@ -222,10 +284,20 @@ def test_a_sandbox_in_name_only() -> None:
                  {**RUNC, "runtime_path": "/opt/kata/containerd-shim-kata-v2"}):  # fmt: skip
         r = ask(asks, named, containerd=dump(runsc=real))
         assert r["verdict"] == "ok" and "starts" in str(r["notes"]), r
+    for plain in ({**RUNC, "BinaryName": "/usr/local/sbin/runc.amd64"}, {**RUNC, "BinaryName": "/usr/bin/RUNC"},
+                  {"runtime_type": "/usr/bin/containerd-shim-runc-v2"},
+                  {**RUNC, "BinaryName": "/usr/bin/nvidia-container-runtime"}):  # fmt: skip
+        assert keys(ask(asks, named, containerd=dump(runsc=plain))) == ["class:gvisor:ordinary"], plain
+    other = {**RUNC, "BinaryName": "/opt/mine"}
+    assert open_(ask(asks, named, containerd=dump(runsc=other))) == ["class:gvisor:starts"]
+    settled = ask(asks, named)["notDetermined"][0]["acceptAs"]
+    assert ask(asks, named, accept=[settled])["verdict"] == "ok"
+    assert open_(ask(asks, runtime_class("gvisor", "mine"), accept=[settled])) == ["class:gvisor:starts"]
+    assert "which no pod asks for, is no sandbox" in str(ask(runtime_class("gvisor", "runc"))["notes"])
     assert keys(ask(asks, named, containerd=dump(runc=RUNC))) == ["class:gvisor:unknown-handler"]
     assert "runtime" in open_(ask(asks, named, containerd="x = 1"))[0]
-    plain = ask(deploy(runtimeClassName="fast"), runtime_class("fast", "runc"))
-    assert plain["verdict"] == "ok" and "an ordinary container" in str(plain["notes"])
+    fast = ask(deploy(runtimeClassName="fast"), runtime_class("fast", "runc"))
+    assert fast["verdict"] == "ok" and "an ordinary container" in str(fast["notes"])
     assert ask(deploy(), named)["verdict"] == "ok"  # nobody uses it
 
 
@@ -267,6 +339,16 @@ def test_static_pods() -> None:
     assert (
         keys(ask(*(static("agent", n, source="http") for n in ("w1", "w2")))) == ["static:http:kube-system/agent"] * 2
     )
+    over = static("miner", "w1", "default") | {"status": {"phase": "Failed"}}
+    assert keys(ask(over)) == ["static:default/miner"]
+    for name, ns in (("etcd-miner", "kube-system"), ("etcd", "default")):
+        assert keys(ask(static(name, "cp", ns))) == [f"static:{ns}/{name}"]
+    windows = node("win", {"kubernetes.io/os": "windows"})
+    virtual = node("virtual", {"type": "virtual-kubelet"})
+    assert ask(*everywhere, nodes=[*NODES, windows, virtual])["verdict"] == "ok"
+    etcds = [node(f"e{n}", {"node-role.kubernetes.io/etcd": ""}, [CP_TAINT]) for n in range(3)]
+    split = [static("etcd", f"e{n}") for n in range(3)]
+    assert ask(*split, static("kube-apiserver", "cp"), nodes=[*NODES, *etcds])["verdict"] == "ok"
     claims = pod("x", "w1", notes={"kubernetes.io/config.mirror": "y"})
     assert keys(ask(claims)) == ["static:claimed:shop/x"]
 
@@ -293,6 +375,7 @@ def test_what_listens_at_a_public_address() -> None:
     own = [{"name": "c", "image": "i", "ports": [{"containerPort": 53, "protocol": "UDP"}]}]
     assert keys(ask(pod("e", "w1", containers=own, hostNetwork=True), nodes=PUBLIC)) == ["public:Pod/shop/e"]
     assert ask(pod("e", "w1", containers=own), nodes=PUBLIC)["verdict"] == "ok"
+    assert "naming no port: Pod/shop/e" in str(ask(pod("e", "w1", hostNetwork=True), nodes=PUBLIC)["notes"])
     assert keys(ask(service("NodePort"), nodes=PUBLIC)) == ["public:Service/shop/s"]
     assert "1 Services of the type LoadBalancer" in str(ask(service("LoadBalancer"), nodes=PUBLIC)["notes"])
     assert ask(service("NodePort"))["verdict"] == "ok"
@@ -315,15 +398,35 @@ def test_what_is_missing_leaves_it_open() -> None:
 @pytest.mark.parametrize(
     "spec",
     [{"tolerations": 5}, {"tolerations": [5]}, {"nodeSelector": 5}, affinity(5), {"tolerations": [{"operator": "Gt"}]},
-     affinity({"matchExpressions": [{"key": "a", "operator": "Maybe"}]})],
+     affinity({"matchExpressions": [{"key": "a", "operator": "Maybe"}]}), {"tolerations": [{"operator": ["Exists"]}]},
+     affinity({"matchExpressions": [{"key": "n", "operator": "Gt", "values": [None]}]})],
 )  # fmt: skip
 def test_a_pod_that_cannot_be_read_is_open(spec: Obj) -> None:
-    r = ask(deploy(**spec))
+    r = ask(deploy(**spec), nodes=[node("cp", CP, [CP_TAINT]), node("w1", {"n": "5"})])
     assert r["verdict"] == "not-determined" and "unread:Deployment/shop/web" in open_(r), r
+
+
+def test_a_large_cluster_does_not_take_minutes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    names = [f"n{n}" for n in range(400)]
+    many = [pod(f"p{n}", names[n % 400], ("ReplicaSet", f"r{n % 50}"), nodeSelector={"a": "b"}) for n in range(2000)]
+    calls = 0
+    wants = placement.room._wants_node
+
+    def counted(*a: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        return wants(*a)
+
+    monkeypatch.setattr(placement.room, "_wants_node", counted)
+    at = tmp_path / "all.json"
+    at.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [NODES[0], *map(node, names), *many]}))
+    assert main(["posture", "placement", "-f", str(at)]) == 0
+    assert calls <= 50 * 401  # pods of one workload that ask for the same are held to the nodes once
 
 
 def test_nothing_odd_crashes_it() -> None:
     odd = [
+        node("w1", taints=[{"key": "a", "effect": ["NoSchedule"]}]), node("w1", taints=[5]),
         node("w1", taints=[]) | {"spec": {"taints": 5}}, node("w1") | {"status": {"addresses": 5}},
         node("w1") | {"status": 5}, node("w1") | {"metadata": {"name": "w1", "labels": 5}},
         node("w1") | {"status": {"addresses": [{"type": "ExternalIP", "address": 5}], "runtimeHandlers": 5}},

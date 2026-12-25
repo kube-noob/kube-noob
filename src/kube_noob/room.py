@@ -146,7 +146,7 @@ def _tolerates(pod: Obj, taint: Obj) -> bool:
         how = t.get("operator") or "Equal"
         if how == "Exists" or (how == "Equal" and (t.get("value") or "") == (taint.get("value") or "")):
             return True
-        if how not in {"Exists", "Equal"}:
+        if not isinstance(how, str) or how not in {"Exists", "Equal"}:
             raise Unknown(f"it has a toleration with the operator {str(how)[:20]}, which not every scheduler applies")
     return False
 
@@ -158,7 +158,7 @@ def _cordoned_for(pod: Obj, node: Obj) -> bool:
 
 def _taint_in_the_way(pod: Obj, node: Obj) -> Obj | None:
     taints = _dicts(_get(node, "spec", "taints"), f"the taints of node {_name(node)}")
-    return next((t for t in taints if t.get("effect") in _NO_SCHEDULE and not _tolerates(pod, t)), None)
+    return next((t for t in taints if str(t.get("effect")) in _NO_SCHEDULE and not _tolerates(pod, t)), None)
 
 
 def _requirement(r: Obj, have: dict[str, str]) -> bool:
@@ -179,6 +179,8 @@ def _requirement(r: Obj, have: dict[str, str]) -> bool:
             left, right = int(have[key]), int(values[0])
         except (KeyError, ValueError):
             return False
+        except TypeError:
+            raise Unknown("a node affinity cannot be read") from None
         return left > right if how == "Gt" else left < right
     raise Unknown("a node affinity cannot be read")
 

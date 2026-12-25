@@ -19,6 +19,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 from kube_noob import limits, room
@@ -35,7 +36,11 @@ _LABELS = f"{_K8S}concepts/scheduling-eviction/assign-pod-node/#node-isolation-r
 _CLASSES = f"{_K8S}concepts/containers/runtime-class/"
 _STATIC = f"{_K8S}tasks/configure-pod-container/static-pod/"
 _SERVICES = f"{_K8S}concepts/services-networking/service/#type-nodeport"
-_CONTROL_PLANE = {"node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"}
+#: How the ways to set a cluster up mark the nodes that hold its keys, by label or by taint; RKE has the third
+_CONTROL_PLANE = {
+    "node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master",
+    "node-role.kubernetes.io/controlplane", "node-role.kubernetes.io/etcd",
+}  # fmt: skip
 _RESTRICTED = "node-restriction.kubernetes.io"
 #: What a node may set on itself although it is in a domain of Kubernetes (kubelet/pkg/apis/well_known_labels.go)
 _KUBELETS = {
@@ -46,14 +51,25 @@ _KUBELETS = {
 }  # fmt: skip
 _KUBELETS_DOMAINS = ("kubelet.kubernetes.io", "node.kubernetes.io")
 #: Programs that start an ordinary container, on the kernel of the node
-_ORDINARY = {"runc", "crun", "youki"}
+_ORDINARY = re.compile(
+    r"(runc|crun|youki|nvidia-container-runtime|containerd-shim-runc-v[12])([.\-].*)?", re.IGNORECASE
+)
+_SANDBOXES = re.compile(
+    r"runsc|gvisor|kata|firecracker|qemu|cloud-hypervisor|virtual machine|quark|wasm", re.IGNORECASE
+)
+#: Taints and labels that say what a node is, and not whom it is for
+_HARDWARE = re.compile(
+    r"(?!(.*\.)?node-restriction\.)(.*[./])?(kubernetes\.io|k8s\.io|azure\.com|cloud\.google\.com|gke\.io|amazonaws\.com|"
+    r"karpenter\.sh|nvidia\.com|amd\.com|intel\.com|habana\.ai|virtual-kubelet\.io)/.*|(.*[./_-])?(os|arch|gpus?|spot|preemptible|windows|arm64|accelerator)"
+)
+_WHAT_IT_IS = re.compile(r"(beta\.)?kubernetes\.io/(os|arch)")
 _SANDBOX = re.compile(
     r"gvisor|runsc|kata|sandbox|firecracker|qemu|clh|confidential|isolat|secure|untrusted|microvm|\bvm\b"
 )
 #: Static pods of the usual ways to set a cluster up
 _USUAL = re.compile(
-    r"(openshift-)?kube-(apiserver|controller-manager|scheduler|proxy|vip)|etcd(-.+)?|cloud-controller-manager|"
-    r"haproxy|keepalived|coredns|nginx-proxy|openshift-kube-scheduler"
+    r"(openshift-)?kube-(apiserver|controller-manager|scheduler|proxy|vip)|cloud-controller-manager|"
+    r"etcd(-manager-(main|events)|-member|-server(-events)?)?|haproxy|keepalived|coredns|nginx-proxy"
 )
 _MIRROR, _SOURCE = "kubernetes.io/config.mirror", "kubernetes.io/config.source"
 _MANY = 10
@@ -63,7 +79,9 @@ _LIMITS = [
     "Who may create a pod may give it any toleration and any node name, unless an admission policy refuses that: "
     "`policy` and `verify` answer that, and this does not.",
     "That a node cannot set a label under node-restriction.kubernetes.io/ is the work of the NodeRestriction plugin of "
-    "the API server, which `audit cluster-policy` or the API server's flags show.",
+    "the API server, which its flag --enable-admission-plugins has to name.",
+    "A cluster is held to the names in its files: a control-plane node is one with a label, a taint or a static pod "
+    "that says so, and a static pod that is on every node of a kind is taken for a part of the set-up.",
     "Firewalls and security groups of a cloud are not in the files: an address that is public may be closed.",
     "A pod in a file on a node that the API server refused has no mirror pod, and only the node's kubelet knows it.",
 ]
@@ -86,13 +104,16 @@ class _Site:
     templates: list[Obj] = field(default_factory=list)
     live: list[Obj] = field(default_factory=list)
 
-    @property
+    @cached_property
     def asked(self) -> list[Obj]:
-        """What the scheduler is asked for its next pod: the template, and what admission made of it in those that run.
-        A pod of its own stays where it is, and one of a DaemonSet names its node, so there the template says more."""
+        """What the scheduler is asked for its next pod: the template, and what admission made of it in those that run,
+        each once. A pod of its own stays where it is, and one of a DaemonSet names its node, so there the template
+        says more."""
         if self.kind == "Pod" or (self.kind == "DaemonSet" and self.templates):
             return self.templates or self.live
-        return [*self.templates, *({**p, "spec": {**p["spec"], "nodeName": None}} for p in self.live)]
+        held = [*self.templates, *({**p, "spec": {**p["spec"], "nodeName": None}} for p in self.live)]
+        fields = ("nodeName", "nodeSelector", "affinity", "tolerations", "runtimeClassName", "containers")
+        return list({repr([p["spec"].get(k) for k in fields]): p for p in reversed(held)}.values())
 
 
 def _system(namespace: str) -> bool:
@@ -117,6 +138,29 @@ def forgeable(label: str) -> bool:
     if under(_RESTRICTED):
         return False
     return not under("kubernetes.io", "k8s.io") or label in _KUBELETS or under(*_KUBELETS_DOMAINS)
+
+
+def _taints(node: Obj) -> list[Obj]:
+    held = room._get(node, "spec", "taints")
+    passing = ("node.kubernetes.io/", "node.cloudprovider.kubernetes.io/")
+    return [
+        t for t in (held if isinstance(held, list) else []) if isinstance(t, dict)
+        and not str(t.get("key")).startswith(passing) and str(t.get("effect")) in room._NO_SCHEDULE
+    ]  # fmt: skip
+
+
+def _above(kind: str, name: str, labels: dict[str, str]) -> tuple[str, str]:
+    """The workload over one that the files do not have, by the names their controllers give: an export of Deployments
+    and pods has no ReplicaSets, and a name with a hash in it is another one after each change."""
+    if kind == "ReplicaSet":
+        for label, up in (("rollouts-pod-template-hash", "Rollout"), ("pod-template-hash", "Deployment")):
+            if (tail := f"-{labels.get(label)}") and label in labels and name.endswith(tail):
+                return up, name.removesuffix(tail)
+    if kind == "ReplicationController" and (config := labels.get("openshift.io/deployment-config.name")):
+        return "DeploymentConfig", config
+    if kind == "Job" and (cron := re.fullmatch(r"(.+)-\d{8,10}", name)):
+        return "CronJob", cron[1]
+    return kind, name
 
 
 class _Cluster:
@@ -148,7 +192,16 @@ class _Cluster:
                 elif found := pod_templates(d):
                     owners[kind, room._namespace(o), room._name(o)] = o
                     templates.append((d, found))
-        self.control = {n for n, o in self.nodes.items() if set(room._labels(o)) & _CONTROL_PLANE}
+        #: Static pods are asked for whatever their phase: the file is there when the pod is over, too.
+        self.mirrors = [p for p in pods if _mirror(p)]
+        self.control = {
+            n for n, o in self.nodes.items()
+            if (set(room._labels(o)) | {str(t.get("key")) for t in _taints(o)}) & _CONTROL_PLANE
+        }  # fmt: skip
+        if not self.control:  # not marked at all: what runs there says it
+            api = re.compile(r"(openshift-)?kube-apiserver-.+")
+            serve = [p for p in self.mirrors if _system(room._namespace(p)) and api.fullmatch(room._name(p))]
+            self.control = {str(room._get(p, "spec", "nodeName")) for p in serve} & set(self.nodes)
         for p in pods:
             if not isinstance(p.get("spec"), dict):
                 st.open(f"unread:{room._namespace(p)}/{room._name(p)}", f"the pod {room._name(p)} has no spec")
@@ -156,13 +209,13 @@ class _Cluster:
                 self._site(p, owners).live.append(p)
         for d, found in templates:
             o = d.data
-            if room._get(o, "spec", "replicas") == 0 or room._get(o, "status", "completionTime"):
+            over = room._get(o, "spec", "replicas") == 0 and controller_refs(o)  # a ReplicaSet of an earlier version
+            if over or room._get(o, "status", "completionTime"):
                 continue
             site = self._site(o, owners)
             for t in found:
                 meta = {"namespace": room._namespace(o), "name": room._name(o)}
                 site.templates.append(self._admitted({"metadata": meta, "spec": t.spec}))
-        self.pods = [p for s in self.sites.values() for p in s.live]
 
     def _site(self, o: Obj, owners: Mapping[tuple[str, str, str], Obj]) -> _Site:
         ns = room._namespace(o)
@@ -172,6 +225,8 @@ class _Cluster:
             if not refs:
                 break
             kind, name = str(refs[0].get("kind")), str(refs[0].get("name"))
+            if (kind, ns, name) not in owners:
+                kind, name = _above(kind, name, room._labels(o))
             if (kind, ns, name) not in owners:
                 break
             o = owners[kind, ns, name]
@@ -187,6 +242,7 @@ class _Cluster:
         spec = dict(pod["spec"])
         chosen, tolerated = adds.get("nodeSelector"), adds.get("tolerations")
         if isinstance(chosen, dict) and isinstance(spec.get("nodeSelector") or {}, dict):
+            # Where both name a label with other values the API server refuses the pod.
             spec["nodeSelector"] = {**(spec.get("nodeSelector") or {}), **chosen}
         if isinstance(tolerated, list) and isinstance(spec.get("tolerations") or [], list):
             spec["tolerations"] = [*(spec.get("tolerations") or []), *tolerated]
@@ -194,9 +250,8 @@ class _Cluster:
 
     def taints(self, node: Obj) -> list[Obj]:
         """The taints somebody put on a node. Those of its state (not-ready, disk-pressure) come and go."""
-        held = room._dicts(room._get(node, "spec", "taints"), f"the taints of node {room._name(node)}")
-        return [t for t in held if not str(t.get("key")).startswith("node.kubernetes.io/")
-                and t.get("effect") in room._NO_SCHEDULE]  # fmt: skip
+        room._dicts(room._get(node, "spec", "taints"), f"the taints of node {room._name(node)}")
+        return _taints(node)
 
     def tolerated(self, pod: Obj, node: Obj) -> bool:
         return all(room._tolerates(pod, t) for t in self.taints(node))
@@ -227,7 +282,7 @@ def _control_plane(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable
             f"control-plane nodes take any pod: {_some(bare)}",
             "No taint keeps pods away. Whoever breaks out of a container there has the keys of the cluster and its "
             "etcd.",
-            "Put the taint node-role.kubernetes.io/control-plane:NoSchedule back. On OpenShift: mastersSchedulable: "
+            "Put the taint node-role.kubernetes.io/control-plane:NoSchedule on them. On OpenShift: mastersSchedulable: "
             "false in the Scheduler named cluster.", _TAINTS,
         )  # fmt: skip
     system = 0
@@ -243,12 +298,22 @@ def _control_plane(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable
                 system += 1
                 return
             now = f"It runs on {_some(there)} now. " if there else "None of its pods is there now. "
+            named = all(room._get(p, "spec", "nodeName") for p in site.asked)
+            how = (
+                "It names its node, which passes the scheduler and the taints by" if named else "Its tolerations let it"
+            )
+            fix = "Take the toleration out, or name the taints it needs in place of tolerating all of them."
+            if site.kind == "DaemonSet":
+                fix = (
+                    "If it has work to do on every node, as a network or a storage driver has, accept it. If not: "
+                    + fix
+                )
             st.find(
                 f"control-plane:{site.ref}", "low" if site.kind == "DaemonSet" else "medium",
                 f"{site.ref} may run on control-plane nodes",
-                f"Its tolerations let it onto {_some(may)}. {now}Whoever breaks out of it there has the keys of the "
+                f"{how}: {_some(may)}. {now}Whoever breaks out of it there has the keys of the "
                 "cluster and its etcd.",
-                "Take the toleration out, or name the taints it needs in place of tolerating all of them.", _TAINTS,
+                "Take nodeName out." if named else fix, _TAINTS,
             )  # fmt: skip
 
         judge(site, one)
@@ -299,13 +364,15 @@ def _labels(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[], No
             for pod in site.asked:
                 if room._get(pod, "spec", "nodeName"):
                     continue
-                own = [n for n in workers if room._wants_node(pod, n)]
-                others = [n for n in workers if n not in own and c.tolerated(pod, n)]
-                drawn = {room._name(n): d for n in others if (d := _drawn(pod, n))}
-                if not own or not drawn:
+                if not (room._get(pod, "spec", "nodeSelector") or room._get(pod, "spec", "affinity", "nodeAffinity")):
                     continue
-                #: Nodes kept for it: a taint that it tolerates by name
-                kept = {str(t["key"]) for n in own for t in c.taints(n) if t.get("key") and _by_name(pod, t)}
+                own, others = list[Obj](), list[Obj]()
+                for n in workers:
+                    (own if room._wants_node(pod, n) else others).append(n)
+                drawn = {room._name(n): d for n in others if c.tolerated(pod, n) and (d := _drawn(pod, n))}
+                if not drawn or all(_WHAT_IT_IS.fullmatch(x) for d in drawn.values() for x in d):
+                    continue
+                kept = _kept(c, pod, own)
                 if not kept or _asks_for_a_device(pod) or _system(site.namespace):
                     steered.append(site.ref)
                     return
@@ -313,8 +380,9 @@ def _labels(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[], No
                 st.find(
                     f"label:{site.ref}@{'+'.join(named)}", "medium",
                     f"another node can have {site.ref} sent to it",
-                    f"It has nodes of its own (taint {_some(kept)}) and finds them by the label {_some(named)}, which "
-                    f"a node may set on itself. Whoever holds one of {_some(drawn)} can do that, and gets its next "
+                    f"It has nodes of its own (taint {_some(kept)}{'' if own else ', none now'}) and finds them by the "
+                    f"label {_some(named)}, which a node may set on itself. Whoever holds one of {_some(drawn)} can do "
+                    "that, and gets its next "
                     "pod with its Secrets.",
                     f"Choose the nodes by a label under {_RESTRICTED}/, which a node may not set.", _LABELS,
                 )  # fmt: skip
@@ -328,9 +396,16 @@ def _labels(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[], No
         )
 
 
-def _by_name(pod: Obj, taint: Obj) -> bool:
-    held = room._dicts(room._get(pod, "spec", "tolerations"), "its tolerations")
-    return any(t.get("key") == taint.get("key") for t in held)
+def _kept(c: _Cluster, pod: Obj, own: list[Obj]) -> set[str]:
+    """The taints that keep every node of a workload for it. Where it has no node now, those it tolerates by name."""
+    if not own:
+        held = room._dicts(room._get(pod, "spec", "tolerations"), "its tolerations")
+        return {k for t in held if (k := str(t.get("key") or "")) and not _HARDWARE.fullmatch(k)}
+    each = []
+    for n in own:
+        each.append({str(t.get("key")) for t in c.taints(n) if not _HARDWARE.fullmatch(str(t.get("key")))
+                     and room._tolerates(pod, t)})  # fmt: skip
+    return set().union(*each) if all(each) else set()
 
 
 # -- runtime classes ---------------------------------------------------------------------------------------------------
@@ -349,7 +424,7 @@ def _program(r: Obj, handler: str, crio: bool) -> str:
         "", "containerd-shim-runc-v2", "containerd-shim-runc-v1",
     ):  # fmt: skip
         return named or "runc"
-    return path or kind
+    return path or kind.rpartition("/")[2]
 
 
 def _handlers(st: nr._Report, given: Sources) -> dict[str, str] | None:
@@ -403,7 +478,7 @@ def _classes(st: nr._Report, c: _Cluster, given: Sources) -> None:
         handler = str(held.get("handler") or "")
         lacks = {
             room._name(n) for _, pod in users[name] for n in c.nodes.values()
-            if (there := _node_handlers(n)) and handler not in there and _may(c, pod, n)
+            if (there := _node_handlers(n)) and handler not in there and _may(st, c, pod, n, name)
         }  # fmt: skip
         if lacks:
             st.find(
@@ -412,17 +487,18 @@ def _classes(st: nr._Report, c: _Cluster, given: Sources) -> None:
                 f"{_some(lacks)} has no such handler, and {_some(refs)} may be put there. A pod does not start there.",
                 "Name the nodes that have it in scheduling.nodeSelector of the RuntimeClass.", _CLASSES,
             )  # fmt: skip
-        if starts is not None and handler not in starts and handler not in _ORDINARY:
+        if starts is not None and handler not in starts and not _ORDINARY.fullmatch(handler):
             st.find(
-                f"class:{name}:unknown-handler", "medium",
+                f"class:{name}:unknown-handler@{handler}", "medium",
                 f"the runtime's configuration has no handler {handler}, which the RuntimeClass {name} names",
-                f"A pod of {_some(refs)} does not start on that node.",
+                f"A pod of {_some(refs)} does not start on the node the configuration is from, if it lands there.",
                 "Add the handler to the runtime, or keep these pods from that node.", _CLASSES,
             )  # fmt: skip
             continue
-        program = (starts or {}).get(handler) or (handler if handler in _ORDINARY else "")
-        if program in _ORDINARY:
-            if _SANDBOX.search(name.lower()) or _SANDBOX.search(handler.lower()):
+        program = (starts or {}).get(handler) or (handler if _ORDINARY.fullmatch(handler) else "")
+        sandbox = bool(_SANDBOX.search(name.lower()) or _SANDBOX.search(handler.lower()))
+        if _ORDINARY.fullmatch(program):
+            if sandbox:
                 st.find(
                     f"class:{name}:ordinary@{program}", "high",
                     f"the RuntimeClass {name} is no sandbox: it starts {program}",
@@ -433,14 +509,26 @@ def _classes(st: nr._Report, c: _Cluster, given: Sources) -> None:
                 )  # fmt: skip
             else:
                 st.notes.append(f"the RuntimeClass {name} starts {program}, an ordinary container")
-        elif program:
+        elif program and (_SANDBOXES.search(program) or not sandbox):
             st.notes.append(f"the RuntimeClass {name} starts {program}, on the node whose configuration was given")
+        elif program:
+            st.open(
+                f"class:{name}:starts@{handler}={program}",
+                f"whether {program}, which the handler {handler} of the RuntimeClass {name} starts, is a sandbox: it "
+                "is none that is known here",
+            )
         else:
             st.open(
-                f"class:{name}:starts",
+                f"class:{name}:starts@{handler}",
                 f"what the handler {handler} of the RuntimeClass {name} starts: only the runtime of the node knows. "
                 "Give the output of `containerd config dump` with --containerd, or of `crio status config` with --crio",
             )
+
+    for name, held in sorted(c.classes.items()):
+        handler = str(held.get("handler") or "")
+        program = (starts or {}).get(handler, handler)
+        if name not in users and _SANDBOX.search(name.lower()) and _ORDINARY.fullmatch(program):
+            st.notes.append(f"the RuntimeClass {name}, which no pod asks for, is no sandbox: it starts {program}")
 
 
 def _node_handlers(node: Obj) -> set[str]:
@@ -448,10 +536,12 @@ def _node_handlers(node: Obj) -> set[str]:
     return {str(h.get("name") or "") for h in held if isinstance(h, dict)} if isinstance(held, list) else set()
 
 
-def _may(c: _Cluster, pod: Obj, node: Obj) -> bool:
+def _may(st: nr._Report, c: _Cluster, pod: Obj, node: Obj, name: str) -> bool:
     try:
         return c.takes(pod, node)
-    except room.Unknown:
+    except room.Unknown as exc:
+        st.open(f"class:{name}:nodes@{nr._digest(str(exc))}", f"on which nodes the pods of the RuntimeClass {name} may "
+                f"land: {exc}")  # fmt: skip
         return False
 
 
@@ -468,11 +558,16 @@ def _mirror(pod: Obj) -> bool:
 
 
 def _static(st: nr._Report, c: _Cluster) -> None:
-    """A component that is on every node of its kind belongs to how the cluster was set up. One that is not does not."""
+    """A component on every node of its kind belongs to how the cluster was set up, and one that is on some does not."""
+    kinds: dict[tuple[Any, ...], set[str]] = defaultdict(set)
+    for n, o in c.nodes.items():
+        labels = room._labels(o)
+        roles = frozenset(k.rpartition("/")[2] for k in _CONTROL_PLANE & set(labels)) if n in c.control else frozenset()
+        # "master" is the older name that goes beside the newer one, and a kubelet that is none runs no such pod
+        virtual = labels.get("type") == "virtual-kubelet"
+        kinds[n in c.control, roles - {"master"}, labels.get("kubernetes.io/os") or "linux", virtual].add(n)
     held: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for p in c.pods:
-        if not _mirror(p):
-            continue
+    for p in c.mirrors:
         node = str(room._get(p, "spec", "nodeName") or "")
         ns, name = room._namespace(p), room._name(p).removesuffix(f"-{node}")
         owners = room._get(p, "metadata", "ownerReferences")
@@ -495,9 +590,9 @@ def _static(st: nr._Report, c: _Cluster) -> None:
     usual = []
     for (ns, name), nodes in sorted(held.items()):
         odd = []
-        for kind in (c.control, set(c.nodes) - c.control):
+        for kind in kinds.values():
             here = nodes & kind
-            if here and not (here == kind and (len(kind) > 1 or _USUAL.fullmatch(name))):
+            if here and not (here == kind and (len(kind) > 1 or (_system(ns) and _USUAL.fullmatch(name)))):
                 odd += sorted(here)
         odd += sorted(nodes - set(c.nodes))
         if not odd:
@@ -557,10 +652,14 @@ def _addresses(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[],
     fix = "Give the nodes private addresses, or close these ports in the firewall and accept this."
     st.notes.append(f"{len(public)} of {len(c.nodes)} nodes have a public address: {_some(public)}. The kubelet "
                     "listens there too (port 10250): `posture kubelet` says whom it answers")  # fmt: skip
-    own = []
+    own, silent = [], []
     for site in c.sites.values():
 
         def one(site: _Site = site) -> None:
+            for p in site.live:
+                beside = room._get(p, "spec", "hostNetwork") is True and room._get(p, "spec", "nodeName") in public
+                if beside and not _ports(p):
+                    silent.append(site.ref)
             found = [(ports, str(room._get(p, "spec", "nodeName"))) for p in site.live if (ports := _ports(p))]
             where = {n for _, n in found} & public
             if not where:
@@ -580,6 +679,8 @@ def _addresses(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[],
         judge(site, one)
     if own:
         st.notes.append(f"workloads of the system's own namespaces listen at public addresses too: {_some(own)}")
+    if silent:
+        st.notes.append(f"in the node's own network at a public address, and naming no port: {_some(silent)}")
     behind = 0
     for s in c.services:
         kind = room._get(s, "spec", "type")
@@ -616,7 +717,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
         try:
             work()
         except room.Unknown as exc:
-            st.open(f"unread:{site.ref}", f"where {site.ref} may run: {exc}")
+            st.open(f"unread:{site.ref}@{nr._digest(str(exc))}", f"where {site.ref} may run: {exc}")
 
     if not c.nodes:
         st.open("no-Node", "where anything may run: no Node is in the files. Export them (kubectl get nodes -o yaml)")

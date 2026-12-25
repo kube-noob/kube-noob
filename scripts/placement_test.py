@@ -121,8 +121,13 @@ def main() -> None:
         make(deployment(name, nodeSelector={label: "pay"}, tolerations=[{"key": "team", "operator": "Exists"}]))
         expect(f"{name} is on its own node", (at := where(name)) == own, at)
         found, _, r = ask()
+        chooses = any("choose their nodes by a label" in n and name in n for n in r["notes"])
         detail = str([f["detail"] for f in r["findings"] if f["acceptAs"].startswith("label:")])
-        expect(f"{name}, what it says", (f"label:Deployment/default/{name}" in found) == may, f"{found} {detail}")
+        expect(
+            f"{name}, what it says",
+            (f"label:Deployment/default/{name}" in found) == may and not chooses,
+            f"{found} {detail}",
+        )
         itself(first, f"{label}=pay")
         run("kubectl", "cordon", own)
         run("kubectl", "delete", "pod", "-l", f"a={name}", "--wait=true")

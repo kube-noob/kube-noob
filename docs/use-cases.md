@@ -2273,7 +2273,7 @@ MEDIUM default/miner is started from a file on worker-2, and not on the other no
   payment pods look for and gets the next one, with its Secrets. A label under `node-restriction.kubernetes.io/` is not
   the node's to set. Workloads that choose hardware by a label are a note.
 - **Sandboxes:** the handler of a RuntimeClass is a name in the runtime's configuration, and may start plain `runc`. It
-  also says when a handler is missing on a node that may get the pod (nodes name their handlers from Kubernetes 1.33 on).
+  also says when a handler is missing on a node that may get the pod (nodes name their handlers from Kubernetes 1.31 on).
 - **Pods from a file on a node:** the kubelet starts them without asking the API server, so no policy sees them. One that
   is on every node of its kind is taken for a part of the set-up.
 - **Public addresses:** host ports and NodePorts on nodes that have one. A firewall before them is not in the files.
