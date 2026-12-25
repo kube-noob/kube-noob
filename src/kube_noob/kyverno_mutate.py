@@ -1518,8 +1518,8 @@ class _Loops:
         bound = {**world.bound, "element": element, f"element{depth}": element, "elementIndex": index,
                  f"elementIndex{depth}": index}  # fmt: skip
         inner = dataclasses.replace(world, bound=bound)
-        if bodies[0] == "foreach" and loop.get("context") and kctx.reads_element(loop["context"]):
-            raise Refused("a context entry of an element that has a foreach of its own, whose element it may read")
+        if bodies[0] == "foreach" and (loop.get("context") or loop.get("preconditions") is not None):
+            raise Refused("a foreach within a foreach beside a context or preconditions, which Kyverno does not take")
         inner, param = _loaded(loop.get("context"), inner, names, self.notes, nested=depth > 0)
         if param is not None:
             raise Refused("a ConfigMap in the context of a foreach: put it in the context of the rule")
