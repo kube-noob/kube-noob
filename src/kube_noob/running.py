@@ -65,6 +65,8 @@ class Box:
     named: bool  # and the tag asked for is one of them
     known: bool  # the node has the tag asked for on one of its images
     engine: str
+    platform: str = ""  # the node's system and processor, as in linux/arm64, where the Node object says them
+    bare: bool = False  # the status has the image's own id and no digest of a repository
 
     @property
     def where(self) -> str:
@@ -76,6 +78,8 @@ class _Node:
 
     def __init__(self, o: Obj) -> None:
         self.images: list[tuple[list[ImageRef], bool]] = []
+        arch, system = (_sub(o, "status", "nodeInfo", k) for k in ("architecture", "operatingSystem"))
+        self.platform = f"{system or 'linux'}/{arch}" if isinstance(arch, str) and arch else ""
         held = _sub(o, "status", "images")
         for x in held if isinstance(held, list) else []:
             names = x.get("names") if isinstance(x, dict) else None
@@ -173,7 +177,9 @@ def _box(who: str, name: str, image: str, raw: str, container: str, node: _Node 
     given = {n.digest for n in of if (n.registry, n.repository) == (want.registry, want.repository)}
     tag = _tag(want)
     named, known = tag in {_tag(n) for n in names if n.tag}, node is not None and node.knows(tag)
-    return Box(who, name, image.strip(), tag, want.digest, digest, frozenset(given), whole, named, known, engine)
+    platform = node.platform if node else ""
+    return Box(who, name, image.strip(), tag, want.digest, digest, frozenset(given), whole, named, known, engine,
+               platform, bare)  # fmt: skip
 
 
 def _judge_pinned(b: Box, out: _Report) -> bool:
@@ -291,13 +297,16 @@ def _finding(kind: str, severity: str, title: str, detail: str, fix: str, held: 
             "containers": sorted({b.where for b in held}), "acceptAs": key}  # fmt: skip
 
 
-def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[str] = ()) -> dict[str, Any]:
-    from kube_noob.sanitize import visible
-
-    out = _Report()
-    objects = list(_objects(files, out))
-    nodes = {str(_sub(o, "metadata", "name")): _Node(o) for o in objects if o.get("kind") == "Node"}
-    boxes: list[Box] = []
+def boxes(objects: list[Obj], out: _Report) -> tuple[list[Box], int]:
+    """Every container of a running pod with the image its status names, and how many pods were read."""
+    nodes: dict[str, _Node] = {}
+    for o in objects:
+        if o.get("kind") == "Node":
+            name, node = str(_sub(o, "metadata", "name")), _Node(o)
+            if name in nodes and nodes[name].platform != node.platform:
+                node.platform = ""  # two nodes of one name, from two clusters: which of them is meant is not known
+            nodes[name] = node
+    found: list[Box] = []
     pods, seen = 0, set()
     for o in objects:
         spec = o.get("spec")
@@ -317,12 +326,20 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
             out.note("a pod that is done is not judged", who)
             continue
         pods += 1
-        boxes += _boxes(o, who, nodes, out)
+        found += _boxes(o, who, nodes, out)
+    return found, pods
+
+
+def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[str] = ()) -> dict[str, Any]:
+    from kube_noob.sanitize import visible
+
+    out = _Report()
+    held, pods = boxes(list(_objects(files, out)), out)
     if not pods:
         out.open("no running pod could be read from the files: export them with `kubectl get pods -A -o yaml`", "-")
-    proven = [b for b in boxes if b.pinned and _judge_pinned(b, out)]
-    _judge_loaded(boxes, out)
-    pins = _judge_tags(boxes, out)
+    proven = [b for b in held if b.pinned and _judge_pinned(b, out)]
+    _judge_loaded(held, out)
+    pins = _judge_tags(held, out)
 
     known = {f["acceptAs"] for f in out.findings} | {key for _, key in out.unsettled if key}
     asked = {str(a) for a in accepted}
@@ -334,9 +351,9 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
     return {
         "verdict": "at-risk" if counted else "not-determined" if left else "ok",
         "pods": pods,
-        "containers": len(boxes),
+        "containers": len(held),
         "byDigest": len(proven),
-        "byTag": len([b for b in boxes if not b.pinned]),
+        "byTag": len([b for b in held if not b.pinned]),
         "findings": [
             {k: [visible(x) for x in v] if isinstance(v, list) else visible(v) for k, v in f.items()}
             | {"accepted": f["acceptAs"] in take}

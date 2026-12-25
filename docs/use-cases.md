@@ -1513,6 +1513,13 @@ That takes Docker 25 or later; `skopeo copy docker://IMAGE oci:img` works as wel
 - **A label the node's runtime takes for its own.** containerd without the fix for CVE-2026-53488 copies an image's
   labels to the container, and two of them together name a program it then runs on the node. No image needs a label that
   starts with `containerd.io/` or `io.cri-containerd`.
+- **A program that makes its caller root by a file capability**, such as `cap_setuid` on an interpreter. It is a setuid
+  program that no search for setuid finds.
+- **A library loaded into every program** by `LD_PRELOAD` or `/etc/ld.so.preload` that no package owns, and a `PATH` or
+  `LD_LIBRARY_PATH` with an empty place in it, which is the current directory, where anybody may write there.
+- **What the build left behind, in every layer:** a `.git` directory with its history, the login that a CI job's checkout
+  wrote into it, and the state of Terraform or OpenTofu. A later `rm` hides these and does not remove them. nvm, Oh My Zsh and other tools that are installed by
+  cloning them are named and not counted.
 - **A checkpoint in place of an image.** A runtime that restores it brings back the rights the saved process had,
   whatever the pod says. `posture nodes` names the nodes that lack these fixes.
 
@@ -1557,6 +1564,42 @@ or medium without one, and a known-exploited one counts as at least high, so it 
 CycloneDX report's own analysis (`not_affected`, `resolved`) does not clear its findings unless you pass
 `--trust-report-vex`: whoever wrote the report could otherwise empty it. `--product` takes CPE prefixes down to a
 release (`cpe:/o:redhat:enterprise_linux:9`), so RHEL 8 statements never speak for a RHEL 9 image.
+
+### Which running images has nobody scanned?
+
+The scanner's dashboard is green, and it lists what it scanned. The sidecar somebody added by hand is not on it, and
+neither is the image it could read nothing in.
+
+```bash
+kubectl get pods,nodes -A -o yaml > export.yaml
+kube-noob vuln coverage -f export.yaml -r scans/
+```
+
+```text
+HIGH registry.example.com/db:9 runs, and no report is of it
+MEDIUM registry.example.com/web:1.4 was last scanned on 2026-11-02, 53 days ago
+```
+
+- `-r` takes Trivy and Grype JSON and RHACS images, or a directory of them. With the Trivy Operator, export
+  `vulnerabilityreports` beside the pods and leave `-r` out.
+- An image is held to the reports by its digest. A report that names only the tag, or another digest, settles nothing:
+  scan by digest, as in `trivy image NAME@sha256:... --platform linux/arm64`.
+- One digest can stand for an image for each platform, and a scanner reads one of them: Trivy takes linux/amd64, and Grype that of its own host.
+  So the report and the node have to agree on it, and the Node objects belong in the export. The Trivy Operator does not
+  say which one it read, so on Arm nodes its reports settle nothing.
+- `--max-age` is how many days old a scan may be, and its data where the report says how old they were. The default is 7.
+  Grype says it, and Trivy does not.
+- A scan that recognised no package is a finding of its own, and so is one of a system the scanner has no list for, such
+  as Fedora with Trivy. Such a report has no holes in it either.
+- An SBOM and a report of a directory are no scan of an image, and a scan written as CycloneDX does not say what the
+  scanner could not look at. Give the scanner's own JSON.
+- What `--accept` keeps holds for that scan and that reason. An old scan is asked about again every month.
+- An image whose system gets no more advisories is one too: a new hole is in no list for it.
+
+It exits 0 when every running image was scanned in time, 1 when one was not and 5 when the files do not settle it. It
+does not say what the scans found: `vuln report` does.
+
+CI runs six public images on a cluster, scans some of them with both scanners, and compares.
 
 ### Two scanners disagree. Which one is right?
 
@@ -2153,6 +2196,12 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
   program itself.
 - It says when the image's `USER` does not exist, and when the pod asks for `runAsNonRoot` and the user is only a name:
   the kubelet does not start that.
+- A program whose file has a capability it needs from its start does not run where that one is dropped. Caddy with
+  `cap_net_bind_service=ep` in a pod with `drop: [ALL]` is the usual case, and the node says only `operation not
+  permitted`. It names the capability to add. One that containerd gives every container and CRI-O does not, such as
+  `NET_RAW`, is not determined. Neither is a program like that which `tini` or a start script is given to start.
+- A capability is written without `CAP_`. containerd takes `CAP_IPC_LOCK` for a name it does not know and adds nothing,
+  and dropping such a name drops nothing. CRI-O understands it.
 - Of a `sh -c` line it looks for the program only when the line is one plain command.
 - Where a volume is mounted over the place, or the image was not read whole, the answer is not determined.
 - A ConfigMap that is taken whole with `envFrom` could set `PATH`. Give it with `-f` and it is looked at; otherwise the

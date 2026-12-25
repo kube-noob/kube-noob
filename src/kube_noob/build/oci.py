@@ -22,6 +22,7 @@ from typing import IO, Any
 
 from kube_noob import gojson
 from kube_noob.build import secrets
+from kube_noob.build.filecaps import RECORD
 
 MAX_MANIFEST = 4_000_000
 MAX_LAYERS = 200
@@ -397,6 +398,13 @@ class ImageFiles:
     annotations: dict[str, str] = field(default_factory=dict)
     meta: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
     kept: dict[str, bytes] = field(default_factory=dict)
+    #: The value of a few variables of the config, by the name the reader gave
+    values: dict[str, str] = field(default_factory=dict)
+    #: The file capabilities of each file that has some, as they are written; None where a second name of the file (a
+    #: hard link) has none in its layer, and the runtime then decides
+    caps: dict[str, bytes | None] = field(default_factory=dict)
+    #: Of the paths a reader asked to follow: every (layer, size, what `keep` made of it) it had, first layer first
+    was: dict[str, list[tuple[int, int, bytes]]] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -486,12 +494,16 @@ def each(
     platform: str | None = None,
     absent: list[str] | None = None,
     others: list[str] | None = None,
+    variables: tuple[str, ...] = (),
+    trace: Callable[[str], bool] | None = None,
 ) -> Iterator[ImageFiles]:
     """:func:`filesystems` one image at a time, so that a reader of many holds one.
 
     With ``keep``, each file's mode, owner and size are kept too, and the content of the files it says yes to, or what
     the function it gives makes of them, up to :data:`MAX_KEPT` for the image. A file a later layer deleted stays in
     ``kept`` and is no longer in ``files``.
+    ``variables`` are the ones of the config whose value is kept, and ``trace`` says of which paths every layer's own
+    file is told (:attr:`ImageFiles.was`), the ones a later layer deletes or replaces included.
     ``platform`` is the one to read, an entry without a platform included. An image whose manifest is not in the layout,
     as Docker leaves the platforms it did not pull, is named in ``absent`` when a list is given, else refused.
     An image for another operating system is left out, and named in ``others`` when a list is given."""
@@ -529,7 +541,7 @@ def each(
             absent.append(named or chain[-1])
             continue
         found = True
-        out = _filesystem(root, desc, chain, named, str(layout), keep)
+        out = _filesystem(root, desc, chain, named, str(layout), keep, variables, trace)
         out.not_read += odd
         # `crane push --index` pushes the layout's own list as the index of the image.
         out.annotations |= _pairs(top.get("annotations"))
@@ -561,6 +573,8 @@ def _filesystem(
     platform: str,
     source: str,
     keep: Keep | None,
+    variables: tuple[str, ...],
+    trace: Callable[[str], bool] | None,
 ) -> ImageFiles:
     manifest = _json(_small_blob(root, desc.get("digest")), "manifest")
     raw_desc = manifest.get("config")
@@ -589,6 +603,8 @@ def _filesystem(
         paths = [e[5:] for e in _words(cfg.get("Env")) if e.startswith("PATH=")]
         out.path, out.path_set = paths[-1] if paths else "", bool(paths)
         out.env = frozenset(e.partition("=")[0] for e in _words(cfg.get("Env")))
+        pairs = (e.partition("=") for e in _words(cfg.get("Env")))
+        out.values = {name: value for name, _, value in pairs if name in variables}
         steps = [h for h in config.get("history") or [] if isinstance(h, dict)]
         out.history = tuple(str(h.get("created_by") or "")[:20_000] for h in steps[:500])
         out.labels = _pairs(cfg.get("Labels"))
@@ -603,12 +619,15 @@ def _filesystem(
     unpacked = [MAX_UNPACKED]
     for li, layer in enumerate(layers, 1):
         try:
-            _apply_layer(root, li, layer, out, unpacked, keep)
+            _apply_layer(root, li, layer, out, unpacked, keep, trace)
         except LayoutError as exc:
             out.not_read.append(f"layer {li}: {exc}")
         except (tarfile.TarError, OSError, EOFError) as exc:
             out.not_read.append(f"layer {li}: not a readable tar ({type(exc).__name__})")
     return out
+
+
+_NONE: Any = object()
 
 
 def _apply_layer(
@@ -618,6 +637,7 @@ def _apply_layer(
     out: ImageFiles,
     unpacked: list[int],
     keep: Keep | None,
+    trace: Callable[[str], bool] | None,
 ) -> None:
     digest = str(layer.get("digest"))
     media = str(layer.get("mediaType") or "application/vnd.oci.image.layer.v1.tar")
@@ -631,6 +651,9 @@ def _apply_layer(
     links: dict[str, str] = {}
     meta: dict[str, tuple[int, int, int, int]] = {}
     kept: dict[str, bytes] = {}
+    caps: dict[str, bytes | None] = {}
+    links_of: dict[str, int] = {}  # each name of a file with several -> its place in `shared`
+    shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
     with path.open("rb") as fh:
@@ -659,6 +682,22 @@ def _apply_layer(
                 if keep is None or not name or member.issym() or base.startswith(".wh."):
                     continue
                 meta[name] = (member.mode, member.uid, member.gid, member.size)
+                if name in files:
+                    held_caps = member.pax_headers.get(RECORD)
+                    raw = held_caps.encode("utf-8", "surrogateescape") if held_caps is not None else None
+                    links_of.pop(name, None)
+                    caps.pop(name, None)
+                    if member.islnk():
+                        # One file with several names: what a link says is written to all of them.
+                        first = _fs_name(member.linkname)
+                        if first not in links_of:
+                            links_of[first] = len(shared)
+                            shared.append(caps.get(first, _NONE) if first in files else out.caps.get(first, _NONE))
+                        links_of[name] = links_of[first]
+                        if raw is not None or shared[links_of[first]] is not _NONE:
+                            shared[links_of[first]] = raw
+                    elif raw is not None:
+                        caps[name] = raw
                 wants = keep(name) if name in files else False
                 if wants is False:
                     continue
@@ -694,6 +733,11 @@ def _apply_layer(
     out.links.update(links)
     for p in files:
         out.kept.pop(p, None)
+        out.caps.pop(p, None)
+    linked = {name: held for name, n in links_of.items() if (held := shared[n]) is not _NONE}
+    out.caps.update(caps | linked)
+    for p in filter(trace, meta.keys() & files.keys()) if trace else ():
+        out.was.setdefault(p, []).append((li, meta[p][3], kept.get(p, b"")))
     out.meta.update(meta)
     out.kept.update(kept)
     out.not_read += [

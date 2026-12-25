@@ -1030,6 +1030,7 @@ NOT_DRIVEN: dict[str, str] = {
             "posture report",
             "rhacs compare",
             "vuln compare",
+            "vuln coverage",
             "vuln report",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "

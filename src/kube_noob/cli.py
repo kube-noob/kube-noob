@@ -1907,6 +1907,32 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             told = compare.compare(zip(a.report, parse_reports(a.report), strict=True), a.same_image)
             _tprint(compare.text(told)) if a.format == "text" else _emit(told, fmt)
             return compare.exit_code(told)
+        if a.vuln_cmd == "coverage":
+            from kube_noob.attack_paths import refuse_if_no_objects
+            from kube_noob.vuln import coverage
+
+            if not 1 <= a.max_age <= 3650:
+                raise ConfigError("--max-age is a number of days, from 1 to 3650")
+            scans: list[tuple[str, rep.ScanReport | Exception]] = []
+            for given in a.report:
+                inside = [given]
+                if given != "-" and Path(given).is_dir():
+                    inside = [str(p) for p in sorted(Path(given).rglob("*.json")) if p.is_file()]
+                    if not inside:
+                        raise ConfigError(f"{given} holds no *.json file")
+                for name in inside:
+                    try:
+                        scans.append((name, parse_reports([name])[0]))
+                    except (rep.ReportError, ConfigError, OSError, UnicodeDecodeError) as exc:
+                        if name == given:
+                            raise
+                        scans.append((name, exc))
+            with _whole_cluster("vuln coverage"):
+                read = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+                refuse_if_no_objects([d for _, docs in read for d in docs])
+                covered = coverage.report(read, scans, a.accept, a.max_age)
+            _tprint(coverage.text(covered)) if a.format == "text" else _emit(covered, fmt)
+            return coverage.exit_code(covered)
         if a.vuln_cmd == "threat":
             text = "\n---\n".join(_read(f) for f in a.file)
             vulnerable = None
@@ -2871,9 +2897,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "contents",
         help="What is in an image on disk, and whether a scanner that calls it clean had anything to read",
         description="Reads the final filesystem of a built image: whether its package records are there, whether its "
-        "operating system still gets security updates, which setuid programs no package owns, and which programs "
-        "anybody in the container may rewrite. It names no CVE and runs nothing of the image. Get the layout with "
-        "skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 nothing found, 1 at "
+        "operating system still gets security updates, which programs have more rights than their caller, what the "
+        "build left behind in any layer, and which programs anybody in the container may rewrite. It names no CVE and "
+        "runs nothing of the image. Get the layout with skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | "
+        "tar -x -C DIR. Exit codes: 0 nothing found, 1 at "
         "least one finding, 2 a usage error, 5 not determined. Example: kube-noob build contents --image-layout img/",
     )
     bco.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")
@@ -3051,6 +3078,34 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--same-image",
         action="store_true",
         help="You scanned one image twice, and the reports do not show it: they share no digest and no image id",
+    )
+    vg = vu_sub.add_parser(
+        "coverage",
+        help="Which running images no scan report covers, or only an old or an empty one",
+        description="Holds the pods that run to the scan reports, by digest: which image nobody scanned, which was "
+        "scanned too long ago or with old data, where the scanner could read nothing, and whose system gets no more "
+        "advisories. It also reads the VulnerabilityReport objects of the Trivy Operator. Offline: it scans nothing. "
+        "Exit codes: 0 every image was scanned in time, 1 at least one was not, 2 a usage error, 4 refused, such as "
+        "more than 20,000 objects, 5 not determined. Example: kubectl get pods,nodes -A -o yaml > export.yaml && "
+        "kube-noob vuln coverage -f export.yaml -r scans/",
+    )
+    vg.add_argument(
+        "-f", "--file", action="append", required=True, help="exported pods and nodes: file, directory or '-'"
+    )
+    vg.add_argument(
+        "-r",
+        "--report",
+        action="append",
+        default=[],
+        help="a Trivy or Grype JSON report, or an RHACS image; a directory gives its *.json files; repeat",
+    )
+    vg.add_argument("--max-age", type=int, default=7, metavar="DAYS", help="how old a scan and its data may be (7)")
+    vg.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
     vt = vu_sub.add_parser(
         "threat",
