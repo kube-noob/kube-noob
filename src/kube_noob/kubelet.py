@@ -74,6 +74,8 @@ _DEFAULTS: dict[Path, Any] = {
     ("tlsMinVersion",): "", ("allowedUnsafeSysctls",): [], ("staticPodURL",): "", ("enableDebuggingHandlers",): True,
     ("streamingConnectionIdleTimeout",): "4h0m0s", ("enableProfilingHandler",): True,
 }  # fmt: skip
+#: The default of evictionHard, as far as it is the same in every version
+_THRESHOLDS = {"memory.available": "100Mi", "nodefs.available": "10%"}
 #: Settings for which a file's 0, 0s or "" is the same as leaving them out, and what the kubelet then takes. kubeadm
 #: writes many of them so. For the others a 0 is a 0. A flag's 0 counts for all.
 _EMPTY: dict[Path, Any] = {
@@ -661,8 +663,9 @@ def _folder(given: Sources) -> str | None:
     return posixpath.dirname(file) if file.startswith("/") else None
 
 
-def _add_up(given: Sources, st: _State) -> bool:
-    """Fill ``st.held`` from the sources, and say whether they were all there and read."""
+def _add_up(given: Sources, st: _State, thresholds: bool = False) -> bool:
+    """Fill ``st.held`` from the sources, and say whether they were all there and read. ``thresholds``: with the default
+    of evictionHard, which the kubelet fills into the file of --config and only there, before it reads a drop-in."""
     whole = True
 
     def missing(key: str, what: str) -> None:
@@ -704,6 +707,11 @@ def _add_up(given: Sources, st: _State) -> bool:
     else:
         try:
             _base(st, given.config[0], _one(*given.config), _folder(given))
+            hard, merge = (st.held.get((k,)) for k in ("evictionHard", "mergeDefaultEvictionSettings"))
+            if thresholds and hard is None:
+                st.held[("evictionHard",)] = _Value(dict(_THRESHOLDS), _DEFAULT)
+            elif thresholds and hard and merge and merge.value is True and isinstance(hard.value, dict):
+                hard.value = {**_THRESHOLDS, **hard.value}
         except NotRead as exc:
             forget()
             missing(f"config@{_digest([d.data for d in given.config[1]])}", str(exc))
@@ -748,6 +756,13 @@ def _add_up(given: Sources, st: _State) -> bool:
             elif file_seccomp.value is True:
                 st.notes.append("--seccomp-default=false changes nothing: the file turns it on, and either is enough")
     return whole
+
+
+def added_up(given: Sources) -> tuple[dict[Path, _Value], bool, list[str]]:
+    """(what the sources add up to, whether they were all there and read, what is not settled about them)."""
+    st = _State()
+    whole = _add_up(given, st, thresholds=True)
+    return st.held, whole, [u["what"] for u in st.unsettled]
 
 
 def _one_drop_in(
