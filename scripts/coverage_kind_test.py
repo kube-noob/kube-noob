@@ -23,13 +23,14 @@ from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
 SPACE, ECR = "kn-coverage", "public.ecr.aws/docker/library"
-#: name -> (the image, who scans it, what the command has to say)
+#: name -> (the image, who scans it, what the command has to say). None is one that kind puts on its nodes itself: those
+#: have a digest that no registry knows.
 CASES = {
     "by-trivy": (f"{ECR}/node:20.10-alpine", "trivy", "covered"),
     "by-grype": (f"{ECR}/python:3.12-alpine", "grype", "covered"),
     "by-nobody": (f"{ECR}/redis:7.2-alpine", "", "never"),
     "ended": (f"{ECR}/debian:10-slim", "trivy", "ended"),
-    "empty": ("registry.k8s.io/pause:3.10", "trivy", "blind"),
+    "empty": ("registry.k8s.io/pause:3.8", "trivy", "blind"),
     "by-tag": (f"{ECR}/nginx:1.27-alpine", "tag", "open"),
 }
 

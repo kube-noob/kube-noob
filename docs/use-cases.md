@@ -1577,13 +1577,16 @@ MEDIUM registry.example.com/web:1.4 was last scanned on 2026-11-02, 53 days ago
   `vulnerabilityreports` beside the pods and leave `-r` out.
 - An image is held to the reports by its digest. A report that names only the tag, or another digest, settles nothing:
   scan by digest, as in `trivy image NAME@sha256:... --platform linux/arm64`.
-- One digest can stand for an image for each processor, and a scanner reads one of them. So the report and the node have
-  to agree on it, and the Node objects belong in the export.
+- One digest can stand for an image for each platform, and a scanner reads one of them: linux/amd64, unless it is told.
+  So the report and the node have to agree on it, and the Node objects belong in the export. The Trivy Operator does not
+  say which one it read, so on Arm nodes its reports settle nothing.
 - `--max-age` is how many days old a scan may be, and its data where the report says how old they were. The default is 7.
   Grype says it, and Trivy does not.
 - A scan that recognised no package is a finding of its own, and so is one of a system the scanner has no list for, such
   as Fedora with Trivy. Such a report has no holes in it either.
-- An SBOM and a report of a directory are no scan of an image.
+- An SBOM and a report of a directory are no scan of an image, and a scan written as CycloneDX does not say what the
+  scanner could not look at. Give the scanner's own JSON.
+- What `--accept` keeps holds for that scan and that reason. An old scan is asked about again every month.
 - An image whose system gets no more advisories is one too: a new hole is in no list for it.
 
 It exits 0 when every running image was scanned in time, 1 when one was not and 5 when the files do not settle it. It

@@ -45,19 +45,22 @@ _ACS_BLIND = {
     "OS_CVES_UNAVAILABLE": "it has no list of holes for the image's operating system",
     "LANGUAGE_CVES_UNAVAILABLE": "it has no list of holes for the image's language packages",
 }
-#: The systems Trivy has advisories for (pkg/detector/ospkg/detect.go, v0.68.2), by its own names and the older ones
+#: The systems Trivy has advisories for (pkg/detector/ospkg/detect.go, v0.76.1), by its own names and the older ones
 _TRIVY_SYSTEMS = {
     "alpine", "alma", "amazon", "azurelinux", "bottlerocket", "cbl-mariner", "debian", "ubuntu", "redhat", "centos",
     "rocky", "oracle", "opensuse", "opensuse-tumbleweed", "opensuse-leap", "sles", "slem", "photon", "wolfi",
     "chainguard", "echo", "minimos", "coreos", "opensuse.leap", "opensuse.tumbleweed", "suse linux enterprise micro",
     "suse linux enterprise server",
 }  # fmt: skip
+#: One without packages of its own: everything in it is a language's (OSType.HasOSPackages)
+_NO_PACKAGES = {"activestate"}
 
 _LIMITS = [
     "It says whether somebody looked, and not what they found: `vuln report` does that.",
     "The time of a scan and the image it is of are the report's word, and what runs is the node's.",
-    "Trivy and Grype say which processor their image was for. A report that does not is taken to be for the one that "
-    "runs, unless the nodes have several.",
+    "Trivy and Grype say which platform their image was for. A report that does not, as one of the Trivy Operator or "
+    "of RHACS, is taken to be for linux/amd64, which a scanner reads unless it is told. The variant of an Arm "
+    "processor is not compared.",
     "A Trivy report with a list of packages and no hole looks the same whether its vulnerability scanner ran or not "
     "(--scanners secret --list-all-pkgs).",
     "A Trivy report does not say how old its data were. A scan of today can be held to data of last year when the "
@@ -80,7 +83,7 @@ class Scan:
     ended: str = ""  # the system that gets no more advisories
     unsure: str = ""  # why the report does not say whether it read anything
     sbom: bool = False
-    arch: str = ""
+    platform: str = ""  # as in linux/arm64
     other: str = ""  # what it is a report of, when that is no image
 
 
@@ -90,7 +93,7 @@ class _Image:
 
     ids: set[str]
     names: set[str]
-    arch: str = ""
+    platform: str = ""
     where: list[str] = field(default_factory=list)
     asked: set[str] = field(default_factory=set)  # digests that were asked for and that the node does not give it
     bare: bool = False  # it is known by its own id only, which no registry serves
@@ -137,29 +140,30 @@ def _tag(text: str) -> str:
     return f"{ref.registry}/{ref.repository}:{ref.tag or 'latest'}"
 
 
-def _trivy_blind(system: str, classes: Iterable[str], found: bool) -> str:
-    """Why Trivy could not have seen a hole. ``classes`` are the kinds of result in the report."""
-    held = set(classes)
-    if system and system not in ("none", "unknown"):
-        if system not in _TRIVY_SYSTEMS:
-            return f"the image's system is {system}, for which Trivy has no list of holes"
-        if "os-pkgs" not in held:
-            return f"it knows the image's system, {system}, and did not look at its packages"
-        return ""
-    return "" if "lang-pkgs" in held or found else "it recognised no package in the image"
+def _trivy_saw(system: object, classes: Iterable[str]) -> tuple[str, str]:
+    """Why Trivy could not have seen a hole, and why that is not known. ``classes`` are the kinds of result it has."""
+    name, held = system.lower() if isinstance(system, str) else "", set(classes)
+    if name in ("none", "unknown"):
+        return "", "it found packages and no system to look them up for"
+    if not name or name in _NO_PACKAGES:
+        return "" if "lang-pkgs" in held else "it recognised no package in the image", ""
+    if name not in _TRIVY_SYSTEMS:
+        return f"the image's system is {name}, for which Trivy has no list of holes", ""
+    if "os-pkgs" not in held:
+        return f"it knows the image's system, {name}, and did not look at its packages", ""
+    return "", ""
 
 
 def of_report(source: str, r: ScanReport) -> Scan:
     says = r.says
     blind, unsure, other = "", "", ""
-    # An SBOM in CycloneDX has a list of holes as well, and it is empty.
-    sbom = r.sbom or (r.format in ("cyclonedx", "spdx") and not r.findings)
+    # In CycloneDX an SBOM has a list of holes as well, and a scan does not say what it could not look at.
+    sbom = r.sbom or r.format in ("cyclonedx", "spdx")
     kind = says.get("artifact")
     if r.format == "trivy":
         if kind not in (None, "", "container_image"):
             other = str(kind)
-        system = says.get("system")
-        blind = _trivy_blind(system.lower() if isinstance(system, str) else "", says.get("classes") or [], False)
+        blind, unsure = _trivy_saw(says.get("system"), says.get("classes") or [])
     elif r.format == "grype":
         if kind not in (None, "", "image"):
             other = str(kind)
@@ -174,15 +178,14 @@ def of_report(source: str, r: ScanReport) -> Scan:
             blind = "it lists no component of the image"
         if "OS_CVES_STALE" in notes:
             unsure = "it says that its list of holes for the image's system is stale"
-    if r.incomplete:
-        unsure = "it says itself that it is not complete"
     ended = " ".join(x for x in r.image.distro or () if x)
-    arch = says.get("arch")
+    arch, on = says.get("arch"), says.get("os")
+    platform = f"{on if isinstance(on, str) and on else 'linux'}/{arch}" if isinstance(arch, str) and arch else ""
     return Scan(
         source, r.format, _hashes([*r.image.digests, r.image.image_id, says.get("manifest")], r.image.names),
         frozenset(t for t in (_tag(n) for n in r.image.names) if t), moment(says.get("made")),
         moment(says.get("data")), blind, ended if says.get("ended") is True else "", unsure, sbom,
-        arch if isinstance(arch, str) else "", other,
+        platform, other,
     )  # fmt: skip
 
 
@@ -204,10 +207,10 @@ def of_object(o: Obj) -> Scan | None:
     found = held.get("vulnerabilities")
     rows = [v for v in found if isinstance(v, dict)] if isinstance(found, list) else []
     blind, unsure = "", ""
-    if family.lower() in ("", "none", "unknown"):
-        unsure = "" if rows else "it names no system and no finding"
-    else:
-        blind = _trivy_blind(family.lower(), ["os-pkgs"], False)
+    if family:
+        blind, unsure = _trivy_saw(family, ["os-pkgs", "lang-pkgs"])
+    elif not rows:
+        unsure = "it names no system and no finding"
     who = f"{o['kind']} {running._sub(o, 'metadata', 'namespace') or '-'}/{running._sub(o, 'metadata', 'name')}"
     ended = f"{family} {version}".strip() if running._sub(held, "os", "eosl") is True else ""
     made = moment(held.get("updateTimestamp"))
@@ -217,7 +220,7 @@ def of_object(o: Obj) -> Scan | None:
 
 def _images(boxes: Iterable[running.Box]) -> list[_Image]:
     """The images that run. Two digests that one node gives one image are one image, and so are the same digests on
-    another node, for the same processor: an index stands for an image for each."""
+    another node of the same platform: an index stands for an image for each."""
     parent: dict[tuple[str, str], tuple[str, str]] = {}
 
     def root(k: tuple[str, str]) -> tuple[str, str]:
@@ -230,9 +233,9 @@ def _images(boxes: Iterable[running.Box]) -> list[_Image]:
     held = []
     for b in boxes:
         own = _hashes([b.ran])
-        # What a node lists beside the digest counts where the processor is known.
-        ids = own | (_hashes(b.given) if b.arch or b.given <= own else frozenset())
-        keys = [(b.arch, i) for i in sorted(ids)]
+        # What a node lists beside the digest counts where its platform is known.
+        ids = own | (_hashes(b.given) if b.platform or b.given <= own else frozenset())
+        keys = [(b.platform, i) for i in sorted(ids)]
         for k in keys[1:]:
             parent[root(k)] = root(keys[0])
         held.append((b, ids, keys))
@@ -240,15 +243,15 @@ def _images(boxes: Iterable[running.Box]) -> list[_Image]:
     for b, ids, keys in held:
         if not keys:
             continue
-        image = out.setdefault(root(keys[0]), _Image(set(), set(), b.arch))
+        image = out.setdefault(root(keys[0]), _Image(set(), set(), b.platform))
         image.ids |= ids
         image.names.add(b.asked if b.pinned else b.tag)
         image.where.append(b.where)
-        image.bare |= not b.given
+        image.bare |= b.bare
         image.asked |= _hashes([b.pinned]) if b.pinned else set()
     for image in out.values():
         image.asked -= image.ids
-    return sorted(out.values(), key=lambda i: (i.label, i.digest, i.arch))
+    return sorted(out.values(), key=lambda i: (i.label, i.digest, i.platform))
 
 
 def _ago(then: datetime, now: datetime) -> str:
@@ -285,9 +288,7 @@ class _Scans:
         return list({id(s): s for n in sorted(names) for s in self.by_tag.get(_tag(n), [])}.values())
 
 
-def _judge(
-    image: _Image, scans: _Scans, now: datetime, most: timedelta, arches: set[str]
-) -> tuple[_Verdict, list[str]]:
+def _judge(image: _Image, scans: _Scans, now: datetime, most: timedelta) -> tuple[_Verdict, list[str]]:
     """What the best of the scans of an image is worth, and what is worth knowing beside it."""
     mine = scans.of(image.ids)
     if not mine:
@@ -309,10 +310,10 @@ def _judge(
             "never", "high", f"{image.label} runs, and no report is of it",
             "Nobody who reads these scans sees this image, so its holes are in no list.",
             f"Scan it by its digest: trivy image -f json --list-all-pkgs NAME@{image.digest}"
-            + (f" --platform linux/{image.arch}" if image.arch else "") if not image.bare else
+            + (f" --platform {image.platform}" if image.platform else "") if not image.bare else
             "Scan it. The node knows it by its own id only, which no registry serves, so scan it there or push it.",
         ), []  # fmt: skip
-    verdicts = [_one(image, s, now, most, arches) for s in mine]
+    verdicts = [_one(image, s, now, most) for s in mine]
     rank = ("covered", "old-data", "old", "open", "blind")
     best = min(range(len(mine)), key=lambda i: (rank.index(verdicts[i].kind), -(mine[i].made or _LONG_AGO).timestamp()))
     if verdicts[best].kind != "covered":
@@ -333,26 +334,35 @@ def _judge(
 _LONG_AGO = datetime(1971, 1, 1, tzinfo=UTC)
 
 
-def _one(image: _Image, s: Scan, now: datetime, most: timedelta, arches: set[str]) -> _Verdict:
+def _one(image: _Image, s: Scan, now: datetime, most: timedelta) -> _Verdict:
     label, days = image.label, most // _DAY
-    found = _worth(image, s, now, most, label, days, arches)
+    found = _worth(image, s, now, most, label, days)
     when = [f"{t:%Y-%m-%dT%H:%M:%SZ}" if t else "" for t in (s.made, s.data)]
-    found.of = (s.source, *when, s.blind, s.unsure, found.detail if found.kind == "open" else "")
+    # What is old was accepted for a month: after that it is asked about again.
+    oldest = min(t for t in (s.made, s.data, now) if t)
+    months = str((now - oldest).days // 30) if found.kind in ("old", "old-data") else ""
+    found.of = (s.source, *when, s.blind, s.unsure, months, found.detail if found.kind == "open" else "")
     return found
 
 
-def _worth(image: _Image, s: Scan, now: datetime, most: timedelta, label: str, days: int, arches: set[str]) -> _Verdict:
+def _worth(image: _Image, s: Scan, now: datetime, most: timedelta, label: str, days: int) -> _Verdict:
     if s.sbom:
-        return _Verdict("open", detail=f"{s.source} lists packages and no hole: an SBOM, or a scan that found none")
-    if s.arch and image.arch and s.arch != image.arch:
-        why = f"is of the image for {s.arch}, and it runs on {image.arch}. One digest can stand for both"
-        return _Verdict("open", detail=f"{s.source} {why}: scan it with --platform linux/{image.arch}")
-    if s.arch and not image.arch:
-        why = f"is of the image for {s.arch}, and the files do not say which processor it runs on"
-        return _Verdict("open", detail=f"{s.source} {why}: export the Node objects too")
-    if not s.arch and len(arches) > 1:
-        why = f"does not say for which processor, and the nodes have {' and '.join(sorted(arches))}"
-        return _Verdict("open", detail=f"{s.source} {why}")
+        return _Verdict(
+            "open",
+            detail=f"{s.source} is an SBOM, or a scan in the format of one, which does not say "
+            "what the scanner could not look at: give the scanner's own JSON",
+        )
+    if not image.platform:
+        why = "the files do not say which platform it runs on, and one digest can stand for an image for each"
+        return _Verdict("open", detail=f"{s.source} may be of another one: {why}. Export the Node objects too")
+    if (s.platform or "linux/amd64") != image.platform:
+        of = (
+            f"is of the image for {s.platform}"
+            if s.platform
+            else ("does not say for which platform, and a scanner reads the image for linux/amd64 unless it is told")
+        )
+        why = f"{of}. It runs on {image.platform}, and one digest can stand for both"
+        return _Verdict("open", detail=f"{s.source} {why}: scan it with --platform {image.platform}")
     if s.blind:
         return _Verdict(
             "blind", "high", f"{label} was scanned, and the scanner could not have seen a hole",
@@ -407,15 +417,14 @@ def report(
     if pods and not boxes and not left.unsettled:
         left.open("the pods have no container", "-")
     images, index = _images(boxes), _Scans(scans)
-    arches = {a for o in objects if o.get("kind") == "Node" and (a := running._Node(o).arch)}
     found, counts = [], dict.fromkeys(("covered", "never", "blind", "old", "old-data", "ended", "open"), 0)
     aside: dict[str, list[str]] = {}
     for image in images:
-        verdict, more = _judge(image, index, at, most, arches)
+        verdict, more = _judge(image, index, at, most)
         counts[verdict.kind] += 1
         for m in more:
             aside.setdefault(m, []).append(image.label)
-        rests_on = digest_of([sorted(image.ids), image.arch, verdict.kind, *verdict.of])[7:19]
+        rests_on = digest_of([sorted(image.ids), image.platform, verdict.kind, *verdict.of])[7:19]
         key = f"{verdict.kind}={image.label}@{rests_on}"
         if verdict.kind == "open":
             for w in image.where:

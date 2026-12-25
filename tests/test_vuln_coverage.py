@@ -47,13 +47,16 @@ def grype(digest: str = A, days: float = 1, data: float | None = 1, **more: Any)
             "descriptor": {"name": "grype", "timestamp": ago(days), "db": db}, **more}  # fmt: skip
 
 
-def node(name: str, arch: str, *digests: str) -> Obj:
+def node(name: str, arch: str, *digests: str, system: str = "linux") -> Obj:
     names = [*(f"registry.example.com/web@{d}" for d in digests), WEB]
-    status = {"images": [{"names": names}], "nodeInfo": {"architecture": arch}}
+    status = {"images": [{"names": names}], "nodeInfo": {"architecture": arch, "operatingSystem": system}}
     return {"apiVersion": "v1", "kind": "Node", "metadata": {"name": name}, "status": status}
 
 
 def run(objects: list[Obj], *docs: Any, accept: Any = (), max_age: int = 7) -> Obj:
+    """The pods run on one linux/amd64 node, unless the objects have nodes of their own."""
+    if not any(o.get("kind") == "Node" for o in objects):
+        objects = [*objects, node("n1", "amd64")]
     files = [("export.json", load_documents(json.dumps({"apiVersion": "v1", "kind": "List", "items": objects})))]
     held = [(f"r{i}.json", reports.parse(json.dumps(d), f"r{i}.json")) for i, d in enumerate(docs)]
     return coverage.report(files, held, accept, max_age, NOW)
@@ -119,8 +122,13 @@ def test_one_digest_stands_for_an_image_for_each_processor() -> None:
     assert kinds(r) == {"open": 1} and "--platform linux/arm64" in said(r)
     assert kinds(run(both, of("amd64"))) == {"covered": 1, "open": 1}
     assert kinds(run(both, of("amd64"), of("arm64"))) == {"covered": 2}
-    assert kinds(run([pod()], of("amd64"))) == {"open": 1}, "the node is not in the files"
-    assert kinds(run(both, trivy())) == {"open": 2}, "the report does not say, and there are two"
+    r = run([pod(), node("another", "amd64")], of("amd64"))
+    assert kinds(r) == {"open": 1} and "Export the Node objects too" in said(r)
+    assert kinds(run(both, trivy())) == {"covered": 1, "open": 1}, "a report that does not say is of linux/amd64"
+    arm = [pod(), node("n1", "arm64", A)]
+    assert kinds(run([*arm, operator()])) == {"open": 1}, "the Operator reads the image for amd64"
+    windows = [{**pod("win"), "spec": {**pod()["spec"], "nodeName": "n3"}}, node("n3", "amd64", A, system="windows")]
+    assert kinds(run([*windows, *both], of("amd64"), of("arm64"))) == {"covered": 2, "open": 1}
     assert kinds(run([pod(), node("n1", "arm64", A)], grype(source={"type": "image", "target": {
         "manifestDigest": A, "architecture": "arm64"}}))) == {"covered": 1}  # fmt: skip
 
@@ -180,7 +188,11 @@ def test_a_scanner_that_read_nothing_is_not_a_clean_image() -> None:
     r = run([pod()], fedora)
     assert kinds(r) == {"blind": 1} and "fedora, for which Trivy has no list" in said(r)
     fedora["Metadata"]["OS"] = {"Family": "none"}
+    assert kinds(run([pod()], fedora)) == {"open": 1}, "packages of a system it did not recognise"
+    fedora["Metadata"]["OS"] = None
     assert kinds(run([pod()], fedora)) == {"covered": 1}, "an image without a system, and with programs"
+    fedora["Metadata"]["OS"] = {"Family": "activestate"}
+    assert kinds(run([pod()], fedora)) == {"covered": 1}, "a system without packages of its own"
     empty = grype(distro={})
     assert kinds(run([pod()], empty)) == {"open": 1}
     empty["descriptor"]["db"]["status"]["valid"] = False
@@ -227,11 +239,11 @@ def test_an_sbom_is_no_scan() -> None:
         "type": "container", "name": WEB, "version": A}},
         "components": [{"type": "library", "name": "bash", "version": "5"}]}  # fmt: skip
     r = run([pod()], bom)
-    assert coverage.exit_code(r) == 5 and "an SBOM, or a scan that found none" in said(r)
+    assert coverage.exit_code(r) == 5 and "is an SBOM, or a scan in the format of one" in said(r)
     assert kinds(run([pod()], {**bom, "vulnerabilities": []})) == {"open": 1}, "as Trivy writes an SBOM"
     hole = {"id": "CVE-2026-1", "ratings": [{"severity": "high"}], "affects": [{"ref": "b"}]}
     bom["components"][0]["bom-ref"] = "b"
-    assert kinds(run([pod()], {**bom, "vulnerabilities": [hole]})) == {"covered": 1}
+    assert kinds(run([pod()], {**bom, "vulnerabilities": [hole]})) == {"open": 1}, "it does not say what it missed"
 
 
 # -- the Trivy Operator ------------------------------------------------------------------------------------------------
@@ -263,6 +275,14 @@ def test_the_operators_reports_are_read_from_the_export() -> None:
 # -- the rest ----------------------------------------------------------------------------------------------------------
 
 
+def test_what_to_do_about_an_image_without_a_digest() -> None:
+    def fix(image_id: str) -> str:
+        return str(run([pod(imageID=image_id)])["findings"][0]["fix"])
+
+    assert "by its own id only" in fix(f"docker://{B}")
+    assert f"NAME@{B} --platform linux/amd64" in fix(f"other.example.com/x@{B}")
+
+
 def test_pods_that_say_nothing_are_open() -> None:
     assert coverage.exit_code(run([pod(imageID="")], trivy())) == 5
     done = pod("job", digest=B)
@@ -285,6 +305,11 @@ def test_what_is_accepted_is_that_scan_and_that_reason() -> None:
     old = run([pod()], trivy(days=8))["findings"][0]["acceptAs"]
     assert run([pod()], trivy(days=8), accept=[old])["verdict"] == "covered"
     assert coverage.exit_code(run([pod()], trivy(days=900), accept=[old])) == 1
+    held = [("export.json", load_documents(json.dumps(pod())))]
+    held += [("nodes.json", load_documents(json.dumps(node("n1", "amd64"))))]
+    scan = [("r0.json", reports.parse(json.dumps(trivy(days=8)), "r0.json"))]
+    assert coverage.report(held, scan, [old], 7, NOW + timedelta(days=20))["verdict"] == "covered"
+    assert coverage.report(held, scan, [old], 7, NOW + timedelta(days=40))["verdict"] == "gaps", "after a month"
     ahead = run([pod()], trivy(days=-3))["notDetermined"][0]["acceptAs"]
     assert coverage.exit_code(run([pod()], trivy(CreatedAt=None), accept=[ahead])) == 5
 
@@ -314,7 +339,8 @@ def test_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     (tmp_path / "scans").mkdir()
     fresh = {**trivy(), "CreatedAt": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
     (tmp_path / "scans" / "web.json").write_text(json.dumps(fresh))
-    (tmp_path / "pods.json").write_text(json.dumps(pod()))
+    held = {"apiVersion": "v1", "kind": "List", "items": [pod(), node("n1", "amd64")]}
+    (tmp_path / "pods.json").write_text(json.dumps(held))
     given = ["vuln", "coverage", "-f", str(tmp_path / "pods.json")]
     assert main([*given, "-r", str(tmp_path / "scans")]) == 0
     assert "1 images in 1 pods" in capsys.readouterr().out
