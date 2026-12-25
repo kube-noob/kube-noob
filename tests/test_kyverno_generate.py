@@ -887,3 +887,51 @@ def test_a_path_that_leaves_the_output_directory_through_a_linked_directory_is_r
     with pytest.raises(ValueError, match="through a link"):
         kg.write(run(config_map(data={}), [SPACE]), out, yaml.safe_dump)
     assert list(elsewhere.iterdir()) == []
+
+
+# -- a document that is no object, and a namespace no file gives -----------------------------------------------------
+
+
+def test_a_document_that_is_no_object_is_said_and_leaves_no_clean_run() -> None:
+    odd: list[Any] = [
+        [SPACE], "text", {"apiVersion": "v1", "Kind": "Namespace", "metadata": {"name": "typo"}},
+        {"apiVersion": "v1", "kind": "Namespace"}, {"apiVersion": "v1", "kind": "Namespace", "metadata": {}},
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": 0}},
+        {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": ["x"]}},
+    ]  # fmt: skip
+    report = kg.materialize([policy(config_map(data={}))], kg.FileSource([SPACE, *odd]))
+    assert only(report).outcome == "generated"
+    assert len(report["unread"]) == 7 and "document 2 of the manifests is no object: it is a list" in report["unread"]
+    assert kg.exit_code(report) == 5
+
+
+def test_an_object_whose_name_the_server_makes_up_is_a_trigger_of_no_known_name() -> None:
+    nameless: Obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"generateName": "team-"}}
+    row = only(run({**config_map(data={}), "namespace": "shop"}, [nameless]))
+    assert (row.outcome, row.trigger) == ("generated", "Namespace/team-*")
+    row = only(run(config_map(data={}), [nameless]))
+    assert row.outcome == "refused" and "which the API server makes up" in row.reason
+
+
+def test_a_custom_object_without_a_namespace_is_read_by_the_scope_of_its_kind() -> None:
+    probe: Obj = {"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": "x"}}
+
+    def crd(scope: str) -> Obj:
+        return {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+                "metadata": {"name": "probes.kn.test"},
+                "spec": {"group": "kn.test", "scope": scope,
+                         "names": {"kind": "Probe", "plural": "probes"}}}  # fmt: skip
+
+    asks = {**config_map(data={"data": {"in": "{{ request.namespace }}"}}), "namespace": "shop"}
+    plain = {**config_map(data={}), "namespace": "shop"}
+
+    def said(gen: Obj, *beside: Obj, namespace: str = "") -> kg.Row:
+        return only(kg.materialize([policy(gen, ["Probe"])], kg.FileSource([probe, *beside], namespace)))
+
+    # Nothing says whether a Probe is of a namespace: an answer where it makes no difference, and else none.
+    assert said(plain).outcome == "generated"
+    assert said(asks).outcome == "refused" and "CustomResourceDefinition" in said(asks).reason
+    assert said(asks, crd("Cluster")).objects[0]["data"] == {"in": ""}
+    assert "say which with -n" in said(asks, crd("Namespaced")).reason
+    assert said(asks, crd("Namespaced"), namespace="team-a").objects[0]["data"] == {"in": "team-a"}
+    assert said(asks, crd("Cluster"), namespace="team-a").objects[0]["data"] == {"in": ""}

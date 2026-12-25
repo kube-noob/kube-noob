@@ -1354,7 +1354,8 @@ def _holds_only_the_policies(text: str, doc: dict[str, Any]) -> None:
     try:
         parsed = [d for d in sanitize.safe_load_all_bounded(text) if d is not None]
     except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
-        raise KubeNoobError(f"the enforcement file does not parse back, refused: {exc}") from exc
+        why = sanitize.yaml_problem(exc)
+        raise KubeNoobError(f"the enforcement file does not parse back, refused: {why}") from None
     expected = [p["policy"] for p in doc["policies"]]
     if parsed != expected or any(not isinstance(d, dict) or d.get("kind") != TP_KIND for d in parsed):
         raise KubeNoobError(

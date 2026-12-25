@@ -385,3 +385,10 @@ def test_a_number_alone_goes_into_a_foreach_through_json_and_a_map_as_it_is() ->
     assert kv.search("element", kv.with_element(data, found[3], 3)) == "t"
     with pytest.raises(kv.KyvernoError):
         kv.search("type(elementIndex)", kv.with_element(data, found[3], 3))
+
+
+def test_a_hash_no_system_in_fips_mode_works_out_is_not_followed() -> None:
+    for name in ("sha1", "md5"):
+        with pytest.raises(kv.NotFollowed, match="FIPS"):
+            kv.search(f"{name}('a')", {})
+    assert len(kv.search("sha256('a')", {})) == 64

@@ -1882,8 +1882,13 @@ def _wrap(rule: Obj, key: str) -> bool:
 
 
 def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
-    """``computeRules`` for the mutate rules: those written, then those Kyverno writes for the controllers of pods,
-    each with the rule it comes from, in the order Kyverno runs them."""
+    """The mutate rules of `computed`."""
+    return [(r, s) for r, s in computed(policy) if isinstance(r.get("mutate"), dict)]
+
+
+def computed(policy: Obj) -> list[tuple[Obj, str]]:
+    """``computeRules``: the rules written, then those Kyverno writes for the controllers of pods, each with the rule
+    it comes from, in the order Kyverno runs them."""
     spec = policy.get("spec") or {}
     rules = [r for r in spec.get("rules") or [] if isinstance(r, dict)]
     out = [(r, str(r.get("name"))) for r in rules]
@@ -1919,9 +1924,7 @@ def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
                 pairs = [(f"request.{o}.{part}", f"request.{o}.spec.jobTemplate.spec.template.{part}")
                          for part in ("spec", "metadata") for o in ("object", "oldObject")]  # fmt: skip
                 made.append((kc._replace(for_cron, pairs), name))
-    if made:
-        out = [(r, s) for r, s in out if not str(r.get("name")).startswith("autogen-")] + made
-    return [(r, s) for r, s in out if isinstance(r.get("mutate"), dict)]
+    return out + made
 
 
 # -- a policy, compiled ------------------------------------------------------------------------------------------------
@@ -2260,6 +2263,7 @@ def _refusals(policy: Obj, rule: Obj) -> None:
     }
     if extra:
         raise Refused(f"mutate.{sorted(extra)[0]}")
+    kc._own_name(policy, rule)
     kc._kyverno_takes(policy, {**rule, "validate": {}})
 
 

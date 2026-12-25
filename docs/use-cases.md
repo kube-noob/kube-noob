@@ -2749,7 +2749,7 @@ file with the same key twice is a usage error: kubectl takes the last of the two
 take the policy at all, so the file does not say one thing.
 
 A rule is followed exactly or it is refused for that trigger, with the reason, and a refusal is never taken for
-nothing to do:
+nothing to do. Refused is:
 
 - a context entry that asks an image registry or reads Kyverno's own cache. A `variable` is worked out, and a
   ConfigMap or a call of the API server is answered by the objects given: one that is not among the files may be in
@@ -2766,8 +2766,12 @@ nothing to do:
   a list with one inside;
 - an expression that tells a whole number held as an integer from one held as a float, such as
   `request.object.spec.replicas > `2``: Kyverno's controller and its command line differ there;
-- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()` and `x509_decode()`, a `$( )` reference, and a rule of
-  a namespaced `Policy`;
+- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()`, `x509_decode()`, `sha1()` and `md5()` (kube-noob has
+  no hash that a system in FIPS mode refuses), a `$( )` reference, and a rule of a namespaced `Policy`;
+- a document among the manifests that is no object: a list, one without a kind or without a name. It is named, and
+  the answer is exit 5;
+- an object of a custom kind that names no namespace, where the namespace makes a difference: give its
+  CustomResourceDefinition with the files, and the namespace with `-n`;
 - two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
   `foreach` that makes one resource twice differently under `synchronize`;
 - a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its

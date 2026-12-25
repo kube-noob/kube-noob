@@ -34,6 +34,7 @@ import html
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -134,23 +135,181 @@ def yaml_nesting_ok(text: str, limit: int = MAX_YAML_DEPTH) -> bool:
                     return False
             elif isinstance(event, _YAML_CLOSE):
                 depth -= 1
-    except yaml.YAMLError:
+    except (yaml.YAMLError, *_PYTHONS):
         return True
     return True
 
 
+#: The names PyYAML gives its tokens, which it quotes in its messages
+_TOKENS = {str(t.id) for t in vars(yaml.tokens).values() if isinstance(t, type) and hasattr(t, "id")}
+_QUOTED = re.compile(r"'(<[a-z ]+>|[^'\\]|\\[tnr\\]|\\x[0-9a-f]{2})'|[\"']")
+#: What Python raises for a value PyYAML hands it. Its message names the value.
+_PYTHONS = (ValueError, LookupError, TypeError, AttributeError, OverflowError)
+_SORTS = {"int": "whole number", "float": "number", "bool": "truth value", "timestamp": "date", "binary": "base64"}
+
+
+_KINDS = {
+    type(None): "null",
+    dict: "a mapping",
+    list: "a list",
+    bool: "true or false",
+    int: "a number",
+    float: "a number",
+}
+
+
+def kind_of(value: object) -> str:
+    """What sort of thing a value is, where the value itself is nobody's business."""
+    return _KINDS.get(type(value), "a text")
+
+
+class BrokenYaml(yaml.YAMLError):
+    """A text that is no YAML, told without what it holds but for a single character (G669).
+
+    PyYAML's own message prints the line it stopped at, and quotes names from it. In a Secret that line is the value,
+    and an error ends up in a terminal, a build log or an agent's transcript. The line's number is enough to find it.
+    ``misfit`` is a text that is YAML, with a value that is not what its tag or its form says, such as a date without
+    such a day."""
+
+    def __init__(self, why: str, mark: Any = None, misfit: bool = False) -> None:
+        super().__init__(why + (f" (line {mark.line + 1}, column {mark.column + 1})" if mark is not None else ""))
+        self.misfit = misfit
+
+
+def yaml_problem(exc: BaseException) -> str:
+    """What is wrong with a text that is no YAML, and where, in the words of :class:`BrokenYaml`."""
+    return str(broken(exc)) if isinstance(exc, yaml.YAMLError) else str(exc)
+
+
+def broken(exc: BaseException) -> BrokenYaml:
+    if isinstance(exc, BrokenYaml):
+        return exc
+    if isinstance(exc, yaml.reader.ReaderError):
+        char = f"#x{exc.character:04x}" if isinstance(exc.character, int) else "a byte"
+        return BrokenYaml(f"unacceptable character {char}: {_unquoted(str(exc.reason))} (position {exc.position})")
+    said = [_unquoted(str(x)) for x in (getattr(exc, "problem", None), getattr(exc, "context", None)) if x]
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    return BrokenYaml(", ".join(said) or "it cannot be read", mark)
+
+
+def _unquoted(said: str) -> str:
+    """A message of PyYAML up to the first thing it quotes from the text: more than one character, and no token."""
+    for found in _QUOTED.finditer(said):
+        inner = found[1]
+        if inner is None or (inner[0] == "<" and len(inner) > 1 and inner not in _TOKENS):
+            return said[: found.start()].rstrip() + " ..."
+    return said
+
+
+def yaml_step(step: Callable[[], Any], loader: Any = None) -> Any:
+    """One step of a loader. An escape can name a character that there is none of, a directive a number too long."""
+    try:
+        return step()
+    except _PYTHONS:
+        raise BrokenYaml("an escape or a directive that cannot be", loader.get_mark() if loader else None) from None
+
+
+def yaml_construct(loader: Any, node: yaml.Node) -> Any:
+    """The value of one document. A value that does not fit its tag, or a date without such a day, is told by its line:
+    PyYAML lets Python's own error through, and that one names the value."""
+    try:
+        return loader.construct_document(node)
+    except _PYTHONS:
+        pass
+    mark, sort, left, seen = node.start_mark, "", [node], set()
+    while left:
+        at = left.pop()
+        if id(at) in seen:
+            continue
+        seen.add(id(at))
+        if isinstance(at, yaml.ScalarNode):
+            loader.constructed_objects, loader.recursive_objects = {}, {}
+            try:
+                loader.construct_object(at, deep=True)
+            except _PYTHONS:
+                mark, sort = at.start_mark, str(at.tag).rpartition(":")[2]
+                break
+            except yaml.YAMLError:
+                continue
+        elif isinstance(at, yaml.SequenceNode):
+            left += at.value[::-1]
+        elif isinstance(at, yaml.MappingNode):
+            left += [x for pair in at.value[::-1] for x in pair[::-1]]
+    raise BrokenYaml(f"a value is no {_SORTS.get(sort, 'value of its tag')}: quote it if it is a text", mark, True)
+
+
+def _documents(text: str, one: bool) -> list[Any]:
+    try:
+        loader = yaml_step(lambda: yaml.SafeLoader(text))
+        try:
+            if one:
+                node = yaml_step(loader.get_single_node, loader)
+                return [] if node is None else [yaml_construct(loader, node)]
+            out = []
+            while yaml_step(loader.check_node, loader):
+                out.append(yaml_construct(loader, yaml_step(loader.get_node, loader)))
+            return out
+        finally:
+            loader.dispose()
+    except yaml.YAMLError as exc:
+        raise broken(exc) from None
+
+
 def safe_load_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> Any:
-    """``yaml.safe_load`` with the nesting counted first. Raises ``YamlTooDeep`` (a ``ValueError``)."""
+    """``yaml.safe_load`` with the nesting counted first. Raises ``YamlTooDeep`` or ``BrokenYaml``."""
     if not yaml_nesting_ok(text, limit):
         raise YamlTooDeep(f"YAML nested too deeply (more than {limit} levels)")
-    return yaml.safe_load(text)
+    return next(iter(_documents(text, True)), None)
 
 
 def safe_load_all_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> list[Any]:
     """``yaml.safe_load_all`` with the nesting counted first, returned as a list so the count cannot be skipped."""
     if not yaml_nesting_ok(text, limit):
         raise YamlTooDeep(f"YAML nested too deeply (more than {limit} levels)")
-    return list(yaml.safe_load_all(text))
+    return _documents(text, False)
+
+
+def _odd_key(node: yaml.Node) -> bool:
+    left, seen = [node], set()
+    while left:
+        at = left.pop()
+        if id(at) in seen:
+            continue
+        seen.add(id(at))
+        if isinstance(at, yaml.SequenceNode):
+            left += at.value
+        elif isinstance(at, yaml.MappingNode):
+            if any(not isinstance(k, yaml.ScalarNode) for k, _ in at.value):
+                return True
+            left += [v for _, v in at.value]
+    return False
+
+
+def yaml_keys(text: str) -> list[set[str]]:
+    """The first keys of every document up to one that is broken, with those of a merge, and no look at any value. A
+    document with a mapping for a key has none: that is a template such as ``name: {{ .Values.name }}``, which nobody
+    can apply as it is."""
+    out: list[set[str]] = []
+    try:
+        loader = yaml_step(lambda: yaml.SafeLoader(text))
+        while yaml_step(loader.check_node, loader):
+            node = yaml_step(loader.get_node, loader)
+            keys: set[str] = set()
+            left, seen = [] if _odd_key(node) else [node], set()
+            while left:
+                at = left.pop()
+                if id(at) in seen:
+                    continue
+                seen.add(id(at))
+                if isinstance(at, yaml.SequenceNode) and at is not node:
+                    left += at.value
+                if isinstance(at, yaml.MappingNode):
+                    keys |= {str(k.value) for k, _ in at.value if isinstance(k, yaml.ScalarNode)}
+                    left += [v for k, v in at.value if k.tag == "tag:yaml.org,2002:merge"]
+            out.append(keys)
+    except yaml.YAMLError:
+        pass
+    return out
 
 
 class DuplicateKey(ValueError):

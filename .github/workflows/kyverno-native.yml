@@ -257,6 +257,9 @@ jobs:
           echo "${KYVERNO_INSTALL_SHA256}  /tmp/kyverno-install.yaml" | sha256sum -c -
           kubectl create -f /tmp/kyverno-install.yaml > /tmp/kyverno.out 2>&1 \
             || { echo "::error title=Kyverno install::$(tail -c 1500 /tmp/kyverno.out | tr '\n' ' ')"; exit 1; }
+          # Its own limit of 384 MiB is met by some rounds of made-up rules. With four times that, a round it still does
+          # not live through is told apart from one that only needs a little more.
+          kubectl -n kyverno set resources deploy/kyverno-admission-controller -c kyverno --limits=memory=1536Mi
           kubectl -n kyverno rollout status deploy/kyverno-admission-controller --timeout=300s
           mkdir -p /tmp/policies
           git -C /tmp/policies init -q

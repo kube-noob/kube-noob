@@ -2205,9 +2205,16 @@ def _admission_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 0
 
 
+def _blueprint_file(path: str) -> Any:
+    try:
+        return sanitize.safe_load_bounded(_read(path))
+    except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
+        raise ManifestError(f"the blueprint cannot be read: {exc}") from None
+
+
 def _blueprint_from_args(a: argparse.Namespace) -> dict[str, Any]:
     if a.blueprint:
-        data = yaml.safe_load(_read(a.blueprint)) or {}
+        data = _blueprint_file(a.blueprint) or {}
         if not isinstance(data, dict):
             raise ConfigError("blueprint file must contain a mapping")
         return data
@@ -5639,7 +5646,7 @@ def _unexpected(exc: BaseException) -> int:
 
     if os.environ.get("KUBE_NOOB_DEBUG"):
         print("".join(traceback.format_exception(exc)), end="", file=sys.stderr)
-    msg = sanitize.one_line(str(exc))[:500]
+    msg = sanitize.one_line(sanitize.yaml_problem(exc) if isinstance(exc, yaml.YAMLError) else str(exc))[:500]
     print(
         _error_line(
             f"error: unexpected {type(exc).__name__}: {msg} (a bug in kube-noob; set KUBE_NOOB_DEBUG=1 for the "
@@ -5986,7 +5993,7 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return fix_exit
 
     if a.cmd == "protocol":
-        bp = yaml.safe_load(_read(a.blueprint)) if a.blueprint else None
+        bp = _blueprint_file(a.blueprint) if a.blueprint else None
         out = kit.run_protocol(
             tk.ProtocolIn(
                 request=a.request,
@@ -7202,9 +7209,19 @@ def _yaml_files(paths: list[str]) -> list[tuple[str, str]]:
 
 
 def _objects_of(files: list[tuple[str, str]]) -> list[Any]:
-    from kube_noob.yamlio import load_documents
+    """The documents of some files, read as kubectl and Kyverno read them. One of Kyverno's own with a key twice is
+    refused: Kyverno does not take it, and the last of the two would be a policy or an exception nobody has."""
+    from kube_noob.yamlio import fmt_path, load_documents
 
-    return [d.data for _, text in files for d in load_documents(text, as_kubectl=True)]
+    out = []
+    for name, text in files:
+        for d in load_documents(text, as_kubectl=True):
+            if d.duplicate_keys and isinstance(d.data, dict) and "kyverno.io/" in str(d.data.get("apiVersion")):
+                path, line = d.duplicate_keys[0]
+                raise ConfigError(f"{name} line {line}: the key {fmt_path(path)} is there twice, and Kyverno does not "
+                                  "take the file")  # fmt: skip
+            out.append(d.data)
+    return out
 
 
 def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
