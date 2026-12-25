@@ -42,6 +42,9 @@ MAX_SOURCE = 100_000
 #: Steps one evaluation may take. The API server has a cost budget of its own; this only keeps a hostile expression
 #: from running for ever.
 MAX_STEPS = 2_000_000
+#: The largest power of ten a quantity may be written with and still be followed. Kubernetes holds any; a number of
+#: a hundred thousand digits is held here, and one of two thousand million is not.
+MAX_EXPONENT = 100_000
 #: Steps of matching and searching inside one expression: past them it is not said.
 MAX_WORK = 12_000_000
 _INT_MIN, _INT_MAX, _UINT_MAX = -(2**63), 2**63 - 1, 2**64 - 1
@@ -153,7 +156,7 @@ def _quantity(text: str) -> tuple[Fraction, tuple[int, int] | None]:
         base, exponent = 10, int(suffix[1:])
         if not _INT_MIN <= exponent <= _INT_MAX:
             raise CelError("unable to parse quantity's suffix")
-        if abs(exponent) > 4000:
+        if abs(exponent) > MAX_EXPONENT:
             raise Unsupported(f"a quantity with the exponent {exponent}")
     else:
         raise CelError("unable to parse quantity's suffix")

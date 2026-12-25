@@ -530,6 +530,14 @@ class _Pattern:
         return f"((type({v}) == list ? {v} : [{v}]).all({e}, {leaf(pattern, e, self.how)}) ? {PASS} : {failed})"
 
     def array(self, pattern: list[Any], v: str) -> str:
+        # The walk of a list reads the text of each item's error to tell a skip, whatever anchor the list is beneath.
+        saved, self.typed = self.typed, 0
+        try:
+            return self._array(pattern, v)
+        finally:
+            self.typed = saved
+
+    def _array(self, pattern: list[Any], v: str) -> str:
         if not pattern:
             return str(FAIL)
         first = pattern[0]
@@ -616,14 +624,19 @@ class _Pattern:
                 body = let(held[i], made, f"({stop} ? {held[i]} : {body})")
         return body
 
+    def _beneath(self, kind: str) -> int:
+        """How the text of an error is read beneath a key of this kind: by nobody (more than 0) or by Kyverno (0).
+
+        A conditional or a global anchor gives the error its kind, and an existence anchor throws it away for one of
+        its own. An equality anchor hands the error up as it is, to a walk that looks into its text first."""
+        return self.typed + 1 if kind in {"()", "<", "^"} else 0 if kind == "=" else self.typed
+
     def handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
-        # Beneath a conditional or a global anchor Kyverno gives the error its kind, and beneath an existence anchor
-        # it throws the error away: what the error quotes is read by nobody there.
-        self.typed += kind in {"()", "<", "^"}
+        saved, self.typed = self.typed, self._beneath(kind)
         try:
             return self._handler(kind, name, pattern, m, in_list)
         finally:
-            self.typed -= kind in {"()", "<", "^"}
+            self.typed = saved
 
     def _handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
         here, v = has(m, name), self.names.new("v")
@@ -675,6 +688,13 @@ class _Pattern:
         return f"(type({v}) == list ? {self.traced_array(pattern, v)} : {self.plain(FAIL)})"
 
     def traced_array(self, pattern: list[Any], v: str) -> str:
+        saved, self.typed = self.typed, 0
+        try:
+            return self._traced_array(pattern, v)
+        finally:
+            self.typed = saved
+
+    def _traced_array(self, pattern: list[Any], v: str) -> str:
         first = pattern[0]
         if not isinstance(first, dict):
             raise Refused("a pattern with a list inside a list, which Kyverno reads by position")
@@ -717,11 +737,11 @@ class _Pattern:
         return let(start, "[" + ", ".join(["0", *own]) + "]", first(0, start, []))
 
     def traced_handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
-        self.typed += kind in {"()", "<", "^"}
+        saved, self.typed = self.typed, self._beneath(kind)
         try:
             return self._traced_handler(kind, name, pattern, m, in_list)
         finally:
-            self.typed -= kind in {"()", "<", "^"}
+            self.typed = saved
 
     def _traced_handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
         here, v, r = has(m, name), self.names.new("v"), self.names.new("r")
@@ -798,29 +818,37 @@ def _quoted(v: str, names: _Names) -> str:
     )
 
 
-def skip_words(pattern: Any, v: str, names: _Names) -> str:
+def skip_words(pattern: Any, v: str, names: _Names, unread: bool = False) -> str:
     """Whether the object holds, at a leaf of the pattern, a value whose text has the words Kyverno tells a skip by.
 
     Kyverno puts the value that failed a leaf into its error (``resource value '%v' does not match``) and then reads
     the error's text to tell a skip, a failure and an error apart. So such an object "skips" a rule it fails. Where
-    the object has another shape than the pattern, the error names the types and quotes nothing. Beneath a
-    conditional or a global anchor the error is given its kind in so many words, beneath an existence anchor it is
-    thrown away for one that quotes nothing, and a negation anchor never looks at the value."""
+    the object has another shape than the pattern, the error names the types and quotes nothing. A conditional or a
+    global anchor gives the error its kind and an existence anchor throws it away, so beneath one the text is read by
+    nobody (``unread``), until the walk comes to a list or to an equality anchor, which read it first."""
     if isinstance(pattern, dict):
         parts = []
         for key, sub in pattern.items():
             tag, name = _anchor(str(key))
-            if tag in {"()", "<", "^", "X"}:
-                continue
-            parts.append(f"({has(v, name)} && {skip_words(sub, at(v, name), names)})")
-        return f"(type({v}) == map && ({' || '.join(parts) or 'false'}))"
+            if tag == "X":
+                continue  # a negation anchor never looks at the value
+            beneath = True if tag in {"()", "<", "^"} else False if tag == "=" else unread
+            if tag == "^" and isinstance(sub, list) and sub:
+                e = names.new("w")
+                items = " || ".join(skip_words(p, e, names, True) for p in sub)
+                inside = f"(type({at(v, name)}) == list && {at(v, name)}.exists({e}, {items}))"
+            else:
+                inside = skip_words(sub, at(v, name), names, beneath)
+            if inside != "false":
+                parts.append(f"({has(v, name)} && {inside})")
+        return f"(type({v}) == map && ({' || '.join(parts)}))" if parts else "false"
     if isinstance(pattern, list):
         if not pattern:
             return "false"
         e = names.new("w")
-        inside = " || ".join(skip_words(p, e, names) for p in pattern)
+        inside = " || ".join(skip_words(p, e, names, False) for p in pattern)
         return f"(type({v}) == list && {v}.exists({e}, {inside}))"
-    return _quoted(v, names)
+    return "false" if unread else _quoted(v, names)
 
 
 def pattern_status(pattern: Any, root: str, names: _Names | None = None, how: Reading | None = None) -> str:
@@ -1453,6 +1481,10 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     body = validate[which]
     if _has_variables(body):
         raise Refused("a pattern with a variable {{ }} or a reference $( ) in it")
+    if not cli and any(isinstance(v, dict) and None in v.values() for v in _values(body)):
+        # `kubectl apply` leaves such a key out of what it sends and `kubectl create` sends it, so the rule Kyverno
+        # ran is one of two, and the file does not say which. Kyverno's command line reads the file and keeps it.
+        raise Refused("a key of a pattern whose value is null, which kubectl apply drops and kubectl create keeps")
     # A failure is an error to Kyverno where an anchor's key was in no object it walked. An error refuses whatever
     # the rule's action is, unless the policy says failurePolicy: Ignore; a failure refuses only when it is enforced.
     can_error = which == "pattern" and uses(body, "()", "^")

@@ -127,7 +127,8 @@ def test_what_kyverno_fails_is_never_let_through() -> None:
     ],
 )
 def test_one_value_against_one_pattern(pattern: Any, value: Any, webhook: str, command_line: str) -> None:
-    assert _says({"a": pattern}, a=value) == webhook
+    if pattern is not None:  # a null as a value is not compiled for admission: see the test of that below
+        assert _says({"a": pattern}, a=value) == webhook
     assert _says({"a": pattern}, cli=True, a=value) == command_line
 
 
@@ -567,8 +568,24 @@ def test_an_old_object_with_kyvernos_skip_words_does_not_let_an_update_through()
 
 
 def test_a_quantity_this_reader_does_not_hold_is_not_compared_as_a_text() -> None:
-    c = kc.compile_policy(_policy(_rule({"pattern": {"data": {"limit": "!1e4001"}}})))[0]
+    c = kc.compile_policy(_policy(_rule({"pattern": {"data": {"limit": "!1e100001"}}})))[0]
     assert not c.objects and "exponent" in c.refused
+    # Up to a hundred thousand digits it is a number, as it is to Kubernetes and so to Kyverno.
+    big = _one(_policy(_rule({"pattern": {"a": "!1e4001"}})))
+    assert kc.status(big, vap.Request(_probe(a="10e4000")))[0] == "fail"
+    assert kc.status(big, vap.Request(_probe(a="1e4000")))[0] == "pass"
+    assert kc.status(_one(_policy(_rule({"pattern": {"a": "<1"}}))), vap.Request(_probe(a="1E-4001")))[0] == "pass"
+
+
+def test_a_null_value_in_a_pattern_is_not_compiled_for_admission() -> None:
+    # A real API server stores {"c": null} when the policy comes by `kubectl create` and {} when it comes by
+    # `kubectl apply`: what Kyverno ran is not in the file.
+    for body in ({"pattern": {"c": None}}, {"pattern": {"<(a)": None, "d": "5"}}, {"pattern": {"d": {"e": None}}},
+                 {"anyPattern": [{"a": "x"}, {"c": None}]}):  # fmt: skip
+        c = kc.compile_policy(_policy(_rule(body)))[0]
+        assert not c.objects and "kubectl apply drops" in c.refused, c.refused
+        assert kc.compile_policy(_policy(_rule(body)), cli=True)[0].objects  # the command line reads the file
+    assert kc.compile_policy(_policy(_rule({"pattern": {"k": [None]}})))[0].objects  # in a list it is kept by both
 
 
 def test_a_cronjob_alone_among_the_controllers_still_gets_its_rule() -> None:
