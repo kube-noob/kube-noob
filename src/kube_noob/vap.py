@@ -524,14 +524,24 @@ def pod_of(owner: Mapping[str, Any]) -> Obj | None:
     return {"apiVersion": "v1", "kind": "Pod", "metadata": about, "spec": at["spec"]}
 
 
-def admit(documents: Iterable[Any], policies: Sequence[Obj], bindings: Sequence[Obj], pods: bool = True) -> list[Obj]:
+def admit(
+    documents: Iterable[Any], policies: Sequence[Obj], bindings: Sequence[Obj], pods: bool = True,
+    beside: Iterable[Any] = (),
+) -> list[Obj]:  # fmt: skip
     """Each object among the documents as a request to create it, and what the policies do with it.
 
-    A Namespace among the documents gives the labels a namespace selector reads; any object may be the parameter a
-    binding names. With ``pods``, the pod of each controller is asked about as well, since the API server asks a
-    policy for pods about that pod and not about the Deployment."""
-    docs = [d for d in documents if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]
-    spaces = {str(meta(d).get("name")): d for d in docs if d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"}
+    A Namespace among the documents, or ``beside`` them, gives the labels a namespace selector reads; any object there
+    may be the parameter a binding names. With ``pods``, the pod of each controller is asked about as well, since the
+    API server asks a policy for pods about that pod and not about the Deployment."""
+
+    def objects(given: Iterable[Any]) -> list[Obj]:
+        return [d for d in given if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]
+
+    docs = objects(documents)
+    known = [*docs, *objects(beside)]
+    spaces = {
+        str(meta(d).get("name")): d for d in known if d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"
+    }
     rows: list[Obj] = []
     for d in docs:
         asked = [(d, "")]
@@ -540,7 +550,7 @@ def admit(documents: Iterable[Any], policies: Sequence[Obj], bindings: Sequence[
             asked.append((made, f"the pod of {d.get('kind')}/{meta(d).get('name')}"))
         for o, of in asked:
             space = spaces.get(str(meta(o).get("namespace") or ("default" if resource_of(o)[3] else "")))
-            told = decide_all(policies, bindings, Request(o, namespace=space), docs)
+            told = decide_all(policies, bindings, Request(o, namespace=space), known)
             row: Obj = {"kind": str(o.get("kind")), "name": str(meta(o).get("name") or meta(o).get("generateName")),
                         "namespace": str(meta(o).get("namespace") or ""), "outcome": told.outcome}  # fmt: skip
             if of:

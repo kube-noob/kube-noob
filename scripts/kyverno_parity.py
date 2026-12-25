@@ -238,8 +238,9 @@ class Maker:
 
 
 def fuzz(
-    kyverno: str, rounds: int, seed: int, anchors: str, totals: Counter[str], listed: dict[str, list[Any]]
-) -> None:
+    kyverno: str, rounds: int, seed: int, anchors: str, totals: Counter[str], listed: dict[str, list[Any]],
+    record: list[Any] | None = None,
+) -> None:  # fmt: skip
     import tempfile
 
     for n in range(rounds):
@@ -272,6 +273,12 @@ def fuzz(
             totals["rounds Kyverno gave no report for"] += 1
             listed["no report"].append([f"seed {seed + n}", told])
             continue
+        if record is not None:
+            name = policy["metadata"]["name"]
+            said = [[told.get((name, r["name"], "Probe", "default", o["metadata"]["name"]), "not matched")
+                     for o in objects] for r in rules]  # fmt: skip
+            bare = [{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}} for o in objects]
+            record.append({"seed": seed + n, "rules": [r["validate"] for r in rules], "objects": bare, "kyverno": said})
         compiled = {c.rule: c for c in kc.compile_policy(policy, cli=True)}
         for rule in rules:
             c = compiled[rule["name"]]
@@ -309,13 +316,20 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1, help="the seed of the first round")
     ap.add_argument("--anchors", default="=,X,<,plain", help="the anchors made-up patterns may use")
     ap.add_argument("--no-library", action="store_true", help="only the made-up rounds")
+    ap.add_argument("--record", type=Path, help="write what Kyverno said of the made-up rounds, for tests to replay")
     args = ap.parse_args()
     totals: Counter[str] = Counter()
     listed: dict[str, list[Any]] = {k: [] for k in (
         "LET THROUGH", "refused more", "cannot say", "same decision, other word", "other", "no report",
         "expected result not met")}  # fmt: skip
     tests = [] if args.no_library else sorted(args.library.glob("**/.kyverno-test/kyverno-test.yaml"))
-    fuzz(args.kyverno, args.fuzz, args.seed, args.anchors, totals, listed)
+    record: list[Any] | None = [] if args.record else None
+    fuzz(args.kyverno, args.fuzz, args.seed, args.anchors, totals, listed, record)
+    if args.record and record is not None:
+        said = subprocess.run([args.kyverno, "version"], capture_output=True, text=True, check=False).stdout
+        version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
+        doc = {"kyverno": version, "anchors": args.anchors, "rounds": record}
+        args.record.write_text(json.dumps(doc, separators=(",", ":")) + "\n", encoding="utf-8")
     for n, test in enumerate(tests):
         run_test(args.kyverno, test, totals, listed, args.only)
         if n % 50 == 49:

@@ -6712,8 +6712,8 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
     if not policies:
         raise ConfigError("no ValidatingAdmissionPolicy and no compiled Kyverno rule among the policy files")
     manifests = _objects_of(_yaml_files(a.file))
-    rows = vap.admit([*manifests, *[d for d in given if d not in native]], policies, bindings, not a.no_pods)
-    rows = [r for r in rows if r["kind"] not in {"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"}]
+    beside = [d for d in given if not kc.is_legacy(d) and d not in native]
+    rows = vap.admit(manifests, policies, bindings, not a.no_pods, beside)
     if not rows:
         raise ConfigError("no object among the manifests")
     counts: dict[str, int] = {}
