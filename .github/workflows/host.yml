@@ -7,6 +7,9 @@ on:
     paths:
       - "src/kube_noob/host.py"
       - "src/kube_noob/kubelet.py"
+      - "src/kube_noob/node_runtime.py"
+      - "src/kube_noob/nodes.py"
+      - "src/kube_noob/audit/quantity.py"
       - "scripts/host_node_test.py"
       - "scripts/kubelet_kind_test.py"
       - ".github/workflows/host.yml"
@@ -24,7 +27,7 @@ concurrency:
 jobs:
   kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

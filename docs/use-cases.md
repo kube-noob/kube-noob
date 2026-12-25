@@ -2218,8 +2218,9 @@ node down, because nothing was set aside for the node itself. No manifest shows 
 ```bash
 cat /proc/cmdline > cmdline                                                    # on the node
 grep -H . /sys/devices/system/cpu/vulnerabilities/* > holes.txt                # on the node
+cat /sys/kernel/security/lsm > lsm                                             # on the node
 kubectl get --raw /api/v1/nodes/NODE/proxy/configz > configz.json
-kube-noob posture host --kernel-cmdline cmdline --vulnerabilities holes.txt --configz configz.json
+kube-noob posture host --kernel-cmdline cmdline --vulnerabilities holes.txt --security-modules lsm --configz configz.json
 
 oc get machineconfigs -o yaml > mc.yaml && kube-noob posture host -f mc.yaml   # before a node has it
 ```
@@ -2232,11 +2233,13 @@ MEDIUM one pod can take every process number of the node
 ```
 
 - **The kernel's command line:** switches for holes of the processor, SELinux, AppArmor, auditing, address randomization,
-  write protection of the kernel, SMEP and SMAP. It is read as the kernel reads it: the last of two counts, and what comes
-  after `--` does not. Other arguments are never printed.
-- **Whether a switch matters here:** the kernel says of each hole whether it is open. A switch that leaves nothing open on
-  this processor is told and is no finding. A hole that is open although nobody asked for it, for want of newer microcode,
-  is one low finding: accept it if it is your provider's to mend. Without that file the answer is not determined.
+  write protection of the kernel, SMEP and SMAP. Other arguments are never printed.
+- **Whether a switch matters here:** the kernel says of each hole whether it is open. A switch for a hole this processor
+  does not have is told and is no finding. A hole that is open although no argument explains it, mostly for want of newer
+  microcode, is one low finding. Virtual machines of cloud providers often have one: accept it if it is theirs to mend.
+  Without that file the answer is not determined.
+- **Whether SELinux or AppArmor is left:** `selinux=0` is nothing to a node that runs AppArmor, and `apparmor=1` starts
+  nothing. The list of modules that run settles it. Whether SELinux enforces is what `getenforce` says.
 - **A node its pods can starve:** no memory in `systemReserved` or `kubeReserved`, no `podPidsLimit` and no `pid` set
   aside, a limit on all pods that is not enforced, and an `evictionHard` that names some signals and so switches the
   others off. A cluster as kubeadm makes it has the first two. Whether an amount is enough is not judged.

@@ -3947,8 +3947,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "this processor open. A MachineConfig that asks for such arguments is found before a node has them. And a "
         "kubelet that sets nothing aside lets the pods use up the node's memory and process numbers. Offline: it reads "
         "files only and runs nothing on a node. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, "
-        "5 not determined. Example: kube-noob posture host --kernel-cmdline cmdline --vulnerabilities holes.txt "
-        "--configz configz.json",
+        "4 refused input, 5 not determined. Example: kube-noob posture host --kernel-cmdline cmdline --vulnerabilities "
+        "holes.txt --security-modules lsm --configz configz.json",
     )
     pho.add_argument(
         "--kernel-cmdline", default=None, metavar="FILE", help="the kernel's command line: cat /proc/cmdline"
@@ -3958,6 +3958,13 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=None,
         metavar="FILE",
         help="what the kernel says of the processor's holes: grep -H . /sys/devices/system/cpu/vulnerabilities/*",
+    )
+    pho.add_argument(
+        "--security-modules",
+        default=None,
+        metavar="FILE",
+        help="the security modules that run: cat /sys/kernel/security/lsm. Needed where an argument takes SELinux or "
+        "AppArmor away, to say whether the other one is there",
     )
     pho.add_argument(
         "--configz",
@@ -8736,7 +8743,7 @@ def _posture_host(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob.yamlio import load_documents
 
     files_of_it = a.cmdline or a.kubelet_config or a.drop_ins
-    if not (a.kernel_cmdline or a.vulnerabilities or a.configz or files_of_it or a.file):
+    if not (a.kernel_cmdline or a.vulnerabilities or a.security_modules or a.configz or files_of_it or a.file):
         raise ConfigError(
             "give what you saved of the node: --kernel-cmdline, --vulnerabilities, --configz, or several of them; or "
             "MachineConfigs with -f"
@@ -8759,7 +8766,10 @@ def _posture_host(a: argparse.Namespace, fmt: str) -> int:
                 running=(a.configz, load_documents(_read(a.configz))) if a.configz else None,
             )
         report = host.report(
-            host.Sources(_dump(a.kernel_cmdline), _dump(a.vulnerabilities), given, machine_configs), a.accept
+            host.Sources(
+                _dump(a.kernel_cmdline), _dump(a.vulnerabilities), _dump(a.security_modules), given, machine_configs
+            ),
+            a.accept,
         )
     if a.format == "text":
         _tprint(node_runtime.text(report, "host"))
