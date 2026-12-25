@@ -259,7 +259,7 @@ def test_the_page_names_the_file_it_says_was_not_read(unread: Path) -> None:
     the limit's text is escaped by the loop that renders it."""
     page = report_html.render(_report(unread))
     limit = next(line for line in page.splitlines() if '<span class="kind">File not read.</span>' in line)
-    assert f"{BROKEN}</code>: while parsing" in limit
+    assert f"{BROKEN}</code>: expected " in limit
     assert "&lt;span" not in limit
 
 

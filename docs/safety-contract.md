@@ -419,6 +419,7 @@ Where it is applied (found in the code):
 - `kube_noob/receipt.py` `load` calls `sanitize.loads_bounded`
 - `kube_noob/report_html.py` `_esc` calls `sanitize.visible_lines`
 - `kube_noob/rhacs.py` `load` calls `sanitize.loads_bounded`
+- `kube_noob/schemas/validate.py` `_message` calls `sanitize.kind_of`
 - `kube_noob/schemas/validate.py` `validate_documents` calls `sanitize.one_line`
 - `kube_noob/seccomp.py` `_held` calls `sanitize.loads_bounded`
 - `kube_noob/server/mcp_app.py` `CallFailed.__init__` calls `sanitize.clean`

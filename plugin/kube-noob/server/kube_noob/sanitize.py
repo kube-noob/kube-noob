@@ -148,6 +148,21 @@ _PYTHONS = (ValueError, LookupError, TypeError, AttributeError, OverflowError)
 _SORTS = {"int": "whole number", "float": "number", "bool": "truth value", "timestamp": "date", "binary": "base64"}
 
 
+_KINDS = {
+    type(None): "null",
+    dict: "a mapping",
+    list: "a list",
+    bool: "true or false",
+    int: "a number",
+    float: "a number",
+}
+
+
+def kind_of(value: object) -> str:
+    """What sort of thing a value is, where the value itself is nobody's business."""
+    return _KINDS.get(type(value), "a text")
+
+
 class BrokenYaml(yaml.YAMLError):
     """A text that is no YAML, told without what it holds but for a single character (G669).
 

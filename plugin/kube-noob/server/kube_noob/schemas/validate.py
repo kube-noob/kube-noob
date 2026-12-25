@@ -122,20 +122,10 @@ def _is_crd_with_schema(d: Document) -> bool:
     )
 
 
-_KINDS = {
-    type(None): "null",
-    dict: "a mapping",
-    list: "a list",
-    bool: "true or false",
-    int: "a number",
-    float: "a number",
-}
-
-
 def _message(err: ValidationError, secret: bool = False) -> str:
     """What is wrong with a value. One of the wrong type is named by its kind and never quoted, because a password can
     stand in many places; in a Secret and in a variable no value is quoted at all (G669)."""
-    kind = _KINDS.get(type(err.instance), "a text")
+    kind = sanitize.kind_of(err.instance)
     if err.validator == "type":
         wants = err.validator_value
         return f"{kind} is not of type {', '.join(map(repr, wants)) if isinstance(wants, list) else repr(wants)}"
