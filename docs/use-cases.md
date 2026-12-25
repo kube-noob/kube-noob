@@ -2245,6 +2245,65 @@ kube-noob policy migrate-check -f policies/
 kube-noob policy migrate-check -f policies/ -o migration/ --fail-on blocked
 ```
 
+### Keep your Kyverno validate rules, without Kyverno
+
+Kyverno 1.20 does not run a `ClusterPolicy` any more. Kyverno's own answer is to rewrite each policy as a
+ValidatingPolicy and keep Kyverno. If validating is all you used it for, Kubernetes has had the mechanism since 1.30:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml
+kubectl apply --dry-run=server -f admission.yaml
+```
+
+Each validate rule becomes one ValidatingAdmissionPolicy and its binding, named after the policy and the rule. Nothing
+is installed and nothing has to stay up: the API server decides them itself. `validate.cel`, `pattern` and `anyPattern`
+are compiled, with their anchors, the match and exclude blocks, and the rules Kyverno writes for Deployments, Jobs and
+CronJobs out of a rule for pods. A rule with a JMESPath precondition or `deny`, a `foreach`, or a lookup of a ConfigMap
+or the API server is not compiled, and is listed with the reason; the exit code is 1 while one is left. Of the 443
+validate rules in Kyverno's own policy library, 262 compile today.
+
+The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured. The library's rules on
+their own test objects: 9,559 pairs, no difference. Made-up patterns on made-up objects, against Kyverno's command
+line: 185,460 pairs, and none that Kyverno fails is let through. In 225 the compiled rule refuses where Kyverno does
+not. Those are values Kyverno reads in a way CEL cannot follow, such as a float with more than six places against a
+quantity; the expression fails on purpose there and the message says why. CI runs the same against Kyverno's webhook
+in a cluster.
+
+Three things a policy does not say, and Kyverno did anyway:
+
+- Kyverno's default installation skips the namespaces `kyverno`, `kube-system`, `kube-public` and `kube-node-lease`.
+  The compiled policies do not. `--exclude-namespace kyverno-defaults` binds them the same way.
+- It also skips ReplicaSets, Nodes and whatever a node asks for. The compiled policies look at those.
+- `--action enforce` or `--action audit` sets every rule one way. Under audit the API server records a failure in its
+  audit log and lets the request through. It writes no PolicyReport.
+
+Your tests still run. Kyverno's command line from 1.20 on refuses a legacy policy, and with it every
+`kyverno-test.yaml` written for one:
+
+```bash
+kube-noob policy test -f policies/
+```
+
+Each expected result is `ok`, `differs`, or `not determined` with the reason, and the exit code is 0, 1 or 5.
+
+### Would the API server take this? Admission policies in CI
+
+A ValidatingAdmissionPolicy is only ever tried by applying to a cluster that has it. From files:
+
+```bash
+kube-noob policy admit -p policies/ -f k8s/
+```
+
+`-p` takes ValidatingAdmissionPolicies with their bindings, and legacy Kyverno policies, which are compiled first. Each
+object in `-f` is decided as a request to create it: allowed, denied, warned or audited. For a Deployment it also
+asks about the pod the Deployment would make, since a policy for pods is shown that pod and never the Deployment. A
+Deployment that is taken and whose pods are then refused is the failure this finds.
+
+What only a cluster knows is not guessed. If a policy reads who is asking, the labels of a namespace that is not among
+the files, or a parameter object that is not there, the answer for that object is `undetermined` and the exit code is 5.
+Put the Namespace or the parameter among the files and it is decided. The object is decided as it is written; the API
+server fills in defaults first, so a policy that reads a field you left out may answer differently there.
+
 ### What changed since yesterday? The daily drift and policy report
 
 `posture snapshot` records every watched object (workloads, Services, Routes, Ingresses, NetworkPolicies, RBAC,

@@ -3524,6 +3524,16 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="KIND=PLURAL",
         help="the resource name of a kind that is not Kubernetes' own, so the policy is shown only that; repeat",
     )
+    pco.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace the policies are not asked about; repeat. Kyverno's default installation skips kyverno, "
+        "kube-system, kube-public and kube-node-lease, which no policy says: --exclude-namespace kyverno-defaults "
+        "names those four",
+    )
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
@@ -6626,7 +6636,11 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             raise ConfigError(f"--plural takes KIND=PLURAL, such as Certificate=certificates, not {said!r}")
         plurals[kind] = plural
     try:
-        rep = kc.report(_objects_of(_yaml_files(a.file)), plurals, None if a.action == "as-written" else a.action)
+        skipped = [
+            n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
+        ]
+        action = None if a.action == "as-written" else a.action
+        rep = kc.report(_objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped)
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]

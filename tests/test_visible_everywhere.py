@@ -731,7 +731,25 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     down = tmp_path / "down.log"
     what = {"resource": "clusterpolicies", "apiGroup": "kyverno.io", "name": HOSTILE}
     down.write_text(json.dumps({**by, "verb": "delete", "objectRef": what}) + "\n", encoding="utf-8")
+    # A legacy Kyverno policy whose every name is hostile, and the test of it that Kyverno's own tool would run.
+    wanted = {"spec": {"template": {"spec": {"containers": [{"image": HOSTILE}]}}}}
+    held_to = {"name": HOSTILE, "match": {"any": [{"resources": {"kinds": ["Deployment"]}}]},
+               "validate": {"message": HOSTILE, "pattern": wanted}}  # fmt: skip
+    legacy = {**policy, "spec": {"validationFailureAction": "Enforce", "rules": [held_to]}}
+    compiled_from = tmp_path / "legacy.json"
+    compiled_from.write_text(json.dumps(legacy))
+    tested = tmp_path / "kyverno-tests"
+    tested.mkdir()
+    (tested / "policy.yaml").write_text(json.dumps(legacy))
+    plain_meta = {"name": "web", "namespace": "shop"}
+    (tested / "resources.yaml").write_text(json.dumps({**json.loads(json.dumps(items[0])), "metadata": plain_meta}))
+    expects = {"policy": HOSTILE, "rule": HOSTILE, "kind": "DaemonSet", "resources": ["web"], "result": "fail"}
+    (tested / "kyverno-test.yaml").write_text(
+        json.dumps({"policies": ["policy.yaml"], "resources": ["resources.yaml"], "results": [expects]})
+    )
     return {
+        "KP": str(compiled_from),
+        "KT": str(tested),
         "AW": str(down),
         "AL": str(touched),
         "NE": str(evidence),
@@ -758,6 +776,9 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
 
 #: Commands driven with hostile input. Every value is an argv tail; M, EV, DEN, OUT and T are filled in.
 DRIVEN: dict[str, list[list[str]]] = {
+    "policy compile": [["-f", "KP"], ["--format", "json", "-f", "KP"], ["-f", "KP", "-o", "OUTY"]],
+    "policy admit": [["-p", "KP", "-f", "M"], ["--format", "json", "-p", "KP", "-f", "M"]],
+    "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
     "posture lowered": [["--audit-log", "AW"], ["--format", "json", "--audit-log", "AW"]],
     "decoy check": [["shop/deployer", "--audit-log", "AL"], ["--format", "json", "shop/deployer", "--audit-log", "AL"]],
     "audit": [["-f", "M"], ["-f", "M", "--compact"], ["--format", "yaml", "-f", "M"], ["--format", "sarif", "-f", "M"]],

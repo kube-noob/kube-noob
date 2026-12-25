@@ -1421,9 +1421,25 @@ def with_action(policy: Obj, action: str | None) -> Obj:
     return made
 
 
+#: What Kyverno's own installation leaves out by default (its ``resourceFilters``), which a policy does not say.
+KYVERNO_SKIPS = ("kyverno", "kube-system", "kube-public", "kube-node-lease")
+
+
+def skip_namespaces(objects: Iterable[Obj], names: Iterable[str]) -> None:
+    """Bind each policy so that it is not asked about what is in these namespaces."""
+    listed = sorted(set(names))
+    for o in objects:
+        if listed and o.get("kind") == "ValidatingAdmissionPolicyBinding":
+            selector = o["spec"].setdefault("matchResources", {}).setdefault("namespaceSelector", {})
+            selector.setdefault("matchExpressions", []).append(
+                {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": listed}
+            )
+
+
 def report(
-    documents: Iterable[Any], plurals: Mapping[str, str] | None = None, action: str | None = None, cli: bool = False
-) -> dict[str, Any]:
+    documents: Iterable[Any], plurals: Mapping[str, str] | None = None, action: str | None = None, cli: bool = False,
+    exclude_namespaces: Iterable[str] = (),
+) -> dict[str, Any]:  # fmt: skip
     """Every legacy policy among the documents, compiled: the rules with what became of each, and the objects."""
     rules: list[dict[str, Any]] = []
     objects: list[Obj] = []
@@ -1453,6 +1469,7 @@ def report(
                     )
                 names.add(key)
                 objects.append(o)
+    skip_namespaces(objects, exclude_namespaces)
     done = sum(1 for r in rules if "compiled" in r)
     why: dict[str, int] = {}
     for r in rules:

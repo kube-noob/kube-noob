@@ -401,6 +401,13 @@ def test_the_report_counts_what_was_compiled_and_what_was_not() -> None:
     assert {o["spec"]["validationActions"][0] for o in audit["objects"] if o["kind"].endswith("Binding")} == {"Audit"}
     with pytest.raises(kc.Refused):
         kc.report([_policy(NO_LATEST), _policy(NO_LATEST)])
+    skipping = kc.report([_policy(NO_LATEST)], exclude_namespaces=kc.KYVERNO_SKIPS)["objects"]
+    c = kc.Compiled("p", "r", "r", "pattern", "Enforce", skipping[:2])
+    bad = {"containers": [{"name": "c", "image": "nginx:latest"}]}
+    named = {"name": "kube-system", "labels": {"kubernetes.io/metadata.name": "kube-system"}}
+    system = {"apiVersion": "v1", "kind": "Namespace", "metadata": named}
+    assert kc.status(c, vap.Request(_pod(bad, namespace="kube-system"), namespace=system))[0] == "not matched"
+    assert kc.status(c, vap.Request(_pod(bad)))[0] == "fail"  # by its name alone a namespace can be told
 
 
 TEST = {

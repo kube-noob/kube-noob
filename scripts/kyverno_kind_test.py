@@ -110,11 +110,10 @@ def one_policy(policy_path: Path, objects: list[Obj], args: argparse.Namespace, 
         t["rules not compiled"] += len(refused)
         applied: list[Obj] = []
         for c in compiled:
-            for o in c.objects:
-                o = copy.deepcopy(o)
-                if o["kind"].endswith("Binding"):
-                    o["spec"]["validationActions"] = ["Warn"]
-                applied.append(o)
+            for made in copy.deepcopy(c.objects):
+                if made["kind"].endswith("Binding"):
+                    made["spec"]["validationActions"] = ["Warn"]
+                applied.append(made)
         applied += marker(serial)
         code, _, err = kubectl(
             "apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": applied})
@@ -160,8 +159,8 @@ def one_policy(policy_path: Path, objects: list[Obj], args: argparse.Namespace, 
                 )
                 if here != server:
                     t["DIFFERENT from the API server"] += 1
-                    listed.append(["DIFFERENT", cname, o["kind"] + "/" + o["metadata"]["name"], server, here,
-                                   "; ".join(v.message for v in d.violations)[:200] + "; ".join(d.unknown)[:200]])  # fmt: skip
+                    why = "; ".join([*(v.message for v in d.violations), *d.unknown])[:300]
+                    listed.append(["DIFFERENT", cname, o["kind"] + "/" + o["metadata"]["name"], server, here, why])
                 written = vap.decide(c.objects[0], c.objects[1:2], vap.Request(o, namespace=space, user=user))
                 as_written = {"denied": "refused", "allowed": "let through", "not-matched": "let through"}.get(
                     written.outcome, written.outcome)  # fmt: skip
@@ -203,11 +202,89 @@ def one_policy(policy_path: Path, objects: list[Obj], args: argparse.Namespace, 
         kubectl("delete", "clusterpolicy", name, "--ignore-not-found", "--wait=true")
 
 
+PROBES = {
+    "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "probes.kn.test"},
+    "spec": {
+        "group": "kn.test", "scope": "Namespaced", "names": {"plural": "probes", "singular": "probe", "kind": "Probe"},
+        "versions": [{
+            "name": "v1", "served": True, "storage": True,
+            "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}},
+        }],
+    },
+}  # fmt: skip
+
+
+def made_up(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
+    """Made-up rules on made-up objects, decided by Kyverno's webhook: here a whole number is an integer, which
+    Kyverno's command line never shows. A refusal names every rule that failed, so each rule can be compared."""
+    import importlib.util
+    import re
+
+    spec = importlib.util.spec_from_file_location("kyverno_parity", Path(__file__).with_name("kyverno_parity.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("scripts/kyverno_parity.py is not beside this script")
+    parity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity)
+    kubectl("apply", "-f", "-", stdin=json.dumps(PROBES))
+    kubectl("wait", "--for=condition=Established", "crd/probes.kn.test", "--timeout=60s")
+    for n in range(rounds):
+        make = parity.Maker(seed + n, "=,X,<,(),(),^,plain")
+        rules = []
+        for i in range(16):
+            body = make.pattern()
+            while not isinstance(body, dict):
+                body = make.pattern()
+            rules.append({"name": f"r{i}", "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]},
+                          "validate": {"message": "made up", "pattern": body}})  # fmt: skip
+        name = f"made-up-{seed + n}"
+        policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": name},
+                  "spec": {"validationFailureAction": "Enforce", "background": False, "rules": rules}}  # fmt: skip
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                    **{k: make.value(1) for k in make.r.sample(parity.KEYS, make.r.randint(0, 4))}}
+                   for i in range(40)]  # fmt: skip
+        compiled = {c.rule: c for c in kc.compile_policy(policy, plurals={"Probe": "probes"})}
+        code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps(policy))
+        if code:
+            t["made-up policies Kyverno did not take"] += 1
+            listed.append(["KYVERNO DID NOT TAKE", name, err.strip()[-300:]])
+            continue
+        kubectl("wait", "--for=condition=Ready", f"clusterpolicy/{name}", "--timeout=120s")
+        time.sleep(3)
+        for o in objects:
+            code, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=json.dumps(o))
+            if code and "denied the request" not in err:
+                t["made-up objects the API server does not take at all"] += 1
+                continue
+            refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+            for rule, c in compiled.items():
+                if not c.objects:
+                    continue
+                word, why = kc.status(c, vap.Request(o))
+                mine = word in {"fail", "error"}
+                t["made-up pairs against Kyverno in the cluster"] += 1
+                row = [name, json.dumps(next(r for r in rules if r["name"] == rule)["validate"]["pattern"]),
+                       json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
+                       "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                if mine == (rule in refused):
+                    t["made-up pairs the same as Kyverno in the cluster"] += 1
+                elif rule in refused:
+                    t["LET THROUGH where Kyverno refuses"] += 1
+                    listed.append(["LET THROUGH", *row])
+                elif "cannot tell" in why or "conversion error" in why or "overflow" in why:
+                    t["made-up pairs refused because a value cannot be told"] += 1
+                else:
+                    t["made-up pairs refused where Kyverno lets through"] += 1
+                    listed.append(["REFUSED MORE", *row])
+        kubectl("delete", "clusterpolicy", name, "--ignore-not-found", "--wait=true")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--library", required=True, type=Path)
     ap.add_argument("--only", action="append", default=[], help="only policies whose path has this text (repeatable)")
     ap.add_argument("--kyverno", action="store_true", help="Kyverno 1.19 runs in the cluster: ask it too")
+    ap.add_argument("--made-up", type=int, default=0, help="with --kyverno: rounds of 16 made-up rules on 40 objects")
+    ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
     t: Counter[str] = Counter()
@@ -223,13 +300,16 @@ def main() -> int:
         for said in spec.get("policies") or []:
             one_policy((here / str(said)).resolve(), objects, args, serial, t, listed)
         print(f"  {test.parent.parent.name}: {dict(t)}", file=sys.stderr, flush=True)
+    if args.kyverno and args.made_up:
+        made_up(args.made_up, args.seed, t, listed)
     for k in sorted(t):
         print(f"{t[k]:7d}  {k}")
     for row in listed[:60]:
         print(row)
     if args.json:
         args.json.write_text(json.dumps({"totals": dict(t), "listed": listed}, indent=1) + "\n", encoding="utf-8")
-    return 1 if t["DIFFERENT from the API server"] or t["LET THROUGH where Kyverno refuses"] else 0
+    wrong = t["DIFFERENT from the API server"] or t["LET THROUGH where Kyverno refuses"]
+    return 1 if wrong or t["made-up pairs refused where Kyverno lets through"] else 0
 
 
 if __name__ == "__main__":
