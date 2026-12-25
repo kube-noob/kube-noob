@@ -3605,9 +3605,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="Applies, without a cluster, MutatingAdmissionPolicies and their bindings to each object as a "
         "request to create it, and prints the objects as they leave. Legacy Kyverno policies among the policy files "
         "are compiled first, so this shows what their mutate rules would change (a rule that is not compiled changes "
-        "nothing here, and is named). With --diff only what changed is printed. The object is taken as written: the "
-        "API server fills in defaults before it asks a policy. Exit codes: 0 every object is determined, 1 a policy "
-        "refuses an object, 5 none is refused and one is not determined, 2 a usage error. "
+        "nothing here, and is named). With --diff only what changed is printed. A Kyverno rule with targets, which "
+        "changes objects that are already there, is read for each object given against the others: the objects it "
+        "would change are printed after the rest, each with the rule and the object that sets it off. The object is "
+        "taken as written: the API server fills in defaults before it asks a policy. Exit codes: 0 every object is "
+        "determined, 1 a policy refuses an object, 5 none is refused and one is not determined, 2 a usage error. "
         "Example: kube-noob policy mutate -p policies/ -f k8s/ --diff",
     )
     pmu.add_argument(
@@ -6993,15 +6995,22 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
     given = _objects_of(_yaml_files(a.policy))
     native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(km.GROUP + "/")]
     notes = []
+    afterwards: list[Any] = []
     for d in given:
         if kc.is_legacy(d):
             made = km.compile_policy(d)
             native += made.objects
             notes += [f"{c.policy} / {c.rule} is not compiled, so it changes nothing here: {c.refused}"
-                      for c in made.rules if c.refused]  # fmt: skip
+                      for c in made.rules if c.refused and c.how != "targets"]  # fmt: skip
+            # A rule with targets changes objects that are already there. No admission policy does that, and from
+            # files it can still be said which of the objects given it would change.
+            for e in km.compile_existing(d):
+                afterwards.append(e)
+                if e.refused:
+                    notes.append(f"{e.policy} / {e.rule} is not followed, so it changes nothing here: {e.refused}")
     policies = [d for d in native if d.get("kind") == "MutatingAdmissionPolicy"]
     bindings = [d for d in native if d.get("kind") == "MutatingAdmissionPolicyBinding"]
-    if not policies:
+    if not policies and not afterwards:
         raise ConfigError("no MutatingAdmissionPolicy and no compiled Kyverno mutate rule among the policy files")
     manifests = [d for d in _objects_of(_yaml_files(a.file))
                  if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]  # fmt: skip
@@ -7010,6 +7019,7 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
     spaces = {str(vap.meta(d).get("name")): d for d in [*manifests, *given]
               if isinstance(d, dict) and d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"}  # fmt: skip
     rows: list[dict[str, Any]] = []
+    existing_rows: list[dict[str, Any]] = []
     left: list[Any] = []
     diffs: list[str] = []
     for o in manifests:
@@ -7031,17 +7041,46 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
             row["diff"] = changed
             diffs += changed
         rows.append(row)
+        if got.outcome in {"refused", "undetermined"}:
+            continue  # an object that is not admitted sets nothing off
+        for hit in km.existing(afterwards, got.object, manifests, space):
+            hit["when"] = f"{row['kind']}/{name}"
+            if hit["outcome"] == "mutated":
+                was = next(m for m in manifests if m.get("kind") == hit["kind"]
+                           and str(vap.meta(m).get("name")) == hit["name"]
+                           and str(vap.meta(m).get("namespace") or "") == hit["namespace"])  # fmt: skip
+                label = f"{hit['kind']}/{hit['name']}"
+                hit["diff"] = list(difflib.unified_diff(
+                    dump_yaml(was).splitlines(), dump_yaml(hit["left"]).splitlines(), f"{label} (as written)",
+                    f"{label} (as {hit['policy']} / {hit['rule']} leaves it once {hit['when']} is admitted)",
+                    lineterm=""))  # fmt: skip
+                diffs += hit["diff"]
+            if hit["outcome"] != "unchanged":
+                existing_rows.append(hit)
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    later = {
+        word: sum(1 for h in existing_rows if h["outcome"] == word) for word in ("mutated", "refused", "undetermined")
+    }
     limits = ["each object is taken as written, as a request to create it: the API server fills in defaults before "
               "it asks a policy, and reads the object back into its kind between two mutations"]  # fmt: skip
+    if afterwards:
+        limits.append("a rule with targets is read for each object given, against the other objects given: a cluster "
+                      "has more objects than these files, and there such a rule needs a controller")  # fmt: skip
     text = "".join("---\n" + dump_yaml(o) for o in left)
+    for h in existing_rows:
+        if h["outcome"] == "mutated":
+            said = f"# {h['kind']}/{h['name']} as {h['policy']} / {h['rule']} leaves it once {h['when']} is admitted"
+            text += "---\n" + sanitize.one_line(said) + "\n" + dump_yaml(h["left"])
     if a.output:
         Path(a.output).write_bytes(text.encode("utf-8"))
     if a.format != "text":
         body: dict[str, Any] = {"summary": {"objects": len(rows), "policies": len(policies), **counts},
                                 "objects": rows, "notes": notes, "limits": limits}  # fmt: skip
+        if afterwards:
+            body["summary"]["existing"] = later
+            body["existing"] = existing_rows
         _emit({**body, "output": a.output} if a.output else {**body, "left": left}, fmt)
     else:
         if a.diff:
@@ -7054,9 +7093,17 @@ def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
                 where = f"{r['kind']}/{r['name']}"
                 say(sanitize.one_line(f"{r['outcome']}: {where}: {'; '.join(r.get('why', []))}"))
         say(f"{len(rows)} objects: " + ", ".join(f"{n} {word}" for word, n in sorted(counts.items())))
+        for h in existing_rows:
+            if h["outcome"] != "mutated":
+                where = f"{h.get('kind', 'the rule')}/{h.get('name', '')} once {h['when']} is admitted"
+                say(sanitize.one_line(f"{h['outcome']}: {h['policy']} / {h['rule']}: {where}: {h.get('why', '')}"))
+        if afterwards:
+            say(f"rules with targets: {later['mutated']} objects changed once another is admitted, "
+                f"{later['refused']} refused, {later['undetermined']} not determined")  # fmt: skip
         for line in [*notes, *limits]:
             say(sanitize.one_line(f"note: {line}"))
-    return 1 if counts.get("refused") else 5 if counts.get("undetermined") else 0
+    refused = counts.get("refused") or later["refused"]
+    return 1 if refused else 5 if counts.get("undetermined") or later["undetermined"] else 0
 
 
 def _policy_admit(a: argparse.Namespace, fmt: str) -> int:

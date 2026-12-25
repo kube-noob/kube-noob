@@ -298,8 +298,10 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   whose value is a JSON patch; `mutating` reads it with `cel`, under the same limits, and applies the patch to a copy,
   so the object given is never changed. Which lists are merged by a key is a table read off kustomize's own schema
   (`data/kyverno_merge_keys.json`, written by `scripts/kyverno_merge_keys.py`); it is data, and nothing in it is run.
-  `policy mutate -o` writes one file, the objects as they leave. Trust boundary: the files given; the defaults an API
-  server fills in are not.
+  `policy mutate -o` writes one file, the objects as they leave. A Kyverno rule with `targets` is never compiled for
+  a cluster, where it would take a controller with rights to change other objects; `policy mutate` only reads it
+  against the files given and prints what it would change. Trust boundary: the files given; the defaults an API
+  server fills in are not, and neither are the objects of a cluster that are not among the files.
 - `policy migrate-check` (CLI and the read-only `policy_migrate_check` tool; `kube_noob.kyverno_migrate`) reads legacy
   Kyverno policies as bounded YAML (the `yamlio` caps, Secret documents skipped unread) and rewrites, applies and
   fetches nothing. Its verdicts come from mapping tables pinned to kyverno/website and kyverno/kyverno commits; a draft

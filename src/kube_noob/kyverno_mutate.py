@@ -59,6 +59,13 @@ FAILS = kj.FAILS
 _PLAIN_KEY = re.compile(r"[\x20-\x7e]*\Z")
 
 
+# The API server takes an expression only if its checker can tell that it is a list of patches, and a value read
+# from the object (an element of a foreach, a variable) has no type it knows. Adding an empty list of patches gives
+# the whole its type and changes nothing: measured on Kubernetes 1.35, where the same expression without it is
+# turned down with "must evaluate to list(JSONPatch) but got dyn".
+_TYPED = ' + lists.range(0).map(z, JSONPatch{op: "remove", path: "/"})'
+
+
 class Refused(kc.Refused):
     """A mutate rule that is not compiled, and why."""
 
@@ -235,6 +242,22 @@ class _Vars:
         #: Each variable that can name a field that is not there. Kyverno puts every value in before it reads the
         #: patch, so one that is missing ends the rule in an error wherever in the patch it stands.
         self.forced: list[str] = []
+        self._written: dict[str, str] = {}
+
+    def every(self, node: Any) -> None:
+        """Reads every variable of a patch, also one in a part the anchors beside it leave out: Kyverno puts the
+        values in before it looks at an anchor, and one that is missing is the rule's error all the same."""
+        if isinstance(node, dict):
+            for key, value in node.items():
+                self.every(key)
+                self.every(value)
+        elif isinstance(node, list):
+            for value in node:
+                self.every(value)
+        elif isinstance(node, str) and "{{" in node:
+            for dynamic, part in self.parts(node):
+                if dynamic:
+                    self.value(part)
 
     def first(self, patch: str) -> str:
         """The patch, read only once every variable has been: a missing one is the rule's error whatever else is."""
@@ -267,17 +290,20 @@ class _Vars:
         """One variable's value, or the failure Kyverno has where its field is not there."""
         if text.startswith("-") or text == "@" or not text or not kcond._ALLOWED.search(text):
             raise Refused(f"the variable {{{{ {text[:60]} }}}}, which Kyverno does not take")
+        if text in self._written:
+            return self._written[text]
         try:
             val = kj.write(text, self.world, self.names)
         except kj.JmesSyntaxError as exc:
             raise Refused(f"a variable that is no JMESPath Kyverno takes: {exc}") from exc
         except kj.Unwritten as exc:
             raise Refused(f"a variable with {exc}") from exc
-        if not val.miss:
-            return val.cel
-        o = self.names.new("o")
-        made = kc.let(o, val.cel, f"(size({o}) == 1 ? {o}[0] : {FAILS})")
-        self.forced.append(made)
+        made = val.cel
+        if val.miss:
+            o = self.names.new("o")
+            made = kc.let(o, val.cel, f"(size({o}) == 1 ? {o}[0] : {FAILS})")
+            self.forced.append(made)
+        self._written[text] = made
         return made
 
     def as_text(self, v: str) -> str:
@@ -808,7 +834,7 @@ class _Overlay:
             if inside != "[]":
                 first.append(f"({spots}[{j}] >= 0 ? {kc.let(e, f'{items}[{spots}[{j}]]', inside)} : [])")
         passing, met = names.new("ps"), names.new("mt")
-        chosen, fit = "[]", "[]"
+        chosen, fit = "lists.range(0)", "lists.range(0)"  # no index: an empty list the checker knows the type of
         moved_first = "[]"
         if marked is not None:
             fit, chosen, each = self._copies(marked, items, passing, met, here, below, key, listed)
@@ -875,7 +901,7 @@ class _Overlay:
         fit = f"lists.range(size({items})).filter(i, {kc.let(e, items + '[i]', ended + ' == 0')})"
         chosen = f"{met}.filter(i, !({kc.at(items + '[i]', key)} in {listed}))"
         if kept == "false":
-            return "[]", "[]", "[]"
+            return "lists.range(0)", "lists.range(0)", "[]"
         r = names.new("r")
         inside = self.merge(content, r, here.index("i"), below, state)
         each = f"{passing}.map(i, {kc.let(r, items + '[i]', inside)}).flatten()"
@@ -1025,6 +1051,7 @@ def strategic(
     the kinds the rule is for, as it names them: the merge keys of no other kind are written out."""
     names = names or kc._Names()
     made = _Overlay(names, _Vars(world or kj.World(), names), root)
+    made.vars.every(overlay)
     return made.vars.first(made.patch(_checked(overlay), [kc._kind_only(k) for k in kinds or []]))
 
 
@@ -1275,18 +1302,47 @@ def _operations(text: Any, variables: _Vars, indexes: Mapping[str, str]) -> list
     return out
 
 
-def json6902(text: Any, names: kc._Names | None = None, world: kj.World | None = None) -> list[str]:
-    """CEL for each operation of a ``patchesJson6902``, in order. Each one reads the object the one before it left, so
-    each is a mutation of its own."""
+def _apart(operations: list[tuple[str, list[_Token], str]], root: str) -> str | None:
+    """CEL for whether these operations cannot meet: each pair parts ways at a key of a map that is there, so that
+    what one changes is not what another reads. None where two of them are on one path, which only the order settles.
+    """
+    forks: set[tuple[str, ...]] = set()
+    for n, (_, a, _) in enumerate(operations):
+        for _, b, _ in operations[:n]:
+            at = next((k for k, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), None)
+            if at is None:
+                return None
+            forks.add(tuple(t.key for t in a[:at]))
+    terms: list[str] = []
+    for fork in sorted(forks):
+        cur = root
+        for key in fork:
+            terms.append(f"type({cur}) == map && {kc.q(key)} in {cur} && {cur}[{kc.q(key)}] != null")
+            cur = f"{cur}[{kc.q(key)}]"
+        terms.append(f"type({cur}) == map")
+    return " && ".join(dict.fromkeys(terms))
+
+
+def json6902(text: Any, names: kc._Names | None = None, world: kj.World | None = None, root: str = "object"
+             ) -> list[str]:  # fmt: skip
+    """CEL for the operations of a ``patchesJson6902``. Kyverno makes them one after another, each on what the one
+    before it left. Where no two of them can meet they are one JSON patch, written from the object as it is. Else
+    each is a mutation of its own, which reads the object the one before it left."""
     names = names or kc._Names()
     variables = _Vars(world or kj.World(), names)
     operations = _operations(text, variables, {})
-    if len(operations) > 1 and kcond.has_variables(text):
+    if len(operations) == 1:
+        return [variables.first(_operation(*operations[0], names, root=root))]
+    apart = _apart(operations, root)
+    if apart is not None:
+        whole = " + ".join(_operation(k, t, v, names, root=root) for k, t, v in operations)
+        return [variables.first(f"({apart} ? ({whole}) : {UNDECIDED})")]
+    if kcond.has_variables(text):
         raise Refused(
-            "several operations with variables in one patchesJson6902: Kyverno works every value out before the first "
-            "operation, and the second operation here would read the object the first one left"
+            "several operations on one path with variables in one patchesJson6902: Kyverno works every value out "
+            "before the first operation, and the second operation here would read the object the first one left"
         )
-    return [variables.first(_operation(k, t, v, names)) for k, t, v in operations]
+    return [_operation(k, t, v, names, root=root) for k, t, v in operations]
 
 
 # -- foreach (pkg/engine/handlers/mutation/common.go) ------------------------------------------------------------------
@@ -1312,8 +1368,8 @@ class _Loops:
     Anything else of a foreach is refused when the policy is compiled.
     """
 
-    def __init__(self, names: kc._Names, kinds: list[str], cli: bool) -> None:
-        self.names, self.kinds, self.cli = names, kinds, cli
+    def __init__(self, names: kc._Names, kinds: list[str], cli: bool, root: str = "object") -> None:
+        self.names, self.kinds, self.cli, self.root = names, kinds, cli, root
 
     def entry(self, loop: Any, world: kj.World, depth: int = 0, outer: tuple[str, ...] = ()) -> str:
         """One entry of a foreach: the JSON patch of all its elements."""
@@ -1344,8 +1400,8 @@ class _Loops:
         if listed.unordered:
             raise Refused("a foreach over the keys or values of a map, whose order Kyverno leaves to chance")
         o, items, i = names.new("o"), names.new("fe"), names.new("i")
-        element = kj.Val(f"{items}[{i}]", objnum=True)
-        index = kj.Val(f"double({i})")
+        element = kj.Val(f"dyn({items}[{i}])", objnum=True)
+        index = kj.Val(f"dyn(double({i}))")
         bound = {**world.bound, "element": element, f"element{depth}": element, "elementIndex": index,
                  f"elementIndex{depth}": index}  # fmt: skip
         inner = dataclasses.replace(world, bound=bound)
@@ -1367,7 +1423,7 @@ class _Loops:
         if bodies[0] == "patchStrategicMerge":
             if depth:
                 raise Refused("a patchStrategicMerge in a foreach within a foreach")
-            body = _OwnElement(names, _Vars(inner, names), self.kinds, items, i, backwards).patch(
+            body = _OwnElement(names, _Vars(inner, names), self.kinds, items, i, backwards, self.root).patch(
                 _checked(loop["patchStrategicMerge"]), taken
             )
         else:
@@ -1382,7 +1438,8 @@ class _Loops:
                 one = self.entry(within[0], inner, depth + 1, (*outer, i))
             else:
                 one = self._one_operation(loop["patchesJson6902"], inner, indexes, depth, outer, backwards)
-            body = f"{taken}.map({i}, {one}).flatten()"
+            # dyn: the API server's checker takes a list of lists whose inside it cannot name for no JSON patch.
+            body = f"dyn({taken}.map({i}, {one}).flatten())"
         whole = f"dyn(type({o}) == list ? dyn({o}) : dyn([{o}]))"
         found = f"({o} == null ? [] : {kc.let(items, whole, body)})"
         if not listed.miss:
@@ -1408,7 +1465,7 @@ class _Loops:
                 "change the same place, each on what the one before it left"
             )
         for n in outer:
-            if not any(t.index == n for t in tokens[: at[0]]):
+            if n not in [t.index for t in tokens[: at[0]]]:  # nothing before it goes through that index: refused
                 raise Refused(
                     "a patchesJson6902 in a foreach within a foreach whose path does not go through the index of the "
                     "outer element first"
@@ -1419,16 +1476,16 @@ class _Loops:
                 "the ones after it, and Kyverno then finds another element under the next index. With "
                 "order: Descending it does not"
             )
-        return variables.first(_operation(kind, tokens, value, self.names, own=at[0]))
+        return variables.first(_operation(kind, tokens, value, self.names, own=at[0], root=self.root))
 
 
 class _OwnElement(_Overlay):
     """The ``patchStrategicMerge`` of a foreach that is one element of one list, picked by the name of the foreach's
     element: each is merged into the element of the object that has its name, and none into another's."""
 
-    def __init__(self, names: kc._Names, variables: _Vars, kinds: list[str], items: str, i: str, backwards: bool
-                 ) -> None:  # fmt: skip
-        super().__init__(names, variables)
+    def __init__(self, names: kc._Names, variables: _Vars, kinds: list[str], items: str, i: str, backwards: bool,
+                 root: str = "object") -> None:  # fmt: skip
+        super().__init__(names, variables, root)
         self.kinds, self.items, self.i, self.backwards = kinds, items, i, backwards
 
     _SHAPE = (
@@ -1453,6 +1510,7 @@ class _OwnElement(_Overlay):
             raise Refused(self._SHAPE)
         if any(_tag(k)[0] == "+" for k in marked) or _uses(marked, "<"):
             raise Refused("a +() at the top of the element of a foreach's patch, or a global anchor in it")
+        self.vars.every(marked)
         names = self.names
         processed = names.new("pr")
 
@@ -1538,7 +1596,7 @@ class _OwnElement(_Overlay):
         # Each element that is merged goes to the front of the list, so the last one Kyverno takes ends up first.
         moved = kc.let(front, f"{rows}.filter(w, w[0] >= 0).map(w, w[0]).reverse()", moves)
         apart = f"{processed}.map({i}, {self.items}[{i}].name).distinct().size() == size({processed})"
-        body = kc.let(rows, f"{processed}.map({i}, {row})", f"({rows}.map(w, w[1]).flatten() + {moved})")
+        body = kc.let(rows, f"{processed}.map({i}, {row})", f"dyn({rows}.map(w, w[1]).flatten() + {moved})")
         return f"({sure} && {apart} ? {body} : {UNDECIDED})"
 
 
@@ -1608,6 +1666,13 @@ def autogen_rules(policy: Obj) -> list[tuple[Obj, str]]:
 # -- a policy, compiled ------------------------------------------------------------------------------------------------
 
 
+def _may_share(some: list[str], others: list[str]) -> bool:
+    """Whether a rule for these kinds and one for those can be for one object."""
+    if not some or not others:
+        return True
+    return any(kc._wildcard_matches(a, b) or kc._wildcard_matches(b, a) for a in some for b in others)
+
+
 def _how(mutate: Obj) -> str:
     for word in ("targets", "foreach", "patchStrategicMerge", "patchesJson6902"):
         if mutate.get(word) is not None and mutate.get(word) != "" and mutate.get(word) != []:
@@ -1619,7 +1684,8 @@ def _refusals(policy: Obj, rule: Obj) -> None:
     spec, mutate = policy.get("spec") or {}, rule["mutate"]
     if mutate.get("targets"):
         raise Refused(
-            "mutate.targets: a change of objects that are already there, which no admission policy of Kubernetes makes"
+            "mutate.targets: a change of objects that are already there. No admission policy of Kubernetes makes one, "
+            "and in a cluster it takes a controller; `kube-noob policy mutate` says from files which objects it changes"
         )
     if rule.get("context"):
         raise Refused("a context: a lookup of a ConfigMap, of the API server or of a registry while the rule runs")
@@ -1646,6 +1712,21 @@ def _refusals(policy: Obj, rule: Obj) -> None:
     kc._kyverno_takes(policy, {**rule, "validate": {}})
 
 
+def _patches(how: str, mutate: Obj, kinds: list[str], names: kc._Names, world: kj.World, cli: bool,
+             root: str = "object") -> list[str]:  # fmt: skip
+    """The JSON patches of a rule's mutation, as CEL: each is made on the object the one before it left."""
+    if how == "patchStrategicMerge":
+        return [strategic(mutate["patchStrategicMerge"], kinds, names, world, root)]
+    if how == "patchesJson6902":
+        return json6902(mutate["patchesJson6902"], names, world, root)
+    if how == "foreach":
+        if not isinstance(mutate["foreach"], list) or not mutate["foreach"]:
+            raise Refused("a foreach that is no list of maps")
+        loops = _Loops(names, [kc._kind_only(k) for k in kinds], cli, root)
+        return [loops.entry(loop, world) for loop in mutate["foreach"]]
+    raise Refused(f"mutate.{how}, which is not compiled")
+
+
 def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str], cli: bool) -> None:
     _refusals(policy, rule)
     mutate = rule["mutate"]
@@ -1658,17 +1739,7 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
     c.notes += notes
     kinds = kc._kinds(rule)
     world = kj.World(ints="float" if cli else "either", old_missing=cli)
-    if c.how == "patchStrategicMerge":
-        patches = [strategic(mutate["patchStrategicMerge"], kinds, names, world)]
-    elif c.how == "patchesJson6902":
-        patches = json6902(mutate["patchesJson6902"], names, world)
-    elif c.how == "foreach":
-        if not isinstance(mutate["foreach"], list):
-            raise Refused("a foreach that is no list of maps")
-        loops = _Loops(names, [kc._kind_only(k) for k in kinds], cli)
-        patches = [loops.entry(loop, world) for loop in mutate["foreach"]]
-    else:
-        raise Refused(f"mutate.{c.how}, which is not compiled")
+    patches = _patches(c.how, mutate, kinds, names, world, cli)
     pre = rule.get("preconditions")
     met = str(kcond.TRUE)
     if pre is not None:
@@ -1688,7 +1759,7 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
         if met != str(kcond.TRUE):
             p = names.new("p")
             made = kc.let(p, met, f"({p} == {kcond.ERROR} ? {FAILS} : ({p} == {kcond.FALSE} ? [] : {patch}))")
-        c.expressions.append(made if matched == "true" else f"({matched}) ? {made} : []")
+        c.expressions.append(f"({made if matched == 'true' else f'({matched}) ? {made} : []'}){_TYPED}")
 
 
 def compile_policy(
@@ -1703,20 +1774,26 @@ def compile_policy(
         raise Refused(f"the API version {version!r}: a MutatingAdmissionPolicy is v1 or v1beta1")
     meta = policy.get("metadata") or {}
     out = CompiledPolicy(str(meta.get("name") or ""))
-    broken = ""
+    broken: list[tuple[str, list[str]]] = []
     for rule, source in autogen_rules(policy):
         c = Compiled(out.policy, str(rule.get("name")), source, _how(rule["mutate"]))
         out.rules.append(c)
-        if broken:
+        mine = [kc._kind_only(k) for k in kc._kinds(rule)]
+        # A rule that is left out changes what the rules after it are handed, where they are for a kind it is for.
+        before = next((name for name, kinds in broken if _may_share(kinds, mine)), "")
+        if before:
             c.refused = (
-                f"it comes after the rule {broken}, which is not compiled: Kyverno hands a rule the object the rules "
+                f"it comes after the rule {before}, which is not compiled: Kyverno hands a rule the object the rules "
                 "before it left"
             )
+            broken.append((c.rule, mine))
             continue
         try:
             _compile_rule(c, policy, rule, plurals or {}, cli)
         except kc.Refused as exc:
-            c.refused, c.expressions, broken = str(exc), [], c.rule
+            c.refused, c.expressions = str(exc), []
+            if c.how != "targets":  # a change of other objects leaves the object that is admitted as it is
+                broken.append((c.rule, mine))
     done = [c for c in out.rules if c.expressions]
     if not done:
         return out
@@ -1757,6 +1834,199 @@ def compile_policy(
          "spec": binding},
     ]  # fmt: skip
     return out
+
+
+# -- mutate.targets: objects that are already there (pkg/engine/handlers/mutation/mutate_existing.go) ------------------
+
+
+@dataclass
+class _Target:
+    """One entry of ``mutate.targets``: CEL for the texts that pick the objects, and for its own preconditions."""
+
+    api: str
+    kind: str
+    namespace: str
+    name: str
+    selector: Any
+    met: str
+
+
+@dataclass
+class Existing:
+    """A rule that changes objects that are already there when another object is admitted, written so that files can
+    answer what a cluster's controller would do: which objects, and into what."""
+
+    policy: str
+    rule: str
+    source: str
+    refused: str = ""
+    #: CEL over the admitted object: whether the rule is for it, and how its preconditions end.
+    matched: str = "true"
+    met: str = str(kcond.TRUE)
+    targets: list[_Target] = field(default_factory=list)
+    #: CEL for the JSON patches of the object ``target``, each made on what the one before it left.
+    patches: list[str] = field(default_factory=list)
+    namespace: str = ""
+
+
+def compile_existing(policy: Obj, cli: bool = False) -> list[Existing]:
+    """Each rule of a policy with ``mutate.targets``, or why it is not followed.
+
+    Kyverno reads such a rule when an object is admitted, with that object as ``request.object``. It looks up the
+    objects each target names, holds each to the target's preconditions as ``target``, and patches each on its own.
+    """
+    meta = policy.get("metadata") or {}
+    space = str(meta.get("namespace") or "") if policy.get("kind") == "Policy" else ""
+    out: list[Existing] = []
+    for rule, source in autogen_rules(policy):
+        mutate = rule["mutate"]
+        if not mutate.get("targets"):
+            continue
+        e = Existing(str(meta.get("name") or ""), str(rule.get("name")), source, namespace=space)
+        out.append(e)
+        try:
+            _refusals(policy, {**rule, "mutate": {k: v for k, v in mutate.items() if k != "targets"}})
+            names = kc._Names()
+            e.matched = kc.match_expression(rule, kc._Where(), space)
+            bound = {"target": kj.Val("target", shape="map", objnum=True)}
+            world = kj.World(ints="float" if cli else "either", old_missing=cli, bound=bound)
+            how = _how({k: v for k, v in mutate.items() if k != "targets"})
+            if rule.get("preconditions") is not None:
+                e.met = _conditions(rule["preconditions"], world, names, "preconditions")
+            if not isinstance(mutate["targets"], list):
+                raise Refused("targets that are no list")
+            kinds: list[str] = []
+            for spec in mutate["targets"]:
+                if not isinstance(spec, dict):
+                    raise Refused("a target that is no map")
+                if spec.get("context"):
+                    raise Refused("a context in a target: a lookup of a ConfigMap, of the API server or of a registry")
+                extra = set(spec) - {"apiVersion", "kind", "namespace", "name", "selector", "preconditions", "context"}
+                if extra:
+                    raise Refused(f"a target with {sorted(extra)[0]}")
+                if spec.get("selector") is not None:
+                    raise Refused(
+                        "a target picked by a selector: Kyverno's command line, which this reading is held to, takes "
+                        "the objects of the kind whatever their labels, so what a cluster does was not seen"
+                    )
+                variables = _Vars(world, names)
+                texts = []
+                for word in ("apiVersion", "kind", "namespace", "name"):
+                    said = spec.get(word, "")
+                    if not isinstance(said, str):
+                        raise Refused(f"a target whose {word} is no text")
+                    texts.append(variables.first(variables.text(said)) if _dynamic(said) else kc.q(said))
+                if any(c in str(spec.get("kind")) + str(spec.get("apiVersion")) for c in "*?{"):
+                    raise Refused("a target whose kind or apiVersion is a wildcard or a variable")
+                kinds.append(str(spec.get("kind")))
+                met = str(kcond.TRUE)
+                if spec.get("preconditions") is not None:
+                    met = _conditions(spec["preconditions"], world, names, "preconditions of a target")
+                api, kind, namespace, name = texts
+                e.targets.append(_Target(api, kind, namespace, name, spec.get("selector"), met))
+            e.patches = _patches(how, mutate, kinds, names, world, cli, "target")
+        except kc.Refused as exc:
+            e.refused = str(exc)
+    return out
+
+
+def _conditions(raw: Any, world: kj.World, names: kc._Names, what: str) -> str:
+    try:
+        return kcond.written(raw, world, names)[0]
+    except kj.Unwritten as exc:
+        raise Refused(f"{what} with {exc}") from exc
+
+
+def existing(rules: Iterable[Existing], trigger: Obj, others: Iterable[Obj], namespace: Obj | None = None
+             ) -> list[dict[str, Any]]:  # fmt: skip
+    """What these rules do to the objects that are there when ``trigger`` is admitted: for each object a rule
+    changes, the rule, the outcome (``mutated``, ``refused`` where Kyverno has an error or the patch is not followed,
+    ``undetermined``) and the object as it is left."""
+    from kube_noob import cel, vap
+
+    names = vap._names(vap.Request(trigger, namespace=namespace), vap.resource_of(trigger), None, False)
+    rows: list[dict[str, Any]] = []
+    pool = [o for o in others if isinstance(o, dict) and isinstance(o.get("metadata"), dict)]
+
+    def told(e: Existing, o: Obj | None, outcome: str, why: str = "", left: Obj | None = None) -> None:
+        row: dict[str, Any] = {"policy": e.policy, "rule": e.rule, "outcome": outcome}
+        if o is not None:
+            row.update(kind=str(o.get("kind")), name=str(vap.meta(o).get("name")),
+                       namespace=str(vap.meta(o).get("namespace") or ""))  # fmt: skip
+        if why:
+            row["why"] = why
+        if left is not None:
+            row["left"] = left
+        rows.append(row)
+
+    for e in rules:
+        if e.refused:
+            continue
+        try:
+            if cel.evaluate(e.matched, names) is not True:
+                continue
+            ended = cel.evaluate(e.met, names)
+            if ended == kcond.ERROR:
+                told(e, None, "refused", "Kyverno has an error in the rule's preconditions")
+            if ended != kcond.TRUE:
+                continue
+            for t in e.targets:
+                api, kind, space, name = (str(cel.evaluate(x, names)) for x in (t.api, t.kind, t.namespace, t.name))
+                space = e.namespace or space
+                for o in pool:
+                    meta = vap.meta(o)
+                    if o is trigger or str(o.get("apiVersion")) != api or str(o.get("kind")) != kind:
+                        continue
+                    own_space, own_name = str(meta.get("namespace") or ""), str(meta.get("name") or "")
+                    if not _named(space, name, own_space, own_name):
+                        continue
+                    told(e, o, *_one_target(e, t, o, names))
+        except cel.Unsupported as exc:
+            told(e, None, "undetermined", str(exc))
+        except cel.CelError as exc:
+            told(e, None, "refused", str(exc))
+    # Each change is worked out on the object as it is in the files. Two of them on one object would be made one
+    # after the other by a cluster's controller, in an order nothing fixes.
+    changed: dict[tuple[str, str, str], int] = {}
+    for row in rows:
+        if "kind" in row and row["outcome"] != "unchanged":
+            key = (row["kind"], row["namespace"], row["name"])
+            changed[key] = changed.get(key, 0) + 1
+    for row in rows:
+        if "kind" in row and changed.get((row["kind"], row["namespace"], row["name"]), 0) > 1:
+            row.update(outcome="undetermined", why="two targets or two rules change this object, in no sure order")
+            row.pop("left", None)
+    return rows
+
+
+def _named(space_pattern: str, name_pattern: str, space: str, name: str) -> bool:
+    """``match`` of load_targets.go: a namespace and a name against the two patterns of a target."""
+    if not space_pattern and not name_pattern:
+        return True
+    if not space_pattern:
+        return kc._wildcard_matches(name_pattern, name)
+    return kc._wildcard_matches(space_pattern, space) and (not name_pattern or kc._wildcard_matches(name_pattern, name))
+
+
+def _one_target(e: Existing, t: _Target, o: Obj, names: Mapping[str, Any]) -> tuple[str, str, Obj | None]:
+    from kube_noob import cel, mutating
+
+    current = o
+    try:
+        ended = cel.evaluate(t.met, {**names, "target": o})
+        if ended == kcond.ERROR:
+            return "refused", "Kyverno has an error in the target's preconditions", None
+        if ended != kcond.TRUE:
+            return "unchanged", "", None
+        for patch in e.patches:
+            current = mutating.apply_patch(current, cel.evaluate(patch, {**names, "target": current}))
+    except cel.Unsupported as exc:
+        return "undetermined", str(exc), None
+    except (cel.CelError, mutating.PatchError) as exc:
+        return "refused", str(exc), None
+    if mutating._same(current, o):
+        return "unchanged", "", None
+    return "mutated", "", current
 
 
 def report(
@@ -1945,9 +2215,12 @@ __all__ = [
     "VERSIONS",
     "Compiled",
     "CompiledPolicy",
+    "Existing",
     "Refused",
     "autogen_rules",
+    "compile_existing",
     "compile_policy",
+    "existing",
     "json6902",
     "report",
     "rule_status",

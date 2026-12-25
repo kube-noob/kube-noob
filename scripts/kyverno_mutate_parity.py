@@ -47,6 +47,7 @@ from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
 _HEAD = re.compile(r"^policy (\S+) applied to (\S+):[ \t]*$", re.M)
+_FAILED = re.compile(r"^error while applying mutate policy \S+ -> resource (\S+)[ \t]*$", re.M)
 ERROR = "error"
 
 
@@ -96,7 +97,85 @@ def oracle(kyverno: str, policy: Obj, objects: list[Obj]) -> dict[str, Any] | st
         except yaml.YAMLError:
             continue
         out[parts[i + 1]] = made if isinstance(made, dict) and made else ERROR
+    # An error before the patch (in the preconditions) leaves the object printed as it came: the error is said below.
+    for key in _FAILED.findall(done.stdout):
+        out[key] = ERROR
     return out
+
+
+def oracle_existing(kyverno: str, policy: Obj, trigger: Obj, others: list[Obj]) -> dict[str, Any] | str:
+    """The objects `kyverno apply` says a policy with targets patches when ``trigger`` is admitted, by their keys. It
+    prints only those it changed: one it left alone and one it had an error on look the same."""
+    with tempfile.TemporaryDirectory() as d:
+        pp, rp, tp = Path(d) / "policy.yaml", Path(d) / "trigger.yaml", Path(d) / "targets.yaml"
+        pp.write_text(json.dumps(policy), encoding="utf-8")
+        rp.write_text(json.dumps(trigger), encoding="utf-8")
+        tp.write_text("\n---\n".join(json.dumps(o) for o in others), encoding="utf-8")
+        try:
+            done = subprocess.run([kyverno, "apply", str(pp), "-r", str(rp), "--target-resource", str(tp)],
+                                  capture_output=True, text=True, timeout=300, check=False)  # fmt: skip
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"kyverno did not run: {exc}"
+    if "panic:" in done.stderr or "goroutine " in done.stderr:
+        return "kyverno fell over"
+    if "Applying" not in done.stdout or "Policies Skipped" in done.stdout:
+        return "kyverno did not take the policy: " + (done.stdout + done.stderr).strip().splitlines()[-2][:300]
+    out: dict[str, Any] = {}
+    _, _, after = done.stdout.partition("patched targets:")
+    for part in after.split("\nMutation:", 1)[0].split("\n---"):
+        try:
+            made = yaml.safe_load(part)
+        except yaml.YAMLError:
+            return "kyverno printed a target that is no YAML"
+        if isinstance(made, dict) and made:
+            out[key_of(made)] = made
+    return out
+
+
+def compare_existing(kyverno: str, policy: Obj, triggers: list[Obj], others: list[Obj], totals: Counter[str],
+                     listed: dict[str, list[Any]], where: str, record: list[Any] | None = None) -> None:  # fmt: skip
+    rules = km.compile_existing(policy, cli=True)
+    for trigger in triggers:
+        said = oracle_existing(kyverno, policy, trigger, others)
+        if isinstance(said, str):
+            totals["kyverno said nothing"] += 1
+            listed.setdefault("kyverno said nothing", []).append([where, said])
+            continue
+        rows = km.existing(rules, loaded(trigger), [loaded(o) for o in others])
+        mine = {key_of(r["left"]): r for r in rows if r["outcome"] == "mutated"}
+        odd = {f"{r['namespace']}/{r['kind']}/{r['name']}": r for r in rows
+               if "kind" in r and r["outcome"] in {"refused", "undetermined"}}  # fmt: skip
+        if any("kind" not in r for r in rows):  # the rule itself could not be read for this trigger
+            totals["cannot say"] += 1
+            continue
+        answers = []
+        for o in others:
+            key = key_of(o)
+            theirs = said.get(key)
+            answers.append([loaded(o), theirs])
+            if key in odd:
+                why = str(odd[key].get("why"))
+                if "has an error here" in why and theirs is None:
+                    totals["same"] += 1
+                    totals["same: an error"] += 1
+                elif "has an error here" in why:
+                    totals["DIFFERS"] += 1
+                    listed.setdefault("DIFFERS", []).append({"where": where, "policy": policy, "object": o,
+                                             "trigger": trigger, "kyverno": theirs, "compiled": why})  # fmt: skip
+                else:
+                    totals["refused more"] += 1
+                    listed.setdefault("refused more", []).append([where, key, why[:300]])
+                continue
+            got = mine[key]["left"] if key in mine else None
+            if (got is None and theirs is None) or (got is not None and theirs is not None and same(got, theirs)):
+                totals["same"] += 1
+                totals["same: changed" if got is not None else "same: as it was"] += 1
+            else:
+                totals["DIFFERS"] += 1
+                listed.setdefault("DIFFERS", []).append({"where": where, "policy": policy, "object": o,
+                                             "trigger": trigger, "kyverno": theirs, "compiled": got})  # fmt: skip
+        if record is not None:
+            record.append({"policy": policy, "trigger": loaded(trigger), "answers": answers})
 
 
 def same(a: Any, b: Any) -> bool:
@@ -576,6 +655,43 @@ class Maker:
             loop["foreach"] = [inner]
         return loop
 
+    def existing_policy(self, name: str, kind: str) -> Obj:
+        """A rule that changes the objects of ``kind`` that are there when a Free is admitted."""
+        rng = self.rng
+        api = {"Pod": "v1", "Thing": "example.com/v1"}[kind]
+        target: Obj = {"apiVersion": api, "kind": kind}
+        if rng.random() < 0.7:
+            target["namespace"] = rng.choice(["default", "{{ request.object.metadata.namespace }}", "def*", "other"])
+        if rng.random() < 0.7:
+            target["name"] = rng.choice(["o1*", "*", "o?", "{{ request.object.spec.pick }}", "o2"])
+        if rng.random() < 0.05:
+            target["selector"] = {"matchLabels": {"a": rng.choice(_TEXTS[:3])}}
+        if rng.random() < 0.4:
+            key = rng.choice(["{{ target.metadata.name }}", "{{ target.spec.a || '' }}", "{{ target.spec.b }}"])
+            op = rng.choice(["Equals", "NotEquals"])
+            target["preconditions"] = {"all": [{"key": key, "operator": op, "value": rng.choice(["o3", "x", ""])}]}
+        roll = rng.random()
+        mutate: Obj
+        if roll < 0.5:
+            overlay = self.with_variables(self.overlay(kind))
+            if rng.random() < 0.5:
+                overlay.setdefault("metadata", {}).setdefault("annotations", {})["from"] = rng.choice(
+                    ["{{ request.object.metadata.name }}", "{{ target.metadata.name }}-{{ request.object.spec.pick }}"]
+                )
+            mutate = {"patchStrategicMerge": overlay}
+        elif roll < 0.75:
+            loop = self.loop(kind)
+            mutate = {"foreach": [json.loads(json.dumps(loop).replace("request.object.spec", "target.spec"))]}
+        else:
+            value = rng.choice(["{{ request.object.metadata.name }}", "{{ target.metadata.name }}", "v", 2])
+            path = rng.choice(["/spec/from", "/metadata/labels/from", "/spec/a/b", "/spec/containers/0/from"])
+            mutate = {"patchesJson6902": json.dumps([{"op": rng.choice(["add", "add", "replace"]), "path": path,
+                                                      "value": value}])}  # fmt: skip
+        mutate["targets"] = [target]
+        rule = {"name": "r0", "match": {"any": [{"resources": {"kinds": ["Free"]}}]}, "mutate": mutate}
+        return {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": name},
+                "spec": {"rules": [rule]}}  # fmt: skip
+
     def policy(self, name: str, kind: str, rules: int) -> Obj:
         made = []
         for i in range(rules):
@@ -615,6 +731,30 @@ def fuzz(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dic
             compare(kyverno, policy, compiled, things, totals, listed, f"seed {seed + n}, policy {p}", keep)
 
 
+def fuzz_existing(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
+                  record: list[Any] | None, policies: int = 20, objects: int = 10) -> None:  # fmt: skip
+    """Made-up rules with targets: what each changes of made-up objects when one of two made-up objects is admitted."""
+    for n in range(rounds):
+        maker = Maker(seed + n)
+        for p in range(policies):
+            kind = maker.rng.choice(["Pod", "Thing"])
+            policy = maker.existing_policy(f"made-{seed + n}-{p}", kind)
+            totals["made-up rules with targets"] += 1
+            refused = [e.refused for e in km.compile_existing(policy, cli=True) if e.refused]
+            if refused:
+                totals["made-up rules with targets not followed"] += 1
+                totals["not followed: " + refused[0][:90]] += 1
+                continue
+            things = [maker.thing(f"o{i}", kind) for i in range(objects)]
+            triggers = [
+                {"apiVersion": "example.com/v1", "kind": "Free", "metadata": {"name": f"t{i}", "namespace": "default"},
+                 "spec": {"pick": maker.rng.choice(["o1", "o*", "o3"]), "a": maker.scalar()}}
+                for i in range(2)
+            ]  # fmt: skip
+            keep = record if record is not None and p % 5 == 0 else None
+            compare_existing(kyverno, policy, triggers, things, totals, listed, f"seed {seed + n}, targets {p}", keep)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--kyverno", required=True, help="the kyverno command line, version 1.19")
@@ -623,6 +763,7 @@ def main() -> int:
     ap.add_argument("--fuzz", type=int, default=0, help="rounds of 30 made-up policies on 24 made-up objects each")
     ap.add_argument("--seed", type=int, default=1, help="the seed of the first round")
     ap.add_argument("--kinds", default="Pod,Pod,Deployment,Thing,Free", help="the kinds made-up policies are for")
+    ap.add_argument("--existing", type=int, default=0, help="rounds of 20 made-up rules with targets")
     ap.add_argument("--json", type=Path, help="write every count and every listed pair to this file")
     ap.add_argument("--record", type=Path, help="write what Kyverno said, for tests to replay")
     ap.add_argument("--least-decided", type=float, default=0.6, help="the share of pairs that must be decided")
@@ -634,6 +775,9 @@ def main() -> int:
         library(a.kyverno, a.library, totals, listed, a.only, record)
     if a.fuzz:
         fuzz(a.kyverno, a.fuzz, a.seed, totals, listed, record, kinds=tuple(a.kinds.split(",")))
+    existing_record: list[Any] | None = [] if a.record else None
+    if a.existing:
+        fuzz_existing(a.kyverno, a.existing, a.seed, totals, listed, existing_record)
     for word, count in sorted(totals.items()):
         print(f"{count:7d}  {word}")
     for d in listed.get("DIFFERS", [])[:5]:
@@ -644,7 +788,8 @@ def main() -> int:
     if a.json:
         a.json.write_text(json.dumps({"totals": totals, "listed": listed}, indent=1), encoding="utf-8")
     if a.record and record is not None:
-        a.record.write_text(json.dumps({"kyverno": "1.19.2", "cases": record}, separators=(",", ":")), encoding="utf-8")
+        kept = {"kyverno": "1.19.2", "cases": record, "existing": existing_record or []}
+        a.record.write_text(json.dumps(kept, separators=(",", ":")), encoding="utf-8")
     asked = totals["same"] + totals["DIFFERS"] + totals["refused more"] + totals["cannot say"]
     if not totals["same"]:
         print("nothing was compared", file=sys.stderr)

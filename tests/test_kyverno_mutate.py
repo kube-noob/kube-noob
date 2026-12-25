@@ -85,6 +85,27 @@ def test_the_compiled_policy_leaves_the_object_kyverno_left() -> None:
         compared, decided, changed, errors)  # fmt: skip
 
 
+def test_a_rule_with_targets_changes_the_objects_kyverno_changed() -> None:
+    compared = changed = 0
+    for case in RECORD["existing"]:
+        rules = km.compile_existing(case["policy"], cli=True)
+        assert rules and not [e.refused for e in rules if e.refused]
+        others = [o for o, _ in case["answers"]]
+        rows = km.existing(rules, case["trigger"], others)
+        left = {(r["kind"], r["namespace"], r["name"]): r for r in rows if "kind" in r}
+        for o, theirs in case["answers"]:
+            row = left.get((o["kind"], o["metadata"].get("namespace", ""), o["metadata"]["name"]))
+            if row is not None and row["outcome"] in {"refused", "undetermined"}:
+                continue  # Kyverno prints only what it changed, so its error and its leaving alone look the same
+            compared += 1
+            if theirs is None:
+                assert row is None or row["outcome"] == "unchanged", (case["policy"], o)
+            else:
+                assert row is not None and row["outcome"] == "mutated" and mutating._same(row["left"], theirs), o
+                changed += 1
+    assert compared >= 15 and changed >= 10, (compared, changed)
+
+
 def test_a_new_element_goes_to_the_front_and_a_named_one_moves_there() -> None:
     spec = {"containers": [{"name": "a", "image": "x"}, {"name": "b", "image": "y"}]}
     overlay = {"spec": {"containers": [{"name": "b", "imagePullPolicy": "Always"}, {"name": "new", "image": "z"}]}}
@@ -266,6 +287,259 @@ def test_preconditions_decide_whether_the_patch_is_made_at_all() -> None:
     assert _left(policy, other)[0] == "unchanged"
 
 
+# -- variables ---------------------------------------------------------------------------------------------------------
+
+
+def _thing(spec: Obj, **meta: Any) -> Obj:
+    return {"apiVersion": "example.com/v1", "kind": "Thing", "metadata": {"name": "o", "namespace": "default", **meta},
+            "spec": spec}  # fmt: skip
+
+
+def _out(overlay_value: Any, spec: Obj) -> tuple[str, Any]:
+    outcome, left = _psm({"spec": {"out": overlay_value}}, _thing(spec), kinds=("Thing",))
+    return outcome, left["spec"].get("out") if isinstance(left, dict) else left
+
+
+def test_a_leaf_that_is_one_variable_takes_its_value_and_a_text_gets_it_written() -> None:
+    whole, inside = "{{ request.object.spec.v }}", "pre-{{ request.object.spec.v }}-{{request.object.metadata.name}}"
+    assert _out(whole, {"v": "text"}) == ("mutated", "text")
+    assert _out(whole, {"v": 3}) == ("mutated", 3)
+    assert _out(whole, {"v": True}) == ("mutated", True)
+    assert _out(inside, {"v": "text"}) == ("mutated", "pre-text-o")
+    assert _out(inside, {"v": 2000000}) == ("mutated", "pre-2000000-o")  # in digits, as JSON has a number
+    assert _out(inside, {"v": 1.5}) == ("mutated", "pre-1.5-o")
+    assert _out(inside, {"v": False}) == ("mutated", "pre-false-o")
+    assert _out(inside, {"v": None}) == ("mutated", "pre-null-o")
+    # A map, a list or a null as the whole value changes what the patch is, and a map in a text is JSON as Go
+    # writes it: neither is followed, and the request is refused with the reason.
+    for value in ({"a": 1}, [1], None):
+        outcome, why = _out(whole, {"v": value})
+        assert outcome == "refused" and "cannot tell" in why
+    assert _out(inside, {"v": {"a": 1}})[0] == "refused"
+
+
+def test_a_variable_that_names_nothing_is_the_rules_error_wherever_it_stands() -> None:
+    outcome, why = _out("{{ request.object.spec.v }}", {})
+    assert outcome == "refused" and "has an error here" in why
+    # Kyverno puts every value in before it reads an anchor: the condition that would end the rule comes too late.
+    overlay = {"spec": {"(never)": "there", "out": "{{ request.object.spec.v }}"}}
+    outcome, why = _psm(overlay, _thing({}), kinds=("Thing",))
+    assert outcome == "refused" and "has an error here" in why
+    assert _psm(overlay, _thing({"v": 1}), kinds=("Thing",))[0] == "unchanged"
+    # And so does the element of a list that its own anchor takes out of the patch before the patch is made.
+    overlay = {"spec": {"containers": [{"name": "a"}, {"<(never)": {}, "name": "v-{{ request.object.spec.v }}"}]}}
+    outcome, why = _psm(overlay, _thing({"containers": []}), kinds=("Thing",))
+    assert outcome == "refused" and "has an error here" in why
+
+
+def test_a_condition_that_is_a_variable_is_followed_where_it_comes_to_a_plain_word() -> None:
+    overlay = {"spec": {"(v)": "{{ request.object.metadata.labels.w }}", "out": "hit"}}
+
+    def held(v: Any, w: str) -> str:
+        return _psm(overlay, _thing({"v": v}, labels={"w": w}), kinds=("Thing",))[0]
+
+    assert held("x", "x") == "mutated" and held("x", "y") == "unchanged" and held(True, "true") == "mutated"
+    # With a wildcard, an operator or a number in it Kyverno reads the text as a pattern: `>3` is met by 5.
+    assert held("xyz", "x*") == "refused" and held("5", ">3") == "refused" and held("1.0", "1") == "refused"
+
+
+def test_a_variable_in_a_json_patch_is_followed_between_quotes() -> None:
+    quoted = '- op: add\n  path: /spec/out\n  value: "x-{{ request.object.spec.v }}"\n'
+
+    def left(text: str, spec: Obj) -> tuple[str, Any]:
+        outcome, got = _left(_policy({"patchesJson6902": text}, kinds=("Thing",)), _thing(spec))
+        return outcome, got["spec"].get("out") if isinstance(got, dict) else got
+
+    assert left(quoted, {"v": "a b"}) == ("mutated", "x-a b")
+    assert left(quoted, {"v": 3}) == ("mutated", "x-3")
+    assert left('- op: add\n  path: /spec/out\n  value: "{{ request.object.spec.v }}"\n', {"v": 3}) == ("mutated", "3")
+    # Kyverno reads the text as YAML after the value is in: a quote in the value ends the text there.
+    outcome, why = left(quoted, {"v": 'a"b'})
+    assert outcome == "refused" and "cannot tell" in why
+    assert "has an error here" in left(quoted, {})[1]
+    assert "outside quotes" in _refused(
+        {"patchesJson6902": "- op: add\n  path: /spec/out\n  value: {{ request.object.spec.v }}\n"}
+    )
+    assert "not the index of a foreach" in _refused(
+        {"patchesJson6902": "- op: add\n  path: /spec/{{ request.object.spec.v }}\n  value: 1\n"}
+    )
+
+
+def test_operations_that_cannot_meet_are_one_patch_and_others_are_made_in_turn() -> None:
+    apart = [
+        {"op": "add", "path": "/spec/a/x", "value": 1},
+        {"op": "add", "path": "/spec/b/-", "value": "{{ request.object.metadata.name }}"},
+    ]
+    pre = {"all": [{"key": "{{ request.object.metadata.name }}", "operator": "Equals", "value": "o"}]}
+    policy = _policy({"patchesJson6902": json.dumps(apart)}, kinds=("Free",), preconditions=pre)
+    assert len(km.compile_policy(policy).objects[0]["spec"]["mutations"]) == 1
+    assert _left(policy, _free({"a": {}, "b": ["z"]}))[1]["spec"] == {"a": {"x": 1}, "b": ["z", "o"]}
+    # The map they part ways in has to be there: where the first would make it, the second finds it made.
+    outcome, why = _left(policy, _free({"a": {}}))
+    assert outcome == "mutated" and _left(policy, _free({}))[0] == "mutated"
+    del why
+    shared = [{"op": "add", "path": "/spec/n/a", "value": 1}, {"op": "add", "path": "/spec/n/b", "value": 2}]
+    policy = _policy({"patchesJson6902": json.dumps(shared)}, kinds=("Free",), preconditions=pre)
+    assert _left(policy, _free({"n": {}}))[1]["spec"] == {"n": {"a": 1, "b": 2}}
+    assert _left(policy, _free({}))[0] == "refused"
+
+
+# -- foreach -----------------------------------------------------------------------------------------------------------
+
+_CONTAINERS = [{"name": "x", "image": "ix"}, {"name": "y", "image": "iy"}, {"name": "z", "image": "iz"}]
+
+
+def _each(loop: Obj, spec: Obj, kind: str = "Thing") -> tuple[str, Any]:
+    o = _pod(spec) if kind == "Pod" else _thing(spec)
+    outcome, left = _left(_policy({"foreach": [{"list": "request.object.spec.containers", **loop}]}, kinds=(kind,)), o)
+    return outcome, left["spec"] if isinstance(left, dict) else left
+
+
+def test_a_foreach_patches_each_element_under_its_own_index() -> None:
+    loop = {
+        "patchesJson6902": "- op: add\n  path: /spec/containers/{{elementIndex}}/tag\n"
+        '  value: "{{ element.image }}:{{ elementIndex }}"\n'
+    }
+    outcome, spec = _each(loop, {"containers": _CONTAINERS})
+    assert outcome == "mutated" and [c["tag"] for c in spec["containers"]] == ["ix:0", "iy:1", "iz:2"]
+    assert _each(loop, {"containers": []})[0] == "unchanged" and _each(loop, {"containers": None})[0] == "unchanged"
+    # A list that is not there is an error of the rule, and so is an element without the field a variable names.
+    assert "has an error here" in _each(loop, {})[1]
+    assert "has an error here" in _each(loop, {"containers": [{"name": "x"}]})[1]
+    # A null among the elements is passed over, and keeps its place in the count.
+    spec = _each(loop, {"containers": [_CONTAINERS[0], None, _CONTAINERS[2]]})[1]
+    assert spec["containers"][2]["tag"] == "iz:2" and spec["containers"][1] is None
+
+
+def test_a_foreach_that_removes_its_elements_is_followed_from_the_last_to_the_first() -> None:
+    remove = "- op: remove\n  path: /spec/containers/{{elementIndex}}\n"
+    assert "Descending" in _refused(
+        {"foreach": [{"list": "request.object.spec.containers", "patchesJson6902": remove}]}
+    )
+    pre = {"all": [{"key": "{{ element.name }}", "operator": "NotEquals", "value": "y"}]}
+    loop = {"order": "Descending", "preconditions": pre, "patchesJson6902": remove}
+    assert _each(loop, {"containers": _CONTAINERS}) == ("mutated", {"containers": [_CONTAINERS[1]]})
+
+
+def test_a_foreach_is_refused_where_two_elements_would_change_one_place() -> None:
+    same_place = '- op: add\n  path: /spec/log/-\n  value: "{{ element.name }}"\n'
+    assert "does not go through" in _refused(
+        {"foreach": [{"list": "request.object.spec.containers", "patchesJson6902": same_place}]}
+    )
+    whole = {"spec": {"last": "{{ element.name }}"}}
+    assert "picked by" in _refused(
+        {"foreach": [{"list": "request.object.spec.containers", "patchStrategicMerge": whole}]}
+    )
+    context = {"list": "request.object.spec.containers", "context": [{"name": "c", "configMap": {"name": "x"}}],
+               "patchStrategicMerge": whole}  # fmt: skip
+    assert "context in a foreach" in _refused({"foreach": [context]})
+
+
+def test_a_foreach_merges_each_element_into_the_one_of_its_name_and_orders_them_as_kyverno_does() -> None:
+    overlay = {"spec": {"containers": [{"(name)": "{{ element.name }}", "image": "reg/{{ element.image }}"}]}}
+    outcome, spec = _each({"patchStrategicMerge": overlay}, {"containers": _CONTAINERS}, "Pod")
+    assert outcome == "mutated"
+    assert [(c["name"], c["image"]) for c in spec["containers"]] == [("x", "reg/ix"), ("y", "reg/iy"), ("z", "reg/iz")]
+    # From the first to the last, each goes to the front in turn, and the last one taken ends up first.
+    spec = _each({"order": "Ascending", "patchStrategicMerge": overlay}, {"containers": _CONTAINERS}, "Pod")[1]
+    assert [c["name"] for c in spec["containers"]] == ["z", "y", "x"]
+    # An element the preconditions leave out stays behind the ones that were merged.
+    pre = {"all": [{"key": "{{ element.name }}", "operator": "NotEquals", "value": "y"}]}
+    spec = _each({"preconditions": pre, "patchStrategicMerge": overlay}, {"containers": _CONTAINERS}, "Pod")[1]
+    assert [(c["name"], c["image"]) for c in spec["containers"]] == [("x", "reg/ix"), ("z", "reg/iz"), ("y", "iy")]
+    # A kind kustomize has no schema for would have its list replaced by the patch's: not followed.
+    assert _each({"patchStrategicMerge": overlay}, {"containers": _CONTAINERS})[0] == "refused"
+
+
+def test_a_foreach_within_a_foreach_goes_through_both_indexes() -> None:
+    inner = {"list": "element.env", "order": "Descending",
+             "patchesJson6902": "- op: remove\n  path: /spec/containers/{{elementIndex0}}/env/{{elementIndex1}}\n"}  # fmt: skip  # noqa: E501
+    spec = {"containers": [{"name": "x", "env": [{"name": "a"}, {"name": "b"}]}, {"name": "y", "env": []}]}
+    assert _each({"foreach": [inner]}, spec) == (
+        "mutated",
+        {"containers": [{"name": "x", "env": []}, {"name": "y", "env": []}]},
+    )
+
+
+# -- rules that follow one that is left out, and rules with targets ----------------------------------------------------
+
+
+def test_a_rule_after_one_with_targets_or_for_another_kind_is_still_compiled() -> None:
+    existing = {"targets": [{"apiVersion": "v1", "kind": "Secret"}], "patchStrategicMerge": {"data": {"a": "b"}}}
+    plain = {"patchStrategicMerge": {"metadata": {"labels": {"b": "c"}}}}
+    made = km.compile_policy(_policy(existing, plain))
+    assert [bool(c.expressions) for c in made.rules] == [False, True]
+    assert "controller" in made.rules[0].refused and "policy mutate" in made.rules[0].refused
+    policy = _policy({"patchStrategicMerge": {"a": "$(b)"}}, plain)
+    policy["spec"]["rules"][1]["match"] = {"any": [{"resources": {"kinds": ["Service"]}}]}
+    assert [bool(c.expressions) for c in km.compile_policy(policy).rules] == [False, True]
+
+
+def _secret(name: str, namespace: str = "ns1", **meta: Any) -> Obj:
+    return {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "namespace": namespace, **meta}}
+
+
+def _targets_policy(**target: Any) -> Obj:
+    overlay = {
+        "metadata": {"labels": {"from": "{{ request.object.metadata.name }}", "was": "{{ target.metadata.name }}"}}
+    }
+    mutate = {"targets": [{"apiVersion": "v1", "kind": "Secret", **target}], "patchStrategicMerge": overlay}
+    return _policy(mutate, kinds=("ConfigMap",))
+
+
+def test_a_rule_with_targets_is_read_for_the_object_admitted_against_the_others() -> None:
+    pre = {"all": [{"key": "{{ target.metadata.labels.skip || '' }}", "operator": "NotEquals", "value": "yes"}]}
+    policy = _targets_policy(namespace="{{ request.object.metadata.namespace }}", name="s*", preconditions=pre)
+    rules = km.compile_existing(policy)
+    assert [e.refused for e in rules] == [""]
+    trigger = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "trig", "namespace": "ns1"}}
+    others = [_secret("s1"), _secret("s2", labels={"skip": "yes"}), _secret("s3", "ns2"), _secret("x4"), trigger]
+    rows = km.existing(rules, trigger, others)
+    assert [(r["name"], r["outcome"]) for r in rows] == [("s1", "mutated"), ("s2", "unchanged")]
+    assert rows[0]["left"]["metadata"]["labels"] == {"from": "trig", "was": "s1"}
+    assert others[0] == _secret("s1")  # the object given is not changed
+    # The rule is for ConfigMaps: a Secret that is admitted sets nothing off.
+    assert km.existing(rules, _secret("s9"), others) == []
+
+
+def test_two_targets_on_one_object_are_not_put_in_an_order() -> None:
+    policy = _targets_policy(name="s1")
+    policy["spec"]["rules"][0]["mutate"]["targets"].append({"apiVersion": "v1", "kind": "Secret", "name": "s*"})
+    trigger = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "trig", "namespace": "ns1"}}
+    rows = km.existing(km.compile_existing(policy), trigger, [_secret("s1"), _secret("s2")])
+    assert sorted((r["name"], r["outcome"]) for r in rows) == [
+        ("s1", "undetermined"),
+        ("s1", "undetermined"),
+        ("s2", "mutated"),
+    ]
+
+
+def test_a_target_by_selector_or_with_a_context_is_not_followed() -> None:
+    by_label = km.compile_existing(_targets_policy(selector={"matchLabels": {"a": "b"}}))
+    assert "selector" in by_label[0].refused
+    looked_up = km.compile_existing(_targets_policy(context=[{"name": "c", "configMap": {"name": "x"}}]))
+    assert "context in a target" in looked_up[0].refused
+
+
+def test_mutate_prints_the_targets_a_rule_changes_and_compile_says_it_needs_a_controller(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "policy.yaml").write_text(yaml.safe_dump(_targets_policy(name="s*")), encoding="utf-8")
+    trigger = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "trig", "namespace": "ns1"}}
+    (tmp_path / "all.yaml").write_text(yaml.safe_dump_all([trigger, _secret("s1"), _secret("x2")]), encoding="utf-8")
+    files = ["-p", str(tmp_path / "policy.yaml"), "-f", str(tmp_path / "all.yaml")]
+    assert main(["policy", "mutate", *files, "--diff"]) == 0
+    said = capsys.readouterr().out
+    assert "+++ Secret/s1 (as p / r0 leaves it once ConfigMap/trig is admitted)" in said and "+    was: s1" in said
+    assert "Secret/x2" not in said and "1 objects changed once another is admitted" in said
+    assert main(["--format", "json", "policy", "mutate", *files]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["summary"]["existing"] == {"mutated": 1, "refused": 0, "undetermined": 0}
+    assert body["existing"][0]["left"]["metadata"]["labels"] == {"from": "trig", "was": "s1"}
+    assert main(["policy", "compile", "-f", str(tmp_path / "policy.yaml")]) == 1
+    assert "it takes a controller" in capsys.readouterr().err
+
+
 def _free(spec: Obj) -> Obj:
     return {
         "apiVersion": "example.com/v1",
@@ -435,7 +709,8 @@ def test_mutate_prints_what_changes_and_refuses_what_it_cannot_follow(
     policy, pods = _files(tmp_path)
     assert main(["policy", "mutate", "-p", str(policy), "-f", str(pods), "--diff"]) == 1  # the pod without a name
     said = capsys.readouterr().out
-    assert "+    imagePullPolicy: Always" in said and "refused: Pod/o" in said and "is not compiled" in said
+    assert "+    imagePullPolicy: Always" in said and "refused: Pod/o" in said
+    assert "rules with targets: 0 objects changed" in said  # the second rule is read too, and finds no Secret
     (tmp_path / "one.yaml").write_text(yaml.safe_dump(_pod()), encoding="utf-8")
     assert main(["--format", "json", "policy", "mutate", "-p", str(policy), "-f", str(tmp_path / "one.yaml")]) == 0
     body = json.loads(capsys.readouterr().out)

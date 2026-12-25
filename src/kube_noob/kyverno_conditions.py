@@ -36,7 +36,7 @@ _WHOLE = re.compile(r"\{\{(?:\{[^{}]*\}|[^{}])*\}\}\Z")
 _INT_15 = "^[+-]?[0-9]{1,15}$"
 #: What Kyverno's check of a policy wants somewhere in every variable (pkg/engine/context, ReservedKeys).
 _ALLOWED = re.compile(
-    r"request|serviceAccountName|serviceAccountNamespace|element|elementIndex|@|images|image|([a-z_0-9]+\()[^{}]"
+    r"request|serviceAccountName|serviceAccountNamespace|element|elementIndex|@|images|image|target\.|([a-z_0-9]+\()[^{}]"
 )
 _NO = object()
 _KINDS = ("string", "number", "bool", "null", "map", "list")

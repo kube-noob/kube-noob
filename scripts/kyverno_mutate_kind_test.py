@@ -3,7 +3,8 @@
 
 `scripts/kyverno_mutate_parity.py` holds the compiled policies, applied from files, to Kyverno. This holds the same
 compiled policies to the API server that will run them: made-up Kyverno policies are compiled to
-MutatingAdmissionPolicies (v1beta1), applied to the cluster of the current context, and made-up objects are sent with
+MutatingAdmissionPolicies (v1 where the cluster serves it, else v1beta1), applied to the cluster of the current
+context, and made-up objects are sent with
 `--dry-run=server`. The object the server answers with is compared with the object `kube_noob.mutating` works out from
 the files for the object as the server took it (with its defaults, which is what a policy is shown).
 
@@ -12,10 +13,10 @@ every kind, is compared in what the files say: the server fills in defaults agai
 is empty, so it may hold more. Where the files say the request is refused, the server
 has to refuse it. Everything this creates is named mut-*, in two namespaces of that name, and is deleted at the end.
 
-It needs a cluster of Kubernetes 1.34 or newer that serves admissionregistration.k8s.io/v1beta1
-MutatingAdmissionPolicy, and kubectl. Nothing is stored but the policies, the two CRDs and the two namespaces.
+It needs a cluster that serves MutatingAdmissionPolicy (Kubernetes 1.36 or newer, or 1.34 and 1.35 with the v1beta1
+API turned on), and kubectl. Nothing is stored but the policies, the two CRDs and the two namespaces.
 
-Usage: python scripts/kyverno_mutate_kind_test.py [--rounds N] [--seed N] [--keep]
+Usage: python scripts/kyverno_mutate_kind_test.py [--rounds N] [--seed N] [--api v1|v1beta1] [--keep]
 """
 
 from __future__ import annotations
@@ -45,6 +46,17 @@ def kubectl(*args: str, stdin: str = "") -> tuple[int, str, str]:
     done = subprocess.run(["kubectl", *args], input=stdin, capture_output=True, text=True, timeout=120,  # noqa: S607
                           check=False)  # fmt: skip
     return done.returncode, done.stdout, done.stderr
+
+
+def served() -> str:
+    """The API version the cluster serves MutatingAdmissionPolicy at: v1 where it has it, else v1beta1, else ""."""
+    for version in ("v1", "v1beta1"):
+        code, out, _ = kubectl("get", "--raw", f"/apis/admissionregistration.k8s.io/{version}")
+        if code == 0 and any(
+            r.get("name") == "mutatingadmissionpolicies" for r in json.loads(out).get("resources", [])
+        ):
+            return version
+    return ""
 
 
 def crd(kind: str) -> Obj:
@@ -116,7 +128,7 @@ def pod_overlay(rng: random.Random) -> Obj:
         # Not tolerations: the API server adds two of its own after the policies ran, to whatever list they left.
         spec["hostAliases"] = [{"ip": "10.0.0.1", "hostnames": ["new"]}]
     if rng.random() < 0.2:
-        spec[rng.choice(["priorityClassName", "+(schedulerName)", "dnsPolicy"])] = rng.choice(["ClusterFirst", "x"])
+        spec[rng.choice(["+(schedulerName)", "dnsPolicy", "hostname"])] = rng.choice(["ClusterFirst", "x"])
     if spec or not out:
         out["spec"] = spec or {"terminationGracePeriodSeconds": 5}
     return out
@@ -157,7 +169,19 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", action="store_true", help="leave what was created in the cluster")
     ap.add_argument("--json", help="write every count and every listed pair to this file")
+    ap.add_argument(
+        "--kinds",
+        default="Thing,Free,Pod,Pod",
+        help="what the made-up policies are for: Pod (a real kind), Thing and Free (two made-up kinds)",
+    )
+    ap.add_argument("--api", choices=["auto", "v1", "v1beta1"], default="auto",
+                    help="the API version of the policies (default: the one the cluster serves)")  # fmt: skip
     a = ap.parse_args()
+    api = served() if a.api == "auto" else a.api
+    if not api:
+        print("the cluster serves no MutatingAdmissionPolicy, at v1 or at v1beta1", file=sys.stderr)
+        return 2
+    print(f"MutatingAdmissionPolicy {api}")
     totals: Counter[str] = Counter()
     listed: list[Any] = []
     setup = [crd("MutThing"), crd("MutFree")] + [
@@ -176,23 +200,30 @@ def main() -> int:
             cases = []
             applied: list[Obj] = []
             for p in range(12):
-                kind = rng.choice(["Thing", "Free", "Pod", "Pod"])
+                kind = rng.choice(a.kinds.split(","))
                 policy = maker.policy(f"mut-{a.seed + n}-{p}", kind, rng.choice([1, 1, 2]))
                 real = {"Thing": "MutThing", "Free": "MutFree", "Pod": "Pod"}[kind]
+                prefix = f"r{a.seed + n}p{p}"  # of this round alone: a policy of the round before may still be there
                 for rule in policy["spec"]["rules"]:
-                    rule["match"] = {"any": [{"resources": {"kinds": [real], "names": [f"p{p}-*"]}}]}
+                    rule["match"] = {"any": [{"resources": {"kinds": [real], "names": [f"{prefix}-*"]}}]}
                     if kind == "Pod":
                         rule["mutate"] = {"patchStrategicMerge": pod_overlay(rng)}
-                compiled = km.compile_policy(policy, plurals, version="v1beta1")
+                compiled = km.compile_policy(policy, plurals, version=api)
                 if any(c.refused for c in compiled.rules) or not compiled.objects:
                     totals["policies not compiled"] += 1
                     continue
+                for rule in policy["spec"]["rules"]:
+                    how = next(
+                        (k for k in ("foreach", "patchesJson6902") if k in rule["mutate"]), "patchStrategicMerge"
+                    )
+                    totals[f"rules the server took: {how}"] += 1
+                totals["policies the server took with variables"] += "{{" in json.dumps(policy)
                 compiled.objects[1]["spec"]["matchResources"] = {
                     "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": ON}}
                 }
                 things = []
                 for i in range(8):
-                    o = valid_pod(rng, f"p{p}-o{i}") if kind == "Pod" else maker.thing(f"p{p}-o{i}", kind)
+                    o = valid_pod(rng, f"{prefix}-o{i}") if kind == "Pod" else maker.thing(f"{prefix}-o{i}", kind)
                     if kind != "Pod":
                         o.update(apiVersion=f"{GROUP}/v1", kind=real)
                         o["metadata"] = {"name": o["metadata"]["name"]}
@@ -204,6 +235,8 @@ def main() -> int:
             if code != 0:
                 totals["POLICIES THE SERVER DID NOT TAKE"] += 1
                 listed.append({"what": "the server did not take the policies", "why": err.strip()[-1500:]})
+                kubectl("delete", "--ignore-not-found", "--wait=false", "-f", "-", stdin=json.dumps(
+                    {"apiVersion": "v1", "kind": "List", "items": applied}))  # fmt: skip
                 continue
             totals["policies the server took"] += len(cases)
             time.sleep(20)  # a policy is in force some seconds after it is stored
