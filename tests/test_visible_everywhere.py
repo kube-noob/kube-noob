@@ -312,6 +312,18 @@ def test_the_mustgather_report_markdown(tmp_path: Path) -> None:
 #: (file, the exact source of the expression) -> why it may stay outside sanitize.py. One entry per pattern, not
 #: per file, so a second list added to an allowed file is still caught.
 ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
+    ("src/kube_noob/cel.py", 'r"[\\x00-\\x20\\x7f\\"#%/<>?@\\\\^`{|}]"'): (
+        "the bytes Go's url.ParseRequestURI refuses in a host, so that isURL() answers as the API server does; it "
+        "decides and shows nothing (G648)"
+    ),
+    ("src/kube_noob/cel.py", 'r"[\\x00-\\x1f\\x7f]"'): (
+        "Go refuses a URL with a control character, and so does url() here; it decides and shows nothing (G648)"
+    ),
+    ("src/kube_noob/kyverno_compile.py", "ord(ch) < 0x20"): (
+        "writes a control character of a policy's text as a CEL escape inside a string literal; the output is YAML "
+        "for the API server, not a line for a terminal (G649)"
+    ),
+    ("src/kube_noob/kyverno_compile.py", "ord(ch) == 0x7F"): "the same CEL escape, for DEL (G649)",
     ("src/kube_noob/containment/sensors.py", 'line.strip().removeprefix("\\ufeff")'): (
         "drops a byte-order mark at the start of a sensor line before it is parsed as JSON; an input normaliser that "
         "shows nothing (rt8 F6)"

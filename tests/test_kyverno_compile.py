@@ -362,6 +362,9 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
             "roles",
         ),
         (_rule({"pattern": {"a": 2**60}}), "past what a float holds"),
+        # Kyverno's own check of a policy refuses these two, so no cluster ever ran them (validate_pattern.go).
+        (_rule({"pattern": {"spec": {"^(containers)": []}}}), "existence anchor"),
+        (_rule({"pattern": {"spec": {"^(containers)": {"image": "x"}}}}), "existence anchor"),
     ],
 )
 def test_a_rule_that_is_not_compiled_says_why(rule: Obj, reason: str) -> None:
@@ -501,3 +504,16 @@ def test_policy_admit_decides_manifests_and_the_pods_of_their_controllers(
     assert "the pod of" not in capsys.readouterr().out
     (here / "fine.yaml").write_text(yaml.safe_dump(_pod(name="good")), encoding="utf-8")
     assert main(["policy", "admit", "-p", str(here / "pods-only.yaml"), "-f", str(here / "fine.yaml")]) == 0
+
+
+def test_a_key_is_read_as_go_reads_it() -> None:
+    """Python's ``$`` also ends before a last line break, its ``\\d`` takes any script's digits and its ``strip()``
+    takes off U+001C to U+001F. Go does none of the three, so neither may the reading of a pattern's keys and
+    ranges: a key Kyverno takes for a plain field must not be compiled as an anchor."""
+    assert kc._anchor("(image)") == ("()", "image")
+    assert kc._anchor(" ^(containers)\u00a0") == ("^", "containers")
+    assert kc._anchor("(image)\n") == ("()", "image")  # Go's TrimSpace takes the line break off first
+    assert kc._anchor("\x1f(image)") == ("", "\x1f(image)")
+    assert kc._operator("1-5") == "-" and kc._operator("\u0661-\u0665") == ""
+    assert kc._operator("1-5\n") == ""
+    assert kc.parse_kind("v1/Pod") == kc.parse_kind("v1/Pod") and kc._VERSION.match("v\u0661") is None

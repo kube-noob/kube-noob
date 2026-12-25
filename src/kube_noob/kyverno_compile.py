@@ -46,10 +46,12 @@ _POD_GVK = {
     "StatefulSet": "apps/v1/StatefulSet", "ReplicaSet": "apps/v1/ReplicaSet", "CronJob": "batch/v1/CronJob",
     "ReplicationController": "v1/ReplicationController",
 }  # fmt: skip
-_ANCHOR = re.compile(r"^([+<=X^])?\((.+)\)$")
-_VERSION = re.compile(r"^(v\d((alpha|beta)\d)?|\*)$")
-_IN_RANGE = re.compile(r"^([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)-([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)$")
-_NOT_IN_RANGE = re.compile(r"^([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)!-([-|\+]?\d+(?:\.\d+)?[A-Za-z]*)$")
+_ANCHOR = re.compile(r"^([+<=X^])?\((.+)\)\Z")
+_VERSION = re.compile(r"^(v[0-9]((alpha|beta)[0-9])?|\*)\Z")
+_IN_RANGE = re.compile(r"^([-|\+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)-([-|\+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)\Z")
+_NOT_IN_RANGE = re.compile(r"^([-|\+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)!-([-|\+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)\Z")
+#: What Go's strings.TrimSpace takes off. Python's ``strip()`` also takes off U+001C to U+001F, which Go leaves.
+_GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
 #: Texts Go's ParseInt and ParseFloat take, as RE2 patterns. Anything else that still looks like a number is undecided.
 #: Longer than eighteen digits after its leading zeros, a text is past any number a pattern may hold.
 _INT_TEXT = "^[+-]?0*[0-9]{1,18}$"
@@ -127,7 +129,7 @@ def let(name: str, value: str, body: str) -> str:
     return f"[{value}].map({name}, {body})[0]"
 
 
-_PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _WORDS = frozenset({"as", "break", "const", "continue", "else", "for", "function", "if", "import", "in", "let", "loop",
                     "package", "namespace", "return", "var", "void", "while", "true", "false", "null"})  # fmt: skip
 
@@ -353,7 +355,7 @@ def _condition(text: str, v: str, how: Reading) -> str:
         if not m:
             return "false"
         return _either(_condition(f"< {m.group(1)}", v, how), _condition(f"> {m.group(2)}", v, how))
-    return _compare(op, text[len(op) :].strip(), v, how)
+    return _compare(op, text[len(op) :].strip(_GO_SPACE), v, how)
 
 
 def leaf(pattern: Any, v: str, how: Reading | None = None) -> str:
@@ -402,7 +404,7 @@ def leaf(pattern: Any, v: str, how: Reading | None = None) -> str:
 
 
 def _anchor(key: str) -> tuple[str, str]:
-    m = _ANCHOR.match(key.strip())
+    m = _ANCHOR.match(key.strip(_GO_SPACE))
     return (m.group(1) or "()", m.group(2)) if m else ("", key)
 
 
@@ -525,6 +527,8 @@ class _Pattern:
                 raise Refused("an add anchor +() in a validate pattern")
             if any(word in str(key) for word in _SKIP_WORDS):
                 raise Refused("a pattern with the words Kyverno tells a skip by")
+            if kind == "^" and (not isinstance(pattern[key], list) or len(pattern[key]) == 0):
+                raise Refused("an existence anchor ^() without a list of patterns, which Kyverno does not take")
             (anchors if kind in {"()", "^", "=", "X"} else plain).append((str(key), kind, name))
         # What has anchors inside goes first, last key first; the rest follows in order of its keys.
         front = [p for p in plain if p[1] == "<" or _has_anchors(pattern[p[0]])]
@@ -587,7 +591,7 @@ class _Pattern:
         if kind == "X":
             return f"({here} ? {NEGATED} : {PASS})"
         if kind == "^":
-            if not isinstance(pattern, list) or not all(isinstance(p, dict) for p in pattern):
+            if [p for p in pattern if not isinstance(p, dict)]:  # Kyverno fails on the one that is no map
                 return f"({here} ? {FAIL} : {PASS})"
             found = str(PASS)
             for one in reversed(pattern):
@@ -680,7 +684,7 @@ class _Pattern:
         if kind == "X" or (kind == "" and pattern == "*"):
             return self.plain(self.handler(kind, name, pattern, m, in_list))
         if kind == "^":
-            if not isinstance(pattern, list) or not all(isinstance(p, dict) for p in pattern):
+            if [p for p in pattern if not isinstance(p, dict)]:
                 return self.plain(f"({here} ? {FAIL} : {PASS})")
 
             def each(at: int, record: str) -> str:
@@ -1534,7 +1538,8 @@ def run_test(
             about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": labels.get(ns, {})}}
             said = [status(c, vap.Request(o, namespace=about if ns else None)) for c in rules]
             looked = [(word, why) for word, why in said if word != "not matched"]
-            if any(not c.objects for c in rules) and not any(w in {"pass", "fail", "skip", "error"} for w, _ in looked):
+            told = [w for w, _ in looked if w in {"pass", "fail", "skip", "error"}]
+            if len(told) == 0 and [c for c in rules if not c.objects]:
                 row.update(outcome="not determined", why=next(c.refused for c in rules if not c.objects))
                 row["got"] = "not compiled"
                 continue

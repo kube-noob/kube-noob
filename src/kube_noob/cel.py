@@ -392,7 +392,7 @@ _TOKEN = re.compile(
     |(?P<str>[bB]?[rR]?(?:\"\"\"(?:\\.|[^\\])*?\"\"\"|'''(?:\\.|[^\\])*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'))
     |(?P<id>[A-Za-z_][A-Za-z0-9_]*)
     |(?P<op>\.\?|\[\?|&&|\|\||==|!=|<=|>=|[-+*/%<>!?:.,()\[\]{}])""",
-    re.VERBOSE | re.DOTALL,
+    re.VERBOSE | re.DOTALL | re.ASCII,
 )
 _ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'",
             '"': '"', "`": "`", "?": "?"}  # fmt: skip
@@ -825,7 +825,8 @@ def _duration(text: Any) -> Duration:
 def _timestamp(text: Any) -> dt.datetime:
     if isinstance(text, dt.datetime):
         return text
-    if not isinstance(text, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", text):
+    shape = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)"
+    if not isinstance(text, str) or not re.fullmatch(shape, text, re.ASCII):
         raise CelError("timestamp: not an RFC 3339 time")
     try:
         whole = re.sub(r"(\.\d{6})\d+", r"\1", text.replace("Z", "+00:00"))
@@ -866,7 +867,7 @@ def _to_int(v: Any) -> int:
             raise CelError("integer overflow")
         return int(v)
     if isinstance(v, str):
-        if not re.fullmatch(r"[+-]?[0-9]+", v):
+        if not re.fullmatch(r"[+-]?[0-9]+", v, re.ASCII):
             raise CelError(f"type conversion error from 'string' to 'int': {v[:40]!r}")
         return _int(int(v))
     if isinstance(v, dt.datetime):
