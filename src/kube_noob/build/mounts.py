@@ -194,6 +194,9 @@ class Volumes:
         self.group = group if isinstance(group, int) and not isinstance(group, bool) else None
         self.known: dict[str, _Known] = {}
         self.now = _Known()
+        #: The kubelet makes a directory in the volume of a ConfigMap, a Secret and the like for each volume that a
+        #: container mounts inside it (MakeNestedMountpoints)
+        self.made: dict[str, set[str]] = {}
         self.users: dict[str, int] = {}
         self.filled: set[str] = set()  # those an init container has
         for part in ("initContainers", "containers", "ephemeralContainers"):
@@ -202,12 +205,32 @@ class Volumes:
                 for name in {str(m.get("name")) for m in mounts if isinstance(m, dict)}:
                     self.users[name] = self.users.get(name, 0) + 1
                     self.filled |= {name} if part == "initContainers" else set()
+                self._nested(mounts)
+
+    def _nested(self, mounts: list[Any]) -> None:
+        at = {
+            _clean(m["mountPath"]): str(m.get("name"))
+            for m in mounts
+            if isinstance(m, dict) and isinstance(m.get("mountPath"), str)
+        }
+        if self.pod.get("automountServiceAccountToken") is not False:
+            at.setdefault(_TOKEN, "")
+        for path in at:
+            above = path
+            while "/" in above and path.count("/") <= _MOST_PARTS:
+                above = above.rpartition("/")[0]
+                if above in at:
+                    self.made.setdefault(at[above], set()).add(path[len(above) + 1 :])
+                    break
 
     def held(self, name: str, kind: str, spec: Obj) -> _Known:
         """What a volume holds, and what there is to say of its sources."""
         if name not in self.known:
             self.now = self.known[name] = _Known()
-            self.now.held = Held(self._parts(kind, spec, _mode(spec.get("defaultMode"), 0o644)))
+            parts = self._parts(kind, spec, _mode(spec.get("defaultMode"), 0o644))
+            made = self.made.get(name, set()) if kind != "image" else set()
+            folders = {p[:n] for p in made for n in [*(i for i, c in enumerate(p) if c == "/"), len(p)]}
+            self.now.held = Held([*parts, _Part({}, 0, 0, folders=folders)])
         return self.known[name]
 
     def _parts(self, kind: str, spec: Obj, mode: int | None) -> list[_Part]:
@@ -401,6 +424,11 @@ class View:
                 return None
             at = at.rpartition("/")[0]
         return self.placed[at]
+
+    def made(self, path: str) -> bool:
+        """Whether a place is a directory of the kubelet's in a volume."""
+        m = self.top(path)
+        return bool(m and m.files and m.at != path and m.files.folder(path[len(m.at) + 1 :]))
 
     def below(self, path: str) -> list[Mount]:
         """The mounts at a place and below it."""
@@ -676,6 +704,8 @@ def _place(view: View, m: Mount, told: Told) -> None:
         told.findings.append((
             "mount-kind", "high", f"{m.name} is mounted at {there} as {a}, where there is {b}: {never}",
             "The runtime mounts a file on a file and a directory on a directory: not a directory."
+            + " In the volume of a ConfigMap or Secret the kubelet makes a directory for whatever is mounted inside it."
+            * bool(view.made(way.at))
             + " For one file of a ConfigMap or Secret, subPath names its key." * bool(m.folder),
             f"Mount {'one file of it with subPath' if m.folder else 'the whole volume'}, or use another path.",
         ))  # fmt: skip

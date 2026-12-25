@@ -72,7 +72,7 @@ WAITS = ["sleep", "600"]
 #: What containerd, which kind has, and CRI-O do differently, and whether it runs here: the answer is not determined
 EITHER = {
     "cap-of-one-runtime": True, "cap-prefixed": False, "mount-to-nothing": True, "mount-in-proc": False,
-    "mount-inside-fixed": False, "mount-fixed-over-etc": False, "mount-filled-by-another": True,
+    "mount-fixed-over-etc": False, "mount-filled-by-another": True,
     "volume-in-fixed": False, "volume-over-the-program": True, "volume-behind-a-link": False,
     "mount-part-of-proc": False, "mount-last-words-in-fixed": False, "mount-written-by-init": True,
     "mount-relative-link": True,
@@ -278,6 +278,10 @@ def mount_cases() -> dict[str, tuple[str, Obj]]:
         "mount-in-a-circle": case(["ok"], ("empty", "/round")),
         "mount-on-root": case(["ok"], ("empty", "/")),
         "mount-inside-fixed": case(["ok"], ("conf", "/conf"), ("empty", "/conf/cache")),
+        "mount-key-inside-fixed": case(WAITS, ("conf", "/conf"), ("conf:app.conf", "/conf/extra.conf")),
+        "mount-key-over-a-key": case(WAITS, ("conf", "/conf"), ("conf:run", "/conf/app.conf")),
+        "mount-empty-over-a-key": case(WAITS, ("conf", "/conf"), ("empty", "/conf/app.conf")),
+        "mount-deep-inside-fixed": case(["ok"], ("conf", "/conf"), ("empty", "/conf/a/b"), ("more", "/conf/a/b/c")),
         "mount-inside-empty": case("test -f /work/conf/app.conf", ("conf", "/work/conf"), ("empty", "/work")),
         "mount-fixed-over-etc": case(["ok"], ("conf", "/etc")),
         "mount-empty-over-etc": case("test -f /etc/hosts", ("empty", "/etc")),

@@ -111,9 +111,14 @@ def test_the_node_mounts_files_of_its_own_in_etc(tmp_path: Path) -> None:
 def test_a_mount_inside_a_read_only_one(tmp_path: Path) -> None:
     cache: Obj = {"name": "cache", "emptyDir": {}}
     o = with_volumes(["web"], at("/conf/cache", "cache"), at("/conf"), volumes=[CONF, cache])
-    r = go(tmp_path, o, given=(held(a="b"),))
-    assert opened(r) == ["mount-in-read-only"] and "unless" not in said(r)
-    assert "unless it has /cache" in said(go(tmp_path, o)), "nobody gave the ConfigMap"
+    assert go(tmp_path, o, given=(held(a="b"),))["verdict"] == "fits", "the kubelet makes a directory for it"
+    assert go(tmp_path, o)["verdict"] == "fits", "and does so whatever the ConfigMap holds"
+    part = with_volumes(["web"], at("/conf"), at("/conf/a.conf", subPath="a"), volumes=[CONF])
+    r = go(tmp_path, part, given=(held(a="b"),))
+    assert ids(r) == ["mount-kind"] and "the kubelet makes a directory" in said(r), "also where a file is wanted"
+    claim: Obj = {"name": "v", "persistentVolumeClaim": {"claimName": "c", "readOnly": True}}
+    o = with_volumes(["web"], at("/conf/cache", "cache"), at("/conf"), volumes=[claim, cache])
+    assert opened(go(tmp_path, o)) == ["mount-in-read-only"] and "unless it has /cache" in said(go(tmp_path, o))
     o = with_volumes(["web"], at("/conf/cache", "cache"), at("/conf"), volumes=[EMPTY, cache])
     assert go(tmp_path, o)["verdict"] == "fits"
     o = with_volumes(["web"], at("/conf/cache", "cache"), at("/conf", readOnly=True), volumes=[EMPTY, cache])

@@ -119,7 +119,9 @@ def a_pod(r: random.Random) -> tuple[Obj, dict[str, tuple[str, Tree, Obj]]]:
     return spec, source
 
 
-def bundle(home: Path, image: Tree, laid: list[mounts.Mount], source: Any, base: Obj, paths: list[str]) -> None:
+def bundle(
+    home: Path, image: Tree, laid: list[mounts.Mount], source: Any, base: Obj, paths: list[str], made: Any
+) -> None:
     shutil.rmtree(home, ignore_errors=True)
     root = home / "rootfs"
     root.mkdir(parents=True)
@@ -136,6 +138,9 @@ def bundle(home: Path, image: Tree, laid: list[mounts.Mount], source: Any, base:
         else:
             at.mkdir()
             put(at, {} if "subPath" in asked else tree)
+            for inner in made.get(asked.get("name"), ()) if kind == "configMap" and "subPath" not in asked else ():
+                if not any((at / inner).is_relative_to(at / key) for key in tree):  # the kubelet does that
+                    (at / inner).mkdir(parents=True, exist_ok=True)
         options = ["rbind", "rprivate", "ro" if fixed else "rw"]
         config["mounts"].append(
             {"destination": f"/{m.path}", "type": "bind", "source": str(at), "options": options}
@@ -153,7 +158,8 @@ def differs(seed: int, home: Path, base: Obj, seen: collections.Counter[str]) ->
         for kind, t, m in source.values()
         if kind == "configMap"
     }
-    laid, told = mounts.of(pod["containers"][0], mounts.Volumes(pod, "default", given))
+    volumes = mounts.Volumes(pod, "default", given)
+    laid, told = mounts.of(pod["containers"][0], volumes)
     held = fits._Image(fs)
     view = mounts.View(fs, held.tree, held.names)
     mounts.lay(view, laid, told)
@@ -166,7 +172,7 @@ def differs(seed: int, home: Path, base: Obj, seen: collections.Counter[str]) ->
         {p + s for p in [*PLACES, *MORE] for s in ("", "/f", "/k", "/x") if p[:4] not in ("proc", "sys/", "dev/")}
     )
     for runtime, refused in REFUSES.items():
-        bundle(home, image, laid, source, base, paths)
+        bundle(home, image, laid, source, base, paths, volumes.made)
         done = subprocess.run([runtime, "--root", str(home.parent / runtime), "run", home.parent.name], cwd=home,
                               capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
         ran = done.stdout.startswith("RAN\n")
