@@ -3556,13 +3556,15 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
 
     pco = psub.add_parser(
         "compile",
-        help="Kyverno's legacy validate rules as ValidatingAdmissionPolicies of Kubernetes itself, rule by rule",
+        help="Kyverno's legacy validate and mutate rules as admission policies of Kubernetes itself, rule by rule",
         description="Kyverno 1.20 no longer runs ClusterPolicy and Policy. This compiles each of their validate rules "
         "(validate.cel, pattern and anyPattern, with match and exclude, anchors and the rules Kyverno writes for pod "
-        "controllers) into a ValidatingAdmissionPolicy and its binding that decide as Kyverno 1.19 does, with nothing "
-        "to install. A rule is compiled exactly or not at all: what is not compiled is listed with the reason. Nothing "
-        "is applied. Exit codes: 0 every validate rule is compiled, 1 at least one is not (the others are still "
-        "written), 2 a usage error. Example: kube-noob policy compile -f policies/ -o admission.yaml",
+        "controllers) into a ValidatingAdmissionPolicy and its binding that decide as Kyverno 1.19 does, and the "
+        "mutate rules of each policy (patchStrategicMerge with its anchors, patchesJson6902) into one "
+        "MutatingAdmissionPolicy and its binding that leave the object Kyverno 1.19 leaves, with nothing to install. "
+        "A rule is compiled exactly or not at all: what is not compiled is listed with the reason. Nothing is "
+        "applied. Exit codes: 0 every validate and mutate rule is compiled, 1 at least one is not (the others are "
+        "still written), 2 a usage error. Example: kube-noob policy compile -f policies/ -o admission.yaml",
     )
     pco.add_argument("-f", "--file", action="append", required=True, help="policy YAML, a directory or -; repeat")
     pco.add_argument("-o", "--output", help="write the policies and bindings here as YAML (default: stdout)")
@@ -3590,6 +3592,30 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "API services and the access and token reviews, which no policy says: --exclude-namespace kyverno-defaults "
         "leaves out those namespaces and those kinds",
     )
+    pco.add_argument(
+        "--mutating-api",
+        choices=["v1", "v1beta1"],
+        default="v1",
+        help="the API version the MutatingAdmissionPolicies of mutate rules are written in: v1 is served by Kubernetes "
+        "1.36 or newer, v1beta1 by 1.34 and 1.35 with that API turned on (default v1)",
+    )
+    pmu = psub.add_parser(
+        "mutate",
+        help="What would the mutating admission policies make of these manifests? The changed manifests, from files",
+        description="Applies, without a cluster, MutatingAdmissionPolicies and their bindings to each object as a "
+        "request to create it, and prints the objects as they leave. Legacy Kyverno policies among the policy files "
+        "are compiled first, so this shows what their mutate rules would change (a rule that is not compiled changes "
+        "nothing here, and is named). With --diff only what changed is printed. The object is taken as written: the "
+        "API server fills in defaults before it asks a policy. Exit codes: 0 every object is determined, 1 a policy "
+        "refuses an object, 5 none is refused and one is not determined, 2 a usage error. "
+        "Example: kube-noob policy mutate -p policies/ -f k8s/ --diff",
+    )
+    pmu.add_argument(
+        "-p", "--policy", action="append", required=True, help="policies and bindings: YAML or a directory"
+    )
+    pmu.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    pmu.add_argument("--diff", action="store_true", help="print a unified diff of each object that changes")
+    pmu.add_argument("-o", "--output", help="write the objects as they leave here as YAML (default: stdout)")
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
@@ -6565,6 +6591,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_migrate(a, fmt)
     if a.policy_cmd == "compile":
         return _policy_compile(a, fmt)
+    if a.policy_cmd == "mutate":
+        return _policy_mutate(a, fmt)
     if a.policy_cmd == "test":
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
@@ -6831,11 +6859,28 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         rep = kc.report(
             _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults
         )
+        from kube_noob import kyverno_mutate as km
+
+        changing = km.report(
+            _objects_of(_yaml_files(a.file)), plurals, version=a.mutating_api, exclude_namespaces=skipped,
+            kyverno_kinds=defaults,
+        )  # fmt: skip
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]
-    if not summary["rules"]:
-        raise ConfigError("no validate rule of a kyverno.io ClusterPolicy or Policy among the files")
+    mutating_rules = changing["summary"]
+    if not summary["rules"] and not mutating_rules["rules"]:
+        raise ConfigError("no validate or mutate rule of a kyverno.io ClusterPolicy or Policy among the files")
+    # One answer for both kinds of rule: the counts are of all of them, and the mutate rules are counted apart too.
+    rep["rules"] += changing["rules"]
+    rep["objects"] += changing["objects"]
+    for word in ("rules", "compiled", "notCompiled", "objects"):
+        summary[word] += mutating_rules[word]
+    for reason, count in mutating_rules["reasons"].items():
+        summary["reasons"][reason] = summary["reasons"].get(reason, 0) + count
+    summary["mutate"] = {k: mutating_rules[k] for k in ("rules", "compiled", "notCompiled")}
+    if mutating_rules["compiled"]:
+        summary["mutate"]["needs"] = f"MutatingAdmissionPolicy {a.mutating_api}: {km.VERSIONS[a.mutating_api]}"
     text = "".join("---\n" + dump_yaml(o) for o in rep["objects"])
     if a.output:
         Path(a.output).write_bytes(text.encode("utf-8"))
@@ -6846,7 +6891,15 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
         if not a.output:
             _tprint(text.rstrip("\n"))
         say = print if a.output else (lambda line: print(line, file=sys.stderr))
-        say(f"{summary['compiled']} of {summary['rules']} validate rules compiled to {summary['objects']} objects")
+        validating = summary["rules"] - mutating_rules["rules"]
+        if validating or not mutating_rules["rules"]:
+            say(f"{summary['compiled'] - mutating_rules['compiled']} of {validating} validate rules compiled to "
+                f"{summary['objects'] - mutating_rules['objects']} objects")  # fmt: skip
+        if mutating_rules["rules"]:
+            say(f"{mutating_rules['compiled']} of {mutating_rules['rules']} mutate rules compiled to "
+                f"{mutating_rules['objects']} objects")  # fmt: skip
+        if mutating_rules["compiled"]:
+            say(f"  the mutating policies are {a.mutating_api}: they need {km.VERSIONS[a.mutating_api]}")
         for reason, count in summary["reasons"].items():
             say("  " + sanitize.one_line(f"not compiled ({count}): {reason}"))
         for row in rep["rules"]:
@@ -6890,6 +6943,15 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 
             values = beside([spec["variables"]])[:1] if spec.get("variables") else []
             rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), *values)
+            from kube_noob import kyverno_mutate as km
+
+            # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
+            about_mutate = km.run_test(
+                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name])
+            )
+            taken = {(m["policy"], m["rule"], m["resource"], str(m.get("kind"))) for m in about_mutate}
+            rows = [r for r in rows if (r.get("policy"), r.get("rule"), r.get("resource"), str(r.get("kind")))
+                    not in taken] + about_mutate  # fmt: skip
             if not rows:
                 rows = [{"outcome": "not determined", "why": "no expected result in it, so nothing was held to a rule"}]
         except _OutsideRoot as exc:
@@ -6913,6 +6975,83 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
         _tprint(f"{counts['ok']} expected results met, {counts['differs']} differ, "
                 f"{counts['not determined']} not determined, in {len(files)} test files")  # fmt: skip
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
+
+
+def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
+    import difflib
+
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_mutate as km
+    from kube_noob import mutating, vap
+    from kube_noob.yamlio import dump_yaml
+
+    given = _objects_of(_yaml_files(a.policy))
+    native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(km.GROUP + "/")]
+    notes = []
+    for d in given:
+        if kc.is_legacy(d):
+            made = km.compile_policy(d)
+            native += made.objects
+            notes += [f"{c.policy} / {c.rule} is not compiled, so it changes nothing here: {c.refused}"
+                      for c in made.rules if c.refused]  # fmt: skip
+    policies = [d for d in native if d.get("kind") == "MutatingAdmissionPolicy"]
+    bindings = [d for d in native if d.get("kind") == "MutatingAdmissionPolicyBinding"]
+    if not policies:
+        raise ConfigError("no MutatingAdmissionPolicy and no compiled Kyverno mutate rule among the policy files")
+    manifests = [d for d in _objects_of(_yaml_files(a.file))
+                 if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]  # fmt: skip
+    if not manifests:
+        raise ConfigError("no object among the manifests")
+    spaces = {str(vap.meta(d).get("name")): d for d in [*manifests, *given]
+              if isinstance(d, dict) and d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"}  # fmt: skip
+    rows: list[dict[str, Any]] = []
+    left: list[Any] = []
+    diffs: list[str] = []
+    for o in manifests:
+        space = spaces.get(str(vap.meta(o).get("namespace") or ("default" if vap.resource_of(o)[3] else "")))
+        got = mutating.mutate_all(policies, bindings, vap.Request(o, namespace=space))
+        name = str(vap.meta(o).get("name") or vap.meta(o).get("generateName"))
+        row: dict[str, Any] = {"kind": str(o.get("kind")), "name": name, "outcome": got.outcome,
+                               "namespace": str(vap.meta(o).get("namespace") or "")}  # fmt: skip
+        if got.by:
+            row["by"] = list(got.by)
+        if got.why:
+            row["why"] = list(got.why)
+        left.append(got.object)
+        if got.outcome == "mutated":
+            before, after = dump_yaml(o).splitlines(), dump_yaml(got.object).splitlines()
+            label = f"{row['kind']}/{name}"
+            changed = list(difflib.unified_diff(before, after, f"{label} (as written)", f"{label} (as it leaves)",
+                                                lineterm=""))  # fmt: skip
+            row["diff"] = changed
+            diffs += changed
+        rows.append(row)
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    limits = ["each object is taken as written, as a request to create it: the API server fills in defaults before "
+              "it asks a policy, and reads the object back into its kind between two mutations"]  # fmt: skip
+    text = "".join("---\n" + dump_yaml(o) for o in left)
+    if a.output:
+        Path(a.output).write_bytes(text.encode("utf-8"))
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": {"objects": len(rows), "policies": len(policies), **counts},
+                                "objects": rows, "notes": notes, "limits": limits}  # fmt: skip
+        _emit({**body, "output": a.output} if a.output else {**body, "left": left}, fmt)
+    else:
+        if a.diff:
+            _tprint("\n".join(diffs))
+        elif not a.output:
+            _tprint(text.rstrip("\n"))
+        say = print if a.output or a.diff else (lambda line: print(line, file=sys.stderr))
+        for r in rows:
+            if r["outcome"] in {"refused", "undetermined"}:
+                where = f"{r['kind']}/{r['name']}"
+                say(sanitize.one_line(f"{r['outcome']}: {where}: {'; '.join(r.get('why', []))}"))
+        say(f"{len(rows)} objects: " + ", ".join(f"{n} {word}" for word, n in sorted(counts.items())))
+        for line in [*notes, *limits]:
+            say(sanitize.one_line(f"note: {line}"))
+    return 1 if counts.get("refused") else 5 if counts.get("undetermined") else 0
 
 
 def _policy_admit(a: argparse.Namespace, fmt: str) -> int:

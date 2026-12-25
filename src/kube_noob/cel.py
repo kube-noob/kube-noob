@@ -417,7 +417,7 @@ _MACROS: dict[str, dict[int, int]] = {
     "map": {2: 1, 3: 1}, "optMap": {2: 1}, "optFlatMap": {2: 1}, "sortBy": {2: 1}, "transformList": {3: 2, 4: 2},
     "transformMap": {3: 2, 4: 2}, "transformMapEntry": {3: 2, 4: 2},
 }  # fmt: skip
-_NAMESPACES = frozenset({"optional", "lists", "sets", "strings", "base64"})
+_NAMESPACES = frozenset({"optional", "lists", "sets", "strings", "base64", "jsonpatch"})
 Node = tuple[Any, ...]
 
 
@@ -599,6 +599,21 @@ class _Parser:
             else:
                 return node
 
+    def json_patch(self) -> Node:
+        """``JSONPatch{op: ..., path: ...}``, the one message a MutatingAdmissionPolicy writes: held as a map."""
+        self.need("{")
+        pairs: list[tuple[Node, Node, bool]] = []
+        while not self.take("}"):
+            name = self.identifier()
+            if name not in {"op", "path", "from", "value"} or name in [p[0][1] for p in pairs]:
+                raise CelSyntaxError(f"JSONPatch has no field {name!r}, or has it twice")
+            self.need(":")
+            pairs.append((("lit", name), self.expr(), False))
+            if not self.take(","):
+                self.need("}")
+                break
+        return ("map", pairs)
+
     def identifier(self) -> str:
         if self.at < len(self.tokens) and self.tokens[self.at][0] == "id":
             self.at += 1
@@ -625,6 +640,8 @@ class _Parser:
                 raise CelSyntaxError(f"{text!r} is a reserved word")
             if self.take("("):
                 return self.call(text, None)
+            if self.peek() == "{" and text == "JSONPatch":
+                return self.json_patch()
             if self.peek() == "{":
                 raise Unsupported("a message literal")
             return ("id", text)
@@ -1332,6 +1349,8 @@ class _Run:
             v = args[0]
             zero = v is None or v is False or (_number(v) and v == 0) or (isinstance(v, str | list | dict) and not v)
             return _NONE if zero else Opt(True, v)
+        if name == "jsonpatch.escapeKey" and len(args) == 1 and isinstance(args[0], str):
+            return args[0].replace("~", "~0").replace("/", "~1")
         if name == "strings.quote" and len(args) == 1 and isinstance(args[0], str):
             return '"' + args[0].replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
         if name == "lists.range" and len(args) == 1 and type(args[0]) is int:

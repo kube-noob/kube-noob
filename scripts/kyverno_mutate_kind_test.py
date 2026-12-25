@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Hold the compiled mutate rules to a real API server: what it makes of an object, and what the files say (G657).
+
+`scripts/kyverno_mutate_parity.py` holds the compiled policies, applied from files, to Kyverno. This holds the same
+compiled policies to the API server that will run them: made-up Kyverno policies are compiled to
+MutatingAdmissionPolicies (v1beta1), applied to the cluster of the current context, and made-up objects are sent with
+`--dry-run=server`. The object the server answers with is compared with the object `kube_noob.mutating` works out from
+the files for the object as the server took it (with its defaults, which is what a policy is shown).
+
+Kinds without a schema (two CRDs this creates) are compared whole. A Pod is compared in what the files say: the server
+fills in defaults again after a mutation, so it may hold more. Where the files say the request is refused, the server
+has to refuse it. Everything this creates is named mut-*, in two namespaces of that name, and is deleted at the end.
+
+It needs a cluster of Kubernetes 1.34 or newer that serves admissionregistration.k8s.io/v1beta1
+MutatingAdmissionPolicy, and kubectl. Nothing is stored but the policies, the two CRDs and the two namespaces.
+
+Usage: python scripts/kyverno_mutate_kind_test.py [--rounds N] [--seed N] [--keep]
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import subprocess
+import sys
+import time
+from collections import Counter
+from typing import Any
+
+from kyverno_mutate_parity import Maker, same
+
+from kube_noob import kyverno_mutate as km
+from kube_noob import mutating, vap
+
+Obj = dict[str, Any]
+GROUP = "mut.kube-noob.example"
+ON, OFF = "mut-on", "mut-off"
+_SERVER_SETS = ("uid", "creationTimestamp", "managedFields", "resourceVersion", "generation", "namespace")
+
+
+def kubectl(*args: str, stdin: str = "") -> tuple[int, str, str]:
+    done = subprocess.run(["kubectl", *args], input=stdin, capture_output=True, text=True, timeout=120,  # noqa: S607
+                          check=False)  # fmt: skip
+    return done.returncode, done.stdout, done.stderr
+
+
+def crd(kind: str) -> Obj:
+    plural = kind.lower() + "s"
+    schema = {"type": "object", "x-kubernetes-preserve-unknown-fields": True}
+    return {
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": f"{plural}.{GROUP}"},
+        "spec": {"group": GROUP, "scope": "Namespaced",
+                 "names": {"kind": kind, "plural": plural, "singular": kind.lower()},
+                 "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": schema}}]},
+    }  # fmt: skip
+
+
+def valid_pod(rng: random.Random, name: str) -> Obj:
+    """A pod the API server takes, with the parts the made-up overlays reach for."""
+    containers = []
+    for n in rng.sample(["a", "b", "c"], rng.randint(1, 3)):
+        c: Obj = {"name": n, "image": rng.choice(["nginx", "nginx:latest", "busybox:1", "x"])}
+        if rng.random() < 0.4:
+            c["imagePullPolicy"] = rng.choice(["Always", "IfNotPresent"])
+        if rng.random() < 0.5:
+            c["env"] = [{"name": e, "value": rng.choice(["x", "y", "1"])} for e in rng.sample(["a", "b", "c"], 2)]
+        if rng.random() < 0.4:
+            c["securityContext"] = {"runAsNonRoot": rng.choice([True, False])}
+        containers.append(c)
+    # No token volume: the API server gives it a name of its own making with every request.
+    spec: Obj = {"containers": containers, "automountServiceAccountToken": False}
+    if rng.random() < 0.5:
+        spec["volumes"] = [{"name": n, **rng.choice([{"emptyDir": {}}, {"hostPath": {"path": "/x"}}])}
+                           for n in rng.sample(["a", "b", "c"], rng.randint(1, 2))]  # fmt: skip
+    if rng.random() < 0.4:
+        spec["nodeSelector"] = {k: rng.choice(["x", "y"]) for k in rng.sample(["a", "b", "c"], 2)}
+    if rng.random() < 0.3:
+        spec["tolerations"] = [{"key": "a", "operator": "Exists"}]
+    meta: Obj = {"name": name}
+    if rng.random() < 0.6:
+        meta["labels"] = {k: rng.choice(["x", "y", "1"]) for k in rng.sample(["a", "b", "c"], 2)}
+    if rng.random() < 0.4:
+        meta["annotations"] = {k: rng.choice(["x", "y", "true"]) for k in rng.sample(["a", "b", "c"], 2)}
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": spec}
+
+
+def pod_overlay(rng: random.Random) -> Obj:
+    """An overlay of fields a Pod has, with the anchors and the merges of lists that the library's rules use."""
+    out: Obj = {}
+    if rng.random() < 0.6:
+        word = rng.choice(["labels", "annotations"])
+        key = rng.choice(["a", "b", "d"])
+        out["metadata"] = {word: {rng.choice([key, f"+({key})"]): rng.choice(["x", "new"])}}
+        if rng.random() < 0.3:
+            out["metadata"][word][f"({rng.choice(['a', 'b'])})"] = rng.choice(["x", "?*", "!y"])
+    spec: Obj = {}
+    roll = rng.random()
+    if roll < 0.3:
+        spec["containers"] = [{"(name)": rng.choice(["*", "a", "b*"]), "imagePullPolicy": "Always"}]
+    elif roll < 0.5:
+        spec["containers"] = [{"(image)": rng.choice(["*:latest", "nginx*"]),
+                               "securityContext": {"+(runAsNonRoot)": True, "privileged": False}}]  # fmt: skip
+    elif roll < 0.65:
+        spec["containers"] = [{"name": rng.choice(["a", "side"]), "image": "busybox:2",
+                               "env": [{"name": "b", "value": "set"}, {"name": "z", "value": "new"}]}]  # fmt: skip
+    elif roll < 0.8:
+        spec["volumes"] = [{"<(emptyDir)": {}}]
+        out.setdefault("metadata", {}).setdefault("annotations", {})["+(safe)"] = "true"
+    if rng.random() < 0.3:
+        spec["nodeSelector"] = {rng.choice(["a", "+(a)", "z"]): "set"}
+    if rng.random() < 0.2:
+        # Not tolerations: the API server adds two of its own after the policies ran, to whatever list they left.
+        spec["hostAliases"] = [{"ip": "10.0.0.1", "hostnames": ["new"]}]
+    if rng.random() < 0.2:
+        spec[rng.choice(["priorityClassName", "+(schedulerName)", "dnsPolicy"])] = rng.choice(["ClusterFirst", "x"])
+    if spec or not out:
+        out["spec"] = spec or {"terminationGracePeriodSeconds": 5}
+    return out
+
+
+def stripped(o: Any) -> Any:
+    made = copy.deepcopy(o)
+    for word in _SERVER_SETS:
+        made.get("metadata", {}).pop(word, None)
+    return made
+
+
+def within(mine: Any, theirs: Any) -> bool:
+    """Whether the server's object holds all the files' one says. The server leaves out what is empty and fills in
+    defaults, and it writes a list in the order it is given."""
+    if isinstance(mine, dict):
+        if not isinstance(theirs, dict):
+            return not mine and theirs is None
+        return all(within(v, theirs.get(k)) for k, v in mine.items())
+    if isinstance(mine, list):
+        if not isinstance(theirs, list):
+            return not mine and theirs is None
+        return len(mine) == len(theirs) and all(within(a, b) for a, b in zip(mine, theirs, strict=True))
+    return mine is None or same(mine, theirs)
+
+
+def dry_run(o: Obj, namespace: str) -> tuple[bool, Any]:
+    sent = {**o, "metadata": {**o["metadata"], "namespace": namespace}}
+    code, out, err = kubectl("create", "--dry-run=server", "-o", "json", "-f", "-", stdin=json.dumps(sent))
+    if code != 0:
+        return False, err.strip()[-300:]
+    return True, json.loads(out)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    ap.add_argument("--rounds", type=int, default=2, help="rounds of 12 made-up policies on 8 made-up objects each")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--keep", action="store_true", help="leave what was created in the cluster")
+    ap.add_argument("--json", help="write every count and every listed pair to this file")
+    a = ap.parse_args()
+    totals: Counter[str] = Counter()
+    listed: list[Any] = []
+    setup = [crd("MutThing"), crd("MutFree")] + [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": n}} for n in (ON, OFF)
+    ]
+    code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": setup}))
+    if code != 0:
+        print(f"the cluster did not take the CRDs and namespaces: {err.strip()[-300:]}", file=sys.stderr)
+        return 2
+    time.sleep(3)
+    plurals = {"MutThing": "mutthings", "MutFree": "mutfrees"}
+    try:
+        for n in range(a.rounds):
+            maker = Maker(a.seed + n)
+            rng = maker.rng
+            cases = []
+            applied: list[Obj] = []
+            for p in range(12):
+                kind = rng.choice(["Thing", "Free", "Pod", "Pod"])
+                policy = maker.policy(f"mut-{a.seed + n}-{p}", kind, rng.choice([1, 1, 2]))
+                real = {"Thing": "MutThing", "Free": "MutFree", "Pod": "Pod"}[kind]
+                for rule in policy["spec"]["rules"]:
+                    rule["match"] = {"any": [{"resources": {"kinds": [real], "names": [f"p{p}-*"]}}]}
+                    if kind == "Pod":
+                        rule["mutate"] = {"patchStrategicMerge": pod_overlay(rng)}
+                compiled = km.compile_policy(policy, plurals, version="v1beta1")
+                if any(c.refused for c in compiled.rules) or not compiled.objects:
+                    totals["policies not compiled"] += 1
+                    continue
+                compiled.objects[1]["spec"]["matchResources"] = {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": ON}}
+                }
+                things = []
+                for i in range(8):
+                    o = valid_pod(rng, f"p{p}-o{i}") if kind == "Pod" else maker.thing(f"p{p}-o{i}", kind)
+                    if kind != "Pod":
+                        o.update(apiVersion=f"{GROUP}/v1", kind=real)
+                        o["metadata"] = {"name": o["metadata"]["name"]}
+                    things.append(o)
+                applied += compiled.objects
+                cases.append((policy, compiled, things, kind))
+            code, _, err = kubectl("apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List",
+                                                                           "items": applied}))  # fmt: skip
+            if code != 0:
+                totals["POLICIES THE SERVER DID NOT TAKE"] += 1
+                listed.append({"what": "the server did not take the policies", "why": err.strip()[-1500:]})
+                continue
+            totals["policies the server took"] += len(cases)
+            time.sleep(20)  # a policy is in force some seconds after it is stored
+            for policy, compiled, things, kind in cases:
+                for o in things:
+                    fine, plain = dry_run(o, OFF)
+                    if not fine:
+                        totals["objects the server does not take at all"] += 1
+                        continue
+                    shown = {**plain, "metadata": {**plain["metadata"], "namespace": ON}}
+                    space = {"apiVersion": "v1", "kind": "Namespace",
+                             "metadata": {"name": ON, "labels": {"kubernetes.io/metadata.name": ON}}}  # fmt: skip
+                    asked = vap.Request(shown, namespace=space, user={"username": "", "groups": []})
+                    said = mutating.mutate(compiled.objects[0], compiled.objects[1:], asked)
+                    took, got = dry_run(o, ON)
+                    row = {"policy": policy, "object": o, "files": said.outcome, "why": said.why,
+                           "server": got if not took else stripped(got), "expected": stripped(said.object)}  # fmt: skip
+                    if said.outcome == "undetermined":
+                        totals["cannot say"] += 1
+                    elif said.outcome == "refused":
+                        totals["same: refused" if not took else "DIFFERS: the server took what the files refuse"] += 1
+                        if took:
+                            listed.append(row)
+                    elif not took:
+                        # A patch that leaves what the kind does not take is refused by the server, and the files do
+                        # not know the kind: the object the files leave is sent as it is, and has to be refused too.
+                        valid, _ = dry_run(stripped(said.object), OFF)
+                        totals["same: an object the server takes from nobody" if not valid
+                               else "DIFFERS: the server refused"] += 1  # fmt: skip
+                        if valid:
+                            listed.append(row)
+                    else:
+                        mine, theirs = stripped(said.object), stripped(got)
+                        agree = within(mine, theirs) if kind == "Pod" else same(mine, theirs)
+                        changed = said.outcome == "mutated"
+                        totals[("same: changed" if changed else "same: as it was") if agree else "DIFFERS"] += 1
+                        if not agree:
+                            listed.append(row)
+            if not a.keep:
+                kubectl("delete", "--wait=false", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List",
+                                                                              "items": applied}))  # fmt: skip
+    finally:
+        if not a.keep:
+            kubectl("delete", "--wait=false", "namespace", ON, OFF)
+            kubectl("delete", "--wait=false", "crd", f"mutthings.{GROUP}", f"mutfrees.{GROUP}")
+    for word, count in sorted(totals.items()):
+        print(f"{count:7d}  {word}")
+    for row in listed[:4]:
+        print("LISTED", json.dumps(row)[:3000])
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump({"totals": totals, "listed": listed}, f, indent=1)
+    decided = sum(v for k, v in totals.items() if k.startswith("same"))
+    if not decided:
+        print("nothing was compared", file=sys.stderr)
+        return 1
+    return 1 if any(k.startswith(("DIFFERS", "POLICIES")) for k in totals) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

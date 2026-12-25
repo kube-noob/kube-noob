@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Hold the compiled mutate rules to Kyverno itself: the same policy, the same objects, the same object out (G657).
+
+`kube-noob policy compile` turns the mutate rules of a legacy Kyverno policy into a MutatingAdmissionPolicy. This runs
+policies through both: the official Kyverno 1.19 command line (`kyverno apply`, which prints the object each policy
+leaves), and the compiled policy applied by kube-noob from files (`kube_noob.mutating`). For each policy and each object
+the two objects are compared.
+
+Two sets of policies are run:
+- every policy of kyverno/policies (the release-1.19 branch) with a mutate rule, on the objects its own tests bring
+  and on made-up objects of the kinds it is for;
+- made-up policies (`--fuzz`), each a patchStrategicMerge, a patchesJson6902 or a foreach built from a small
+  alphabet so that anchors, merge keys, lists that are replaced and values of the wrong shape all meet.
+
+What counts:
+- **differs**: the two objects are not the same, or one side has an error and the other an object. None is allowed.
+- **refused more**: the compiled policy fails on purpose where Kyverno gave an object. Counted, and held to a limit.
+- rules that are not compiled are counted with their reason, and never as agreement.
+The run fails when a pair differs, when nothing was compared, and when too few pairs were really decided.
+
+Usage:
+  git clone --depth 1 --branch release-1.19 https://github.com/kyverno/policies <library>
+  python scripts/kyverno_mutate_parity.py --kyverno <kyverno 1.19 binary> --library <library> [--fuzz N]
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from kube_noob import kyverno_compile as kc
+from kube_noob import kyverno_mutate as km
+from kube_noob import mutating, vap
+
+Obj = dict[str, Any]
+_HEAD = re.compile(r"^policy (\S+) applied to (\S+):[ \t]*$", re.M)
+ERROR = "error"
+
+
+def load(path: Path) -> list[Obj]:
+    try:
+        return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        return []
+
+
+def key_of(o: Obj) -> str:
+    meta = o.get("metadata") or {}
+    space = meta.get("namespace") or ("default" if vap.resource_of(o)[3] else "")
+    return f"{space}/{o.get('kind')}/{meta.get('name')}" if space else f"{o.get('kind')}/{meta.get('name')}"
+
+
+def oracle(kyverno: str, policy: Obj, objects: list[Obj]) -> dict[str, Any] | str:
+    """The object `kyverno apply` leaves of each object, ERROR where the policy ends in one, or why it said nothing."""
+    with tempfile.TemporaryDirectory() as d:
+        pp, rp = Path(d) / "policy.yaml", Path(d) / "objects.yaml"
+        pp.write_text(json.dumps(policy), encoding="utf-8")
+        rp.write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
+        try:
+            done = subprocess.run([kyverno, "apply", str(pp), "-r", str(rp)], capture_output=True, text=True,
+                                  timeout=300, check=False)  # fmt: skip
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"kyverno did not run: {exc}"
+    if "panic:" in done.stderr or "goroutine " in done.stderr:
+        if len(objects) > 1:  # one object makes Kyverno fall over: ask about each on its own
+            out_each: dict[str, Any] = {}
+            for o in objects:
+                one = oracle(kyverno, policy, [o])
+                if isinstance(one, dict):
+                    out_each.update(one)
+            return out_each
+        return "kyverno fell over: " + next((line for line in done.stderr.splitlines() if "panic" in line), "")[:300]
+    if "Applying" not in done.stdout:
+        return "kyverno did not take the policy: " + (done.stderr.strip().splitlines() or ["no reason given"])[-1][:300]
+    parts = _HEAD.split(done.stdout)
+    out: dict[str, Any] = {}
+    for i in range(1, len(parts) - 2, 3):
+        text = parts[i + 2].split("\n---", 1)[0]
+        try:
+            made = yaml.safe_load(text)
+        except yaml.YAMLError:
+            continue
+        out[parts[i + 1]] = made if isinstance(made, dict) and made else ERROR
+    return out
+
+
+def same(a: Any, b: Any) -> bool:
+    """Two JSON values with the same content: a number is the same whether it is written 1 or 1.0."""
+    if isinstance(a, bool) or isinstance(b, bool) or a is None or b is None:
+        return a is b
+    if isinstance(a, int | float) and isinstance(b, int | float):
+        return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b, strict=True))
+    return type(a) is type(b) and bool(a == b)
+
+
+def loaded(o: Any) -> Any:
+    """The object as `kyverno apply` reads it from a file: a null under labels, annotations or nodeSelector is an
+    empty map to it, before any policy runs."""
+    if isinstance(o, dict):
+        made = {
+            k: {} if v is None and k in {"labels", "annotations", "nodeSelector"} else loaded(v) for k, v in o.items()
+        }
+        whole_object = "apiVersion" in made and "kind" in made and isinstance(made.get("metadata"), dict)
+        if whole_object and vap.resource_of(made)[3] and not made["metadata"].get("namespace"):
+            made["metadata"] = {**made["metadata"], "namespace": "default"}  # and it puts it in a namespace
+        return made
+    return [loaded(v) for v in o] if isinstance(o, list) else o
+
+
+def ours(compiled: km.CompiledPolicy, o: Obj) -> tuple[str, Any]:
+    """What the compiled policy leaves of the object: ("object", it), ("error", why) where it fails as Kyverno does,
+    ("refused more", why) where it fails on purpose, or ("cannot say", why)."""
+    meta = o.get("metadata") or {}
+    space = meta.get("namespace") or ("default" if vap.resource_of(o)[3] else "")
+    about = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": space, "labels": {}}}
+    req = vap.Request(o, namespace=about if space else None, user={"username": "", "groups": []})
+    got = mutating.mutate(compiled.objects[0], compiled.objects[1:], req)
+    if got.outcome == "refused":
+        why = "; ".join(got.why)
+        return ("error" if "has an error here" in why else "refused more"), why
+    if got.outcome == "undetermined":
+        return "cannot say", "; ".join(got.why)
+    return "object", got.object
+
+
+def whole(policy: Obj) -> tuple[Obj | None, km.CompiledPolicy, list[km.Compiled]]:
+    """The policy cut down to the mutate rules that are compiled with every rule Kyverno writes from them, so that
+    Kyverno and the compiled policy are asked about the same rules; and the rules that were left out."""
+    first = km.compile_policy(policy, cli=True)
+    bad = {c.source for c in first.rules if c.refused}
+    left_out = [c for c in first.rules if c.refused]
+    cut = copy.deepcopy(policy)
+    kept = []
+    for r in (cut.get("spec") or {}).get("rules") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("mutate"), dict) or str(r.get("name")) in bad:
+            if bad and isinstance(r, dict) and isinstance(r.get("mutate"), dict):
+                break  # a rule after one that is left out is left out too
+            continue
+        kept.append(r)
+    if not kept:
+        return None, first, left_out
+    cut["spec"]["rules"] = kept
+    again = km.compile_policy(cut, cli=True)
+    if any(c.refused for c in again.rules) or not again.objects:
+        return None, first, left_out
+    return cut, again, left_out
+
+
+def compare(kyverno: str, policy: Obj, compiled: km.CompiledPolicy, objects: list[Obj], totals: Counter[str],
+            listed: dict[str, list[Any]], where: str, record: list[Any] | None = None) -> None:  # fmt: skip
+    said = oracle(kyverno, policy, objects)
+    if isinstance(said, str):
+        totals["kyverno said nothing"] += 1
+        listed.setdefault("kyverno said nothing", []).append([where, said])
+        return
+    answers = []
+    for o in objects:
+        theirs = said.get(key_of(o))
+        if theirs is None:
+            totals["kyverno did not print the object"] += 1
+            listed.setdefault("kyverno did not print the object", []).append([where, key_of(o)])
+            continue
+        answers.append([loaded(o), theirs])
+        word, mine = ours(compiled, loaded(o))
+        if word in {"cannot say", "refused more"}:
+            totals[word] += 1
+            listed.setdefault(word, []).append([where, key_of(o), str(mine)[:300]])
+            continue
+        if theirs == ERROR or word == "error":
+            agree = theirs == ERROR and word == "error"
+        else:
+            agree = same(theirs, mine)
+        if agree:
+            totals["same"] += 1
+            totals[
+                "same: an error"
+                if word == "error"
+                else "same: changed"
+                if not same(mine, loaded(o))
+                else "same: as it was"
+            ] += 1
+        else:
+            totals["DIFFERS"] += 1
+            listed.setdefault("DIFFERS", []).append(
+                {"where": where, "policy": policy, "object": o, "kyverno": theirs, "compiled": mine}
+            )
+    if record is not None:
+        record.append({"policy": policy, "answers": answers})
+
+
+# -- the library -------------------------------------------------------------------------------------------------------
+
+
+def variants(o: Obj, rng: random.Random) -> list[Obj]:
+    """The object of a test, and the same object with parts taken away and changed, each under a name of its own."""
+    out = []
+    for n in range(4):
+        made = copy.deepcopy(o)
+        made.setdefault("metadata", {})["name"] = f"{(o.get('metadata') or {}).get('name')}-v{n}"
+        stack: list[Any] = [made]
+        while stack:
+            at = stack.pop()
+            if isinstance(at, dict):
+                for k in list(at):
+                    if k in {"apiVersion", "kind", "name", "namespace"}:
+                        continue
+                    roll = rng.random()
+                    if roll < 0.12:
+                        del at[k]
+                    elif roll < 0.16 and isinstance(at[k], str):
+                        at[k] = rng.choice(["", "x", at[k] + ":latest", "true"])
+                    else:
+                        stack.append(at[k])
+            elif isinstance(at, list):
+                if at and rng.random() < 0.2:
+                    at.pop(rng.randrange(len(at)))
+                if len(at) > 1 and rng.random() < 0.2:
+                    rng.shuffle(at)
+                stack.extend(at)
+        out.append(made)
+    return out
+
+
+def library(kyverno: str, root: Path, totals: Counter[str], listed: dict[str, list[Any]], only: str,
+            record: list[Any] | None) -> None:  # fmt: skip
+    rng = random.Random(657)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
+    for path in sorted(root.rglob("*.yaml")):
+        if any(part.startswith(".") for part in path.relative_to(root).parts) or (only and only not in str(path)):
+            continue
+        for policy in load(path):
+            if not kc.is_legacy(policy):
+                continue
+            mutates = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r.get("mutate"), dict)]
+            if not mutates:
+                continue
+            totals["library rules"] += len(mutates)
+            cut, compiled, left_out = whole(policy)
+            totals["library rules compiled"] += (
+                sum(1 for r in mutates if not any(c.source == str(r.get("name")) and c.refused for c in compiled.rules))
+                if cut is not None or not left_out
+                else 0
+            )
+            for c in left_out:
+                if c.source == c.rule:
+                    listed.setdefault("not compiled", []).append([str(path.relative_to(root)), c.rule, c.refused])
+                    totals["not compiled: " + c.refused[:90]] += 1
+            if cut is None:
+                continue
+            objects: list[Obj] = []
+            tests = path.parent / ".kyverno-test"
+            for f in sorted(tests.glob("*.yaml")) if tests.is_dir() else []:
+                if f.name == "kyverno-test.yaml":
+                    continue
+                for o in load(f):
+                    named = o.get("kind") and isinstance(o.get("metadata"), dict) and o["metadata"].get("name")
+                    if named and not kc.is_legacy(o) and "List" not in str(o.get("kind")):
+                        objects.append(o)
+            unique = list({key_of(o): o for o in reversed(objects)}.values())[::-1]
+            unique += [v for o in list(unique) for v in variants(o, rng)]
+            if not unique:
+                totals["library policies without objects"] += 1
+                continue
+            totals["library policies compared"] += 1
+            compare(kyverno, cut, compiled, unique, totals, listed, str(path.relative_to(root)), record)
+
+
+# -- made-up policies --------------------------------------------------------------------------------------------------
+
+_NAMES = ("a", "b", "c")
+_TEXTS = ("x", "y", "nginx", "nginx:latest", "busybox:1", "Always", "true", "1", "", "a b")
+_PATTERNS = ("*", "?*", "*:latest", "x", "!x", "nginx*", "x | y", ">0", "1", "true", "a?")
+
+
+class Maker:
+    """Made-up objects shaped like a pod, and made-up overlays for them."""
+
+    def __init__(self, seed: int) -> None:
+        self.rng = random.Random(seed)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
+
+    def scalar(self) -> Any:
+        return self.rng.choice([*_TEXTS, 1, 0, 80, True, False, 1.5])
+
+    def odd(self, value: Any, chance: float = 0.06) -> Any:
+        """Now and then a value of the wrong shape, as a broken object has it."""
+        if self.rng.random() < chance:
+            return self.rng.choice(["x", 1, None, [], {}, ["x"], {"a": "x"}])
+        return value
+
+    def strings(self) -> Obj:
+        return {k: self.rng.choice(_TEXTS) for k in self.rng.sample(_NAMES, self.rng.randint(0, 3))}
+
+    def container(self, name: str) -> Obj:
+        rng = self.rng
+        c: Obj = {"name": name, "image": rng.choice(["nginx", "nginx:latest", "busybox:1", "x"])}
+        if rng.random() < 0.4:
+            c["imagePullPolicy"] = rng.choice(["Always", "IfNotPresent"])
+        if rng.random() < 0.5:
+            c["env"] = self.odd(
+                [{"name": n, "value": rng.choice(_TEXTS)} for n in rng.sample(_NAMES, rng.randint(0, 3))]
+            )
+        if rng.random() < 0.4:
+            c["securityContext"] = self.odd(
+                {k: rng.choice([True, False]) for k in rng.sample(_NAMES, rng.randint(0, 2))}
+            )
+        if rng.random() < 0.3:
+            c["args"] = self.odd(rng.sample(_TEXTS, rng.randint(0, 3)))
+        if rng.random() < 0.3:
+            c["ports"] = [{"containerPort": p} for p in rng.sample([80, 81, 82], rng.randint(1, 2))]
+        if rng.random() < 0.3:
+            c["resources"] = {"limits": self.strings()}
+        return c
+
+    def pod_spec(self) -> Obj:
+        rng = self.rng
+        spec: Obj = {}
+        if rng.random() < 0.93:
+            spec["containers"] = self.odd(
+                [self.odd(self.container(n), 0.02) for n in rng.sample(_NAMES, rng.randint(0, 3))]
+            )
+        if rng.random() < 0.4:
+            spec["initContainers"] = self.odd([self.container(n) for n in rng.sample(_NAMES, rng.randint(0, 2))])
+        if rng.random() < 0.5:
+            kinds = [{"emptyDir": {}}, {"hostPath": {"path": "/x"}}, {"configMap": {"name": "x"}}, {}]
+            spec["volumes"] = self.odd(
+                [{"name": n, **rng.choice(kinds)} for n in rng.sample(_NAMES, rng.randint(0, 3))]
+            )
+        if rng.random() < 0.3:
+            spec["tolerations"] = self.odd(
+                [{"key": n, "operator": "Exists"} for n in rng.sample(_NAMES, rng.randint(0, 2))]
+            )
+        if rng.random() < 0.4:
+            spec["nodeSelector"] = self.odd(self.strings())
+        if rng.random() < 0.3:
+            spec["securityContext"] = self.odd({k: rng.choice([True, False, 1]) for k in rng.sample(_NAMES, 2)})
+        for k in rng.sample(_NAMES, rng.randint(0, 2)):
+            spec[k] = self.odd(self.scalar(), 0.3)
+        return spec
+
+    def meta(self, name: str) -> Obj:
+        rng = self.rng
+        meta: Obj = {"name": name, "namespace": "default"}
+        if rng.random() < 0.6:
+            meta["labels"] = self.odd(self.strings())
+        if rng.random() < 0.5:
+            meta["annotations"] = self.odd(self.strings())
+        if rng.random() < 0.3:
+            meta["finalizers"] = self.odd(rng.sample(["x", "y", "z"], rng.randint(0, 3)))
+        return meta
+
+    def thing(self, name: str, kind: str) -> Obj:
+        if kind == "Free":
+            return {"apiVersion": "example.com/v1", "kind": "Free", "metadata": {"name": name, "namespace": "default"},
+                    "spec": {k: self.free() for k in self.rng.sample(_NAMES, self.rng.randint(0, 3))}}  # fmt: skip
+        if kind == "Pod":
+            return {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": self.meta(name),
+                "spec": self.odd(self.pod_spec(), 0.03),
+            }
+        if kind == "Deployment":
+            template = {"metadata": {"labels": self.strings()}, "spec": self.pod_spec()}
+            return {"apiVersion": self.rng.choice(["apps/v1"] * 5 + ["apps/v1beta9"]), "kind": "Deployment",
+                    "metadata": self.meta(name),
+                    "spec": {"replicas": 1, "template": self.odd(template, 0.03)}}  # fmt: skip
+        spec = self.pod_spec()
+        if self.rng.random() < 0.15:
+            spec.update(apiVersion="v1", kind="Pod")  # an object inside an object, which kustomize knows again
+        return {"apiVersion": "example.com/v1", "kind": "Thing", "metadata": self.meta(name), "spec": spec}
+
+    # -- overlays
+
+    def condition(self) -> Any:
+        roll = self.rng.random()
+        if roll < 0.75:
+            return self.rng.choice(_PATTERNS)
+        if roll < 0.85:
+            return self.rng.choice([1, 80, True])
+        return self.rng.choice([{}, {"(a)": "?*"}, {"<(b)": "x"}])
+
+    def leaf_map(self, plus: float) -> Obj:
+        out: Obj = {}
+        for k in self.rng.sample(_NAMES, self.rng.randint(1, 2)):
+            out[f"+({k})" if self.rng.random() < plus else k] = self.scalar()
+        return out
+
+    def element(self, anchors: float) -> Obj:
+        rng = self.rng
+        e: Obj = {}
+        marked = rng.random() < anchors
+        if marked:
+            roll = rng.random()
+            if roll < 0.45:
+                e["(name)"] = rng.choice(["*", "a", "?", "a*", "b | c"])
+            elif roll < 0.7:
+                e["(image)"] = rng.choice(["*:latest", "nginx*", "*", "!x"])
+            elif roll < 0.85:
+                e[rng.choice(["<(emptyDir)", "<(hostPath)"])] = {}
+            elif roll < 0.92:
+                e["<(name)"] = rng.choice(["a", "*"])
+        if "(name)" not in e and "<(name)" not in e and rng.random() < 0.8:
+            e["name"] = rng.choice(_NAMES)
+        plus = 0.4 if marked or rng.random() < 0.1 else 0.0
+        for k in rng.sample(
+            ["image", "imagePullPolicy", "securityContext", "env", "args", "resources", "emptyDir"], rng.randint(0, 3)
+        ):
+            if k == "securityContext":
+                key = "+(securityContext)" if rng.random() < plus / 2 else k
+                e[key] = self.leaf_map(plus)
+            elif k == "resources":
+                e[k] = {"limits": self.leaf_map(plus)}
+            elif k == "env":
+                e[k] = [{"name": n, "value": rng.choice(_TEXTS)} for n in rng.sample(_NAMES, rng.randint(0, 2))]
+            elif k == "args":
+                e[k] = rng.sample(_TEXTS, rng.randint(0, 2))
+            elif k == "emptyDir":
+                e[k] = rng.choice([{}, {"medium": "Memory"}])
+            else:
+                e[f"+({k})" if rng.random() < plus else k] = rng.choice(_TEXTS[:6])
+        return e
+
+    def spec_overlay(self) -> Obj:
+        rng = self.rng
+        out: Obj = {}
+        for k in rng.sample(["containers", "initContainers", "volumes", "tolerations", "nodeSelector",
+                             "securityContext", "a", "b"], rng.randint(1, 3)):  # fmt: skip
+            if k in {"containers", "initContainers", "volumes"}:
+                marked_at = rng.randrange(3) if rng.random() < 0.5 else -1
+                out[k] = [self.element(1.0 if i == marked_at else 0.0) for i in range(rng.randint(0, 3))]
+                if rng.random() < 0.9:  # mostly a list as a policy has it: every element named, none twice
+                    for e, n in zip(out[k], rng.sample(_NAMES, 3), strict=False):
+                        if not any(key.startswith(("(", "<")) for key in e):
+                            e["name"] = n
+                if rng.random() < 0.08:
+                    out[k] = rng.choice([[], ["x"], "x", {"a": "x"}])
+            elif k == "tolerations":
+                out[k] = [{"key": n, "operator": "Exists"} for n in rng.sample(_NAMES, rng.randint(0, 2))]
+            elif k in {"nodeSelector", "securityContext"}:
+                out[rng.choice([k, k, f"+({k})"])] = rng.choice([self.leaf_map(0.4), {}])
+            else:
+                key = rng.choice([k, k, f"+({k})", f"({k})", f"<({k})"])
+                out[key] = self.condition() if key[0] in "(<" else rng.choice([self.scalar(), self.leaf_map(0.3)])
+        return out
+
+    def overlay(self, kind: str) -> Obj:
+        rng = self.rng
+        out: Obj = {}
+        if rng.random() < 0.6:
+            meta: Obj = {}
+            for k in rng.sample(["labels", "annotations", "finalizers"], rng.randint(1, 2)):
+                if k == "finalizers":
+                    meta[k] = rng.sample(["x", "y", "w"], rng.randint(0, 2))
+                else:
+                    held: Obj = {}
+                    for n in rng.sample(_NAMES, rng.randint(0, 2)):
+                        key = rng.choice([n, n, f"+({n})", f"({n})", f"<({n})"])
+                        held[key] = self.condition() if key[0] in "(<" else rng.choice(_TEXTS)
+                    meta[rng.choice([k, k, k, f"+({k})"])] = held
+            out["metadata"] = meta
+        if rng.random() < 0.8 or not out:
+            spec = self.spec_overlay()
+            out["spec"] = {"template": {"spec": spec}} if kind == "Deployment" else spec
+        return out
+
+    def free(self, depth: int = 0) -> Any:
+        """Any JSON at all, for a kind nothing has a schema for."""
+        rng = self.rng
+        roll = rng.random()
+        if depth > 2 or roll < 0.3:
+            return rng.choice(["x", "y", 1, 0, True, None, "", 1.5])
+        if roll < 0.7:
+            return {k: self.free(depth + 1) for k in rng.sample(["a", "b", "c", "0", "1"], rng.randint(0, 3))}
+        return [self.free(depth + 1) for _ in range(rng.randint(0, 3))]
+
+    def operations(self) -> str:
+        rng = self.rng
+        ops = []
+        for _ in range(rng.choice([1, 1, 1, 2, 3])):
+            path = "/spec/" + "/".join(
+                rng.choice(["a", "b", "c", "0", "1", "2", "-", "a~1b"]) for _ in range(rng.randint(1, 4))
+            )
+            kind = rng.choice(["add", "add", "add", "remove", "replace"])
+            op: Obj = {"op": kind, "path": path}
+            if kind != "remove":
+                op["value"] = rng.choice(["v", 2, True, {"k": "v"}, ["v"], {}, [], None, {"a": {"b": [1]}}])
+            ops.append(op)
+        return json.dumps(ops)
+
+    def policy(self, name: str, kind: str, rules: int) -> Obj:
+        made = []
+        for i in range(rules):
+            rule: Obj = {"name": f"r{i}", "match": {"any": [{"resources": {"kinds": [kind]}}]},
+                         "mutate": {"patchStrategicMerge": self.overlay(kind)}}  # fmt: skip
+            if kind == "Free":
+                rule["mutate"] = {"patchesJson6902": self.operations()}
+            made.append(rule)
+        return {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy",
+                "metadata": {"name": name, "annotations": {"pod-policies.kyverno.io/autogen-controllers": "none"}},
+                "spec": {"rules": made}}  # fmt: skip
+
+
+def fuzz(kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
+         record: list[Any] | None, policies: int = 30, objects: int = 24,
+         kinds: tuple[str, ...] = ("Pod", "Pod", "Deployment", "Thing", "Free")) -> None:  # fmt: skip
+    for n in range(rounds):
+        maker = Maker(seed + n)
+        for p in range(policies):
+            kind = maker.rng.choice(kinds)
+            policy = maker.policy(f"made-{seed + n}-{p}", kind, maker.rng.choice([1, 1, 1, 2]))
+            totals["made-up rules"] += len(policy["spec"]["rules"])
+            compiled = km.compile_policy(policy, cli=True)
+            refused = [c for c in compiled.rules if c.refused]
+            if refused:
+                for c in refused:
+                    totals["made-up rules not compiled"] += 1
+                    totals["not compiled: " + c.refused[:90]] += 1
+                continue
+            things = [maker.thing(f"o{i}", kind) for i in range(objects)]
+            keep = record if record is not None and p % 6 == 0 else None
+            compare(kyverno, policy, compiled, things, totals, listed, f"seed {seed + n}, policy {p}", keep)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    ap.add_argument("--kyverno", required=True, help="the kyverno command line, version 1.19")
+    ap.add_argument("--library", type=Path, help="a clone of kyverno/policies, branch release-1.19")
+    ap.add_argument("--only", default="", help="only library policies whose path has this text")
+    ap.add_argument("--fuzz", type=int, default=0, help="rounds of 30 made-up policies on 24 made-up objects each")
+    ap.add_argument("--seed", type=int, default=1, help="the seed of the first round")
+    ap.add_argument("--kinds", default="Pod,Pod,Deployment,Thing,Free", help="the kinds made-up policies are for")
+    ap.add_argument("--json", type=Path, help="write every count and every listed pair to this file")
+    ap.add_argument("--record", type=Path, help="write what Kyverno said, for tests to replay")
+    ap.add_argument("--least-decided", type=float, default=0.6, help="the share of pairs that must be decided")
+    a = ap.parse_args()
+    totals: Counter[str] = Counter()
+    listed: dict[str, list[Any]] = {}
+    record: list[Any] | None = [] if a.record else None
+    if a.library:
+        library(a.kyverno, a.library, totals, listed, a.only, record)
+    if a.fuzz:
+        fuzz(a.kyverno, a.fuzz, a.seed, totals, listed, record, kinds=tuple(a.kinds.split(",")))
+    for word, count in sorted(totals.items()):
+        print(f"{count:7d}  {word}")
+    for d in listed.get("DIFFERS", [])[:5]:
+        print("DIFFERS", json.dumps(d)[:3000])
+    for word in ("refused more", "cannot say", "kyverno said nothing"):
+        for row in listed.get(word, [])[:5]:
+            print(word.upper(), json.dumps(row)[:400])
+    if a.json:
+        a.json.write_text(json.dumps({"totals": totals, "listed": listed}, indent=1), encoding="utf-8")
+    if a.record and record is not None:
+        a.record.write_text(json.dumps({"kyverno": "1.19.2", "cases": record}, separators=(",", ":")), encoding="utf-8")
+    asked = totals["same"] + totals["DIFFERS"] + totals["refused more"] + totals["cannot say"]
+    if not totals["same"]:
+        print("nothing was compared", file=sys.stderr)
+        return 1
+    if totals["same"] < a.least_decided * asked:
+        print(f"only {totals['same']} of {asked} pairs were decided", file=sys.stderr)
+        return 1
+    return 1 if totals["DIFFERS"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
