@@ -15,13 +15,14 @@ from __future__ import annotations
 import base64
 import binascii
 import calendar
+import contextlib
 import hashlib
 import re
 from dataclasses import dataclass, field
 
 from kube_noob import sigcrypto
 
-__all__ = ["Certificate", "DerError", "PublicKey", "Unsupported", "certificate", "chain", "pem_blocks",
+__all__ = ["Certificate", "DerError", "PublicKey", "Unsupported", "certificate", "chain", "pem_blocks", "pem_decode",
            "public_key", "verify"]  # fmt: skip
 
 
@@ -45,6 +46,12 @@ class Node:
     def children(self) -> list[Node]:
         if not self.tag & 0x20:
             raise DerError("a primitive element where a constructed one is expected")
+        return nodes(self.body)
+
+    def sequence(self) -> list[Node]:
+        """What a SEQUENCE holds. A SET or any other constructed element is not one, whatever is in it."""
+        if self.tag != 0x30:
+            raise DerError("a SEQUENCE is expected")
         return nodes(self.body)
 
     def integer(self) -> int:
@@ -119,6 +126,11 @@ def nodes(data: bytes) -> list[Node]:
     return out
 
 
+def first(data: bytes) -> Node:
+    """The element these bytes start with, whatever stands after it."""
+    return _element(data, 0)[0]
+
+
 def one(data: bytes) -> Node:
     """The one element these bytes are, with nothing after it."""
     node, end = _element(data, 0)
@@ -137,23 +149,77 @@ def encode(tag: int, body: bytes) -> bytes:
 
 # -- PEM ---------------------------------------------------------------------------------------------------------------
 
-_PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----\r?\n(.*?)-----END \1-----", re.S)
+_BEGIN, _END, _DASHES = b"-----BEGIN ", b"\n-----END ", b"-----"
+
+
+def _line(data: bytes) -> tuple[bytes, bytes, int]:
+    """Go's ``getLine``: a line without its end and the blanks before it, what follows, and how much was taken."""
+    at = data.find(b"\n")
+    if at < 0:
+        return data.rstrip(b" \t"), b"", len(data)
+    end = at - 1 if at > 0 and data[at - 1] == 0x0D else at
+    return data[:end].rstrip(b" \t"), data[at + 1 :], at + 1
+
+
+def pem_decode(data: bytes) -> tuple[tuple[str, dict[str, str], bytes] | None, bytes]:
+    """Go's ``encoding/pem.Decode``: the next block (label, headers, bytes) and what stands after it, or None and
+    the data as they were. Text before a block is passed over, and so is a block that is not well formed: a
+    ``BEGIN`` or an ``END`` that does not start a line, text after the ``END``, base64 that does not decode."""
+    rest, trailer = data, 0
+    while True:
+        if trailer < 0 or trailer > len(rest):
+            return None, data
+        rest = rest[trailer:]
+        end = rest.find(_END)
+        if end < 0:
+            return None, data
+        trailer = end + len(_END)
+        begin = rest[:end].rfind(_BEGIN)
+        if begin < 0 or (begin > 0 and rest[begin - 1] != 0x0A):
+            continue
+        taken = begin + len(_BEGIN)
+        rest, end, trailer = rest[taken:], end - taken, trailer - taken
+        first, rest, taken = _line(rest)
+        end, trailer = end - taken, trailer - taken
+        if not first.endswith(_DASHES):
+            continue
+        label = first[: -len(_DASHES)]
+        headers: dict[str, str] = {}
+        while True:
+            if not rest:
+                return None, data
+            line, after, taken = _line(rest)
+            key, colon, value = line.partition(b":")
+            if not colon:
+                break
+            headers[key.strip().decode("latin-1")] = value.strip().decode("latin-1")
+            rest, end, trailer = after, end - taken, trailer - taken
+        if headers and end < 0:
+            continue
+        closing = rest[trailer:] if trailer >= 0 else b""
+        if not closing.startswith(label + _DASHES) or _line(closing[len(label) + len(_DASHES) :])[0]:
+            continue
+        body = b""
+        if end > 0:
+            try:
+                body = base64.b64decode(rest[:end].translate(None, b" \t\r\n"), validate=True)
+            except (binascii.Error, ValueError):
+                continue
+        return (label.decode("latin-1"), headers, body), _line(rest[end + len(_END) - 1 :])[1]
 
 
 def pem_blocks(text: str | bytes) -> list[tuple[str, bytes]]:
-    """Every PEM block of a text: its label and its bytes. A block whose base64 is not base64 is an error."""
-    if isinstance(text, bytes):
-        text = text.decode("ascii", "replace")
+    """Every PEM block of a text that Go's decoder finds in it, one after the other: its label and its bytes. A
+    block with headers, which no key or certificate here has, is an error."""
+    data = text.encode("utf-8") if isinstance(text, str) else text
     out: list[tuple[str, bytes]] = []
-    for found in _PEM.finditer(text):
-        body = found.group(2)
-        if ":" in body:
+    while True:
+        block, data = pem_decode(data)
+        if block is None:
+            return out
+        if block[1]:
             raise DerError("a PEM block with headers, which no key or certificate here has")
-        try:
-            out.append((found.group(1), base64.b64decode("".join(body.split()), validate=True)))
-        except (binascii.Error, ValueError) as exc:
-            raise DerError("a PEM block whose base64 does not decode") from exc
-    return out
+        out.append((block[0], block[2]))
 
 
 # -- public keys -------------------------------------------------------------------------------------------------------
@@ -189,8 +255,8 @@ class PublicKey:
 def public_key(spki: bytes) -> PublicKey:
     """A SubjectPublicKeyInfo, with the key in it checked to be one."""
     try:
-        algorithm, bits = one(spki).children()
-        parts = algorithm.children()
+        algorithm, bits = one(spki).sequence()
+        parts = algorithm.sequence()
         oid = parts[0].oid()
         material = bits.bits()
         if oid == _EC:
@@ -213,7 +279,7 @@ def public_key(spki: bytes) -> PublicKey:
         if oid == _RSA:
             if len(parts) != 2 or parts[1].raw != b"\x05\x00":
                 raise DerError("an RSA key whose parameters are not NULL")
-            n, e = (v.integer() for v in one(material).children())
+            n, e = (v.integer() for v in one(material).sequence())
             return PublicKey("rsa", spki, n=sigcrypto.rsa_key(n, e)[0], e=e)
         raise Unsupported(f"a public key of the algorithm {oid}: ECDSA, Ed25519 and RSA are followed")
     except (IndexError, ValueError) as exc:
@@ -248,8 +314,11 @@ SCT_LIST, POISON = "1.3.6.1.4.1.11129.2.4.2", "1.3.6.1.4.1.11129.2.4.3"
 CODE_SIGNING, ANY_EKU = "1.3.6.1.5.5.7.3.3", "2.5.29.37.0"
 FULCIO = "1.3.6.1.4.1.57264.1."
 OTHER_NAME = "1.3.6.1.4.1.57264.1.7"
+SKI, AKI, CRL, POLICIES, AIA = "2.5.29.14", "2.5.29.35", "2.5.29.31", "2.5.29.32", "1.3.6.1.5.5.7.1.1"
 #: Extensions that may be critical and are read here, or say nothing a chain depends on.
-_KNOWN = {SAN, BASIC, KEY_USAGE, EKU, "2.5.29.14", "2.5.29.35", "2.5.29.31", "2.5.29.32", "1.3.6.1.5.5.7.1.1"}
+_KNOWN = {SAN, BASIC, KEY_USAGE, EKU, CRL, POLICIES}
+#: Go holds a chain to these (``policiesValid``), critical or not.
+_POLICY_RULES = {"2.5.29.33": "policy mappings", "2.5.29.36": "policy constraints", "2.5.29.54": "inhibit any policy"}
 
 
 @dataclass
@@ -271,6 +340,9 @@ class Certificate:
     key_usage: int | None = None  #: the bits as an integer, the first bit the highest; None without the extension
     ekus: list[str] | None = None
     names: list[str] = field(default_factory=list)  #: in the order sigstore lists them
+    uris: list[str] = field(default_factory=list)
+    mails: list[str] = field(default_factory=list)
+    other_name: str = ""  #: Fulcio's own kind of name, where there is one and only one
 
     @property
     def key(self) -> PublicKey:
@@ -307,73 +379,148 @@ def _time(node: Node) -> int:
         raise DerError("a time that is not a date") from exc
 
 
-def _names(value: bytes) -> list[str]:
+_LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+#: A URI that Go's ``url.Parse`` and ``String`` hand back letter for letter, on a host name Go takes for one.
+_PLAIN_URI = re.compile(
+    rf"[a-z][a-z0-9+.-]*://{_LABEL}(?:\.{_LABEL})*"
+    r"(?:/[A-Za-z0-9._~!$&'()*+,;=:@/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@/-]+)?(?:\#[A-Za-z0-9._~!$&'()*+,;=:@/-]+)?\Z"
+)
+
+
+def _other_name(names: list[Node]) -> str:
+    """``UnmarshalOtherNameSAN``: the text of Fulcio's other name. Two of them, or one of another kind anywhere
+    among the names, and there is none."""
+    found: list[str] = []
+    for name in names:
+        if name.tag & 0x1F:
+            continue
+        parts = name.children() if name.tag == 0xA0 else []
+        if len(parts) < 2 or parts[0].oid() != OTHER_NAME or parts[1].tag != 0xA0:
+            return ""
+        found.append(one(parts[1].body).text())
+    return found[0] if len(found) == 1 else ""
+
+
+def _read_names(cert: Certificate, value: bytes) -> None:
     """Subject alternative names in the order of sigstore's ``GetSubjectAlternateNames``: DNS names, e-mail
     addresses, IP addresses, URIs, then Fulcio's other name."""
-    dns, mail, ips, uris, other = [], [], [], [], []
-    for name in one(value).children():
-        kind = name.tag & 0x1F
-        if kind == 2:
+    dns: list[str] = []
+    ips: list[str] = []
+    listed = one(value).sequence()
+    for name in listed:
+        if name.tag == 0x82:
             dns.append(name.body.decode("ascii"))
-        elif kind == 1:
-            mail.append(name.body.decode("ascii"))
-        elif kind == 6:
-            uris.append(name.body.decode("ascii"))
-        elif kind == 7:
-            if len(name.body) == 4:
-                ips.append(".".join(str(b) for b in name.body))
-            else:
+        elif name.tag == 0x81:
+            cert.mails.append(name.body.decode("ascii"))
+        elif name.tag == 0x86:
+            uri = name.body.decode("ascii")
+            if not _PLAIN_URI.match(uri):
+                raise Unsupported(f"a subject alternative name that is a URI of an unusual form ({uri[:60]!r})")
+            cert.uris.append(uri)
+        elif name.tag == 0x87:
+            if len(name.body) != 4:
                 raise Unsupported("a subject alternative name that is an IPv6 address")
-        elif kind == 0:
-            oid, wrapped = name.children()
-            if oid.oid() == OTHER_NAME:
-                other.append(one(wrapped.body).text())
-    return dns + mail + ips + uris + other[:1]
+            ips.append(".".join(str(b) for b in name.body))
+    with contextlib.suppress(DerError):
+        cert.other_name = _other_name(listed)
+    cert.names = dns + cert.mails + ips + cert.uris + ([cert.other_name] if cert.other_name else [])
+
+
+_PRINTABLE = re.compile(rb"[A-Za-z0-9 '()+,\-./:=?*&]*\Z")
+
+
+def _check_name(node: Node) -> bytes:
+    """A distinguished name as Go's ``parseName`` takes one; what is compared later is its bytes."""
+    for part in node.sequence():
+        if part.tag != 0x31:
+            raise DerError("a name that is no list of sets")
+        for attribute in nodes(part.body):
+            kind, value = attribute.sequence()[:2]
+            kind.oid()
+            good = {
+                0x13: _PRINTABLE.match(value.body) is not None, 0x14: True, 0x1E: len(value.body) % 2 == 0,
+                0x16: max(value.body, default=0) < 0x80, 0x12: re.fullmatch(rb"[0-9 ]*", value.body) is not None,
+            }.get(value.tag)  # fmt: skip
+            if value.tag == 0x0C:
+                value.text()
+            elif not good:
+                raise DerError("a name with a text that is not of its own kind")
+    return node.raw
+
+
+def _check_extension(oid: str, critical: bool, value: bytes) -> None:
+    """What Go's ``processExtensions`` refuses a whole certificate for, in the extensions nothing here reads."""
+    if oid in {SKI, AKI, AIA} and critical:
+        raise DerError(f"the extension {oid} is marked critical, which Go does not take")
+    if oid == SKI and one(value).tag != 0x04:
+        raise DerError("a subject key identifier that is not an OCTET STRING")
+    if oid == AKI:
+        one(value).sequence()
+    if oid == AIA:
+        for item in one(value).sequence():
+            item.sequence()[0].oid()
+    if oid == CRL:
+        for point in one(value).sequence():
+            for part in point.sequence()[:1]:
+                if part.tag == 0xA0 and (one(part.body).tag != 0xA0):
+                    raise DerError("a CRL distribution point that is not one")
+    if oid == POLICIES:
+        listed = [item.sequence()[0].oid() for item in one(value).sequence()]
+        if len(set(listed)) != len(listed):
+            raise DerError("a certificate policy twice in one certificate")
 
 
 def certificate(der: bytes) -> Certificate:
     try:
-        tbs, algorithm, signature = one(der).children()
-        fields = tbs.children()
+        tbs, algorithm, signature = one(der).sequence()
+        fields = tbs.sequence()
         if fields[0].tag != 0xA0 or one(fields[0].body).integer() != 2:
             raise Unsupported("a certificate that is not X.509 version 3")
         serial, inner, issuer, validity, subject, spki = fields[1:7]
         if inner.raw != algorithm.raw:
             raise DerError("a certificate whose two signature algorithms differ")
-        alg = algorithm.children()
-        before, after = validity.children()
+        if serial.integer() < 0:
+            raise DerError("a certificate with a negative serial number")
+        alg = algorithm.sequence()
+        before, after = validity.sequence()
+        spki.sequence()
         cert = Certificate(
             der, tbs.raw, serial.integer(), alg[0].oid(), alg[1].raw if len(alg) > 1 else b"", signature.bits(),
-            issuer.raw, subject.raw, _time(before), _time(after), spki.raw,
+            _check_name(issuer), _check_name(subject), _time(before), _time(after), spki.raw,
         )  # fmt: skip
-        for extra in fields[7:]:
-            if extra.tag != 0xA3:
-                continue
-            for ext in one(extra.body).children():
-                parts = ext.children()
-                oid = parts[0].oid()
-                critical = len(parts) == 3 and parts[1].raw == b"\x01\x01\xff"
-                if len(parts) == 3 and not critical:
-                    raise DerError("an extension whose critical flag is not DER TRUE")
-                if oid in cert.extensions:
-                    raise DerError(f"the extension {oid} twice in one certificate")
-                if parts[-1].tag != 0x04:
-                    raise DerError("an extension whose value is not an OCTET STRING")
-                cert.extensions[oid] = (critical, parts[-1].body)
+        if [f.tag for f in fields[7:]] not in ([], [0xA3], [0x81, 0xA3], [0x82, 0xA3], [0x81, 0x82, 0xA3]):
+            raise Unsupported("a certificate with a field that is not followed")
+        for ext in one(fields[-1].body).sequence() if len(fields) > 7 else []:
+            parts = ext.sequence()
+            oid = parts[0].oid()
+            critical = len(parts) == 3 and parts[1].raw == b"\x01\x01\xff"
+            if len(parts) == 3 and not critical:
+                raise DerError("an extension whose critical flag is not DER TRUE")
+            if oid in cert.extensions:
+                raise DerError(f"the extension {oid} twice in one certificate")
+            if parts[-1].tag != 0x04:
+                raise DerError("an extension whose value is not an OCTET STRING")
+            _check_extension(oid, critical, parts[-1].body)
+            cert.extensions[oid] = (critical, parts[-1].body)
         if BASIC in cert.extensions:
-            basic = one(cert.extensions[BASIC][1]).children()
-            cert.is_ca = bool(basic) and basic[0].raw == b"\x01\x01\xff"
+            basic = one(cert.extensions[BASIC][1]).sequence()
+            if basic and basic[0].tag == 0x01:
+                if basic[0].body not in {b"\x00", b"\xff"}:
+                    raise DerError("basic constraints that are not DER")
+                cert.is_ca = basic[0].body == b"\xff"
             if basic and basic[-1].tag == 0x02:
                 cert.path_len = basic[-1].integer()
+                if cert.path_len < 0:
+                    raise DerError("a path length below zero")
         if KEY_USAGE in cert.extensions:
             usage = one(cert.extensions[KEY_USAGE][1])
             if usage.tag != 0x03 or not usage.body:
                 raise DerError("a key usage that is not a BIT STRING")
             cert.key_usage = int.from_bytes(usage.body[1:3].ljust(2, b"\x00"), "big")
         if EKU in cert.extensions:
-            cert.ekus = [n.oid() for n in one(cert.extensions[EKU][1]).children()]
+            cert.ekus = [n.oid() for n in one(cert.extensions[EKU][1]).sequence()]
         if SAN in cert.extensions:
-            cert.names = _names(cert.extensions[SAN][1])
+            _read_names(cert, cert.extensions[SAN][1])
         return cert
     except (IndexError, ValueError, UnicodeDecodeError) as exc:
         if isinstance(exc, DerError):
@@ -382,24 +529,47 @@ def certificate(der: bytes) -> Certificate:
 
 
 def certificates(pem: str | bytes) -> list[Certificate]:
+    """The certificates among the PEM blocks of a text, as Go's ``AppendCertsFromPEM`` goes through them."""
     return [certificate(body) for label, body in pem_blocks(pem) if label == "CERTIFICATE"]
 
 
-def _pss_params(raw: bytes) -> tuple[str, str, int]:
-    hash_name, mgf, salt = "sha1", "sha1", 20
-    for part in one(raw).children() if raw else []:
-        inner = one(part.body)
-        if part.tag == 0xA0:
-            hash_name = _HASHES.get(inner.children()[0].oid(), "")
-        elif part.tag == 0xA1:
-            mgf = _HASHES.get(inner.children()[1].children()[0].oid(), "")
-        elif part.tag == 0xA2:
-            salt = inner.integer()
-        elif part.tag != 0xA3 or inner.integer() != 1:
-            raise Unsupported("RSA-PSS parameters that are not the usual ones")
-    if hash_name in {"", "sha1"} or not mgf:
-        raise Unsupported("an RSA-PSS signature with SHA-1 or a hash that is not followed")
-    return hash_name, mgf, salt
+def certificates_only(pem: str | bytes) -> list[Certificate]:
+    """sigstore's ``UnmarshalCertificatesFromPEM``: a text of certificates and nothing else. Every block is read as
+    a certificate whatever its label, and text after the last one is an error; text before one is passed over."""
+    data = (pem.encode("utf-8") if isinstance(pem, str) else pem).strip()
+    out: list[Certificate] = []
+    while data:
+        block, data = pem_decode(data)
+        if block is None:
+            raise DerError("error during PEM decoding: text that is no certificate")
+        out.append(certificate(block[2]))
+    return out
+
+
+_MGF1 = "1.2.840.113549.1.1.8"
+
+
+def _pss_hash(raw: bytes) -> str:
+    """The hash of an RSA-PSS signature on a certificate, where its parameters are of the one form Go takes: one
+    hash for the message and the mask, and a salt as long as that hash. Nothing for any other form."""
+    try:
+        parts = {part.tag: one(part.body) for part in one(raw).sequence()}
+        hashes = parts[0xA0].sequence()
+        mask = parts[0xA1].sequence()
+        inner = mask[1].sequence()
+        name = _HASHES.get(hashes[0].oid(), "")
+        usual = (
+            set(parts) <= {0xA0, 0xA1, 0xA2, 0xA3}
+            and mask[0].oid() == _MGF1
+            and inner[0].oid() == hashes[0].oid()
+            and all(p.raw == b"\x05\x00" for p in [*hashes[1:], *inner[1:]])
+            and name in {"sha256", "sha384", "sha512"}
+            and parts[0xA2].integer() == hashlib.new(name).digest_size
+            and (0xA3 not in parts or parts[0xA3].integer() == 1)
+        )
+    except (DerError, IndexError, KeyError):
+        return ""
+    return name if usual else ""
 
 
 def signed_by(cert: Certificate, issuer_key: PublicKey) -> bool:
@@ -408,12 +578,12 @@ def signed_by(cert: Certificate, issuer_key: PublicKey) -> bool:
     if not kind:
         raise Unsupported(f"a certificate signed with the algorithm {cert.signature_oid}")
     if kind == "rsa-pss":
-        if issuer_key.kind != "rsa":
+        hash_name = _pss_hash(cert.signature_params)
+        if issuer_key.kind != "rsa" or not hash_name:
             return False
-        hash_name, mgf, salt = _pss_params(cert.signature_params)
         digest = hashlib.new(hash_name, cert.tbs).digest()
-        return sigcrypto.rsa_pss_verify(issuer_key.n, issuer_key.e, hash_name, digest, cert.signature, salt, mgf)
-    if kind != issuer_key.kind:
+        return sigcrypto.rsa_pss_verify(issuer_key.n, issuer_key.e, hash_name, digest, cert.signature, len(digest))
+    if kind != issuer_key.kind or (kind == "ed25519" and cert.signature_params):
         return False
     return verify(issuer_key, cert.tbs, cert.signature, hash_name or "sha256")
 
@@ -429,7 +599,11 @@ def _usable(cert: Certificate, leaf: bool, at: int, usage: str) -> str:
     for oid, (critical, _) in cert.extensions.items():
         if oid == NAME_CONSTRAINTS:
             raise Unsupported("name constraints on a certificate authority")
-        if critical and oid not in _KNOWN and not (leaf and oid == SAN):
+        if oid in _POLICY_RULES:
+            raise Unsupported(f"{_POLICY_RULES[oid]} on a certificate")
+        # Names of which Go knows none are not handled by it; sigstore lets a signing certificate have them.
+        unread = oid == SAN and not leaf and not [n for n in cert.names if n != cert.other_name]
+        if critical and (oid not in _KNOWN or unread):
             return f"it has a critical extension that is not known ({oid})"
     if cert.ekus is not None and usage not in cert.ekus and ANY_EKU not in cert.ekus:
         return "its extended key usage does not allow code signing"

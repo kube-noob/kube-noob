@@ -5,7 +5,9 @@ Three kinds of evidence hold the verifier here. The Wycheproof vectors hold the 
 them). ``tests/data/cosign/layouts.json`` holds what real cosign binaries wrote with ``cosign save`` for images signed
 in a local registry, and damaged copies of it, and ``cases.json`` holds what the same cosign binary said of each
 (``scripts/verify_images_lab.py`` made both, and asks about several hundred more). ``public-good/`` is a bundle signed
-through the public Fulcio and Rekor, from sigstore-go's examples.
+through the public Fulcio and Rekor, from sigstore-go's examples. What no cosign binary writes -- a damaged annotation,
+a certificate Go does not read, a log whose key has retired -- is made by ``scripts/verify_images_maker.py``, and
+``scripts/verify_images_parity.py`` holds the same kinds of damage to Kyverno's own command line.
 """
 
 from __future__ import annotations
@@ -14,6 +16,9 @@ import base64
 import copy
 import hashlib
 import json
+import os
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +26,9 @@ import pytest
 
 from kube_noob import cosign_verify as cv
 from kube_noob import sigcrypto, x509
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import verify_images_maker as made
 
 DATA = Path(__file__).parent / "data" / "cosign"
 LAYOUTS: dict[str, dict[str, str]] = json.loads((DATA / "layouts.json").read_text())
@@ -237,9 +245,10 @@ def test_a_signature_made_through_the_public_fulcio_and_rekor_verifies_part_by_p
     envelope = bundle["dsseEnvelope"]
     payload, signature = base64.b64decode(envelope["payload"]), base64.b64decode(envelope["signatures"][0]["sig"])
     assert x509.verify(leaf.key, cv.pae(envelope["payloadType"], payload), signature)
-    kind, recorded, key_pem, algorithm, _ = cv._entry(base64.b64decode(body))
-    assert (kind, algorithm) == ("intoto/0.0.2", "sha256")
-    assert base64.b64decode(recorded or "") == signature and cv._same_key(key_pem, leaf, None)
+    logged = cv._entry(base64.b64decode(body))
+    assert (logged.kind, logged.algorithm) == ("intoto/0.0.2", "sha256")
+    assert base64.b64decode(logged.signature or "") == signature and cv._same_key(logged.key, leaf, None)
+    assert logged.payload_hash == hashlib.sha256(payload).hexdigest()
 
 
 def test_each_part_of_the_public_good_signature_fails_when_it_is_changed() -> None:
@@ -538,3 +547,441 @@ def test_a_simple_signing_payload_is_one_image_or_it_is_not_read() -> None:
     with pytest.raises(cv._Stop) as caught:
         cv.simple_signing(b"[1]")
     assert caught.value.status == cv.FAILED
+
+
+# -- made-up signatures: what Kyverno 1.19.2 answers was read from its command line, or from sigstore-go's source ------
+
+NOW = 1_790_000_000
+A, B, LOG = made.Key("a"), made.Key("b"), made.Key("log")
+ROOT = made.certificate("root", made.Key("root"), start=NOW - 900 * made.DAY, end=NOW + 900 * made.DAY, authority=True)
+MID = made.certificate(
+    "mid", made.Key("mid"), ROOT, start=NOW - 900 * made.DAY, end=NOW + 900 * made.DAY, authority=True
+)
+WHO, ISSUER = "https://ci.example/build", "https://issuer.example"
+WHO_NAME = ((made.URI, WHO.encode()),)
+BY_KEY = {"key": A.pem, "ignore_tlog": True}
+
+
+def leaf(names: Any = WHO_NAME, key: made.Key = A, issuer: made.Cert = MID, **more: Any) -> made.Cert:
+    return made.certificate("leaf", key, issuer, NOW - 3600, NOW + 3600, names, **more)
+
+
+def signed_image(tmp_path: Path, asked: dict[str, Any], *layers: Callable[[str], made.Layer]) -> cv.Outcome:
+    """The answer for an image that has these layers in its ``.sig`` manifest."""
+    saved = made.Saved(tmp_path / f"made{len(list(tmp_path.iterdir()))}")
+    image = saved.image("registry.test/repo", lambda d: [layer(d) for layer in layers])
+    read = cv.Evidence(saved.root)
+    return cv.verify_signatures(read.get("registry.test/repo", image), image, cv.Options(now=NOW, **asked))
+
+
+def test_an_annotation_that_is_damaged_ends_the_signature_also_where_the_rule_makes_no_use_of_it(
+    tmp_path: Path,
+) -> None:
+    """cosign copies a signature with all its annotations before it looks at it (``static.Copy``). Each of these was
+    verified here and refused by Kyverno, though the signature itself is good."""
+    good = {"SignedEntryTimestamp": "AAAA", "Payload": {"body": "x", "integratedTime": 1, "logIndex": 2, "logID": "a"}}
+    assert signed_image(tmp_path, BY_KEY, lambda d: made.signature(A, d, bundle=json.dumps(good))).verified
+    assert signed_image(tmp_path, BY_KEY, lambda d: made.signature(A, d, bundle="{}", rfc3161timestamp="{}")).verified
+    for damage in (
+        {"bundle": "{broken"},
+        {"bundle": "[]"},
+        {"bundle": '{"SignedEntryTimestamp": "%%%"}'},
+        {"bundle": '{"payload": {"INTEGRATEDTIME": "1"}}'},  # Go matches a name whatever its case
+        {"bundle": '{"Payload": {"logIndex": 1.5}}'},
+        {"rfc3161timestamp": "no JSON"},
+        {"rfc3161timestamp": '{"SignedRFC3161Timestamp": 5}'},
+        {"certificate": "no certificate"},
+        {"certificate": leaf().pem + "text after it\n"},
+        {"certificate": leaf().pem, "chain": MID.pem + "text after it"},
+        {"certificate": leaf().pem, "chain": MID.pem + B.pem},
+    ):
+        got = signed_image(tmp_path, BY_KEY, lambda d, damage=damage: made.signature(A, d, **damage))  # type: ignore[misc]
+        assert got.status == cv.FAILED, (damage, got)
+    # A chain is read only where there is a certificate for it, and text before a block is passed over.
+    assert signed_image(tmp_path, BY_KEY, lambda d: made.signature(A, d, chain="nothing")).verified
+    assert signed_image(tmp_path, BY_KEY, lambda d: made.signature(A, d, certificate="note\n" + leaf().pem)).verified
+
+
+def test_a_layer_without_the_annotation_for_a_signature_is_no_attestation(tmp_path: Path) -> None:
+    """An attestation carries an empty one. Kyverno: signature layer ... is missing the annotation."""
+    for notes, status in (({made.SIGNATURE: ""}, cv.VERIFIED), ({}, cv.FAILED)):
+        saved = made.Saved(tmp_path / status.replace(" ", "-"))
+        image = saved.image(
+            "registry.test/repo",
+            attestations=lambda d, notes=notes: [(made.envelope(A, made.statement(d, {"a": 1})), notes)],
+        )
+        found = cv.Evidence(saved.root).get("registry.test/repo", image)
+        got = cv.verify_attestations(found, image, cv.Options(now=NOW, **BY_KEY), made.SCAN)
+        assert got.status == status, got
+
+
+def test_an_ecdsa_signature_may_be_two_numbers_side_by_side_but_a_logs_may_not(tmp_path: Path) -> None:
+    def raw(d: str) -> made.Layer:
+        body = made.payload(d)
+        return body, {made.SIGNATURE: made.b64(A.sign(body, raw=True))}
+
+    def flipped(d: str) -> made.Layer:
+        body, notes = raw(d)
+        damaged = bytearray(base64.b64decode(notes[made.SIGNATURE]))
+        damaged[-1] ^= 1
+        return body, {made.SIGNATURE: made.b64(bytes(damaged))}
+
+    assert signed_image(tmp_path, BY_KEY, raw).verified
+    assert signed_image(tmp_path, BY_KEY, flipped).reason == cv.WRONG_KEY
+    key = x509.public_key(LOG.der)
+    message = made.compact({"body": "YQ==", "integratedTime": 5, "logIndex": 1, "logID": "ab"})
+    assert cv._set_ok("YQ==", 5, 1, "ab", LOG.sign(message), key)
+    assert not cv._set_ok("YQ==", 5, 1, "ab", LOG.sign(message, raw=True), key)  # ``ecdsa.VerifyASN1``
+
+
+def test_a_certificate_with_a_chain_beside_it_verifies_nothing_as_in_kyverno(tmp_path: Path) -> None:
+    """Kyverno 1.19.2: failed to load validate certificate chain: certificate does not include required embedded SCT.
+    It checks the chain before it reads what the rule says of the CT log."""
+    alone = {"cert": leaf().pem, "ignore_tlog": True, "ignore_sct": True}
+    assert signed_image(tmp_path, alone, lambda d: made.signature(A, d)).verified
+    got = signed_image(tmp_path, {**alone, "cert_chain": MID.pem + ROOT.pem}, lambda d: made.signature(A, d))
+    assert (got.status, got.reason) == (cv.FAILED, cv.POLICY) and "certChain" in got.detail
+
+
+def logged(**more: Any) -> Callable[[str], made.Layer]:
+    def layer(d: str) -> made.Layer:
+        body, notes = made.signature(A, d)
+        return body, {**notes, made.LOG: made.log_entry(LOG, (body, notes), more.pop("by", A.pem), NOW - 60, **more)}
+
+    return layer
+
+
+def test_a_log_entry_has_every_field_of_its_kind(tmp_path: Path) -> None:
+    """Rekor's own reader refuses an entry with a field missing, so cosign has no entry to compare: failed to extract
+    signature from bundle. The log signed each of these."""
+    asked = {"key": A.pem, "rekor_pubkey": LOG.pem}
+    assert signed_image(tmp_path, asked, logged()).verified
+    empty = {"signature": {"content": "", "publicKey": {"content": made.b64(A.pem.encode())}}}
+    for damage in ({"by": A.pem + "text after it\n"}, {"by": A.pem.replace("PUBLIC KEY", "CERTIFICATE")}, empty):
+        got = signed_image(tmp_path, asked, logged(**damage))
+        assert (got.status, got.reason) == (cv.FAILED, cv.LOG_ENTRY), (damage, got)
+
+
+KEYLESS = {"roots": ROOT.pem, "subject": WHO, "issuer": ISSUER, "ignore_tlog": True, "ignore_sct": True}
+
+
+def by(cert: made.Cert) -> Callable[[str], made.Layer]:
+    return lambda d: made.signature(cert.key, d, certificate=cert.pem, chain=MID.pem + ROOT.pem)
+
+
+def test_a_name_sigstore_does_not_read_is_no_name(tmp_path: Path) -> None:
+    """Fulcio's own kind of name counts where it is the only one of its kind (``UnmarshalOtherNameSAN``)."""
+    asked = {**KEYLESS, "subject": "robot"}
+    mine, other = made.other_name("robot"), made.other_name("x", "1.2.3")
+    assert signed_image(tmp_path, asked, by(leaf([mine]))).verified
+    for names in ([mine, mine], [other, mine], [mine, other], [(0xA1, b"robot")], [(0x01, b"robot")]):
+        got = signed_image(tmp_path, asked, by(leaf(names)))
+        assert (got.status, got.reason) == (cv.FAILED, cv.WRONG_IDENTITY), (names, got)
+    # With another kind of name beside them the certificate still has that one.
+    assert signed_image(tmp_path, KEYLESS, by(leaf([(made.URI, WHO.encode()), mine, mine]))).verified
+
+
+def test_a_regular_expression_that_does_not_compile_is_an_error_also_where_the_subject_matched(tmp_path: Path) -> None:
+    assert signed_image(tmp_path, {**KEYLESS, "subject_regexp": "nobody"}, by(leaf())).verified
+    got = signed_image(tmp_path, {**KEYLESS, "subject_regexp": "("}, by(leaf()))
+    assert got.status == cv.FAILED and "invalid regexp" in got.detail
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        made.extension("2.5.29.35", x509.encode(0x30, b""), True),
+        made.extension("2.5.29.14", x509.encode(0x04, b"id"), True),
+        made.extension("1.3.6.1.5.5.7.1.1", x509.encode(0x30, b""), True),
+        made.extension("2.5.29.14", x509.encode(0x30, b"")),
+        made.extension("2.5.29.35", b"\x04\x00"),
+        made.extension("1.3.6.1.5.5.7.1.1", x509.encode(0x30, b"\x04\x00")),
+        made.extension("2.5.29.31", x509.encode(0x30, b"\x04\x00")),
+        made.extension("2.5.29.32", x509.encode(0x30, x509.encode(0x30, made._oid("1.2.3")) * 2)),
+        made.extension("2.5.29.19", x509.encode(0x30, b"\x01\x01\x05")),
+    ],
+    ids=["critical AKI", "critical SKI", "critical AIA", "SKI", "AKI", "AIA", "CRL", "policy twice", "constraints"],
+)
+def test_a_certificate_go_does_not_parse_is_not_read(more: bytes) -> None:
+    """``processExtensions`` of go1.27.5's crypto/x509, for the extensions nothing here has a use for."""
+    assert x509.certificate(leaf().der).names == [WHO]
+    with pytest.raises(x509.DerError):
+        x509.certificate(leaf(more=[more]).der)
+
+
+def test_a_set_in_the_place_of_a_sequence_is_not_read() -> None:
+    assert x509.public_key(A.der).kind == "ecdsa"
+    for tag in (0x31, 0x33, 0x2E):
+        with pytest.raises(x509.DerError):
+            x509.public_key(bytes([tag]) + A.der[1:])
+        with pytest.raises(x509.DerError):
+            x509.certificate(bytes([tag]) + leaf().der[1:])
+
+
+def test_a_chain_under_policy_constraints_is_not_followed() -> None:
+    """Go holds a chain to an authority's requireExplicitPolicy whether or not the extension is critical."""
+    strict = made.certificate(
+        "mid", made.Key("mid"), ROOT, NOW - 9999, NOW + 9999, authority=True,
+        more=[made.extension("2.5.29.36", x509.encode(0x30, b"\x80\x01\x00"))],
+    )  # fmt: skip
+    chain = [x509.certificate(c.der) for c in (leaf(), strict, ROOT)]
+    with pytest.raises(x509.Unsupported, match="policy constraints"):
+        x509.chain(chain[0], chain[1:2], chain[2:], NOW)
+
+
+def test_pss_on_a_certificate_has_one_form() -> None:
+    """Go knows an RSA-PSS signature whose salt is as long as its hash, with one hash for both, and no other."""
+
+    def params(hash_oid: str, mask_oid: str, salt: int) -> bytes:
+        def named(oid: str) -> bytes:
+            return x509.encode(0x30, made._oid(oid) + b"\x05\x00")
+
+        mask = x509.encode(0x30, made._oid("1.2.840.113549.1.1.8") + named(mask_oid))
+        return x509.encode(0x30, x509.encode(0xA0, named(hash_oid)) + x509.encode(0xA1, mask)
+                           + x509.encode(0xA2, made._number(salt)))  # fmt: skip
+
+    sha256, sha384 = "2.16.840.1.101.3.4.2.1", "2.16.840.1.101.3.4.2.2"
+    assert x509._pss_hash(params(sha256, sha256, 32)) == "sha256"
+    for odd in (params(sha256, sha256, 20), params(sha256, sha384, 32), params("1.3.14.3.2.26", "1.3.14.3.2.26", 20)):
+        assert x509._pss_hash(odd) == ""
+    assert x509._pss_hash(b"") == ""
+
+
+def test_pem_is_read_as_go_reads_it() -> None:
+    body = base64.b64encode(b"abc").decode()
+    good = f"-----BEGIN X-----\n{body}\n-----END X-----\n"
+    assert x509.pem_blocks("text before\n" + good + good) == [("X", b"abc")] * 2
+    for odd in (
+        f"text -----BEGIN X-----\n{body}\n-----END X-----\n",
+        f"-----BEGIN X-----\n{body}-----END X-----\n",
+        f"-----BEGIN X-----\n{body}\n-----END X-----text\n",
+        f"-----BEGIN X-----\n{body}\n-----END Y-----\n",
+        "-----BEGIN X-----\n%%%\n-----END X-----\n",
+    ):
+        assert x509.pem_blocks(odd) == [], odd
+    assert x509.pem_decode((good + "after").encode())[1] == b"after"
+
+
+# -- bundles -----------------------------------------------------------------------------------------------------------
+
+
+def bundled(
+    tmp_path: Path, *attached: Callable[[str], Any], wanted: str | None = None, valid: dict[str, str] | None = None,
+    chains: list[list[made.Cert]] | None = None, **asked: Any,
+) -> cv.Outcome:  # fmt: skip
+    """The answer for an image with these bundles attached, by a keyless attestor unless a key is given."""
+    saved = made.Saved(tmp_path / f"made{len(list(tmp_path.iterdir()))}")
+    image = saved.image("registry.test/repo", bundles=lambda d: [one(d) for one in attached])
+    root = json.dumps(made.trusted_root(LOG, chains or [[MID, ROOT]], valid))
+    who = {} if "key" in asked else {"subject": WHO, "issuer": ISSUER}
+    o = cv.Options(bundle=True, now=NOW, trust=cv.load_trusted_root(root), **{**who, **asked})
+    found = cv.Evidence(saved.root).get("registry.test/repo", image)
+    return cv.verify_signatures(found, image, o) if wanted is None else cv.verify_attestations(found, image, o, wanted)
+
+
+def one_bundle(predicate: Any = None, cert: made.Cert | None = None, **more: Any) -> Callable[[str], dict[str, Any]]:
+    return lambda d: made.bundle(A, made.statement(d, predicate or {"a": 1}), LOG, NOW - 60, cert or leaf(), **more)
+
+
+def changed(**material: Any) -> Callable[[str], dict[str, Any]]:
+    def one(d: str) -> dict[str, Any]:
+        whole = one_bundle()(d)
+        whole["verificationMaterial"].update(material)
+        return whole
+
+    return one
+
+
+def test_a_log_key_past_its_validity_does_not_date_a_bundle(tmp_path: Path) -> None:
+    """``VerifySET`` of sigstore-go 1.3.0: rekor log public key not valid at payload integrated time. Whoever holds a
+    retired key can still write any date with it."""
+    assert bundled(tmp_path, one_bundle()).verified
+    assert bundled(
+        tmp_path, one_bundle(), valid={"start": "2020-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}
+    ).verified
+    for valid in (
+        {"start": "2020-01-01T00:00:00Z", "end": "2023-01-01T00:00:00Z"},
+        {"start": "2099-01-01T00:00:00Z"},
+    ):
+        got = bundled(tmp_path, one_bundle(), valid=valid)
+        assert (got.status, got.reason) == (cv.FAILED, cv.LOG_ENTRY) and "not valid" in got.detail
+        keyed = bundled(
+            tmp_path, lambda d: made.bundle(A, made.statement(d, {}), LOG, NOW - 60), valid=valid, key=A.pem
+        )
+        assert keyed.status == cv.FAILED
+    # The last second counts, and the start of a window is rounded up, not down.
+    at = (NOW - 60, NOW - 60)
+    trust = cv.load_trusted_root(json.dumps(made.trusted_root(LOG, [[MID, ROOT]])))
+    trust.log_windows = dict.fromkeys(trust.log_windows, at)
+    read = cv._read_bundle(json.dumps(one_bundle()("sha256:" + "0" * 64)).encode())
+    assert cv._bundle_log(read, None, trust) == [NOW - 60]
+    assert cv._seconds("2026-01-01T00:00:00.5Z", up=True) == (cv._seconds("2026-01-01T00:00:00Z") or 0) + 1
+
+
+def test_a_trusted_root_sigstore_does_not_load_is_not_loaded(tmp_path: Path) -> None:
+    good = made.trusted_root(LOG, [[MID, ROOT]])
+    assert cv.load_trusted_root(json.dumps(good)).log_windows
+    for path, value in (
+        (("tlogs", 0, "publicKey", "validFor"), {}),
+        (("tlogs", 0, "publicKey", "validFor"), None),
+        (("tlogs", 0, "publicKey", "validFor"), {"end": "2099-01-01T00:00:00Z"}),
+        (("tlogs", 0, "publicKey", "keyDetails"), "PKIX_ED25519"),
+        (("tlogs", 0, "hashAlgorithm"), "SHA2_512"),
+        (("tlogs", 0, "logId"), None),
+        (("certificateAuthorities", 0, "certChain"), {}),
+        (("mediaType",), "application/vnd.dev.sigstore.trustedroot+json;version=9"),
+    ):
+        odd = copy.deepcopy(good)
+        at: Any = odd
+        for step in path[:-1]:
+            at = at[step]
+        at[path[-1]] = value
+        with pytest.raises(cv.Unreadable):
+            cv.load_trusted_root(json.dumps(odd))
+
+
+def test_an_authority_of_a_trusted_root_vouches_with_its_own_certificates_alone(tmp_path: Path) -> None:
+    """sigstore-go asks one authority after the other, each with the chain it is listed with."""
+    stranger = made.certificate("other", made.Key("other"), None, NOW - 9999, NOW + 9999, authority=True)
+    assert bundled(tmp_path, one_bundle(), chains=[[stranger], [MID, ROOT]]).verified
+    apart = bundled(tmp_path, one_bundle(), chains=[[MID, stranger], [ROOT]])
+    assert (apart.status, apart.reason) == (cv.FAILED, cv.CERTIFICATE)
+
+
+def test_a_referrer_that_cannot_be_read_is_not_left_out_unsaid(tmp_path: Path) -> None:
+    """Every attestation of a type has to meet the conditions of a rule, so one that is there and not read leaves the
+    image not determined, and never verified by the others."""
+
+    def with_file(name: str, change: Callable[[bytes], bytes]) -> cv.Outcome:
+        saved = made.Saved(tmp_path / name)
+        image = saved.image("registry.test/repo", bundles=lambda d: [one_bundle({"a": 1})(d), one_bundle({"a": 2})(d)])
+        listed = saved.referrers["repo", image]
+        path = next(saved.root.rglob(listed[1]["digest"][7:]))
+        raw = change(path.read_bytes())
+        path.unlink()
+        (path.parent / hashlib.sha256(raw).hexdigest()).write_bytes(raw)
+        root = cv.load_trusted_root(json.dumps(made.trusted_root(LOG, [[MID, ROOT]])))
+        o = cv.Options(bundle=True, now=NOW, trust=root, subject=WHO, issuer=ISSUER)
+        return cv.verify_attestations(cv.Evidence(saved.root).get("registry.test/repo", image), image, o, made.SCAN)
+
+    assert len(with_file("plain", lambda raw: raw).statements) == 2
+    assert len(with_file("escaped", lambda raw: raw.replace(b'"subject"', b'"sub\\u006aect"')).statements) == 2
+    padded = with_file("long", lambda raw: raw[:-1] + b',"annotations":{"a":"' + b"x" * 1_200_000 + b'"}}')
+    assert len(padded.statements) == 2
+    for name, change in (
+        ("twice", lambda raw: raw[:-1] + b',"annotations":{"a":"1","a":"2"}}'),
+        ("case", lambda raw: raw.replace(b'"subject"', b'"Subject"')),
+        ("huge", lambda raw: raw[:-1] + b',"annotations":{"a":"' + b"x" * (cv.MAX_BLOB + 1) + b'"}}'),
+    ):
+        got = with_file(name, change)
+        assert (got.status, got.reason) == (cv.UNDETERMINED, cv.EVIDENCE), (name, got.detail)
+
+
+def test_a_bundle_that_does_not_load_ends_the_image_whatever_the_others_say(tmp_path: Path) -> None:
+    """``fetchBundles`` answers an error at the first bundle sigstore-go does not load, and it reads each log entry
+    while it loads one, also an entry of a log nobody trusts."""
+    good = one_bundle()
+    entry = good("sha256:" + "0" * 64)["verificationMaterial"]["tlogEntries"][0]
+    odd = {**entry, "canonicalizedBody": made.b64(b"{}"), "logId": {"keyId": made.b64(b"another log")}}
+    bare = {**entry, "inclusionProof": {**entry["inclusionProof"], "checkpoint": {}}}
+    for bad in (
+        changed(tlogEntries=[odd]),
+        changed(tlogEntries=[bare]),
+        changed(tlogEntries=[{**entry, "logIndex": "1_0"}]),
+        changed(publicKey={"hint": "x"}),  # a certificate and a key: one or the other
+        lambda d: {**good(d), "messageSignature": {"signature": "AAAA"}},
+        lambda d: json.dumps(good(d)).encode() + b" " * cv.MAX_BUNDLE,  # over Kyverno's 10,000,000 bytes
+    ):
+        got = bundled(tmp_path, good, bad)
+        assert (got.status, got.reason) == (cv.FAILED, cv.EVIDENCE), got
+
+
+def test_a_signature_in_a_bundle_that_names_another_key_is_passed_over(tmp_path: Path) -> None:
+    """go-securesystemslib compares the name with the ssh fingerprint of the key that is to verify it."""
+    mine = cv._ssh_fingerprint(x509.public_key(A.der))
+    assert bundled(tmp_path, one_bundle(key_id=mine)).verified
+    got = bundled(tmp_path, one_bundle(key_id="SHA256:another"))
+    assert (got.status, got.reason) == (cv.FAILED, cv.WRONG_KEY)
+
+
+def test_a_checkpoint_is_of_rekors_first_version_and_signed_by_the_log_alone(tmp_path: Path) -> None:
+    got = bundled(tmp_path, one_bundle(origin="rekor.example"))
+    assert (got.status, got.reason) == (cv.UNDETERMINED, cv.LOG_ENTRY)
+    got = bundled(tmp_path, one_bundle(witness="\u2014 witness.example AAAAAAAA\n"))
+    assert (got.status, got.reason) == (cv.UNDETERMINED, cv.LOG_ENTRY)
+
+
+def test_a_timestamp_of_an_authority_beside_the_log_entry_is_not_passed_over(tmp_path: Path) -> None:
+    """The certificate has to be valid at each time that is given, and this one is not followed."""
+    stamped = changed(timestampVerificationData={"rfc3161Timestamps": [{"signedTimestamp": "AAAA"}]})
+    got = bundled(tmp_path, stamped)
+    assert (got.status, got.reason) == (cv.UNDETERMINED, cv.LOG_ENTRY)
+
+
+# -- the evidence: links, pipes, and what is not there -----------------------------------------------------------------
+
+
+def _key_a(root: Path) -> tuple[Path, str]:
+    target = _write(root, "key-a")
+    index = json.loads((target / "index.json").read_text())
+    return target, str(next(m["digest"] for m in index["manifests"] if "image" in m["annotations"]["kind"]))
+
+
+def test_an_index_that_is_a_link_or_no_file_is_not_followed_and_nothing_waits_on_it(tmp_path: Path) -> None:
+    outside, _ = _key_a(tmp_path / "outside")
+    ways: list[tuple[str, Callable[[Path], None]]] = [
+        ("link", lambda index: index.symlink_to(outside / "index.json")),
+        ("device", lambda index: index.symlink_to("/dev/zero")),
+        ("directory", lambda index: index.mkdir()),
+        ("long", lambda index: index.write_bytes(b'{"a": "' + b"x" * cv.MAX_INDEX + b'"}')),
+    ]
+    if hasattr(os, "mkfifo"):
+        ways.append(("pipe", os.mkfifo))
+    for name, replace in ways:
+        target, digest = _key_a(tmp_path / name)
+        (target / "index.json").unlink()
+        replace(target / "index.json")
+        read = cv.Evidence(tmp_path / name)
+        assert read.images == {} and len(read.problems) == 1, name
+        assert "could not be read" in read.missing("registry.test/repo", digest), name
+
+
+def test_evidence_that_was_not_saved_or_not_read_is_not_a_missing_signature(tmp_path: Path) -> None:
+    target, digest = _key_a(tmp_path)
+    read = cv.Evidence(tmp_path)
+    assert "no evidence was saved" in read.missing("registry.test/other", digest)
+    assert "no evidence was saved" in read.missing("registry.test/repo", "sha256:" + "0" * 64)
+    assert cv.verify_signatures(None, digest, cv.Options(key=A.pem)).status == cv.UNDETERMINED
+    assert cv.verify_attestations(None, digest, cv.Options(key=A.pem), "x").status == cv.UNDETERMINED
+    assert cv.verify_signatures(None, digest, cv.Options(bundle=True)).status == cv.UNDETERMINED
+    for blob in (target / "blobs" / "sha256").iterdir():
+        blob.write_bytes(b"x")
+    assert "does not have the digest" in cv.Evidence(tmp_path).missing("registry.test/repo", digest)
+
+
+def test_an_image_saved_twice_is_read_once_or_not_at_all(tmp_path: Path) -> None:
+    """Two copies that say the same are one. Where they differ it is not known which of them is the registry's."""
+    saved = made.Saved(tmp_path / "same")
+    image = saved.image("registry.test/repo", lambda d: [made.signature(A, d)])
+    first = next((tmp_path / "same" / "registry.test" / "repo").iterdir())
+    for name, file in (("same", None), ("differs", "index.json")):
+        root = tmp_path / name
+        copied = root / "registry.test" / "repo" / "again"
+        if file:
+            for part in first.rglob("*"):
+                if part.is_file():
+                    to = root / "registry.test" / "repo" / "first" / part.relative_to(first)
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    to.write_bytes(part.read_bytes())
+        for part in first.rglob("*"):
+            if part.is_file():
+                to = copied / part.relative_to(first)
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(part.read_bytes())
+        if file:
+            index = json.loads((copied / file).read_text())
+            index["manifests"] = index["manifests"][:1]
+            (copied / file).write_text(json.dumps(index))
+        read = cv.Evidence(root)
+        assert (read.get("registry.test/repo", image) is None) == bool(file)
+        assert len(read.problems) == bool(file)
