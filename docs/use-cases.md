@@ -2281,6 +2281,36 @@ MEDIUM default/miner is started from a file on worker-2, and not on the other no
 It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI lets a real node label itself
 with its own credentials and take another node's pod, and holds 18 labels to what the API server allows.
 
+### What does this new version of the image bring?
+
+One line changed in the Containerfile. The base image moved as well, a mirror served an older library, and a script fetched
+an agent that nobody asked for. The scan of the new image says what holes it has and not that any of this happened.
+
+```bash
+skopeo copy docker://registry.example.com/web:1.4 oci:old && skopeo copy docker://registry.example.com/web:1.5 oci:new
+kube-noob build diff --before old --after new
+kube-noob build diff --before old --after new --base debian/            # and what came with the base image
+```
+
+```text
+  dpkg packages: 88 -> 89 (1 added, 12 newer, 1 older)
+    + libpsl5 0.21.2-1 (added above the base image)
+    < libssl3 3.0.15-1~deb12u1 -> 3.0.11-1~deb12u2 (from the base image)
+  HIGH 1 file of a package differ, and the package is the same version
+  MEDIUM 1 new program on PATH that no package owns
+```
+
+- **Packages:** what was added, removed or updated is listed, and one that went back to an older version is a finding.
+- **Files somebody wrote over:** the package has the same version in both images and its program or library differs.
+- **Programs without a package:** a scanner that looks up packages does not see them, and nobody updates them.
+- **Rights, ports and user:** everything `build contents` finds in the new one and not in the old one, a new port, and an
+  image that now runs as root.
+- **Base or app:** `--base` takes the layout of the base image and says which part brought each change.
+- Packages of Python, Node or Java are files here. `build contents --packages` lists what dpkg, apk or rpm installed.
+
+It exits 0 when there is nothing to look at, 1 for a finding and 5 when something was not settled. CI holds the packages it
+reads and the order of their versions to dpkg, apk and rpm in real images.
+
 ### Does this image have what the pod asks it to run?
 
 The manifest says `curl -f localhost/health`, and somebody moved the image to a base without `curl`. The scan is

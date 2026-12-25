@@ -1,0 +1,39 @@
+name: image-diff
+
+# What `build diff` and the package list of `build contents` say of real images, against dpkg, apk and rpm (G657). Its own
+# workflow, because it pulls images from outside.
+on:
+  push:
+    paths:
+      - "src/kube_noob/build/diff.py"
+      - "src/kube_noob/build/inventory.py"
+      - "src/kube_noob/build/oci.py"
+      - "src/kube_noob/build/contents.py"
+      - "src/kube_noob/build/rpmdb.py"
+      - "src/kube_noob/vuln/rpmver.py"
+      - "scripts/image_diff_test.py"
+      - ".github/workflows/image-diff.yml"
+  schedule:
+    - cron: "53 5 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-diff-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - run: python scripts/image_diff_test.py

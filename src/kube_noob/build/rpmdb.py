@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import sqlite3
 import struct
+from dataclasses import dataclass
 
+_VERSION, _RELEASE, _EPOCH, _ARCH, _SOURCE = 1001, 1002, 1003, 1022, 1044
 _NAME, _DIRINDEXES, _BASENAMES, _DIRNAMES = 1000, 1116, 1117, 1118
 _INT32, _STRING, _STRING_ARRAY = 4, 6, 8
 MAX_PACKAGES = 50_000
@@ -21,15 +23,34 @@ MAX_HEADER = 32 * 1_048_576  # bytes of one value SQLite may make
 _STEPS = 2_000  # times 10,000 instructions of SQLite's machine
 
 
+@dataclass(frozen=True)
+class Header:
+    """One package as rpm keeps it."""
+
+    name: str
+    epoch: int
+    version: str
+    release: str
+    arch: str
+    source: str
+    files: list[str]
+
+
 def packages(data: bytes) -> list[list[str]] | None:
     """The files of each package, or None when this is not a database it can read."""
+    held = headers(data)
+    return None if held is None else [h.files for h in held]
+
+
+def headers(data: bytes) -> list[Header] | None:
+    """Each package, or None when this is not a database it can read."""
     # rpm leaves the file in write-ahead mode, which a copy in memory cannot open. Bytes 18 and 19 say so.
     plain = bytearray(data)
     if plain[18:20] == b"\x02\x02":
         plain[18:20] = b"\x01\x01"
     work = [0]
     seen = 0
-    out: list[list[str]] = []
+    out: list[Header] = []
 
     def enough() -> int:
         work[0] += 1
@@ -51,7 +72,7 @@ def packages(data: bytes) -> list[list[str]] | None:
             seen += len(blob) if isinstance(blob, bytes) else 0
             if seen > len(data):
                 return None  # more than the file can hold
-            out.append(_files(blob))
+            out.append(_header(blob))
     except (sqlite3.Error, ValueError, struct.error, MemoryError):
         return None
     finally:
@@ -59,7 +80,7 @@ def packages(data: bytes) -> list[list[str]] | None:
     return None if len(out) > MAX_PACKAGES else out
 
 
-def _files(blob: object) -> list[str]:
+def _header(blob: object) -> Header:
     if not isinstance(blob, bytes):
         raise ValueError("a package header is not bytes")
     entries, size = struct.unpack_from(">II", blob)
@@ -74,6 +95,17 @@ def _files(blob: object) -> list[str]:
         held[tag] = (kind, start + offset, count)
     if _NAME not in held:
         raise ValueError("a package without a name")
+
+    def text(tag: int) -> str:
+        return _strings(blob, held[tag])[0] if tag in held and held[tag][2] == 1 else ""
+
+    epoch = held.get(_EPOCH)
+    number = struct.unpack_from(">I", blob, epoch[1])[0] if epoch and epoch[0] == _INT32 and epoch[2] == 1 else 0
+    files = _files(blob, held)
+    return Header(text(_NAME), number, text(_VERSION), text(_RELEASE), text(_ARCH), text(_SOURCE), files)
+
+
+def _files(blob: bytes, held: dict[int, tuple[int, int, int]]) -> list[str]:
     if _BASENAMES not in held:
         return []
     names, folders = _strings(blob, held[_BASENAMES]), _strings(blob, held.get(_DIRNAMES))

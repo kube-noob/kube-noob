@@ -521,7 +521,11 @@ def _tools(fs: oci.ImageFiles) -> list[str]:
 
 
 def report(
-    layout: Path, platform: str | None = None, accepted: Iterable[str] = (), today: date | None = None
+    layout: Path,
+    platform: str | None = None,
+    accepted: Iterable[str] = (),
+    today: date | None = None,
+    packages: bool = False,
 ) -> dict[str, Any]:
     """Every image a pod could run from this layout, or the one of ``platform``. ``accepted`` is what somebody looked
     into, exactly as the report prints it."""
@@ -535,6 +539,8 @@ def report(
     for fs in oci.each(layout, _wanted, platform, absent, others, VARIABLES, followed):
         out = _Report()
         facts = _examine(fs, out, today)
+        if packages:
+            facts["inventory"] = _inventory(fs)
         rows.append((fs.manifest, fs.platform, out, facts))
     several = len(rows) > 1
     twice = {p for n, (_, p, _, _) in enumerate(rows) if p in [q for _, q, _, _ in rows[:n]]}
@@ -611,6 +617,17 @@ def _examine(fs: oci.ImageFiles, out: _Report, today: date) -> dict[str, Any]:
     return {"system": name, "packages": packages, "files": len(fs.files)}
 
 
+def _inventory(fs: oci.ImageFiles) -> list[dict[str, str]] | None:
+    """Each package with its version, None when the records cannot be read."""
+    from kube_noob.build import inventory
+
+    held = inventory.read(fs) if not fs.not_read else None
+    if held is None:
+        return None
+    rows = {(p.name, p.version, p.arch, p.source) for p in held.packages}
+    return [{"name": n, "version": v, "arch": a, "source": s} for n, v, a, s in sorted(rows)]
+
+
 def exit_code(r: dict[str, Any]) -> int:
     return {"ok": 0, "at-risk": 1}.get(str(r["verdict"]), 5)
 
@@ -637,6 +654,10 @@ def text(r: dict[str, Any]) -> str:
             if not u["accepted"]:
                 lines.append(f"    looked into and fine? --accept {shlex.quote(u['acceptAs'])}")
         lines += [f"  worth knowing: {n}" for n in i["notes"]]
+        if "inventory" in i:
+            held_ = i["inventory"]
+            lines.append("  packages:" if held_ is not None else "  packages: there are no records this can read")
+            lines += [f"    {p['name']} {p['version']} {p['arch']}".rstrip() for p in held_ or []]
     lines += [f"not in the layout, so not read: {x}" for x in r["notInTheLayout"]]
     lines += [f"not judged, because its platform is not Linux: {x}" for x in r["notForLinux"]]
     lines += [f"not determined: {x}" for x in r["notAccepted"]]
