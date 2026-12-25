@@ -675,6 +675,11 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "metadata": {"name": HOSTILE},
     }
     machine.write_text(json.dumps({**pool, "spec": {"kernelArguments": [f'lsm="{HOSTILE}"']}}))
+    boms = [tmp_path / "old.json", tmp_path / "new.json"]
+    for path, names in zip(boms, (["x"], ["x", HOSTILE]), strict=True):
+        held = [{"type": "library", "name": n, "version": "1.0.0", "purl": "pkg:npm/x"} for n in names]
+        made = {"component": {"name": HOSTILE}, "tools": [{"name": HOSTILE}]}
+        path.write_text(json.dumps({"bomFormat": "CycloneDX", "metadata": made, "components": held}))
     signatures = tmp_path / "policy.json"
     accepts = [{"type": "insecureAcceptAnything"}]
     asks = {"default": [{"type": "reject"}], "transports": {"docker": {HOSTILE: accepts}}}
@@ -804,6 +809,8 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "GD": str(guarded),
         "ND": str(nodes),
         "KU": str(kubelet),
+        "BO": str(boms[0]),
+        "BN": str(boms[1]),
         "MK": str(machine),
         "SG": str(signatures),
         "PL": str(placed),
@@ -903,6 +910,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     ],
     # A MachineConfig with the hostile name, which asks for an argument with it.
     "posture host": [["-f", "MK"], ["--format", "yaml", "-f", "MK"], ["--format", "json", "-f", "MK"]],
+    # A package with the hostile name that is only in the new list.
+    "vuln sbom-diff": [["BO", "BN"], ["--format", "yaml", "BO", "BN"], ["--format", "json", "BO", "BN"]],
     # A setting with the hostile name, and one with it as its value.
     "posture kubelet": [
         ["--kubelet-config", "KU"],
