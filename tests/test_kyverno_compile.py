@@ -90,8 +90,10 @@ def test_what_kyverno_fails_is_never_let_through() -> None:
                     assert mine == "fail" and ("cannot tell" in why or "conversion error" in why), (mine, theirs, why)
                     refused_more += 1
     assert let_through == 0
-    assert same > 11400 and refused_more < 40, (same, refused_more)
-    assert not_compiled == 8  # a number in a pattern that is past what a float holds exactly
+    assert same > 11000 and refused_more < 40, (same, refused_more)
+    # a number in a pattern that is past what a float holds exactly, and a text such as 1e3, which Kyverno's reader
+    # of YAML takes for a number when it is written without quotes
+    assert not_compiled == 15
 
 
 # -- one value against one pattern: the webhook and the command line ---------------------------------------------------
@@ -155,10 +157,10 @@ def test_anchors() -> None:
     assert _says({"=(a)": "x"}, a="y") == "fail"
     assert _says({"X(a)": "null"}, a=1) == "fail"  # negation: the key must not be there
     assert _says({"X(a)": "null"}) == "pass"
-    assert _says({"(a)": "x", "b": "y"}, b="n") == "skip"  # conditional: the rest counts only where it holds
-    assert _says({"(a)": "x", "b": "y"}, a="x", b="n") == "fail"
-    assert _says({"<(a)": "x", "b": "y"}, b="y") == "pass"  # global: absent is no reason to skip
-    assert _says({"<(a)": "x", "b": "y"}, a="z", b="n") == "skip"
+    assert _says({"(a)": "x", "b": "yes!"}, b="n") == "skip"  # conditional: the rest counts only where it holds
+    assert _says({"(a)": "x", "b": "yes!"}, a="x", b="n") == "fail"
+    assert _says({"<(a)": "x", "b": "yes!"}, b="yes!") == "pass"  # global: absent is no reason to skip
+    assert _says({"<(a)": "x", "b": "yes!"}, a="z", b="n") == "skip"
     assert _says({"^(a)": [{"k": "x"}]}, a=[{"k": "n"}, {"k": "x"}]) == "pass"  # existence: one element is enough
     assert _says({"^(a)": [{"k": "x"}]}, a=[{"k": "n"}]) == "fail"
     assert _says({"a": [{"(k)": "x", "v": 1}]}, a=[{"k": "n", "v": 2}, {"k": "x", "v": 1}]) == "pass"
@@ -168,10 +170,10 @@ def test_anchors() -> None:
 
 
 def test_a_failure_where_an_anchors_key_was_nowhere_is_what_kyverno_calls_an_error() -> None:
-    pattern = {"^(d)": [{"k": "x"}], "b": "y"}
+    pattern = {"^(d)": [{"k": "x"}], "b": "yes!"}
     assert _says(pattern, d=[{"k": "x"}], b="n") == "fail"
     assert _says(pattern, b="n") == "error"  # the object has no `d`, and something else failed
-    assert _says(pattern, b="y") == "pass"
+    assert _says(pattern, b="yes!") == "pass"
     # ...and only the elements Kyverno walked before it stopped count
     walked = {"a": [{"^(k)": [{"j": 1}], "v": 1}]}
     assert _says(walked, a=[{"k": [{"j": 1}], "v": 1}, {"v": 2}]) == "fail"
@@ -179,7 +181,7 @@ def test_a_failure_where_an_anchors_key_was_nowhere_is_what_kyverno_calls_an_err
 
 
 def test_an_error_refuses_under_audit_unless_the_policy_says_ignore() -> None:
-    rule = _rule({"pattern": {"^(d)": [{"k": "x"}], "b": "y"}})
+    rule = _rule({"pattern": {"^(d)": [{"k": "x"}], "b": "yes!"}})
     audit = _one(_policy(rule, action="Audit"))
     kinds = [(o["kind"], o["spec"].get("validationActions")) for o in audit.objects]
     assert kinds == [("ValidatingAdmissionPolicy", None), ("ValidatingAdmissionPolicyBinding", ["Audit"]),
@@ -829,8 +831,8 @@ def test_a_new_object_with_the_words_kyverno_reads_its_errors_by_is_refused_on_p
         assert word == "fail" and "cannot tell" not in why, (value, word, why)
     assert kc.status(plain, vap.Request(_probe(a="x")))[0] == "pass"
     # Beneath a conditional anchor Kyverno gives the error its kind, and what it quotes is read by nobody.
-    beneath = _one(_policy(_rule({"pattern": {"(a)": "x", "b": "y"}})))
-    assert kc.status(beneath, vap.Request(_probe(a="conditional anchor mismatch", b="y")))[0] == "skip"
+    beneath = _one(_policy(_rule({"pattern": {"(a)": "x", "b": "yes!"}})))
+    assert kc.status(beneath, vap.Request(_probe(a="conditional anchor mismatch", b="yes!")))[0] == "skip"
     # A value that passes is quoted nowhere.
     assert (
         kc.status(_one(_policy(_rule({"pattern": {"a": "*anchor*"}}))), vap.Request(_probe(a="anchor mismatch")))[0]
@@ -846,3 +848,15 @@ def test_a_rule_that_also_mutates_or_asks_for_background_requests_is_refused() -
                       ({"skipBackgroundRequests": False}, "skipBackgroundRequests: false")):  # fmt: skip
         c = kc.compile_policy(_policy(_rule({"pattern": {"a": "x"}}, **more)))[0]
         assert not c.objects and c.refused == why, c.refused
+
+
+def test_a_text_kyvernos_yaml_reader_takes_for_a_number_is_not_compiled() -> None:
+    # Found by a review: written without quotes, 1e3, 0o17, +.5 and Y are a number or a truth value to the reader
+    # Kyverno and kubectl use and a text to this one. Kyverno's command line fails a pod this would have passed.
+    for text in ("1e3", "1E3", "1.5e3", "1e+3", "+.5", "0o17", "0X1F", "Y", "N", "y"):
+        c = kc.compile_policy(_policy(_rule({"pattern": {"a": text}})))[0]
+        assert not c.objects and "Kyverno's YAML reader" in c.refused, (text, c.refused)
+    for text in ("1000", "0x1F", "017", "1_000", "yes", "true", "1.5", ".5", "+1", "abc", "?*", "1Gi", ">1", "1.5h"):
+        assert kc.compile_policy(_policy(_rule({"pattern": {"a": text}})))[0].objects, (
+            text
+        )  # read alike, or text to both
