@@ -3738,6 +3738,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
                      help="the API server's audit log (JSON lines); repeat for several files")  # fmt: skip
     plo.add_argument("-f", "--file", action="append", default=[],
                      help="the same objects as they are now, exported after the log ends")  # fmt: skip
+    plo.add_argument("--before", action="append", default=[], metavar="FILE",
+                     help="the same objects as they were, exported before the log begins")  # fmt: skip
     pon = posub.add_parser(
         "one-node",
         help="What somebody who takes one node gets: which accounts on it take the whole cluster, and how",
@@ -8097,7 +8099,8 @@ def _posture_lowered(a: argparse.Namespace, fmt: str) -> int:
 
     logs = [(f, _read(f).split("\n")) for f in a.audit_log]
     now = [d.data for _, text in _yaml_files(a.file) for d in load_documents(text)] if a.file else None
-    result = lowered.report(logs, now)
+    was = [d.data for _, text in _yaml_files(a.before) for d in load_documents(text)] if a.before else None
+    result = lowered.report(logs, now, was)
     if a.format == "text":
         _tprint(lowered.text(result))
     else:

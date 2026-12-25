@@ -1973,18 +1973,20 @@ Somebody deletes a webhook to get a deployment through and means to put it back.
 requests, so the audit log has them:
 
 ```bash
-kube-noob posture lowered --audit-log audit.log -f export/
+kube-noob posture lowered --audit-log audit.log --before yesterday/ -f today/
 ```
 
 It covers admission webhooks and policies, Kyverno, Gatekeeper, NetworkPolicies, Tetragon's policies, OpenShift's
-SecurityContextConstraints and the Pod Security label of namespaces. For each one that was deleted, set to report only or
-set to let everything through, it says who did it, from which address, and whether it is back. For a guard at the door it
-lists the workloads that were created while it was down. Putting it back does not look at those again, so check them.
+SecurityContextConstraints, the Pod Security label of namespaces, and the engines themselves when they are deleted or
+scaled to nothing. For each one that was deleted or weakened, it says who did it, from which address, and whether it is
+back as it was. For a guard at the door it lists the workloads that were created or changed while it was down. Putting
+it back does not look at those again, so check them.
 
-The export is optional and shows how the objects are now. What was changed is in the log only where the audit policy
-writes request bodies. Where it does not, or where the change is one it does not understand, it says so and does not
-guess. It exits 0 when no guard was lowered or each one is back, 1 when one is not, and 5 when it could not be told. Who
-could do it tomorrow is what `posture off-switch` answers.
+Both exports are optional. What was changed is in the log only where the audit policy writes request bodies, and how a
+guard was before is there only if the log goes back that far. Without that, and where a change is one it does not
+understand, it says so and does not guess. The two exports settle most of these. It exits 0 when no guard was lowered or
+each one is back, 1 when one is not, and 5 when it could not be told. Who could do it tomorrow is what `posture
+off-switch` answers.
 
 ### If somebody takes one node, what else do they get?
 

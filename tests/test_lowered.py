@@ -29,9 +29,9 @@ def _line(verb: str, kind: str, name: str, at: str, body: Any = None, group: str
     })  # fmt: skip
 
 
-def _ask(*more: str, now: list[Obj] | None = None, seconds: int = 1500) -> Obj:
+def _ask(*more: str, now: list[Obj] | None = None, before: list[Obj] | None = None, seconds: int = 1500) -> Obj:
     steady = [_line("list", "pods", "", f"10:{s // 60:02}:{s % 60:02}", group="", who="x") for s in range(seconds)]
-    return lowered.report([("a", [*steady, *more])], now)
+    return lowered.report([("a", [*steady, *more])], now, before)
 
 
 def _hook(policy: str = "Fail", ca: str = "a") -> Obj:
@@ -43,6 +43,7 @@ def _pod(name: str, at: str, ns: str = "shop") -> str:
     return _line("create", "pods", name, at, group="", ns=ns, who="mallory", code=201)
 
 
+MADE = _line("create", HOOKS, "gate", "10:01:00", _hook(), who="ann", code=201)
 GONE = _line("delete", HOOKS, "gate", "10:05:00")
 
 
@@ -64,10 +65,11 @@ def test_a_guard_that_was_deleted_is_down_with_who_did_it_and_what_got_in() -> N
 
 def test_put_back_it_is_back_and_what_got_in_is_still_said() -> None:
     back = _line("create", HOOKS, "gate", "10:07:00", _hook(), who="ann", code=201)
-    r = _ask(GONE, _pod("in", "10:06:00"), back, _pod("after", "10:08:00"))
+    r = _ask(MADE, GONE, _pod("in", "10:06:00"), back, _pod("after", "10:08:00"))
     (g,) = r["guards"]
     assert r["verdict"] == "back" and g["backBy"]["who"] == "ann" and len(g["letIn"]) == 1
-    assert _ask(GONE, now=[_hook()])["guards"][0]["state"] == "back", "the objects given show it"
+    assert _ask(MADE, GONE, now=[_hook()])["guards"][0]["state"] == "back", "the objects given show it"
+    assert _ask(GONE, back, before=[_hook()])["verdict"] == "back", "and one from before says how it was"
     assert _ask(GONE, now=[_hook("Ignore")])["guards"][0]["state"] == "weak"
 
 
@@ -112,7 +114,8 @@ def test_a_controller_that_writes_the_same_again_lowers_nothing() -> None:
     r = _ask(*same)
     assert r["verdict"] == "not-determined" and "may have been before" in r["notDetermined"][0]
     renewed = _line("patch", HOOKS, "gate", "10:05:00",
-                    [{"op": "replace", "path": "/webhooks/0/clientConfig/caBundle", "value": "b"}])  # fmt: skip
+                    [{"op": "replace", "path": "/webhooks/0/clientConfig/caBundle", "value": "b"}],
+                    who="system:serviceaccount:cert-manager:cainjector")  # fmt: skip
     assert _ask(renewed)["verdict"] == "none"
     assert (
         _ask(_line("patch", "namespaces", "a", "10:05:00", {"metadata": {"labels": {"x": "y"}}}, ""))["verdict"]
@@ -178,5 +181,182 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     now.write_text(json.dumps(_hook()), encoding="utf-8")
     ask = ["posture", "lowered", "--audit-log", str(log)]
     assert main(ask) == 1 and f"DOWN {HOOKS}.{WEB} gate: it was deleted" in capsys.readouterr().out
-    assert main([*ask, "-f", str(now)]) == 0 and "BACK" in capsys.readouterr().out
+    assert main([*ask, "-f", str(now)]) == 5 and "AGAIN" in capsys.readouterr().out
+    assert main([*ask, "-f", str(now), "--before", str(now)]) == 0 and "BACK" in capsys.readouterr().out
     assert main(["--format", "json", *ask]) == 1 and json.loads(capsys.readouterr().out)["verdict"] == "lowered"
+
+
+# -- what an independent review found ------------------------------------------------------------------------------
+
+
+def _patch(kind: str, body: Any, at: str = "10:05:00", group: str = WEB, **more: Any) -> str:
+    return _line("patch", kind, more.pop("name", "gate"), at, body, group, **more)
+
+
+def _back(body: Any, at: str = "10:07:00") -> str:
+    return _line("create", HOOKS, "gate", at, body, code=201)
+
+
+def test_made_again_is_back_only_where_it_is_as_it_was() -> None:
+    empty = {**_hook(), "webhooks": []}
+    assert _ask(GONE, _back(_hook("Ignore")))["verdict"] == "lowered"
+    assert _ask(MADE, GONE, _back(empty))["verdict"] == "not-determined"
+    assert _ask(MADE, GONE, _back(None))["verdict"] == "not-determined", "the log does not say what was made"
+    assert _ask(GONE, _back(_hook()))["verdict"] == "not-determined", "nor how it was"
+    assert _ask(MADE, GONE, now=[empty])["guards"][0]["state"] == "again"
+    assert _ask(MADE, GONE, _back(empty), _line("update", HOOKS, "gate", "10:09:00", _hook()))["verdict"] == "back"
+
+
+@pytest.mark.parametrize("way", ["json", "merge"])
+def test_one_of_two_put_back_is_not_back(way: str) -> None:
+    def ops(*to: tuple[int, str]) -> Any:
+        if way == "json":
+            return [{"op": "replace", "path": f"/webhooks/{n}/failurePolicy", "value": v} for n, v in to]
+        return {"webhooks": [{"name": f"h{n}", "failurePolicy": v} for n, v in to]}
+
+    down, half = _patch(HOOKS, ops((0, "Ignore"), (1, "Ignore"))), _patch(HOOKS, ops((0, "Fail")), "10:06:00")
+    assert _ask(down, half)["verdict"] == "lowered"
+    assert _ask(down, half, _patch(HOOKS, ops((1, "Fail")), "10:07:00"))["verdict"] == "back"
+
+
+def test_an_apply_that_does_not_name_the_field_puts_nothing_back() -> None:
+    injector = "system:serviceaccount:cert-manager:cainjector"
+    ca = {
+        "apiVersion": "v1",
+        "kind": "V",
+        "metadata": {},
+        "webhooks": [{"name": "g.x", "clientConfig": {"caBundle": "b"}}],
+    }
+    weak = _patch(HOOKS, {"webhooks": [{"name": "g.x", "failurePolicy": "Ignore"}]})
+    assert _ask(weak, _patch(HOOKS, ca, "10:06:00", who=injector))["verdict"] == "lowered"
+    assert _ask(MADE, _patch(HOOKS, ca, "10:06:00", who=injector))["verdict"] == "none"
+    assert _ask(MADE, _patch(HOOKS, ca, "10:06:00"))["verdict"] == "not-determined", "a certificate from somebody"
+
+
+@pytest.mark.parametrize(("kind", "body"), [
+    (HOOKS, {"webhooks": [{"name": "g.x", "clientConfig": {"service": {"name": "evil"}}}]}),
+    (HOOKS, [{"op": "replace", "path": "/webhooks/0/clientConfig/caBundle", "value": "evil"}]),
+    (HOOKS, {"webhooks": [{"name": "another"}]}),
+    ("validatingadmissionpolicybindings", {"spec": {"paramRef": {"name": "loose"}}}),
+])  # fmt: skip
+def test_a_name_can_be_the_change(kind: str, body: Any) -> None:
+    assert _ask(_patch(kind, body))["verdict"] == "not-determined"
+
+
+def _ns(level: str | None, version: str | None = None) -> Obj:
+    labels = {k: v for k, v in ((ENFORCE, level), (f"{ENFORCE}-version", version)) if v}
+    return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "gate", "labels": labels}}
+
+
+@pytest.mark.parametrize("line", [
+    _patch("namespaces", {"metadata": {"labels": {ENFORCE: "baseline"}}}, group=""),
+    _line("update", "namespaces", "gate", "10:05:00", _ns("baseline"), ""),
+    _patch("namespaces", {"metadata": {"labels": None}}, group=""),
+    _patch("namespaces", [{"op": "remove", "path": "/metadata/labels"}], group=""),
+    _patch("namespaces", [{"op": "replace", "path": "/metadata/labels", "value": {"a": "b"}}], group=""),
+    _patch("namespaces", [{"op": "replace", "path": "/metadata", "value": {"name": "gate"}}], group=""),
+])  # fmt: skip
+def test_the_label_of_a_namespace_is_followed_whatever_the_change_looks_like(line: str) -> None:
+    assert _ask(line)["verdict"] == "not-determined", "how it was is not known"
+    r = _ask(line, before=[_ns("restricted")])
+    assert r["verdict"] == "lowered" and r["guards"][0]["state"] == "weak"
+    again = _patch("namespaces", {"metadata": {"labels": {ENFORCE: "restricted"}}}, "10:07:00", "")
+    assert _ask(line, again, before=[_ns("restricted")])["verdict"] == "back"
+
+
+def test_an_older_version_of_the_rules_and_a_namespace_made_again_without_the_label() -> None:
+    old = _patch("namespaces", {"metadata": {"labels": {f"{ENFORCE}-version": "v1.0"}}}, group="")
+    assert _ask(old)["verdict"] == _ask(old, before=[_ns("restricted")])["verdict"] == "not-determined"
+
+    def made(level: str | None, at: str) -> str:
+        return _line("create", "namespaces", "gate", at, _ns(level), "", code=201)
+
+    gone = _line("delete", "namespaces", "gate", "10:05:00", group="")
+    r = _ask(made("restricted", "10:01:00"), gone, made(None, "10:06:00"), _pod("in", "10:07:00", "gate"))
+    assert r["verdict"] == "lowered" and len(r["guards"][0]["letIn"]) == 1
+    assert _ask(made(None, "10:01:00"), gone, made(None, "10:06:00"))["verdict"] == "none", "a CI makes them all day"
+
+
+def test_taking_the_engine_away_takes_its_guards_down() -> None:
+    crd = _line(
+        "delete", "customresourcedefinitions", "clusterpolicies.kyverno.io", "10:05:00", group="apiextensions.k8s.io"
+    )
+    other = _line("delete", "customresourcedefinitions", "books.example.com", "10:05:00", group="apiextensions.k8s.io")
+    gone = _line("delete", "deployments", "kyverno-admission-controller", "10:05:00", group="apps", ns="kyverno")
+    space = _line("delete", "namespaces", "gatekeeper-system", "10:05:00", group="")
+    for line in (crd, gone, space):
+        r = _ask(line, _pod("in", "10:06:00"))
+        assert r["guards"][0]["state"] == "down" and len(r["guards"][0]["letIn"]) == 1
+    assert _ask(other)["verdict"] == "none"
+
+    def size(n: int, at: str) -> str:
+        return _patch(
+            "deployments", {"spec": {"replicas": n}}, at, "apps", ns="gatekeeper-system", name="gatekeeper-audit"
+        )
+
+    scale = json.loads(size(0, "10:05:00"))
+    scale["objectRef"]["subresource"] = "scale"
+    for zero in (size(0, "10:05:00"), json.dumps(scale)):
+        assert _ask(zero)["verdict"] == "lowered" and _ask(zero, size(3, "10:06:00"))["verdict"] == "back"
+    image = {"spec": {"template": {"spec": {"containers": [{"name": "c", "image": "new"}]}}}}
+    assert _ask(_patch("deployments", image, group="apps", ns="kyverno"))["verdict"] == "none"
+
+
+def test_a_wider_exception_is_said_and_lets_in_everywhere() -> None:
+    wide = {"spec": {"match": {"any": [{"resources": {"namespaces": ["*"]}}]}}}
+    assert _ask(_patch("policyexceptions", wide, group=KY, ns="kyverno"))["verdict"] == "not-determined"
+    make = _line("create", "policyexceptions", "let", "10:05:00", {"spec": {}}, KY, ns="kyverno", code=201)
+    assert len(_ask(make, _pod("in", "10:06:00"))["guards"][0]["letIn"]) == 1
+
+
+def test_a_request_without_an_answer_or_a_time_is_said() -> None:
+    received = json.loads(_line("delete", HOOKS, "gate", "10:05:00", stage="RequestReceived"))
+    del received["responseStatus"]
+    assert "has no answer to that" in _ask(json.dumps(received))["notDetermined"][0]
+    nameless = _line("create", HOOKS, "", "10:05:00", id="7", stage="RequestReceived")
+    assert _ask(nameless, _line("create", HOOKS, "gate", "10:05:00", _hook(), id="7", code=201))["verdict"] == "none"
+    timeless = json.loads(GONE)
+    timeless["stageTimestamp"] = timeless["requestReceivedTimestamp"] = "soon"
+    assert any("the log has no time for it" in x for x in _ask(json.dumps(timeless))["notDetermined"])
+
+
+def test_routine_is_quiet_with_an_export_from_before_and_stricter_is_no_question() -> None:
+    renewed = _line("update", HOOKS, "gate", "10:05:00", {**_hook(ca="new"), "webhooks": [
+        {**_hook()["webhooks"][0], "timeoutSeconds": 10, "matchPolicy": "Equivalent"}]}, who="kyverno")  # fmt: skip
+    assert _ask(renewed)["verdict"] == "not-determined"
+    assert _ask(renewed, before=[_hook()])["verdict"] == "none", "what the API server fills in is no change"
+    bare = _patch(HOOKS, None)
+    assert _ask(bare, before=[_hook()], now=[_hook()])["verdict"] == "none"
+
+    def policy(action: str) -> Obj:
+        return {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": "gate"},
+                "spec": {"validationFailureAction": action, "rules": [{"name": "a"}]}}  # fmt: skip
+
+    made = _line("create", "clusterpolicies", "gate", "10:01:00", policy("Audit"), KY, code=201)
+    stricter = _line("update", "clusterpolicies", "gate", "10:05:00", policy("Enforce"), KY)
+    patched = _patch("clusterpolicies", {"spec": {"validationFailureAction": "Enforce"}}, group=KY)
+    assert _ask(made, stricter)["verdict"] == _ask(made, patched)["verdict"] == "none"
+    assert _ask(made, patched, _patch("clusterpolicies", {"spec": {"validationFailureAction": "Audit"}}, "10:06:00", KY)
+                )["verdict"] == "lowered"  # fmt: skip
+
+
+def test_the_answer_in_the_log_says_how_the_whole_object_is() -> None:
+    line = json.loads(_patch(HOOKS, {"webhooks": [{"name": "g.x", "namespaceSelector": {}}]}))
+    line["responseObject"] = _hook()
+    assert _ask(MADE, json.dumps(line))["verdict"] == "none"
+    line["responseObject"] = {**_hook(), "webhooks": []}
+    assert _ask(MADE, json.dumps(line))["verdict"] == "not-determined"
+
+
+def test_a_workload_that_was_changed_meanwhile_is_said_and_not_what_controllers_note() -> None:
+    change = _patch("deployments", {"spec": {}}, "10:06:00", "apps", ns="shop", name="web")
+    noted = _patch("deployments", {"spec": {}}, "10:06:01", "apps", ns="shop", name="web",
+                   who="system:serviceaccount:kube-system:deployment-controller")  # fmt: skip
+    assert [x["what"] for x in _ask(GONE, change, noted)["guards"][0]["letIn"]] == ["deployments shop/web, changed"]
+
+
+def test_an_object_that_looks_like_a_patch_is_read_as_what_it_is() -> None:
+    odd = {"spec": {"parameters": {"x": [{"op": [], "path": "/a"}]}}}
+    for verb in ("create", "update", "patch"):
+        _ask(_line(verb, "k8srequiredlabels", "gate", "10:05:00", odd, "constraints.gatekeeper.sh"))
+    _ask(_patch(HOOKS, [{"op": [], "path": "/a"}, {"op": "add", "path": 5}, {"op": "add"}]))
