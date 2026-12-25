@@ -121,6 +121,27 @@ def test_seccomp_is_on_when_either_says_so() -> None:
     assert ask(f"{FLAGS} --seccomp-default", {}, running=configz())["verdict"] == "ok"
 
 
+def test_an_empty_value_in_a_file_is_the_default_and_in_a_flag_is_not() -> None:
+    config = {
+        "maxPods": 0,
+        "streamingConnectionIdleTimeout": "0s",
+        "nodeStatusReportFrequency": "0s",
+        "eventRecordQPS": 0,
+    }
+    config |= {"logging": {"flushFrequency": 0, "verbosity": 3}, "authorization": {"mode": ""}}
+    running = configz(
+        eventRecordQPS=0, nodeStatusReportFrequency="5m0s", logging={"flushFrequency": "5s", "verbosity": 3}
+    )
+    assert ask(config=config, running=running)["verdict"] == "ok"
+    assert keys(ask(config=config, running=configz(eventRecordQPS=50, logging={"verbosity": 3}))) == [
+        "running:eventRecordQPS"
+    ]
+    r = ask(f"{FLAGS} --config-dir=/d", {"maxPods": 50}, [("a.conf", {"maxPods": 0})])
+    assert value(r, "maxPods") == ("110", "a.conf")
+    assert value(ask(f"{FLAGS} --streaming-connection-idle-timeout=0", {}), "streamingConnectionIdleTimeout")[0] == "0"
+    assert ask(config=config, running=running, wanted=[("w", docs({**HEAD, **config}))])["verdict"] == "ok"
+
+
 # -- what is not read --------------------------------------------------------------------------------------------------
 
 

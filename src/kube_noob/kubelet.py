@@ -70,6 +70,26 @@ _DEFAULTS: dict[Path, Any] = {
     ("tlsMinVersion",): "", ("allowedUnsafeSysctls",): [], ("staticPodURL",): "", ("enableDebuggingHandlers",): True,
     ("streamingConnectionIdleTimeout",): "4h0m0s", ("enableProfilingHandler",): True,
 }  # fmt: skip
+#: Settings for which a file's 0, 0s or "" is the same as leaving them out, and what the kubelet then takes. kubeadm
+#: writes many of them so. For the others a 0 is a 0. A flag's 0 counts for all.
+_EMPTY: dict[Path, Any] = {
+    ("syncFrequency",): "1m0s", ("fileCheckFrequency",): "20s", ("httpCheckFrequency",): "20s",
+    ("address",): "0.0.0.0", ("port",): 10250, _MODE: "Webhook",  # noqa: S104
+    ("authentication", "webhook", "cacheTTL"): "2m0s", ("authorization", "webhook", "cacheAuthorizedTTL"): "5m0s",
+    ("authorization", "webhook", "cacheUnauthorizedTTL"): "30s", ("registryBurst",): 10, ("eventBurst",): 100,
+    ("healthzBindAddress",): "127.0.0.1", ("streamingConnectionIdleTimeout",): "4h0m0s",
+    ("nodeStatusUpdateFrequency",): "10s", ("nodeLeaseDurationSeconds",): 40, ("imageMinimumGCAge",): "2m0s",
+    ("volumeStatsAggPeriod",): "1m0s", ("cpuManagerPolicy",): "none", ("cpuManagerReconcilePeriod",): "10s",
+    ("memoryManagerPolicy",): "None", ("topologyManagerPolicy",): "none", ("topologyManagerScope",): "container",
+    ("runtimeRequestTimeout",): "2m0s", ("hairpinMode",): "promiscuous-bridge", ("maxPods",): 110,
+    ("maxOpenFiles",): 1000000, ("contentType",): "application/vnd.kubernetes.protobuf", ("kubeAPIBurst",): 100,
+    ("evictionPressureTransitionPeriod",): "5m0s", ("containerLogMaxSize",): "10Mi",
+    ("configMapAndSecretChangeDetectionStrategy",): "Watch", ("podLogsDir",): "/var/log/pods",
+    ("containerRuntimeEndpoint",): "unix:///run/containerd/containerd.sock",
+    ("volumePluginDir",): "/usr/libexec/kubernetes/kubelet-plugins/volume/exec/",
+}  # fmt: skip
+#: The same, with a default that hangs on another setting
+_DERIVED = {("nodeStatusReportFrequency",)}
 #: The same for a kubelet that is started without --config (applyLegacyDefaults)
 _OPEN: dict[Path, Any] = {_AUTH: True, _WEBHOOK: False, _MODE: "AlwaysAllow", _PORT: 10255}
 _TLS = ("", "VersionTLS10", "VersionTLS11", "VersionTLS12", "VersionTLS13")
@@ -281,7 +301,9 @@ def _plain(path: Path, v: Any) -> Any:
 def _same(path: Path, a: Any, b: Any, part: bool = False) -> bool:
     """Whether two values are the same to the kubelet. ``part``: of a mapping, what ``a`` names has to be in ``b``."""
     if part and isinstance(a, dict) and isinstance(b, dict):
-        return all(_same((*path, str(k)), v, b.get(k), True) for k, v in a.items())
+        # An empty value under logging is one that was left out.
+        held = {k: v for k, v in a.items() if path[0] != "logging" or _plain(path, v) is not None}
+        return all(_same((*path, str(k)), v, b.get(k), True) for k, v in held.items())
     a, b = _plain(path, a), _plain(path, b)
     if isinstance(a, str) and isinstance(b, str) and b.startswith("/") and a[:1] != "/" and path[-1] in _PLACES:
         return b.endswith("/" + a.removeprefix("./"))  # written from the directory of the file
@@ -293,6 +315,11 @@ def _shown(path: Path, v: Any) -> str:
         return "(not shown)"
     text = "none" if v in (None, "", [], {}) else str(v).lower() if isinstance(v, bool) else str(v)
     return text if len(text) <= 120 else text[:117] + "..."
+
+
+def _filled(path: Path, v: Any) -> Any:
+    """What a value in a file comes to: an empty one is the default, for the settings where the two are the same."""
+    return _EMPTY[path] if path in _EMPTY and _plain(path, v) is None else v
 
 
 def _name(path: Path) -> str:
@@ -445,12 +472,12 @@ def _base(st: _State, name: str, o: Obj) -> None:
             meant = _spelled(path)
             more = f": it is written {_name(meant)}" if meant else ""
             st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here{more}")
-        elif value is None:
+        elif value is None or (path in _DERIVED and _plain(path, value) is None):
             continue
         elif path in _NESTED:
             raise NotRead(f"{name}: {_name(path)} is not a mapping")
         else:
-            st.put(path, value, name)
+            st.put(path, _filled(path, value), name)
 
 
 def _drop_in(st: _State, name: str, o: Obj) -> None:
@@ -469,13 +496,15 @@ def _drop_in(st: _State, name: str, o: Obj) -> None:
             st.held[path] = _Value(None, name, False)
         elif path in _NESTED:
             raise NotRead(f"{name}: {_name(path)} is not a mapping")
+        elif path in _DERIVED and _plain(path, value) is None:
+            st.held.pop(path, None)
         else:
             was = st.held.get(path)
             if isinstance(value, dict) and was is not None and isinstance(was.value, dict):
                 both = {k: v for k, v in {**was.value, **value}.items() if v is not None}
                 st.put(path, both, name)
             else:
-                st.put(path, value, name)
+                st.put(path, _filled(path, value), name)
 
 
 # -- what was declared for the node ------------------------------------------------------------------------------------
@@ -795,12 +824,13 @@ def _compare_running(st: _State, running: Obj, whole: bool) -> None:
 
 
 def _compare_wanted(st: _State, name: str, o: Obj, running: Obj | None, sources: bool) -> None:
-    for path, value in _leaves(o):
+    for path, declared in _leaves(o):
         if not _known(path):
             st.open(f"name:{name}:{_name(path)}", f"{name}: {_name(path)} is no setting that is known here")
             continue
-        if value is None or path in _CHANGED_LATER:
+        if declared is None or path in _CHANGED_LATER or (path in _DERIVED and _plain(path, declared) is None):
             continue
+        value = _filled(path, declared)
         held = st.held.get(path)
         by = f", by {held.source}" if held is not None else ""
         if running is not None:

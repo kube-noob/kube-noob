@@ -111,11 +111,13 @@ def main() -> int:
                       "featureGates": {"CPUManagerPolicyBetaOptions": True}, "podPidsLimit": 4000},
         "20-b.yaml": {"maxPods": 70},
         "30-c.conf": {"readOnlyPort": 0, "seccompDefault": True, "evictionHard": {"nodefs.available": "3%"}},
-        "sub/05.conf": {"maxPods": 60, "streamingConnectionIdleTimeout": "30m"},
+        "sub/05.conf": {"maxPods": 60, "streamingConnectionIdleTimeout": "30m", "eventBurst": 7},
+        "sub/06.conf": {"eventBurst": 0},
     }  # fmt: skip
     give(base, dropins, f"--config-dir={FOLDER}")
     r = agrees(
-        "drop-in files", {"maxPods": "60", "readOnlyPort": "0", "seccompDefault": "true", "podPidsLimit": "4000"}
+        "drop-in files",
+        {"maxPods": "60", "readOnlyPort": "0", "seccompDefault": "true", "podPidsLimit": "4000", "eventBurst": "100"},
     )
     ignored = [f["acceptAs"] for f in r["findings"] if f["acceptAs"].startswith("not-read:20-b.yaml")]
     expect("a file that is not read", len(ignored) == 1, f"{ignored}")
