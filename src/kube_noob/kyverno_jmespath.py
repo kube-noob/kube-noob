@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 __all__ = ["JmesSyntaxError", "Node", "Unwritten", "parse"]
@@ -66,7 +67,7 @@ def _tokens(text: str) -> list[tuple[str, str]]:
 
     while i < n:
         c = text[i]
-        if ord(c) > 127:
+        if not c.isascii():
             raise JmesSyntaxError(f"the character {c!r} outside a text in {text[:60]!r}")
         if c in _START:
             j = i + 1
@@ -172,6 +173,8 @@ class _Parser:
         kind, text = self.advance()
         if kind != "number" or text in {"", "-"}:
             raise self.wrong("expected a number")
+        if len(text) > 20 or not -(2**63) <= int(text) < 2**63:
+            raise self.wrong("a number that is past what an integer holds")
         return int(text)
 
     def index(self) -> Node:
@@ -356,6 +359,8 @@ def parse(text: str) -> Node:
 UNDECIDED = '{}["kube-noob cannot tell how Kyverno 1.19 reads this value, so it is refused"]'
 #: The expression that fails where Kyverno's JMESPath has an error of its own, which ends the rule in an error.
 FAILS = '{}["Kyverno 1.19 has an error here, and so the rule ends in one"]'
+#: Such an error held as a value: see `Val.errs`.
+ERRS = "[dyn(null), dyn(1)]"
 _OPERATIONS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
 
 
@@ -369,16 +374,21 @@ class World:
     and after the first rule of a policy has run it is the one or the other (``either``).
     """
 
-    #: CEL for ``request.object`` and ``request.oldObject``: None where what it holds cannot be told here.
-    obj: str | None = "object"
+    #: CEL for ``request.object`` and ``request.oldObject``. None for the old object where Kyverno reads a rule again
+    #: for the object as it was: there is then a map with nothing in it, which is no null and no ``{}`` either, so it
+    #: is followed only where a field of it is asked for.
+    obj: str = "object"
     old: str | None = "oldObject"
     #: Whether each is surely a map, or may be null.
     obj_null: bool = False
     old_null: bool = True
     operation: str = "dyn(request.operation)"
     ints: str = "float"
-    #: Kyverno's command line has no old object at all, and a path into it is a field that is not there.
-    old_absent: bool = False
+    #: Kyverno's command line has no old object for a CREATE, and a path into it is a field that is not there. For an
+    #: UPDATE it holds the object as the old one too.
+    old_missing: bool = False
+    #: What else has a name beside ``request``: the element of a foreach.
+    bound: Mapping[str, Val] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -391,13 +401,13 @@ class Val:
     objnum: bool = False
     #: Every text it can be, where that is known.
     texts: tuple[str, ...] | None = None
-    #: "root" and "request" are not values: only a name can follow them.
+    #: "root", "request" and "nothing" (see `World.old`) are not values: only a name can follow them.
     where: str = ""
     #: "map" where it is surely a map, "map?" where it is that or null.
     shape: str = ""
     #: A list in an order Kyverno leaves to chance: the keys or the values of a map.
     unordered: bool = False
-    #: It can end in an error of Kyverno's own, which is an error of the rule.
+    #: Some part of it fails outright where Kyverno has an error of its own, and nothing around it can take that back.
     fails: bool = False
     #: With ``miss``: the list can also be of two, which is such an error held as a value. A path hands it up as it
     #: does a field that is not there, and a filter or a flatten takes it for null.
@@ -410,14 +420,19 @@ def _q(text: str) -> str:
     return kyverno_compile.q(text)
 
 
-def literal(value: Any) -> str:
-    """A JSON value as CEL. Kyverno's JMESPath holds every number as a float."""
+def literal(value: Any, whole: bool = False) -> str:
+    """A JSON value as CEL. Kyverno's JMESPath holds every number as a float; with ``whole`` the integers stay."""
     if value is None:
         return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
+    if whole and isinstance(value, int) and -(2**63) < value < 2**63:
+        return str(value)
     if isinstance(value, int | float):
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            number = math.inf
         if not math.isfinite(number):
             raise Unwritten("a number that is past what a float holds")
         text = repr(number)
@@ -425,9 +440,9 @@ def literal(value: Any) -> str:
     if isinstance(value, str):
         return _q(value)
     if isinstance(value, list):
-        return "[" + ", ".join(f"dyn({literal(v)})" for v in value) + "]"
+        return "[" + ", ".join(f"dyn({literal(v, whole)})" for v in value) + "]"
     if isinstance(value, dict):
-        return "{" + ", ".join(f"{_q(str(k))}: dyn({literal(v)})" for k, v in value.items()) + "}"
+        return "{" + ", ".join(f"{_q(str(k))}: dyn({literal(v, whole)})" for k, v in value.items()) + "}"
     raise Unwritten(f"a literal of type {type(value).__name__}")
 
 
@@ -473,6 +488,8 @@ class Writer:
         """The value where a filter or a flatten reads it: any error at all is null to them."""
         if val.where:
             raise Unwritten("request as a value, with all that Kyverno puts in it")
+        if val.fails:
+            raise Unwritten("a function inside the left of a flatten or a filter, whose error Kyverno takes for null")
         if not val.miss:
             return val.cel
         return self.let(val.cel, lambda o: f"(size({o}) == 1 ? {o}[0] : dyn(null))", "o")
@@ -486,6 +503,35 @@ class Writer:
             return then
         odd = " || ".join(f"{is_number(n)} || type({n}) == list || type({n}) == map" for n in held)
         return f"({odd} ? {UNDECIDED} : {then})"
+
+    def _carried(self, vals: list[Val], make: Callable[[list[Val]], Val]) -> Val:
+        """A value made of others, where an error in one of them, held as a value, is the error of the whole."""
+        if not any(v.errs for v in vals):
+            return make(vals)
+        given, bound = [], []
+        for v in vals:
+            if v.errs:
+                n = self.names.new("o")
+                bound.append((n, v.cel))
+                v = replace(v, cel=n, errs=False)  # noqa: PLW2901 -- the same value, by its name
+            given.append(v)
+        made = make(given)
+        cel = made.cel if made.miss else f"[dyn({made.cel})]"
+        for n, held in reversed(bound):
+            cel = f"[{held}].map({n}, size({n}) == 2 ? {n} : {cel})[0]"
+        return replace(made, cel=cel, miss=True, shape="", errs=True)
+
+    def _settled(self, val: Val) -> str:
+        """A list of the value, null for a field that is not there, or of two for an error."""
+        if not val.errs:
+            return f"[dyn({self.plain(val)})]"
+        o = self.names.new("o")
+        return f"[{val.cel}].map({o}, size({o}) == 0 ? [dyn(null)] : {o})[0]"
+
+    @staticmethod
+    def _thrown(*parts: Val) -> bool:
+        """Whether a value made of these, each read by `plain`, can fail outright."""
+        return any(p.fails or p.errs for p in parts)
 
     def write(self, node: Node, cur: Val) -> Val:
         made = getattr(self, "_" + node.kind, None)
@@ -501,6 +547,8 @@ class Writer:
 
         name = str(node.value[0])
         if cur.where == "root":
+            if name in self.world.bound:
+                return self.world.bound[name]
             if name != "request":
                 raise Unwritten(f"{name}, which is not part of the request")
             return Val("", where="request")
@@ -510,12 +558,14 @@ class Writer:
                 return Val(w.operation, texts=_OPERATIONS)
             if name not in {"object", "oldObject"}:
                 raise Unwritten(f"request.{name}")
-            if name == "oldObject" and w.old_absent:
-                return Val("[]", miss=True)
+            if name == "oldObject" and w.old is None:
+                return Val("", where="nothing")
+            if name == "oldObject" and w.old_missing:
+                return Val(f"({w.old} == null ? [] : [{w.old}])", miss=True, objnum=True)
             cel, null = (w.obj, w.obj_null) if name == "object" else (w.old, w.old_null)
-            if cel is None:
-                raise Unwritten(f"request.{name}, where Kyverno reads the rule again for the object as it was")
-            return Val(cel, objnum=True, shape="map?" if null else "map")
+            return Val(str(cel), objnum=True, shape="map?" if null else "map")
+        if cur.where == "nothing":
+            return Val("[]", miss=True)
         c = cur.cel
         there = f"({kc.has(c, name)} ? [{kc.at(c, name)}] : [])"
         if cur.shape == "map":
@@ -580,67 +630,100 @@ class Writer:
         return Val(f"dyn({literal(node.value)})", texts=texts)
 
     def _or(self, node: Node, cur: Val) -> Val:
-        left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
-        rest = self.plain(right)
-        cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {rest} : {v})")
+        first, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
+        if first.where == "nothing":  # a map with nothing in it is no value to `||`
+            return right
         texts = None
-        if left.texts is not None and right.texts is not None:
-            texts = tuple(dict.fromkeys([*(t for t in left.texts if t), *right.texts]))
-        return Val(
-            cel,
-            objnum=left.objnum or right.objnum,
-            texts=texts,
-            unordered=left.unordered or right.unordered,
-            fails=left.fails or right.fails,
-        )
+        if first.texts is not None and right.texts is not None:
+            texts = tuple(dict.fromkeys([*(t for t in first.texts if t), *right.texts]))
+
+        def made(vals: list[Val]) -> Val:
+            left = vals[0]
+            if right.errs:
+                rest = self._settled(right)
+                cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {rest} : [dyn({v})])")
+            else:
+                rest = self.plain(right)
+                cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {rest} : {v})")
+            return Val(
+                cel,
+                right.errs,
+                left.objnum or right.objnum,
+                texts,
+                unordered=left.unordered or right.unordered,
+                fails=left.fails or right.fails,
+                errs=right.errs,
+            )
+
+        return self._carried([first], made)
 
     def _and(self, node: Node, cur: Val) -> Val:
-        left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
+        first, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
         if right.where:
             raise Unwritten("request as a value, with all that Kyverno puts in it")
-        if right.miss:
-            cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? [{v}] : {right.cel})")
-        else:
-            cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {v} : {right.cel})")
-        return Val(
-            cel,
-            right.miss,
-            left.objnum or right.objnum,
-            unordered=left.unordered or right.unordered,
-            fails=left.fails or right.fails,
-            errs=right.errs,
-        )
+
+        def made(vals: list[Val]) -> Val:
+            left = vals[0]
+            if right.miss:
+                cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? [{v}] : {right.cel})")
+            else:
+                cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {v} : {right.cel})")
+            return Val(
+                cel,
+                right.miss,
+                left.objnum or right.objnum,
+                unordered=left.unordered or right.unordered,
+                fails=left.fails or right.fails,
+                errs=right.errs,
+            )
+
+        return self._carried([first], made)
 
     def _not(self, node: Node, cur: Val) -> Val:
-        inner = self.write(node.children[0], cur)
-        return Val(self.let(self.plain(inner), lambda v: f"dyn({falsey(v)})"), fails=inner.fails)
+        def made(vals: list[Val]) -> Val:
+            return Val(self.let(self.plain(vals[0]), lambda v: f"dyn({falsey(v)})"), fails=vals[0].fails)
+
+        return self._carried([self.write(node.children[0], cur)], made)
 
     def _compare(self, node: Node, cur: Val) -> Val:
-        left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
+        parts = [self.write(child, cur) for child in node.children]
         op = {"eq": "==", "ne": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[str(node.value)]
 
-        def both(a: str, b: str) -> str:
-            if op in {"==", "!="}:
-                made = f"dyn({a} {op} {b})"
-            else:
-                made = f"({is_number(a)} && {is_number(b)} ? dyn({a} {op} {b}) : dyn(null))"
-            return self.unsure((left, right), (a, b), made)
+        if op in {"==", "!="} and any(p.unordered for p in parts):
+            raise Unwritten("a comparison of the keys or values of a map, whose order Kyverno leaves to chance")
 
-        if op not in {"==", "!="} or not (left.unordered or right.unordered):
+        def made(vals: list[Val]) -> Val:
+            left, right = vals
+
+            def both(a: str, b: str) -> str:
+                if op in {"==", "!="}:
+                    said = f"dyn({a} {op} {b})"
+                else:
+                    said = f"({is_number(a)} && {is_number(b)} ? dyn({a} {op} {b}) : dyn(null))"
+                return self.unsure((left, right), (a, b), said)
+
             cel = self.let(self.plain(left), lambda a: self.let(self.plain(right), lambda b: both(a, b)))
             return Val(cel, fails=left.fails or right.fails)
-        raise Unwritten("a comparison of the keys or values of a map, whose order Kyverno leaves to chance")
+
+        return self._carried(parts, made)
 
     def _pipe(self, node: Node, cur: Val) -> Val:
-        left = self.write(node.children[0], cur)
+        first = self.write(node.children[0], cur)
         name = self.names.new("j")
-        made = self.write(node.children[1], Val(name, objnum=left.objnum, unordered=left.unordered))
-        return Val(
-            f"[{self.plain(left)}].map({name}, {self.plain(made)})[0]",
-            objnum=made.objnum,
-            unordered=made.unordered,
-            fails=left.fails or made.fails,
-        )
+        last = self.write(node.children[1], Val(name, objnum=first.objnum, unordered=first.unordered))
+        ends = self._settled(last) if last.errs else self.plain(last)
+
+        def made(vals: list[Val]) -> Val:
+            return Val(
+                f"[{self.plain(vals[0])}].map({name}, {ends})[0]",
+                last.errs,
+                last.objnum,
+                unordered=last.unordered,
+                fails=vals[0].fails or last.fails,
+                errs=last.errs,
+            )
+
+        return self._carried([first], made)
 
     def _flatten(self, node: Node, cur: Val) -> Val:
         inner = self.write(node.children[0], cur)
@@ -660,45 +743,79 @@ class Writer:
         r = self.names.new("r")
         return f"{picked}.map({e}, [{value}]).filter({r}, {r}[0] != null).map({r}, {r}[0])"
 
+    def _gathered(self, source: Val, taken: bool, e: str, one: str) -> str:
+        """`_each` where an element can end in an error: ``one`` is a list of the element's value, of nothing, or of
+        two for an error, and one error is the error of the whole. ``taken`` says that an error of the source is null
+        (a filter takes it so) and no error."""
+        v, all_, r = self.names.new("j"), self.names.new("j"), self.names.new("r")
+        gathered = (
+            f"[{v}.map({e}, {one})].map({all_}, {all_}.exists({r}, size({r}) == 2) ? {ERRS} : "
+            f"[dyn({all_}.filter({r}, size({r}) == 1 && {r}[0] != null).map({r}, {r}[0]))])[0]"
+        )
+        if source.errs and not taken:
+            o = self.names.new("o")
+            inner = f"(type({v}) == list ? {gathered} : [dyn(null)])"
+            read = f"[size({o}) == 0 ? dyn(null) : {o}[0]].map({v}, {inner})[0]"
+            return f"[{source.cel}].map({o}, size({o}) == 2 ? {o} : {read})[0]"
+        left = self.swallowed(source) if taken else self.plain(source)
+        return f"[{left}].map({v}, type({v}) == list ? {gathered} : [dyn(null)])[0]"
+
+    @staticmethod
+    def _listed(val: Val) -> str:
+        """The value as a list of it, whichever way it is written."""
+        return val.cel if val.miss else f"[{val.cel}]"
+
     def _projection(self, node: Node, cur: Val) -> Val:
         left = self.write(node.children[0], cur)
         e = self.names.new("e")
         made = self.write(node.children[1], Val(e, objnum=left.objnum))
+        objnum = left.objnum or made.objnum
+        if (left.errs or made.errs) and not left.where and not made.where:
+            cel = self._gathered(left, False, e, self._listed(made))
+            fails = left.fails or made.fails
+            return Val(cel, True, objnum, unordered=left.unordered, fails=fails, errs=True)
         cel = self.let(self.plain(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made)}) : dyn(null))")
-        return Val(cel, objnum=left.objnum or made.objnum, unordered=left.unordered, fails=left.fails or made.fails)
+        return Val(cel, objnum=objnum, unordered=left.unordered, fails=self._thrown(left, made))
 
     def _filter(self, node: Node, cur: Val) -> Val:
         left = self.write(node.children[0], cur)
         e = self.names.new("e")
         element = Val(e, objnum=left.objnum)
         made, test = self.write(node.children[1], element), self.write(node.children[2], element)
+        objnum = left.objnum or made.objnum
+        fails = left.fails or made.fails or test.fails
+        if (made.errs or test.errs) and not made.where and not test.where:
+            t = self.names.new("t")
+            kept = f"(size({t}) == 0 || {falsey(f'{t}[0]')} ? [] : {self._listed(made)})"
+            one = f"[{self._listed(test)}].map({t}, size({t}) == 2 ? {ERRS} : {kept})[0]"
+            cel = self._gathered(left, True, e, one)
+            return Val(cel, True, objnum, unordered=left.unordered, fails=fails, errs=True)
         keep = self.let(self.plain(test), lambda t: f"!{falsey(t)}")
         cel = self.let(
             self.swallowed(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made, keep)}) : dyn(null))"
         )
-        return Val(
-            cel,
-            objnum=left.objnum or made.objnum,
-            unordered=left.unordered,
-            fails=left.fails or made.fails or test.fails,
-        )
+        return Val(cel, objnum=objnum, unordered=left.unordered, fails=fails)
 
     def _function(self, node: Node, cur: Val) -> Val:
         """The few functions written here. An argument of the wrong type is an error in Kyverno, and fails here."""
-        name, args = str(node.value), [self.write(child, cur) for child in node.children]
+        return self._carried([self.write(c, cur) for c in node.children], lambda args: self._call(node, args))
+
+    def _call(self, node: Node, args: list[Val]) -> Val:
+        name = str(node.value)
         arity = {"length": 1, "keys": 1, "values": 1, "contains": 2, "regex_match": 2}
         if name not in arity:
             raise Unwritten(f"the function {name}")
         if len(args) != arity[name]:
             raise Unwritten(f"{name} with {len(args)} arguments, which Kyverno does not take")
-        wrong = "[dyn(null), dyn(1)]"  # an argument of a type the function does not take: an error, held as a value
+        thrown = self._thrown(*args)
+        wrong = ERRS  # an argument of a type the function does not take: an error, held as a value
         if name == "length":
 
             def sized(v: str) -> str:
                 fits = f"type({v}) == string || type({v}) == list || type({v}) == map"
                 return f"({fits} ? [dyn(double(size({v})))] : {wrong})"
 
-            return Val(self.let(self.plain(args[0]), sized), miss=True, fails=True, errs=True)
+            return Val(self.let(self.plain(args[0]), sized), miss=True, fails=thrown, errs=True)
         if name in {"keys", "values"}:
             k = self.names.new("k")
 
@@ -708,7 +825,7 @@ class Writer:
 
             objnum = name == "values" and args[0].objnum
             cel = self.let(self.plain(args[0]), listed)
-            return Val(cel, miss=True, objnum=objnum, unordered=True, fails=True, errs=True)
+            return Val(cel, miss=True, objnum=objnum, unordered=True, fails=thrown, errs=True)
         if name == "contains":
             i = self.names.new("i")
 
@@ -723,7 +840,7 @@ class Writer:
                 )
 
             cel = self.let(self.plain(args[0]), lambda s: self.let(self.plain(args[1]), lambda w: found(s, w)))
-            return Val(cel, miss=True, fails=True, errs=True)
+            return Val(cel, miss=True, fails=thrown, errs=True)
         pattern = node.children[0]
         if pattern.kind != "literal" or not isinstance(pattern.value, str):
             raise Unwritten("regex_match with a pattern that is not written out")
@@ -744,19 +861,36 @@ class Writer:
             number = f"(type({v}) == int || type({v}) == double ? {UNDECIDED} : {wrong})"
             return f"(type({v}) == string ? [dyn({v}.matches({regex}))] : {number})"
 
-        return Val(self.let(self.plain(args[1]), matched), miss=True, fails=True, errs=True)
+        return Val(self.let(self.plain(args[1]), matched), miss=True, fails=thrown, errs=True)
 
     def _multilist(self, node: Node, cur: Val) -> Val:
-        c = self._value(cur)
+        # What Kyverno reads an expression on is always there, and only what is read further down can be null.
+        c = cur if cur.where == "root" else self._value(cur)
+        sure = c.shape == "map" or c.where == "root"
+
+        def made(items: list[Val]) -> Val:
+            body = "[" + ", ".join(f"dyn({self.plain(i)})" for i in items) + "]"
+            return Val(
+                f"dyn({body})" if sure else f"({c.cel} == null ? dyn(null) : dyn({body}))",
+                objnum=any(i.objnum for i in items),
+                fails=any(i.fails for i in items),
+                unordered=any(i.unordered for i in items),
+            )
+
         items = [self.write(child, c) for child in node.children]
-        body = "[" + ", ".join(f"dyn({self.plain(i)})" for i in items) + "]"
-        cel = body if c.shape == "map" else f"({c.cel} == null ? dyn(null) : dyn({body}))"
-        return Val(cel, objnum=any(i.objnum for i in items), fails=any(i.fails for i in items))
+        if any(i.errs for i in items) and not sure:
+            # On null there is no list to make and nothing in it is read, so an error in it is none.
+            whole = self._carried(items, made)
+            return replace(whole, cel=f"({c.cel} == null ? [dyn(null)] : {whole.cel})")
+        return self._carried(items, made)
 
 
 def write(text: str, world: World, names: Any) -> Val:
     """One expression of a ``{{ }}``, as CEL: plain, or a list that is empty where Kyverno finds a field missing."""
-    made = Writer(world, names).write(parse(text), Val("", where="root"))
+    try:
+        made = Writer(world, names).write(parse(text), Val("", where="root"))
+    except RecursionError as exc:
+        raise Unwritten("an expression that is nested too deeply") from exc
     if made.where:
         raise Unwritten("request as a value, with all that Kyverno puts in it")
     return made

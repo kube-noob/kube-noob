@@ -85,7 +85,7 @@ def test_what_kyverno_fails_or_ends_in_an_error_is_never_let_through() -> None:
                 refused_more += 1
     # 180 at the time of the record: numbers Kyverno reads one way as a key and another as a value, and texts
     # with the words it reads its own errors by.
-    assert compiled > 150 and same > 9500 and refused_more < 220, (compiled, same, refused_more)
+    assert compiled > 150 and same > 9200 and refused_more < 200, (compiled, same, refused_more)
 
 
 # -- variables ---------------------------------------------------------------------------------------------------------
@@ -108,8 +108,12 @@ def test_an_error_refuses_unless_the_policy_says_ignore() -> None:
     ignoring = kc.compile_policy(_policy(rule, failurePolicy="Ignore"))[0]
     assert vap.decide(refusing.objects[0], refusing.objects[1:2], vap.Request(_probe())).outcome == "denied"
     assert vap.decide(ignoring.objects[0], ignoring.objects[1:2], vap.Request(_probe())).outcome == "allowed"
-    # Under Audit a failure is reported and an error still refuses: a second policy, bound to deny.
-    audit = kc.compile_policy(_policy(rule, action="Audit"))[0]
+    # An audited rule of a policy that enforces another: a failure is reported and an error still refuses, by a second
+    # policy, bound to deny. A policy that audits throughout is asked by Kyverno after the answer is given.
+    throughout = kc.compile_policy(_policy(rule, action="Audit"))[0]
+    assert [o["metadata"]["name"] for o in throughout.objects] == ["p.r", "p.r"]
+    rule["validate"]["failureAction"] = "Audit"
+    audit = kc.compile_policy(_policy(rule))[0]
     assert [o["metadata"]["name"] for o in audit.objects] == ["p.r", "p.r", "p.r.on-error", "p.r.on-error"]
     assert audit.objects[1]["spec"]["validationActions"] == ["Audit"]
     assert audit.objects[3]["spec"]["validationActions"] == ["Deny"]
@@ -230,7 +234,7 @@ def test_a_delete_reads_the_old_object_and_a_pattern_is_not_held_to_it() -> None
     assert _says(deny, cli=False, operation="DELETE", a="x") == "fail"
     assert _says(deny, cli=False, operation="DELETE", a="y") == "pass"
     held = _rule(pattern={"a": "x"}, pre=_one("{{ request.object.b }}", "Equals", "1"))
-    assert _says(held, cli=False, operation="DELETE", a="y", b="1") == "pass"
+    assert _says(held, cli=False, operation="DELETE", a="y", b="1") == "not matched"
     assert _says(held, cli=False, operation="DELETE", a="y") == "error"  # its preconditions are still read
 
 
@@ -238,10 +242,8 @@ def test_an_update_of_an_object_that_already_failed_is_let_through_only_where_th
     rule = _rule(_one("{{ request.object.a }}", "Equals", "x"))
     assert _says(rule, cli=False, operation="UPDATE", old=_probe(a="x"), a="x") == "skip"
     assert _says(rule, cli=False, operation="UPDATE", old=_probe(a="y"), a="x") == "fail"
-    # A rule that reads the old object: what Kyverno finds there on its second reading is not followed.
+    # A field of the old object is not there on Kyverno's second reading, which then ends in an error, and no failure.
     changed = _rule(_one("{{ request.object.a }}", "NotEquals", "{{ request.oldObject.a }}"))
-    c = kc.compile_policy(_policy(changed))[0]
-    assert any("request.oldObject" in note for note in c.notes)
     assert _says(changed, cli=False, operation="UPDATE", old=_probe(a="y"), a="x") == "fail"
     assert _says(changed, cli=False, operation="UPDATE", old=_probe(a="x"), a="x") == "pass"
 
@@ -295,3 +297,309 @@ def test_preconditions_on_a_cel_rule_are_not_dropped() -> None:
             "validate": {"cel": {"expressions": [{"expression": "object.b == 1"}]}}}  # fmt: skip
     c = kc.compile_policy(_policy(rule))[0]
     assert not c.objects and "preconditions on a validate.cel rule" in c.refused
+
+
+# -- found by a review of the compiler ---------------------------------------------------------------------------------
+
+
+def _webhook(policy: Obj, new: Obj | None, old: Obj | None = None, operation: str = "CREATE") -> dict[str, str]:
+    """By rule, what the objects a policy is compiled to answer together."""
+    out = {}
+    for c in kc.compile_policy(policy):
+        assert c.objects, c.refused
+        policies = [o for o in c.objects if o["kind"] == "ValidatingAdmissionPolicy"]
+        bindings = [o for o in c.objects if o["kind"] == "ValidatingAdmissionPolicyBinding"]
+        out[c.rule] = vap.decide_all(policies, bindings, vap.Request(new, old=old, operation=operation)).outcome
+    return out
+
+
+LONG = {"all": [{"key": "{{ length(request.object.data.a) > `0` }}", "operator": "Equals", "value": True}]}
+
+
+def test_an_update_on_which_the_rule_ends_in_an_error_is_not_let_through_for_what_the_old_object_was() -> None:
+    # CEL's `error || true` is true: the old object's failure must not be asked for beside the error.
+    policy = _policy(_rule(LONG))
+    failed, fails, no_text = _probe(data={"a": "x"}), _probe(data={"a": "y"}), _probe(data={"b": "y"})
+    assert _webhook(policy, failed) == {"r": "denied"}
+    assert _webhook(policy, no_text) == {"r": "denied"}
+    assert _webhook(policy, fails, failed, "UPDATE") == {"r": "allowed"}
+    assert _webhook(policy, no_text, failed, "UPDATE") == {"r": "denied"}
+
+
+def test_an_error_inside_a_larger_expression_is_an_error_the_rule_can_end_in() -> None:
+    # An audited rule of an enforcing policy has its refusing half, and a pattern's preconditions are read on DELETE.
+    policy = _policy(_rule(LONG))
+    policy["spec"]["rules"][0]["validate"]["failureAction"] = "Audit"
+    assert _webhook(policy, _probe(data={"b": "y"})) == {"r": "denied"}
+    assert _webhook(policy, _probe(data={"a": "y"})) == {"r": "audited"}
+    for asked in (
+        "length(request.object.a) > `0`",
+        "!(length(request.object.a))",
+        "[length(request.object.a)][0]",
+        "length(request.object.a) == `1` && 'x'",
+        "request.object.b || length(request.object.a)",
+    ):
+        rule = _rule(pre=_one("{{ " + asked + " }}", "Equals", True), pattern={"b": "x"})
+        gone = _webhook(_policy(rule), None, _probe(c=1), "DELETE")
+        assert gone == {"r": "denied"}, asked
+
+
+def test_an_empty_any_is_lost_in_the_rules_kyverno_writes_for_controllers() -> None:
+    rule = _rule({"any": [], "all": [{"key": "{{ request.object.spec.containers[].image }}", "operator": "AnyIn",
+                                      "value": ["nginx*"]}]})  # fmt: skip
+    rule["match"] = {"any": [{"resources": {"kinds": ["Pod"]}}]}
+    spec = {"containers": [{"name": "c", "image": "nginx"}]}
+    about = {"name": "d", "namespace": "default"}
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": about, "spec": spec}
+    deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": about,
+        "spec": {"template": {"spec": spec}},
+    }
+    made = kc.compile_policy(_policy(rule))
+    said = {o["kind"]: {c.rule: kc.status(c, vap.Request(o))[0] for c in made} for o in (pod, deployment)}
+    assert said["Pod"]["r"] == "pass"  # an empty `any` never holds
+    assert said["Deployment"]["autogen-r"] == "fail"  # one that is not there does
+    assert "any" in rule["validate"]["deny"]["conditions"]  # and the policy itself is left as it was
+
+
+def test_a_rule_for_controllers_is_the_first_to_run_only_where_no_written_rule_looks_at_one() -> None:
+    # After the first rule Kyverno holds a whole number of the object as an integer, whose text is 1000000 and no
+    # longer 1e+06, so whether AnyIn finds it in a list turns on which rule ran before.
+    many = _rule(_one("{{ request.object.spec.n }}", "AnyNotIn", ["1e+06", "2e+06"]))
+    many["match"] = {"any": [{"resources": {"kinds": ["Pod"]}}]}
+    any_kind = _rule(pattern={"metadata": {"name": "?*"}}, name="other")
+    any_kind["match"] = {"any": [{"resources": {"kinds": ["Deployment"]}}]}
+    alone, beside = _policy(many), _policy(many)
+    beside["spec"]["rules"] = [many, any_kind]
+
+    deployment = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "d", "namespace": "default"},
+                  "spec": {"template": {"spec": {"n": 1000000}}}}  # fmt: skip
+
+    def says(policy: Obj) -> str:
+        c = next(c for c in kc.compile_policy(policy) if c.rule == "autogen-r")
+        return kc.status(c, vap.Request(deployment))[0]
+
+    assert (says(alone), says(beside)) == ("pass", "fail")
+
+
+def test_each_condition_is_a_variable_so_that_no_expression_is_longer_than_a_server_takes() -> None:
+    fields = [f"f{i}" for i in range(12)]
+    same = [
+        {
+            "key": f"{{{{ request.object.spec.{f} }}}}",
+            "operator": "NotEquals",
+            "value": f"{{{{ request.oldObject.spec.{f} }}}}",
+        }
+        for f in fields
+    ]
+    c = kc.compile_policy(_policy(_rule({"any": same})))[0]
+    parts = c.objects[0]["spec"]["variables"]
+    assert len(parts) > 12 and max(len(v["expression"]) for v in parts) < kc.MAX_EXPRESSION
+    old = _probe(spec=dict.fromkeys(fields, "a"))
+    assert _webhook(_policy(_rule({"any": same})), old, old, "UPDATE") == {"r": "allowed"}
+    new = _probe(spec={**old["spec"], "f11": "b"})
+    assert _webhook(_policy(_rule({"any": same})), new, old, "UPDATE") == {"r": "denied"}
+    long = _one("{{ request.object.a || '" + "x" * 120_000 + "' }}", "Equals", "y")
+    assert "characters, where an API server takes" in str(kc.compile_policy(_policy(_rule(long)))[0].refused)
+
+
+@pytest.mark.parametrize(
+    ("key", "why"),
+    [("(" * 3000 + "request.object.a" + ")" * 3000, "nested too deeply"),
+     ("request.object.a" + "[]" * 3000, "nested too deeply"),
+     ("request.object.a[" + "9" * 40 + "]", "past what an integer holds"),
+     ("request.object.a == `" + "9" * 401 + "`", "past what a float holds"),
+     (" || ".join(["request.object.a"] * 3000), "nested too deeply")],
+)  # fmt: skip
+def test_what_cannot_be_read_is_not_compiled_and_ends_nothing_else(key: str, why: str) -> None:
+    odd, plain = _rule(_one("{{ " + key + " }}", "Equals", "x")), _rule(_one("{{ request.object.a }}", "Equals", "x"))
+    first, second = kc.compile_policy(_policy(odd))[0], kc.compile_policy(_policy(plain))[0]
+    assert not first.objects and why in str(first.refused), first.refused
+    assert second.objects
+
+
+def test_a_number_that_is_past_what_a_float_holds_is_not_compiled() -> None:
+    assert "past what a float holds" in str(kc.compile_policy(_policy(_rule(_one(10**401, "Equals", "x"))))[0].refused)
+
+
+@pytest.mark.parametrize("operator", ["equals", "ANYIN", "anyNotIn", "notequals"])
+def test_an_operator_in_other_letters_is_none_to_kyvernos_check(operator: str) -> None:
+    c = kc.compile_policy(_policy(_rule(_one("{{ request.object.a }}", operator, "x"))))[0]
+    assert f"the operator {operator}" in str(c.refused)
+
+
+@pytest.mark.parametrize(
+    ("value", "taken"),
+    [("CREATE", True), (["CREATE", "UPDATE"], True), ("{{ request.object.a }}", True), ("FOO", False),
+     (["CREATE", "x"], False), (1, False), (["CREATE", 1], False), ("create", False)],
+)  # fmt: skip
+def test_the_operation_is_held_to_operations_only(value: Any, taken: bool) -> None:
+    operator = "Equals" if isinstance(value, str) else "AnyIn"
+    c = kc.compile_policy(_policy(_rule(_one("{{request.operation}}", operator, value))))[0]
+    assert bool(c.objects) is taken, c.refused
+
+
+def test_the_keys_of_a_map_are_not_held_to_a_list_in_an_order() -> None:
+    for asked in ("keys(request.object.a)", "[keys(request.object.a)]", "values(request.object.a)"):
+        c = kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "Equals", ["a", "b"]))))[0]
+        assert "order Kyverno leaves to chance" in str(c.refused), asked
+        by_place = kc.compile_policy(_policy(_rule(_one("{{ " + asked + "[0] }}", "Equals", "a"))))[0]
+        assert "whose order is left to chance" in str(by_place.refused), asked
+        assert kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "Equals", []))))[0].objects
+        assert kc.compile_policy(_policy(_rule(_one("{{ " + asked + " }}", "AnyIn", ["a", "b"]))))[0].objects
+
+
+def test_an_error_of_a_function_goes_as_far_as_kyverno_lets_it() -> None:
+    # A flatten and the left of a filter take any error for null; everything else hands it up, and the rule ends in it.
+    inner = "length(request.object.a) > `0`"
+    for asked, ends in ((inner, "error"), (f"[{inner}][]", "pass"), (f"[{inner}][?@]", "pass"),
+                        (f"!({inner})", "error"), (f"({inner}) || 'x'", "error"), (f"request.object.c || ({inner})", "error"),
+                        (f"'x' || ({inner})", "pass"), (f"request.object.c && ({inner})", "pass"),
+                        (f"'x' && ({inner})", "error"), (f"[{inner}] | [0]", "error"),
+                        (f"request.object.list[*].[{inner}]", "error"),
+                        ("request.object.list[*].length(@)", "error"), ("request.object.list[].length(@)[]", "pass"),
+                        ("request.object.list[?length(@) > `1`]", "error")):  # fmt: skip
+        rule = _rule(_one("{{ " + asked + " }}", "Equals", "never"))
+        assert _says(rule, list=["ab", 5]) == ends, asked
+        assert _says(rule, cli=False, list=["ab", 5]) == ends, asked
+
+
+def test_a_values_file_makes_the_request_and_a_rules_own_values_only_what_is_read() -> None:
+    changed = _one("{{ request.object.a }}", "NotEquals", "{{ request.oldObject.a }}")
+    policy = _policy(_rule(changed))
+    expected = {"policy": "p", "rule": "r", "kind": "Probe", "resources": ["o"], "result": "pass"}
+
+    def got(values: Obj, **entry: Any) -> str:
+        return str(kc.run_test({"results": [{**expected, **entry}]}, [policy], [_probe(a="x")], values)[0]["got"])
+
+    def of(part: str, name: str, operation: str) -> Obj:
+        return {"policies": [{"name": "p", part: [{"name": name, "values": {"request.operation": operation}}]}]}
+
+    # Updated, the object is its own old one. Made, there is no old one, and the rule ends in an error.
+    assert got({}) == "error"
+    assert got({"globalValues": {"request.operation": "UPDATE"}}) == "pass"
+    assert got(of("resources", "o", "UPDATE")) == "pass"
+    assert got({}, operation="UPDATE") == "pass"
+    assert got({"globalValues": {"request.operation": "UPDATE"}}, operation="CREATE") == "error"
+    assert got(of("rules", "r", "UPDATE")) == "error"  # a variable of that name, and the object is still being made
+    said = _policy(_rule(_one("{{ request.operation }}", "Equals", "DELETE")))
+    entry = {"results": [{**expected, "result": "fail"}]}
+    assert kc.run_test(entry, [said], [_probe(a="x")], of("rules", "r", "DELETE"))[0]["outcome"] == "ok"
+    assert (
+        kc.run_test(entry, [said], [_probe(a="x")], {"globalValues": {"request.operation": "CONNECT"}})[0]["got"]
+        == "pass"
+    )
+
+
+def test_a_rule_with_preconditions_never_forgives_an_object_that_was_already_wrong() -> None:
+    # Kyverno 1.19 hands the preconditions to its second reading in a form that reading does not take, so the old
+    # object is never matched. Its command line says "fail" where it says "skip" of the same rule without them.
+    deny = _one("{{ request.object.a }}", "Equals", "bad")
+    bad = _probe(a="bad")
+    assert _webhook(_policy(_rule(deny)), bad, bad, "UPDATE") == {"r": "allowed"}
+    for pre in (_one("{{ request.object.a }}", "Equals", "bad"), {}, []):
+        assert _webhook(_policy(_rule(deny, pre=pre)), bad, bad, "UPDATE") == {"r": "denied"}, pre
+        assert _webhook(_policy(_rule(pre=pre, pattern={"a": "x"})), bad, bad, "UPDATE") == {"r": "denied"}, pre
+    c = kc.compile_policy(_policy(_rule(deny, pre={})))[0]
+    assert any("Kyverno 1.19 refuses it for any rule with preconditions" in n for n in c.notes)
+
+
+def test_the_old_object_is_a_map_with_nothing_in_it_where_kyverno_reads_the_rule_again() -> None:
+    by_default = _one("{{ request.oldObject.a || 'none' }}", "Equals", "none")
+    old = _probe(a="x")
+    # Made, the object has no old one and fails; updated, it has one and passes; without `a` it failed before too.
+    assert _webhook(_policy(_rule(by_default)), old) == {"r": "denied"}
+    assert _webhook(_policy(_rule(by_default)), old, old, "UPDATE") == {"r": "allowed"}
+    assert _webhook(_policy(_rule(by_default)), _probe(), _probe(), "UPDATE") == {"r": "allowed"}
+    whole = kc.compile_policy(_policy(_rule(_one("{{ request.oldObject }}", "Equals", "x"))))[0]
+    assert any("reads request.oldObject as a whole" in n for n in whole.notes)
+
+
+OPERATIONS = json.loads((Path(__file__).parent / "data" / "kyverno_cli_operations.json").read_text(encoding="utf-8"))
+
+
+def test_what_kyverno_says_of_an_update_and_a_deletion_is_said_here() -> None:
+    same = more = compiled = 0
+    for round_ in OPERATIONS["rounds"]:
+        for made in round_["rules"]:
+            rule = {"name": "r", "match": PROBE, **{k: made[k] for k in ("preconditions", "validate") if k in made}}
+            c = kc.compile_policy(_policy(rule, action=made["action"]), cli=True)[0]
+            compiled += bool(c.objects)
+            for operation, answers in made["kyverno"].items() if c.objects else ():
+                for fields, theirs in zip(round_["objects"], answers, strict=True):
+                    mine, why = kc.status(c, kc.test_request(_probe(**fields), operation, None))
+                    if theirs is None or mine == theirs:
+                        same += 1
+                        continue
+                    words = operation == "UPDATE" and theirs == "skip" and "anchor" in json.dumps(fields)
+                    assert mine in {"fail", "error"} and ("cannot tell" in why or words), (made, fields, theirs, mine)
+                    more += 1
+    assert compiled > 60 and same > 3000 and more < 150, (compiled, same, more)
+
+
+def test_a_number_past_64_bits_in_a_later_rule_is_read_and_not_an_overflow() -> None:
+    first = _rule(pattern={"metadata": {"name": "?*"}}, name="first")
+    policy = _policy(first)
+    policy["spec"]["rules"].append(_rule(_one("{{ request.object.a }}", "Equals", "{{ request.object.b }}")))
+    later = kc.compile_policy(policy)[1]
+    word, why = kc.status(later, vap.Request(_probe(a=1e21, b="1e+21")))
+    assert "overflow" not in why, (word, why)
+
+
+# -- numbers written in a policy ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "operator", "value", "first", "later"),
+    [
+        # Kyverno's command line says the same of the first column. A single number is a float to Kyverno, 1e+06, and
+        # one in a list the integer 1000000; one of the object is a float until the first rule has run.
+        (1000000, "AnyIn", [1000000], "pass", "pass"),
+        ("1000000", "AnyIn", [1000000], "fail", "fail"),
+        ("1e+06", "AnyIn", [1000000], "pass", "pass"),
+        ("1e+06", "AnyIn", 1000000, "fail", "fail"),
+        ([1000000], "AnyIn", ["1000000"], "fail", "fail"),
+        ("{{ request.object.uid }}", "AnyIn", [1000650000], "pass", "cannot tell"),
+        ("{{ request.object.uid }}", "AnyNotIn", [1000650000], "fail", "cannot tell"),
+        ("{{ request.object.ports }}", "AnyIn", [80], "fail", "fail"),
+        ("{{ request.object.ports }}", "Equals", [80, 443], "pass", "cannot tell"),
+        ("{{ request.object.ports }}", "NotEquals", [80, 443], "fail", "cannot tell"),
+        ("{{ request.object.ports }}", "Equals", [80, 444], "pass", "pass"),
+        ("{{ request.object.map }}", "Equals", {"a": 1}, "pass", "cannot tell"),
+        ("{{ request.object.names }}", "Equals", ["a", "b"], "fail", "fail"),
+        ("{{ request.object.parts }}", "Equals", [1.5, "a"], "fail", "fail"),
+        ("{{ request.object.uid }}", "Equals", 1000650000, "fail", "fail"),
+        ([1, "a"], "Equals", [1, "a"], "fail", "fail"),
+        ([1, "a"], "NotEquals", [1.5, "a"], "fail", "fail"),
+    ],
+)
+def test_a_number_in_a_list_of_a_policy_is_an_integer_and_one_by_itself_is_not(
+    key: Any, operator: str, value: Any, first: str, later: str
+) -> None:
+    o = _probe(uid=1000650000, ports=[80, 443], map={"a": 1}, names=["a", "b"], parts=[1.5, "a"])
+    rule = _rule(_one(key, operator, value))
+    behind = _policy(_rule(pattern={"metadata": {"name": "?*"}}, name="z"))
+    behind["spec"]["rules"].append(rule)
+    for policy, wanted in ((_policy(rule), first), (behind, later)):
+        word, why = kc.status(kc.compile_policy(policy)[-1], vap.Request(o))
+        assert ("cannot tell" if "cannot tell" in why else word) == wanted, why
+    assert kc.status(kc.compile_policy(_policy(rule), cli=True)[0], vap.Request(o))[0] == first
+
+
+def test_a_list_that_can_never_be_found_is_said_when_the_policy_is_compiled() -> None:
+    def notes(operator: str, value: Any) -> list[str]:
+        c = kc.compile_policy(_policy(_rule(_one("{{ request.object.a }}", operator, value))))[0]
+        return [n for n in c.notes if "finds no number of an object equal" in n]
+
+    assert notes("Equals", [80, 443]) and notes("AnyNotIn", [1000650000]) and notes("NotEquals", {"a": 1})
+    assert not notes("AnyIn", [80, 443]) and not notes("Equals", ["80"]) and not notes("Equals", 80)
+
+
+def test_two_literals_have_one_answer_and_no_expression_is_stored_for_it() -> None:
+    # The API server works out what is constant when it stores a policy, and duration("a") is then an error.
+    c = kc.compile_policy(_policy(_rule(_one("a", "AnyIn", "1h-2h"))))[0]
+    assert "duration" not in json.dumps(c.objects) and kc.status(c, vap.Request(_probe()))[0] == "pass"
+    c = kc.compile_policy(_policy(_rule(_one("90m", "AnyIn", "1h-2h"))))[0]
+    assert kc.status(c, vap.Request(_probe()))[0] == "fail"

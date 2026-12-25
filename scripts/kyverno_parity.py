@@ -33,6 +33,7 @@ import yaml
 
 from kube_noob import kyverno_compile as kc
 from kube_noob import vap
+from kube_noob.goyaml import GoLoader
 
 Obj = dict[str, Any]
 Key = tuple[str, str, str, str, str]  # policy, rule, kind, namespace, name
@@ -40,7 +41,7 @@ Key = tuple[str, str, str, str, str]  # policy, rule, kind, namespace, name
 
 def load(path: Path) -> list[Obj]:
     try:
-        return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+        return [d for d in yaml.load_all(path.read_text(encoding="utf-8"), Loader=GoLoader) if isinstance(d, dict)]
     except (OSError, yaml.YAMLError, UnicodeDecodeError):
         return []
 
@@ -92,7 +93,7 @@ def request(o: Obj, labels: dict[str, dict[str, str]], operation: str = "CREATE"
         if ns
         else None
     )
-    return vap.Request(o, operation=operation, namespace=space)
+    return kc.test_request(o, operation, space)
 
 
 def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, list[Any]], only: str) -> None:
@@ -126,6 +127,7 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                 listed["no report"].append([str(policy_path), told])
                 continue
             sources = {c.source for c in compiled}
+            told_so: dict[str, dict[str, kc.Compiled]] = {}
             for o in objects:
                 ident = (str(o["kind"]), space_of(o), str(o["metadata"]["name"]))
                 if seen[ident] > 1:
@@ -140,12 +142,16 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                         totals["pairs of a rule that is not compiled"] += 1
                         said_here[c.source].append("not compiled")
                         continue
-                    given = kc.test_values(values, name, c.rule, ident[2])
-                    operation = str(given.pop("request.operation", "CREATE"))
-                    if given and c.conditional:
+                    operation, says, others = kc.test_operation(values, name, c.rule, ident[2])
+                    if others and c.conditional:
                         totals["pairs where a values file sets what is not followed"] += 1
                         continue
-                    mine, why = kc.status(c, request(o, labels, operation))
+                    asked = c
+                    if says is not None and c.conditional:
+                        if says not in told_so:
+                            told_so[says] = {x.rule: x for x in kc.compile_policy(policy, cli=True, operation=says)}
+                        asked = told_so[says][c.rule]
+                    mine, why = kc.status(asked, request(o, labels, operation))
                     totals["pairs compared"] += 1
                     totals[f"pairs where Kyverno said {theirs}"] += 1
                     row = [name, c.rule, "/".join(ident), theirs, mine, why[:300]]
@@ -200,6 +206,7 @@ VALUES: list[Any] = [
     "0s", "1h30m", "1.5h", "0x10", "1_000", "1_0", "inf", "nan", " 1", "1 ", "true", "false", "null", "1e400", ".5",
     "1.", "5.", "m", "Ki", "1m", "1u", "1n", "0.0000000001", "1e-10", "9223372036854775807", "9223372036854775808",
     0, 1, 2, 5, 10, -1, 1000, 1024, 1.5, 0.5, 2.5, 0.0000001, 1e21, 1234567.5, 0.25, True, False, None,
+    1000000, 1000650000,
     # Kyverno tells a skip from a failure by the words of the error, and the error quotes the value
     "conditional anchor mismatch", "x global anchor mismatch y", "negation anchor matched in resource",
     "1e4001", "1E-4001", "1e4000",
@@ -328,21 +335,29 @@ LITERALS: list[Any] = [
     "a-b", "CREATE", "UPDATE", "DELETE", "BACKGROUND", '["a","b"]', '["1"]', "[1]", '"a"', "null", "true", "{}", "!a",
     ">1", " a", 0, 1, 2, 5, 1.5, 1000, 1000000, True, False,
 ]  # fmt: skip
-OPERATORS = ["Equals", "NotEquals", "AnyIn", "AnyNotIn"]
+OPERATORS = ["Equals", "NotEquals", "AnyIn", "AnyNotIn", "Equals", "NotEquals", "AnyIn", "AnyNotIn", "AllIn",
+             "AllNotIn", "In", "NotIn", "GreaterThan", "GreaterThanOrEquals", "LessThan", "LessThanOrEquals", "DurationGreaterThan",
+             "DurationGreaterThanOrEquals", "DurationLessThan", "DurationLessThanOrEquals"]  # fmt: skip
 
 
 class Conditions:
     """Made-up preconditions and deny conditions: Kyverno's variables over made-up objects, and its operators."""
 
-    def __init__(self, seed: int) -> None:
+    def __init__(self, seed: int, old: float = 0) -> None:
         import random
 
         self.r = random.Random(seed)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
+        self.old = old  # how often a path begins at the old object
+        self.held: list[Any] = []  # values of the objects the rules are held to
+        self.within = 0  # how many foreach a condition is inside
 
     def expression(self) -> str:
         r, key = self.r, lambda: self.r.choice(KEYS)
         roll = r.random()
-        path = "request.object." + key()
+        path = ("request.oldObject." if self.old and r.random() < self.old else "request.object.") + key()
+        if self.within and r.random() < 0.8:
+            path = r.choice(["element", "element", f"element{r.randint(0, self.within - 1)}"])
+            path += "." + key() if r.random() < 0.6 else ""
         if roll < 0.10:
             return r.choice(["request.operation", "request.operation || 'BACKGROUND'"])
         if roll < 0.35:
@@ -382,11 +397,26 @@ class Conditions:
 
     def literal(self) -> Any:
         roll = self.r.random()
+        if self.held and self.r.random() < 0.25:
+            return self.near()
         if roll < 0.2:
             return [self.r.choice(LITERALS) for _ in range(self.r.randint(0, 3))]
         if roll < 0.24:
             return {k: self.r.choice(LITERALS) for k in self.r.sample(KEYS, self.r.randint(0, 2))}
         return self.r.choice(LITERALS)
+
+    def near(self) -> Any:
+        """What some object really holds, whole or in part, or a list of it: what a policy is written to find."""
+        r = self.r
+        value = r.choice(self.held)
+        for _ in range(2):
+            if isinstance(value, dict) and value and r.random() < 0.3:
+                value = r.choice(list(value.values()))
+            elif isinstance(value, list) and value and r.random() < 0.3:
+                value = r.choice(value)
+        if value is None:
+            return "null"
+        return [value] if r.random() < 0.3 else value
 
     def side(self, variable: float) -> Any:
         return "{{ " + self.expression() + " }}" if self.r.random() < variable else self.literal()
@@ -410,9 +440,42 @@ class Conditions:
             return {"all": some()}
         return {"any": some(), "all": some()} if roll < 0.9 else some()
 
+    def loop(self, patterns: Maker) -> Obj:
+        """One foreach: over a list of the object or what is no list, holding each element to one thing."""
+        r, key = self.r, lambda: self.r.choice(KEYS)
+        path = ("element." if self.within and r.random() < 0.7 else "request.object.") + key()
+        path += r.choice(["", "", "", "[]", "." + key(), "[]." + key(), "[?" + key() + "]", " || `[]`", ".values(@)[]"])
+        made: Obj = {
+            "list": path if r.random() < 0.95 else r.choice(["`[1, 2]`", "request.object", "request.operation"])
+        }
+        self.within += 1
+        if r.random() < 0.3:
+            made["preconditions"] = {r.choice(["any", "all"]): [self.condition()]}
+        if r.random() < 0.15:
+            made["elementScope"] = r.random() < 0.5
+        roll = r.random()
+        if roll < 0.6:
+            made["deny"] = {"conditions": self.block()}
+        elif roll < 0.9:
+            body = patterns.pattern()
+            while not isinstance(body, dict):
+                body = patterns.pattern()
+            made["pattern" if r.random() < 0.8 else "anyPattern"] = body
+            if "anyPattern" in made:
+                made["anyPattern"] = [body]
+        else:
+            made["foreach"] = [self.loop(patterns)] if self.within < 3 else []
+        self.within -= 1
+        return made
+
     def rule(self, name: str, patterns: Maker) -> Obj:
         rule: Obj = {"name": name, "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]}}
-        if self.r.random() < 0.7:
+        if self.r.random() < 0.3:
+            loops = [self.loop(patterns) for _ in range(self.r.choice([1, 1, 2, 3]))]
+            rule["validate"] = {"message": "no", "foreach": loops}
+            if self.r.random() < 0.15:
+                rule["preconditions"] = self.block()
+        elif self.r.random() < 0.7:
             rule["validate"] = {"message": "no", "deny": {"conditions": self.block()} if self.r.random() < 0.95 else {}}
             if self.r.random() < 0.2:
                 rule["preconditions"] = self.block()
@@ -423,6 +486,137 @@ class Conditions:
             rule["preconditions"] = self.block()
             rule["validate"] = {"message": "no", "pattern": body}
         return rule
+
+
+def held_by(objects: list[Obj]) -> list[Any]:
+    return [o[k] for o in objects for k in KEYS if k in o]
+
+
+def judge(theirs: str, mine: str, why: str) -> str:
+    """What a pair comes to: the only one that lets a request through is LET THROUGH."""
+    if mine == theirs:
+        return "same"
+    if mine == "undetermined":
+        return "cannot say"  # kube-noob's own reader does not follow the value, and says so
+    if theirs in {"fail", "error"} and mine not in {"fail", "error"}:
+        return "LET THROUGH"
+    if mine in {"fail", "error"} and "cannot tell" in why:
+        return "refused more"
+    return "other"
+
+
+def shown_too_little(totals: Counter[str], what: str) -> list[str]:
+    """Why a run of made-up pairs shows nothing, or shows a difference nobody meant."""
+    pairs = totals[f"{what} pairs compared"]
+    told = {k: totals[f"{what} pairs: {k}"] for k in ("same", "cannot say", "refused more", "LET THROUGH", "other")}
+    out = [f"0 {what} pairs where Kyverno said {word}" for word in ("pass", "fail", "skip", "error")
+           if not totals[f"{what} pairs where Kyverno said {word}"]]  # fmt: skip
+    if not pairs or told["same"] < 0.9 * pairs:
+        out.append(f"{told['same']} of {pairs} {what} pairs answered as Kyverno does, where nine in ten are asked for")
+    if told["LET THROUGH"] or told["other"]:
+        out.append(f"{told['LET THROUGH']} {what} pairs let through, and {told['other']} refused for no stated reason")
+    if totals[f"{what} rules compiled"] < 0.5 * totals[f"{what} rules"]:
+        out.append(f"{totals[f'{what} rules compiled']} of {totals[f'{what} rules']} {what} rules compiled")
+    return out
+
+
+def fuzz_operations(
+    kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
+    record: list[Any] | None = None,
+) -> None:  # fmt: skip
+    """The same made-up rules on an object that is updated and on one that is deleted, enforced and audited.
+
+    ``kyverno apply`` only creates. ``kyverno test`` takes the operation from its values file: an object that is
+    updated is then its own old one, and one that is deleted is the old one alone."""
+    import tempfile
+
+    what = "made-up operation"
+    for n in range(rounds):
+        make, patterns = Conditions(seed + n, old=0.5), Maker(seed + n, "=,X,<,(),^,plain")
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                    **{k: patterns.value(1) for k in patterns.r.sample(KEYS, patterns.r.randint(0, 4))}}
+                   for i in range(25)]  # fmt: skip
+        make.held = held_by(objects)
+        rules = [make.rule("r", patterns) for _ in range(30)]
+        for rule in rules:
+            if make.r.random() < 0.5:  # a rule without preconditions, whose failure before the update is asked for
+                rule.pop("preconditions", None)
+        action = {f"c{i}": make.r.choice(["Enforce", "Enforce", "Audit"]) for i in range(len(rules))}
+        policies = [{"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": f"c{i}"},
+                     "spec": {"validationFailureAction": action[f"c{i}"], "background": False, "rules": [rule]}}
+                    for i, rule in enumerate(rules)]  # fmt: skip
+        said: dict[str, dict[tuple[str, str], str]] = {}
+        for operation in ("UPDATE", "DELETE"):
+            with tempfile.TemporaryDirectory() as tmp:
+                said[operation] = ask_test(kyverno, Path(tmp), policies, objects, operation)
+        kept = []
+        for policy in policies:
+            name = policy["metadata"]["name"]
+            rows = {op: [answers.get((name, o["metadata"]["name"])) for o in objects] for op, answers in said.items()}
+            if not any(any(row) for row in rows.values()):
+                totals[f"{what} rules Kyverno does not take"] += 1
+                continue
+            totals[f"{what} rules"] += 1
+            c = kc.compile_policy(policy, cli=True)[0]
+            rule = policy["spec"]["rules"][0]
+            own = {k: rule[k] for k in ("preconditions", "validate") if k in rule}
+            kept.append({"action": action[name], **own, "kyverno": rows})
+            if not c.objects:
+                continue
+            totals[f"{what} rules compiled"] += 1
+            for operation, row in rows.items():
+                for o, theirs in zip(objects, row, strict=True):
+                    if theirs is None:
+                        continue
+                    mine, why = kc.status(c, kc.test_request(o, operation, None))
+                    kind = judge(theirs, mine, why)
+                    if kind == "other" and (operation, theirs, mine) == ("UPDATE", "skip", "fail"):
+                        # An old object that holds the words Kyverno tells a skip by is taken not to have failed.
+                        kind = "refused more" if "anchor" in json.dumps(o) else kind
+                    totals[f"{what} pairs compared"] += 1
+                    totals[f"{what} pairs where Kyverno said {theirs}"] += 1
+                    totals[f"{what} pairs: {kind}"] += 1
+                    totals[kind] += 1 if kind == "LET THROUGH" else 0
+                    if kind != "same":
+                        row_ = [f"seed {seed + n}", operation, action[name], json.dumps(rule), json.dumps(o)]
+                        listed[kind].append([*row_, theirs, mine, why[:200]])
+        if record is not None:
+            bare = [{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}} for o in objects]
+            record.append({"seed": seed + n, "rules": kept, "objects": bare})
+
+
+def ask_test(
+    kyverno: str, where: Path, policies: list[Obj], objects: list[Obj], operation: str
+) -> dict[tuple[str, str], str]:
+    """By policy and object, what ``kyverno test`` got: a status, or "not matched" where it leaves the object out."""
+    import re
+
+    (where / "policy.yaml").write_text("\n---\n".join(json.dumps(p) for p in policies), encoding="utf-8")
+    (where / "resources.yaml").write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
+    values = {"apiVersion": "cli.kyverno.io/v1alpha1", "kind": "Values", "metadata": {"name": "v"},
+              "globalValues": {"request.operation": operation}}  # fmt: skip
+    (where / "values.yaml").write_text(json.dumps(values), encoding="utf-8")
+    expected = [{"policy": p["metadata"]["name"], "rule": "r", "kind": "Probe", "resources": [o["metadata"]["name"]],
+                 "result": "pass"} for p in policies for o in objects]  # fmt: skip
+    test = {"apiVersion": "cli.kyverno.io/v1alpha1", "kind": "Test", "metadata": {"name": "t"}, "results": expected,
+            "policies": ["policy.yaml"], "resources": ["resources.yaml"], "variables": "values.yaml"}  # fmt: skip
+    (where / "kyverno-test.yaml").write_text(json.dumps(test), encoding="utf-8")
+    asked = [kyverno, "test", str(where), "--detailed-results", "--remove-color", "--output-format", "json"]
+    ran = subprocess.run(asked, capture_output=True, text=True, timeout=300, check=False)
+    start = ran.stdout.find("\n[\n")
+    if start < 0:
+        if len(policies) == 1:
+            return {}  # one rule can make Kyverno's command line fall over, or is not taken by it
+        half = len(policies) // 2
+        return {**ask_test(kyverno, where, policies[:half], objects, operation),
+                **ask_test(kyverno, where, policies[half:], objects, operation)}  # fmt: skip
+    out = {}
+    for row in json.JSONDecoder().raw_decode(ran.stdout[start + 1 :])[0]:
+        reason, got = str(row["REASON"]), re.search(r"got (\w+)", str(row["REASON"]))
+        if got or reason in {"Ok", "Excluded"}:
+            word = got.group(1) if got else "pass" if reason == "Ok" else "not matched"
+            out[str(row["POLICY"]), str(row["RESOURCE"]).rsplit("/", 1)[-1]] = word
+    return out
 
 
 def fuzz_conditions(
@@ -436,13 +630,14 @@ def fuzz_conditions(
 
     for n in range(rounds):
         make, patterns = Conditions(seed + n), Maker(seed + n, "=,X,<,(),^,plain")
+        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
+                    **{k: patterns.value(1) for k in patterns.r.sample(KEYS, patterns.r.randint(0, 4))}}
+                   for i in range(60)]  # fmt: skip
+        make.held = held_by(objects)
         rules = [make.rule(f"r{i}", patterns) for i in range(40)]
         policies = [{"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": f"c{seed + n}-{i}"},
                      "spec": {"validationFailureAction": "Enforce", "background": False, "rules": [rule]}}
                     for i, rule in enumerate(rules)]  # fmt: skip
-        objects = [{"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": f"o{i}", "namespace": "default"},
-                    **{k: patterns.value(1) for k in patterns.r.sample(KEYS, patterns.r.randint(0, 4))}}
-                   for i in range(60)]  # fmt: skip
         fell: set[str] = set()
         with tempfile.TemporaryDirectory() as tmp:
             pp, rp = Path(tmp) / "policy.yaml", Path(tmp) / "resources.yaml"
@@ -481,30 +676,25 @@ def fuzz_conditions(
                     listed["other"].append([f"seed {seed + n}", "compiled though Kyverno does not take it",
                                             json.dumps(rule)])  # fmt: skip
                 continue
-            theirs_row = [told.get((name, c.rule, "Probe", "default", o["metadata"]["name"]), "none") for o in objects]
+            theirs_row = [
+                told.get((name, c.rule, "Probe", "default", o["metadata"]["name"]), "not matched") for o in objects
+            ]
             kept.append({k: rule[k] for k in ("preconditions", "validate") if k in rule} | {"kyverno": theirs_row})
+            totals["made-up condition rules"] += 1
             if not c.objects:
                 totals[f"made-up conditions not compiled: {c.refused[:60]}"] += 1
                 continue
-            totals["made-up conditions compiled"] += 1
+            totals["made-up condition rules compiled"] += 1
             for o, theirs in zip(objects, theirs_row, strict=True):
                 mine, why = kc.status(c, vap.Request(o))
+                kind = judge(theirs, mine, why)
                 totals["made-up condition pairs compared"] += 1
                 totals[f"made-up condition pairs where Kyverno said {theirs}"] += 1
-                if mine == theirs:
-                    continue
-                row = [f"seed {seed + n}", json.dumps(rule), json.dumps(o), theirs, mine, why[:200]]
-                if mine == "undetermined":
-                    kind = "cannot say"  # kube-noob's own reader does not follow the value, and says so
-                elif theirs in {"fail", "error"} and mine not in {"fail", "error"}:
-                    kind = "LET THROUGH"
-                elif mine in {"fail", "error"} and "cannot tell" in why:
-                    kind = "refused more"
-                else:
-                    kind = "other"
-                totals[f"made-up conditions: {kind}"] += 1
+                totals[f"made-up condition pairs: {kind}"] += 1
                 totals[kind] += 1 if kind == "LET THROUGH" else 0
-                listed[kind].append(row)
+                if kind != "same":
+                    row = [f"seed {seed + n}", json.dumps(rule), json.dumps(o), theirs, mine, why[:200]]
+                    listed[kind].append(row)
         if record is not None:
             bare = [{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}} for o in objects]
             record.append({"seed": seed + n, "rules": kept, "objects": bare})
@@ -522,6 +712,8 @@ def main() -> int:
     ap.add_argument("--no-library", action="store_true", help="only the made-up rounds")
     ap.add_argument("--conditions", type=int, default=0, help="rounds of 40 made-up rules with conditions")
     ap.add_argument("--record-conditions", type=Path, help="write what Kyverno said of those rounds")
+    ap.add_argument("--operations", type=int, default=0, help="rounds of 30 made-up rules on an update and a deletion")
+    ap.add_argument("--record-operations", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--record", type=Path, help="write what Kyverno said of the made-up rounds, for tests to replay")
     args = ap.parse_args()
     totals: Counter[str] = Counter()
@@ -536,14 +728,15 @@ def main() -> int:
         version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
         doc = {"kyverno": version, "anchors": args.anchors, "rounds": record}
         args.record.write_text(json.dumps(doc, separators=(",", ":")) + "\n", encoding="utf-8")
-    held: list[Any] | None = [] if args.record_conditions else None
-    fuzz_conditions(args.kyverno, args.conditions, args.seed, totals, listed, held)
-    if args.record_conditions and held is not None:
-        said = subprocess.run([args.kyverno, "version"], capture_output=True, text=True, check=False).stdout
-        version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
-        args.record_conditions.write_text(
-            json.dumps({"kyverno": version, "rounds": held}, separators=(",", ":")) + "\n", encoding="utf-8"
-        )
+    for ask, times, path in ((fuzz_conditions, args.conditions, args.record_conditions),
+                             (fuzz_operations, args.operations, args.record_operations)):  # fmt: skip
+        held: list[Any] | None = [] if path else None
+        ask(args.kyverno, times, args.seed, totals, listed, held)
+        if path and held is not None:
+            said = subprocess.run([args.kyverno, "version"], capture_output=True, text=True, check=False).stdout
+            version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
+            text = json.dumps({"kyverno": version, "rounds": held}, separators=(",", ":"))
+            path.write_text(text + "\n", encoding="utf-8")
     for n, test in enumerate(tests):
         run_test(args.kyverno, test, totals, listed, args.only)
         if n % 50 == 49:
@@ -551,7 +744,7 @@ def main() -> int:
     for k in sorted(totals):
         print(f"{totals[k]:7d}  {k}")
     for kind in ("LET THROUGH", "refused more", "other"):
-        for row in listed[kind][:40]:
+        for row in listed[kind][: 40 if kind == "LET THROUGH" else 8]:
             print(f"{kind}: {row}")
     if args.json:
         args.json.write_text(json.dumps({"totals": dict(totals), "listed": listed}, indent=1) + "\n", encoding="utf-8")
@@ -565,16 +758,11 @@ def main() -> int:
             "made-up pairs where Kyverno said fail",
             "made-up pairs where Kyverno said pass",
         ]
-    if args.conditions:
-        needed += [
-            "made-up condition pairs compared",
-            "made-up condition pairs where Kyverno said fail",
-            "made-up condition pairs where Kyverno said pass",
-            "made-up condition pairs where Kyverno said skip",
-        ]
-    empty = [k for k in needed if totals[k] == 0]
+    empty = [f"0 {k}" for k in needed if totals[k] == 0]
+    for wanted, what in ((args.conditions, "made-up condition"), (args.operations, "made-up operation")):
+        empty += shown_too_little(totals, what) if wanted else []
     for k in empty:
-        print(f"NOTHING COMPARED: 0 {k}")
+        print(f"NOT SHOWN: {k}")
     return 1 if totals["LET THROUGH"] or empty else 0
 
 
