@@ -49,6 +49,7 @@ python scripts/compliance_doc.py --check
 python scripts/controls_doc.py --check
 python scripts/doc_numbers.py --check
 python scripts/permissions_doc.py --check
+python scripts/kyverno_doc.py --check
 ```
 
 `src/` is the only source of truth. `plugin/kube-noob/server/kube_noob/` is a **generated copy** — never edit it, and
@@ -76,6 +77,10 @@ evidence flag, regenerate it; `tests/test_controls_catalogue.py` holds the catal
 recorded by running it against a fixture cluster, and what the chart's read-only Role and ClusterRole grant. After a
 change to a live reader or to `ALLOWED_RESOURCES`, regenerate it; `tests/test_permissions_doc.py` holds the chart to
 the allowlist in both directions (G293).
+
+`scripts/kyverno_doc.py` regenerates `docs/kyverno.md`: what kube-noob makes of each part of Kyverno's legacy policies,
+found out by giving the small policies of `scripts/kyverno_doc.yaml` to the commands. After a change to a `kyverno_*`
+module, regenerate it, and add a policy there for a construct that is new.
 
 `scripts/doc_numbers.py` does the same for the measured numbers in `docs/limits.md` (how many rules generate an
 admission policy per platform) and `docs/use-cases.md` (the compaction measurement). Both are measured by running

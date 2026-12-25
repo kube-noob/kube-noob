@@ -2513,9 +2513,10 @@ Gatekeeper rests on Gatekeeper's documentation.
 
 ### Move off legacy Kyverno policies before 1.20
 
-Kyverno 1.19 deprecated ClusterPolicy, Policy, the cleanup
-policies and the legacy PolicyException, and 1.20 removes them. `kube-noob policy migrate-check -f policies/` reads
-your policies and says, rule by rule, what moves to the CEL types and how. A rule is `direct` when a
+What becomes of each part of them without Kyverno is on [a page of its own](kyverno.md).
+
+Kyverno 1.19 deprecated ClusterPolicy, Policy, the cleanup policies and the legacy PolicyException, and 1.20 removes
+them. `kube-noob policy migrate-check -f policies/` reads your policies and says, rule by rule, what moves to the CEL types and how. A rule is `direct` when a
 `validationFailureAction: Enforce` becomes `validationActions: [Deny]` or a label pattern becomes a CEL check. It is
 `inverted` when a `deny` must be rewritten as the allowed case. It is `manual` for JMESPath, API lookups, anchors or
 strategic merge patches, and `blocked` when Kyverno documents no CEL equivalent, such as `sum()` or manifest
@@ -2683,7 +2684,8 @@ Every rule has a row with how many objects it looked at, and one that looked at 
 nobody has reads like a clean report. `verifyImages` rules are named as not asked. `--report` writes one PolicyReport
 for each object, in the form Kyverno writes and Policy Reporter reads; `--report-api openreports.io/v1alpha1` writes the
 newer one. What was not determined stands there as an `error` with the property `kube-noob.com/result: undetermined`.
-Without `--at` a report has no time in it, so the same input makes the same file.
+Without `--at` a report has no time in it, so the same input makes the same file, and a rule that asks how long ago
+something was (`time_since()`) is not determined.
 
 Exit code 1 means that a rule fails or ends in an error, 5 that none does and something is not determined.
 
@@ -2769,7 +2771,7 @@ nothing to do:
 - two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
   `foreach` that makes one resource twice differently under `synchronize`;
 - a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its
-  configuration;
+  configuration. Give its file with `--exception` and it is followed;
 - under `generateExisting`, `request.operation` and a trigger that is itself generated here: Kyverno then goes
   through every trigger there is, whoever made it, and asks with no operation;
 - `--kyverno-labels` for a trigger whose file holds no `metadata.uid`, which Kyverno's label carries.
@@ -2797,9 +2799,11 @@ kube-noob policy cleanup -p policies/ -f k8s/ --at 2026-01-01T00:00:00Z
 ```
 
 For each `CleanupPolicy` and `ClusterCleanupPolicy` it says which objects a run at that time would delete, with match,
-exclude and the conditions worked out (`target`, `time_now_utc()`), and which objects with the label
+exclude and the conditions worked out (`target`, `time_now_utc()`, `time_since()`), and which objects with the label
 `cleanup.kyverno.io/ttl` are past their time. It deletes nothing. From files, an age needs the object's
-`creationTimestamp` in the file; without `--at` the time is now. A `CleanupPolicy` whose file names no namespace
+`creationTimestamp` in the file; without `--at` the time is now. The entries of a `context` are answered by the
+objects given, with `--complete` as above. An entry that reads the object itself is not followed: Kyverno loads it for
+the first object of a run and keeps it for the rest. A `CleanupPolicy` whose file names no namespace
 needs `-n`, since it deletes only in the namespace it is applied to. With `--cluster-enabled` the label is read on
 the objects the policies name; no list of every kind is made, so the answer says the rest was not read and is exit
 5. `--no-ttl` leaves the label out.

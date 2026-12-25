@@ -297,7 +297,8 @@ def worked_out(policy: Obj, rule: Obj, o: Obj, source: kg.Source, options: Optio
     answers = []
     for whole in (False,) if options.cli else (False, True):
         try:
-            answers.append(_Reading(policy, rule, o, source, options, whole).run())
+            answers.append(kv.at_both_ends(options.now, lambda at, whole=whole: _Reading(  # type: ignore[misc]
+                policy, rule, o, source, replace(options, now=at), whole).run(), lambda a: a.word))  # fmt: skip
         except kv.NotFollowed as exc:
             raise Unsettled(str(exc)) from exc
         except RecursionError as exc:

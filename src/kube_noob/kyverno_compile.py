@@ -807,7 +807,8 @@ class _Pattern:
     @staticmethod
     def _metadata(pattern: Obj, in_list: bool) -> None:
         """``wildcards.ExpandInMetadata`` rewrites the labels and annotations of a pattern from the object. Only a
-        pattern it leaves as it is, is compiled."""
+        pattern it leaves as it is, is compiled: it drops a value that is no text, so the value of a variable has to
+        be one when the rule runs."""
         for key, value in pattern.items():
             if _anchor(str(key))[1] != "metadata" or not isinstance(value, dict):
                 continue
@@ -815,7 +816,9 @@ class _Pattern:
                 if _anchor(str(tag))[1] not in {"labels", "annotations"} or not isinstance(entries, dict):
                     continue
                 for k, v in entries.items():
-                    if v is not None and not isinstance(v, str):
+                    if hasattr(v, "as_text"):  # what a variable gives: see `kyverno_patterns.Held`
+                        entries[k] = v.as_text()
+                    elif v is not None and not isinstance(v, str):
                         raise Refused(f"a {_anchor(str(tag))[1]} pattern whose value is no text, which Kyverno drops")
                     if ("*" in str(k) or "?" in str(k)) and not isinstance(k, KeyOf):
                         raise Refused(f"a wildcard in a key of a {_anchor(str(tag))[1]} pattern")

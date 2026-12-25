@@ -3896,7 +3896,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="with -f: the files hold every object of the kinds the rules look up, so what is not there does not exist",
     )
-    pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc(), as RFC 3339")
+    pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc() and "
+                     "time_since(), as RFC 3339")  # fmt: skip
+    _exception_option(pma)
     pma.add_argument(
         "-n", "--namespace", default="", help="with -f: the namespace of objects that name none, as kubectl apply -n"
     )
@@ -3926,6 +3928,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pcl.add_argument("-p", "--policy", action="append", required=True, help="the cleanup policies: YAML or a directory")
     pcl.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
     pcl.add_argument("--at", default=None, metavar="TIME", help="the time of the run, as RFC 3339 (default: now)")
+    pcl.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the kinds a context looks up; what is not there does not exist",
+    )
     pcl.add_argument(
         "--exclude-namespace",
         dest="exclude_namespaces",
@@ -7488,12 +7495,13 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 def _policy_shapes(documents: list[Any]) -> None:
     """Refuse a policy or an exception whose shape Kyverno's own schema does not take: a list of letters is no list of
     names, whatever a program makes of it."""
+    from kube_noob import kyverno_cleanup as kcl
     from kube_noob import kyverno_compile as kc
     from kube_noob import kyverno_exceptions as kexc
     from kube_noob import kyverno_shape as shape
 
     for d in documents:
-        if kc.is_legacy(d) or kexc.is_exception(d):
+        if kc.is_legacy(d) or kexc.is_exception(d) or kcl.is_cleanup(d):
             said = shape.wrong(d, strict=kexc.is_exception(d))
             if said:
                 name = kexc.called(d)
@@ -7857,7 +7865,9 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     policies, source, skipped, now = _kyverno_inputs(a, s)
     if a.complete and not a.file:
         raise ConfigError("--complete is about files (-f): a cluster holds all it has")
-    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped, complete=a.complete)
+    excepting, about = _policy_exceptions(a.exceptions, policies)
+    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped, complete=a.complete,
+                         exceptions=tuple(excepting))  # fmt: skip
     report = kg.materialize(policies, source, options)
     if not report["summary"]["rules"]:
         raise ConfigError("no generate rule of a kyverno.io ClusterPolicy or Policy among the policy files")
@@ -7876,6 +7886,8 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         body: dict[str, Any] = {"summary": summary, "rules": report["rules"], "triggers": rows}
         if report["unread"]:
             body["notRead"] = report["unread"]
+        if about:
+            body["notes"] = about
         if checked is not None:
             body["resources"] = checked["resources"]
         if written is not None:
@@ -7910,6 +7922,8 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             say(sanitize.one_line(f"rule not followed: {rule['policy']} / {rule['rule']}: {rule['refused']}"))
         for note in rule["notes"]:
             say(sanitize.one_line(f"note: {rule['policy']} / {rule['rule']}: {note}"))
+    for line in about:
+        say(sanitize.one_line(f"note: {line}"))
     say(
         f"{summary['rules']} generate rules on {summary['triggers']} triggers from {summary['source']}: "
         f"{summary['objects']} resources generated, {summary['nothing']} triggers with nothing to generate, "
@@ -7941,7 +7955,10 @@ def _policy_cleanup(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.at is None:
         a.at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     policies, source, skipped, now = _kyverno_inputs(a, s)
-    report = kcl.dry_run(policies, source, now, skipped, not a.no_ttl, a.namespace)
+    _policy_shapes([p for p in policies if kcl.is_cleanup(p)])
+    if a.complete and not a.file:
+        raise ConfigError("--complete is about files (-f): a cluster holds all it has")
+    report = kcl.dry_run(policies, source, now, skipped, not a.no_ttl, a.namespace, a.complete)
     summary = report["summary"]
     has_ttl = any(r.policy.startswith("the label") for r in report["rows"])
     if not summary["policies"] and not has_ttl:

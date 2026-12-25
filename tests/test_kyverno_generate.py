@@ -64,7 +64,8 @@ def only(report: dict[str, Any]) -> kg.Row:
 def test_every_recorded_answer_of_kyverno_is_generated_again() -> None:
     with_objects = 0
     for case in RECORD["cases"]:
-        report = kg.materialize([case["policy"]], kg.FileSource([case["trigger"]]), kg.Options(kyverno_labels=True))
+        options = kg.Options(kyverno_labels=True, exceptions=tuple(case.get("exceptions", ())))
+        report = kg.materialize([case["policy"]], kg.FileSource([case["trigger"]]), options)
         mine = [o for row in report["rows"] if row.outcome == "generated" for o in row.objects]
         assert not [row for row in report["rows"] if row.outcome == "refused"], (case["policy"]["metadata"], report)
         key = lambda o: json.dumps(o, sort_keys=True)  # noqa: E731
@@ -808,6 +809,49 @@ def test_a_policy_exception_among_the_files_is_not_passed_over() -> None:
     other = {**exception, "spec": {**exception["spec"], "exceptions": [{"policyName": "q", "ruleNames": ["r"]}]}}
     report = kg.materialize([policy(config_map(data={})), other], kg.FileSource([SPACE]))
     assert report["summary"]["objects"] == 1 and kg.exit_code(report) == 0  # it names another policy
+
+
+def test_an_exception_that_is_given_takes_its_triggers_out_of_the_rule() -> None:
+    def exception(name: str = "x", **spec: Any) -> Obj:
+        return {"apiVersion": "kyverno.io/v2", "kind": "PolicyException", "metadata": {"name": name, "namespace": "k"},
+                "spec": {"exceptions": [{"policyName": "p", "ruleNames": ["r"]}],
+                         "match": {"any": [{"resources": {"kinds": ["Namespace"], "names": ["team-*"]}}]},
+                         **spec}}  # fmt: skip
+
+    def made(*given: Obj, beside: tuple[Obj, ...] = ()) -> Obj:
+        return kg.materialize([policy(config_map(data={}), context=[{"name": "own", "variable": {"value": "x"}}]),
+                               *beside], kg.FileSource([SPACE]), kg.Options(exceptions=given))  # fmt: skip
+
+    assert only(made()).outcome == "generated"
+    row = only(made(exception()))
+    assert row.outcome == "nothing" and "PolicyException k/x" in row.reason
+    # One that is given and lies among the policies too is followed, and another one there still stops the rule.
+    assert only(made(exception(), beside=(exception(),))).outcome == "nothing"
+    assert only(made(exception(), beside=(exception("other"),))).outcome == "refused"
+    # Its conditions: held, not held, and with an error, which means that it does not apply. Kyverno asks before it
+    # reads the context of the rule, so an entry of the rule is no variable here.
+    for key, value, outcome in (
+        ("{{ request.object.metadata.labels.env }}", "dev", "nothing"),
+        ("{{ request.object.metadata.labels.env }}", "prod", "generated"),
+        ("{{ request.object.metadata.labels.gone }}", "dev", "generated"),
+        ("{{ own }}", "x", "generated"),
+    ):
+        held = exception(conditions={"all": [{"key": key, "operator": "Equals", "value": value}]})
+        assert only(made(held)).outcome == outcome, (key, value)
+    who = exception(match={"any": [{"subjects": [{"kind": "User", "name": "eve"}]}]}, background=False)
+    assert only(made(who)).outcome == "refused"
+    broken = exception(match={"any": [{"resources": {"kinds": "Namespace"}}]})
+    assert only(made(broken)).outcome == "refused" and "does not take" in only(made(broken)).reason
+
+
+def test_generate_existing_of_the_rule_is_what_counts_and_the_policy_s_only_without_it() -> None:
+    asks = config_map(data={"data": {"op": "{{ request.operation }}"}})
+    for on_rule, on_policy, outcome in ((None, True, "refused"), (True, None, "refused"), (False, True, "generated"),
+                                        (None, None, "generated")):  # fmt: skip
+        p = policy({**asks, **({} if on_rule is None else {"generateExisting": on_rule})})
+        if on_policy is not None:
+            p["spec"]["generateExisting"] = on_policy
+        assert only(kg.materialize([p], kg.FileSource([SPACE]))).outcome == outcome, (on_rule, on_policy)
 
 
 def test_a_namespace_kyverno_is_told_to_leave_alone_generates_nothing() -> None:

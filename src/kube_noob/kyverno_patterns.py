@@ -23,8 +23,12 @@ _MAYBE_RANGE = "^[-+]?[0-9].*-"
 class Held:
     """A value of a pattern that a variable gives, by the name it is bound to."""
 
-    def __init__(self, cel: str) -> None:
-        self.cel = cel
+    def __init__(self, cel: str, text: bool = False) -> None:
+        self.cel, self.text = cel, text
+
+    def as_text(self) -> Held:
+        """The same value where Kyverno leaves out one that is no text: in the labels and annotations of a pattern."""
+        return Held(self.cel, True)
 
     def leaf(self, v: str) -> str:
         """``pattern.Validate`` for a text that is known only when the rule runs, followed where it is a plain one."""
@@ -47,7 +51,8 @@ class Held:
             f"(type({v}) == string ? {texts} : (type({v}) == bool ? {flag} : "
             f"({v} == null ? {amount} : (type({v}) == int || type({v}) == double ? {number} : false))))"
         )
-        return f"(type({p}) == string ? ({plain} ? {said} : {UNDECIDED}) : {v} == {p})"
+        other = UNDECIDED if self.text else f"{v} == {p}"
+        return f"(type({p}) == string ? ({plain} ? {said} : {UNDECIDED}) : {other})"
 
 
 def has_variables(body: Any) -> bool:

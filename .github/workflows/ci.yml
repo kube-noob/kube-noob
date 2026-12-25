@@ -225,6 +225,8 @@ jobs:
         run: python scripts/ci_wrappers.py --check
       - name: Permission matrix matches what the live capabilities read and what the chart grants
         run: python scripts/permissions_doc.py --check
+      - name: The page on Kyverno's policies says what the commands answer
+        run: python scripts/kyverno_doc.py --check
       - name: The accuracy page says what the record of real clusters holds (G614)
         run: python scripts/accuracy_doc.py --check
       - name: Safety contract matches the code and its invariants hold

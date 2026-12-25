@@ -36,7 +36,7 @@ import re
 import struct
 from collections.abc import Callable, Mapping
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 
 from kube_noob import cel, re2, sanitize
 from kube_noob.kyverno_jmespath import JmesSyntaxError, Node, parse
@@ -44,9 +44,11 @@ from kube_noob.kyverno_jmespath import JmesSyntaxError, Node, parse
 __all__ = [
     "Int64",
     "KyvernoError",
+    "Moment",
     "NotFollowed",
     "Partial",
     "PartialList",
+    "at_both_ends",
     "elements",
     "evaluate",
     "holds",
@@ -452,6 +454,7 @@ _MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 #: A moment: seconds since 1970 in UTC, nanoseconds, and the offset of its zone in seconds.
 _Time = tuple[int, int, int]
+_T = TypeVar("_T")
 
 
 def _time(text: str) -> _Time:
@@ -478,6 +481,30 @@ def _time(text: str) -> _Time:
         offset = (hours * 3600 + minutes * 60) * (-1 if m.group(9) == "-" else 1)
     seconds = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
     return seconds, nanos, offset
+
+
+class Moment(str):
+    """A time of the run that ``time_since()`` may measure up to: one end of the second that was named. Kyverno's own
+    clock runs to the nanosecond, so an answer holds when it is the same at both ends (`at_both_ends`)."""
+
+    asked = False
+
+    @classmethod
+    def of(cls, now: str, last: bool = False) -> Moment:
+        seconds = _time_text((_time(now)[0], 0, 0), utc=True)
+        return cls(f"{seconds[:-1]}.999999999Z" if last else seconds)
+
+
+def at_both_ends(now: str | None, answer: Callable[[str | None], _T], same: Callable[[_T], Any] = lambda a: a) -> _T:
+    """``answer(now)``, asked at the beginning and at the end of the second where it hangs on ``time_since()`` up to
+    now. `NotFollowed` where the two differ in what ``same`` takes of them."""
+    if now is None:
+        return answer(None)
+    first = Moment.of(now)
+    got = answer(first)
+    if first.asked and same(answer(Moment.of(now, True))) != same(got):
+        raise NotFollowed("a time since a moment that is another before the second of the run is over")
+    return got
 
 
 def _time_text(t: _Time, utc: bool = False) -> str:
@@ -1307,8 +1334,10 @@ def _time_since(run: _Run, args: list[Any]) -> Any:
         raise NotFollowed("time_since() with a layout of its own")
     start = _time(first)
     if second == "":
-        raise NotFollowed("time_since() up to now, which Kyverno measures to the nanosecond")
-    del run
+        if not isinstance(run.now, Moment):
+            raise NotFollowed("time_since() up to now, which Kyverno measures to the nanosecond")
+        run.now.asked = True
+        return _duration_text(_sub(_time(run.now), start))
     return _duration_text(_sub(_time(second), start))
 
 
