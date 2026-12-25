@@ -16,6 +16,7 @@ on:
       - "src/kube_noob/kyverno_image_parts.py"
       - "src/kube_noob/kyverno_jmespath.py"
       - "src/kube_noob/kyverno_patterns.py"
+      - "src/kube_noob/kyverno_podsecurity.py"
       - "src/kube_noob/re2.py"
       - "src/kube_noob/goyaml.py"
       - "src/kube_noob/kyverno_foreach.py"
@@ -104,7 +105,7 @@ jobs:
   command-line:
     name: against Kyverno's command line
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,8 +128,8 @@ jobs:
       - name: Every policy of the library with its test objects, and made-up rules, on objects made, updated and deleted
         run: |
           python scripts/kyverno_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
-            --fuzz 60 --conditions 25 --operations 15 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
-            --json parity.json
+            --fuzz 60 --conditions 25 --operations 15 --standards 20 --seed "${GITHUB_RUN_NUMBER}000" \
+            --anchors "=,X,<,(),(),^,plain" --json parity.json
       - name: The mutate rules of the library and made-up ones, and what each leaves of an object
         run: |
           python scripts/kyverno_mutate_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
@@ -206,7 +207,8 @@ jobs:
       - name: The compiled policies, the API server, and Kyverno's own webhook
         run: |
           python scripts/kyverno_kind_test.py --library /tmp/policies --only /pod-security/ --only /best-practices/ \
-            --kyverno --made-up 30 --made-up-conditions 20 --seed "${GITHUB_RUN_NUMBER}000" --json cluster.json
+            --kyverno --made-up 30 --made-up-conditions 20 --made-up-standards 3 --seed "${GITHUB_RUN_NUMBER}000" \
+            --json cluster.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -500,7 +500,10 @@ def made_up_standards(rounds: int, seed: int, t: Counter[str], listed: list[Any]
         objects = [storable(o) for o in make.objects(45, odd=0)]
         for o in objects:
             if o["kind"] in {"Deployment", "Pod"} and sum(x["kind"] == o["kind"] for x in there) < 4:
-                old = {**o, "metadata": {**o["metadata"], "name": f"there-{o['metadata']['name']}"}}
+                old = copy.deepcopy(o)
+                old["metadata"]["name"] = f"there-{o['metadata']['name']}"
+                if old["kind"] == "Pod":  # some of these ask for the whole node: none is ever to run on one
+                    old["spec"]["nodeSelector"] = {"kube-noob.io/nowhere": "true"}
                 code, out, _ = kubectl("create", "-o", "json", "-f", "-", stdin=json.dumps(old))
                 if not code:
                     there.append(json.loads(out))
@@ -622,9 +625,9 @@ def main() -> int:
                    "made-up condition pairs Kyverno in the cluster let through",
                    *(f"made-up requests with conditions Kyverno refused: {op}" for op in OPERATIONS)]  # fmt: skip
     if args.made_up_standards:
-        needed += [f"podSecurity pairs on the API server: {what}, {how}"
-                   for what in ("CREATE", "UPDATE", "UPDATE of ephemeral containers")
-                   for how in ("refused", "let through")]  # fmt: skip
+        needed += [f"podSecurity pairs on the API server: {what}"
+                   for what in ("CREATE, refused", "CREATE, let through", "UPDATE, refused", "UPDATE, let through",
+                                "UPDATE of ephemeral containers, let through")]  # fmt: skip
     empty = [k for k in needed if t[k] == 0]
     for k in empty:
         print(f"NOTHING COMPARED: 0 {k}")

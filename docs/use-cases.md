@@ -2493,10 +2493,10 @@ Each validate rule becomes one ValidatingAdmissionPolicy and its binding, named 
 is installed and nothing has to stay up: the API server decides them itself. `validate.cel`, `pattern` and `anyPattern`
 are compiled, with their anchors, the match and exclude blocks, and the rules Kyverno writes for Deployments, Jobs and
 CronJobs out of a rule for pods. So are preconditions, `deny` conditions, `foreach`, and the variables, functions and
-operators in them. A rule that calls the API server or an image registry while the request waits, or reads the roles of
-whoever asks, cannot be an admission policy: it is listed with the reason, and the exit code is 1 while one is left. Of
-the 443 validate rules in the files of Kyverno's own policy library, 381 compile today; many are there more than once, and
-of the 296 different ones it is 236.
+operators in them, and `podSecurity` rules with what they exclude. A rule that calls the API server or an image registry
+while the request waits, or reads the roles of whoever asks, cannot be an admission policy: it is listed with the
+reason, and the exit code is 1 while one is left. Of the 443 validate rules in the files of Kyverno's own policy
+library, 385 compile today; many are there more than once, and of the 296 different ones it is 240.
 
 A rule that reads a ConfigMap can do it two ways:
 
@@ -2511,17 +2511,36 @@ does not begin to read them again before it is started anew
 ([kubernetes/kubernetes#130887](https://github.com/kubernetes/kubernetes/issues/130887)), so `policy compile` adds a
 policy and a binding named `kube-noob-keeps-configmap-parameters` that decide nothing. Leave them in place.
 
+A `podSecurity` rule holds pods to the Pod Security Standards. Kubernetes does that itself with a label on the namespace
+(`pod-security.kubernetes.io/enforce`), and where your rule excludes nothing the label is less to keep. The label cannot
+leave out one control or one image, and the compiled rule can. It follows Kyverno, which is not the published standards
+in every point:
+
+- Every control counts in every version. At `version: v1.19` a pod still has to drop all capabilities, which the
+  standards ask from 1.22 on.
+- `level: privileged`, or no level, holds a pod to everything `restricted` asks.
+- An exclude of `Seccomp` or `Running as Non-root` without images also lets one container through that does not set the
+  field, whatever its image. `policy compile` prints a note where your rule does this.
+- Two excludes that both name one host port, sysctl or hostPath take out that one and another beside it. Put the values
+  in one exclude.
+- For AppArmor the `restrictedField` `metadata.annotations`, as Kyverno's own list has it, leaves nothing out. An
+  exclude that leaves nothing out is named in a note.
+
 The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured.
 
-- The library's rules on their own test objects, against Kyverno's command line: 11,450 pairs, 11,447 the
+- The library's rules on their own test objects, against Kyverno's command line: 11,474 pairs, 11,471 the
   same, and 3 that files cannot answer.
 - Made-up patterns on made-up objects, against the same: 32,580 pairs, and none that Kyverno fails is let through.
   In 272 the compiled rule refuses where Kyverno does not.
 - Made-up conditions, loops, contexts and functions, on objects made, updated and deleted: 37,550 pairs, none let
   through. In 1,710 the compiled rule refuses where Kyverno does not. These rules are made to be awkward; of the
   library's own pairs it is none.
+- Made-up `podSecurity` rules, with every level and version Kyverno takes, on pods and what makes pods, made, updated
+  and deleted: 49,227 pairs, none let through. In 19 the compiled rule refuses where Kyverno does not, each time for a
+  list with a null in it, which no API server stores.
 - The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,143 pairs of the library
-  and 1,000 of made-up rules, the same on each once the object is the one the server stored.
+  and 1,000 of made-up rules, the same on each once the object is the one the server stored. Of `podSecurity` rules it
+  is 1,858 pairs there and 2,324 on a server that behaves as 1.33, the same on each.
 
 Where the compiled rule refuses and Kyverno does not, the value is one Kyverno reads in a way CEL cannot follow, or one
 it answers by chance: a number with a fraction, or one past what a float holds exactly, held to a pattern that is a text
