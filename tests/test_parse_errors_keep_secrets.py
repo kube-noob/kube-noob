@@ -94,7 +94,9 @@ def test_secrets_broken_at_random_stay_secret() -> None:
 
 @pytest.mark.parametrize(
     "text", ["token: hunter2: x\n", "port: !!int hunter2\n", "port: !!bool hunter2\n", "offline: hunter2\n",
-             "rhacs: {apiToken: hunter2}\n"],
+             "rhacs: {apiToken: hunter2}\n", "llm: {apiKeyEnv: hunter2}\n", "ci: {githubTokenEnv: hunter2}\n",
+             "rhacs: {tokenEnv: hunter2}\n", "ci: {githubApiUrl: 'https://me:hunter2@api.github.com'}\n",
+             "llm: {baseUrl: 'https:hunter2'}\n", "rhacs: {endpoint: 'hunter2'}\n"],
 )  # fmt: skip
 def test_a_config_file_keeps_its_values(tmp_path: Path, text: str) -> None:
     from kube_noob.config import load_settings
@@ -115,19 +117,32 @@ def test_a_value_that_does_not_fit_is_told_by_its_line(value: str) -> None:
         assert "hunter" not in str(told.value)
 
 
-@pytest.mark.parametrize("name", [".pod.yaml", ".ci/pod.yaml"])
-def test_a_manifest_with_a_date_that_is_none_is_no_pass(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+POD = (
+    "apiVersion: v1\nkind: Pod\nmetadata: {name: p, annotations: {reviewed: 2024-13-45}}\n"
+    "spec: {containers: [{name: c, image: i, securityContext: {privileged: true}}]}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (".pod.yaml", POD),
+        (".ci/pod.yaml", POD),
+        (".pod.yaml", POD + "---\na: b: c\n"),
+        (".pod.yaml", POD.replace("2024-13-45", "=") + "---\nx: y\n"),
+        (".pod.yaml", POD.replace("2024-13-45", "!foo x")),
+        (".pod.yaml", POD.replace("apiVersion", "apiversion")),
+        (".pod.yaml", "x: &b {apiVersion: v1, kind: Pod}\n<<: [*b]\nmetadata: {name: 2024-13-45}\n"),
+    ],
+)
+def test_a_manifest_that_is_only_partly_readable_is_no_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, text: str
 ) -> None:
     """PyYAML reads `2024-13-45` as a date and stops; kubectl reads a text and applies the file."""
     (tmp_path / "ok.yaml").write_text("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", encoding="utf-8")
     pod = tmp_path / name
     pod.parent.mkdir(exist_ok=True)
-    pod.write_text(
-        "apiVersion: v1\nkind: Pod\nmetadata: {name: p, annotations: {reviewed: 2024-13-45}}\n"
-        "spec: {containers: [{name: c, image: i, securityContext: {privileged: true}}]}\n",
-        encoding="utf-8",
-    )
+    pod.write_text(text, encoding="utf-8")
     code = main(["gate", "-f", str(tmp_path)])
     assert code == 5 and Path(name).name in "".join(capsys.readouterr())
 
@@ -163,7 +178,7 @@ def test_a_variable_with_a_number_names_no_value(tmp_path: Path, capsys: pytest.
     )  # fmt: skip
     main(["audit", "-f", str(file)])
     out = "".join(capsys.readouterr())
-    assert "the value is a number, and not 'string'" in out and "48151623" not in out
+    assert "a number is not of type 'string'" in out and "48151623" not in out
 
 
 #: Files of kube-noob itself, and a reader that says only "not valid YAML"
@@ -185,3 +200,18 @@ def test_only_the_bounded_loaders_read_what_somebody_gives() -> None:
             if isinstance(node, ast.ImportFrom) and node.module == "yaml":
                 found.add(path.relative_to(SRC).as_posix())
     assert found - OWN == set()
+
+
+@pytest.mark.parametrize("env", ["{PASSWORD: hunter2}", '["PASSWORD=hunter2"]', "PASSWORD=hunter2"])
+def test_variables_in_the_wrong_shape_name_no_value(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], env: str
+) -> None:
+    file = tmp_path / "pod.yaml"
+    file.write_text(
+        "apiVersion: v1\nkind: Pod\nmetadata: {name: p}\n"
+        f"spec: {{containers: [{{name: c, image: i, env: {env}}}]}}\n",
+        encoding="utf-8",
+    )
+    main(["audit", "-f", str(file)])
+    out = "".join(capsys.readouterr())
+    assert "is not of type" in out and "hunter2" not in out

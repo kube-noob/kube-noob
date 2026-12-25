@@ -187,11 +187,11 @@ def _unquoted(said: str) -> str:
 
 
 def yaml_step(step: Callable[[], Any], loader: Any = None) -> Any:
-    """One step of a loader. An escape in a string can name a character that there is none of."""
+    """One step of a loader. An escape can name a character that there is none of, a directive a number too long."""
     try:
         return step()
     except _PYTHONS:
-        raise BrokenYaml("an escape names no character", loader.get_mark() if loader else None) from None
+        raise BrokenYaml("an escape or a directive that cannot be", loader.get_mark() if loader else None) from None
 
 
 def yaml_construct(loader: Any, node: yaml.Node) -> Any:
@@ -255,12 +255,28 @@ def safe_load_all_bounded(text: str, limit: int = MAX_YAML_DEPTH) -> list[Any]:
 
 
 def yaml_keys(text: str) -> list[set[str]]:
-    """The first keys of every document, read without a look at any value; nothing for a text that is no YAML."""
+    """The first keys of every document up to one that is broken, with those of a merge, and no look at any value."""
+    out: list[set[str]] = []
     try:
-        nodes = yaml_step(lambda: list(yaml.compose_all(text)))
+        loader = yaml_step(lambda: yaml.SafeLoader(text))
+        while yaml_step(loader.check_node, loader):
+            node = yaml_step(loader.get_node, loader)
+            keys: set[str] = set()
+            left, seen = [node], set()
+            while left:
+                at = left.pop()
+                if id(at) in seen:
+                    continue
+                seen.add(id(at))
+                if isinstance(at, yaml.SequenceNode) and at is not node:
+                    left += at.value
+                if isinstance(at, yaml.MappingNode):
+                    keys |= {str(k.value) for k, _ in at.value if isinstance(k, yaml.ScalarNode)}
+                    left += [v for k, v in at.value if k.tag == "tag:yaml.org,2002:merge"]
+            out.append(keys)
     except yaml.YAMLError:
-        return []
-    return [{str(k.value) for k, _ in n.value} for n in nodes if isinstance(n, yaml.MappingNode)]
+        pass
+    return out
 
 
 class DuplicateKey(ValueError):

@@ -317,10 +317,9 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_VisibleStream.workflow_command` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_VisibleStream.write` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_alerts` calls `sanitize.result`
-- `kube_noob/cli.py` `_blueprint_from_args` calls `sanitize.safe_load_bounded`
+- `kube_noob/cli.py` `_blueprint_file` calls `sanitize.safe_load_bounded`
 - `kube_noob/cli.py` `_code_cmd` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_dispatch` calls `sanitize.defuse_workflow_commands`
-- `kube_noob/cli.py` `_dispatch` calls `sanitize.safe_load_bounded`
 - `kube_noob/cli.py` `_error_line` calls `sanitize.clean`
 - `kube_noob/cli.py` `_memory` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_plan_cmd` calls `sanitize.visible`

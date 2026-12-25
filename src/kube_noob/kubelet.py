@@ -370,7 +370,7 @@ def words(text: str) -> list[str]:
     if first == "hyperkube" and held and held[0] == "kubelet":
         return held[1:]
     if not re.fullmatch(r"kubelet(?:[-_.]v?[0-9][\w.+-]{0,40})?", first, re.ASCII):
-        raise NotRead(f"the command line starts {first}, which is not the kubelet's own program")
+        raise NotRead("the command line does not start with the kubelet's own program")
     return held
 
 
@@ -408,7 +408,7 @@ def parse_flags(args: Sequence[str]) -> tuple[dict[str, list[str]], list[str]]:
             raise NotRead(f"word {nth} of the command line belongs to no flag, and a kubelet does not start with that")
         if not word.startswith("--"):
             if word[1] != "v" or (word == "-v" and not rest):
-                raise NotRead(f"the short flag {word!r} is not known here, or has no value")
+                raise NotRead(f"word {len(args) - len(rest)} is a short flag that is not known here, or has no value")
             out.setdefault("v", []).append(rest.pop(0) if word == "-v" else word[2:].removeprefix("="))
             continue
         name, given, value = word[2:].partition("=")

@@ -2205,9 +2205,16 @@ def _admission_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 0
 
 
+def _blueprint_file(path: str) -> Any:
+    try:
+        return sanitize.safe_load_bounded(_read(path))
+    except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
+        raise ManifestError(f"the blueprint cannot be read: {exc}") from None
+
+
 def _blueprint_from_args(a: argparse.Namespace) -> dict[str, Any]:
     if a.blueprint:
-        data = sanitize.safe_load_bounded(_read(a.blueprint)) or {}
+        data = _blueprint_file(a.blueprint) or {}
         if not isinstance(data, dict):
             raise ConfigError("blueprint file must contain a mapping")
         return data
@@ -5720,7 +5727,7 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return fix_exit
 
     if a.cmd == "protocol":
-        bp = sanitize.safe_load_bounded(_read(a.blueprint)) if a.blueprint else None
+        bp = _blueprint_file(a.blueprint) if a.blueprint else None
         out = kit.run_protocol(
             tk.ProtocolIn(
                 request=a.request,

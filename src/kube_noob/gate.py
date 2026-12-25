@@ -203,10 +203,13 @@ def _holds_a_manifest(path: Path) -> bool:
     try:
         docs = [d for d in sanitize.safe_load_all_bounded(text) if d is not None]
     except (sanitize.YamlTooDeep, yaml.YAMLError, RecursionError) as exc:
-        if isinstance(exc, sanitize.BrokenYaml) and exc.misfit:
-            # It is YAML, and only a value is not what it looks like: `reviewed: 2024-13-45` is a date to PyYAML and a
-            # text to kubectl, which applies the file.
-            return any({"apiVersion", "kind"} <= keys for keys in sanitize.yaml_keys(text))
+        # A value may only not be what it looks like: `reviewed: 2024-13-45` is a date to PyYAML and a text to kubectl,
+        # which applies the file. It also applies the documents before one that is broken. The keys are asked for as
+        # Go's JSON takes them, in any case.
+        if isinstance(exc, yaml.YAMLError) and any(
+            {"apiversion", "kind"} <= {k.lower() for k in keys} for keys in sanitize.yaml_keys(text)
+        ):
+            return True
         # Not YAML is not the same as not a manifest. JSON indented with tabs is valid JSON that YAML refuses (a
         # tab cannot start a YAML token), and a stream of objects written one after another (`}{`) is what
         # `kubectl get -o json` piped through a filter and several generators emit; `kubectl apply -f` sends both.
