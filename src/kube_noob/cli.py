@@ -1969,6 +1969,19 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
                 answer = affected.report(read, scans, question, a.accept)
             _tprint(affected.text(answer)) if a.format == "text" else _emit(answer, fmt)
             return affected.exit_code(answer)
+        if a.vuln_cmd == "rollback":
+            from kube_noob.attack_paths import refuse_if_no_objects
+            from kube_noob.vuln import rollback
+
+            if not 1 <= a.max_age <= 3650:
+                raise ConfigError("--max-age is a number of days, from 1 to 3650")
+            scans = _scan_files(a.report, lambda name: parse_reports([name])[0])
+            with _whole_cluster("vuln rollback"):
+                read = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+                refuse_if_no_objects([d for _, docs in read for d in docs])
+                back = rollback.report(read, scans, rollback.Asked(a.fixed_tags, a.unfiltered, a.max_age), a.accept)
+            _tprint(rollback.text(back)) if a.format == "text" else _emit(back, fmt)
+            return rollback.exit_code(back)
         if a.vuln_cmd == "threat":
             text = "\n---\n".join(_read(f) for f in a.file)
             vulnerable = None
@@ -3253,6 +3266,40 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="ID",
         help="one you looked into, exactly as the report prints it: that image with what it has, wherever it runs; "
         "shown and not counted; repeat",
+    )
+    vr = vu_sub.add_parser(
+        "rollback",
+        help="Which holes come back when a workload is taken back to a version it still keeps",
+        description="Reads the earlier ReplicaSets of each Deployment, and the ControllerRevisions of StatefulSets and "
+        "DaemonSets, and holds their images to the scan reports: what `kubectl rollout undo` would start, and which "
+        "holes the pods would have that they do not have now. Offline: it scans nothing. Exit codes: 0 nothing comes "
+        "back, 1 something does, 2 a usage error, 4 refused, such as more than 20,000 objects, 5 not determined. "
+        "Example: kubectl get deploy,rs,rc,sts,ds,controllerrevisions,pods,nodes -A -o yaml > export.yaml && kube-noob "
+        "vuln rollback -f export.yaml -r scans/",
+    )
+    vr.add_argument(
+        "-f", "--file", action="append", required=True, help="exported workloads, revisions, pods and nodes"
+    )
+    vr.add_argument(
+        "-r",
+        "--report",
+        action="append",
+        default=[],
+        help="a Trivy or Grype JSON report, or an RHACS image; a directory gives its *.json files; repeat",
+    )
+    vr.add_argument(
+        "--fixed-tags", action="store_true", help="your registry lets nobody move a tag, so a report of a tag counts"
+    )
+    vr.add_argument(
+        "--unfiltered", action="store_true", help="the reports left nothing out, as with Trivy's --severity"
+    )
+    vr.add_argument("--max-age", type=int, default=7, metavar="DAYS", help="how old a scan and its data may be (7)")
+    vr.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
     )
     vt = vu_sub.add_parser(
         "threat",
