@@ -1122,3 +1122,15 @@ def test_a_kyverno_test_of_a_mutate_rule_takes_the_labels_of_the_values_file_and
     assert outcome(None)[0] == "differs"
     other = {"policies": [{"name": "p", "resources": [{"name": "o", "values": {"request.operation": "UPDATE"}}]}]}
     assert outcome(other) == ("not determined", "the values file sets request.operation, which is not followed here")
+
+
+def test_a_mutating_policy_with_a_parameter_brings_the_one_that_keeps_the_api_server_watching() -> None:
+    policy = _policy({"patchStrategicMerge": {"metadata": {"labels": {"a": "{{ cm.data.a }}"}}}})
+    policy["spec"]["rules"][0]["context"] = [{"name": "cm", "configMap": {"name": "c", "namespace": "n"}}]
+    kept, binding = km.report([policy], version="v1beta1")["objects"][-2:]
+    assert kept["metadata"]["name"] == binding["spec"]["policyName"] == "kube-noob-keeps-configmap-parameters"
+    assert (kept["kind"], kept["apiVersion"]) == ("MutatingAdmissionPolicy", f"{km.GROUP}/v1beta1")
+    assert kept["spec"]["paramKind"] == {"apiVersion": "v1", "kind": "ConfigMap"} and "paramRef" in binding["spec"]
+    assert mutating.mutate(kept, [binding], vap.Request(_pod({"containers": []}))).changed == []
+    without = km.report([_policy({"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}})])["objects"]
+    assert len(without) == 2
