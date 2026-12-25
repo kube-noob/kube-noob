@@ -1,0 +1,2109 @@
+[
+ {
+  "case": "a: its own key",
+  "layout": "key-a",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a: a key that did not sign",
+  "layout": "key-a",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "b.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "p384: its own key",
+  "layout": "key-p384",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "p384.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "p384: a key that did not sign",
+  "layout": "key-p384",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "ed: its own key",
+  "layout": "key-ed",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "ed.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "ed: a key that did not sign",
+  "layout": "key-ed",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "rsa: its own key",
+  "layout": "key-rsa",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "rsa.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "rsa: a key that did not sign",
+  "layout": "key-rsa",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "two signatures, one by the key",
+  "layout": "key-ab",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "no signature at all",
+  "layout": "key-none",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "no signature",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "annotation asked and carried",
+  "layout": "key-ab",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "annotations": {
+    "signer": "a"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "annotation asked and not carried",
+  "layout": "key-a",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "annotation",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "annotations": {
+    "signer": "a"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a key with a log entry asked for and none stored",
+  "layout": "key-a",
+  "cosign": "not verified",
+  "kubeNoob": "not determined",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a signature for another digest",
+  "layout": "m-a-signature-for-another-digest",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "digest differs",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the payload of another image under this signature",
+  "layout": "m-the-payload-of-another-image-under-this-",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a signature cut short",
+  "layout": "m-a-signature-cut-short",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a signature with a byte after it",
+  "layout": "m-a-signature-with-a-byte-after-it",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the other s of the same signature",
+  "layout": "m-the-other-s-of-the-same-signature",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a signature that is not base64",
+  "layout": "m-a-signature-that-is-not-base64",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an empty signature",
+  "layout": "m-an-empty-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bad signature before a good one",
+  "layout": "m-a-bad-signature-before-a-good-one",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload with an annotation nobody asked for",
+  "layout": "m-a-payload-with-an-annotation-nobody-aske",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload that is not JSON",
+  "layout": "m-a-payload-that-is-not-JSON",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload without a digest",
+  "layout": "m-a-payload-without-a-digest",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload whose digest is a number",
+  "layout": "m-a-payload-whose-digest-is-a-number",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload with the digest twice, the right one last",
+  "layout": "m-a-payload-with-the-digest-twice,-the-rig",
+  "cosign": "not verified",
+  "kubeNoob": "not determined",
+  "reason": "payload",
+  "designed": "the payload gives a key twice",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload with critical twice, the right one last",
+  "layout": "m-a-payload-with-critical-twice,-the-right",
+  "cosign": "not verified",
+  "kubeNoob": "not determined",
+  "reason": "payload",
+  "designed": "the payload gives a key twice",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload with an extra critical field",
+  "layout": "m-a-payload-with-an-extra-critical-field",
+  "cosign": "verified",
+  "kubeNoob": "not determined",
+  "reason": "payload",
+  "designed": "a critical field that is not known",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a payload whose keys differ in case",
+  "layout": "m-a-payload-whose-keys-differ-in-case",
+  "cosign": "not verified",
+  "kubeNoob": "not determined",
+  "reason": "payload",
+  "designed": "a key that differs only in case",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "no layer in the signature manifest",
+  "layout": "m-no-layer-in-the-signature-manifest",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "no signature",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "no signature manifest",
+  "layout": "m-no-signature-manifest",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "no signature",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry that is the log's own",
+  "layout": "log-a-log-entry-that-is-the-log's-own",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry signed by another log",
+  "layout": "log-a-log-entry-signed-by-another-log",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry about another signature",
+  "layout": "log-a-log-entry-about-another-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry about another payload",
+  "layout": "log-a-log-entry-about-another-payload",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry about another key",
+  "layout": "log-a-log-entry-about-another-key",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry that is not JSON",
+  "layout": "log-a-log-entry-that-is-not-JSON",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry whose time was changed",
+  "layout": "log-a-log-entry-whose-time-was-changed",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry whose index was changed",
+  "layout": "log-a-log-entry-whose-index-was-changed",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry with its timestamp cut short",
+  "layout": "log-a-log-entry-with-its-timestamp-cut-short",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a good log entry beside a signature that is not the key's",
+  "layout": "log-wrong-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an attestation by the key",
+  "layout": "att",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation by another key",
+  "layout": "att",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "b.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "no attestation at all",
+  "layout": "key-a",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "attestation missing",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation about another image",
+  "layout": "a-an-attestation-about-another-image",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "digest differs",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation whose statement was changed",
+  "layout": "a-an-attestation-whose-statement-was-chang",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation whose payload type was changed",
+  "layout": "a-an-attestation-whose-payload-type-was-ch",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation signed for another payload type",
+  "layout": "a-an-attestation-signed-for-another-payloa",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation that is not an envelope",
+  "layout": "a-an-attestation-that-is-not-an-envelope",
+  "cosign": "not verified",
+  "kubeNoob": "not determined",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation with no signature in it",
+  "layout": "a-an-attestation-with-no-signature-in-it",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation with its subject twice",
+  "layout": "a-an-attestation-with-its-subject-twice",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation whose statement is not JSON",
+  "layout": "a-an-attestation-whose-statement-is-not-JS",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "no attestation manifest",
+  "layout": "a-no-attestation-manifest",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "attestation missing",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "a certificate with the identity, the issuer, an SCT and a log entry",
+  "layout": "cert-leaf0-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the same without the SCT checked",
+  "layout": "cert-leaf0-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ignore_sct": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate for another identity",
+  "layout": "cert-leaf0-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong identity",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/other",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate of another issuer",
+  "layout": "cert-leaf0-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong issuer",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://accounts.example",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an e-mail identity and its issuer",
+  "layout": "cert-leaf1-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "builder@acme.example",
+   "issuer": "https://accounts.example",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an e-mail identity asked of a certificate with a URI",
+  "layout": "cert-leaf0-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong identity",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "builder@acme.example",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate without an SCT",
+  "layout": "cert-leaf2-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate without an SCT, where none is asked for",
+  "layout": "cert-leaf2-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ignore_sct": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate of a root that is not trusted",
+  "layout": "cert-leaf3-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate without the code signing usage",
+  "layout": "cert-leaf5-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ignore_sct": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate issued by the root itself",
+  "layout": "cert-leaf6-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an SCT signed by a key that is not the CT log's",
+  "layout": "cert-leaf7-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry an hour after the certificate expired",
+  "layout": "cert-leaf0-logged-late",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate expired",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a log entry an hour before the certificate began",
+  "layout": "cert-leaf0-logged-early",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate expired",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an expired certificate and no log entry asked for",
+  "layout": "cert-leaf0-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate expired",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "ignore_tlog": true,
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an expired certificate, no log entry stored, one asked for",
+  "layout": "cert-leaf0",
+  "cosign": "not verified",
+  "kubeNoob": "not determined",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate that is still valid and no log entry asked for",
+  "layout": "cert-leaf4",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "ignore_tlog": true,
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the trusted root file: a good certificate",
+  "layout": "cert-leaf0-logged",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com"
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "the trusted root file: an untrusted root",
+  "layout": "cert-leaf3-logged",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com"
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "the trusted root file: a late log entry",
+  "layout": "cert-leaf0-logged-late",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate expired",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com"
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "the certificate of another signer beside the signature",
+  "layout": "c-the-certificate-of-another-signer-beside",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the log entry of another signature beside the signature",
+  "layout": "c-the-log-entry-of-another-signature-besid",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "no certificate beside the signature",
+  "layout": "c-no-certificate-beside-the-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "no chain beside the signature",
+  "layout": "c-no-chain-beside-the-signature",
+  "cosign": "verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "Kyverno has no intermediates of its own",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a certificate that is not one",
+  "layout": "c-a-certificate-that-is-not-one",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "",
+  "options": {
+   "roots": {
+    "file": "root.crt"
+   },
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "rekor_pubkey": {
+    "file": "rekor.pub"
+   },
+   "ctlog_pubkey": {
+    "file": "ct.pub"
+   }
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an index whose platform manifest alone is signed",
+  "layout": "index",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "no signature",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the platform manifest that is signed",
+  "layout": "index-platform",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "the platform's signature put beside the index",
+  "layout": "index-with-platform-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "digest differs",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle by the key",
+  "layout": "bundle-a",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle by another key",
+  "layout": "bundle-a",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "b.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "no bundle at all",
+  "layout": "bundle-none",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "no signature",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "an attestation bundle by the key",
+  "layout": "bundle-att",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "an attestation bundle by another key",
+  "layout": "bundle-att",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "b.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": "https://slsa.dev/provenance/v0.2"
+ },
+ {
+  "case": "a bundle about another image",
+  "layout": "b-a-bundle-about-another-image",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle whose statement was changed",
+  "layout": "b-a-bundle-whose-statement-was-changed",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle signed about another digest",
+  "layout": "b-a-bundle-signed-about-another-digest",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "digest differs",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle signed about this digest and another",
+  "layout": "b-a-bundle-signed-about-this-digest-and-an",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle with two signatures",
+  "layout": "b-a-bundle-with-two-signatures",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle with no signature",
+  "layout": "b-a-bundle-with-no-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "payload",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "a bundle of another payload type",
+  "layout": "b-a-bundle-of-another-payload-type",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong key",
+  "designed": "",
+  "options": {
+   "key": {
+    "file": "a.pub"
+   },
+   "ignore_tlog": true,
+   "ignore_sct": true,
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": false,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a certificate, a log entry with its proof and its promise",
+  "layout": "bc-a-certificate,-a-log-entry-with-its-proof-an",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: the first leaf of a tree of one",
+  "layout": "bc-the-first-leaf-of-a-tree-of-one",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: the last leaf of a tree of seven",
+  "layout": "bc-the-last-leaf-of-a-tree-of-seven",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a promise and no proof",
+  "layout": "bc-a-promise-and-no-proof",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "evidence",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a proof and no promise",
+  "layout": "bc-a-proof-and-no-promise",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: neither proof nor promise",
+  "layout": "bc-neither-proof-nor-promise",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "evidence",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: another identity",
+  "layout": "bc-another-identity",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong identity",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/other",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: another issuer",
+  "layout": "bc-another-issuer",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "wrong issuer",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://accounts.example",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: an e-mail identity",
+  "layout": "bc-an-e-mail-identity",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "subject": "builder@acme.example",
+   "issuer": "https://accounts.example",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a promise signed by another log",
+  "layout": "bc-a-promise-signed-by-another-log",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a checkpoint signed by another log",
+  "layout": "bc-a-checkpoint-signed-by-another-log",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a proof that leads to another root",
+  "layout": "bc-a-proof-that-leads-to-another-root",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: an entry about another signature",
+  "layout": "bc-an-entry-about-another-signature",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: an entry about another certificate",
+  "layout": "bc-an-entry-about-another-certificate",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: an entry an hour after the certificate expired",
+  "layout": "bc-an-entry-an-hour-after-the-certificate-expir",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate expired",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: an entry before the certificate began",
+  "layout": "bc-an-entry-before-the-certificate-began",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate expired",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a certificate of a root that is not trusted",
+  "layout": "bc-a-certificate-of-a-root-that-is-not-trusted",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "certificate",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a certificate issued by the root itself",
+  "layout": "bc-a-certificate-issued-by-the-root-itself",
+  "cosign": "verified",
+  "kubeNoob": "verified",
+  "reason": "",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: a statement about another image",
+  "layout": "bc-a-statement-about-another-image",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "digest differs",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: no log entry",
+  "layout": "bc-no-log-entry",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ },
+ {
+  "case": "bundle: the same log entry twice",
+  "layout": "bc-the-same-log-entry-twice",
+  "cosign": "not verified",
+  "kubeNoob": "not verified",
+  "reason": "log entry",
+  "designed": "",
+  "options": {
+   "subject": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main",
+   "issuer": "https://token.actions.githubusercontent.com",
+   "bundle": true
+  },
+  "now": 1796083200,
+  "trustedRoot": true,
+  "attestation": null
+ }
+]

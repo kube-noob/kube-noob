@@ -340,7 +340,8 @@ def _rules(policies: Iterable[Any], options: Options, config_maps: Mapping[tuple
             if isinstance(rule, dict) and rule.get("verifyImages") and not isinstance(rule.get("validate"), dict):
                 name = str(rule.get("name"))
                 c = kc.Compiled(str((policy.get("metadata") or {}).get("name")), name, name, "verifyImages")
-                out.append(_Rule(policy, rule, c, "it checks the signatures of images, which this does not"))
+                why = "a rule about the signatures of images, which `kube-noob policy verify-images` checks"
+                out.append(_Rule(policy, rule, c, why))
     return out
 
 

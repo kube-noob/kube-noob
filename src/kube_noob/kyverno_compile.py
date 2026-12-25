@@ -1577,11 +1577,12 @@ def _message(validate: Obj, rule_name: str) -> str:
 
 
 def _objects(
-    c: Compiled, policy: Obj, rule: Obj, spec: Obj, actions: list[str], param_ref: Obj | None = None
+    c: Compiled, policy: Obj, rule: Obj, spec: Obj, actions: list[str], param_ref: Obj | None = None, suffix: str = ""
 ) -> list[Obj]:
     meta = policy.get("metadata") or {}
     kind = str(policy.get("kind") or "ClusterPolicy")
-    name = _name(str(meta.get("namespace") or "") if kind == "Policy" else "", c.policy, c.rule)
+    more = [suffix] if suffix else []  # two objects of one rule
+    name = _name(str(meta.get("namespace") or "") if kind == "Policy" else "", c.policy, c.rule, *more)
     where = f"{meta.get('namespace')}/{c.policy}" if kind == "Policy" else c.policy
     labels = {"app.kubernetes.io/managed-by": "kube-noob"}
     notes = {"kube-noob.com/compiled-from": f"{kind} {where}, rule {c.source}", "kube-noob.com/kyverno-rule": c.rule}
@@ -2233,7 +2234,8 @@ def other_rules(documents: Iterable[Any]) -> list[dict[str, Any]]:
             why = {
                 "generate": "a generate rule makes other objects, which no admission policy does: "
                 "`kube-noob policy materialize` writes what it makes",
-                "verifyImages": "a verifyImages rule checks signatures at a registry, which no admission policy does",
+                "verifyImages": "a verifyImages rule checks signatures at a registry, which no admission policy does: "
+                "`kube-noob policy verify-images` checks them, and writes a policy that admits what was verified",
             }.get(word, "a rule with nothing Kyverno 1.19 does")
             out.append({"policy": str((d.get("metadata") or {}).get("name") or ""), "rule": str(rule.get("name")),
                         "written": word, "action": word, "notCompiled": why})  # fmt: skip

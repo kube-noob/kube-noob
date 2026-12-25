@@ -192,7 +192,7 @@ def test_every_rule_has_a_row_also_the_one_that_looked_at_nothing_and_the_one_th
     report = ks.scan([idle, signed, placeless], kg.FileSource([_ingress("a", "x")]))
     assert report["summary"]["rulesWithoutAnObject"] == 1 and report["summary"]["rulesNotRead"] == 2
     said = " ".join(report["unread"])
-    assert "signatures of images" in said and "a Policy without a namespace" in said
+    assert "policy verify-images" in said and "a Policy without a namespace" in said
     assert not report["results"] and ks.exit_code(report) == 5
 
 
