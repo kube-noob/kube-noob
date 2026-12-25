@@ -75,7 +75,7 @@ EITHER = {
     "mount-fixed-over-etc": False, "mount-filled-by-another": True,
     "volume-in-fixed": False, "volume-over-the-program": True, "volume-behind-a-link": False,
     "mount-part-of-proc": False, "mount-last-words-in-fixed": False, "mount-written-by-init": True,
-    "mount-relative-link": True,
+    "mount-relative-link": True, "mount-without-a-slash": False,
 }  # fmt: skip
 HOST = {"net": "/proc/sys/net", "proc": "/proc", "bpf": "/sys/fs/bpf"}
 CONF = {
@@ -283,6 +283,11 @@ def mount_cases() -> dict[str, tuple[str, Obj]]:
         "mount-key-inside-fixed": case(WAITS, ("conf", "/conf"), ("conf:app.conf", "/conf/extra.conf")),
         "mount-key-over-a-key": case(WAITS, ("conf", "/conf"), ("conf:run", "/conf/app.conf")),
         "mount-empty-over-a-key": case(WAITS, ("conf", "/conf"), ("empty", "/conf/app.conf")),
+        "mount-the-key-over-itself": case(
+            "test -f /conf/app.conf", ("conf", "/conf"), ("conf:app.conf", "/conf/app.conf")
+        ),
+        "mount-below-a-key": case(WAITS, ("conf:run/x", "/x")),
+        "mount-without-a-slash": case(WAITS, ("conf", "conf"), ("empty", "/conf/cache")),
         "mount-beside-a-deep-key": case(["/conf/a/run"], ("deep", "/conf"), ("empty", "/conf/a/c")),
         "mount-of-a-deep-key": case(["/conf/a/run"], ("deep", "/conf"), ("empty", "/conf/b/c")),
         "mount-deep-inside-fixed": case(["ok"], ("conf", "/conf"), ("empty", "/conf/a/b"), ("more", "/conf/a/b/c")),

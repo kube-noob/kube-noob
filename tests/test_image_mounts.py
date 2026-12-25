@@ -580,3 +580,35 @@ def test_the_kubelets_directories_take_the_place_of_a_key(tmp_path: Path) -> Non
     for inside, found in (("/conf/e/x", []), ("/conf/d/x", ["command-missing"])):
         o = with_volumes(["/conf/d/run"], at("/conf"), at(inside, "more"), volumes=[deep, more])
         assert ids(go(tmp_path, o, given=given)) == found
+
+
+def test_what_nobody_knows_inside_a_config_map_is_open(tmp_path: Path) -> None:
+    """The kubelet makes a directory for whatever is mounted there, so it says nothing of what that is."""
+    secret: Obj = {"name": "s", "secret": {"secretName": "app"}}
+    o = with_volumes(["web"], at("/etc/app"), at("/etc/app/secret.yaml", "s", subPath="secret.yaml"),
+                     volumes=[CONF, secret])  # fmt: skip
+    assert opened(go(tmp_path, o)) == ["mount-kind"]
+    host: Obj = {"name": "s", "hostPath": {"path": "/etc/ssl/ca.crt"}}
+    o = with_volumes(["web"], at("/etc/app"), at("/etc/app/ca.crt", "s"), volumes=[CONF, host])
+    assert opened(go(tmp_path, o)) == ["mount-kind"]
+
+
+def test_a_key_that_a_directory_replaces_is_told(tmp_path: Path) -> None:
+    given = (held(a="b", run=SCRIPT),)
+    more: Obj = {"name": "more", "emptyDir": {}}
+    o = with_volumes(["web"], at("/conf"), at("/conf/a", "more"), volumes=[CONF, more])
+    r = go(tmp_path, o, given=given)
+    assert r["verdict"] == "fits" and "the kubelet makes a directory there: a" in notes(r)
+    o = with_volumes(["web"], at("/conf"), at("/conf/a", subPath="a"), volumes=[CONF])
+    assert ids(go(tmp_path, o, given=given)) == ["mount-part-missing"]
+    o = with_volumes(["web"], at("/x", subPath="run/x"), volumes=[CONF])
+    r = go(tmp_path, o, given=given)
+    assert ids(r) == ["mount-part-missing"] and "is a file: the container never starts" in said(r)
+
+
+def test_paths_are_compared_as_they_are_written(tmp_path: Path) -> None:
+    more: Obj = {"name": "more", "emptyDir": {}}
+    given = (held(a="b"),)
+    for outer, inner, open_ in (("conf", "/conf/c", True), ("conf", "conf/c", False), ("/conf//", "/conf/./c/", False)):
+        o = with_volumes(["web"], at(outer), at(inner, "more"), volumes=[CONF, more])
+        assert opened(go(tmp_path, o, given=given)) == ["mount-in-read-only"] * open_

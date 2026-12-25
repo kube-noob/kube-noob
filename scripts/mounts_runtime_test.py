@@ -133,12 +133,14 @@ def bundle(
         at = home / f"volume{i}"
         kind, tree, asked = source.get(f"/{m.path}", ("", {}, {}))
         fixed = m.fixed if m.own else kind == "configMap" or asked.get("readOnly") is True
-        if m.folder is False or asked.get("subPath") in tree:
+        inside = made.get(asked.get("name"), ()) if kind == "configMap" else ()
+        part = asked.get("subPath")
+        if m.folder is False or (part in tree and part not in {p.partition("/")[0] for p in inside}):
             at.write_text("v", encoding="utf-8")
         else:
             at.mkdir()
             put(at, {} if "subPath" in asked else tree)
-            for inner in made.get(asked.get("name"), ()) if kind == "configMap" and "subPath" not in asked else ():
+            for inner in inside if "subPath" not in asked else ():
                 first = at / inner.partition("/")[0]  # the kubelet makes it, and then no link of that name
                 if first.is_file():
                     first.unlink()

@@ -168,6 +168,11 @@ class Held:
         name, instead = self._name(path)
         return name in self.made if instead else not name or any(name in p.folders for p in self.parts)
 
+    def replaced(self, path: str) -> bool:
+        """Whether a file of that name is there and a directory of the kubelet's is in its place."""
+        name, instead = self._name(path)
+        return instead and any(name in p.keys for p in self.parts)
+
     def whole(self, path: str) -> bool:
         """Whether what is not known to be at a place is not there."""
         return self._whole or self._name(path)[1]
@@ -190,6 +195,7 @@ class _Known:
     odd: list[str] = field(default_factory=list)  # sources with a mode that is no plain number
     lacks: list[tuple[str, str]] = field(default_factory=list)  # (source, a key that is not there)
     guesses: list[tuple[str, str]] = field(default_factory=list)  # (source, a key that may be there)
+    replaced: list[str] = field(default_factory=list)  # names that a directory of the kubelet's has taken
 
 
 class Volumes:
@@ -216,20 +222,23 @@ class Volumes:
                 self._nested(mounts)
 
     def _nested(self, mounts: list[Any]) -> None:
-        at = {
-            _clean(m["mountPath"]): str(m.get("name"))
-            for m in mounts
-            if isinstance(m, dict) and isinstance(m.get("mountPath"), str)
-        }
-        if self.pod.get("automountServiceAccountToken") is not False:
-            at.setdefault(_TOKEN, "")
-        for path in at:
-            above = path
-            while "/" in above and path.count("/") <= _MOST_PARTS:
-                above = above.rpartition("/")[0]
-                if above in at:
-                    self.made.setdefault(at[above], set()).add(path[len(above) + 1 :])
-                    break
+        """The kubelet compares the paths as they are written, so one without its first slash is in no other."""
+        rows = [m for m in mounts if isinstance(m, dict) and isinstance(m.get("mountPath"), str)]
+        for slash in (True, False):
+            at: dict[str, list[str]] = {}
+            for m in rows:
+                if m["mountPath"].startswith("/") is slash:
+                    at.setdefault(_clean(m["mountPath"]), []).append(str(m.get("name")))
+            if slash and self.pod.get("automountServiceAccountToken") is not False:
+                at.setdefault(_TOKEN, [])
+            for path in at:
+                above = path
+                while "/" in above and path.count("/") <= _MOST_PARTS:
+                    above = above.rpartition("/")[0]
+                    if above in at:
+                        for name in at[above]:
+                            self.made.setdefault(name, set()).add(path[len(above) + 1 :])
+                        break
 
     def held(self, name: str, kind: str, spec: Obj) -> _Known:
         """What a volume holds, and what there is to say of its sources."""
@@ -239,6 +248,8 @@ class Volumes:
             made = self.made.get(name, set()) if kind != "image" else set()
             folders = {p[:n] for p in made for n in [*(i for i, c in enumerate(p) if c == "/"), len(p)]}
             self.now.held = Held(parts, made=frozenset(folders))
+            firsts = {k.partition("/")[0] for p in parts for k in p.keys} if folders else set()
+            self.now.replaced = sorted(firsts & folders)
         return self.known[name]
 
     def _parts(self, kind: str, spec: Obj, mode: int | None) -> list[_Part]:
@@ -333,6 +344,11 @@ class Volumes:
             told.lacks |= dict.fromkeys(lacks)
             for what, key in known.guesses:
                 told.guess(f"{what} is held to have a key that the files do not show", key)
+            for key in known.replaced:
+                told.guess(
+                    f"{out.name} does not show what it has under a name at which a container of the pod mounts a "
+                    "volume, because the kubelet makes a directory there", key,
+                )  # fmt: skip
         elif kind == "hostPath":
             sort = spec.get("type")
             out.folder = False if sort in _FILE_TYPES else True if sort else None
@@ -355,10 +371,24 @@ class Volumes:
             if kind == "emptyDir" and name in self.filled and not init:
                 told.guess(f"{out.name} is held to have what is mounted of it, from an init container", part)
             return out
-        if out.files.get(part):
+        if kind in _FIXED and out.files.replaced(part):
+            out.files = out.files.below(part)
+            told.findings.append((
+                "mount-part-missing", "medium",
+                f"{out.name} is mounted at /{path} for its {part}, and the container gets a directory there without it",
+                "A container of the pod mounts a volume at that name inside this volume, and the kubelet makes a "
+                "directory there in place of the file.", "Mount only one of them, or give the file another name.",
+            ))  # fmt: skip
+        elif out.files.get(part):
             out.folder, out.files = False, out.files.below(part)
         elif out.files.folder(part):
             out.files = out.files.below(part)
+        elif above := next((a for a in _above(part) if out.files.get(a)), ""):
+            told.findings.append((
+                "mount-part-missing", "high",
+                f"{out.name} has no {part}, because its {above} is a file: the container never starts",
+                "The kubelet cannot make a directory below a file.", "Name a key that the volume has in subPath.",
+            ))  # fmt: skip
         elif out.files.whole(part):
             out.files = Held([])
             told.findings.append((
@@ -372,6 +402,10 @@ class Volumes:
             if not lacks:
                 told.guess(f"{out.name} is held to have what is mounted of it, which the files do not say", part)
         return out
+
+
+def _above(path: str) -> list[str]:
+    return [path[:i] for i, c in enumerate(path) if c == "/"][:_MOST_PARTS]
 
 
 def _items(spec: Obj) -> list[Obj]:
@@ -722,6 +756,12 @@ def _place(view: View, m: Mount, told: Told) -> None:
         told.open.append((
             "mount-kind", f"whether it starts: {m.name} is mounted at {there}, where there is a file, and the "
             "files do not say whether what is mounted is one too",
+        ))  # fmt: skip
+    elif way.how == "dir" and m.folder is None and view.made(way.at):
+        told.open.append((
+            "mount-kind", f"whether it starts: {m.name} is mounted at {there}, inside the volume of a ConfigMap, a "
+            "Secret or the like. The kubelet makes a directory there, and the files do not say whether what is mounted "
+            "is a file: then it never starts",
         ))  # fmt: skip
     elif way.how == "dir" and m.folder is None:
         told.guess(_HELD.format(m.name), there)
