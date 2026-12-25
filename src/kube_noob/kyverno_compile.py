@@ -1659,7 +1659,7 @@ def _compile_conditional(
     from kube_noob import kyverno_conditions as kcond
     from kube_noob import kyverno_context as kctx
     from kube_noob import kyverno_foreach as kfor
-    from kube_noob import kyverno_images as kimg
+    from kube_noob import kyverno_image_parts as kimg
     from kube_noob import kyverno_jmespath as kjmes
     from kube_noob import kyverno_patterns as kpat
 
@@ -1814,6 +1814,7 @@ def _compile_conditional(
                 "an update of an object that already broke this rule is refused, where Kyverno may let it through: "
                 f"for the object as it was, the rule has {exc}"
             )
+        c.notes += [n for n in dict.fromkeys(quirks) if n not in c.notes]
         if before != "false" and earlier:
             variables += [{"name": n, "expression": e} for n, e in asked[so_far:]]
             variables.append({"name": "before", "expression": earlier})
@@ -1838,10 +1839,11 @@ def _compile_conditional(
     ref: Obj | None = None
     if param:
         made["paramKind"] = {"apiVersion": "v1", "kind": "ConfigMap"}
-        ref = {"name": param[0][0], "namespace": param[0][1], "parameterNotFoundAction": "Deny"}
+        name, of = param[0]
+        ref = {"name": name, **({"namespace": of} if of else {}), "parameterNotFoundAction": "Deny"}
         c.notes.append(
-            f"reads the ConfigMap {param[0][1]}/{param[0][0]} as its parameter: while there is none, every request the "
-            "rule matches is refused"
+            f"reads the ConfigMap {of or '(the namespace of the request)'}/{name} as its parameter: while there is "
+            "none, or it has no such key, every request that turns on it is refused"
         )
     c.objects = _objects(c, policy, rule, made, ["Deny"] if c.action == "Enforce" else ["Audit"], ref)
     if errors_refuse and c.action == "Audit":
@@ -1958,6 +1960,8 @@ def compile_policy(
             if how == "cel" and rule.get("preconditions") is not None:
                 # Without them the CEL alone would decide, where Kyverno skips the rule or ends it in an error.
                 raise Refused("preconditions on a validate.cel rule, which are not compiled")
+            if how == "cel" and rule.get("context"):
+                raise Refused("a context on a validate.cel rule, which Kyverno does not take")
             if how == "cel":
                 _compile_cel(c, policy, rule, plurals or {})
             elif (
@@ -2012,6 +2016,13 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
     if not c.objects:
         return "undetermined", f"not compiled: {c.refused}"
     policy, bindings = c.objects[0], c.objects[1:2]
+    params = list(params or [])
+    ref = (bindings[0].get("spec") or {}).get("paramRef") or {}
+    space = ref.get("namespace") or vap.meta(req.about).get("namespace") or "default"
+    param = next(
+        (o for o in params if o.get("kind") == "ConfigMap" and vap.meta(o).get("name") == ref.get("name")
+         and (vap.meta(o).get("namespace") or "default") == space), None,
+    )  # fmt: skip
     d = vap.decide(policy, bindings, req, params)
     if d.outcome == "undetermined":
         return "undetermined", "; ".join(d.unknown)
@@ -2021,7 +2032,7 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
     if d.outcome != "allowed":
         if c.how in {"pattern", "deny", "anyPattern", "foreach"}:
             try:
-                if vap.variables(policy, req).get("status") == ERROR:
+                if vap.variables(policy, req, param).get("status") == ERROR:
                     return "error", "Kyverno has an error here: a variable or an anchor's key that is not in the object"
             except cel.CelError as exc:
                 if "has an error here" in str(exc):
@@ -2031,7 +2042,7 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
         return "fail", "; ".join(v.message for v in d.violations)
     if c.how in {"pattern", "anyPattern", "deny", "foreach"}:
         try:
-            ended = vap.variables(policy, req).get("status")
+            ended = vap.variables(policy, req, param).get("status")
         except (cel.CelError, cel.Unsupported) as exc:
             return "undetermined", str(exc)
         if ended == ERROR:

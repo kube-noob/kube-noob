@@ -359,37 +359,33 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
     [
         (
             _rule(
-                {
-                    "deny": {
-                        "conditions": {"any": [{"key": "{{ images.containers }}", "operator": "Equals", "value": "a"}]}
-                    }
-                }
+                {"deny": {"conditions": {"any": [{"key": "{{ time_now_utc() }}", "operator": "Equals", "value": "a"}]}}}
             ),
-            "deny conditions with images",
+            "deny conditions with the function time_now_utc",
         ),
         (
             _rule(
-                {
-                    "deny": {
-                        "conditions": {
-                            "any": [{"key": "{{ request.object.a }}", "operator": "GreaterThan", "value": 1}]
-                        }
-                    }
-                }
+                {"deny": {"conditions": {"any": [{"key": "{{ request.object.a }}", "operator": "Sounds", "value": 1}]}}}
             ),
-            "the operator GreaterThan",
+            "the operator Sounds",
         ),
-        (_rule({"foreach": [{"list": "request.object.spec.containers", "pattern": {"image": "x"}}]}), "foreach"),
+        (
+            _rule({"foreach": [{"list": "request.object.spec.containers"}]}),
+            "a foreach that holds its elements to nothing",
+        ),
         (_rule({"podSecurity": {"level": "baseline"}}), "podSecurity"),
-        (_rule({"pattern": {"a": "{{ request.object.metadata.name }}"}}), "variable"),
+        (_rule({"pattern": {"{{ request.object.metadata.name }}": "a"}}), "a variable in a key"),
         (_rule({"pattern": {"a": [["x"]]}}), "list inside a list"),
-        (_rule({"pattern": {"metadata": {"labels": {"app*": "?*"}}}}), "wildcard in a key"),
+        (_rule({"pattern": {"metadata": {"labels": {"app*": "?*", "b*": "x"}}}}), "wildcards in more than one key"),
         (
             _rule({"pattern": {"a": "x"}}, preconditions={"all": []}) | {"preconditions": {"all": [{"key": 1}]}},
             "preconditions",
         ),
-        (_rule({"pattern": {"a": "x"}}, context=[{"name": "c", "configMap": {"name": "c"}}]), "context"),
-        (_rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Pod/exec"]}}]}), "subresource"),
+        (
+            _rule({"pattern": {"a": "{{ c }}"}}, context=[{"name": "c", "apiCall": {"urlPath": "/x"}}]),
+            "a call of the API",
+        ),
+        (_rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Widget/scale"]}}]}), "name its plural"),
         (
             _rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Pod"]}, "clusterRoles": ["admin"]}]}),
             "roles",
@@ -582,17 +578,6 @@ def test_a_quantity_this_reader_does_not_hold_is_not_compared_as_a_text() -> Non
     assert kc.status(big, vap.Request(_probe(a="10e4000")))[0] == "fail"
     assert kc.status(big, vap.Request(_probe(a="1e4000")))[0] == "pass"
     assert kc.status(_one(_policy(_rule({"pattern": {"a": "<1"}}))), vap.Request(_probe(a="1E-4001")))[0] == "pass"
-
-
-def test_a_null_value_in_a_pattern_is_not_compiled_for_admission() -> None:
-    # A real API server stores {"c": null} when the policy comes by `kubectl create` and {} when it comes by
-    # `kubectl apply`: what Kyverno ran is not in the file.
-    for body in ({"pattern": {"c": None}}, {"pattern": {"<(a)": None, "d": "5"}}, {"pattern": {"d": {"e": None}}},
-                 {"anyPattern": [{"a": "x"}, {"c": None}]}):  # fmt: skip
-        c = kc.compile_policy(_policy(_rule(body)))[0]
-        assert not c.objects and "kubectl apply drops" in c.refused, c.refused
-        assert kc.compile_policy(_policy(_rule(body)), cli=True)[0].objects  # the command line reads the file
-    assert kc.compile_policy(_policy(_rule({"pattern": {"k": [None]}})))[0].objects  # in a list it is kept by both
 
 
 def test_a_cronjob_alone_among_the_controllers_still_gets_its_rule() -> None:

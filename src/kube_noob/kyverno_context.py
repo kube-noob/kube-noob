@@ -23,7 +23,7 @@ from kube_noob import kyverno_jmespath as kj
 from kube_noob.kyverno_jmespath import ERRS, NotTaken, Unwritten, Val, World
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_RESERVED = {"request", "serviceAccountName", "serviceAccountNamespace", "images", "image", "target"}
+_RESERVED = {"request", "serviceAccountName", "serviceAccountNamespace", "images", "element", "elementIndex"}
 _PLAIN = re.compile(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?\Z")
 #: The namespace a request is about, asked of the API server: what `namespaceObject` is.
 _OWN = r"\{\{\s*(request\.namespace|request\.(object|oldObject)\.metadata\.namespace)\s*\}\}"
@@ -75,7 +75,9 @@ def load(
         raise Unwritten("a context that is no list of entries")
     called = [str(e.get("name") or "") for e in entries]
     for name, entry in zip(called, entries, strict=True):
-        if not _NAME.match(name) or name in _RESERVED or name.startswith("element"):
+        if not name or name.partition(".")[0] in _RESERVED:
+            raise NotTaken(f"an entry of the name {name[:40]!r}, which Kyverno has for something else")
+        if not _NAME.match(name) or name.startswith("element") or name == "target":
             raise Unwritten(f"a context entry of the name {name[:40]!r}")
         if name in world.bound or called.count(name) > 1:
             raise Unwritten(f"two context entries of the name {name}")

@@ -297,6 +297,13 @@ class Maker:
         return self.r.choice(PATTERNS)
 
 
+def without_names(o: Obj) -> Obj:
+    """An object as a record keeps it: its own fields, and what its metadata has beside a name and a namespace."""
+    about = {k: v for k, v in o["metadata"].items() if k not in {"name", "namespace"}}
+    return {**{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}},
+            **({"metadata": about} if about else {})}  # fmt: skip
+
+
 def fuzz(
     kyverno: str, rounds: int, seed: int, anchors: str, totals: Counter[str], listed: dict[str, list[Any]],
     record: list[Any] | None = None,
@@ -333,7 +340,7 @@ def fuzz(
             name = policy["metadata"]["name"]
             said = [[told.get((name, r["name"], "Probe", "default", o["metadata"]["name"]), "not matched")
                      for o in objects] for r in rules]  # fmt: skip
-            bare = [{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}} for o in objects]
+            bare = [without_names(o) for o in objects]
             record.append({"seed": seed + n, "rules": [r["validate"] for r in rules], "objects": bare, "kyverno": said})
         compiled = {c.rule: c for c in kc.compile_policy(policy, cli=True)}
         for rule in rules:
@@ -663,7 +670,7 @@ def fuzz_operations(
             totals[f"{what} rules"] += 1
             c = kc.compile_policy(policy, cli=True)[0]
             rule = policy["spec"]["rules"][0]
-            own = {k: rule[k] for k in ("preconditions", "validate") if k in rule}
+            own = {k: rule[k] for k in ("context", "preconditions", "validate") if k in rule}
             kept.append({"action": action[name], **own, "kyverno": rows})
             if not c.objects:
                 continue
@@ -685,7 +692,7 @@ def fuzz_operations(
                         row_ = [f"seed {seed + n}", operation, action[name], json.dumps(rule), json.dumps(o)]
                         listed[kind].append([*row_, theirs, mine, why[:200]])
         if record is not None:
-            bare = [{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}} for o in objects]
+            bare = [without_names(o) for o in objects]
             record.append({"seed": seed + n, "rules": kept, "objects": bare})
 
 
@@ -800,7 +807,7 @@ def fuzz_conditions(
                     row = [f"seed {seed + n}", json.dumps(rule), json.dumps(o), theirs, mine, why[:200]]
                     listed[kind].append(row)
         if record is not None:
-            bare = [{k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}} for o in objects]
+            bare = [without_names(o) for o in objects]
             record.append({"seed": seed + n, "rules": kept, "objects": bare})
 
 

@@ -41,7 +41,8 @@ def _rule(deny: Any = None, pre: Any = None, pattern: Any = None, **more: Any) -
 
 
 def _probe(**fields: Any) -> Obj:
-    return {"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": "o", "namespace": "default"}, **fields}
+    about = {"name": "o", "namespace": "default", **fields.pop("metadata", {})}
+    return {"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": about, **fields}
 
 
 def _says(rule: Obj, *, cli: bool = True, operation: str = "CREATE", old: Obj | None = None, **fields: Any) -> str:
@@ -62,7 +63,7 @@ def _one(key: Any, operator: str, value: Any) -> Obj:
 def test_the_record_is_of_kyverno_1_19_and_has_all_four_answers() -> None:
     assert RECORD["kyverno"].startswith("1.19.")
     words = {w for r in RECORD["rounds"] for rule in r["rules"] for w in rule["kyverno"]}
-    assert words == {"pass", "fail", "skip", "error"}
+    assert words == {"pass", "fail", "skip", "error", "not matched"}
     assert sum(len(r["rules"]) * len(r["objects"]) for r in RECORD["rounds"]) > 8000
 
 
@@ -70,7 +71,11 @@ def test_what_kyverno_fails_or_ends_in_an_error_is_never_let_through() -> None:
     same = refused_more = compiled = 0
     for round_ in RECORD["rounds"]:
         for made in round_["rules"]:
-            rule = {"name": "r", "match": PROBE, **{k: made[k] for k in ("preconditions", "validate") if k in made}}
+            rule = {
+                "name": "r",
+                "match": PROBE,
+                **{k: made[k] for k in ("context", "preconditions", "validate") if k in made},
+            }
             c = kc.compile_policy(_policy(rule), cli=True)[0]
             if not c.objects:
                 continue
@@ -83,9 +88,9 @@ def test_what_kyverno_fails_or_ends_in_an_error_is_never_let_through() -> None:
                 # The compiled rule refuses where it cannot tell how Kyverno reads a value, and says so.
                 assert mine in {"fail", "error"} and "cannot tell" in why, (made, fields, theirs, mine, why)
                 refused_more += 1
-    # 180 at the time of the record: numbers Kyverno reads one way as a key and another as a value, and texts
-    # with the words it reads its own errors by.
-    assert compiled > 150 and same > 9200 and refused_more < 200, (compiled, same, refused_more)
+    # 380 at the time of the record: a map or a list put into a longer text, numbers Kyverno reads one way as a key
+    # and another as a value, and texts with the words it reads its own errors by.
+    assert compiled > 140 and same > 8100 and refused_more < 400, (compiled, same, refused_more)
 
 
 # -- variables ---------------------------------------------------------------------------------------------------------
@@ -146,12 +151,12 @@ def test_projections_filters_and_pipes_read_as_kyvernos_jmespath_reads_them() ->
 @pytest.mark.parametrize(
     ("text", "why"),
     [
-        ("images.containers", "images"),
-        ("request.userInfo.username", "request.userInfo"),
+        ("somewhere.containers", "somewhere, which is not part of the request"),
+        ("request.dryRun", "request.dryRun"),
         ("sum(request.object.a)", "the function sum"),
         ("length(request.object.a, request.object.b)", "length with 2 arguments"),
         ("request.object.a.keys(@)[0]", "order is left to chance"),
-        ("request.object.a.*", "values of a map"),
+        ("request.object.a.* | [0]", "order is left to chance"),
         ("request.object.a[0:2]", "a slice"),
         ("request", "request as a value"),
     ],
@@ -202,11 +207,12 @@ def test_an_operator_compares_by_what_it_is_given(key: Any, operator: str, value
     assert _says(_rule(_one(key, operator, value)), a=field) == wanted
 
 
-def test_a_key_that_would_itself_be_a_pattern_is_refused_and_said_so() -> None:
+def test_a_key_that_would_itself_be_a_pattern_is_read_as_kyverno_reads_it_or_refused() -> None:
     """``AnyIn`` matches both ways: a key of ``*`` matches every allowed value, which lets a label of ``*`` past an
-    allow-list in Kyverno. CEL cannot run a pattern it is handed, so the request is refused."""
+    allow-list in Kyverno. A star is followed; a question mark in a key is not, and the request is refused."""
     c = kc.compile_policy(_policy(_rule(_one("{{ request.object.a }}", "AnyNotIn", ["x", "y"]))), cli=True)[0]
-    word, why = kc.status(c, vap.Request(_probe(a="*")))
+    assert kc.status(c, vap.Request(_probe(a="*")))[0] == "pass"
+    word, why = kc.status(c, vap.Request(_probe(a="?")))
     assert word == "fail" and "cannot tell" in why
 
 
@@ -253,7 +259,7 @@ def test_what_kyvernos_own_check_of_a_policy_refuses_is_not_compiled() -> None:
         (_one("{{ 'a' }}", "Equals", "a"), "does not take"),
         ({"all": [{"key": "{{ request.object.a }}", "operator": "Equals"}]}, "without a key, an operator or a value"),
         (_one("{{ request.object.a }}", "Sounds", "a"), "the operator Sounds"),
-        (_one("{{ request.object.a }}", "Equals", "x-{{ request.object.b }}"), "inside a longer text"),
+        (_one("{{ request.object.a }}", "Equals", "x-$(../b)"), "a reference $( )"),
     ]:
         c = kc.compile_policy(_policy(_rule(conditions)))[0]
         assert not c.objects and why in c.refused, c.refused
@@ -455,7 +461,8 @@ def test_an_error_of_a_function_goes_as_far_as_kyverno_lets_it() -> None:
     # A flatten and the left of a filter take any error for null; everything else hands it up, and the rule ends in it.
     inner = "length(request.object.a) > `0`"
     for asked, ends in ((inner, "error"), (f"[{inner}][]", "pass"), (f"[{inner}][?@]", "pass"),
-                        (f"!({inner})", "error"), (f"({inner}) || 'x'", "error"), (f"request.object.c || ({inner})", "error"),
+                        (f"!({inner})", "error"), (f"({inner}) || 'x'", "error"),
+                        (f"request.object.c || ({inner})", "error"),
                         (f"'x' || ({inner})", "pass"), (f"request.object.c && ({inner})", "pass"),
                         (f"'x' && ({inner})", "error"), (f"[{inner}] | [0]", "error"),
                         (f"request.object.list[*].[{inner}]", "error"),
@@ -514,7 +521,7 @@ def test_the_old_object_is_a_map_with_nothing_in_it_where_kyverno_reads_the_rule
     assert _webhook(_policy(_rule(by_default)), old, old, "UPDATE") == {"r": "allowed"}
     assert _webhook(_policy(_rule(by_default)), _probe(), _probe(), "UPDATE") == {"r": "allowed"}
     whole = kc.compile_policy(_policy(_rule(_one("{{ request.oldObject }}", "Equals", "x"))))[0]
-    assert any("reads request.oldObject as a whole" in n for n in whole.notes)
+    assert any("request as a value" in n and "already broke this rule is refused" in n for n in whole.notes)
 
 
 OPERATIONS = json.loads((Path(__file__).parent / "data" / "kyverno_cli_operations.json").read_text(encoding="utf-8"))
@@ -524,7 +531,11 @@ def test_what_kyverno_says_of_an_update_and_a_deletion_is_said_here() -> None:
     same = more = compiled = 0
     for round_ in OPERATIONS["rounds"]:
         for made in round_["rules"]:
-            rule = {"name": "r", "match": PROBE, **{k: made[k] for k in ("preconditions", "validate") if k in made}}
+            rule = {
+                "name": "r",
+                "match": PROBE,
+                **{k: made[k] for k in ("context", "preconditions", "validate") if k in made},
+            }
             c = kc.compile_policy(_policy(rule, action=made["action"]), cli=True)[0]
             compiled += bool(c.objects)
             for operation, answers in made["kyverno"].items() if c.objects else ():
@@ -536,7 +547,7 @@ def test_what_kyverno_says_of_an_update_and_a_deletion_is_said_here() -> None:
                     words = operation == "UPDATE" and theirs == "skip" and "anchor" in json.dumps(fields)
                     assert mine in {"fail", "error"} and ("cannot tell" in why or words), (made, fields, theirs, mine)
                     more += 1
-    assert compiled > 60 and same > 3000 and more < 150, (compiled, same, more)
+    assert compiled > 180 and same > 9000 and more < 520, (compiled, same, more)
 
 
 def test_a_number_past_64_bits_in_a_later_rule_is_read_and_not_an_overflow() -> None:

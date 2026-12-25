@@ -44,7 +44,7 @@ def _totals(broken: Says, compiled: float = 1.0) -> Counter[str]:
             if i >= compiled * len(round_["rules"]):
                 continue
             rule = {"name": "r", "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]},
-                    **{k: made[k] for k in ("preconditions", "validate") if k in made}}  # fmt: skip
+                    **{k: made[k] for k in ("context", "preconditions", "validate") if k in made}}  # fmt: skip
             policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": "p"},
                       "spec": {"validationFailureAction": "Enforce", "background": False, "rules": [rule]}}  # fmt: skip
             c = kc.compile_policy(policy, cli=True)[0]
@@ -52,8 +52,9 @@ def _totals(broken: Says, compiled: float = 1.0) -> Counter[str]:
                 continue
             t[f"{WHAT} rules compiled"] += 1
             for fields, theirs in zip(round_["objects"], made["kyverno"], strict=True):
-                o = {"apiVersion": "kn.test/v1", "kind": "Probe", "metadata": {"name": "o", "namespace": "default"}}
-                kind = parity.judge(theirs, *broken(*kc.status(c, vap.Request({**o, **fields}))))
+                about = {"name": "o", "namespace": "default", **fields.get("metadata", {})}
+                o = {"apiVersion": "kn.test/v1", "kind": "Probe", **fields, "metadata": about}
+                kind = parity.judge(theirs, *broken(*kc.status(c, vap.Request(o))))
                 t[f"{WHAT} pairs compared"] += 1
                 t[f"{WHAT} pairs where Kyverno said {theirs}"] += 1
                 t[f"{WHAT} pairs: {kind}"] += 1

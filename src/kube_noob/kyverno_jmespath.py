@@ -654,7 +654,9 @@ class Writer:
                 if val.where.startswith("!"):  # an entry of the context that cannot be had, asked for only now
                     raise Unwritten(val.where[1:])
                 return val
-            if name == "images":  # see `kyverno_images`: made of the object that is sent, and none is for a deletion
+            if (
+                name == "images"
+            ):  # see `kyverno_image_parts`: made of the object that is sent, and none is for a deletion
                 self.read.add(name)
                 return Val("[]" if self.world.obj_null else "variables.images", miss=True)
             if name in {"serviceAccountName", "serviceAccountNamespace"} and not self.world.cli:
@@ -685,7 +687,9 @@ class Writer:
             return Val("[]", miss=True)
         if cur.where == "configMap":
             if name == "data":
-                return Val("(has(params.data) ? dyn(params.data) : dyn(null))", shape="map?")
+                # One without data is null to Kyverno, to which a condition then often does not hold and lets every
+                # request through. Here it is a map with nothing in it, and what is asked of it an error.
+                return Val("(has(params.data) ? dyn(params.data) : dyn({}))", shape="map")
             if name == "metadata":
                 return Val("params.metadata", where="metadata")
             return Val("[]", miss=True)
