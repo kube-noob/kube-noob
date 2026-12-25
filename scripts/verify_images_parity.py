@@ -23,9 +23,11 @@ What counts:
 - **refused too much**: kube-noob says "not verified" and Kyverno takes the object. None is allowed.
 - **not determined** and rules that are not followed are counted beside Kyverno's answer, and never as agreement.
 Kyverno's command line takes the trusted root for a sigstore bundle from the network, so bundles are asked of cosign 3
-instead (``verify --local-image --trusted-root``), whose sigstore-go is an older version of the library Kyverno has.
-Not made up there is what the two are told otherwise by their own code: timestamps of an RFC 3161 authority, and a
-bundle signed by a key whose log entry has no signed timestamp (Kyverno asks for one, cosign does not).
+instead (``verify --local-image --trusted-root``). Its sigstore-go is not the one Kyverno 1.19.2 has (1.3.0): cosign
+3.1.7 has 1.4.2, and cosign 3.0.6 has 1.1.4, which passes over a log entry it cannot read and an inclusion proof that
+leads nowhere where 1.3.0 and later do not. Against 3.0.6 those two are reported as refused too much. Not made up is
+what Kyverno and cosign are told otherwise by their own code: timestamps of an RFC 3161 authority, and a bundle signed
+by a key whose log entry has no signed timestamp (Kyverno asks for one, cosign does not).
 
 Usage:
   python scripts/verify_images_parity.py --kyverno <kyverno 1.19 binary> [--cosign3 <cosign 3 binary>]
