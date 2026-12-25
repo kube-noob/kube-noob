@@ -503,9 +503,10 @@ def test_an_exception_takes_an_object_out_of_a_rule_and_out_of_the_written_polic
         assert vap.decide(written, [binding], vap.Request(o)).outcome == outcome
     reads_images = {"all": [{"key": "{{ images.containers.c.tag }}", "operator": "Equals", "value": "1"}]}
     exception["spec"]["conditions"] = reads_images
-    assert "whose conditions read the images" in run(rule, [bad], tmp_path, exceptions=[exception])["rules"][0][
-        "notCompiled"
-    ]
+    assert (
+        "whose conditions read the images"
+        in run(rule, [bad], tmp_path, exceptions=[exception])["rules"][0]["notCompiled"]
+    )
 
 
 def test_a_keyless_attestor_with_its_own_roots_and_log_keys_or_with_the_trusted_root_file(tmp_path: Path) -> None:
