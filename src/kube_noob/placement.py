@@ -62,7 +62,7 @@ _HARDWARE = re.compile(
     r"([^/]+/)?(gpus?|spot|preemptible|accelerator|tpu|neuron|gaudi)|os|arch|windows|arm64|sku|kubernetes\.io/(os|arch)|"
     r"nvidia\.com/gpu\..+|cloud\.google\.com/(gke-accelerator|gke-spot|gke-preemptible|gke-provisioning|gke-tpu.*)|"
     r"kubernetes\.azure\.com/scalesetpriority|eks\.amazonaws\.com/(capacityType|compute-type)|"
-    r"karpenter\.sh/(capacity-type|disrupted|disruption|unregistered)|virtual-kubelet\.io/provider|CriticalAddonsOnly|"
+    r"karpenter\.sh/(capacity-type|disrupted|disruption|unregistered)|virtual-kubelet\.io/provider|sandbox\.gke\.io/runtime|CriticalAddonsOnly|"
     r"(ToBeDeletedBy|DeletionCandidateOf)ClusterAutoscaler|.+/agent-not-ready"
 )
 _WHAT_IT_IS = re.compile(r"(beta\.)?kubernetes\.io/(os|arch)")

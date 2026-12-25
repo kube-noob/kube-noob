@@ -247,6 +247,7 @@ def test_what_a_label_does_not_decide() -> None:
         ("nvidia.com/gpu.deploy.driver", "nvidia.com/gpu"), ("kubernetes.io/os", "os"), ("kubernetes.io/arch", "team"),
         ("kubernetes.azure.com/scalesetpriority", "kubernetes.azure.com/scalesetpriority"), ("pool", "example.com/gpu"),
         ("pool", "spot"), ("pool", "cloud.google.com/gke-spot"), ("pool", "karpenter.sh/capacity-type"),
+        ("sandbox.gke.io/runtime", "sandbox.gke.io/runtime"),
     ],
 )  # fmt: skip
 def test_a_label_that_says_what_a_node_is(label: str, taint: str) -> None:
