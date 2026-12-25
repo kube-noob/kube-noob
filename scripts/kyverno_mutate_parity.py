@@ -376,6 +376,8 @@ _PATTERNS = ("*", "?*", "*:latest", "x", "!x", "nginx*", "x | y", ">0", "1", "tr
 
 #: A registry taken off the front of an image and another put there, as the library's rule does it.
 _REGISTRY = "{{ regex_replace_all('^(localhost/|(?:[a-z0-9]+\\\\.)+[a-z0-9]+/)?(.*)$', '%s', 'my.registry/$2' )}}"
+#: An image put together again from its parts.
+_OF_IMAGES = 'r.io/{{ images.WHERE."{{element.name}}".path }}:{{ images.WHERE."{{element.name}}".tag }}'
 #: A variable inside another.
 _WITHIN = ["{{ to_upper('{{ request.object.%s }}') }}", "{{ replace_all('{{request.object.%s}}', 'a', 'b') }}",
            "{{ regex_replace_all('^([a-m]+)?(.*)$', '{{ request.object.%s }}', '${2}-$1$$') }}"]  # fmt: skip
@@ -710,8 +712,7 @@ class Maker:
                 else:
                     shown = ["reg/" + mine, "{{ element.name }}", "Always", "x", _REGISTRY % mine]
                     if where != "volumes":
-                        shown.append('r.io/{{ images.%s."{{element.name}}".path }}:'
-                                     '{{ images.%s."{{element.name}}".tag }}' % (where, where))  # fmt: skip
+                        shown.append(_OF_IMAGES.replace("WHERE", where))
                     content[k] = rng.choice(shown)
             spec: Obj = {where: [content]}
             if rng.random() < 0.2:

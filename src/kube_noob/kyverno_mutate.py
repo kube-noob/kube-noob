@@ -2240,7 +2240,10 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
         if met != str(kcond.TRUE):
             p = names.new("p")
             made = kc.let(p, met, f"({p} == {kcond.ERROR} ? {FAILS} : ({p} == {kcond.FALSE} ? [] : {patch}))")
-        c.expressions.append(f"({made if matched == 'true' else f'({matched}) ? {made} : []'}){_TYPED}")
+        whole = f"({made if matched == 'true' else f'({matched}) ? {made} : []'}){_TYPED}"
+        if len(whole) > kc.MAX_EXPRESSION:
+            raise Refused(f"an expression of {len(whole)} characters, where an API server takes {kc.MAX_EXPRESSION}")
+        c.expressions.append(whole)
 
 
 def compile_policy(
