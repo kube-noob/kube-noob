@@ -3860,6 +3860,52 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="you checked that no kubelet flag and no drop-in file changes what a KubeletConfiguration file says",
     )
+    pku = posub.add_parser(
+        "kubelet",
+        help="What a node's kubelet really runs with: its file, drop-in files and flags added up, and held to what "
+        "runs and what was declared",
+        description="A kubelet's settings come from the file its --config names, the .conf files under its "
+        "--config-dir and its flags, and the last one wins. This adds copies of them up as the kubelet does. It says "
+        "where each setting comes from, which ones do not count, which files are never read, and whether that leaves "
+        "the node open. With --configz it says whether the running kubelet uses it, and with --declared whether it is "
+        "what OpenShift's MachineConfig or kubeadm's ConfigMap asks for. Offline: it reads files only and runs nothing "
+        "on a node. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 5 not determined. Example: "
+        "kube-noob posture kubelet --cmdline cmdline --kubelet-config config.yaml --drop-ins kubelet.conf.d/ "
+        "--configz configz.json",
+    )
+    pku.add_argument(
+        "--cmdline",
+        default=None,
+        metavar="FILE",
+        help="the kubelet's command line, on the node: cat /proc/$(pidof kubelet)/cmdline",
+    )
+    pku.add_argument(
+        "--kubelet-config", default=None, metavar="FILE", help="a copy of the file the kubelet's --config names"
+    )
+    pku.add_argument(
+        "--drop-ins", default=None, metavar="DIR", help="a copy of the directory the kubelet's --config-dir names"
+    )
+    pku.add_argument(
+        "--configz",
+        default=None,
+        metavar="FILE",
+        help="what the running kubelet uses: the saved answer of /api/v1/nodes/NODE/proxy/configz",
+    )
+    pku.add_argument(
+        "--declared",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="what was declared for the node: the MachineConfig its annotation currentConfig names, kubeadm's "
+        "ConfigMap kubelet-config, or a KubeletConfiguration; repeat",
+    )
+    pku.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
     pnd.add_argument(
         "--accept",
         action="append",
@@ -8458,6 +8504,75 @@ def _posture_nodes(a: argparse.Namespace, fmt: str) -> int:
     return nodes.exit_code(report)
 
 
+def _drop_ins(folder: str) -> list[tuple[str, Any]]:
+    """Every file under a copy of the kubelet's drop-in directory, in the order the kubelet walks it: by name, a folder
+    in the place of its name. What is no YAML counts only where the kubelet reads it."""
+    from kube_noob.errors import InputTooLarge, ManifestError
+    from kube_noob.yamlio import load_documents
+
+    root = Path(folder)
+    if not root.is_dir():
+        raise ConfigError(f"{folder} is not a directory")
+    out: list[tuple[str, Any]] = []
+    linked: set[Path] = set()  # files that are read by the name of a link to them
+    waiting = [root]
+    while waiting:
+        at = waiting.pop()
+        if at.is_dir() and not at.is_symlink():
+            waiting += sorted(at.iterdir(), key=lambda p: os.fsencode(p.name), reverse=True)
+            continue
+        if len(out) >= 1000:
+            raise ConfigError(f"{folder} holds more than 1000 files")
+        name = at.relative_to(root).as_posix() if at != root else at.name
+        docs = None
+        # A link inside the directory is read, as in one that is made of a ConfigMap; one that leads out is not.
+        if at.is_file() and at.resolve().is_relative_to(root.resolve()):
+            if at.is_symlink() and at.name.endswith(".conf"):
+                linked.add(at.resolve())
+            try:
+                held = _read(str(at))
+                if at.name.endswith(".conf") or "KubeletConfiguration" in held:
+                    docs = load_documents(held)
+            except (ManifestError, UnicodeDecodeError) as exc:
+                if at.name.endswith(".conf") or isinstance(exc, InputTooLarge):
+                    raise
+        out.append((name, docs))
+    return [(n, d) for n, d in out if n.endswith(".conf") or not linked or (root / n).resolve() not in linked]
+
+
+def _posture_kubelet(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture kubelet` (G653)."""
+    from kube_noob import kubelet
+    from kube_noob.yamlio import load_documents
+
+    if not (a.cmdline or a.kubelet_config or a.drop_ins):
+        raise ConfigError(
+            "give the kubelet's command line with --cmdline, its file with --kubelet-config, its drop-in directory "
+            "with --drop-ins, or several of them"
+        )
+    from kube_noob.containment import budget
+
+    fewer = "give the files of one kubelet"
+    advice = dict.fromkeys(("object", "YAML node", "byte", "time"), fewer)
+    with budget.applied(2_000, 60, owner="posture kubelet", advice=advice, max_bytes=16_000_000):
+        line = None
+        if a.cmdline:  # its bytes may be no text
+            line = _read("-") if a.cmdline == "-" else Path(a.cmdline).read_bytes().decode("utf-8", "surrogateescape")
+        given = kubelet.Sources(
+            cmdline=line,
+            config=(a.kubelet_config, load_documents(_read(a.kubelet_config))) if a.kubelet_config else None,
+            dropins=_drop_ins(a.drop_ins) if a.drop_ins else None,
+            running=(a.configz, load_documents(_read(a.configz))) if a.configz else None,
+            wanted=[(f, load_documents(_read(f))) for f in a.declared],
+        )
+        report = kubelet.report(given, a.accept)
+    if a.format == "text":
+        _tprint(kubelet.text(report))
+    else:
+        _emit(report, fmt)
+    return kubelet.exit_code(report)
+
+
 def _posture_guards(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture guards` (G619)."""
     from kube_noob import guards
@@ -8659,6 +8774,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _posture_netpol(a, fmt)
     whole = {
         "nodes": _posture_nodes,
+        "kubelet": _posture_kubelet,
         "guards": _posture_guards,
         "lowered": _posture_lowered,
         "one-node": _posture_one_node,
