@@ -1426,6 +1426,16 @@ def _action(policy: Obj, rule: Obj) -> str:
 
 
 def _unsupported(policy: Obj, rule: Obj) -> None:
+    rules = [
+        ("a rule of the policy", r.get("name"))
+        for r in (policy.get("spec") or {}).get("rules") or []
+        if isinstance(r, dict)
+    ]
+    for whose, name in [("the policy", (policy.get("metadata") or {}).get("name")), *rules]:
+        if not isinstance(name, str) or not name:
+            # Kyverno's reader takes `n` and `1` for a truth value and a number, and then none of the policy.
+            said = "no name" if name is None or name == "" else f"the name {name!r}, which is no text without quotes"
+            raise Refused(f"{whose} has {said}, and Kyverno does not take it")
     spec, validate = policy.get("spec") or {}, rule.get("validate") or {}
     if spec.get("validationFailureActionOverrides") or validate.get("failureActionOverrides"):
         raise Refused("an action that changes by namespace (validationFailureActionOverrides)")

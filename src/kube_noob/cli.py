@@ -3558,9 +3558,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "compile",
         help="Kyverno's legacy validate rules as ValidatingAdmissionPolicies of Kubernetes itself, rule by rule",
         description="Kyverno 1.20 no longer runs ClusterPolicy and Policy. This compiles each of their validate rules "
-        "(validate.cel, pattern and anyPattern, with match and exclude, anchors and the rules Kyverno writes for pod "
-        "controllers) into a ValidatingAdmissionPolicy and its binding that decide as Kyverno 1.19 does, with nothing "
-        "to install. A rule is compiled exactly or not at all: what is not compiled is listed with the reason. Nothing "
+        "(validate.cel, pattern, anyPattern, deny and foreach, with match and exclude, preconditions, context, anchors "
+        "and the rules Kyverno writes for pod controllers) into a ValidatingAdmissionPolicy and its binding that "
+        "decide as Kyverno 1.19 does, with nothing to install. A rule is compiled exactly or not at all: what is not "
+        "compiled is listed with the reason. Nothing "
         "is applied. Exit codes: 0 every validate rule is compiled, 1 at least one is not (the others are still "
         "written), 2 a usage error. Example: kube-noob policy compile -f policies/ -o admission.yaml",
     )

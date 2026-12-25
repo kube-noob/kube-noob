@@ -832,6 +832,21 @@ def test_a_new_object_with_the_words_kyverno_reads_its_errors_by_is_refused_on_p
     )
 
 
+@pytest.mark.parametrize("name", [None, "", 1, False])
+def test_a_policy_or_a_rule_whose_name_is_no_text_is_refused(name: Any) -> None:
+    """`name: n` is false to Kyverno's reader, and its command line then runs none of the policy's rules."""
+    rule = {"name": "r", "match": {"any": [{"resources": {"kinds": ["Pod"]}}]}}
+    rule["validate"] = {"message": "m", "pattern": {"spec": {"hostname": "x"}}}
+    for policy_name, rule_name in ((name, "r"), ("p", name)):
+        policy = {
+            "kind": "ClusterPolicy",
+            "metadata": {"name": policy_name},
+            "spec": {"rules": [{**rule, "name": rule_name}]},
+        }
+        got = kc.compile_policy(policy)
+        assert got and all("Kyverno does not take it" in str(c.refused) and not c.objects for c in got)
+
+
 def test_a_rule_that_also_mutates_or_asks_for_background_requests_is_refused() -> None:
     # These refusals once stood behind the return of another function, where nothing reached them.
     for more, why in (({"mutate": {"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}}, "a mutate rule"),
