@@ -4079,6 +4079,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "and not counted; repeat",
     )
 
+    ppl = posub.add_parser(
+        "placement",
+        help="Where pods may land, and whether what should keep them apart does",
+        description="Reads exported nodes, pods, workloads, RuntimeClasses and Services, and says which workloads may "
+        "run on control-plane nodes, which rest their isolation on a label that a node may set on itself, which "
+        "RuntimeClass is a sandbox in name only or missing on a node, which pods were started from a file on a node, "
+        "and what listens at a node's public address. Offline: it reads files only. Exit codes: 0 nothing found, 1 at "
+        "least one finding, 2 a usage error, 4 more objects than it reads, 5 not determined. Example: kubectl get "
+        "nodes,pods,deployments,daemonsets,statefulsets,services,runtimeclasses -A -o yaml > export.yaml; kube-noob "
+        "posture placement -f export.yaml",
+    )
+    ppl.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    ppl.add_argument(
+        "--containerd",
+        default=None,
+        metavar="FILE",
+        help="the output of `containerd config dump` on a node: what each handler of a RuntimeClass starts",
+    )
+    ppl.add_argument("--crio", default=None, metavar="FILE", help="the same from CRI-O: `crio status config`")
+    ppl.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
+
     pap = posub.add_parser(
         "applied",
         help="What the kernel really applies to each container, against what its manifest asks for",
@@ -8625,6 +8652,22 @@ def _posture_kubelet(a: argparse.Namespace, fmt: str) -> int:
     return kubelet.exit_code(report)
 
 
+def _dump(path: str | None) -> tuple[str, str] | None:
+    """A file as it is: bytes that are no UTF-8 are for the report to say, which then does not judge it."""
+    if not path:
+        return None
+    if path == "-":
+        return path, _read(path)
+    at = Path(path)
+    if not (at.is_file() or at.is_fifo()):  # a pipe is what the shell gives for <(ssh node ...)
+        raise ConfigError(f"{path} is no file that can be read")
+    with at.open("rb") as f:
+        held = f.read(8_000_001)
+    if len(held) > 8_000_000:
+        raise ConfigError(f"{path} is larger than 8 MB")
+    return path, held.decode("utf-8", "surrogateescape")
+
+
 def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture runtime` (G654)."""
     from kube_noob import node_runtime
@@ -8638,21 +8681,6 @@ def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
         )
     if (a.crictl_info or a.hosts) and not a.containerd:
         raise ConfigError("--crictl-info and --hosts go with --containerd")
-
-    def text(path: str | None) -> tuple[str, str] | None:
-        """A file as it is: bytes that are no UTF-8 are for the report to say, which then does not judge it."""
-        if not path:
-            return None
-        if path == "-":
-            return path, _read(path)
-        at = Path(path)
-        if not (at.is_file() or at.is_fifo()):  # a pipe is what the shell gives for <(ssh node ...)
-            raise ConfigError(f"{path} is no file that can be read")
-        with at.open("rb") as f:
-            held = f.read(8_000_001)
-        if len(held) > 8_000_000:
-            raise ConfigError(f"{path} is larger than 8 MB")
-        return path, held.decode("utf-8", "surrogateescape")
 
     images = list(a.image)
     for _, manifests in _yaml_files(a.file) if a.file else []:
@@ -8680,7 +8708,7 @@ def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
                     raise ConfigError(f"{at} is no file that can be read")
                 held[folder.name] = None
                 continue
-            held[folder.name] = (text(str(at)) or ("", ""))[1]
+            held[folder.name] = (_dump(str(at)) or ("", ""))[1]
         if (root / "hosts.toml").exists() or (not any(held.values()) and any(root.glob("*/*/hosts.toml"))):
             raise ConfigError(f"{given} is not the directory config_path names: that one holds a directory for each "
                               "registry, and hosts.toml in there")  # fmt: skip
@@ -8688,12 +8716,12 @@ def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
 
     report = node_runtime.report(
         node_runtime.Sources(
-            containerd=text(a.containerd),
-            info=text(a.crictl_info),
-            crio=text(a.crio),
+            containerd=_dump(a.containerd),
+            info=_dump(a.crictl_info),
+            crio=_dump(a.crio),
             hosts=[hosts(f) for f in a.hosts],
-            registries=[held for f in a.registries if (held := text(f))],
-            policy=text(a.signature_policy),
+            registries=[held for f in a.registries if (held := _dump(f))],
+            policy=_dump(a.signature_policy),
             images=images,
         ),
         a.accept,
@@ -8751,6 +8779,23 @@ def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:
     else:
         _emit(report, fmt)
     return onenode.exit_code(report)
+
+
+def _posture_placement(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture placement` (G656)."""
+    from kube_noob import placement
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    given = placement.Sources(files, _dump(a.containerd), _dump(a.crio))
+    report = placement.report(given, a.accept)
+    if a.format == "text":
+        _tprint(placement.text(report))
+    else:
+        _emit(report, fmt)
+    return placement.exit_code(report)
 
 
 def _lines(path: str) -> Iterable[str]:
@@ -8911,6 +8956,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "guards": _posture_guards,
         "lowered": _posture_lowered,
         "one-node": _posture_one_node,
+        "placement": _posture_placement,
         "off-switch": _posture_off_switch,
         "applied": _posture_applied,
         "images": _posture_images,
