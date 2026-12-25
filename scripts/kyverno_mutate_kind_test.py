@@ -134,6 +134,22 @@ def pod_overlay(rng: random.Random) -> Obj:
     return out
 
 
+def pod_operations(rng: random.Random) -> str:
+    """A ``patchesJson6902`` of one to three operations on fields a Pod has. Without variables each is a mutation of
+    its own, and the API server reads the Pod back into its kind between two of them."""
+    some = [
+        {"op": "add", "path": f"/metadata/labels/{rng.choice(['a', 'q', 'r'])}", "value": rng.choice(["x", "new"])},
+        {"op": "add", "path": f"/metadata/annotations/{rng.choice(['a', 'k~1v'])}", "value": "set"},
+        {"op": "add", "path": "/spec/containers/0/args/-", "value": "last"},
+        {"op": "replace", "path": "/spec/containers/0/image", "value": "busybox:2"},
+        {"op": "add", "path": f"/spec/containers/{rng.choice([0, 1])}/env/-", "value": {"name": "n", "value": "v"}},
+        {"op": "add", "path": "/spec/nodeSelector/z", "value": "set"},
+        {"op": "remove", "path": f"/metadata/labels/{rng.choice(['a', 'b'])}"},
+        {"op": "add", "path": "/spec/containers/0/securityContext/runAsNonRoot", "value": True},
+    ]
+    return json.dumps(rng.sample(some, rng.choice([1, 2, 2, 3])))
+
+
 def stripped(o: Any) -> Any:
     made = copy.deepcopy(o)
     for word in _SERVER_SETS:
@@ -193,6 +209,40 @@ def main() -> int:
         return 2
     time.sleep(3)
     plurals = {"MutThing": "mutthings", "MutFree": "mutfrees"}
+    space = {"apiVersion": "v1", "kind": "Namespace",
+             "metadata": {"name": ON, "labels": {"kubernetes.io/metadata.name": ON}}}  # fmt: skip
+
+    def settle(said: Any, took: bool, got: Any, row: dict[str, Any], kind: str, word: str) -> None:
+        row.update(files=said.outcome, why=said.why, server=got if not took else stripped(got),
+                   expected=stripped(said.object))  # fmt: skip
+        if said.outcome == "undetermined":
+            totals[word + "cannot say"] += 1
+        elif said.outcome == "refused":
+            totals[word + ("same: refused" if not took else "DIFFERS: the server took what the files refuse")] += 1
+            if took:
+                listed.append(row)
+        elif not took:
+            # A patch that leaves what the kind does not take is refused by the server, and the files do not know
+            # the kind: the object the files leave is sent as it is, and has to be refused too.
+            plain = stripped(said.object)
+            plain["metadata"].pop("namespace", None)
+            valid, _ = dry_run(plain, OFF)
+            totals[word + ("same: an object the server takes from nobody" if not valid
+                           else "DIFFERS: the server refused")] += 1  # fmt: skip
+            if valid:
+                listed.append(row)
+        else:
+            mine, theirs = stripped(said.object), stripped(got)
+            if kind == "Pod":
+                agree = within(mine, theirs)
+            else:
+                # The metadata of every kind is the API server's own type: an empty list in it is gone.
+                agree = within(mine.pop("metadata"), theirs.pop("metadata")) and same(mine, theirs)
+            changed = said.outcome == "mutated"
+            totals[word + (("same: changed" if changed else "same: as it was") if agree else "DIFFERS")] += 1
+            if not agree:
+                listed.append(row)
+
     try:
         for n in range(a.rounds):
             maker = Maker(a.seed + n)
@@ -206,7 +256,9 @@ def main() -> int:
                 prefix = f"r{a.seed + n}p{p}"  # of this round alone: a policy of the round before may still be there
                 for rule in policy["spec"]["rules"]:
                     rule["match"] = {"any": [{"resources": {"kinds": [real], "names": [f"{prefix}-*"]}}]}
-                    if kind == "Pod":
+                    if kind == "Pod" and rng.random() < 0.3:
+                        rule["mutate"] = {"patchesJson6902": pod_operations(rng)}
+                    elif kind == "Pod":
                         rule["mutate"] = {"patchStrategicMerge": pod_overlay(rng)}
                 compiled = km.compile_policy(policy, plurals, version=api)
                 if any(c.refused for c in compiled.rules) or not compiled.objects:
@@ -247,38 +299,34 @@ def main() -> int:
                         totals["objects the server does not take at all"] += 1
                         continue
                     shown = {**plain, "metadata": {**plain["metadata"], "namespace": ON}}
-                    space = {"apiVersion": "v1", "kind": "Namespace",
-                             "metadata": {"name": ON, "labels": {"kubernetes.io/metadata.name": ON}}}  # fmt: skip
                     asked = vap.Request(shown, namespace=space, user={"username": "", "groups": []})
                     said = mutating.mutate(compiled.objects[0], compiled.objects[1:], asked)
                     took, got = dry_run(o, ON)
-                    row = {"policy": policy, "object": o, "files": said.outcome, "why": said.why,
-                           "server": got if not took else stripped(got), "expected": stripped(said.object)}  # fmt: skip
-                    if said.outcome == "undetermined":
-                        totals["cannot say"] += 1
-                    elif said.outcome == "refused":
-                        totals["same: refused" if not took else "DIFFERS: the server took what the files refuse"] += 1
-                        if took:
-                            listed.append(row)
-                    elif not took:
-                        # A patch that leaves what the kind does not take is refused by the server, and the files do
-                        # not know the kind: the object the files leave is sent as it is, and has to be refused too.
-                        valid, _ = dry_run(stripped(said.object), OFF)
-                        totals["same: an object the server takes from nobody" if not valid
-                               else "DIFFERS: the server refused"] += 1  # fmt: skip
-                        if valid:
-                            listed.append(row)
-                    else:
-                        mine, theirs = stripped(said.object), stripped(got)
-                        if kind == "Pod":
-                            agree = within(mine, theirs)
-                        else:
-                            # The metadata of every kind is the API server's own type: an empty list in it is gone.
-                            agree = within(mine.pop("metadata"), theirs.pop("metadata")) and same(mine, theirs)
-                        changed = said.outcome == "mutated"
-                        totals[("same: changed" if changed else "same: as it was") if agree else "DIFFERS"] += 1
-                        if not agree:
-                            listed.append(row)
+                    settle(said, took, got, {"policy": policy, "object": o}, kind, "")
+                # One object of each made-up kind is stored and then changed: the policy is asked on UPDATE too,
+                # with the stored object as the old one.
+                if kind == "Pod" or not things:
+                    continue
+                first = things[0]
+                code, out, _ = kubectl("create", "-o", "json", "-f", "-", stdin=json.dumps(
+                    {**first, "metadata": {**first["metadata"], "namespace": ON}}))  # fmt: skip
+                if code != 0:
+                    totals["update: the object could not be stored first"] += 1
+                    continue
+                stored = json.loads(out)
+                sent = {**first, "metadata": {"name": first["metadata"]["name"], "namespace": ON,
+                                               "labels": {"changed": "yes"},
+                                               "resourceVersion": stored["metadata"]["resourceVersion"]}}  # fmt: skip
+                carried = {"uid", "creationTimestamp", "generation"}
+                kept = {k: v for k, v in stored["metadata"].items() if k in carried}
+                shown = {**sent, "metadata": {**kept, **sent["metadata"]}}
+                asked = vap.Request(shown, old=stored, operation="UPDATE", namespace=space,
+                                    user={"username": "", "groups": []})  # fmt: skip
+                said = mutating.mutate(compiled.objects[0], compiled.objects[1:], asked)
+                code, out, err = kubectl("replace", "--dry-run=server", "-o", "json", "-f", "-",
+                                         stdin=json.dumps(sent))  # fmt: skip
+                settle(said, code == 0, json.loads(out) if code == 0 else err.strip()[-300:],
+                       {"policy": policy, "object": sent, "old": stored}, kind, "update: ")  # fmt: skip
             if not a.keep:
                 kubectl("delete", "--wait=false", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List",
                                                                               "items": applied}))  # fmt: skip
@@ -293,11 +341,11 @@ def main() -> int:
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump({"totals": totals, "listed": listed}, f, indent=1)
-    decided = sum(v for k, v in totals.items() if k.startswith("same"))
+    decided = sum(v for k, v in totals.items() if "same" in k)
     if not decided:
         print("nothing was compared", file=sys.stderr)
         return 1
-    return 1 if any(k.startswith(("DIFFERS", "POLICIES")) for k in totals) else 0
+    return 1 if any("DIFFERS" in k or k.startswith("POLICIES") for k in totals) else 0
 
 
 if __name__ == "__main__":
