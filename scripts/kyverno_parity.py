@@ -31,8 +31,8 @@ from typing import Any
 
 import yaml
 
+from kube_noob import cel, vap
 from kube_noob import kyverno_compile as kc
-from kube_noob import vap
 from kube_noob.goyaml import GoLoader
 
 Obj = dict[str, Any]
@@ -55,9 +55,12 @@ def space_of(o: Obj) -> str:
     return str(said) if said else ("default" if namespaced(o) else "")
 
 
-def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | None, exceptions: Path | None = None
-           ) -> dict[Key, str] | str:  # fmt: skip
-    """What `kyverno apply` says of each rule and object, or the reason it said nothing."""
+def oracle(
+    kyverno: str, policy: Path, resources: list[Path], values: Path | None, exceptions: Path | None = None,
+    messages: dict[Key, str] | None = None,
+) -> dict[Key, str] | str:  # fmt: skip
+    """What `kyverno apply` says of each rule and object, or the reason it said nothing. Its messages are put into
+    ``messages``."""
     cmd = [kyverno, "apply", str(policy), "--policy-report", "--output-format", "json"]
     if exceptions is not None:
         cmd += ["--exception", str(exceptions)]
@@ -83,6 +86,8 @@ def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | Non
             key = (str(r.get("policy")), str(r.get("rule")), str(res.get("kind")), str(res.get("namespace") or ""),
                    str(res.get("name")))  # fmt: skip
             out[key] = "twice" if key in out and out[key] != r.get("result") else str(r.get("result"))
+            if messages is not None:
+                messages[key] = str(r.get("message") or "")
     return out
 
 
@@ -742,7 +747,7 @@ def ask_test(
     values = {"apiVersion": "cli.kyverno.io/v1alpha1", "kind": "Values", "metadata": {"name": "v"},
               "globalValues": {"request.operation": operation}}  # fmt: skip
     (where / "values.yaml").write_text(json.dumps(values), encoding="utf-8")
-    expected = [{"policy": p["metadata"]["name"], "rule": "r", "kind": "Probe", "resources": [o["metadata"]["name"]],
+    expected = [{"policy": p["metadata"]["name"], "rule": "r", "kind": o["kind"], "resources": [o["metadata"]["name"]],
                  "result": "pass"} for p in policies for o in objects]  # fmt: skip
     test = {"apiVersion": "cli.kyverno.io/v1alpha1", "kind": "Test", "metadata": {"name": "t"}, "results": expected,
             "policies": ["policy.yaml"], "resources": ["resources.yaml"], "variables": "values.yaml"}  # fmt: skip
@@ -861,6 +866,491 @@ def fuzz_conditions(
             record.append({"seed": seed + n, "rules": kept, "objects": bare})
 
 
+# -- the Pod Security Standards ----------------------------------------------------------------------------------------
+
+_APPARMOR = "container.apparmor.security.beta.kubernetes.io/"
+_SECCOMP = "container.seccomp.security.alpha.kubernetes.io/"
+#: For each control a policy can name: the fields it reads, on the pod and in a container, and values worth excluding.
+STANDARDS: dict[str, tuple[list[str], list[str], list[str]]] = {
+    "HostProcess": (["spec.securityContext.windowsOptions.hostProcess"],
+                    ["securityContext.windowsOptions.hostProcess"], ["true", "false", "t*"]),
+    "Host Namespaces": (["spec.hostNetwork", "spec.hostPID", "spec.hostIPC"], [], ["true", "false", "*"]),
+    "Privileged Containers": ([], ["securityContext.privileged"], ["true", "false", "tru?"]),
+    "Capabilities": ([], ["securityContext.capabilities.add", "securityContext.capabilities.drop"],
+                     ["NET_ADMIN", "SYS_*", "KILL", "*", "CHOWN", "NET_*"]),
+    "HostPath Volumes": (["spec.volumes[*].hostPath"], [], ["/var/*", "/etc", "/", "*"]),
+    "Host Ports": ([], ["ports[*].hostPort"], ["80", "443", "8*", "?0", "*"]),
+    "AppArmor": (["spec.securityContext.appArmorProfile.type", "metadata.annotations",
+                  f"metadata.annotations[{_APPARMOR}app*]", f"metadata.annotations[{_APPARMOR}web]",
+                  f"metadata.annotations[{_APPARMOR}app1]"],
+                 ["securityContext.appArmorProfile.type"], ["Unconfined", "unconfined", "*", "local*"]),
+    "SELinux": ([f"spec.securityContext.seLinuxOptions.{part}" for part in ("type", "user", "role")],
+                [f"securityContext.seLinuxOptions.{part}" for part in ("type", "user", "role")],
+                ["spc_t", "sys*", "container_engine_t", "*"]),
+    "/proc Mount Type": ([], ["securityContext.procMount"], ["Unmasked", "Un*", "Default"]),
+    "Seccomp": (["spec.securityContext.seccompProfile.type", "spec.containers[*].securityContext.seccompProfile.type"],
+                ["securityContext.seccompProfile.type"], ["Unconfined", "Un*", "Localhost", "*"]),
+    "Sysctls": (["spec.securityContext.sysctls[*].name"], [],
+                ["kernel.msgmax", "kernel.*", "net.core.somaxconn", "net.*", "*"]),
+    "Volume Types": (["spec.volumes[*].hostPath", "spec.volumes[*].nfs", "spec.volumes[*].iscsi",
+                      "spec.volumes[*].unknown", "spec.volumes[*]"], [], ["x", "*"]),
+    "Privilege Escalation": ([], ["securityContext.allowPrivilegeEscalation"], ["true", "nil", "false", "*"]),
+    "Running as Non-root": (["spec.securityContext.runAsNonRoot", "spec.containers[*].securityContext.runAsNonRoot"],
+                            ["securityContext.runAsNonRoot"], ["false", "true", "*"]),
+    "Running as Non-root user": (["spec.securityContext.runAsUser"], ["securityContext.runAsUser"], ["0", "1000", "*"]),
+}  # fmt: skip
+_ONLY_IMAGES = {"Capabilities", "Privileged Containers", "Host Ports", "/proc Mount Type", "Privilege Escalation"}
+_NO_IMAGES = {"Host Namespaces", "HostPath Volumes", "Sysctls", "Volume Types"}
+_RESTRICTED = {"Volume Types", "Privilege Escalation", "Running as Non-root", "Running as Non-root user"}
+#: What Kyverno's message calls each control, and the names of the policy's variables for it.
+REASON_OF = {
+    "privileged": ["privileged"], "hostPort": ["hostPorts"], "procMount": ["procMount"],
+    "non-default capabilities": ["capabilitiesBaseline"], "hostProcess": ["windowsHostProcess"],
+    "seLinuxOptions": ["seLinuxOptions"], "host namespaces": ["hostNamespaces"],
+    "hostPath volumes": ["hostPathVolumes"], "forbidden sysctls": ["sysctls"],
+    "forbidden AppArmor profile": ["appArmorProfile"], "forbidden AppArmor profiles": ["appArmorProfile"],
+    "seccompProfile": ["seccompBaseline", "seccompRestricted"], "probe or lifecycle host": ["hostProbes"],
+    "restricted volume types": ["restrictedVolumes"], "allowPrivilegeEscalation != false": ["allowPrivilegeEscalation"],
+    "unrestricted capabilities": ["capabilitiesRestricted"], "runAsNonRoot != true": ["runAsNonRoot"],
+    "runAsUser=0": ["runAsUser"],
+}  # fmt: skip
+#: A record keeps one letter for what Kyverno said of an object, and a point where it was not asked.
+WORDS = {"pass": "p", "fail": "f", "skip": "s", "error": "e", "not matched": "n", None: "."}
+IMAGES = ["nginx", "nginx:1.27", "ghcr.io/x/app:1", "redis:7", "busybox", "docker.io/library/redis"]
+PATTERNS_OF_IMAGES = ["nginx*", "nginx", "*", "redis*", "*/x/*", "busybox", "*redis:?", "none", "ghcr.io/x/app:1"]
+
+
+class Pods:
+    """Made-up ``podSecurity`` rules, and made-up pods that meet the standards but for a control or two.
+
+    The rules of a round and its pods are drawn to the same few controls, so that what a rule leaves out is there."""
+
+    def __init__(self, seed: int, versions: list[str | None] | None = None) -> None:
+        import random
+
+        self.r = random.Random(seed)  # noqa: S311  # made-up test data, and the seed is what makes a pair again
+        self.versions = versions or [None, "latest", "latest", *(f"v1.{n}" for n in range(19, 33))]
+        self.drawn = self.r.sample(sorted(STANDARDS), 5)
+
+    def control(self) -> str:
+        return self.r.choice(self.drawn if self.r.random() < 0.8 else sorted(STANDARDS))
+
+    # -- rules
+
+    def exclude(self, level: str | None) -> Obj:
+        r, control = self.r, self.control()
+        while level == "baseline" and control in _RESTRICTED:
+            control = r.choice(sorted(STANDARDS))
+        of_pod, of_container, values = STANDARDS[control]
+        made: Obj = {"controlName": control}
+        images = control in _ONLY_IMAGES or (control not in _NO_IMAGES and r.random() < 0.55)
+        if images:
+            made["images"] = [r.choice(PATTERNS_OF_IMAGES) for _ in range(r.choice([1, 1, 2, 3]))]
+        if r.random() < 0.5:
+            paths = [f"spec.{r.choice(['containers', 'containers', 'initContainers', 'ephemeralContainers'])}[*].{p}"
+                     for p in of_container] if images else of_pod  # fmt: skip
+            every = [p for a, b, _ in STANDARDS.values() for p in [*a, *(f"spec.containers[*].{q}" for q in b)]]
+            made["restrictedField"] = r.choice(paths if r.random() < 0.9 else every)
+            made["values"] = [r.choice(values) for _ in range(r.choice([1, 1, 2]))]
+            if r.random() < 0.1:
+                made["values"] = [r.choice(["nothing", "", "*", "?*"])]
+        return made
+
+    def exception(self, policy: Obj, objects: list[Obj]) -> Obj:
+        """An exception for some of the objects: from the whole rule, or from the controls it names."""
+        r = self.r
+        rule = policy["spec"]["rules"][0]
+        named = r.sample([str(o["metadata"]["name"]) for o in objects], len(objects) * 2 // 3)
+        spec: Obj = {
+            "exceptions": [{"policyName": policy["metadata"]["name"], "ruleNames": ["*"]}],
+            "match": {"any": [{"resources": {"kinds": ["*"], "names": named}}]},
+        }
+        if r.random() < 0.8:
+            level = rule["validate"]["podSecurity"].get("level")
+            spec["podSecurity"] = [self.exclude(level) for _ in range(r.choice([1, 2, 3, 6]))]
+        about = {"name": f"e-{policy['metadata']['name']}", "namespace": "default"}
+        return {"apiVersion": "kyverno.io/v2", "kind": "PolicyException", "metadata": about, "spec": spec}
+
+    def standard(self) -> Obj:
+        r = self.r
+        level = r.choice(["baseline"] * 6 + ["restricted"] * 10 + ["privileged", None])
+        made: Obj = {} if level is None else {"level": level}
+        version = r.choice(self.versions)
+        if version is not None or level is None:
+            made["version"] = version or "latest"
+        excludes = [self.exclude(level) for _ in range(r.choice([0, 1, 1, 2, 2, 3, 4]))]
+        if excludes and r.random() < 0.3:  # a second exclude of the same control, as the documentation has it
+            again = self.exclude(level)
+            excludes.insert(r.randint(0, len(excludes)), again)
+            if r.random() < 0.6 and excludes[0]["controlName"] not in _ONLY_IMAGES | _NO_IMAGES:
+                excludes.append({"controlName": excludes[0]["controlName"], "images": [r.choice(PATTERNS_OF_IMAGES)]})
+                excludes.insert(0, {"controlName": excludes[0]["controlName"]})
+        if excludes:
+            made["exclude"] = excludes
+        return made
+
+    def rule(self) -> Obj:
+        r = self.r
+        kinds = r.choice([["Pod"]] * 12 + [["Pod", "Deployment", "CronJob"], ["Deployment", "StatefulSet"], ["CronJob"],
+                                          ["apps/v1/Deployment", "Pod", "v1/Service"], ["Job", "Service"]])  # fmt: skip
+        rule: Obj = {"name": "r", "match": {"any": [{"resources": {"kinds": kinds}}]},
+                     "validate": {"podSecurity": self.standard()}}  # fmt: skip
+        if r.random() < 0.5:
+            rule["validate"]["message"] = "no"
+        if r.random() < 0.1:
+            by = r.choice([{"names": ["o1*"]}, {"namespaces": ["other"]}, {"selector": {"matchLabels": {"app": "a"}}}])
+            rule["exclude"] = {"any": [{"resources": {"kinds": kinds, **by}}]}
+        if r.random() < 0.12:
+            key, value = r.choice([
+                ("{{ request.object.metadata.labels.app || '' }}", "a"), ("{{ request.object.metadata.name }}", "o*"),
+                ("{{ request.object.metadata.labels.app }}", "a"), ("{{ request.operation }}", "CREATE"),
+                ("{{ kind }}", "Pod"),
+            ])  # fmt: skip
+            if "kind" in key:
+                rule["context"] = [{"name": "kind", "variable": {"jmesPath": "request.object.kind"}}]
+            rule["preconditions"] = {"all": [{"key": key, "operator": r.choice(["Equals", "NotEquals"]),
+                                              "value": value}]}  # fmt: skip
+            if "operation" in key:
+                rule["preconditions"]["all"][0]["operator"] = "Equals"
+        if r.random() < 0.15:
+            rule["validate"]["allowExistingViolations"] = False
+        if r.random() < 0.2:
+            rule["validate"]["failureAction"] = r.choice(["Enforce", "Audit"])
+        return rule
+
+    def policies(self, many: int) -> list[Obj]:
+        return [{"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": f"p{i}"},
+                 "spec": {"validationFailureAction": self.r.choice(["Enforce", "Enforce", "Audit"]),
+                          "background": False, "rules": [self.rule()]}} for i in range(many)]  # fmt: skip
+
+    # -- pods
+
+    def pod(self) -> tuple[Obj, dict[str, Any]]:
+        """The spec of a pod, and its annotations."""
+        r = self.r
+        spec: Obj = {"securityContext": {}}
+        annotations: dict[str, Any] = {}
+        names = r.sample(["app1", "app2", "web", "db", "side", "x3", "fake"], 6)
+        for where, many in (("initContainers", [0, 0, 1, 2]), ("containers", [1, 1, 2, 3]),
+                            ("ephemeralContainers", [0, 0, 0, 1])):  # fmt: skip
+            made = [{"name": names.pop(), "image": r.choice(IMAGES),
+                     "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}}
+                    for _ in range(min(r.choice(many), len(names)))]  # fmt: skip
+            if made:
+                spec[where] = made
+        for key, value in (("runAsNonRoot", True), ("seccompProfile", {"type": "RuntimeDefault"})):
+            for c in [spec] if r.random() < 0.7 else self._containers(spec):
+                c["securityContext"][key] = json.loads(json.dumps(value))
+        for control in {self.control() for _ in range(r.choice([0, 1, 1, 1, 2, 2, 3]))}:
+            self.broken(control, spec, annotations)
+        if r.random() < 0.08:
+            self.hosted(spec)
+        if r.random() < 0.08:
+            spec["os"] = {"name": r.choice(["windows", "windows", "linux"])}
+        if r.random() < 0.1:
+            spec["hostUsers"] = r.choice([False, False, True])
+        return spec, annotations
+
+    @staticmethod
+    def _containers(spec: Obj) -> list[Obj]:
+        return [c for where in ("initContainers", "containers", "ephemeralContainers") for c in spec.get(where) or []]
+
+    def broken(self, control: str, spec: Obj, annotations: dict[str, Any]) -> None:
+        """One control is broken, or nearly: a value the standards allow is among those drawn from."""
+        r = self.r
+        every = self._containers(spec)
+        some = [c["securityContext"] for c in every if r.random() < 0.6] or [every[0]["securityContext"]]
+        places = [spec["securityContext"], *some] if r.random() < 0.4 else [spec["securityContext"]] \
+            if r.random() < 0.4 else some  # fmt: skip
+        if control == "HostProcess":
+            for p in places:
+                p["windowsOptions"] = {"hostProcess": r.choice([True, True, False])}
+        elif control == "Host Namespaces":
+            for key in r.sample(["hostNetwork", "hostPID", "hostIPC"], r.choice([1, 1, 2])):
+                spec[key] = r.choice([True, True, False])
+        elif control == "Privileged Containers":
+            for p in some:
+                p["privileged"] = r.choice([True, True, False])
+        elif control == "Capabilities":
+            for p in some:
+                p["capabilities"] = r.choice([
+                    {"drop": ["ALL"], "add": r.sample(["NET_ADMIN", "SYS_TIME", "SYS_ADMIN", "CHOWN", "KILL",
+                                                       "NET_BIND_SERVICE", "all"], r.choice([1, 1, 2, 3]))},
+                    {"drop": r.choice([["KILL"], ["NET_RAW", "KILL"], ["ALL", "KILL"], ["all"], []])}, {},
+                    {"add": ["CHOWN"]}, {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]},
+                ])  # fmt: skip
+        elif control in {"HostPath Volumes", "Volume Types"}:
+            of = [{"hostPath": {"path": "/var/log"}}, {"hostPath": {"path": "/etc"}}, {"hostPath": {"path": "/"}},
+                  {"emptyDir": {}}, {"nfs": {"server": "n", "path": "/"}}, {},
+                  {"iscsi": {"targetPortal": "a:1", "iqn": "iqn.2001-04.com.example:s", "lun": 0}},
+                  {"secret": {"secretName": "s"}}, {"image": {"reference": "x"}}, {"csi": {"driver": "d"}},
+                  {"rbd": {"monitors": ["a"], "image": "i"}}, {"photonPersistentDisk": {"pdID": "p"}},
+                  {"ephemeral": {}}, {"flexVolume": {"driver": "f"}}]  # fmt: skip
+            of = [v for v in of if "hostPath" in v or r.random() < 0.3] if control == "HostPath Volumes" else of
+            spec["volumes"] = [{"name": f"v{i}", **json.loads(json.dumps(r.choice(of)))}
+                               for i in range(r.choice([1, 1, 2, 3]))]  # fmt: skip
+        elif control == "Host Ports":
+            for c in every:
+                if r.random() < 0.6:
+                    c["ports"] = [{"containerPort": 80 + i, "hostPort": r.choice([80, 443, 8080, 90, 0])}
+                                  for i in range(r.choice([1, 2, 2, 3]))]  # fmt: skip
+        elif control == "AppArmor":
+            if r.random() < 0.5:
+                for p in places:
+                    p["appArmorProfile"] = {"type": r.choice(["Unconfined", "Unconfined", "Localhost", "", "odd"])}
+            else:
+                for name in r.sample(["app1", "app2", "app12", "web", "db", "gone"], r.choice([1, 2, 3])):
+                    annotations[_APPARMOR + name] = r.choice(["unconfined", "unconfined", "runtime/default",
+                                                              "localhost/a", "", "local"])  # fmt: skip
+        elif control == "SELinux":
+            for p in places:
+                of_selinux = {"type": ["spc_t", "container_t", "container_engine_t", "", "container_init_t"],
+                              "user": ["system_u", "sysadm_u", ""], "role": ["sysadm_r", ""]}  # fmt: skip
+                p["seLinuxOptions"] = {k: r.choice(v) for k, v in of_selinux.items() if r.random() < 0.5}
+        elif control == "/proc Mount Type":
+            for p in some:
+                p["procMount"] = r.choice(["Unmasked", "Unmasked", "Default", ""])
+        elif control == "Seccomp":
+            if r.random() < 0.5:
+                for c in [spec, *every]:
+                    c["securityContext"].pop("seccompProfile", None)
+            for p in places if r.random() < 0.7 else []:
+                p["seccompProfile"] = {
+                    "type": r.choice(["Unconfined", "Unconfined", "Localhost", "RuntimeDefault", ""])
+                }
+            for c in every:
+                if r.random() < 0.2:
+                    annotations[_SECCOMP + c["name"]] = r.choice(["unconfined", "runtime/default", "localhost/x", ""])
+            if r.random() < 0.2:
+                pod = "seccomp.security.alpha.kubernetes.io/pod"
+                annotations[pod] = r.choice(["unconfined", "docker/default", "Unconfined", ""])
+        elif control == "Sysctls":
+            of_kernel = ["kernel.msgmax", "kernel.sem", "net.core.somaxconn", "kernel.shm_rmid_forced",
+                         "net.ipv4.ip_local_reserved_ports", "net.ipv4.tcp_fin_timeout",
+                         "net.ipv4.tcp_rmem"]  # fmt: skip
+            some_ = r.sample(of_kernel, r.choice([1, 2, 3]))
+            spec["securityContext"]["sysctls"] = [{"name": n, "value": "1"} for n in some_]
+        elif control == "Privilege Escalation":
+            for c in every:
+                if r.random() < 0.6:
+                    how = r.random()
+                    if how < 0.4:
+                        c["securityContext"]["allowPrivilegeEscalation"] = True
+                    elif how < 0.8:
+                        c["securityContext"].pop("allowPrivilegeEscalation", None)
+                    else:
+                        del c["securityContext"]
+                        c["securityContext"] = {} if r.random() < 0.3 else None
+        elif control == "Running as Non-root":
+            if r.random() < 0.6:
+                for c in [spec, *every]:
+                    (c["securityContext"] or {}).pop("runAsNonRoot", None)
+            for p in places if r.random() < 0.6 else []:
+                p["runAsNonRoot"] = r.choice([False, False, True])
+        elif control == "Running as Non-root user":
+            for p in places:
+                p["runAsUser"] = r.choice([0, 0, 1000])
+        for c in every:  # what the next control is put into, and what a pod without one looks like
+            if c["securityContext"] is None:
+                c["securityContext"] = {}
+                c["bare"] = True
+
+    def hosted(self, spec: Obj) -> None:
+        r, c = self.r, self.r.choice(self._containers(spec))
+        handler = {r.choice(["httpGet", "tcpSocket"]): {"port": 80, "host": r.choice(["10.0.0.1", "10.0.0.1", ""])}}
+        if r.random() < 0.6:
+            c[r.choice(["livenessProbe", "readinessProbe", "startupProbe"])] = handler
+        else:
+            c["lifecycle"] = {r.choice(["postStart", "preStop"]): handler}
+
+    def odd(self, spec: Obj, annotations: dict[str, Any]) -> None:
+        """A null, or a value of a type that does not belong, in a place the controls read."""
+        r = self.r
+        c = r.choice(self._containers(spec))
+        wrong = r.choice([None, None, "x", 1, True, [], {}, ["x"], 1.5, [None], {"a": None}])
+        whole = ["securityContext", "hostNetwork", "hostPID", "hostUsers", "os", "volumes", "containers",
+                 "initContainers"]  # fmt: skip
+        within = ["privileged", "allowPrivilegeEscalation", "runAsNonRoot", "runAsUser", "capabilities", "procMount",
+                  "seccompProfile", "seLinuxOptions", "windowsOptions", "appArmorProfile"]  # fmt: skip
+        how = r.random()
+        if how < 0.25:
+            spec[r.choice(whole)] = wrong
+        elif how < 0.45:
+            c[r.choice(["image", "name", "ports", "securityContext", "livenessProbe", "lifecycle"])] = wrong
+        elif how < 0.75:
+            c["securityContext"][r.choice(within)] = wrong
+        elif how < 0.85:
+            spec["securityContext"][r.choice([*within, "sysctls"])] = wrong
+        elif how < 0.95:
+            c["securityContext"][r.choice(["capabilities", "seccompProfile", "seLinuxOptions", "windowsOptions"])] = {
+                r.choice(["add", "drop", "type", "user", "hostProcess"]): wrong
+            }
+        else:
+            annotations[_APPARMOR + "web"] = wrong
+
+    def objects(self, many: int, odd: float = 0.04) -> list[Obj]:
+        """Pods and what makes pods. The annotations of a CronJob are put where Kyverno reads them, or on its pods."""
+        r = self.r
+        out: list[Obj] = []
+        for i in range(many):
+            spec, annotations = self.pod()
+            if r.random() < odd:
+                self.odd(spec, annotations)
+            for where in ("initContainers", "containers", "ephemeralContainers"):
+                for c in spec[where] if isinstance(spec.get(where), list) else []:
+                    if isinstance(c, dict) and c.pop("bare", False) and c.get("securityContext") == {}:
+                        del c["securityContext"]
+            if spec.get("securityContext") == {} and r.random() < 0.5:
+                del spec["securityContext"]
+            meta: Obj = {"name": f"o{i}", "namespace": r.choice(["default", "default", "default", "other"])}
+            if r.random() < 0.6:
+                meta["labels"] = {"app": r.choice(["a", "b"])}
+            noted = {"annotations": annotations} if annotations else {}
+            kind = r.choice(["Pod"] * 12 + ["Deployment", "Deployment", "StatefulSet", "DaemonSet", "Job", "ReplicaSet",
+                                            "ReplicationController", "CronJob", "CronJob"])  # fmt: skip
+            group = {"Pod": "v1", "ReplicationController": "v1", "Job": "batch/v1", "CronJob": "batch/v1"}
+            o: Obj = {"apiVersion": group.get(kind, "apps/v1"), "kind": kind, "metadata": meta}
+            template: Obj = {"metadata": dict(noted), "spec": spec}
+            if kind == "Pod":
+                o["metadata"] |= noted
+                o["spec"] = spec
+            elif kind == "CronJob":
+                job: Obj = {"spec": {"template": template}}
+                if r.random() < 0.6:
+                    job["metadata"] = template.pop("metadata")
+                o["spec"] = {"schedule": "* * * * *", "jobTemplate": job}
+            else:
+                o["spec"] = {"template": template}
+            out.append(o)
+        out.append({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "svc", "namespace": "default"},
+                    "spec": {"ports": [{"port": 80}]}})  # fmt: skip
+        return out
+
+
+def fuzz_standards(
+    kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
+    record: list[Any] | None = None,
+) -> None:  # fmt: skip
+    """Made-up podSecurity rules on made-up pods and what makes pods, that are made, updated and deleted.
+
+    For each control it counts how often Kyverno failed it, by the reasons in its message, and how often an exclude
+    of the rule let it through: failed by the rule without its excludes, and not named by Kyverno."""
+    import tempfile
+
+    what = "podSecurity"
+    for n in range(rounds):
+        make = Pods(seed + n)
+        policies, objects = make.policies(24), make.objects(48)
+        for o in objects:
+            o["metadata"]["namespace"] = "default" if n % 2 else o["metadata"]["namespace"]
+        # Every fourth round each policy has a PolicyException, which leaves the rule out or the controls it names.
+        exceptions = [make.exception(p, objects) for p in policies] if n % 4 == 2 else []
+        totals[f"{what} exceptions"] += len(exceptions)
+        messages: dict[Key, str] = {}
+        said: dict[str, dict[tuple[str, str], str]] = {"CREATE": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            pp, rp = Path(tmp) / "policy.yaml", Path(tmp) / "resources.yaml"
+            pp.write_text("\n---\n".join(json.dumps(p) for p in policies), encoding="utf-8")
+            rp.write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
+            ep = Path(tmp) / "exceptions.yaml"
+            ep.write_text("\n---\n".join(json.dumps(e) for e in exceptions), encoding="utf-8")
+            told = oracle(kyverno, pp, [rp], None, ep if exceptions else None, messages)
+        if isinstance(told, str):
+            totals["rounds Kyverno gave no report for"] += 1
+            listed["no report"].append([f"seed {seed + n}", told])
+            continue
+        why_not = {(k[0], k[4]): m for k, m in messages.items() if told[k] == "fail"}
+        said["CREATE"] = {(k[0], k[4]): word for k, word in told.items()}
+        asked = [o for o in objects if o["metadata"]["namespace"] == "default"]
+        for operation in ("UPDATE", "DELETE") if n % 2 else ():
+            with tempfile.TemporaryDirectory() as tmp:
+                said[operation] = ask_test(kyverno, Path(tmp), policies, asked, operation)
+        kept = []
+        for policy in policies:
+            name, rule = policy["metadata"]["name"], policy["spec"]["rules"][0]
+            totals[f"{what} rules"] += 1
+            compiled = kc.compile_policy(policy, cli=True, exceptions=exceptions)
+            if not all(c.objects for c in compiled):
+                totals[f"{what} rules not compiled: {next(c.refused for c in compiled if not c.objects)[:70]}"] += 1
+                continue
+            totals[f"{what} rules compiled"] += 1
+            bare = json.loads(json.dumps(policy))
+            bare["spec"]["rules"][0]["validate"]["podSecurity"].pop("exclude", None)
+            whole = kc.compile_policy(bare, cli=True)
+            rows: dict[str, list[str | None]] = {op: [] for op in said}
+            for operation, answers in said.items():
+                for o in objects:
+                    ident = (name, str(o["metadata"]["name"]))
+                    theirs = answers.get(ident, None if operation != "CREATE" else "not matched")
+                    rows[operation].append(theirs)
+                    if theirs is None:
+                        continue
+                    req = request(o, {}, operation)
+                    words = [(c, *kc.status(c, req)) for c in compiled]
+                    looked = [w for w in words if w[1] != "not matched"] or words[:1]
+                    c, mine, why = looked[0]
+                    kind = judge(theirs, mine, why)
+                    if kind != "same" and {theirs, mine} <= {"fail", "error"}:
+                        kind = "same decision, other word"
+                    elif kind == "other" and mine == "fail" and any("this refuses more" in note for note in c.notes):
+                        kind = "refused more"
+                    if theirs == mine == "not matched":
+                        totals[f"{what} pairs no rule looks at"] += 1
+                        continue
+                    totals[f"{what} pairs compared"] += 1
+                    totals[f"{what} pairs of {operation}"] += 1
+                    totals[f"{what} pairs where Kyverno said {theirs}"] += 1
+                    totals[f"{what} pairs: {kind}"] += 1
+                    if kind == "LET THROUGH":
+                        totals[kind] += 1
+                    if kind != "same":
+                        listed[kind].append([f"seed {seed + n}", operation, json.dumps(rule), json.dumps(o), theirs,
+                                             mine, why[:200]])  # fmt: skip
+                    if operation == "CREATE" and theirs in {"pass", "fail"} and not exceptions:
+                        reasons_of(
+                            rule, why_not.get(ident, ""), next(w for w in whole if w.rule == c.rule), req, totals
+                        )
+            if exceptions:
+                continue  # the record is of the rules alone
+            short = {op: "".join(WORDS[word] for word in row) for op, row in rows.items()}
+            kept.append({"action": policy["spec"]["validationFailureAction"], "rule": rule, "kyverno": short})
+        if record is not None and kept:
+            record.append({"seed": seed + n, "rules": kept, "objects": objects})
+
+
+def reasons_of(rule: Obj, message: str, whole: kc.Compiled, req: vap.Request, totals: Counter[str]) -> None:
+    """Which controls Kyverno failed a pod for, by its message, and which the excludes of the rule took out: those the
+    rule fails without its excludes, and Kyverno does not name. Its message has one name for the two of seccomp."""
+    import re
+
+    reasons = re.findall(r"\(Forbidden reason: ([^,]+), field error list", message)
+    named = {name for reason in reasons for name in REASON_OF[reason]}
+    without = vap.variables(whole.objects[0], req)
+    try:
+        if not without.get("typed"):
+            return
+    except cel.CelError:  # an item that is null: the policy refuses it on purpose, and reads no control
+        return
+    given = {v["name"] for v in whole.objects[0]["spec"]["variables"]}
+    for name in sorted({name for names in REASON_OF.values() for name in names}):
+        broken = name in given and bool(without.get(name))
+        if name in named and (broken or not name.startswith("seccomp")):
+            totals[f"podSecurity control {name}: failed"] += 1
+        elif broken:
+            totals[f"podSecurity control {name}: left out by an exclude"] += 1
+
+
+def standards_shown(totals: Counter[str]) -> list[str]:
+    """Why a run of podSecurity rules shows nothing, or nothing of one control."""
+    out = shown_too_little(totals, "podSecurity")
+    for name in sorted({name for names in REASON_OF.values() for name in names}):
+        for how in ("failed", "left out by an exclude"):
+            # No control a policy can name is about the host of a probe.
+            if not totals[f"podSecurity control {name}: {how}"] and (name, how[0]) != ("hostProbes", "l"):
+                out.append(f"0 pods where the control {name} was {how}")
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--kyverno", required=True, help="the kyverno command line, version 1.19")
@@ -877,6 +1367,9 @@ def main() -> int:
     ap.add_argument("--record-exceptions", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--operations", type=int, default=0, help="rounds of 30 made-up rules on an update and a deletion")
     ap.add_argument("--record-operations", type=Path, help="write what Kyverno said of those rounds")
+    ap.add_argument("--standards", type=int, default=0,
+                    help="rounds of 24 made-up podSecurity rules on 48 made-up pods and what makes pods")  # fmt: skip
+    ap.add_argument("--record-standards", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--record", type=Path, help="write what Kyverno said of the made-up rounds, for tests to replay")
     args = ap.parse_args()
     totals: Counter[str] = Counter()
@@ -939,6 +1432,7 @@ def main() -> int:
         (args.exceptions, "made-up rules with an exception: condition"),
     ):
         empty += shown_too_little(totals, what) if wanted else []
+    empty += standards_shown(totals) if args.standards else []
     for k in empty:
         print(f"NOT SHOWN: {k}")
     return 1 if totals["LET THROUGH"] or empty else 0

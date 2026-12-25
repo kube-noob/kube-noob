@@ -6,6 +6,7 @@ The records are what Kyverno 1.19.2's own command line said of made-up rules wit
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -315,3 +316,51 @@ def test_a_kyverno_test_brings_its_exceptions(tmp_path: Path, capsys: pytest.Cap
     test.pop("exceptions")
     (tmp_path / "kyverno-test.yaml").write_text(yaml.safe_dump(test), encoding="utf-8")
     assert cli.main(["policy", "test", "-f", str(tmp_path)]) == 1
+
+
+# -- an exception for some controls of a podSecurity rule --------------------------------------------------------------
+
+STANDARD: Obj = {"name": "r", "match": PODS, "validate": {"podSecurity": {"level": "baseline", "version": "latest"}}}
+PORTS = [{"controlName": "Host Ports", "images": ["*"]}]
+
+
+def _ported(name: str = "o", labels: Obj | None = None, **spec: Any) -> Obj:
+    return _pod(name, labels, containers=[{"name": "c", "image": "x", "ports": [{"hostPort": 80}]}], **spec)
+
+
+def test_an_exception_leaves_out_the_controls_it_names_and_no_others() -> None:
+    """As Kyverno's own test `exceptions-3` has it: a pod that breaks nothing else is skipped, any other still fails."""
+    exception = _exception(podSecurity=PORTS)
+    assert _says(STANDARD, exception, _ported()) == "skip"
+    assert _says(STANDARD, exception, _ported(hostPID=True)) == "fail"
+    assert _says(STANDARD, exception, _pod()) == "pass"  # nothing to leave out: the rule passes, and is not skipped
+    whole = _exception()
+    assert _says(STANDARD, whole, _pod()) == "skip"
+    both = kc.compile_policy(_policy(STANDARD), exceptions=[whole, exception])[0]
+    assert kc.status(both, vap.Request(_ported(hostPID=True)))[0] == "skip"
+    two = [exception, {**copy.deepcopy(exception), "metadata": {"name": "f"}}]
+    assert "two exceptions that each leave some controls out" in _refused(STANDARD, two)
+    assert "without images" in _refused(STANDARD, [_exception(podSecurity=[{"controlName": "Host Ports"}])])
+
+
+def _refused(rule: Obj, exceptions: list[Obj]) -> str:
+    c = kc.compile_policy(_policy(rule), exceptions=exceptions)[0]
+    assert not c.objects
+    return c.refused
+
+
+def test_a_pod_security_rule_asks_its_exceptions_about_the_object_as_it_was_and_no_other_rule_does() -> None:
+    """Kyverno lets an update through where the object broke the rule before it too. A podSecurity rule reads its
+    exceptions for the old object as well, so one that was excepted had not broken it (``validate_pss.go``)."""
+    by_label = {"any": [{"resources": {"kinds": ["Pod"], "selector": {"matchLabels": {"team": "sre"}}}}]}
+    excepted, plain = {"team": "sre"}, {"team": "dev"}
+    for rule, spec, said in ((STANDARD, {}, "denied"), (STANDARD, {"podSecurity": PORTS}, "denied"),
+                             (NO_HOST, {}, "allowed")):  # fmt: skip
+        make = _ported if rule is STANDARD else lambda name, labels: _pod(name, labels, hostPID=True)
+        c = kc.compile_policy(_policy(rule), exceptions=[_exception(by_label, **spec)])[0]
+        update = vap.Request(make("o", plain), old=make("o", excepted), operation="UPDATE")
+        assert vap.decide(c.objects[0], c.objects[1:], update).outcome == said, spec
+        same = vap.Request(make("o", plain), old=make("o", plain), operation="UPDATE")
+        assert vap.decide(c.objects[0], c.objects[1:], same).outcome == "allowed"
+        back = vap.Request(make("o", excepted), old=make("o", plain), operation="UPDATE")
+        assert vap.decide(c.objects[0], c.objects[1:], back).outcome == "allowed"

@@ -165,13 +165,26 @@ def match_reads(exceptions: Iterable[Obj]) -> frozenset[tuple[str, ...]]:
     return frozenset(out)
 
 
+def controls(exceptions: Iterable[Obj]) -> tuple[list[Obj], list[Obj]]:
+    """The exceptions of a ``podSecurity`` rule: those that take all of it away, and those that take out the controls
+    they name and no more. Of the second kind one is followed: which of two apply would be a rule for each case."""
+    whole: list[Obj] = []
+    some: list[Obj] = []
+    for e in exceptions:
+        (some if (e.get("spec") or {}).get("podSecurity") else whole).append(e)
+    if len(some) > 1:
+        raise kc.Refused(f"two exceptions that each leave some controls out ({', '.join(map(called, some))})")
+    return whole, some
+
+
 def written(
     exceptions: list[Obj], rule: Obj, plurals: Mapping[str, str], context: Any = None, *, cli: bool = False,
     root: str = "(object != null ? object : oldObject)", deletes: bool = True, namespace: str = "",
-    config_maps: Mapping[tuple[str, str], Obj] | None = None, ints: str = "either",
+    config_maps: Mapping[tuple[str, str], Obj] | None = None, ints: str = "either", before: bool = False,
 ) -> str:  # fmt: skip
     """CEL for whether one of the exceptions applies to the request. ``context`` is that of the rule, whose entries
-    the conditions may read, and ``ints`` how a whole number of the object is held where the rule is read."""
+    the conditions may read, and ``ints`` how a whole number of the object is held where the rule is read. ``before``
+    asks about the object as it was before an update, as if it were made now."""
     from kube_noob import kyverno_conditions as kcond
     from kube_noob import kyverno_context as kctx
     from kube_noob import kyverno_jmespath as kj
@@ -198,8 +211,12 @@ def written(
                     raise kc.Refused(f"the exception {called(e)}, whose conditions have {exc}") from exc
                 return loaded.wrap(f"{held} == {kcond.TRUE}")
 
-            now = met(kj.World(ints="float" if cli else ints, old_missing=cli, cli=cli), False)
-            if deletes:
+            asking = kj.World(ints="float" if cli else ints, old_missing=cli, cli=cli)
+            if before:
+                asking = kj.World(obj="oldObject", old=None, operation='dyn("CREATE")', ints="float" if cli else "int",
+                                  cli=cli)  # fmt: skip
+            now = met(asking, False)
+            if deletes and not before:
                 gone = met(
                     kj.World(obj_null=True, old_null=False, ints="float" if cli else ints, old_missing=cli, cli=cli),
                     True,

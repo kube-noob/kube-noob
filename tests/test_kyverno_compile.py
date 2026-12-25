@@ -374,7 +374,8 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
             _rule({"foreach": [{"list": "request.object.spec.containers"}]}),
             "a foreach that holds its elements to nothing",
         ),
-        (_rule({"podSecurity": {"level": "baseline"}}), "podSecurity"),
+        (_rule({"manifests": {"attestors": [{}]}}), "a check of signed manifests"),
+        (_rule({"podSecurity": {"level": "baseline"}, "deny": {}}), "deny and podSecurity in one rule"),
         (_rule({"pattern": {"{{ request.object.metadata.name }}": "a"}}), "a variable in a key"),
         (_rule({"pattern": {"a": [["x"]]}}), "list inside a list"),
         (_rule({"pattern": {"metadata": {"labels": {"app*": "?*", "b*": "x"}}}}), "wildcards in more than one key"),
@@ -405,7 +406,7 @@ def test_a_rule_that_is_not_compiled_says_why(rule: Obj, reason: str) -> None:
 
 def test_the_other_rules_of_the_policy_are_still_compiled() -> None:
     made = kc.compile_policy(
-        _policy(_rule({"podSecurity": {"level": "baseline"}}, name="a"), _rule({"pattern": {"a": 1}}, name="b"))
+        _policy(_rule({"manifests": {"attestors": [{}]}}, name="a"), _rule({"pattern": {"a": 1}}, name="b"))
     )
     assert [(c.rule, bool(c.objects)) for c in made] == [("a", False), ("b", True)]
 
@@ -426,7 +427,7 @@ def test_what_is_compiled_is_cel_the_reader_takes() -> None:
 
 def test_the_report_counts_what_was_compiled_and_what_was_not() -> None:
     rep = kc.report(
-        [_policy(NO_LATEST, _rule({"podSecurity": {"level": "baseline"}}, name="psa")), {"kind": "ConfigMap"}]
+        [_policy(NO_LATEST, _rule({"manifests": {"attestors": [{}]}}, name="signed")), {"kind": "ConfigMap"}]
     )
     assert rep["summary"]["rules"] == 4 and rep["summary"]["compiled"] == 3 and rep["summary"]["otherDocuments"] == 1
     assert rep["summary"]["objects"] == 6 == len(rep["objects"])
@@ -451,7 +452,7 @@ TEST = {
         {"policy": "p", "rule": "r", "kind": "Pod", "resources": ["bad"], "result": "fail"},
         {"policy": "p", "rule": "r", "kind": "Deployment", "resources": ["web"], "result": "fail"},
         {"policy": "p", "rule": "r", "kind": "Pod", "resources": ["bad"], "result": "pass"},
-        {"policy": "p", "rule": "psa", "kind": "Pod", "resources": ["bad"], "result": "fail"},
+        {"policy": "p", "rule": "signed", "kind": "Pod", "resources": ["bad"], "result": "fail"},
         {"policy": "p", "rule": "r", "kind": "Pod", "resources": ["nowhere"], "result": "fail"},
     ],
 }  # fmt: skip
@@ -460,7 +461,7 @@ TEST = {
 def _test_files(tmp_path: Path) -> Path:
     policy = _policy(
         NO_LATEST,
-        _rule({"podSecurity": {"level": "baseline"}}, {"any": [{"resources": {"kinds": ["Pod"]}}]}, name="psa"),
+        _rule({"manifests": {"attestors": [{}]}}, {"any": [{"resources": {"kinds": ["Pod"]}}]}, name="signed"),
     )
     good, bad = _pod(name="good"), _pod({"containers": [{"name": "c", "image": "nginx:latest"}]}, name="bad")
     (tmp_path / "policy.yaml").write_text(yaml.safe_dump(policy), encoding="utf-8")
@@ -478,7 +479,7 @@ def test_a_kyverno_test_file_is_run_without_kyverno(tmp_path: Path, capsys: pyte
     assert out["summary"] == {"ok": 3, "differs": 1, "not determined": 2}
     rows = out["tests"][0]["results"]
     assert [r["outcome"] for r in rows] == ["ok", "ok", "ok", "differs", "not determined", "not determined"]
-    assert "podSecurity" in rows[4]["why"] and "0 objects" in rows[5]["why"]
+    assert "signed manifests" in rows[4]["why"] and "0 objects" in rows[5]["why"]
     TEST_OK = {**TEST, "results": TEST["results"][:3]}
     (here / "kyverno-test.yaml").write_text(yaml.safe_dump(TEST_OK), encoding="utf-8")
     assert main(["policy", "test", "-f", str(here / "kyverno-test.yaml")]) == 0
@@ -492,7 +493,7 @@ def test_policy_compile_writes_the_policies_and_says_what_it_left(
     out_file = tmp_path / "admission.yaml"
     assert main(["policy", "compile", "-f", str(here / "policy.yaml"), "-o", str(out_file)]) == 1  # one rule is left
     said = capsys.readouterr().out
-    assert "3 of 6 validate rules compiled to 6 objects" in said and "not compiled (3): a podSecurity rule" in said
+    assert "3 of 4 validate rules compiled to 6 objects" in said and "not compiled (1): a check of signed" in said
     made = list(yaml.safe_load_all(out_file.read_text(encoding="utf-8")))
     assert [o["kind"] for o in made] == ["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"] * 3
     assert main(["--format", "json", "policy", "compile", "-f", str(here / "policy.yaml"), "--action", "audit"]) == 1
