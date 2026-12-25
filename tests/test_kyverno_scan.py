@@ -246,7 +246,7 @@ def test_a_report_for_each_object_says_what_was_not_determined_apart_from_an_err
     assert narrow["summary"] == {"pass": 0, "fail": 0, "warn": 1, "error": 1, "skip": 0}
     warned, unknown = narrow["results"]
     assert (warned["result"], warned["scored"], warned["severity"]) == ("warn", False, "high")
-    assert warned["message" if api.startswith("wg") else "message"] == "owner"
+    assert warned["message"] == "owner"
     assert unknown["result"] == "error" and unknown["properties"] == {"kube-noob.com/result": "undetermined"}
     assert ks.policy_reports(report, api) == [wide, narrow] and "timestamp" not in warned
     assert ks.policy_reports(report, api, 7)[1]["results"][0]["timestamp"] == {"seconds": 7, "nanos": 0}

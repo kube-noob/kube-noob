@@ -410,7 +410,7 @@ def test_a_rule_that_is_not_compiled_says_why(rule: Obj, reason: str) -> None:
 NOT_TAKEN = [
     ({"rules": [_rule({"pattern": {"a": "x"}}), _rule({"pattern": {"a": "y"}})]}, "two rules of one name"),
     ({"admission": False, "background": False}, "neither admission nor background"),
-    ({"rules": [_rule({"pattern": {"a": "x"}}, celPreconditions=[{"name": "n", "expression": "true"}])]}, "without cel"),
+    ({"rules": [_rule({"pattern": {"a": "x"}}, celPreconditions=[{"name": "n"}])]}, "without cel"),
     *(({"rules": [_rule({"deny": {"conditions": {"any": [{"key": f"{{{{ {name} }}}}", "operator": "Equals",
                                                          "value": "x"}]}}})]}, name)
       for name in ("nope", "nope || ''", "target.a", "request.userInfo.username", "request.roles", "serviceAccountName",

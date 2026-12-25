@@ -162,7 +162,7 @@ class Tally:
                     f"{what}: not compared, the command line runs foreach also after an error in the preconditions"
                 ] += 1
                 continue
-            if any(row.secrets for row in found):
+            if any(row.unwritten for row in found):
                 self.counts[f"{what}: not compared, a Secret is not written"] += 1
                 continue
             if got and any(

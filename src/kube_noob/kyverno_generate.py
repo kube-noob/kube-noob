@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -330,7 +329,7 @@ class Row:
     objects: list[Obj] = field(default_factory=list)
     #: What is generated and not written, and from where, never its contents: a Secret always, and a ConfigMap
     #: copied from a cluster, whose data the read masks.
-    secrets: list[Obj] = field(default_factory=list)
+    unwritten: list[Obj] = field(default_factory=list)
     synchronize: bool = False
     #: The rule also runs on triggers that were there before the policy (generateExisting).
     existing: bool = False
@@ -662,7 +661,7 @@ class _Reading:
     def __init__(self, policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options, whole: bool) -> None:
         self.policy, self.rule, self.trigger, self.source, self.options = policy, rule, trigger, source, options
         self.whole = whole
-        self.secrets: list[Obj] = []
+        self.unwritten: list[Obj] = []
         self.count = 0
         namespaced = vap.resource_of(trigger)[3]
         hidden = {name: f"request.{name}, which a request holds and a file of what exists does not"
@@ -753,7 +752,7 @@ class _Reading:
         made = self.settled(made)
         if errors:
             return "error", "; ".join(errors)[:600], made
-        return ("generated", "", made) if made or self.secrets else ("nothing", "the rule makes no resource here", [])
+        return ("generated", "", made) if made or self.unwritten else ("nothing", "the rule makes no resource here", [])
 
     def element(self, element: Any, index: int, context: Any) -> Any:
         """The context of one element of a foreach, with the entries of the foreach itself."""
@@ -814,7 +813,7 @@ class _Reading:
         finished = self.finish(resource, api_version, kind, namespace, name)
         if finished.get("kind") == "Secret" and api_version == "v1":
             # A Secret is not written, whatever it is made of: a rule's data can hold what a variable brought.
-            self.secrets.append({"kind": "Secret", "namespace": namespace, "name": name, "copyOf": None})
+            self.unwritten.append({"kind": "Secret", "namespace": namespace, "name": name, "copyOf": None})
             return []
         return [finished]
 
@@ -898,7 +897,7 @@ class _Reading:
         if kind == "Secret" and group == "":
             # The contents of a Secret are neither read nor written here: only that there is one to copy.
             self.spend(1)
-            self.secrets.append({"kind": "Secret", "namespace": namespace, "name": name,
+            self.unwritten.append({"kind": "Secret", "namespace": namespace, "name": name,
                                  "copyOf": {"namespace": from_space, "name": from_name}})  # fmt: skip
             return None
         try:
@@ -934,7 +933,7 @@ class _Reading:
             # a value that looks like a credential). A copy of it would be a copy of the masks, so none is written;
             # it is kept to hold what is not masked against what is there.
             copied = {"namespace": from_space, "name": from_name}
-            self.secrets.append({"kind": kind, "apiVersion": api_version, "namespace": namespace, "name": name,
+            self.unwritten.append({"kind": kind, "apiVersion": api_version, "namespace": namespace, "name": name,
                                  "copyOf": copied, "desired": finished})  # fmt: skip
             return None
         return finished
@@ -1007,7 +1006,7 @@ def _answer(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Optio
             ) -> tuple[str, list[Obj], list[Obj], str]:  # fmt: skip
     reading = _Reading(policy, rule, trigger, source, options, whole)
     outcome, reason, objects = reading.run()
-    return outcome, objects, reading.secrets, reason
+    return outcome, objects, reading.unwritten, reason
 
 
 #: What to say of an object whose answer hangs on a namespace no file gives.
@@ -1019,13 +1018,14 @@ def _row(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options,
     """The rule on the trigger, or None where the rule does not look at it."""
     rows = [_row_of(policy, rule, t, source, options, refusal) for t in source.readings(trigger)]
     first, last = rows[0], rows[-1]
-    if (first and (first.outcome, first.objects, first.secrets)) == (last and (last.outcome, last.objects,
-                                                                               last.secrets)):  # fmt: skip
+    if (first and (first.outcome, first.objects, first.unwritten)) == (
+        last and (last.outcome, last.objects, last.unwritten)
+    ):  # fmt: skip
         return first
     row = first or last
     if row is None:
         return None
-    return replace(row, trigger=_where(trigger), outcome="refused", reason=SCOPE_UNTOLD, objects=[], secrets=[])
+    return replace(row, trigger=_where(trigger), outcome="refused", reason=SCOPE_UNTOLD, objects=[], unwritten=[])
 
 
 def _row_of(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options, refusal: str) -> Row | None:
@@ -1048,11 +1048,11 @@ def _row_of(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Optio
         for whole in (False, True):
             answers.append(kv.at_both_ends(options.now, lambda at, whole=whole: _answer(  # type: ignore[misc]
                 policy, rule, trigger, source, replace(options, now=at), whole)))  # fmt: skip
-        (outcome, objects, secrets, reason), other = answers
-        if (outcome, objects, secrets) != other[:3]:
+        (outcome, objects, unwritten, reason), other = answers
+        if (outcome, objects, unwritten) != other[:3]:
             raise _Refused("an expression that tells a whole number held as an integer (Kyverno's controller) from "
                            "one held as a float (its command line): the two would generate differently")  # fmt: skip
-        row.outcome, row.reason, row.objects, row.secrets = outcome, reason, objects, secrets
+        row.outcome, row.reason, row.objects, row.unwritten = outcome, reason, objects, unwritten
     except (_Refused, kv.NotFollowed) as exc:
         row.outcome, row.reason = "refused", str(exc)
     except RecursionError:
@@ -1097,7 +1097,7 @@ def materialize(policies: Iterable[Any], source: Source, options: Options | None
     options = options or Options()
     followed = {kexc.called(e) for e in options.exceptions}
     exceptions = [p for p in policies if isinstance(p, dict) and p.get("kind") == "PolicyException"
-                  and str(p.get("apiVersion", "")).startswith("kyverno.io/")
+                  and str(p.get("apiVersion", "")).partition("/")[0] == "kyverno.io"
                   and kexc.called(p) not in followed]  # fmt: skip
     rules = _rules(policies)
     rows: list[Row] = []
@@ -1136,7 +1136,7 @@ def materialize(policies: Iterable[Any], source: Source, options: Options | None
             "rules": len(rules), "rulesRefused": sum(1 for r in listed if r["refused"]), "triggers": len(rows),
             "generated": counts.get("generated", 0), "nothing": counts.get("nothing", 0),
             "errors": counts.get("error", 0), "notDetermined": counts.get("refused", 0) + len(unread) + idle,
-            "objects": sum(len(r.objects) for r in rows), "notWritten": sum(len(r.secrets) for r in rows),
+            "objects": sum(len(r.objects) for r in rows), "notWritten": sum(len(r.unwritten) for r in rows),
             "kyvernoLabels": options.kyverno_labels, "source": source.described,
         },
         "rules": listed, "rows": rows, "unread": unread,
@@ -1161,7 +1161,7 @@ def _own_output(rows: list[Row]) -> None:
     own = [row for row in rows if row.trigger in first]
     surely = made_by([row for row in rows if row.trigger not in first])
     for row in own:
-        row.objects, row.secrets = [], []
+        row.objects, row.unwritten = [], []
         if row.trigger in surely and not row.existing:
             row.outcome = "nothing"
             row.reason = "it is itself generated here, and Kyverno does not run a rule on what it generated"
@@ -1186,7 +1186,7 @@ def _collisions(rows: list[Row]) -> None:
                                 "one Kyverno leaves there is a matter of timing")  # fmt: skip
     for row in rows:
         if row.outcome == "refused":
-            row.objects, row.secrets = [], []
+            row.objects, row.unwritten = [], []
 
 
 # -- the check ---------------------------------------------------------------------------------------------------------
@@ -1328,7 +1328,7 @@ def check(report: dict[str, Any], source: Source) -> dict[str, Any]:
     found: list[Obj] = []
     counts = dict.fromkeys(STATES, 0)
     for row in report["rows"]:
-        targets = [(o, False) for o in row.objects] + [(s, True) for s in row.secrets]
+        targets = [(o, False) for o in row.objects] + [(s, True) for s in row.unwritten]
         for o, unwritten in targets:
             ident = _identity(o)
             if unwritten:
@@ -1422,7 +1422,7 @@ def write(report: dict[str, Any], directory: str | Path, dump: Any) -> list[str]
     for row in report["rows"]:
         for o in row.objects:
             plan(file_of(o), "---\n" + dump(o), "/".join(_identity(o)))
-        for s in row.secrets:
+        for s in row.unwritten:
             kind = str(s["kind"])
             path = file_of({"kind": kind, "metadata": s})[: -len(".yaml")] + f".{kind.lower()}-not-written.txt"
             src = s["copyOf"]
@@ -1450,7 +1450,7 @@ def write(report: dict[str, Any], directory: str | Path, dump: Any) -> list[str]
         targets.append((relative, target))
     for relative, target in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        # Made here or not at all: "x" fails for a file, and for a link, that is there by now.
+        with target.open("x", encoding="utf-8") as handle:
             handle.write(planned[relative])
     return [relative for relative, _ in targets]

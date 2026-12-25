@@ -7216,7 +7216,8 @@ def _objects_of(files: list[tuple[str, str]]) -> list[Any]:
     out = []
     for name, text in files:
         for d in load_documents(text, as_kubectl=True):
-            if d.duplicate_keys and isinstance(d.data, dict) and "kyverno.io/" in str(d.data.get("apiVersion")):
+            group = str(d.data.get("apiVersion")).partition("/")[0] if isinstance(d.data, dict) else ""
+            if d.duplicate_keys and (group == "kyverno.io" or group.endswith(".kyverno.io")):
                 path, line = d.duplicate_keys[0]
                 raise ConfigError(f"{name} line {line}: the key {fmt_path(path)} is there twice, and Kyverno does not "
                                   "take the file")  # fmt: skip
@@ -7842,8 +7843,9 @@ def _policy_scan(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     rows = []
     for x in report["results"]:
         meta = vap.meta(x.object)
+        called = str(meta.get("name") or f"{meta.get('generateName')}*")
         row = {"policy": x.policy, "rule": x.rule, "result": x.word, "kind": str(x.object.get("kind")),
-               "name": str(meta.get("name") or f"{meta.get('generateName')}*"), "namespace": str(meta.get("namespace") or "")}  # fmt: skip
+               "name": called, "namespace": str(meta.get("namespace") or "")}  # fmt: skip
         if x.message:
             row["message"] = x.message
         rows.append(row)
@@ -7920,12 +7922,12 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         _tprint("".join("---\n" + dump_yaml(o) for r in report["rows"] for o in r.objects).rstrip("\n"))
     say = print if quiet else (lambda line: print(line, file=sys.stderr))
     for r in report["rows"]:
-        if r.outcome != "generated" or r.secrets:
+        if r.outcome != "generated" or r.unwritten:
             what = {"refused": "not determined", "error": "Kyverno has an error", "nothing": "nothing"}.get(
                 r.outcome, r.outcome
             )
-            kinds = "/".join(sorted({str(x["kind"]) for x in r.secrets}))
-            noted = f", {len(r.secrets)} {kinds} not written" if r.secrets else ""
+            kinds = "/".join(sorted({str(x["kind"]) for x in r.unwritten}))
+            noted = f", {len(r.unwritten)} {kinds} not written" if r.unwritten else ""
             say(sanitize.one_line(f"{what}: {r.policy} / {r.rule} on {r.trigger}{noted}: {r.reason}".rstrip(": ")))
     for line in report["unread"]:
         say(sanitize.one_line(f"not read: {line}"))
