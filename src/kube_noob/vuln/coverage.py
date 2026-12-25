@@ -193,7 +193,7 @@ def of_object(o: Obj) -> Scan | None:
     """A VulnerabilityReport of the Trivy Operator (aquasecurity.github.io/v1alpha1), None for anything else."""
     if o.get("kind") not in ("VulnerabilityReport", "ClusterVulnerabilityReport"):
         return None
-    if not str(o.get("apiVersion")).startswith("aquasecurity.github.io/"):
+    if str(o.get("apiVersion")).partition("/")[0] != "aquasecurity.github.io":
         return None
     report = running._sub(o, "report")
     held = report if isinstance(report, dict) else {}

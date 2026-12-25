@@ -419,7 +419,12 @@ class _Guard:
             return None
         now = copy.deepcopy(self.cur)
         if isinstance(w.body, list):
-            return _apply_patch(now, _steps(w.body), "json")
+            steps = _steps(w.body)
+            for n, x in enumerate(steps):
+                if x["path"] == "" and isinstance(x.get("value"), dict):  # the whole object, and what comes after it
+                    now, steps = copy.deepcopy(x["value"]), steps[n + 1 :]
+                    break
+            return _apply_patch(now, steps, "json")
         if self.space_label:
             return _apply_patch(now, w.body, "merge")
         if not _edits(w.body) and not _told(w.body):
@@ -588,9 +593,11 @@ class _Guard:
         whole = isinstance(meta, dict) and "labels" in meta and not isinstance(labels, dict)
         for x in steps:
             path = x["path"].replace("~1", "/")
-            if path in {"/metadata", "/metadata/labels"}:
+            if path in {"", "/metadata", "/metadata/labels"}:  # "" is the whole object
                 whole, value = True, x.get("value")
-                labels = value.get("labels") if path == "/metadata" and isinstance(value, dict) else value
+                for part in ("metadata", "labels")[path.count("/") if path else 0 :]:
+                    value = value.get(part) if isinstance(value, dict) else None
+                labels = value
             elif path.startswith("/metadata/labels/"):
                 labels = {**(labels or {}), path.removeprefix("/metadata/labels/"): x.get("value")}
         labels = labels if isinstance(labels, dict) else {}

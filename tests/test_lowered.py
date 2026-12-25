@@ -255,6 +255,7 @@ def _ns(level: str | None, version: str | None = None) -> Obj:
     _patch("namespaces", [{"op": "remove", "path": "/metadata/labels"}], group=""),
     _patch("namespaces", [{"op": "replace", "path": "/metadata/labels", "value": {"a": "b"}}], group=""),
     _patch("namespaces", [{"op": "replace", "path": "/metadata", "value": {"name": "gate"}}], group=""),
+    _patch("namespaces", [{"op": "replace", "path": "", "value": _ns("baseline")}], group=""),
 ])  # fmt: skip
 def test_the_label_of_a_namespace_is_followed_whatever_the_change_looks_like(line: str) -> None:
     assert _ask(line)["verdict"] == "not-determined", "how it was is not known"
