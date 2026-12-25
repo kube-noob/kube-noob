@@ -366,6 +366,8 @@ def test_accounts_that_were_not_read_settle_nothing(tmp_path: Path, name: str) -
     zero: list[Entry] = [("opt/zero", elf(), 0o750, 0, 0)]
     r = run(tmp_path, pod(["/opt/zero"], **user), held, zero)
     assert r["verdict"] == "not-determined", "its first group is not known, and is not 0"
+    less: list[Entry] = [("opt/less", elf(), 0o705, 0, 1000)]
+    assert run(tmp_path, pod(["/opt/less"], **user), held, less)["verdict"] == "not-determined"
     strict = {"securityContext": {"supplementalGroupsPolicy": "Strict"}}
     user["securityContext"]["runAsGroup"] = 1000
     assert ids(run(tmp_path, pod(["/opt/tool"], spec=strict, **user), held)) == ["command-denied"]

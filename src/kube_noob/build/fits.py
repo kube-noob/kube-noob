@@ -249,6 +249,8 @@ class _Files:
         folder = path in self.image.tree
         if self.user.powerful or (self.user.reads and (bit == 4 or folder)):
             return bit == 4 or folder or bool(mode & 0o111)
+        if owner != uid and uid and not self.user.sure and group not in self.user.groups:
+            return bool(mode & mode >> 3 & bit)  # it may be in the file's group, and then only that group's bits count
         return bool(mode >> (6 if owner == uid else 3 if group in self.user.groups else 0) & bit)
 
     def look(self, path: str) -> _Look:
@@ -522,7 +524,8 @@ class _Judge:
         if got.how != "there" and "/" not in name and not plain:
             self.open(
                 what,
-                f"{what}: whether {name} is found, because its PATH is not known: a ConfigMap, a variable or a file that a shell reads can set it",
+                f"{what}: whether {name} is found, because its PATH is not known: a ConfigMap, a variable or a file that "
+                "a shell reads can set it",
             )
         elif got.how == "covered":
             self.open(what, f"{what}: whether {name} is there, because a volume is mounted where it would be")
