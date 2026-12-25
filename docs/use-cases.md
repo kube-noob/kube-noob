@@ -2821,10 +2821,11 @@ What was measured, against Kyverno 1.19.2 itself:
   policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are not worked out: two use `random()`,
   two are about Rancher's Secrets (`parse_yaml()`, two context entries of one name), two ask for the namespace of a
   Namespace, one runs on DELETE only, one on an exec only, one matches on cluster roles.
-- 1,200 made-up rules over seven seeds, each on six made-up triggers, both sides reading the same YAML files: 379
-  pairs give the same objects, 3,966 give nothing in both, 1,261 are not determined, none differs. 136 pairs are not
-  compared because Kyverno's command line runs a `foreach` whatever the rule's preconditions say, and 37 because it
-  creates what an API server would refuse.
+- 1,200 made-up rules, contexts among them, each on six made-up triggers, both sides reading the same YAML files: 354
+  pairs give the same objects, 3,975 give nothing in both, 1,125 are not determined, none differs. With one or two
+  PolicyExceptions beside the rule: 85, 1,121 and 256, none differs. 109 pairs are not compared because Kyverno's
+  command line runs a `foreach` whose preconditions it could not work out, and 65 because it creates what an API
+  server would refuse.
 - A clone: `kyverno test` passes the file kube-noob writes and fails it with one value changed.
 - Both cleanup policies of the library: their conditions give the answer of Kyverno's evaluator on 400 made-up
   objects.
