@@ -80,6 +80,10 @@ class Refused(Exception):
     """A rule that is not compiled, and why."""
 
 
+class NotTaken(Refused):
+    """A rule Kyverno does not take, or does not ask as it stands. No other way of working it out has an answer then."""
+
+
 @dataclass
 class Compiled:
     """One rule of one policy: the objects to apply, or why there are none."""
@@ -97,6 +101,8 @@ class Compiled:
     conditional: bool = False
     #: The kinds the rule names, without their groups and versions.
     kinds: list[str] = field(default_factory=list)
+    #: It was refused for what Kyverno does with the policy (`NotTaken`), and not for what CEL can say.
+    not_taken: bool = False
 
     @property
     def name(self) -> str:
@@ -1460,23 +1466,23 @@ def _unsupported(policy: Obj, rule: Obj) -> None:
         if not isinstance(name, str) or not name:
             # Kyverno's reader takes `n` and `1` for a truth value and a number, and then none of the policy.
             said = "no name" if name is None or name == "" else f"the name {name!r}, which is no text without quotes"
-            raise Refused(f"{whose} has {said}, and Kyverno does not take it")
+            raise NotTaken(f"{whose} has {said}, and Kyverno does not take it")
     spec, validate = policy.get("spec") or {}, rule.get("validate") or {}
     if spec.get("validationFailureActionOverrides") or validate.get("failureActionOverrides"):
         raise Refused("an action that changes by namespace (validationFailureActionOverrides)")
     if spec.get("applyRules") == "One" and len(spec.get("rules") or []) > 1:
-        raise Refused("applyRules: One, where a rule depends on the rules before it")
+        raise NotTaken("applyRules: One, where a rule depends on the rules before it")
     if (spec.get("webhookConfiguration") or {}).get("matchConditions"):
-        raise Refused("match conditions on Kyverno's webhook")
+        raise NotTaken("match conditions on Kyverno's webhook")
     forms = ("pattern", "anyPattern", "deny", "foreach", "podSecurity", "cel")
     given = [k for k in forms if validate.get(k) is not None]
     if len(given) > 1:
-        raise Refused(f"{given[0]} and {given[1]} in one rule, which Kyverno does not take")
+        raise NotTaken(f"{given[0]} and {given[1]} in one rule, which Kyverno does not take")
     if validate.get("assert") is not None:
         raise Refused("an assert, which is not compiled")
     for word in ("verifyImages", "mutate", "generate"):
         if rule.get(word):
-            raise Refused(f"a {word} rule")
+            raise NotTaken(f"a {word} rule")
     if rule.get("skipBackgroundRequests") is False:
         raise Refused("skipBackgroundRequests: false")
     _kyverno_takes(policy, rule)
@@ -1489,8 +1495,71 @@ def _own_name(policy: Obj, rule: Obj) -> None:
 
     written = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r, dict)]
     if str(rule.get("name")).startswith("autogen-") and rule in written and len(km.computed(policy)) > len(written):
-        raise Refused("a rule whose own name begins with autogen-: beside the rules that Kyverno writes under such "
+        raise NotTaken("a rule whose own name begins with autogen-: beside the rules that Kyverno writes under such "
                       "names it asks this one of some objects and not of others")  # fmt: skip
+
+
+#: The names Kyverno's own check lets a variable have (``ReservedKeys``, and those of a policy that also runs in the
+#: background), and those of who asks (``ForbiddenUserVariables``), which the background has nobody for.
+_VARIABLE = re.compile(r"(?<!\\)\{\{([^{}]*)\}\}")
+_ANY_NAME = re.compile(r"request|serviceAccountName|serviceAccountNamespace|element|@|image|[a-z_0-9]+\([^{}]")
+_BACKGROUND_NAME = re.compile(r"request\.|element|@|images|image\.|[a-z_0-9]+\([^{}]")
+_WHO_ASKS = re.compile(r"(?<!\.)(?:serviceAccountName|serviceAccountNamespace|request.userInfo|request.roles|"
+                       r"request.clusterRoles)\b")  # fmt: skip
+
+
+def _known_variables(spec: Obj, rule: Obj) -> None:
+    """``ValidateVariables``: what a variable may name, and that a policy which also runs in the background asks for
+    nobody."""
+    background = spec.get("background", True) is not False
+    out = "(it is taken with background: false)"
+    for block in _blocks_of(rule) if background else []:
+        for word in ("subjects", "roles", "clusterRoles"):
+            if block.get(word):
+                raise NotTaken(f"a match on {word} in a policy that also runs in the background, which Kyverno does "
+                               f"not take {out}")  # fmt: skip
+    targets = any((r.get("mutate") or {}).get("targets") for r in spec.get("rules") or []
+                  if isinstance(r, dict) and r.get("name") == rule.get("name"))  # fmt: skip
+    mine: list[str] = []
+    texts: list[str] = []
+
+    def walk(part: Any) -> None:
+        if isinstance(part, str):
+            texts.append(part)
+        elif isinstance(part, dict):
+            for key, value in part.items():
+                texts.append(str(key))
+                walk(value)
+                for e in value if key == "context" and isinstance(value, list) else []:
+                    if isinstance(e, dict):
+                        name = str(e.get("name"))
+                        ends = (".data", ".metadata", ".data.*", ".metadata.*") if e.get("configMap") else ("*",)
+                        mine.extend(name + end for end in ends)
+        elif isinstance(part, list):
+            for value in part:
+                walk(value)
+
+    walk({k: v for k, v in rule.items() if k != "verifyImages"})
+    for text in texts:
+        for found in _VARIABLE.findall(text):
+            said = found.strip().replace('"', "")
+            if background and _WHO_ASKS.search(said):
+                raise NotTaken(f"the variable {said[:60]} in a policy that also runs in the background, which Kyverno "
+                               f"does not take {out}")  # fmt: skip
+            names = _BACKGROUND_NAME if background else _ANY_NAME
+            if not said or names.search(said) or (targets and "target." in said):
+                continue
+            if not any(_wildcard_matches(m, said) for m in mine):
+                raise NotTaken(f"the variable {said[:60]}, which is no name Kyverno has: it does not take the policy")
+
+
+def _blocks_of(rule: Obj) -> list[Obj]:
+    """Each match and exclude block of a rule, the older way of writing one among them."""
+    out = []
+    for part in (rule.get("match"), rule.get("exclude")):
+        if isinstance(part, dict):
+            out += [b for b in [part, *(part.get("any") or []), *(part.get("all") or [])] if isinstance(b, dict)]
+    return out
 
 
 def _kyverno_takes(policy: Obj, rule: Obj) -> None:
@@ -1499,7 +1568,15 @@ def _kyverno_takes(policy: Obj, rule: Obj) -> None:
     spec, validate = policy.get("spec") or {}, rule.get("validate") or {}
     _own_name(policy, rule)
     if ((policy.get("metadata") or {}).get("annotations") or {}).get(AUTOGEN) == "all":
-        raise Refused(f"the annotation {AUTOGEN}: all, which Kyverno does not take any more")
+        raise NotTaken(f"the annotation {AUTOGEN}: all, which Kyverno does not take any more")
+    _known_variables(spec, rule)
+    names = [r.get("name") for r in spec.get("rules") or [] if isinstance(r, dict)]
+    if len(set(map(str, names))) < len(names):
+        raise NotTaken("a policy with two rules of one name, which Kyverno does not take")
+    if spec.get("admission") is False and spec.get("background") is False:
+        raise NotTaken("neither admission nor background, which Kyverno does not take")
+    if rule.get("celPreconditions") and validate.get("cel") is None:
+        raise NotTaken("celPreconditions on a rule without cel, which Kyverno does not take")
     for part in ("match", "exclude"):
         for d in _descriptions(rule.get(part)):
             if not isinstance(d, dict):
@@ -1507,27 +1584,27 @@ def _kyverno_takes(policy: Obj, rule: Obj) -> None:
             kinds = [str(k) for k in d.get("kinds") or []]
             if "*" in kinds:
                 if len(kinds) > 1:
-                    raise Refused("the kind * beside another kind, which Kyverno does not take")
+                    raise NotTaken("the kind * beside another kind, which Kyverno does not take")
                 if spec.get("background", True) is not False:
-                    raise Refused(
+                    raise NotTaken(
                         "the kind * in a policy that also runs in the background, which Kyverno does not take"
                     )
                 bodies = [validate.get("pattern"), *(validate.get("anyPattern") or [])]
                 if [k for b in bodies if isinstance(b, dict) for k in b if k != "metadata"]:
-                    raise Refused("the kind * with a pattern that looks past metadata, which Kyverno does not take")
+                    raise NotTaken("the kind * with a pattern that looks past metadata, which Kyverno does not take")
             if policy.get("kind") == "Policy" and d.get("namespaces"):
-                raise Refused("namespaces in a policy of one namespace, which Kyverno does not take")
+                raise NotTaken("namespaces in a policy of one namespace, which Kyverno does not take")
     found = rule.get("match")
     match: Obj = found if isinstance(found, dict) else {}
     blocks = match.get("any") or match.get("all")
     if blocks and match.get("resources"):
-        raise Refused("any or all beside resources in one match, which Kyverno does not take")
+        raise NotTaken("any or all beside resources in one match, which Kyverno does not take")
     for block in blocks or [match]:
         resources = block.get("resources") if isinstance(block, dict) else None
         if not (isinstance(resources, dict) and resources.get("kinds")):
-            raise Refused("a match block that names no kind, which Kyverno does not take")
+            raise NotTaken("a match block that names no kind, which Kyverno does not take")
     if _matches_nothing(rule):
-        raise Refused("an exclude that takes away all the rule matches, which Kyverno does not take")
+        raise NotTaken("an exclude that takes away all the rule matches, which Kyverno does not take")
 
 
 def _matches_nothing(rule: Obj) -> bool:
@@ -2086,7 +2163,7 @@ def compile_policy(
                 # Without them the CEL alone would decide, where Kyverno skips the rule or ends it in an error.
                 raise Refused("preconditions on a validate.cel rule, which are not compiled")
             if how == "cel" and rule.get("context"):
-                raise Refused("a context on a validate.cel rule, which Kyverno does not take")
+                raise NotTaken("a context on a validate.cel rule, which Kyverno does not take")
             # A rule Kyverno writes for a controller comes after the rules as written. It is the first to look at the
             # controller only where each of those looks at pods and nothing else.
             asked = beside[c.action]
@@ -2132,7 +2209,9 @@ def compile_policy(
                 )  # fmt: skip
             else:
                 reasons = {"manifests": "a check of signed manifests, which needs a verifier"}
-                raise Refused(reasons.get(how, "a validate rule with nothing Kyverno 1.19 checks"))
+                if how == "nothing":
+                    raise NotTaken("a validate rule with nothing Kyverno 1.19 checks")
+                raise Refused(reasons[how])
             if mine and c.objects:
                 names = ", ".join(kexc.called(e) for e in mine)
                 c.notes.append(f"is not asked where a PolicyException applies: {names}")
@@ -2141,7 +2220,7 @@ def compile_policy(
             _with_images(c)
             _readable(c)
         except Refused as exc:
-            c.refused, c.objects = str(exc), []
+            c.refused, c.objects, c.not_taken = str(exc), [], isinstance(exc, NotTaken)
         out.append(c)
     return out
 

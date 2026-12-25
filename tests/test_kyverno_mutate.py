@@ -1096,6 +1096,7 @@ def test_an_object_a_rule_that_is_not_compiled_is_for_is_not_determined(
     for_pods = {"patchStrategicMerge": {"metadata": {"labels": {"u": "{{ request.roles[0] }}"}}}}
     policy = _policy({"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}, for_pods)
     policy["spec"]["rules"][0]["match"] = {"any": [{"resources": {"kinds": ["ConfigMap"]}}]}
+    policy["spec"]["background"] = False
     (tmp_path / "p.yaml").write_text(yaml.safe_dump(policy), encoding="utf-8")
     config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "default"}}
     (tmp_path / "o.yaml").write_text(yaml.safe_dump_all([_pod(), config]), encoding="utf-8")

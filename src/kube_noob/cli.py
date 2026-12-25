@@ -7795,7 +7795,9 @@ def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any,
     if a.file and (a.cluster_enabled or a.context):
         raise ConfigError("pass -f files, or --cluster-enabled with or without --context, not both")
     if a.file:
-        source: Any = kg.FileSource(read(a.file), getattr(a, "namespace", ""))
+        # `policy scan` asks as `kyverno apply` does, to which an object without a namespace is one of `default`.
+        fallback = "default" if a.policy_cmd == "scan" else ""
+        source: Any = kg.FileSource(read(a.file), getattr(a, "namespace", "") or fallback)
         if not source.objects:
             raise ConfigError("no object among the manifests")
     else:
@@ -7841,7 +7843,7 @@ def _policy_scan(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     for x in report["results"]:
         meta = vap.meta(x.object)
         row = {"policy": x.policy, "rule": x.rule, "result": x.word, "kind": str(x.object.get("kind")),
-               "name": str(meta.get("name")), "namespace": str(meta.get("namespace") or "")}  # fmt: skip
+               "name": str(meta.get("name") or f"{meta.get('generateName')}*"), "namespace": str(meta.get("namespace") or "")}  # fmt: skip
         if x.message:
             row["message"] = x.message
         rows.append(row)

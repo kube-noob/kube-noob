@@ -207,7 +207,8 @@ def _looks(match: Obj, o: Obj, exclude: Obj | None = None, **request: Any) -> st
     rule = _rule({"pattern": {"metadata": {"name": "never-this-name"}}}, match)
     if exclude:
         rule["exclude"] = exclude
-    return kc.status(_one(_policy(rule, metadata={"annotations": {AUTOGEN: "none"}})), vap.Request(o, **request))[0]
+    policy = _policy(rule, metadata={"annotations": {AUTOGEN: "none"}}, spec={"background": False})
+    return kc.status(_one(policy), vap.Request(o, **request))[0]
 
 
 AUTOGEN = "pod-policies.kyverno.io/autogen-controllers"
@@ -400,8 +401,47 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
     ],
 )
 def test_a_rule_that_is_not_compiled_says_why(rule: Obj, reason: str) -> None:
-    c = kc.compile_policy(_policy(rule))[0]
+    # A rule about who asks is one of a policy that does not run in the background, or Kyverno does not take it.
+    c = kc.compile_policy(_policy(rule, spec={"background": "clusterRoles" not in str(rule)}))[0]
     assert not c.objects and reason in c.refused, c.refused
+
+
+#: What `kyverno apply` 1.19.2 said of each: "Policies Skipped", with its reason.
+NOT_TAKEN = [
+    ({"rules": [_rule({"pattern": {"a": "x"}}), _rule({"pattern": {"a": "y"}})]}, "two rules of one name"),
+    ({"admission": False, "background": False}, "neither admission nor background"),
+    ({"rules": [_rule({"pattern": {"a": "x"}}, celPreconditions=[{"name": "n", "expression": "true"}])]}, "without cel"),
+    *(({"rules": [_rule({"deny": {"conditions": {"any": [{"key": f"{{{{ {name} }}}}", "operator": "Equals",
+                                                         "value": "x"}]}}})]}, name)
+      for name in ("nope", "nope || ''", "target.a", "request.userInfo.username", "request.roles", "serviceAccountName",
+                   "request")),
+    ({"rules": [_rule({"pattern": {"a": "x"}}, exclude={"any": [{"clusterRoles": ["admin"]}]})]}, "clusterRoles"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("spec", "reason"), NOT_TAKEN)
+def test_a_policy_kyverno_skips_is_told_from_a_rule_that_is_only_not_compiled(spec: Obj, reason: str) -> None:
+    c = kc.compile_policy(_policy(*spec.pop("rules", [_rule({"pattern": {"a": "x"}})]), spec=spec))[0]
+    assert c.not_taken and reason in c.refused, c.refused
+
+
+def test_what_kyverno_takes_is_not_called_not_taken() -> None:
+    names = (
+        "request.name || ''",
+        "request.object.a",
+        "@",
+        "images",
+        "request.foo",
+        "to_string(request.object.a)",
+        "c.x",
+    )
+    for name in names:
+        deny = {"deny": {"conditions": {"any": [{"key": f"{{{{ {name} }}}}", "operator": "Equals", "value": "x"}]}}}
+        rule = _rule(deny, context=[{"name": "c", "variable": {"value": {"x": 1}}}])
+        assert not kc.compile_policy(_policy(rule))[0].not_taken, name
+    for name in ("request.userInfo.username", "serviceAccountName", "request"):
+        deny = {"deny": {"conditions": {"any": [{"key": f"{{{{ {name} }}}}", "operator": "Equals", "value": "x"}]}}}
+        assert not kc.compile_policy(_policy(_rule(deny), spec={"background": False}))[0].not_taken, name
 
 
 def test_the_other_rules_of_the_policy_are_still_compiled() -> None:
@@ -717,12 +757,12 @@ def test_the_old_object_is_matched_as_the_user_kyverno_makes_up_for_it() -> None
     not fail before, to Kyverno, and the update is refused."""
     by_user = {"any": [{"subjects": [{"kind": "User", "name": "kyverno:*"}]}]}
     rule = _rule({"pattern": {"a": "x"}}, exclude=by_user)
-    c = kc.compile_policy(_policy(rule))[0]
+    alone = {"background": False}
+    c = kc.compile_policy(_policy(rule, spec=alone))[0]
     update = vap.Request(_probe(a="y"), old=_probe(a="z"), operation="UPDATE", user={"username": "jo"})
     assert vap.decide(c.objects[0], c.objects[1:2], update).outcome == "denied"
-    other = kc.compile_policy(
-        _policy(_rule({"pattern": {"a": "x"}}, exclude={"any": [{"subjects": [{"kind": "User", "name": "admin"}]}]}))
-    )[0]
+    by_admin = {"any": [{"subjects": [{"kind": "User", "name": "admin"}]}]}
+    other = kc.compile_policy(_policy(_rule({"pattern": {"a": "x"}}, exclude=by_admin), spec=alone))[0]
     assert vap.decide(other.objects[0], other.objects[1:2], update).outcome == "allowed"
 
 

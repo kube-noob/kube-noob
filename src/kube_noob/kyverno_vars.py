@@ -1251,6 +1251,25 @@ def _truncate(args: list[Any]) -> Any:
     return text if len(text) <= count else text[:count]
 
 
+def _texts_in(text: str) -> list[str] | None:
+    """A text read into a list of texts (``json.Valid`` and ``json.Unmarshal`` into ``[]string``): None where it is JSON
+    and no such list. `ValueError` where it is no JSON."""
+
+    def constant(word: str) -> Any:
+        raise ValueError(word)
+
+    try:
+        # A number is no text, however large: Go looks at the grammar first and never at what the number is.
+        made = sanitize.loads_bounded(text, parse_constant=constant, parse_number=lambda _: 0.0)
+    except sanitize.JsonTooDeep as exc:
+        raise NotFollowed("a set given as a text nested very deeply") from exc
+    if made is None:
+        return []  # Go reads null into no texts
+    if type(made) is list and all(v is None or isinstance(v, str) for v in made):
+        return [v or "" for v in made]
+    return None
+
+
 def _parse_json(args: list[Any]) -> Any:
     text = _text(args, 0)
 
@@ -1949,13 +1968,14 @@ def _sprint(value: Any) -> str | None:
             return "-0" if math.copysign(1.0, value) < 0 else "0"
         if math.isnan(value) or math.isinf(value):
             return "NaN" if math.isnan(value) else "+Inf" if value > 0 else "-Inf"
-        digits, _, power = repr(value).partition("e")
-        if not power:
-            return digits.removesuffix(".0")
-        if 0 <= int(power) < 21:  # Python turns to an exponent at 1e16, Go at 1e21
-            head, _, tail = digits.partition(".")
-            return head + tail.ljust(int(power), "0")
-        return f"{digits}e{power[0] if power[0] in '+-' else '+'}{power.lstrip('+-').rjust(2, '0')}"
+        # ``%v`` is ``%g`` with the fewest digits that say the number, and turns to an exponent at 1e6 and below 1e-4.
+        sign, figures, last = Decimal(repr(value)).as_tuple()
+        digits = "".join(map(str, figures)).rstrip("0")
+        power = len(figures) + int(last) - 1
+        if -5 < power < 6:
+            return format(Decimal(repr(value)).normalize(), "f")
+        more = f".{digits[1:]}" if len(digits) > 1 else ""
+        return f"{'-' if sign else ''}{digits[0]}{more}e{'-' if power < 0 else '+'}{abs(power):02d}"
     return None
 
 
@@ -1969,6 +1989,8 @@ def _either_way(a: str | None, b: str | None) -> bool:
 
 def _within(text: str, span: re.Match[str]) -> bool:
     """A text held to a range such as ``1-10``. Followed where all three are plain quantities."""
+    if text == span.group(0):
+        return True  # ``pattern.Validate`` takes two equal texts for a match before it reads a range
     sides = [text, span.group(1), span.group(2)]
     if any(s != "0" and _duration(s) is not None for s in sides):
         raise NotFollowed("a range of durations in a set")
@@ -2016,18 +2038,15 @@ def _in_set(word: str, key: Any, value: Any) -> bool:
             hits = [_within(str(k) if k is not None else "", span) for k in keys]
             return any(hits) if word == "anyin" else all(hits) if word == "allin" else not any(hits)
         try:
-            given = _parse_json([value])
-        except KyvernoError:
+            given = _texts_in(value)
+        except ValueError:
             if exact and single is not None:
                 return False  # a text that is no JSON is no set to In and NotIn
             choices = [value]
         else:
             if given is None:
-                choices = []  # Go reads null into no texts
-            elif type(given) is list and all(v is None or isinstance(v, str) for v in given):
-                choices = [v or "" for v in given]
-            else:
                 return False
+            choices = list(given)
         if single is not None:
             return (single in choices) != negated
     alike = (lambda a, b: a is not None and a == b) if exact else _either_way

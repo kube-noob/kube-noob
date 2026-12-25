@@ -41,6 +41,10 @@ _TERMS = re.compile(r",(?![^()]*\))")
 _LABEL = re.compile(r"\s*(?:(!)\s*([^\s!=,()]+)|([^\s!=,()]+)\s*(?:(==|=|!=)\s*([^\s!=,()]*))?)\s*")
 
 
+def _map(value: Any) -> Obj:
+    return value if isinstance(value, dict) else {}
+
+
 def through_json(value: Any) -> Any:
     """The value as Kyverno holds it once an entry has written it as JSON and read it back: every number a float."""
     if value is None or isinstance(value, bool | str):
@@ -129,6 +133,7 @@ class Lookup:
             # `/api/v1/namespaces/<name>` is the Namespace itself, which such a policy may not read either.
             raise kv.KyvernoError(f"path {shown} is not in the namespace of the policy")
         kind, namespaced = self._kind(version, plural, shown)
+        self._served(version, kind, shown)
         if name and namespaced and not space:
             raise kv.KyvernoError(f"{shown}: the server could not find the requested resource")
         if space and not namespaced:
@@ -149,10 +154,8 @@ class Lookup:
             if g == group and called == plural:
                 return kind, namespaced
         for o in self._every("apiextensions.k8s.io/v1", "CustomResourceDefinition"):
-            said = o.get("spec")
-            spec: Obj = said if isinstance(said, dict) else {}
-            called_so = spec.get("names")
-            names: Obj = called_so if isinstance(called_so, dict) else {}
+            spec = _map(o.get("spec"))
+            names = _map(spec.get("names"))
             if spec.get("group") == group and names.get("plural") == plural:
                 return str(names.get("kind")), spec.get("scope") != "Cluster"
         kinds = {
@@ -162,6 +165,25 @@ class Lookup:
         if len(kinds) != 1:
             raise kv.NotFollowed(f"a call of {shown}: what kind that is, the objects given do not say")
         return kinds.pop()
+
+    def _served(self, api_version: str, kind: str, shown: str) -> None:
+        """Whether the API server answers for the kind in that version: it has no other path than those it serves."""
+        group, _, version = api_version.rpartition("/")
+        missing = kv.KyvernoError(f"{shown}: the server could not find the requested resource")
+        for o in self._every("apiextensions.k8s.io/v1", "CustomResourceDefinition"):
+            spec = _map(o.get("spec"))
+            names = _map(spec.get("names"))
+            if spec.get("group") == group and names.get("kind") == kind:
+                served = {v.get("name") for v in spec.get("versions") or [] if isinstance(v, dict) and v.get("served")}
+                if version not in served:
+                    raise missing
+                return
+        known = vap.BUILT_IN.get((group, kind))
+        if known is None or known[2] == version or any(o.get("kind") == kind for o in self._given(api_version)):
+            return
+        if not group:
+            raise missing  # the core group has one version
+        raise kv.NotFollowed(f"a call of {shown}: whether the API server still serves {kind} as {api_version}")
 
     def _given(self, api_version: str) -> Iterable[Obj]:
         return [o for o in getattr(self.source, "objects", []) if o.get("apiVersion") == api_version]
@@ -176,12 +198,11 @@ class Lookup:
         where = f"{kind} {str(meta.get('namespace')) + '/' if meta.get('namespace') else ''}{meta.get('name')}"
         if self.source.live:
             return kg.held(o, True, False, where)
-        # From a file an object is taken as it is written, but for what only a cluster has: a status, a uid, a time.
-        value = kv.read(kg.stored(o, False))
-        for path in (*(f"metadata.{k}" for k in kg.SERVER_METADATA), "status"):
-            why = f"{path} of {where}, which the API server sets and the file does not hold"
-            value = kg._without(value, path.split("."), False, why)
-        return kg._raised(value, where)
+        if not (meta.get("uid") and meta.get("resourceVersion")) or (kind == "Secret" and o.get("apiVersion") == "v1"):
+            return kg.held(o, False, False, where)
+        # An object as `kubectl get -o yaml` writes it is the one the server holds, but for the managed fields.
+        why = f"metadata.managedFields of {where}, which kubectl leaves out"
+        return kg._raised(kg._without(kv.read(o), ["metadata", "managedFields"], False, why), where)
 
     def _list(self, api_version: str, kind: str, space: str, asked: Mapping[str, str], n: int, shown: str) -> Any:
         if set(asked) - {"labelSelector", "fieldSelector"} or n != len(asked):
@@ -202,7 +223,9 @@ class Lookup:
                 if o.get("kind") == kind and other != api_version and other.rpartition("/")[0] == group:
                     raise kv.NotFollowed(f"the list {shown}: a {kind} is among the files as {other}")
             found = self._every(api_version, kind)
+        _selector(asked.get("labelSelector"), shown)
         kept = []
+        seen = set()
         for o in found:
             meta = kg._meta(o)
             if (space and str(meta.get("namespace") or "") != space) or self._coming(o):
@@ -210,6 +233,12 @@ class Lookup:
             if _labelled(kg.stored(o, self.source.live), asked.get("labelSelector")) and _fits(
                 meta, asked.get("fieldSelector")
             ):
+                about = (str(meta.get("namespace") or ""), str(meta.get("name")))
+                if about in seen:
+                    raise kv.NotFollowed(f"the list {shown}: {kind} {about[1]} is in the files more than once")
+                if not meta.get("name"):
+                    raise kv.NotFollowed(f"the list {shown}: a {kind} whose name the API server makes up")
+                seen.add(about)
                 kept.append(o)
         # The API server answers in the order of its keys, and leaves the kind out of the objects it knows itself.
         kept.sort(key=lambda o: f"{kg._meta(o).get('namespace') or ''}/{kg._meta(o).get('name')}".encode())
@@ -232,6 +261,33 @@ class Lookup:
 def _plurals(kind: str) -> set[str]:
     word = kind.lower()
     return {f"{word}s", f"{word}es", f"{word[:-1]}ies", word}
+
+
+_LABEL_NAME = re.compile(r"([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]")
+_LABEL_PREFIX = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
+
+
+def _selector(selector: str | None, shown: str) -> None:
+    """Raise for a selector the API server refuses: a key or a value that no label can have."""
+
+    def taken(key: str, values: Iterable[str]) -> bool:
+        prefix, slash, name = key.rpartition("/")
+        return (
+            len(name) <= 63 and _LABEL_NAME.fullmatch(name) is not None
+            and (not slash or (len(prefix) <= 253 and _LABEL_PREFIX.fullmatch(prefix) is not None))
+            and all(not v or (len(v) <= 63 and _LABEL_NAME.fullmatch(v)) for v in values)
+        )  # fmt: skip
+
+    for term in _TERMS.split(selector) if selector else []:
+        m, listed = _LABEL.fullmatch(term), _AMONG.fullmatch(term)
+        if listed is not None:
+            key, values = listed.group(1), re.split(r"\s*,\s*", listed.group(3))
+        elif m is not None:
+            key, values = m.group(2) or m.group(3), [m.group(5) or ""]
+        else:
+            raise kv.NotFollowed(f"the label selector {str(selector)[:80]}")
+        if not taken(key, values):
+            raise kv.KyvernoError(f"{shown}: the server rejected the request (the selector {term.strip()[:60]})")
 
 
 def _labelled(o: Obj, selector: str | None) -> bool:
@@ -414,6 +470,8 @@ class Names(kv.Deferred):
             raise kv.NotFollowed(f"the context entry {e.name}, which posts to the API server")
         url = self._text(e, below, "urlPath")
         default = e.said.get("default")
+        # `Fetch` puts the variables into the whole entry before it calls, and one without a value ends it there.
+        kv.substitute(kv.read({k: e.said.get(k) for k in ("jmesPath", "default")}), below, "CREATE", self.lookup.now)
         try:
             found = self.lookup.call(url)
         except kv.KyvernoError:
