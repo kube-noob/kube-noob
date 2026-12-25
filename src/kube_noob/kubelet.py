@@ -750,6 +750,13 @@ def _add_up(given: Sources, st: _State) -> bool:
     return whole
 
 
+def added_up(given: Sources) -> tuple[dict[Path, _Value], bool, list[str]]:
+    """(what the sources add up to, whether they were all there and read, what is not settled about them)."""
+    st = _State()
+    whole = _add_up(given, st)
+    return st.held, whole, [u["what"] for u in st.unsettled]
+
+
 def _one_drop_in(
     st: _State,
     name: str,

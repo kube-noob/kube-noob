@@ -2209,6 +2209,44 @@ MEDIUM the kubelet does not read 10-pids.yaml
 It exits 0 when nothing was found, 1 for a finding and 5 when a source is missing or cannot be read. CI gives a real
 kubelet different files, drop-in files and flags, and holds the answer to what the kubelet then says it uses.
 
+### What does the machine under the pods leave open?
+
+Somebody measured that the database runs faster with `mitigations=off`, and it went into the MachineConfig of every worker.
+Since then a program in any pod can read the memory of the others. On another cluster one pod with a leak took the whole
+node down, because nothing was set aside for the node itself. No manifest shows either.
+
+```bash
+cat /proc/cmdline > cmdline                                                    # on the node
+grep -H . /sys/devices/system/cpu/vulnerabilities/* > holes.txt                # on the node
+kubectl get --raw /api/v1/nodes/NODE/proxy/configz > configz.json
+kube-noob posture host --kernel-cmdline cmdline --vulnerabilities holes.txt --configz configz.json
+
+oc get machineconfigs -o yaml > mc.yaml && kube-noob posture host -f mc.yaml   # before a node has it
+```
+
+```text
+HIGH mitigations=off switches off protection against holes of the processor
+  The kernel says it is open to: mds, meltdown, spectre_v2. ...
+MEDIUM no memory is set aside for the node itself
+MEDIUM one pod can take every process number of the node
+```
+
+- **The kernel's command line:** switches for holes of the processor, SELinux, AppArmor, auditing, address randomization,
+  write protection of the kernel, SMEP and SMAP. It is read as the kernel reads it: the last of two counts, and what comes
+  after `--` does not. Other arguments are never printed.
+- **Whether a switch matters here:** the kernel says of each hole whether it is open. A switch that leaves nothing open on
+  this processor is told and is no finding. A hole that is open although nobody asked for it, for want of newer microcode,
+  is one low finding: accept it if it is your provider's to mend. Without that file the answer is not determined.
+- **A node its pods can starve:** no memory in `systemReserved` or `kubeReserved`, no `podPidsLimit` and no `pid` set
+  aside, a limit on all pods that is not enforced, and an `evictionHard` that names some signals and so switches the
+  others off. A cluster as kubeadm makes it has the first two. Whether an amount is enough is not judged.
+- Without `configz`, give the kubelet's own files with `--cmdline`, `--kubelet-config` and `--drop-ins`, as for
+  `posture kubelet`.
+
+It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI boots a kernel with other
+arguments and holds the answers to what it then says of itself, and holds those about a kubelet to the limits of the
+cgroup that all pods are in.
+
 ### What does this node's container runtime let through?
 
 The manifests are clean and the policies hold. On the node, somebody opened containerd on a TCP port for a debugging
