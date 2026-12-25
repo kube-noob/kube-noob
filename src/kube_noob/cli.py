@@ -1917,6 +1917,17 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             told = compare.compare(zip(a.report, parse_reports(a.report), strict=True), a.same_image)
             _tprint(compare.text(told)) if a.format == "text" else _emit(told, fmt)
             return compare.exit_code(told)
+        if a.vuln_cmd == "sbom-diff":
+            from kube_noob.vuln import sbom_diff
+
+            sides = []
+            for path in (a.old, a.new):
+                if path != "-" and Path(path).is_file() and Path(path).stat().st_size > rep.MAX_BYTES:
+                    raise ConfigError(f"{path}: larger than {rep.MAX_BYTES} bytes")
+                sides.append(sbom_diff.read(path, _read(path)))
+            differs = sbom_diff.report(sides[0], sides[1], a.accept, (a.old, a.new))
+            _tprint(sbom_diff.text(differs)) if a.format == "text" else _emit(differs, fmt)
+            return sbom_diff.exit_code(differs)
         if a.vuln_cmd == "coverage":
             from kube_noob.attack_paths import refuse_if_no_objects
             from kube_noob.vuln import coverage
@@ -3111,6 +3122,26 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="You scanned one image twice, and the reports do not show it: they share no digest and no image id",
     )
+    vb = vu_sub.add_parser(
+        "sbom-diff",
+        help="What a new release brings, from its SBOM and the one before: packages added, removed, taken back to an "
+        "older version, or changed under the same version",
+        description="Compares two SBOMs of one image or program, the old one first. A package that went back to an "
+        "older version is a finding, and so is one with the same version and another content where both SBOMs hold its "
+        "digest. A new list that is declared incomplete, or in which a kind of package or most of it is missing, is "
+        "not determined. Both should come from the same tool. With the images at hand, `build diff` says more. "
+        "Offline. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 5 not determined. Example: "
+        "kube-noob vuln sbom-diff old.cdx.json new.cdx.json",
+    )
+    vb.add_argument("old", help="the SBOM of the old one, in CycloneDX or SPDX 2 JSON")
+    vb.add_argument("new", help="the SBOM of the new one")
+    vb.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
     vg = vu_sub.add_parser(
         "coverage",
         help="Which running images no scan report covers, or only an old or an empty one",
@@ -3639,7 +3670,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         choices=["v1", "v1beta1"],
         default="v1",
         help="the API version the MutatingAdmissionPolicies of mutate rules are written in: v1 is served by Kubernetes "
-        "1.36 or newer, v1beta1 by 1.34 and 1.35 with that API turned on (default v1)",
+        "1.36 or newer, v1beta1 by 1.35 with that API turned on (default v1)",
     )
     pmu = psub.add_parser(
         "mutate",
@@ -7147,7 +7178,7 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 
             # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
             about_mutate = km.run_test(
-                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name])
+                spec, beside(spec.get("policies")), beside(spec.get("resources")), lambda name: beside([name]), *values
             )
             taken = {(m["policy"], m["rule"], m["resource"], str(m.get("kind"))) for m in about_mutate}
             rows = [r for r in rows if (r.get("policy"), r.get("rule"), r.get("resource"), str(r.get("kind")))

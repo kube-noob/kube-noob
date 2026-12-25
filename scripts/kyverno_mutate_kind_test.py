@@ -13,7 +13,7 @@ every kind, is compared in what the files say: the server fills in defaults agai
 is empty, so it may hold more. Where the files say the request is refused, the server
 has to refuse it. Everything this creates is named mut-*, in two namespaces of that name, and is deleted at the end.
 
-It needs a cluster that serves MutatingAdmissionPolicy (Kubernetes 1.36 or newer, or 1.34 and 1.35 with the v1beta1
+It needs a cluster that serves MutatingAdmissionPolicy (Kubernetes 1.36 or newer, or 1.35 with the v1beta1
 API turned on), and kubectl. Nothing is stored but the policies, the two CRDs and the two namespaces.
 
 Usage: python scripts/kyverno_mutate_kind_test.py [--rounds N] [--seed N] [--api v1|v1beta1] [--keep]

@@ -7,6 +7,7 @@ rules on made-up objects; ``scripts/kyverno_parity.py --conditions`` writes it a
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -619,3 +620,27 @@ def test_two_literals_have_one_answer_and_no_expression_is_stored_for_it() -> No
     assert "duration" not in json.dumps(c.objects) and kc.status(c, vap.Request(_probe()))[0] == "pass"
     c = kc.compile_policy(_policy(_rule(_one("90m", "AnyIn", "1h-2h"))))[0]
     assert kc.status(c, vap.Request(_probe()))[0] == "fail"
+
+
+def test_a_list_of_lists_is_flattened_without_a_function_only_newer_api_servers_have() -> None:
+    """`flatten`, `lists.range` and their like are taken in a new policy from Kubernetes 1.35 on (an API server takes
+    what the one before it had), and a cluster of 1.33 turned eight policies of the library down for them."""
+    texts = _one("{{ request.object.a[].b[] || `[]` }}", "AnyIn", ["x"])
+    held = kc.compile_policy(_policy(_rule(texts)))[0]
+    newer = re.compile(r"\.(flatten|distinct|reverse|sort|sortBy|slice|first|last)\(|lists\.range\(")
+    recorded = [{"name": "r", "match": PROBE, **{k: v for k, v in rule.items() if k not in {"kyverno", "name"}}}
+                for round_ in RECORD["rounds"] for rule in round_["rules"]]  # fmt: skip
+    for rule in [*recorded, _rule(texts)]:
+        for c in kc.compile_policy(_policy(rule)):
+            assert not newer.search(json.dumps(c.objects)), rule
+
+    def says(lists: list[Any]) -> str:
+        return kc.status(held, vap.Request(_probe(a=[{"b": b} for b in lists])))[0]
+
+    # A role can have more rules than are taken one by one: their texts are followed however many there are.
+    many = [["a", "b"], [], ["c"]] * 40
+    assert says(many) == "pass" and says([*many, ["x"]]) == "fail"
+    assert says([["a"]] * 32) == "pass" and says([["a"]] * 31 + [["x"]]) == "fail"
+    word, why = kc.status(held, vap.Request(_probe(a=[{"b": [{"k": "v"}]}] * 40)))
+    assert word == "fail" and "cannot tell" in why  # refused on purpose, and no maps are lost on the way
+    assert says([[], []]) == "pass" and says([]) == "pass"
