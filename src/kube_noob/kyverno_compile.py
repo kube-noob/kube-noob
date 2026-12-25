@@ -1555,7 +1555,7 @@ SKIPPED = 2  #: a rule whose preconditions are not met, among the ways a pattern
 def _compile_conditional(
     c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str], cli: bool, first: bool
 ) -> None:
-    """A rule with preconditions, or with ``deny`` conditions: Kyverno's JMESPath and its operators, as CEL (G653)."""
+    """A rule with preconditions, or with ``deny`` conditions: Kyverno's JMESPath and its operators, as CEL (G654)."""
     from kube_noob import kyverno_conditions as kcond
     from kube_noob import kyverno_jmespath as kjmes
 

@@ -1,4 +1,4 @@
-"""Kyverno's preconditions and deny conditions, compiled (G653).
+"""Kyverno's preconditions and deny conditions, compiled (G654).
 
 The record in ``tests/data/kyverno_cli_conditions.json`` is what Kyverno 1.19.2's own command line said of made-up
 rules on made-up objects; ``scripts/kyverno_parity.py --conditions`` writes it and CI asks Kyverno again.

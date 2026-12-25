@@ -494,7 +494,9 @@ def fuzz_conditions(
                 if mine == theirs:
                     continue
                 row = [f"seed {seed + n}", json.dumps(rule), json.dumps(o), theirs, mine, why[:200]]
-                if theirs in {"fail", "error"} and mine not in {"fail", "error"}:
+                if mine == "undetermined":
+                    kind = "cannot say"  # kube-noob's own reader does not follow the value, and says so
+                elif theirs in {"fail", "error"} and mine not in {"fail", "error"}:
                     kind = "LET THROUGH"
                 elif mine in {"fail", "error"} and "cannot tell" in why:
                     kind = "refused more"

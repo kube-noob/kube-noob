@@ -1,4 +1,4 @@
-"""Kyverno's preconditions and ``deny`` conditions, written as CEL (G653).
+"""Kyverno's preconditions and ``deny`` conditions, written as CEL (G654).
 
 A condition is a key, an operator and a value. Key and value are JSON in which a text that is one ``{{ }}`` stands
 for what its JMESPath finds (`kyverno_jmespath`), and Kyverno's operators then compare what they are given by its
