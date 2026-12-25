@@ -149,7 +149,7 @@ def read(body: object) -> Standard:
     if unknown:
         raise kc.Refused(f"a podSecurity with {unknown[0]!r}, which Kyverno does not take")
     level, version, exclude = body.get("level"), body.get("version"), body.get("exclude")
-    if level is None and version is None and not exclude:
+    if level is None and version is None and exclude is None:
         raise kc.Refused("a podSecurity with nothing in it, which Kyverno holds no pod to")
     if level is not None and level not in {"privileged", "baseline", "restricted"}:
         raise kc.Refused(f"the podSecurity level {str(level)[:40]!r}, which Kyverno does not take")
