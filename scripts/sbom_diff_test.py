@@ -45,6 +45,11 @@ def listed(kind: str, image: str) -> dict[str, set[str]]:
     return out
 
 
+def own(shown: str) -> str:
+    """`deb zlib1g:amd64` is zlib1g."""
+    return shown.partition(" ")[2].partition(":")[0]
+
+
 def later(a: str, b: str) -> bool:
     order = [shutil.which("dpkg") or "dpkg", "--compare-versions", a, "gt", b]
     return subprocess.run(order, check=False).returncode == 0
@@ -67,7 +72,7 @@ def main() -> int:
                 back = sbom_diff.report(made[1], made[0])
                 same = sbom_diff.report(made[1], made[1])
             eco = {"dpkg": "deb"}.get(kind, kind)
-            got = {k: {p["name"].partition(" ")[2] for p in rows if p["name"].startswith(f"{eco} ")}
+            got = {k: {own(p["name"]) for p in rows if p["name"].startswith(f"{eco} ")}
                    for k, rows in r["packages"].items()}  # fmt: skip
             told = f"{title} as {form}"
             wrong_ones = sorted(got["added"] ^ added), sorted(got["removed"] ^ removed)
@@ -77,7 +82,7 @@ def main() -> int:
             # Every pair is of one release line, so all that changed is newer, and older the other way round.
             expect(f"{told}: other versions", changed == other == got["newer"],
                    f"{sorted(changed ^ other)}; {len(got['newer'])} newer, {len(got['older'])} older")  # fmt: skip
-            versions = {p["name"].partition(" ")[2]: (p["before"], p["after"]) for p in r["packages"]["newer"]}
+            versions = {own(p["name"]): (p["before"], p["after"]) for p in r["packages"]["newer"]}
             wrong = [n for n in changed & other if versions.get(n) != tuple(", ".join(sorted(t[n])) for t in truth)]
             expect(f"{told}: the versions themselves", not wrong, [(n, versions.get(n)) for n in wrong[:5]])
             if kind == "dpkg":
@@ -86,7 +91,7 @@ def main() -> int:
                 expect(f"{told}: the order", not wrong, wrong)
             said = [x.get("title") or x["what"] for x in (*r["findings"], *r["notDetermined"])]
             expect(f"{told}: an ordinary release is fine", r["verdict"] == "ok" and not said, said)
-            older = {p["name"].partition(" ")[2] for p in back["packages"]["older"] if p["name"].startswith(f"{eco} ")}
+            older = {own(p["name"]) for p in back["packages"]["older"] if p["name"].startswith(f"{eco} ")}
             expect(f"{told}: the other way round", older == other and back["verdict"] == "at-risk",
                    f"{sorted(older ^ other)}; {[f['title'] for f in back['findings']]}")  # fmt: skip
             expect(f"{told}: with itself", same["verdict"] == "ok" and not any(same["packages"].values()),

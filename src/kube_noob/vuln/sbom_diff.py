@@ -44,6 +44,10 @@ _HASHES = {
 }  # fmt: skip
 #: What tools write where they do not know a version
 _NO_VERSION = {"", "noassertion", "none", "unknown", "(devel)", "devel", "n/a", "null"}
+#: Debian's names for the processors that others call otherwise
+_ARCH = {"x86_64": "amd64", "aarch64": "arm64", "i686": "i386", "armv7hl": "armhf"}
+#: The references of CycloneDX that lead to the package itself, and not to its licence or its own SBOM
+_ITSELF = {"distribution", "distribution-intake"}
 #: From this many packages of one kind on, a list with less than half of them may be cut short.
 _MANY = 4
 _MOST_VERSIONS = 1000
@@ -55,6 +59,7 @@ _LIMITS = [
     "MD5 do not count. Most tools write a digest for few kinds of packages.",
     "Which version is newer is known for deb, rpm, apk, npm, PyPI, Go, Cargo and NuGet, and elsewhere for versions of "
     "numbers and dots with the same ending.",
+    "A package under another namespace, scope or group is another package: one is removed and one added.",
     "Single files in a list are counted and not compared: `build diff` does that with both images.",
 ]
 
@@ -80,9 +85,15 @@ class Sbom:
     #: Why its author does not call it whole
     incomplete: list[str] = field(default_factory=list)
     files: int = 0
+    services: int = 0
+    #: The digests of what the list is of
+    own: tuple[tuple[str, str], ...] = ()
+    #: What other packages were found in, such as a lock file: it has neither version nor package URL
+    holders: set[str] = field(default_factory=set)
     #: Packages whose own version is not the one their package URL has
     torn: list[str] = field(default_factory=list)
-    systems: set[str] = field(default_factory=set)
+    #: kind of package -> the distributions they are of
+    systems: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
 
 
 def _text(v: object, most: int = 1000) -> str:
@@ -108,19 +119,17 @@ def _item(
     own = p.name if p else name
     space = p.namespace if p else group
     qualifiers = p.qualifiers if p else {}
-    version = "" if version.lower() in _NO_VERSION else version
-    if p and p.version:
-        plain = [re.sub(r"\A(?:\d{1,9}:|v)", "", v) for v in (version, p.version)]
-        if version and plain[0] != plain[1]:
-            out.torn.append(f"{own} {version}, and {p.version} in its package URL")
-        version = version or p.version
+    version, url = ("" if v.lower() in _NO_VERSION else v for v in (version, p.version if p else ""))
+    if version and url and _bare(version) != _bare(url):
+        out.torn.append(f"{own} {version}, and {url} in its package URL")
+    version = version or url
     epoch = qualifiers.get("epoch", "")
     if ecosystem in ("rpm", "deb"):
         if epoch.isdigit() and int(epoch) and ":" not in version and version:
             version = f"{int(epoch)}:{version}"
         version = rpmver.normalise(version)
     if ecosystem in _SYSTEMS:  # the namespace is the distribution, which is asked of the whole list
-        out.systems.add(space.lower())
+        out.systems[ecosystem].add(space.lower())
         space = ""
     if ecosystem == "pypi":  # PEP 503: capitals and - _ . are one
         own = re.sub(r"[-_.]+", "-", own).lower()
@@ -128,7 +137,12 @@ def _item(
     if len(out.items) >= MAX_PACKAGES:
         raise ReportError(f"more than {MAX_PACKAGES} packages in one list")
     strong = tuple(sorted(set(_strong(hashes))))
-    out.items.append(Item((ecosystem, space, own), version, qualifiers.get("arch", ""), more, strong))
+    arch = qualifiers.get("arch", "")
+    out.items.append(Item((ecosystem, space, own), version, _ARCH.get(arch, arch), more, strong))
+
+
+def _bare(version: str) -> str:
+    return re.sub(r"\A(?:\d{1,9}:|go|v)", "", version)
 
 
 def _strong(hashes: Iterable[tuple[str, str]]) -> Iterator[tuple[str, str]]:
@@ -140,10 +154,10 @@ def _strong(hashes: Iterable[tuple[str, str]]) -> Iterator[tuple[str, str]]:
 
 
 def _tool(name: str) -> str:
-    """A tool's name without its version: `syft-1.9.0` is syft."""
-    name = name[:200].strip().lower()
-    head, _, tail = name.rpartition("-")
-    return head if head and tail.removeprefix("v")[:1].isdigit() else name
+    """A tool's name without its version: `syft-1.9.0-rc1` is syft."""
+    parts = name[:200].strip().lower().split("-")
+    numbered = (n for n, x in enumerate(parts) if n and x.removeprefix("v")[:1].isdigit())
+    return "-".join(parts[: next(numbered, len(parts))])
 
 
 def _of(name: str) -> str:
@@ -165,7 +179,9 @@ def _cdx(doc: Obj, out: Sbom) -> None:
     out.tools = sorted({t for r in rows if (t := _tool(_text(r.get("name"))))})
     itself = _dict(meta.get("component"))
     own = parse_purl(_text(itself.get("purl")))
-    out.itself = (own.type if own else "", _text(itself.get("name")), _text(itself.get("version")))
+    out.itself = (own.type if own else "", own.name if own else _text(itself.get("name")), _text(itself.get("version")))
+    out.own = tuple(sorted(set(_strong(_hashes(itself)))))
+    out.services = len(_rows(doc.get("services")))
     if own and own.type != "oci":
         out.of = {f"{own.namespace}/{own.name}" if own.namespace else own.name}
     elif name := _of(_text(itself.get("name"))):
@@ -178,19 +194,22 @@ def _cdx(doc: Obj, out: Sbom) -> None:
         name, version = _text(c.get("name")), _text(c.get("version"), 300)
         if not name and not purl:
             continue
-        if kind == "file" and not purl:
+        if kind == "file" and not purl and not version:
             out.files += 1
             continue
-        if kind == "application" and not purl and not version:
-            continue  # what other packages were found in, such as a lock file
-        hashes = [(h, r) for r in (c, *_rows(c.get("externalReferences"))) for h in _rows(r.get("hashes"))]
-        held = [(_text(h.get("alg")), _text(h.get("content"))) for h, _ in hashes]
-        _item(out, name, _text(c.get("group")), version, purl, _kind(kind), held)
+        if kind == "application" and not purl and version.lower() in _NO_VERSION:
+            out.holders.add(name)
+            continue
+        _item(out, name, _text(c.get("group")), version, purl, _kind(kind), _hashes(c))
     if "compositions" in doc:
-        told = [_text(x.get("aggregate")) or "nothing" for x in _rows(doc["compositions"])]
-        if not isinstance(doc["compositions"], list):
-            told = ["something that is no list"]
+        whole: list[Any] = doc["compositions"] if isinstance(doc["compositions"], list) else [None]
+        told = [_text(_dict(x).get("aggregate")) or "nothing that can be read" for x in whole]
         out.incomplete = sorted({t for t in told if t != "complete"})
+
+
+def _hashes(c: Obj) -> list[tuple[str, str]]:
+    links = [x for x in _rows(c.get("externalReferences")) if x.get("type") in _ITSELF]
+    return [(_text(h.get("alg")), _text(h.get("content"))) for x in (c, *links) for h in _rows(x.get("hashes"))]
 
 
 def _kind(kind: str) -> str:
@@ -210,25 +229,32 @@ def _spdx(doc: Obj, out: Sbom) -> None:
             ids.add(target)
         elif target == "NOASSERTION" and kind in ("CONTAINS", "DEPENDS_ON"):
             out.incomplete = [f"{kind} NOASSERTION"]
-    for p in _rows(doc.get("packages")):
-        refs = [r for r in _rows(p.get("externalRefs")) if r.get("referenceType") == "purl"]
-        purl = _text(refs[0].get("referenceLocator"), 2000) if refs else ""
+    packages = _rows(doc.get("packages"))
+    boxes = [p.get("SPDXID") for p in packages if _text(p.get("primaryPackagePurpose")).upper() == "CONTAINER"]
+    top_one = next(iter(ids)) if len(ids) == 1 else boxes[0] if not ids and len(boxes) == 1 else None
+    for p in packages:
+        refs = [_text(x.get("referenceLocator"), 2000) for x in _rows(p.get("externalRefs"))
+                if x.get("referenceType") == "purl"]  # fmt: skip
         name, version = _text(p.get("name")), _text(p.get("versionInfo"), 300)
         purpose = _text(p.get("primaryPackagePurpose")).upper()
-        if purpose == "CONTAINER" or (p.get("SPDXID") in ids and len(ids) == 1):
-            made = parse_purl(purl)
-            out.itself = (made.type if made else "", name, version)
+        held = [(_text(h.get("algorithm")), _text(h.get("checksumValue"))) for h in _rows(p.get("checksums"))]
+        if top_one is not None and p.get("SPDXID") == top_one:
+            made = parse_purl(refs[0]) if refs else None
+            out.itself = (made.type if made else "", made.name if made else name, version)
+            out.own = tuple(sorted(set(_strong(held))))
             continue
-        if not name and not purl:
+        if not name and not refs:
             continue
-        kind = {"OPERATING-SYSTEM": "operating-system", "FILE": "file"}.get(purpose, "package")
-        if purpose == "APPLICATION" and not purl and version.lower() in _NO_VERSION:
+        bare = not refs and version.lower() in _NO_VERSION
+        if purpose == "APPLICATION" and bare:
+            out.holders.add(name)
             continue
-        if kind == "file" and not purl:
+        if purpose == "FILE" and bare:
             out.files += 1
             continue
-        held = [(_text(h.get("algorithm")), _text(h.get("checksumValue"))) for h in _rows(p.get("checksums"))]
-        _item(out, name, "", version, purl, kind, held)
+        kind = purpose.lower() if purpose in ("OPERATING-SYSTEM", "FILE", "CONTAINER") else "package"
+        for purl in dict.fromkeys(refs) or [""]:
+            _item(out, name, "", version, purl, kind, held)
     out.files += len(_rows(doc.get("files")))
     if name := _of(_text(doc.get("name")) or out.itself[1]):
         out.of = {name}
@@ -267,6 +293,7 @@ _PYPI = re.compile(
     r"(?:\+([a-z0-9]+(?:[-_.][a-z0-9]+)*))?",
     re.IGNORECASE,
 )
+_LINE = re.compile(r"(?:go|v|\d{1,9}!)?(\d{1,18})(?:\.(\d{1,18}))?")
 _NUMBERS = re.compile(r"v?(\d{1,18}(?:\.\d{1,18}){0,20})([-.+]?[A-Za-z][\w.+-]{0,100})?")
 
 
@@ -325,7 +352,7 @@ def compare(ecosystem: str, a: str, b: str) -> int | None:
     if system := _SYSTEMS.get(ecosystem):
         return inventory.compare(system, a, b)
     if key := _KEYS.get(ecosystem):
-        x, y = key(a), key(b)
+        x, y = (key(v.lower() if ecosystem == "nuget" else v) for v in (a, b))
         if x is None or y is None:
             return None
         if x == y:  # SemVer gives what follows a + no order
@@ -338,27 +365,58 @@ def compare(ecosystem: str, a: str, b: str) -> int | None:
     return int(x > y) - int(x < y)
 
 
+def _line(ecosystem: str, version: str) -> tuple[str, ...]:
+    """The release line of a version: copies of two lines beside each other are not one that changed. Below 1.0 the
+    second number is the line."""
+    if ecosystem in _SYSTEMS or not (m := _LINE.match(version)):
+        return ()
+    return (m[1], m[2] or "0") if int(m[1]) == 0 else (m[1],)
+
+
 def _direction(ecosystem: str, before: set[str], after: set[str]) -> str:
     """What became of a package that can be there in several versions beside each other: newer, older, same (another
-    spelling), or unknown."""
+    spelling), or unknown where the lists do not say which copy became which and one may have gone back."""
     held = sorted(before | after)
     if len(held) > _MOST_VERSIONS or any(compare(ecosystem, x, held[0]) is None for x in held):
+        return "unknown"
+    if any(compare(ecosystem, x, y) is None for x, y in pairwise(held)):
         return "unknown"
 
     def by_age(x: str, y: str) -> int:
         return compare(ecosystem, x, y) or 0
 
-    if any(compare(ecosystem, x, y) is None for x, y in pairwise(held)):
-        return "unknown"
     order = cmp_to_key(by_age)
-    gone, came = (sorted(x, key=order, reverse=True) for x in (before - after, after - before))
-    ways = [by_age(new, old) for old, new in zip(gone, came, strict=False)]
-    if any(w < 0 for w in ways):
-        # With as many gone as came each stands for another. Otherwise one may have been dropped and another added.
-        return "older" if len(gone) == len(came) else "unknown"
-    if by_age(max(after, key=order), max(before, key=order)) < 0:
+    if by_age(max(after, key=order), min(before, key=order)) < 0:
+        return "older"  # all there is now is older than all there was
+    gone, came = before - after, after - before
+    found = "newer"
+    for c in sorted(came):
+        line = _line(ecosystem, c)
+        left = [g for g in gone if _line(ecosystem, g) == line]
+        if not any(by_age(c, g) < 0 for g in left):
+            continue
+        # One copy of this line for another, and no newer one that the old copy may have become
+        alone = len(left) == 1 and sum(_line(ecosystem, x) == line for x in came) == 1
+        if not alone or any(by_age(x, left[0]) > 0 for x in came):
+            return "unknown"
+        found = "older"
+    if found == "newer" and by_age(max(after, key=order), max(before, key=order)) < 0:
         return "unknown"  # the newest copy is gone: dropped, or taken back to one that was there
-    return "same" if ways and not any(ways) else "newer"
+    if found == "newer" and gone and len(gone) == len(came) and all(any(by_age(c, g) == 0 for g in gone) for c in came):
+        return "same"
+    return found
+
+
+def _ends(ecosystem: str, versions: set[str], newest: bool) -> str | None:
+    """The newest or the oldest of them, None when they have no order."""
+    best: str | None = None
+    for v in versions:
+        way = 1 if best is None else compare(ecosystem, v, best)
+        if way is None or not v:
+            return None
+        if best is None or (way and (way > 0) == newest):
+            best = v
+    return best
 
 
 # -- the comparison ----------------------------------------------------------------------------------------------------
@@ -409,10 +467,16 @@ def _answers(st: _Report, old: Sbom, new: Sbom) -> None:
     if old.of and new.of and not old.of & new.of:
         st.open(f"images@{_digest((sorted(old.of), sorted(new.of)))}", "whether both are of one thing: the old one is "
                 f"of {_some(old.of, 3)}, and the new one of {_some(new.of, 3)}")  # fmt: skip
-    if old.systems and new.systems and old.systems != new.systems:
-        names = [_some(x or "none named" for x in s) for s in (old.systems, new.systems)]
-        st.open(f"system@{_digest(names)}", "whether versions can be held to each other: the old one has packages of "
-                f"{names[0]}, and the new one of {names[1]}")  # fmt: skip
+    for ecosystem in sorted(old.systems.keys() & new.systems.keys()):
+        if old.systems[ecosystem] != new.systems[ecosystem]:
+            names = [_some(x or "none named" for x in one.systems[ecosystem]) for one in (old, new)]
+            st.open(f"system:{ecosystem}@{_digest(names)}", f"whether versions of {ecosystem} packages can be held to "
+                    f"each other: the old ones are of {names[0]}, and the new ones of {names[1]}")  # fmt: skip
+    for side, one, other in (("old", old, new), ("new", new, old)):
+        listed = {i.name[2] for i in other.items if i.version}
+        if lost := sorted(one.holders & listed):
+            st.open(f"bare:{side}@{_digest(lost)}", f"which version {_some(lost, 5)} has in the {side} one, which "
+                    "names none: the other one does")  # fmt: skip
     kind, name, was = old.itself
     now = new.itself[2]
     ecosystem = ECOSYSTEM_BY_PURL.get(kind, "")
@@ -426,25 +490,44 @@ def _missing(st: _Report, old: Versions, new: Versions) -> None:
     for name in old:
         was[name[0]].add(name)
     now = Counter(name[0] for name in new)
+    kept = Counter(name[0] for name in old.keys() & new.keys())
     for kind, names in sorted(was.items()):
         lost = sorted(names - new.keys())
         if not now[kind]:
             st.open(f"gone:{kind}@{_digest(lost)}", f"whether the {len(names)} {kind} package(s) are gone or only not "
                     "listed: the new one names none of that kind")  # fmt: skip
-        elif len(names) >= _MANY and now[kind] * 2 < len(names):
+        elif len(names) >= _MANY and kept[kind] * 2 < len(names):
             st.open(f"fewer:{kind}@{_digest(lost)}", f"whether most {kind} packages are gone or only not listed: "
-                    f"{len(names)} in the old one and {now[kind]} in the new one")  # fmt: skip
+                    f"of {len(names)} in the old one {kept[kind]} are in the new one")  # fmt: skip
 
 
 def _pairs(a: dict[str, set[str]], b: dict[str, set[str]]) -> Iterator[tuple[str, set[str], set[str]]]:
-    """(processor, versions before, versions after). A package that was for one processor and is now for another, or for
-    all, is one package."""
+    """(processor, versions before, versions after). What was for one processor and is now for another, or for all, is
+    one package."""
     left, right = sorted(a.keys() - b.keys()), sorted(b.keys() - a.keys())
-    if len(left) == len(right) == 1:
-        yield right[0], a[left[0]], b[right[0]]
+    if left and right:
+        yield ",".join(right), set().union(*(a[x] for x in left)), set().union(*(b[x] for x in right))
         left = right = []
     for arch in sorted((a.keys() & b.keys()) | set(left) | set(right)):
         yield arch, a.get(arch, set()), b.get(arch, set())
+
+
+def _moved(st: _Report, old: Versions, new: Versions, names: tuple[list[Name], list[Name]]) -> None:
+    """A package that lost its package URL, or got one, is under another kind in the other list."""
+    for bare in (0, 1):
+        sides = [[n for n in held if (n[0] == "package") == (k == bare)] for k, held in enumerate(names)]
+        if not all(sides):
+            continue
+        kinds = {n[0] for n in sides[1 - bare]}
+        before, after = (set().union(*(v for n in side for v in held[n].values()))
+                         for side, held in zip(sides, (old, new), strict=True))  # fmt: skip
+        kind = kinds.pop() if len(kinds) == 1 else ""
+        newest, oldest = _ends(kind, before, True), _ends(kind, after, False)
+        if newest is None or oldest is None or compare(kind, oldest, newest) not in (0, 1):
+            said = " -> ".join(f"{_some(map(_shown, side), 3)} {_some(v, 3)}" for side, v in zip(sides, (before, after),
+                                                                                              strict=True))  # fmt: skip
+            st.open(f"moved@{_digest((sides, sorted(before), sorted(after)))}",
+                    f"whether this is one package, with a package URL in one list only, and older: {said}")  # fmt: skip
 
 
 def _packages(st: _Report, old: Versions, new: Versions) -> dict[str, list[Obj]]:
@@ -475,12 +558,8 @@ def _packages(st: _Report, old: Versions, new: Versions) -> dict[str, list[Obj]]
                 rows["added" if after > before else "removed" if after < before else got].append(row)
                 if got == "older":
                     back.append(said)
-    for left, came in loose.values():
-        for x, y in ((x, y) for x in left[:5] for y in came[:5]):
-            before, after = (set().union(*held[n].values()) for held, n in ((old, x), (new, y)))
-            if any(compare(y[0] if x[0] == "package" else x[0], v, w) != 1 for v in after for w in before):
-                said = f"{_shown(x)} {', '.join(sorted(before))} -> {_shown(y)} {', '.join(sorted(after))}"
-                st.open(f"moved@{_digest(said)}", f"whether this is one package under another name, and older: {said}")
+    for names in loose.values():
+        _moved(st, old, new, names)
     if back:
         st.find(
             f"older@{_digest(back)}", "medium",
@@ -499,8 +578,11 @@ def _contents(st: _Report, old: Sbom, new: Sbom) -> int:
         for i in one.items:
             for kind, digest in i.digests:
                 if i.version:
-                    out[i.name, i.version, i.arch, i.more, kind].add(digest)
+                    out[i.name, _spelled(i), i.arch, i.more, kind].add(digest)
         return out
+
+    def loose(rows: Iterable[tuple[Name, str, str, str, str]]) -> set[tuple[Name, str]]:
+        return {key[:2] for key in rows}
 
     a, b = by_key(old), by_key(new)
     apart: list[str] = []
@@ -512,7 +594,7 @@ def _contents(st: _Report, old: Sbom, new: Sbom) -> int:
         if b[key] <= a[key]:
             continue
         said = f"{_shown(name, arch)} {version} ({kind} {min(a[key])[:12]}... and now {min(b[key] - a[key])[:12]}...)"
-        if re.search(r"(?i)snapshot|\blatest\b|\bnightly\b", version):
+        if name[0] == "maven" and version.upper().endswith("-SNAPSHOT"):
             moving.append(said)
             continue
         full.append((key, sorted(a[key]), sorted(b[key])))
@@ -529,7 +611,30 @@ def _contents(st: _Report, old: Sbom, new: Sbom) -> int:
                 f"same version comes from, beside the one that was there: {_some(beside, 5)}")  # fmt: skip
     if moving:
         st.notes.append(f"another content under a version that is meant to move: {_some(moving, 5)}")
+    if missed := sorted((loose(a) & loose(b)) - loose(a.keys() & b.keys())):
+        rows = [f"{_shown(n)} {v}" for n, v in missed]
+        st.open(f"digests-apart@{_digest(rows)}", "whether the content is the same: both lists have a digest, and for "
+                f"another processor, form or algorithm: {_some(rows, 5)}")  # fmt: skip
+    mine, its = ({k: {d for x, d in one.own if x == k} for k, _ in one.own} for one in (old, new))
+    if (
+        old.itself[1:] == new.itself[1:]
+        and old.itself[2]
+        and any(not mine[k] & its[k] for k in mine.keys() & its.keys())
+    ):
+        st.find(
+            f"itself-content@{_digest((old.itself, old.own, new.own))}", "high",
+            f"{old.itself[1]} {old.itself[2]} itself has the same version and another content",
+            "A published version does not change: it was built again, or replaced.",
+            "Ask who published it, and compare both files.", "",
+        )  # fmt: skip
     return len({key[:3] for key in a.keys() & b.keys()})
+
+
+def _spelled(i: Item) -> str:
+    """A version in one spelling, for the same content under it: 1.0 and 1.0.0 are one for PyPI."""
+    if i.name[0] == "pypi" and (key := _pypi_key(i.version)) is not None:
+        return ".".join(map(str, key[1])) if key[2:] == ((2, "", 0), -1, (True, 0), []) and not key[0] else i.version
+    return i.version.removeprefix("v") if i.name[0] not in _SYSTEMS else i.version
 
 
 def report(old: Sbom, new: Sbom, accepted: Iterable[str] = (), files: tuple[str, str] = ("old", "new")) -> Obj:
@@ -547,6 +652,10 @@ def report(old: Sbom, new: Sbom, accepted: Iterable[str] = (), files: tuple[str,
         compared = _contents(st, old, new)
     if old.files or new.files:
         st.notes.append(f"single files are listed too, {old.files} and {new.files}: they were not compared")
+    if old.services or new.services:
+        st.notes.append(f"services are listed too, {old.services} and {new.services}: they were not compared")
+    if held := old.holders | new.holders:
+        st.notes.append(f"without a version, and taken for what packages were found in: {_some(held, 5)}")
     r = settled(st, accepted, [*_LIMITS, f"{compared} package version(s) have a strong digest in both lists."])
 
     def side(name: str, one: Sbom) -> Obj:

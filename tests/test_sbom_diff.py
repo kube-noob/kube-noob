@@ -105,9 +105,13 @@ def test_several_versions_beside_each_other() -> None:
 
 @pytest.mark.parametrize(("before", "after", "verdict"), [
     (["4.3.4"], ["4.3.5", "2.6.9"], "ok"), (["4.3.4"], ["4.3.4", "2.6.9"], "ok"),
-    (["2.6.9", "4.3.5"], ["4.3.5"], "ok"), (["2.6.9", "4.3.5"], ["4.3.4"], "not-determined"),
+    (["2.6.9", "4.3.5"], ["4.3.5"], "ok"), (["2.6.9", "4.3.5"], ["4.3.4"], "at-risk"),
     (["2.6.9", "4.3.5"], ["2.6.9"], "not-determined"), (["2.6.9", "4.3.5"], ["2.6.8", "4.3.5"], "at-risk"),
-    (["2.6.9", "4.3.5"], ["2.6.10", "4.3.4"], "at-risk"), (["4.3.5"], ["4.3.4", "2.6.9"], "not-determined"),
+    (["2.6.9", "4.3.5"], ["2.6.10", "4.3.4"], "at-risk"), (["4.3.5"], ["4.3.4", "2.6.9"], "at-risk"),
+    (["3.2.7", "4.3.4"], ["2.6.9", "4.3.5"], "ok"), (["4.17.21"], ["4.17.4", "5.0.0"], "not-determined"),
+    (["2.6.9", "4.3.5"], ["2.6.8", "4.3.5", "5.0.0"], "not-determined"), (["4.3.5"], ["2.6.9"], "at-risk"),
+    (["4.3.5", "4.3.4"], ["4.3.3"], "at-risk"), (["4.3.5", "4.3.1"], ["4.3.4", "4.3.2"], "not-determined"),
+    (["0.5.2"], ["0.4.9", "0.5.3"], "ok"),
 ])  # fmt: skip
 def test_which_copy_became_which(before: list[str], after: list[str], verdict: str) -> None:
     old, new = (cdx(*(f"pkg:npm/debug@{v}" for v in held)) for held in (before, after))
@@ -135,7 +139,7 @@ def test_go_toolchains_and_common_endings_have_an_order() -> None:
 
 def test_another_distribution_and_a_lost_package_url_do_not_hide_an_older_version() -> None:
     r = ask(cdx("pkg:deb/debian/openssl@3.0.15-1"), cdx("pkg:deb/ubuntu/openssl@3.0.2-1"))
-    assert keys(r, "findings") == {"older"} and keys(r, "notDetermined") == {"system"}
+    assert keys(r, "findings") == {"older"} and keys(r, "notDetermined") == {"system:deb"}
     bare = cdx("pkg:npm/a@1.0.0", "pkg:npm/left@1.0.0")
     del bare["components"][1]["purl"]
     r = ask(cdx("pkg:npm/a@1.0.0", "pkg:npm/left@2.0.0"), bare)
@@ -204,10 +208,60 @@ def test_what_packages_were_found_in_is_no_package() -> None:
     assert ask(o, o)["verdict"] == "ok"
 
 
+def test_a_version_that_is_gone_is_asked_about() -> None:
+    old, new = cdx("pkg:npm/a@1.0.0"), cdx("pkg:npm/a@1.0.0")
+    old["components"].append({"type": "application", "name": "openssl", "version": "3.0.15"})
+    new["components"].append({"type": "application", "name": "openssl"})
+    assert "bare:new" in keys(ask(old, new), "notDetermined")
+
+
+def test_containers_and_files_with_a_version_are_compared() -> None:
+    def boxes(version: str) -> Obj:
+        o = spdx("pkg:npm/a@1.0.0")
+        for n, v in (("main", "1"), ("side", version)):
+            o["packages"].append({"name": n, "SPDXID": n, "versionInfo": v, "primaryPackagePurpose": "CONTAINER"})
+        return {**o, "documentDescribes": ["main"]}
+
+    assert keys(ask(boxes("2.0"), boxes("1.0")), "findings") == {"older"}
+
+    def file(version: str) -> Obj:
+        o = cdx("pkg:npm/a@1.0.0")
+        o["components"].append({"type": "file", "name": "openssl", "version": version})
+        return o
+
+    assert keys(ask(file("3.0.15"), file("1.0.0")), "findings") == {"older"}
+
+
+def test_go_writes_its_own_version_in_two_ways() -> None:
+    o = cdx("pkg:golang/stdlib@1.22.1")
+    o["components"][0]["version"] = "go1.22.1"
+    assert ask(o, o)["verdict"] == "ok"
+
+
+def test_packages_of_one_last_name_are_not_one() -> None:
+    old = cdx("pkg:npm/a@1.0.0", "pkg:golang/github.com/x/grpc-gateway/v2@v2.16.0", "pkg:npm/%40types/uuid@9.0.8")
+    new = cdx("pkg:npm/a@1.0.0", "pkg:golang/github.com/y/xxhash/v2@v2.2.0", "pkg:npm/uuid@9.0.1")
+    assert ask(old, new)["verdict"] == "ok"
+
+
+def test_several_processors_that_became_others() -> None:
+    old = cdx("pkg:deb/debian/a@2?arch=amd64", "pkg:deb/debian/a@2?arch=i386")
+    assert keys(ask(old, cdx("pkg:deb/debian/a@1?arch=all")), "findings") == {"older"}
+
+
+def test_many_versions_take_no_time() -> None:
+    bare = cdx(*[f"pkg:npm/a@1.0.{n}" for n in range(6000)])
+    for c in bare["components"]:
+        del c["purl"]
+    assert ask(cdx(*[f"pkg:npm/a@2.0.{n}" for n in range(6000)]), bare)["verdict"] == "not-determined"
+
+
 def test_a_version_the_tool_did_not_know_is_none() -> None:
     for word in ("NOASSERTION", "UNKNOWN", "(devel)"):
         o = cdx("pkg:npm/a")
         o["components"][0]["version"] = word
+        assert "no-version:new" in keys(ask(o, o), "notDetermined")
+        o["components"][0]["purl"] = f"pkg:npm/a@{word}"
         assert "no-version:new" in keys(ask(o, o), "notDetermined")
     o = cdx("pkg:npm/a@1.0.0")
     o["components"][0]["version"] = "2.0.0"
@@ -249,7 +303,35 @@ def test_a_digest_on_one_side_or_for_another_processor_says_nothing() -> None:
     r = ask(cdx(("pkg:npm/left@1.0.0", A)), cdx("pkg:npm/left@1.0.0"))
     assert r["verdict"] == "ok" and "0 package version(s) have a strong digest in both lists." in r["limits"]
     one, other = (("pkg:deb/debian/a@1?arch=amd64", A), ("pkg:deb/debian/a@1?arch=arm64", B))
-    assert ask(cdx(one), cdx(other))["verdict"] == "ok"
+    assert keys(ask(cdx(one), cdx(other)), "notDetermined") == {"digests-apart"}
+    same = ("pkg:deb/debian/a@1?arch=x86_64", B)
+    assert keys(ask(cdx(one), cdx(same)), "findings") == {"content"}, "amd64 and x86_64 are one"
+
+
+def test_the_same_version_in_another_spelling_is_held_to_it() -> None:
+    for a, b in (("pkg:npm/a@1.0.0", "pkg:npm/a@v1.0.0"), ("pkg:pypi/a@1.0", "pkg:pypi/a@1.0.0")):
+        assert keys(ask(cdx((a, A)), cdx((b, B))), "findings") == {"content"}
+
+
+def test_the_release_itself_with_another_content() -> None:
+    def one(digest: str, version: str = "1.0") -> Obj:
+        o = cdx("pkg:npm/a@1.0.0")
+        o["metadata"]["component"] |= {"version": version, "hashes": [{"alg": "SHA-256", "content": digest}]}
+        return o
+
+    assert keys(ask(one(A), one(B)), "findings") == {"itself-content"}
+    assert ask(one(A), one(B, "1.1"))["verdict"] == ask(one(A), one(A))["verdict"] == "ok"
+
+
+def test_the_digest_of_a_licence_is_not_that_of_the_package() -> None:
+    def one(digest: str, kind: str) -> Obj:
+        o = cdx("pkg:npm/a@1.0.0")
+        held = [{"alg": "SHA-256", "content": digest}]
+        o["components"][0]["externalReferences"] = [{"type": kind, "url": "https://x", "hashes": held}]
+        return o
+
+    for kind in ("license", "bom", "vcs", "attestation"):
+        assert ask(one(A, kind), one(B, kind))["verdict"] == "ok"
 
 
 def test_digests_in_the_places_and_spellings_tools_use() -> None:
@@ -314,6 +396,10 @@ def test_a_kind_of_package_that_is_missing_is_not_called_removed_and_fine() -> N
     assert keys(
         ask(cdx(*[f"pkg:deb/debian/p{n}@1" for n in range(19)]), cdx("pkg:deb/debian/p1@1")), "notDetermined"
     ) == {"fewer:deb"}
+    others = [f"pkg:deb/debian/q{n}@1" for n in range(60)]
+    assert keys(ask(cdx(*[f"pkg:deb/debian/p{n}@1" for n in range(100)]), cdx(*others)), "notDetermined") == {
+        "fewer:deb"
+    }
     many = [f"pkg:npm/p{n}@1.0.0" for n in range(30)]
     assert keys(ask(cdx(*many), cdx(*many[:10])), "notDetermined") == {"fewer:npm"}
     assert ask(cdx(*many), cdx(*many[:20]))["verdict"] == "ok"
