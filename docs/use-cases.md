@@ -2790,13 +2790,18 @@ network:
 kube-noob policy verify-images -p policies/ -f k8s/ --evidence evidence/ --trusted-root trusted_root.json
 ```
 
-Every image a rule covers is listed with one of three answers, and the exit code is 0 when every one is verified, 1
-when one is not or a rule is not followed, and 5 when something is not determined:
+Every image a rule covers is listed with one of four answers. The exit code is 0 when at least one is verified and
+the others are verified or skipped, 1 when one is not verified or a rule is not followed, and 5 when something is not
+determined or no image was verified at all:
 
-- `verified`: every check Kyverno makes was made here and held.
+- `verified`: the checks of Kyverno 1.19.2 that this knows were made here and held. They were compared with Kyverno's
+  own command line on made-up policies and signatures; `CHANGELOG.md` has the numbers.
 - `not verified`, with the reason: no signature, wrong key, wrong identity, wrong issuer, digest differs,
   attestation missing, condition false, not enough attestors, certificate expired, log entry.
-- `not determined`: a check could not be made from the files. It is never counted as a pass.
+- `not determined`: a check could not be made from the files, or the evidence for the image was not saved or could not
+  be read. It is never counted as a pass.
+- `skipped`: the rule's `skipImageReferences` names it, as it is written and by its digest, or the rule has no attestor
+  and says `required: false`. Nothing was verified.
 
 Three things are not determined on purpose. An image named by a tag: which digest the tag points to is known only
 to the registry. Give it with `--digests`, a file of lines `IMAGE DIGEST` that your pipeline writes
@@ -2810,8 +2815,9 @@ trusted_root.json` writes one for your own services; the public instance publish
 
 cosign 2 writes signatures as `.sig` manifests, which a rule of `type: Cosign` (the default) reads; cosign 3 writes
 sigstore bundles, which a rule of `type: SigstoreBundle` reads. A rule reads one kind and never the other, as in
-Kyverno. Images no rule covers are listed as `not covered by any rule`, so that a pattern with a typo does not pass
-for a clean run.
+Kyverno. Images no rule covers are listed as `not covered by any rule`, and a policy of another kind among the policy
+files as `policy not read`; neither changes the exit code while another image is verified. A pattern with a typo that
+covers nothing is exit 5.
 
 With `-o` the result becomes a policy the API server enforces by itself:
 
@@ -2819,14 +2825,16 @@ With `-o` the result becomes a policy the API server enforces by itself:
 kube-noob policy verify-images -p policies/ -f k8s/ --evidence evidence/ -o admission.yaml
 ```
 
-It writes a ValidatingAdmissionPolicy and binding for each rule, and for each rule Kyverno writes for Deployments,
-other pod controllers and CronJobs. For the images the rule covers, with the name read as Kyverno reads it (`nginx`,
-`docker.io/nginx`, `nginx:1.25@sha256:...`), the policy admits only the digests just verified. What it cannot do as
-Kyverno does is in the rule's notes:
+It writes a ValidatingAdmissionPolicy and binding for each entry of each rule, and of each rule Kyverno writes for
+Deployments, other pod controllers and CronJobs. For the images the entry covers, with the name read as Kyverno reads
+it (`nginx`, `docker.io/nginx`, `nginx:1.25@sha256:...`), the policy admits the digests just verified for that entry,
+and the images it skips by `skipImageReferences`, which nothing was verified of. Two rules that would write an object
+of one name write none, and the exit code is 1. What it cannot do as Kyverno does is in the rule's notes:
 
-- It refuses a covered image that has no digest. Kyverno resolves the tag at the registry, and writes the digest in
-  when the rule says `mutateDigest`. An API server cannot ask a registry. The report prints the digest of each
-  resolved tag (`digest: IMAGE -> IMAGE@sha256:...`) so that the manifests can name it.
+- It refuses a covered image that has no digest, and a skipped one too where the rule has Kyverno write or ask for a
+  digest. Kyverno resolves the tag at the registry, and writes the digest in when the rule says `mutateDigest`. An API
+  server cannot ask a registry. The report prints the digest of each resolved tag
+  (`digest: IMAGE -> IMAGE@sha256:...`) so that the manifests can name it.
 - The list is what was verified at one moment (`--now`, by default the time of the run). An image signed since is
   refused until the policy is written again. A signature that would no longer verify stays admitted until then.
 - The digests are in the policy's own expression. Past 60,000 characters (`--digest-list` chooses) they go into a
@@ -2837,11 +2845,20 @@ Kyverno does is in the rule's notes:
 
 What is not followed is listed with its reason and is exit 1: a `context` lookup, a key in a Secret or a KMS,
 Notary signatures, a variable `{{ }}` in the rule, preconditions, a timestamp authority, an attestation without
-attestors. A rule with `mutateDigest` and the action Audit is one Kyverno refuses to store; `--action enforce`
-reads it as enforced. Conditions on an attestation are held to the predicate as Kyverno holds them; one that asks
-for the time since a moment (`time_since` up to now) or uses a set operator (`AnyIn`, `AllNotIn`) is not determined.
-Image extractors are followed when verifying and are not written into an admission policy. RFC 3161 timestamps and
-entries of Rekor's second version are not followed.
+attestors, a kind with a wildcard when writing a policy, a field Kyverno's policies do not have. A rule with
+`mutateDigest` and the action Audit is one Kyverno refuses to store; `--action enforce` reads it as enforced, and
+`--action audit` changes only what the written policy does. Conditions on an attestation are held to the predicate as
+Kyverno holds them. One that uses a set operator (`In`, `AnyIn`, `AllNotIn` and the others) or a `Duration` operator,
+asks for the time since a moment (`time_since` up to now), or reads a name that Kyverno has beside the predicate
+(`request`, `images`, `image`, the attestation's own name) is not determined. Image extractors are followed when
+verifying and are not written into an admission policy. RFC 3161 timestamps, entries of Rekor's second version, name
+and policy constraints on a certificate and keys on other curves than P-256 and P-384 are not determined. An object
+without a namespace is taken to be in `default`, as `kubectl apply` would put it there.
+
+What this was held to: Kyverno's command line for signatures, attestations, conditions and matching; cosign 3.0.6 and
+3.1.7 and the source of sigstore-go 1.3.0 for sigstore bundles, since Kyverno's command line takes its trusted root
+for those from the network. The written policies were tried on a Kubernetes 1.35 API server in their first form and
+not again since their expressions changed.
 
 ### Would the API server take this? Admission policies in CI
 

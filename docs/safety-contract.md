@@ -347,6 +347,7 @@ Where it is applied (found in the code):
 - `kube_noob/containment/syscalls.py` `table` calls `sanitize.loads_bounded`
 - `kube_noob/containment/tripwires.py` `_holds_only_the_policies` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/containment/tripwires.py` `_schema` calls `sanitize.loads_bounded`
+- `kube_noob/cosign_verify.py` `_go_struct` calls `sanitize.loads_bounded`
 - `kube_noob/cosign_verify.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/cosign_verify.py` `_json.pairs` calls `sanitize.DuplicateKey`
 - `kube_noob/cosign_verify.py` `_json.pairs` calls `sanitize.unique_keys`
