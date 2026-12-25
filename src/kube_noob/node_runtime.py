@@ -45,6 +45,8 @@ _LOOSEN = {
     "io.kubernetes.cri-o.UnifiedCgroup": "cgroup settings", "seccomp-profile.kubernetes.cri-o.io": "a seccomp profile",
     "io.kubernetes.cri-o.PlatformRuntimePath": "the program that starts it",
 }  # fmt: skip
+#: Settings of containerd that the running one fills in itself where the files leave them empty
+_FILLED_IN = {"sandboxer", "snapshotter", "io_type"}
 _ANYBODYS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/home/")  # noqa: S108
 _SECRET = ("password", "auth", "identitytoken")
 _MANY = 20
@@ -363,7 +365,7 @@ def _started_since(st: _Report, files: Obj, info: Obj) -> None:
     def walk(a: Obj, b: Obj, at: str) -> Iterable[tuple[str, Any, Any]]:
         for key, value in a.items():
             other = key if at.endswith(("runtimes.", "options.")) else _camel(key)
-            if other not in b:
+            if other not in b or (key in _FILLED_IN and not value):
                 continue
             if isinstance(value, dict) and isinstance(b[other], dict):
                 yield from walk(value, b[other], f"{at}{key}.")

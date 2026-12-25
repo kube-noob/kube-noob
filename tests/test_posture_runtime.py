@@ -189,6 +189,9 @@ def test_a_containerd_that_was_not_started_since() -> None:
     assert open_(ask(containerd=containerd(), info=None)) == ["containerd:running"]
     r = ask(containerd=containerd(runtime={"unset_seccomp_profile": "/p"}))
     assert keys(r) == ["containerd:running"] and "unset_seccomp_profile" in r["findings"][0]["detail"]
+    filled = mix(INFO, {"config": {"containerd": {"runtimes": {"runc": {"sandboxer": "podsandbox"}}}}})
+    held = {"containerd": {"runtimes": {"runc": {"sandboxer": ""}}}}
+    assert ask(containerd=containerd(runtime=held), info=filled)["verdict"] == "ok"
     more = mix(INFO, {"config": {"containerd": {"runtimes": {"nvidia": {}}}}})
     assert keys(ask(containerd=containerd(), info=more)) == ["containerd:running"]
     for odd in ({}, [], {"config": {}}):

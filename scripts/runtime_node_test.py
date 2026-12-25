@@ -100,10 +100,10 @@ def kind() -> None:
     on("mkdir -p /etc/containerd/kn /etc/containerd/certs.d/q.example_5000_")
     on("cat > /etc/containerd/certs.d/q.example_5000_/hosts.toml", 'server = "http://q.example:5000"\n')
     two = 'plugins."io.containerd.cri.v1.runtime"' in on("containerd config dump 2>/dev/null").replace("'", '"')
-    plugin = "io.containerd.cri.v1.runtime" if two else "io.containerd.grpc.v1.cri"
-    more = f'[grpc]\ntcp_address = "0.0.0.0:2375"\n[plugins."{plugin}".containerd.runtimes.runc]\n'
+    # kind writes its file in the second form, and an import may not be in a later one.
+    more = '[grpc]\ntcp_address = "0.0.0.0:2375"\n[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]\n'
     more += "cgroup_writable = true\n" if two else ""
-    on("cat > /etc/containerd/kn/more.toml", f"version = {3 if two else 2}\n{more}")
+    on("cat > /etc/containerd/kn/more.toml", f"version = 2\n{more}")
     on(f"cat > {CONFIG}", f'imports = ["/etc/containerd/kn/*.toml"]\n{before}')
     found, open_ = said(ask())
     want = {"containerd:tcp", "containerd:http:q.example:5000"} | ({"containerd:cgroups:runc"} if two else set())
