@@ -847,6 +847,40 @@ def test_a_policy_or_a_rule_whose_name_is_no_text_is_refused(name: Any) -> None:
         assert got and all("Kyverno does not take it" in str(c.refused) and not c.objects for c in got)
 
 
+@pytest.mark.parametrize(
+    ("said", "validates", "others"),
+    [
+        ("Deployment,CronJob", ["Deployment", "CronJob"], ["Deployment", "CronJob"]),
+        ("Deployment, CronJob", ["Deployment"], ["Deployment", "CronJob"]),
+        ("none", [], []),
+        ("", [], []),
+        ("none,Job", ["Job"], ["Job"]),
+        ("Rollout", ["Rollout"], ["Rollout"]),
+        ("Rollout,Job", ["Job"], ["Job"]),
+        ("all,Job", ["Job"], ["Job", "CronJob"]),
+        ("CronJobs", ["CronJobs"], ["CronJobs", "CronJob"]),
+        ("Deployment ", [], []),
+    ],
+)
+def test_the_controllers_annotation_is_read_letter_by_letter_as_kyverno_reads_it(
+    said: str, validates: list[str], others: list[str]
+) -> None:
+    """Held to Kyverno's command line by 21 spellings. A validate rule goes by the kind of the object at hand, and
+    every other rule by the text of the annotation."""
+    pods = {"any": [{"resources": {"kinds": ["Pod"]}}]}
+    policy = _policy(_rule({"pattern": {"spec": {"hostname": "x"}}}, pods), metadata={"annotations": {AUTOGEN: said}})
+    assert kc.autogen_controllers(policy, validate=True) == validates
+    assert kc.autogen_controllers(policy) == others
+    assert kc.autogen_controllers({**policy, "metadata": {"name": "p"}}) == list(kc.CONTROLLERS)
+
+
+def test_the_annotation_all_is_one_kyverno_does_not_take_any_more() -> None:
+    pods = {"any": [{"resources": {"kinds": ["Pod"]}}]}
+    policy = _policy(_rule({"pattern": {"spec": {"hostname": "x"}}}, pods), metadata={"annotations": {AUTOGEN: "all"}})
+    got = kc.compile_policy(policy)
+    assert got and all("does not take any more" in c.refused for c in got)
+
+
 def test_a_rule_that_also_mutates_or_asks_for_background_requests_is_refused() -> None:
     # These refusals once stood behind the return of another function, where nothing reached them.
     for more, why in (({"mutate": {"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}}, "a mutate rule"),
