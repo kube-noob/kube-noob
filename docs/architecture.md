@@ -287,9 +287,12 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   `demo <name> --keep DIR` writes through the same code. Trust boundary: the user's own directory; the content is
   the package's.
 - `policy compile`, `policy test` and `policy admit` (CLI; `kube_noob.kyverno_compile`, `kube_noob.vap`,
-  `kube_noob.cel`) read policies and manifests as bounded YAML and apply nothing. `cel` is a reader for CEL with no
-  dependency: it stops an expression after a fixed number of steps, and a regular expression RE2 would refuse is refused
-  here too. Trust boundary: the files given; what a policy reads that only a cluster knows is never filled in.
+  `kube_noob.cel`, `kube_noob.re2`) read policies and manifests as bounded YAML and apply nothing. `cel` is a reader for
+  CEL with no dependency: it stops an expression after a fixed number of steps, and a text or a list past four million
+  items is not followed. `re2` reads regular expressions as Go does and matches them without going back, so a pattern
+  cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`
+  reads the files a test names only inside one directory (`--root`). Every name printed is one line. Trust boundary:
+  the files given; what a policy reads that only a cluster knows is never filled in.
 - `policy migrate-check` (CLI and the read-only `policy_migrate_check` tool; `kube_noob.kyverno_migrate`) reads legacy
   Kyverno policies as bounded YAML (the `yamlio` caps, Secret documents skipped unread) and rewrites, applies and
   fetches nothing. Its verdicts come from mapping tables pinned to kyverno/website and kyverno/kyverno commits; a draft

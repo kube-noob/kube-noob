@@ -2311,20 +2311,32 @@ CronJobs out of a rule for pods. A rule with a JMESPath precondition or `deny`, 
 or the API server is not compiled, and is listed with the reason; the exit code is 1 while one is left. Of the 443
 validate rules in Kyverno's own policy library, 262 compile today.
 
-The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured. The library's rules on
-their own test objects: 9,559 pairs, no difference. Made-up patterns on made-up objects, against Kyverno's command
-line: 185,460 pairs, and none that Kyverno fails is let through. The compiled policies on a Kubernetes 1.35 API
-server against `policy admit` from files: 9,157 pairs, the same on each once the object is the one the server stored. In 225 the compiled rule refuses where Kyverno does
-not. Those are numbers Kyverno reads in a way CEL cannot follow: one with a fraction, or one past what a float holds
-exactly, held to a pattern that is a text, such as `1*`. The expression fails on purpose there and the message says
-why. The API server hands a webhook the quantities of a pod as texts, so this is a matter of custom resources. CI runs the same against Kyverno's webhook
-in a cluster.
+The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured.
 
-Three things a policy does not say, and Kyverno did anyway:
+- The library's rules on their own test objects, against Kyverno's command line: 9,559 pairs, 9,557 the same, 2 that
+  cannot be known from files.
+- Made-up patterns on made-up objects, against the same: 59,460 pairs, and none that Kyverno fails is let through.
+  In 409 the compiled rule refuses where Kyverno does not, and 116 kube-noob's own reader does not follow.
+- The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,157 pairs, the same on
+  each once the object is the one the server stored.
 
-- Kyverno's default installation skips the namespaces `kyverno`, `kube-system`, `kube-public` and `kube-node-lease`.
-  The compiled policies do not. `--exclude-namespace kyverno-defaults` binds them the same way.
-- It also skips ReplicaSets, Nodes and whatever a node asks for. The compiled policies look at those.
+Where the compiled rule refuses and Kyverno does not, the value is one Kyverno reads in a way CEL cannot follow: a
+number with a fraction, or one past what a float holds exactly, held to a pattern that is a text such as `1*`; or a
+text with the words `conditional anchor mismatch` in it, which make Kyverno skip a rule the object fails. The
+expression fails on purpose there and the message says why.
+
+These are the numbers of one run. The workflow `kyverno-native` makes the comparison again on every change, with new
+made-up rounds each time, against the command line and against Kyverno's webhook in a cluster (two directories of the
+library and thirty rounds there), and it fails if one object is let through. It did find four, after a review by
+someone who had not written the compiler; they are fixed and are tests.
+
+Things a policy does not say, and Kyverno did anyway:
+
+- Kyverno's default installation is never asked about the namespaces `kyverno`, `kube-system`, `kube-public` and
+  `kube-node-lease`, nor, in any namespace, about Events, Nodes, ReplicaSets, bindings, API services and the access
+  and token reviews. The compiled policies are. `--exclude-namespace kyverno-defaults` leaves out the same namespaces
+  and kinds. Without it a policy for every kind refuses the events a cluster writes about itself.
+- It also leaves out whatever a node asks for. The compiled policies do not.
 - `--action enforce` or `--action audit` sets every rule one way. Under audit the API server records a failure in its
   audit log and lets the request through. It writes no PolicyReport.
 
@@ -2335,7 +2347,10 @@ Your tests still run. Kyverno's command line from 1.20 on refuses a legacy polic
 kube-noob policy test -f policies/
 ```
 
-Each expected result is `ok`, `differs`, or `not determined` with the reason, and the exit code is 0, 1 or 5.
+Each expected result is `ok`, `differs`, or `not determined` with the reason, and the exit code is 0, 1 or 5. A test
+names its policies and resources by path. They are read only inside the directory you gave with `-f` (for one test
+file, the directory above the one it is in), and `--root` names another. A test that names a file outside it, or
+that has no expected result in it, is `not determined`.
 
 ### Would the API server take this? Admission policies in CI
 
@@ -2352,8 +2367,12 @@ Deployment that is taken and whose pods are then refused is the failure this fin
 
 What only a cluster knows is not guessed. If a policy reads who is asking, the labels of a namespace that is not among
 the files, or a parameter object that is not there, the answer for that object is `undetermined` and the exit code is 5.
-Put the Namespace or the parameter among the files and it is decided. The object is decided as it is written; the API
-server fills in defaults first, so a policy that reads a field you left out may answer differently there.
+Put the Namespace or the parameter among the files and it is decided; a parameter written without a namespace is one
+of `default`. A rule written for another version of the object's kind is `undetermined` too, because the API server
+converts the object before it asks. The object is decided as it is written. The API server fills in defaults first and
+writes some values its own way (a memory of `1024Mi` becomes `1Gi`), so a policy that reads such a field may answer
+differently there. A regular expression is read as Go reads it; one with a part that is not followed here, such as a
+class of Unicode, is `undetermined`.
 
 ### What changed since yesterday? The daily drift and policy report
 

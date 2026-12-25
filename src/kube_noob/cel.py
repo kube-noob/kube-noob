@@ -9,11 +9,14 @@ Three things hold it up:
 - **An error is an answer, and it is not "true".** A field that is not there, a key that is missing and a type that
   does not fit are errors, as they are on the server, where an error fails the validation under ``failurePolicy:
   Fail``. ``&&`` and ``||`` take an error on one side when the other side decides, as CEL defines.
-- **What is not implemented is said.** A function this does not have, a regular expression Python reads differently
-  from RE2, and a value that is only known in a cluster (who is asking, what they are allowed to do) raise
-  :class:`Unsupported`. The caller turns that into "not determined", never into a pass.
+- **What is not implemented is said.** A function this does not have, a text or a list longer than is followed, a
+  failure of Python's own, and a value that is only known in a cluster (who is asking, what they are allowed to do)
+  raise :class:`Unsupported`. The caller turns that into "not determined", never into a pass.
+- **A regular expression is Go's.** ``matches``, ``find`` and ``findAll`` go to ``kube_noob.re2``, which reads Go's
+  syntax and matches in time that grows with the text. Python's ``re`` reads another syntax and can run for ever.
 - **It is held to the API server.** ``scripts/cel_kind_test.py`` gives the same expressions and objects to a real API
-  server as a ValidatingAdmissionPolicy and compares the answers.
+  server as a ValidatingAdmissionPolicy and compares the answers, and ``scripts/regexp_parity.py`` holds the regular
+  expressions to Go itself.
 
 Values are Python's own: ``None``, ``bool``, ``int``, ``float``, ``str``, ``list``, ``dict``, and a few small classes
 for what Python has no word for (:class:`Uint`, :class:`Opt`, :class:`Quantity`, :class:`Url`, :class:`TypeOf`).

@@ -13,8 +13,10 @@ request for an update of an object that was already wrong gets (``validate_resou
 compiled is returned with the reason, and the other rules of its policy are still compiled.
 
 Where the value in the object is one Kyverno reads in a way CEL cannot be made to follow (a number written in
-hexadecimal against a numeric pattern, say), the compiled expression fails on purpose, and a policy that fails refuses.
-So the compiled policy may refuse what Kyverno let through. It does not let through what Kyverno refused.
+hexadecimal against a numeric pattern, a text with the words Kyverno reads its own errors by), the compiled expression
+fails on purpose, and a policy that fails refuses. So the compiled policy may refuse what Kyverno let through. Letting
+through what Kyverno refused is the defect this is built against and measured for; an independent review found four
+ways it happened, and each is a test in ``tests/test_kyverno_compile.py`` now.
 """
 
 from __future__ import annotations
