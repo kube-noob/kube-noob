@@ -24,7 +24,7 @@ from kube_noob.build import fits
 
 Obj = dict[str, Any]
 SPACE, NAME = "kn-fits", "kn-fits"
-BASE = "mirror.gcr.io/library/busybox:1.36"
+BASE = "mirror.gcr.io/library/busybox:1.36-musl"
 DOCKERFILE = f"""FROM {BASE}
 COPY files/ /srv/bin/
 RUN adduser -D -u 1000 app && addgroup -g 2000 more && addgroup app more \\
@@ -185,16 +185,11 @@ def main() -> int:
         verdict = said[name]["verdict"]
         right = verdict == ("fits" if got[name] else "does-not-fit")
         differ += not right
-        found = [
-            f["title"] for c in said[name]["containers"] for f in (*c["findings"], *c["notDetermined"]) if "title" in f
-        ]
-        print(
-            f"{'ok  ' if right else 'FAIL'} {name}: {verdict}, and it {'works' if got[name] else 'does not'} {found[:1]}"
-        )
+        found = [f["title"] for c in said[name]["containers"] for f in c["findings"]]
+        does = "works" if got[name] else "does not"
+        print(f"{'ok  ' if right else 'FAIL'} {name}: {verdict}, and it {does} {found[:1]}")
         if not right:
-            print(
-                f"::error title=build fits::{name}: {verdict}, and on the node it {'works' if got[name] else 'does not'}"
-            )
+            print(f"::error title=build fits::{name}: {verdict}, and on the node it {does}")
     print(f"{len(pods)} pods, {differ} differ")
     return 1 if differ or not any(got.values()) or all(got.values()) else 0
 

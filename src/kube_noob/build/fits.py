@@ -382,7 +382,7 @@ class _Judge:
         if got.how == "gone":
             self.find(
                 f"{what}-missing", severity, f"{said}, and the image has no such file: {then}",
-                f"There is no {name}{where}." + (f" It starts in {self.cwd}." if "/" in name and name[0] != "/" else ""),
+                f"There is no {name}{where}.{f' It starts in {self.cwd}.' if '/' in name and name[0] != '/' else ''}",
                 "Name a program that is in the image, or put it there.",
             )  # fmt: skip
             return None

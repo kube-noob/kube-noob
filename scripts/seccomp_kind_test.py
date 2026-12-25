@@ -90,14 +90,27 @@ def run(*words: str, stdin: str | None = None, cwd: Path | None = None) -> str:
     return p.stdout
 
 
+def fetch(address: str) -> bytes:
+    """A file from a fixed https address. The server says 503 now and then."""
+    for wait in (5, 15, 45, 0):
+        try:
+            with urllib.request.urlopen(address, timeout=60) as r:
+                held: bytes = r.read()
+                return held
+        except OSError:
+            if not wait:
+                raise
+            time.sleep(wait)
+    raise AssertionError("not reached")
+
+
 def rule(names: str, action: str = ALLOW, *args: tuple[str, int, int]) -> Obj:
     held = [{"index": 0, "op": f"SCMP_CMP_{op}", "value": v, "valueTwo": two} for op, v, two in args]
     return {"names": names.split(), "action": action, "args": held}
 
 
 def profiles() -> dict[str, Obj]:
-    with urllib.request.urlopen(DOCKERS, timeout=60) as r:  # a fixed https address
-        dockers = json.loads(r.read())
+    dockers = json.loads(fetch(DOCKERS))
     every = " ".join(sorted(syscalls.names("x64") - {"socket", "clone", "clone3", "mount", "bpf"}))
     clone = rule("clone", ALLOW, ("MASKED_EQ", NAMESPACES, 0))
     out = {
