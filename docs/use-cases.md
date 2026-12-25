@@ -2237,8 +2237,9 @@ MEDIUM quay.io/acme/shop:1.4 runs without anybody having signed it
   `hosts.toml` that containerd cannot use and passes over with no more than a line in its log. Give `--hosts` once for
   each directory that `config_path` names.
 - **Which images nobody signed:** CRI-O reads `policy.json`, where the closest entry decides alone. Give your images with
-  `--image` or `-f`. For an image without a registry in its name, `--registries` says where it is looked for. containerd
-  has no such file.
+  `--image` or `-f`. For an image without a registry in its name, `--registries` says where it is looked for. The
+  packages of CRI-O point it at `/etc/crio/policy.json`: a copy under another name stays open until you accept that it is
+  one. containerd has no such file.
 - `containerd config dump` shows its files, and the running one may have been started before they were changed.
   `crictl info` shows that one, and without it the answer is not determined. It leaves out the running one's TCP address
   and who owns its socket, and from containerd 2.0 on its registries and whether it answers at that address.
