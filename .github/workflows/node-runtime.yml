@@ -1,0 +1,98 @@
+name: node-runtime
+
+# What `posture runtime` says of containerd, CRI-O and signature policies, against what they do (G654). Its own workflow,
+# because it starts the runtime of a node again and installs CRI-O.
+on:
+  push:
+    paths:
+      - "src/kube_noob/node_runtime.py"
+      - "scripts/runtime_node_test.py"
+      - ".github/workflows/node-runtime.yml"
+  schedule:
+    - cron: "23 5 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  containerd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          version: ${{ matrix.kind }}
+          node_image: ${{ matrix.node }}
+          kubectl_version: ${{ matrix.kubectl }}
+      - run: pip install -e .
+      - run: python scripts/runtime_node_test.py kind
+  containerd-releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Fetch the releases of containerd that nodes still run, and crictl
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ctd && cd /tmp/ctd
+          get() { curl -fsSL --retry 5 -o "$2" "https://github.com/$1" && echo "$3  $2" | sha256sum -c -; }
+          get containerd/containerd/releases/download/v1.6.39/containerd-1.6.39-linux-amd64.tar.gz 16.tgz \
+            7a2d3ed18e3735b9c0ac87b6b05fcfc6001261f81361100f2b4ca6c9f407ab9a
+          get containerd/containerd/releases/download/v1.7.29/containerd-1.7.29-linux-amd64.tar.gz 17.tgz \
+            71d9f6e4ea4a9e108e2172b0e7f6fa137e086808db3e6874dbdb91c01102d3d4
+          get containerd/containerd/releases/download/v2.0.5/containerd-2.0.5-linux-amd64.tar.gz 20.tgz \
+            88ab31f3e78e4d2fa12dcb933032122d11d441c83b79a89c6c8076f871e50df8
+          get containerd/containerd/releases/download/v2.2.0/containerd-2.2.0-linux-amd64.tar.gz 22.tgz \
+            b9626a94ab93b00bcbcbf13d98deef972c6fb064690e57940632df54ad39ee71
+          get kubernetes-sigs/cri-tools/releases/download/v1.34.0/crictl-v1.34.0-linux-amd64.tar.gz crictl.tgz \
+            a8ff2a3edb37a98daf3aba7c3b284fe0aa5bff24166d896ab9ef64c8913c9f51
+          for v in 16 17 20 22; do mkdir "$v" && tar -xzf "$v.tgz" -C "$v"; done
+          tar -xzf crictl.tgz
+      - run: sudo "$(which python)" scripts/runtime_node_test.py releases /tmp/ctd
+  crio-and-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Install CRI-O from its own packages
+        run: |
+          set -euo pipefail
+          url=https://download.opensuse.org/repositories/isv:/cri-o:/stable:/v1.34/deb
+          curl -fsSL --retry 5 "$url/Release.key" | sudo gpg --dearmor -o /etc/apt/keyrings/cri-o.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/cri-o.gpg] $url/ /" | sudo tee /etc/apt/sources.list.d/cri-o.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq cri-o
+          sudo systemctl start crio
+      - run: python scripts/runtime_node_test.py policy
+      - run: python scripts/runtime_node_test.py crio
