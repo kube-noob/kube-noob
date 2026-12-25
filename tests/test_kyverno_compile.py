@@ -93,7 +93,7 @@ def test_what_kyverno_fails_is_never_let_through() -> None:
     assert same > 11000 and refused_more < 40, (same, refused_more)
     # a number in a pattern that is past what a float holds exactly, and a text such as 1e3, which Kyverno's reader
     # of YAML takes for a number when it is written without quotes
-    assert not_compiled == 15
+    assert not_compiled == 8
 
 
 # -- one value against one pattern: the webhook and the command line ---------------------------------------------------
@@ -180,18 +180,24 @@ def test_a_failure_where_an_anchors_key_was_nowhere_is_what_kyverno_calls_an_err
     assert _says(walked, a=[{"v": 2}, {"k": [{"j": 1}], "v": 1}]) == "error"
 
 
-def test_an_error_refuses_under_audit_unless_the_policy_says_ignore() -> None:
-    rule = _rule({"pattern": {"^(d)": [{"k": "x"}], "b": "yes!"}})
-    audit = _one(_policy(rule, action="Audit"))
-    kinds = [(o["kind"], o["spec"].get("validationActions")) for o in audit.objects]
-    assert kinds == [("ValidatingAdmissionPolicy", None), ("ValidatingAdmissionPolicyBinding", ["Audit"]),
-                     ("ValidatingAdmissionPolicy", None), ("ValidatingAdmissionPolicyBinding", ["Deny"])]  # fmt: skip
-    policies, bindings = audit.objects[::2], audit.objects[1::2]
+def test_an_error_refuses_where_the_rule_is_enforced_and_is_recorded_where_it_only_audits() -> None:
+    """Kyverno's webhook asks the enforced rules of a policy alone before it answers, whatever else the policy holds
+    (``policycache.filterPolicies``). A cluster showed it: an audited rule that ends in an error refuses nothing."""
+    pattern = {"^(d)": [{"k": "x"}], "b": "yes!"}
     failing, erring = _probe(d=[{"k": "x"}], b="n"), _probe(b="n")
-    assert vap.decide_all(policies, bindings, vap.Request(failing)).outcome == "audited"
-    assert vap.decide_all(policies, bindings, vap.Request(erring)).outcome == "denied"
-    ignoring = _one(_policy(rule, action="Audit", spec={"failurePolicy": "Ignore"}))
-    assert len(ignoring.objects) == 2
+    other = _rule({"pattern": {"a": "x"}, "failureAction": "Enforce"}, name="other")
+    audited = _rule({"pattern": pattern, "failureAction": "Audit"})
+    for policy in (_policy(audited), _policy(audited, action="Audit"), _policy(audited, other, action="Audit")):
+        c = kc.compile_policy(policy)[0]
+        assert [o["spec"].get("validationActions") for o in c.objects] == [None, ["Audit"]]
+        for o in (failing, erring):
+            assert vap.decide(c.objects[0], c.objects[1:], vap.Request(o)).outcome == "audited"
+    enforced = _policy(_rule({"pattern": pattern, "failureAction": "Enforce"}), action="Audit")
+    ignoring = _policy(_rule({"pattern": pattern}), spec={"failurePolicy": "Ignore"})
+    for policy, said in ((enforced, "denied"), (ignoring, "allowed")):
+        c = kc.compile_policy(policy)[0]
+        assert vap.decide(c.objects[0], c.objects[1:], vap.Request(erring)).outcome == said
+        assert vap.decide(c.objects[0], c.objects[1:], vap.Request(failing)).outcome == "denied"
 
 
 # -- which requests a rule looks at ------------------------------------------------------------------------------------
@@ -353,20 +359,34 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
     ("rule", "reason"),
     [
         (
-            _rule({"deny": {"conditions": {"any": [{"key": "a", "operator": "Equals", "value": "a"}]}}}),
-            "deny conditions",
+            _rule(
+                {"deny": {"conditions": {"any": [{"key": "{{ time_now_utc() }}", "operator": "Equals", "value": "a"}]}}}
+            ),
+            "deny conditions with the function time_now_utc",
         ),
-        (_rule({"foreach": [{"list": "request.object.spec.containers", "pattern": {"image": "x"}}]}), "foreach"),
+        (
+            _rule(
+                {"deny": {"conditions": {"any": [{"key": "{{ request.object.a }}", "operator": "Sounds", "value": 1}]}}}
+            ),
+            "the operator Sounds",
+        ),
+        (
+            _rule({"foreach": [{"list": "request.object.spec.containers"}]}),
+            "a foreach that holds its elements to nothing",
+        ),
         (_rule({"podSecurity": {"level": "baseline"}}), "podSecurity"),
-        (_rule({"pattern": {"a": "{{ request.object.metadata.name }}"}}), "variable"),
+        (_rule({"pattern": {"{{ request.object.metadata.name }}": "a"}}), "a variable in a key"),
         (_rule({"pattern": {"a": [["x"]]}}), "list inside a list"),
-        (_rule({"pattern": {"metadata": {"labels": {"app*": "?*"}}}}), "wildcard in a key"),
+        (_rule({"pattern": {"metadata": {"labels": {"app*": "?*", "b*": "x"}}}}), "wildcards in more than one key"),
         (
             _rule({"pattern": {"a": "x"}}, preconditions={"all": []}) | {"preconditions": {"all": [{"key": 1}]}},
             "preconditions",
         ),
-        (_rule({"pattern": {"a": "x"}}, context=[{"name": "c", "configMap": {"name": "c"}}]), "context"),
-        (_rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Pod/exec"]}}]}), "subresource"),
+        (
+            _rule({"pattern": {"a": "{{ c }}"}}, context=[{"name": "c", "apiCall": {"urlPath": "/x"}}]),
+            "a call of the API",
+        ),
+        (_rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Widget/scale"]}}]}), "name its plural"),
         (
             _rule({"pattern": {"a": "x"}}, {"any": [{"resources": {"kinds": ["Pod"]}, "clusterRoles": ["admin"]}]}),
             "roles",
@@ -561,17 +581,6 @@ def test_a_quantity_this_reader_does_not_hold_is_not_compared_as_a_text() -> Non
     assert kc.status(_one(_policy(_rule({"pattern": {"a": "<1"}}))), vap.Request(_probe(a="1E-4001")))[0] == "pass"
 
 
-def test_a_null_value_in_a_pattern_is_not_compiled_for_admission() -> None:
-    # A real API server stores {"c": null} when the policy comes by `kubectl create` and {} when it comes by
-    # `kubectl apply`: what Kyverno ran is not in the file.
-    for body in ({"pattern": {"c": None}}, {"pattern": {"<(a)": None, "d": "5"}}, {"pattern": {"d": {"e": None}}},
-                 {"anyPattern": [{"a": "x"}, {"c": None}]}):  # fmt: skip
-        c = kc.compile_policy(_policy(_rule(body)))[0]
-        assert not c.objects and "kubectl apply drops" in c.refused, c.refused
-        assert kc.compile_policy(_policy(_rule(body)), cli=True)[0].objects  # the command line reads the file
-    assert kc.compile_policy(_policy(_rule({"pattern": {"k": [None]}})))[0].objects  # in a list it is kept by both
-
-
 def test_a_cronjob_alone_among_the_controllers_still_gets_its_rule() -> None:
     policy = _policy(_rule({"pattern": {"spec": {"containers": [{"image": "!*:latest"}]}}}, _PODS, name="tag"))
     policy["metadata"]["annotations"] = {"pod-policies.kyverno.io/autogen-controllers": "CronJob"}
@@ -596,10 +605,12 @@ def test_what_the_policy_says_of_its_webhook_comes_before_what_it_says_of_itself
 def test_every_name_is_one_the_api_server_takes_and_no_two_rules_share_one() -> None:
     dns = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z")
     for rule_name in ("[sec] no stdin", "one stdin?", "Check_Mode", "-x-", "..", "ünï", "a" * 300):
-        errs = _rule({"pattern": {"spec": {"^(containers)": [{"(stdin)": True}]}}}, name=rule_name)
-        c = kc.compile_policy(_policy(errs, action="Audit"))[0]
+        errs = _rule(
+            {"pattern": {"spec": {"^(containers)": [{"(stdin)": True}]}}, "failureAction": "Audit"}, name=rule_name
+        )
+        c = kc.compile_policy(_policy(errs))[0]
         names = [o["metadata"]["name"] for o in c.objects]
-        assert len(names) == 4 and all(dns.match(n) and len(n) <= 253 for n in names), names
+        assert len(names) == 2 and all(dns.match(n) and len(n) <= 253 for n in names), names
     first, second = (
         _policy(_rule({"pattern": {"a": "x"}}, name="c")),
         _policy(_rule({"pattern": {"a": "x"}}, name="b.c")),
@@ -822,6 +833,55 @@ def test_a_new_object_with_the_words_kyverno_reads_its_errors_by_is_refused_on_p
     )
 
 
+@pytest.mark.parametrize("name", [None, "", 1, False])
+def test_a_policy_or_a_rule_whose_name_is_no_text_is_refused(name: Any) -> None:
+    """`name: n` is false to Kyverno's reader, and its command line then runs none of the policy's rules."""
+    rule = {"name": "r", "match": {"any": [{"resources": {"kinds": ["Pod"]}}]}}
+    rule["validate"] = {"message": "m", "pattern": {"spec": {"hostname": "x"}}}
+    for policy_name, rule_name in ((name, "r"), ("p", name)):
+        policy = {
+            "kind": "ClusterPolicy",
+            "metadata": {"name": policy_name},
+            "spec": {"rules": [{**rule, "name": rule_name}]},
+        }
+        got = kc.compile_policy(policy)
+        assert got and all("Kyverno does not take it" in str(c.refused) and not c.objects for c in got)
+
+
+@pytest.mark.parametrize(
+    ("said", "validates", "others"),
+    [
+        ("Deployment,CronJob", ["Deployment", "CronJob"], ["Deployment", "CronJob"]),
+        ("Deployment, CronJob", ["Deployment"], ["Deployment", "CronJob"]),
+        ("none", [], []),
+        ("", [], []),
+        ("none,Job", ["Job"], ["Job"]),
+        ("Rollout", ["Rollout"], ["Rollout"]),
+        ("Rollout,Job", ["Job"], ["Job"]),
+        ("all,Job", ["Job"], ["Job", "CronJob"]),
+        ("CronJobs", ["CronJobs"], ["CronJobs", "CronJob"]),
+        ("Deployment ", [], []),
+    ],
+)
+def test_the_controllers_annotation_is_read_letter_by_letter_as_kyverno_reads_it(
+    said: str, validates: list[str], others: list[str]
+) -> None:
+    """Held to Kyverno's command line by 21 spellings. A validate rule goes by the kind of the object at hand, and
+    every other rule by the text of the annotation."""
+    pods = {"any": [{"resources": {"kinds": ["Pod"]}}]}
+    policy = _policy(_rule({"pattern": {"spec": {"hostname": "x"}}}, pods), metadata={"annotations": {AUTOGEN: said}})
+    assert kc.autogen_controllers(policy, validate=True) == validates
+    assert kc.autogen_controllers(policy) == others
+    assert kc.autogen_controllers({**policy, "metadata": {"name": "p"}}) == list(kc.CONTROLLERS)
+
+
+def test_the_annotation_all_is_one_kyverno_does_not_take_any_more() -> None:
+    pods = {"any": [{"resources": {"kinds": ["Pod"]}}]}
+    policy = _policy(_rule({"pattern": {"spec": {"hostname": "x"}}}, pods), metadata={"annotations": {AUTOGEN: "all"}})
+    got = kc.compile_policy(policy)
+    assert got and all("does not take any more" in c.refused for c in got)
+
+
 def test_a_rule_that_also_mutates_or_asks_for_background_requests_is_refused() -> None:
     # These refusals once stood behind the return of another function, where nothing reached them.
     for more, why in (({"mutate": {"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}}, "a mutate rule"),
@@ -832,13 +892,20 @@ def test_a_rule_that_also_mutates_or_asks_for_background_requests_is_refused() -
         assert not c.objects and c.refused == why, c.refused
 
 
-def test_a_text_kyvernos_yaml_reader_takes_for_a_number_is_not_compiled() -> None:
+def test_a_policy_is_read_with_the_types_kyverno_reads(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # Found by a review: written without quotes, 1e3, 0o17, +.5 and Y are a number or a truth value to the reader
-    # Kyverno and kubectl use and a text to this one. Kyverno's command line fails a pod this would have passed.
-    for text in ("1e3", "1E3", "1.5e3", "1e+3", "+.5", "0o17", "0X1F", "Y", "N", "y"):
-        c = kc.compile_policy(_policy(_rule({"pattern": {"a": text}})))[0]
-        assert not c.objects and "Kyverno's YAML reader" in c.refused, (text, c.refused)
-    for text in ("1000", "0x1F", "017", "1_000", "yes", "true", "1.5", ".5", "+1", "abc", "?*", "1Gi", ">1", "1.5h"):
-        assert kc.compile_policy(_policy(_rule({"pattern": {"a": text}})))[0].objects, (
-            text
-        )  # read alike, or text to both
+    # Kyverno and kubectl use and a text to PyYAML, and 1:30 is the other way round. Kyverno's command line fails the
+    # text "1e3" and passes "1000" against the pattern 1e3.
+    head = "apiVersion: kyverno.io/v1\nkind: ClusterPolicy\nmetadata: {name: p}\nspec:\n"
+    head += "  validationFailureAction: Enforce\n  background: false\n  rules:\n  - name: r\n"
+    head += "    match: {any: [{resources: {kinds: [ConfigMap]}}]}\n"
+    for written, good, bad in (("1e3", "1000", "1e4"), ("0o17", "15", "0o17"), ("1:30", "1:30", "90"),
+                               ('"1e3"', "1000", "1e4")):  # fmt: skip
+        (tmp_path / "p.yaml").write_text(head + f"    validate: {{message: no, pattern: {{data: {{a: {written}}}}}}}\n")
+        meta = [{"name": n, "namespace": "default"} for n in ("good", "bad")]
+        maps = [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": m, "data": {"a": v}}
+                for m, v in zip(meta, (good, bad), strict=True)]  # fmt: skip
+        (tmp_path / "m.yaml").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": maps}))
+        assert main(["policy", "admit", "-p", str(tmp_path / "p.yaml"), "-f", str(tmp_path / "m.yaml")]) == 1
+        said = capsys.readouterr().out
+        assert "allowed: ConfigMap/good" in said and "denied: ConfigMap/bad" in said, (written, said)

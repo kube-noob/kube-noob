@@ -392,6 +392,9 @@ Where it is applied (found in the code):
 - `kube_noob/insight.py` `insight` calls `sanitize.replace_surrogates`
 - `kube_noob/knowledge_status.py` `_corpus_as_of` calls `sanitize.loads_bounded`
 - `kube_noob/known_issues.py` `_read_parts` calls `sanitize.loads_bounded`
+- `kube_noob/kyverno_conditions.py` `_as_json` calls `sanitize.loads_bounded`
+- `kube_noob/kyverno_jmespath.py` `_Parser.nud` calls `sanitize.loads_bounded`
+- `kube_noob/kyverno_jmespath.py` `_tokens` calls `sanitize.loads_bounded`
 - `kube_noob/kyverno_migrate.py` `_header` calls `sanitize.visible`
 - `kube_noob/learn/mechanism.py` `_line` calls `sanitize.one_line`
 - `kube_noob/learn/mechanism.py` `_wrapped` calls `sanitize.one_line`

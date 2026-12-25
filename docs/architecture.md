@@ -286,8 +286,12 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   included, removes what the run wrote (exit 4, or 130 for Ctrl-C).
   `demo <name> --keep DIR` writes through the same code. Trust boundary: the user's own directory; the content is
   the package's.
-- `policy compile`, `policy test` and `policy admit` (CLI; `kube_noob.kyverno_compile`, `kube_noob.vap`,
-  `kube_noob.cel`, `kube_noob.re2`) read policies and manifests as bounded YAML and apply nothing. `cel` is a reader for
+- `policy compile`, `policy test` and `policy admit` (CLI; `kube_noob.kyverno_compile`, `kube_noob.kyverno_patterns`,
+  `kube_noob.kyverno_conditions`, `kube_noob.kyverno_jmespath`, `kube_noob.kyverno_foreach`,
+  `kube_noob.kyverno_context`, `kube_noob.kyverno_image_parts`, `kube_noob.goyaml`, `kube_noob.vap`,
+  `kube_noob.cel`, `kube_noob.re2`) read policies, ConfigMaps and manifests as bounded YAML and apply nothing. What a
+  rule would look up in a cluster is not looked up: a ConfigMap comes from the file named with `--config-map` or stays
+  the cluster's, and a call of the API server is refused with its address. `cel` is a reader for
   CEL with no dependency: it stops an expression after a fixed number of steps, and a text or a list past four million
   items is not followed. `re2` reads regular expressions as Go does and matches them without going back, so a pattern
   cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`

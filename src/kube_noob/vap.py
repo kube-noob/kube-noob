@@ -90,10 +90,17 @@ class Request:
     user: Obj | None = None
     #: Asked with ``--dry-run=server``: nothing is stored, and a policy may read that.
     dry_run: bool = False
+    #: With a ``subresource`` whose object is of a kind of its own (the PodExecOptions of ``pods/exec``, the Scale of
+    #: ``deployments/scale``): the object it is a part of, which gives the request its resource, name and namespace.
+    parent: Obj | None = None
 
     @property
     def target(self) -> Obj:
         return (self.old if self.object is None else self.object) or {}
+
+    @property
+    def about(self) -> Obj:
+        return self.parent or self.target
 
 
 @dataclass
@@ -227,7 +234,7 @@ def _rule(
     if scope != "*" and known and (scope == "Namespaced") != namespaced:
         return False
     names = rule.get("resourceNames")
-    if names and str(meta(req.target).get("name") or "") not in names:
+    if names and str(meta(req.about).get("name") or "") not in names:
         return False
     return OTHER_VERSION if other_version else True
 
@@ -284,7 +291,7 @@ def _constraints(spec: Any, req: Request, where: tuple[str, str, str, bool, bool
         else:
             space = None
         if space is None:
-            name = str(meta(req.target).get("namespace") or "default")
+            name = str(meta(req.about).get("namespace") or "default")
             only = _by_name_only(wanted)
             if only is None:
                 out.append(f"the labels of the namespace {name}: the policy selects by them, and the namespace is "
@@ -315,13 +322,15 @@ _WORST_FIRST: tuple[Outcome, ...] = ("denied", "undetermined", "warned", "audite
 
 
 def _names(req: Request, where: tuple[str, str, str, bool, bool], params: Any, declared: bool = True) -> dict[str, Any]:
-    target = req.target
+    target = req.about
     group, version, resource, _, _ = where
+    of_group, _, of_version = str(req.target.get("apiVersion") or "v1").rpartition("/")
+    kind = {"group": of_group, "version": of_version, "kind": str(req.target.get("kind") or "")}
     asked: Obj = {
         "operation": req.operation, "dryRun": req.dry_run,
-        "kind": {"group": group, "version": version, "kind": str(target.get("kind") or "")},
+        "kind": kind,
         "resource": {"group": group, "version": version, "resource": resource},
-        "requestKind": {"group": group, "version": version, "kind": str(target.get("kind") or "")},
+        "requestKind": dict(kind),
         "requestResource": {"group": group, "version": version, "resource": resource},
         "userInfo": req.user if req.user is not None else cel.Unknown("who makes the request"),
         "uid": cel.Unknown("the request's uid"), "options": cel.Unknown("the request's options"),
@@ -362,7 +371,7 @@ def decide(
         out.outcome = "undetermined"
         out.unknown.append(f"{name}: the policy has no spec")
         return out
-    where = resource_of(req.target)
+    where = resource_of(req.about)
     why: list[str] = []
     looks = _constraints(spec.get("matchConstraints") or {"resourceRules": []}, req, where, why)
     if looks is False:
@@ -424,7 +433,7 @@ def _params(
     if given is None:
         return [], f"the {kind.get('kind')} that the binding names as its parameter was not given"
     space = ref.get("namespace") or (
-        (meta(req.target).get("namespace") or "default") if resource_of(req.target)[3] else None
+        (meta(req.about).get("namespace") or "default") if resource_of(req.about)[3] else None
     )
     found = []
     for o in given:
@@ -530,7 +539,7 @@ def _message(v: Obj, names: Mapping[str, Any], expression: str, error: str) -> s
 def variables(policy: Obj, req: Request, params: Any = None) -> cel.Lazy:
     """The policy's ``variables`` for one request, each worked out when it is read."""
     spec = policy.get("spec") or {}
-    names = _names(req, resource_of(req.target), params, isinstance(spec.get("paramKind"), dict))
+    names = _names(req, resource_of(req.about), params, isinstance(spec.get("paramKind"), dict))
     sources = {
         str(v.get("name")): str(v.get("expression") or "")
         for v in spec.get("variables") or [] if isinstance(v, dict)
