@@ -33,6 +33,8 @@ from kube_noob import cel, vap
 Obj = dict[str, Any]
 
 PASS, FAIL, SKIP_HERE, SKIP_BELOW = 0, 1, 2, 3
+#: Failed at a negation anchor, which Kyverno never turns into an error; and the failure it does call an error.
+NEGATED, ERROR = 4, 5
 #: A value Kyverno reads in a way that cannot be followed: the expression fails, and a failing policy refuses.
 UNDECIDED = '{}["kube-noob cannot tell how Kyverno 1.19 reads this value, so it is refused"]'
 MATCH = "kube-noob.kyverno.io/match"
@@ -388,14 +390,45 @@ def uses(pattern: Any, *kinds: str) -> bool:
     return isinstance(pattern, list) and any(uses(v, *kinds) for v in pattern)
 
 
-class _Pattern:
-    """Writes the walk of one pattern over one object as a CEL expression whose value is how the walk ended."""
+def _failed(x: str) -> str:
+    return f"({x} == {FAIL} || {x} == {NEGATED})"
 
-    def __init__(self, names: _Names, how: Reading) -> None:
-        self.names, self.how = names, how
+
+def _tracked(pattern: Any, out: set[str] | None = None) -> list[str]:
+    """The conditional and existence anchors of a pattern, as written. Kyverno records for each whether an object it
+    walked had the key, and a failure where one never did is reported as an error instead."""
+    found = set() if out is None else out
+    if isinstance(pattern, dict):
+        for k, v in pattern.items():
+            if _anchor(str(k))[0] in {"()", "^"}:
+                found.add(str(k))
+            _tracked(v, found)
+    elif isinstance(pattern, list):
+        for v in pattern:
+            _tracked(v, found)
+    return sorted(found)
+
+
+class _Pattern:
+    """Writes the walk of one pattern over one object as a CEL expression whose value is how the walk ended.
+
+    Two forms are written. Where no recorded anchor is inside, the value is one number: PASS, FAIL, NEGATED, or a skip.
+    Where one is, the value is a list: that number, then for each recorded anchor 0 (not met), 1 (met, and the object
+    had no such key) or 2 (met, and an object had it), from the parts of the object Kyverno walked before it stopped.
+    """
+
+    def __init__(self, names: _Names, how: Reading, tracked: list[str] | None = None) -> None:
+        self.names, self.how, self.tracked = names, how, tracked or []
+
+    def _tracks(self, pattern: Any) -> bool:
+        if isinstance(pattern, dict):
+            return any(str(k) in self.tracked or self._tracks(v) for k, v in pattern.items())
+        return isinstance(pattern, list) and any(self._tracks(v) for v in pattern)
+
+    # -- one number ----------------------------------------------------------------------------------------------
 
     def element(self, pattern: Any, v: str, in_list: bool = False) -> str:
-        """``validateResourceElement``: PASS, FAIL, or a skip."""
+        """``validateResourceElement``, where nothing is recorded below."""
         if isinstance(pattern, dict):
             return f"(type({v}) == map ? {self.map(pattern, v, in_list)} : {FAIL})"
         if isinstance(pattern, list):
@@ -410,15 +443,17 @@ class _Pattern:
             return str(FAIL)
         first = pattern[0]
         if isinstance(first, dict):
-            e, rs = self.names.new("e"), self.names.new("rs")
+            e, rs, bad = self.names.new("e"), self.names.new("rs"), self.names.new("bad")
             each = self.element(first, e, in_list=True)
-            ended = f"({FAIL} in {rs} ? {FAIL} : ({rs}.size() > 0 && !({PASS} in {rs}) ? {SKIP_BELOW} : {PASS}))"
-            return let(rs, f"{v}.map({e}, {each})", ended)
+            none_applied = f"{rs}.size() > 0 && !({PASS} in {rs})"
+            ended = f"({bad}.size() > 0 ? {bad}[0] : ({none_applied} ? {SKIP_BELOW} : {PASS}))"
+            return let(rs, f"{v}.map({e}, {each})", let(bad, f"{rs}.filter(x, {_failed('x')})", ended))
         if isinstance(first, list):
             raise Refused("a pattern with a list inside a list, which Kyverno reads by position")
         return self.element(first, v)
 
-    def map(self, pattern: Obj, m: str, in_list: bool) -> str:
+    def _sorted(self, pattern: Obj, in_list: bool) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+        """The anchors Kyverno handles first, in order of their keys, and then the rest in the order it takes them."""
         self._metadata(pattern, in_list)
         anchors: list[tuple[str, str, str]] = []
         plain: list[tuple[str, str, str]] = []
@@ -431,8 +466,19 @@ class _Pattern:
             (anchors if kind in {"()", "^", "=", "X"} else plain).append((str(key), kind, name))
         # What has anchors inside goes first, last key first; the rest follows in order of its keys.
         front = [p for p in plain if p[1] == "<" or _has_anchors(pattern[p[0]])]
-        ordered = front[::-1] + [p for p in plain if p not in front]
+        return anchors, front[::-1] + [p for p in plain if p not in front]
 
+    @staticmethod
+    def _after(held: list[str]) -> str:
+        """Whether the anchors of a map, each ended as held, skip the map: one was skipped, and either none applied
+        or one was skipped where it stands."""
+        skipped = " || ".join(f"{a} >= {SKIP_HERE} && {a} <= {SKIP_BELOW}" for a in held)
+        skipped_here = " || ".join(f"{a} == {SKIP_HERE}" for a in held)
+        none_applied = " && ".join(f"{a} != {PASS}" for a in held)
+        return f"(({skipped}) && (({none_applied}) || ({skipped_here})))"
+
+    def map(self, pattern: Obj, m: str, in_list: bool) -> str:
+        anchors, ordered = self._sorted(pattern, in_list)
         rest = str(PASS)
         for key, kind, name in reversed(ordered):
             r = self.names.new("r")
@@ -440,29 +486,20 @@ class _Pattern:
         if not anchors:
             return rest
         held = [self.names.new("a") for _ in anchors]
-        skipped = " || ".join(f"{a} >= {SKIP_HERE}" for a in held)
-        skipped_here = " || ".join(f"{a} == {SKIP_HERE}" for a in held)
-        none_applied = " && ".join(f"{a} != {PASS}" for a in held)
-        body = f"(({skipped}) && (({none_applied}) || ({skipped_here})) ? {SKIP_BELOW} : {rest})"
+        body = f"({self._after(held)} ? {SKIP_BELOW} : {rest})"
         # An anchor that fails ends the walk, unless one before it was skipped where it stands.
         for i in range(len(anchors) - 1, -1, -1):
             key, kind, name = anchors[i]
-            before = " && ".join(f"{a} != {SKIP_HERE}" for a in held[:i]) or "true"
-            stop = f"{held[i]} == {FAIL}" if before == "true" else f"{held[i]} == {FAIL} && {before}"
-            body = let(held[i], self.handler(kind, name, pattern[key], m, in_list), f"({stop} ? {FAIL} : {body})")
+            before = "".join(f" && {a} != {SKIP_HERE}" for a in held[:i])
+            stop = f"{_failed(held[i])}{before}"
+            made = self.handler(kind, name, pattern[key], m, in_list)
+            body = let(held[i], made, f"({stop} ? {held[i]} : {body})")
         return body
 
     def handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
         here, v = f"{q(name)} in {m}", self.names.new("v")
         if kind == "X":
-            return f"({here} ? {FAIL} : {PASS})"
-        inner = let(v, f"{m}[{q(name)}]", self.element(pattern, v, in_list))
-        if kind == "=":
-            return f"({here} ? {inner} : {PASS})"
-        if kind == "()":
-            return f"({here} ? ({inner} == {PASS} ? {PASS} : {SKIP_HERE}) : {SKIP_HERE})"
-        if kind == "<":
-            return f"({here} ? ({inner} == {PASS} ? {PASS} : {SKIP_HERE}) : {PASS})"
+            return f"({here} ? {NEGATED} : {PASS})"
         if kind == "^":
             if not isinstance(pattern, list) or not all(isinstance(p, dict) for p in pattern):
                 return f"({here} ? {FAIL} : {PASS})"
@@ -472,9 +509,117 @@ class _Pattern:
                 # `exists` takes in an element that cannot be decided when another one matches, as Kyverno would.
                 found = f"({v}.exists({e}, {self.element(one, e, True)} == {PASS}) ? {found} : {FAIL})"
             return f"({here} ? {let(v, f'{m}[{q(name)}]', f'(type({v}) == list ? {found} : {FAIL})')} : {PASS})"
-        if pattern == "*":
+        if kind == "" and pattern == "*":
             return f"({here} && {m}[{q(name)}] != null ? {PASS} : {FAIL})"
-        return let(v, get(m, name), self.element(pattern, v, in_list))
+        if kind == "":
+            return let(v, get(m, name), self.element(pattern, v, in_list))
+        inner = let(v, f"{m}[{q(name)}]", self.element(pattern, v, in_list))
+        if kind == "=":
+            return f"({here} ? {inner} : {PASS})"
+        absent = SKIP_HERE if kind == "()" else PASS
+        return f"({here} ? ({inner} == {PASS} ? {PASS} : {SKIP_HERE}) : {absent})"
+
+    # -- a number and what was recorded -----------------------------------------------------------------------------
+
+    def plain(self, ended: Any) -> str:
+        return f"[{ended}{', 0' * len(self.tracked)}]"
+
+    def _with(self, ended: str, record: str) -> str:
+        return "[" + ", ".join([ended, *(f"{record}[{j + 1}]" for j in range(len(self.tracked)))]) + "]"
+
+    def _merged(self, a: str, b: str) -> str:
+        return "[" + ", ".join(["0", *(f"[{a}[{j + 1}], {b}[{j + 1}]].max()" for j in range(len(self.tracked)))]) + "]"
+
+    def _upto(self, rs: str, upto: str) -> list[str]:
+        """What was recorded in the elements Kyverno walked: those up to and with the one it stopped at."""
+        i, r = self.names.new("i"), self.names.new("r")
+        out = []
+        for j in range(1, len(self.tracked) + 1):
+            had = f"{rs}.exists({i}, {r}, {i} <= {upto} && {r}[{j}] == 2)"
+            met = f"{rs}.exists({i}, {r}, {i} <= {upto} && {r}[{j}] == 1)"
+            out.append(f"({had} ? 2 : ({met} ? 1 : 0))")
+        return out
+
+    def traced(self, pattern: Any, v: str, in_list: bool = False) -> str:
+        if not self._tracks(pattern):
+            return self.plain(self.element(pattern, v, in_list))
+        if isinstance(pattern, dict):
+            return f"(type({v}) == map ? {self.traced_map(pattern, v, in_list)} : {self.plain(FAIL)})"
+        return f"(type({v}) == list ? {self.traced_array(pattern, v)} : {self.plain(FAIL)})"
+
+    def traced_array(self, pattern: list[Any], v: str) -> str:
+        first = pattern[0]
+        if not isinstance(first, dict):
+            raise Refused("a pattern with a list inside a list, which Kyverno reads by position")
+        e, rs, bad, upto = (self.names.new(n) for n in ("e", "rs", "bad", "upto"))
+        i, r = self.names.new("i"), self.names.new("r")
+        none_applied = f"{rs}.size() > 0 && !{rs}.exists({r}, {r}[0] == {PASS})"
+        ended = f"({bad}.size() > 0 ? {rs}[{bad}[0]][0] : ({none_applied} ? {SKIP_BELOW} : {PASS}))"
+        made = "[" + ", ".join([ended, *self._upto(rs, upto)]) + "]"
+        made = let(upto, f"({bad}.size() > 0 ? {bad}[0] : {rs}.size())", made)
+        made = let(bad, f"{rs}.transformList({i}, {r}, {_failed(f'{r}[0]')}, {i})", made)
+        return let(rs, f"{v}.map({e}, {self.traced(first, e, True)})", made)
+
+    def traced_map(self, pattern: Obj, m: str, in_list: bool) -> str:
+        anchors, ordered = self._sorted(pattern, in_list)
+        # Before anything else Kyverno records, for each anchor of this map, whether the object has its key.
+        own = [f"({q(_anchor(k)[1])} in {m} ? 2 : 1)" if k in pattern else "0" for k in self.tracked]
+        start = self.names.new("rec")
+
+        def rest(at: int, record: str) -> str:
+            if at == len(ordered):
+                return self._with(str(PASS), record)
+            key, kind, name = ordered[at]
+            r, merged = self.names.new("r"), self.names.new("rec")
+            body = f"({r}[0] != {PASS} ? {self._with(f'{r}[0]', merged)} : {rest(at + 1, merged)})"
+            made = self.traced_handler(kind, name, pattern[key], m, in_list)
+            return let(r, made, let(merged, self._merged(record, r), body))
+
+        def first(at: int, record: str, held: list[str]) -> str:
+            if at == len(anchors):
+                if not held:
+                    return rest(0, record)
+                return f"({self._after(held)} ? {self._with(str(SKIP_BELOW), record)} : {rest(0, record)})"
+            key, kind, name = anchors[at]
+            r, merged, a = self.names.new("r"), self.names.new("rec"), self.names.new("a")
+            before = "".join(f" && {h} != {SKIP_HERE}" for h in held)
+            body = f"({_failed(a)}{before} ? {self._with(a, merged)} : {first(at + 1, merged, [*held, a])})"
+            made = self.traced_handler(kind, name, pattern[key], m, in_list)
+            return let(r, made, let(merged, self._merged(record, r), let(a, f"{r}[0]", body)))
+
+        return let(start, "[" + ", ".join(["0", *own]) + "]", first(0, start, []))
+
+    def traced_handler(self, kind: str, name: str, pattern: Any, m: str, in_list: bool) -> str:
+        here, v, r = f"{q(name)} in {m}", self.names.new("v"), self.names.new("r")
+        if kind == "X" or (kind == "" and pattern == "*"):
+            return self.plain(self.handler(kind, name, pattern, m, in_list))
+        if kind == "^":
+            if not isinstance(pattern, list) or not all(isinstance(p, dict) for p in pattern):
+                return self.plain(f"({here} ? {FAIL} : {PASS})")
+
+            def each(at: int, record: str) -> str:
+                """One pattern after the other, each needing one element that meets it; the first without ends it."""
+                if at == len(pattern):
+                    return self._with(str(PASS), record)
+                e, rs, hit, upto, seen, merged = (self.names.new(n) for n in ("e", "rs", "hit", "upto", "r", "rec"))
+                i, x = self.names.new("i"), self.names.new("r")
+                body = f"({hit}.size() > 0 ? {each(at + 1, merged)} : {self._with(str(FAIL), merged)})"
+                body = let(merged, self._merged(record, seen), body)
+                body = let(seen, "[" + ", ".join(["0", *self._upto(rs, upto)]) + "]", body)
+                body = let(upto, f"({hit}.size() > 0 ? {hit}[0] : {rs}.size())", body)
+                body = let(hit, f"{rs}.transformList({i}, {x}, {x}[0] == {PASS}, {i})", body)
+                return let(rs, f"{v}.map({e}, {self.traced(pattern[at], e, True)})", body)
+
+            walked = f"(type({v}) == list ? {each(0, self.plain(0))} : {self.plain(FAIL)})"
+            return f"({here} ? {let(v, f'{m}[{q(name)}]', walked)} : {self.plain(PASS)})"
+        if kind == "":
+            return let(v, get(m, name), self.traced(pattern, v, in_list))
+        inner = let(v, f"{m}[{q(name)}]", self.traced(pattern, v, in_list))
+        if kind == "=":
+            return f"({here} ? {inner} : {self.plain(PASS)})"
+        absent = SKIP_HERE if kind == "()" else PASS
+        held = self._with(f"({r}[0] == {PASS} ? {PASS} : {SKIP_HERE})", r)
+        return f"({here} ? {let(r, inner, held)} : {self.plain(absent)})"
 
     @staticmethod
     def _metadata(pattern: Obj, in_list: bool) -> None:
@@ -495,10 +640,19 @@ class _Pattern:
 
 
 def pattern_status(pattern: Any, root: str, names: _Names | None = None, how: Reading | None = None) -> str:
-    """How Kyverno's walk of ``pattern`` over the object ``root`` ends: 0 passed, 1 failed, 2 or 3 skipped."""
+    """How Kyverno's walk of ``pattern`` over the object ``root`` ends: 0 passed, 1 failed, 2 or 3 skipped, and 5 for
+    the failure Kyverno calls an error: one where an anchor's key was in no object it had walked."""
     if not isinstance(pattern, dict):
         raise Refused("a pattern that is no map at its top")
-    return _Pattern(names or _Names(), how or Reading()).element(pattern, root)
+    names, tracked = names or _Names(), _tracked(pattern)
+    walk = _Pattern(names, how or Reading(), tracked)
+    if not tracked:
+        s = names.new("s")
+        return let(s, walk.element(pattern, root), f"({s} == {NEGATED} ? {FAIL} : {s})")
+    r = names.new("r")
+    missing = " || ".join(f"{r}[{j + 1}] == 1" for j in range(len(tracked)))
+    ended = f"({r}[0] == {NEGATED} ? {FAIL} : ({r}[0] == {FAIL} && ({missing}) ? {ERROR} : {r}[0]))"
+    return let(r, walk.traced(pattern, root), ended)
 
 
 def any_pattern_status(patterns: Any, root: str, names: _Names | None = None, cli: bool = False) -> str:
@@ -507,10 +661,13 @@ def any_pattern_status(patterns: Any, root: str, names: _Names | None = None, cl
         raise Refused("an anyPattern that is no list of patterns")
     names = names or _Names()
     held = [names.new("p") for _ in patterns]
-    failed = " || ".join(f"{p} == {FAIL}" for p in held)
+    failed = " || ".join(_failed(p) for p in held)
     body = f"({failed} ? {FAIL} : {SKIP_BELOW})"
     for i in range(len(patterns) - 1, -1, -1):
-        one = pattern_status(patterns[i], root, names, Reading(cli, float_patterns=True))
+        if not isinstance(patterns[i], dict):
+            raise Refused("a pattern that is no map at its top")
+        # Each pattern is walked on its own, and an error of one is a failure of it, so nothing is recorded.
+        one = _Pattern(names, Reading(cli, float_patterns=True)).element(patterns[i], root)
         body = let(held[i], one, f"({held[i]} == {PASS} ? {PASS} : {body})")
     return body
 
@@ -941,11 +1098,11 @@ def _message(validate: Obj, rule_name: str) -> str:
 
 
 def _objects(
-    c: Compiled, policy: Obj, rule: Obj, spec: Obj, actions: list[str], param_ref: Obj | None = None
+    c: Compiled, policy: Obj, rule: Obj, spec: Obj, actions: list[str], param_ref: Obj | None = None, suffix: str = ""
 ) -> list[Obj]:
     meta = policy.get("metadata") or {}
     kind = str(policy.get("kind") or "ClusterPolicy")
-    name = _name(str(meta.get("namespace") or "") if kind == "Policy" else "", c.policy, c.rule)
+    name = _name(str(meta.get("namespace") or "") if kind == "Policy" else "", c.policy, c.rule, suffix)
     where = f"{meta.get('namespace')}/{c.policy}" if kind == "Policy" else c.policy
     labels = {"app.kubernetes.io/managed-by": "kube-noob"}
     notes = {"kube-noob.com/compiled-from": f"{kind} {where}, rule {c.source}", "kube-noob.com/kyverno-rule": c.rule}
@@ -971,14 +1128,12 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     body = validate[which]
     if _has_variables(body):
         raise Refused("a pattern with a variable {{ }} or a reference $( ) in it")
-    if uses(body, "()", "^"):
-        raise Refused(
-            "a conditional or existence anchor, whose failures Kyverno reports in two ways (not compiled yet)"
-        )
-    if str(spec.get("failurePolicy") or "Fail") == "Ignore":
-        c.notes.append(
-            "failurePolicy: Ignore changes nothing: this rule cannot end in an error, and there is no webhook to fail"
-        )
+    # A failure is an error to Kyverno where an anchor's key was in no object it walked. An error refuses whatever
+    # the rule's action is, unless the policy says failurePolicy: Ignore; a failure refuses only when it is enforced.
+    can_error = which == "pattern" and uses(body, "()", "^")
+    errors_refuse = can_error and str(spec.get("failurePolicy") or "Fail") != "Ignore"
+    if can_error and any(isinstance(v, list) for v in _values(body)):
+        c.notes.append("needs a Kubernetes whose CEL has comprehensions with an index (transformList): 1.33 or newer")
 
     def status(root: str) -> str:
         names = _Names()
@@ -993,6 +1148,7 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     c.notes += notes
     variables = [{"name": "status", "expression": status("object")}]
     passed = f"variables.status != {FAIL}"
+    no_error = f"variables.status != {ERROR}"
     allow_existing = validate.get("allowExistingViolations", True) is not False
     if c.action == "Enforce" and allow_existing:
         # An update of an object that already failed the rule is let through, if the old object fails it as a new one.
@@ -1002,6 +1158,10 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
             was_wrong = f'request.operation == "UPDATE" && oldObject != null && variables.before == {FAIL}'
             was_wrong += "" if before == "true" else f" && ({before})"
             passed = f"{passed} || ({was_wrong})"
+    if errors_refuse and c.action == "Enforce":
+        passed = f"({passed}) && {no_error}"
+    elif can_error and c.action == "Audit":
+        passed = f"{passed} && {no_error}"  # an error is reported like a failure
     made: Obj = {
         "failurePolicy": "Fail",
         "matchConstraints": {"resourceRules": rules},
@@ -1014,6 +1174,18 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     if matched == "false":
         raise Refused("a match that no request can meet")
     c.objects = _objects(c, policy, rule, made, ["Deny"] if c.action == "Enforce" else ["Audit"])
+    if errors_refuse and c.action == "Audit":
+        # The rule only reports its failures, and Kyverno still refuses a request the rule ends in an error on.
+        refusing = copy.deepcopy(made)
+        refusing["variables"] = variables[:1]
+        refusing["validations"] = [{"expression": no_error, "message": _message(validate, c.rule)}]
+        c.objects += _objects(c, policy, rule, refusing, ["Deny"], suffix="on-error")
+
+
+def _values(pattern: Any) -> Iterable[Any]:
+    yield pattern
+    for v in pattern.values() if isinstance(pattern, dict) else pattern if isinstance(pattern, list) else []:
+        yield from _values(v)
 
 
 def _compile_cel(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str]) -> None:
@@ -1100,7 +1272,7 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
     ``not matched``, or ``undetermined`` where the files do not say."""
     if not c.objects:
         return "undetermined", f"not compiled: {c.refused}"
-    policy, bindings = c.objects[0], c.objects[1:]
+    policy, bindings = c.objects[0], c.objects[1:2]
     d = vap.decide(policy, bindings, req, params)
     if d.outcome == "undetermined":
         return "undetermined", "; ".join(d.unknown)
@@ -1108,12 +1280,20 @@ def status(c: Compiled, req: vap.Request, params: Iterable[Obj] | None = None) -
         skipped = [n for n in d.unmet if n != MATCH]
         return ("skip", f"{skipped[0]} is not met") if skipped else ("not matched", "")
     if d.outcome != "allowed":
+        if c.how == "pattern":
+            try:
+                if vap.variables(policy, req).get("status") == ERROR:
+                    return "error", "an anchor's key is in no part of the object Kyverno walked"
+            except (cel.CelError, cel.Unsupported):
+                pass
         return "fail", "; ".join(v.message for v in d.violations)
     if c.how in {"pattern", "anyPattern"}:
         try:
             ended = vap.variables(policy, req).get("status")
         except (cel.CelError, cel.Unsupported) as exc:
             return "undetermined", str(exc)
+        if ended == ERROR:
+            return "error", "an anchor's key is in no part of the object Kyverno walked, which it calls an error"
         if ended == FAIL:
             return "skip", "the object failed the rule before this update, and such an update is let through"
         if ended != PASS:
