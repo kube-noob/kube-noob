@@ -640,6 +640,8 @@ def _read_rule(r: Rule, said: str | None) -> None:
             raise kc.Refused(f"verifyImages and {word} in one rule")
     listed = _listed(rule, "verifyImages")
     kc._kyverno_takes(policy, rule)
+    if any("*" in (d.get("kinds") or []) for part in ("match", "exclude") for d in kc._descriptions(rule.get(part))):
+        raise kc.Refused("the kind * in a rule with verifyImages, which Kyverno does not take")
     r.action, audits = _actions(policy, listed)
     r.bound = said or r.action
     # Told to enforce, the rule is read as the policy would be once it says Enforce. Told to audit, only the written
