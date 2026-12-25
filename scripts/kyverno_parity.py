@@ -55,9 +55,12 @@ def space_of(o: Obj) -> str:
     return str(said) if said else ("default" if namespaced(o) else "")
 
 
-def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | None) -> dict[Key, str] | str:
+def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | None, exceptions: Path | None = None
+           ) -> dict[Key, str] | str:  # fmt: skip
     """What `kyverno apply` says of each rule and object, or the reason it said nothing."""
     cmd = [kyverno, "apply", str(policy), "--policy-report", "--output-format", "json"]
+    if exceptions is not None:
+        cmd += ["--exception", str(exceptions)]
     for r in resources:
         cmd += ["--resource", str(r)]
     if values is not None:
@@ -579,6 +582,36 @@ class Conditions:
         self.named = before
         return made
 
+    def exception(self, policy: str, rule: Obj) -> Obj:
+        """A made-up exception for a rule: which objects it is for, and at times under which conditions."""
+        r = self.r
+
+        def block() -> Obj:
+            about: Obj = {"kinds": [r.choice(["kn.test/v1/Probe", "kn.test/v1/Probe", "Probe", "Pod", "*/Pro?e"])]}
+            for word, some in (("names", ["o1*", "o2", "o?", "*3*"]), ("namespaces", ["def*", "other"])):
+                if r.random() < 0.4:
+                    about[word] = r.sample(some, r.choice([1, 2]))
+            if r.random() < 0.3:
+                about["annotations"] = {r.choice(["x.io/a", "x.io/*", "y"]): r.choice(["a", "a*", "?*"])}
+            if r.random() < 0.3:
+                about["selector"] = {"matchLabels": {r.choice(["x.io/a", "y"]): r.choice(["a", "b", "true"])}}
+            return {"resources": about}
+
+        some = [block() for _ in range(r.choice([1, 1, 2]))]
+        spec: Obj = {"exceptions": [{"policyName": policy, "ruleNames": [r.choice([rule["name"], "r*", "r*", "x"])]}],
+                     "match": {r.choice(["any", "any", "all"]): some}}  # fmt: skip
+        if r.random() < 0.6:
+            asked = self.block()
+            asked = asked if isinstance(asked, dict) else {"all": asked}
+            # One exception with an operator that is only for rules, and Kyverno's command line reads none of them.
+            for one in [c for part in asked.values() for c in part]:
+                one["operator"] = {"In": "AnyIn", "NotIn": "AnyNotIn", "Equal": "Equals", "NotEqual": "NotEquals"}.get(
+                    one["operator"], one["operator"]
+                )
+            spec["conditions"] = asked
+        return {"apiVersion": "kyverno.io/v2", "kind": "PolicyException",
+                "metadata": {"name": f"e-{policy}", "namespace": "default"}, "spec": spec}  # fmt: skip
+
     def rule(self, name: str, patterns: Maker) -> Obj:
         rule: Obj = {"name": name, "match": {"any": [{"resources": {"kinds": ["kn.test/v1/Probe"]}}]}}
         self.named = []
@@ -734,10 +767,10 @@ def ask_test(
 
 def fuzz_conditions(
     kyverno: str, rounds: int, seed: int, totals: Counter[str], listed: dict[str, list[Any]],
-    record: list[Any] | None = None,
+    record: list[Any] | None = None, excepted: bool = False,
 ) -> None:  # fmt: skip
-    """Made-up rules with preconditions and deny conditions. Each rule is a policy of its own, because Kyverno's
-    command line leaves out a whole policy for one rule it does not take."""
+    """Made-up rules with preconditions and deny conditions, and with ``excepted`` an exception for each. Each rule is
+    a policy of its own, because Kyverno's command line leaves out a whole policy for one rule it does not take."""
     import re
     import tempfile
 
@@ -751,16 +784,19 @@ def fuzz_conditions(
         policies = [{"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": f"c{seed + n}-{i}"},
                      "spec": {"validationFailureAction": "Enforce", "background": False, "rules": [rule]}}
                     for i, rule in enumerate(rules)]  # fmt: skip
+        exceptions = [make.exception(p["metadata"]["name"], p["spec"]["rules"][0]) for p in policies if excepted]
         fell: set[str] = set()
         with tempfile.TemporaryDirectory() as tmp:
             pp, rp = Path(tmp) / "policy.yaml", Path(tmp) / "resources.yaml"
             rp.write_text("\n---\n".join(json.dumps(o) for o in objects), encoding="utf-8")
+            ep = Path(tmp) / "exceptions.yaml"
+            ep.write_text("\n---\n".join(json.dumps(e) for e in exceptions), encoding="utf-8")
 
-            def ask(some: list[Obj], pp: Path = pp, rp: Path = rp) -> tuple[dict[Key, str] | str, str]:
+            def ask(some: list[Obj], pp: Path = pp, rp: Path = rp, ep: Path = ep) -> tuple[dict[Key, str] | str, str]:
                 pp.write_text("\n---\n".join(json.dumps(p) for p in some), encoding="utf-8")
                 shown = subprocess.run([kyverno, "apply", str(pp), "--resource", str(rp)], capture_output=True,
                                        text=True, timeout=300, check=False).stdout  # fmt: skip
-                return oracle(kyverno, pp, [rp], None), shown
+                return oracle(kyverno, pp, [rp], None, ep if excepted else None), shown
 
             told, said = ask(policies)
             if isinstance(told, str):
@@ -780,7 +816,7 @@ def fuzz_conditions(
         kept = []
         for policy, rule in zip(policies, rules, strict=True):
             name = policy["metadata"]["name"]
-            c = kc.compile_policy(policy, cli=True)[0]
+            c = kc.compile_policy(policy, cli=True, exceptions=exceptions)[0]
             if name in fell:
                 continue
             if name in refused:
@@ -806,8 +842,16 @@ def fuzz_conditions(
                 totals[f"made-up condition pairs: {kind}"] += 1
                 totals[kind] += 1 if kind == "LET THROUGH" else 0
                 if kind != "same":
-                    row = [f"seed {seed + n}", json.dumps(rule), json.dumps(o), theirs, mine, why[:200]]
-                    listed[kind].append(row)
+                    row = [
+                        f"seed {seed + n}",
+                        json.dumps(rule),
+                        json.dumps(o),
+                        theirs,
+                        mine,
+                        why[:200],
+                        *(json.dumps(e["spec"]) for e in exceptions if e["metadata"]["name"] == f"e-{name}"),
+                    ]
+                    listed[kind].append(row)  # fmt: skip
         if record is not None:
             bare = [without_names(o) for o in objects]
             record.append({"seed": seed + n, "rules": kept, "objects": bare})
@@ -825,6 +869,7 @@ def main() -> int:
     ap.add_argument("--no-library", action="store_true", help="only the made-up rounds")
     ap.add_argument("--conditions", type=int, default=0, help="rounds of 40 made-up rules with conditions")
     ap.add_argument("--record-conditions", type=Path, help="write what Kyverno said of those rounds")
+    ap.add_argument("--exceptions", type=int, default=0, help="rounds of 40 such rules, each with a PolicyException")
     ap.add_argument("--operations", type=int, default=0, help="rounds of 30 made-up rules on an update and a deletion")
     ap.add_argument("--record-operations", type=Path, help="write what Kyverno said of those rounds")
     ap.add_argument("--record", type=Path, help="write what Kyverno said of the made-up rounds, for tests to replay")
@@ -850,6 +895,11 @@ def main() -> int:
             version = next((ln.split()[-1] for ln in said.splitlines() if ln.lower().startswith("version")), "?")
             text = json.dumps({"kyverno": version, "rounds": held}, separators=(",", ":"))
             path.write_text(text + "\n", encoding="utf-8")
+    if args.exceptions:
+        beside: Counter[str] = Counter()
+        fuzz_conditions(args.kyverno, args.exceptions, args.seed + 500, beside, listed, excepted=True)
+        for k, count in beside.items():
+            totals[k.replace("made-up condition", "made-up rules with an exception: condition")] += count
     for n, test in enumerate(tests):
         run_test(args.kyverno, test, totals, listed, args.only)
         if n % 50 == 49:
@@ -872,7 +922,11 @@ def main() -> int:
             "made-up pairs where Kyverno said pass",
         ]
     empty = [f"0 {k}" for k in needed if totals[k] == 0]
-    for wanted, what in ((args.conditions, "made-up condition"), (args.operations, "made-up operation")):
+    for wanted, what in (
+        (args.conditions, "made-up condition"),
+        (args.operations, "made-up operation"),
+        (args.exceptions, "made-up rules with an exception: condition"),
+    ):
         empty += shown_too_little(totals, what) if wanted else []
     for k in empty:
         print(f"NOT SHOWN: {k}")
