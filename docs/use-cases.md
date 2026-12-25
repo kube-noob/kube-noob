@@ -2689,10 +2689,10 @@ Exit code 1 means that a rule fails or ends in an error, 5 that none does and so
 
 Measured against Kyverno 1.19.2's command line, none different:
 
-- the library's validate rules on their own test objects: @@LIB@@;
-- made-up rules with conditions, loops, contexts and exceptions, worked out both ways: @@HAND@@;
-- made-up rules that read ConfigMaps: @@MAPS@@;
-- made-up rules that call the API server, on a Kubernetes 1.35 one: @@CALLS@@.
+- the library's validate rules on their own test objects: 13,385 pairs, 11 more not determined;
+- made-up rules with conditions, loops, contexts and exceptions, worked out both ways: 19,890 pairs;
+- made-up rules that read ConfigMaps: 4,372 pairs;
+- made-up rules that call the API server, on a Kubernetes 1.35 one: 4,897 pairs.
 
 Not followed, and then not determined: a lookup in an image registry, Kyverno's own cache (`globalReference`), a call
 that posts, the roles of whoever asks, and an address that names no kind of Kubernetes' own and of none of the
@@ -2808,15 +2808,15 @@ What was measured, against Kyverno 1.19.2 itself:
 
 - Kyverno's JMESPath, its functions, its `{{ }}` substitution and its condition operators are worked out by
   `kube_noob.kyverno_vars`. On 130,000 made-up expressions, documents, conditions and elements of a `foreach` (four
-  seeds), against a Go build of Kyverno's own packages, 123,463 are answered the same and 6,537 are not followed and
-  said so. None differs. 16,250 of them are one element of a `foreach`, put into the context by Kyverno's own code as
+  seeds), against a Go build of Kyverno's own packages, 125,445 are answered the same and 4,555 are not followed and
+  said so. None differs. 16,252 of them are one element of a `foreach`, put into the context by Kyverno's own code as
   its controller does it: a map or a list keeps the whole numbers of the trigger as integers, a number alone does not.
 - 1,500 expressions against the released `kyverno jp query`: 1,473 the same, 26 not followed, one with an answer
   that binary could not print.
-- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 51 pairs of a
-  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are refused: four read the cluster
-  through a context entry, two have a context entry that is a plain variable (not followed yet), one runs on DELETE
-  only, one matches on cluster roles, one uses `random()`.
+- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 53 pairs of a
+  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are not worked out: two use `random()`,
+  two are about Rancher's Secrets (`parse_yaml()`, two context entries of one name), two ask for the namespace of a
+  Namespace, one runs on DELETE only, one on an exec only, one matches on cluster roles.
 - 1,200 made-up rules over seven seeds, each on six made-up triggers, both sides reading the same YAML files: 379
   pairs give the same objects, 3,966 give nothing in both, 1,261 are not determined, none differs. 136 pairs are not
   compared because Kyverno's command line runs a `foreach` whatever the rule's preconditions say, and 37 because it
