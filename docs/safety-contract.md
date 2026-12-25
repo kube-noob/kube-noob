@@ -317,8 +317,10 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_VisibleStream.workflow_command` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_VisibleStream.write` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_alerts` calls `sanitize.result`
+- `kube_noob/cli.py` `_blueprint_from_args` calls `sanitize.safe_load_bounded`
 - `kube_noob/cli.py` `_code_cmd` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_dispatch` calls `sanitize.defuse_workflow_commands`
+- `kube_noob/cli.py` `_dispatch` calls `sanitize.safe_load_bounded`
 - `kube_noob/cli.py` `_error_line` calls `sanitize.clean`
 - `kube_noob/cli.py` `_memory` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_plan_cmd` calls `sanitize.visible`
@@ -336,7 +338,9 @@ Where it is applied (found in the code):
 - `kube_noob/code/sarif.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/code/sarif.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/code/ship.py` `_args` calls `sanitize.loads_bounded`
+- `kube_noob/config.py` `_system_lock` calls `sanitize.safe_load_bounded`
 - `kube_noob/config.py` `_system_lock` calls `sanitize.yaml_problem`
+- `kube_noob/config.py` `load_settings` calls `sanitize.safe_load_bounded`
 - `kube_noob/config.py` `load_settings` calls `sanitize.yaml_problem`
 - `kube_noob/containment/attestation.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/containment/guardrails.py` `_parses_back` calls `sanitize.safe_load_all_bounded`
@@ -356,17 +360,22 @@ Where it is applied (found in the code):
 - `kube_noob/debug/diagnose.py` `render_text.shown` calls `sanitize.visible`
 - `kube_noob/debug/policy.py` `explain` calls `sanitize.visible`
 - `kube_noob/drift.py` `markdown` calls `sanitize.visible_lines`
+- `kube_noob/evals/problems.py` `_looks_like_manifests` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.json_nesting_ok`
+- `kube_noob/evals/problems.py` `parse` calls `sanitize.safe_load_bounded`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.defuse_service_messages`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.visible_lines`
 - `kube_noob/gate.py` `_cell` calls `sanitize.visible_squeezed`
 - `kube_noob/gate.py` `_classify` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/gate.py` `_holds_a_manifest` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/gate.py` `_holds_a_manifest` calls `sanitize.yaml_keys`
 - `kube_noob/gate.py` `_json_stream` calls `sanitize.loads_all_bounded`
 - `kube_noob/gate.py` `_kustomize_file` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/gate.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/gate.py` `unreadable_reason` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/gate.py` `unreadable_reason` calls `sanitize.yaml_problem`
+- `kube_noob/generate/helm.py` `_chart_names` calls `sanitize.safe_load_bounded`
+- `kube_noob/generate/helm.py` `_chart_yaml` calls `sanitize.safe_load_bounded`
 - `kube_noob/generate/helm.py` `_chart_yaml` calls `sanitize.yaml_problem`
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/generate/policies.py` `Generated.yaml` calls `sanitize.visible`
@@ -392,6 +401,7 @@ Where it is applied (found in the code):
 - `kube_noob/learn/mechanism_html.py` `_whole` calls `sanitize.one_line`
 - `kube_noob/memory/importers.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/memory/model.py` `Command._one_clean_line` calls `sanitize.has_invisible`
+- `kube_noob/memory/replay.py` `load_labels` calls `sanitize.safe_load_bounded`
 - `kube_noob/memory/replay.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/ingest.py` `Bundle.skip` calls `sanitize.visible`
 - `kube_noob/mustgather/ingest.py` `_from_tar` calls `sanitize.visible`
@@ -455,8 +465,9 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/vex.py` `_corpus_records` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_documents` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `load` calls `sanitize.loads_bounded`
+- `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_construct`
 - `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_problem`
-- `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_values`
+- `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_step`
 
 Finding kinds it reports (read from its source): `instruction`, `instruction-hint`, `markdown-image`, `markdown-link`, `role-marker`, `tool-call`.
 

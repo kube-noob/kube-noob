@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from pydantic.alias_generators import to_camel
 
 from kube_noob import sanitize
-from kube_noob.errors import ConfigError
+from kube_noob.errors import ConfigError, refused_arguments
 
 _log = logging.getLogger("kube_noob.config")
 
@@ -572,8 +572,8 @@ def _system_lock() -> bool:
     if not SYSTEM_CONFIG.exists():
         return False
     try:
-        raw = yaml.safe_load(SYSTEM_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
+        raw = sanitize.safe_load_bounded(SYSTEM_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError, sanitize.YamlTooDeep, UnicodeDecodeError) as exc:
         why = sanitize.yaml_problem(exc)
         _log.warning("system config %s is unreadable (%s); applying the offline lock", SYSTEM_CONFIG, why)
         return True
@@ -692,8 +692,8 @@ def load_settings(path: str | Path | None = None, overrides: dict[str, Any] | No
     for cand in candidates:
         if cand.is_file():
             try:
-                raw = yaml.safe_load(cand.read_text(encoding="utf-8")) or {}
-            except yaml.YAMLError as exc:
+                raw = sanitize.safe_load_bounded(cand.read_text(encoding="utf-8")) or {}
+            except (yaml.YAMLError, sanitize.YamlTooDeep) as exc:
                 raise ConfigError(f"Config file {cand} is not valid YAML: {sanitize.yaml_problem(exc)}") from None
             if not isinstance(raw, dict):
                 raise ConfigError(f"Config file {cand} must contain a mapping at the top level")
@@ -714,6 +714,6 @@ def load_settings(path: str | Path | None = None, overrides: dict[str, Any] | No
     try:
         settings = Settings.model_validate(data)
     except ValidationError as exc:
-        raise ConfigError(f"Invalid kube-noob configuration: {exc}") from exc
+        raise ConfigError(f"Invalid kube-noob configuration: {refused_arguments(exc)}") from None
     settings.source_path = source
     return settings

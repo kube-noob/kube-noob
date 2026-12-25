@@ -92,36 +92,96 @@ def test_secrets_broken_at_random_stay_secret() -> None:
     assert broken > 1000
 
 
-def test_a_config_file_keeps_its_values(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "text", ["token: hunter2: x\n", "port: !!int hunter2\n", "port: !!bool hunter2\n", "offline: hunter2\n",
+             "rhacs: {apiToken: hunter2}\n"],
+)  # fmt: skip
+def test_a_config_file_keeps_its_values(tmp_path: Path, text: str) -> None:
     from kube_noob.config import load_settings
 
     file = tmp_path / "config.yaml"
-    file.write_text("token: hunter2: x\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="not valid YAML") as told:
+    file.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"not valid YAML|Invalid kube-noob configuration") as told:
         load_settings(str(file))
-    assert "hunter2" not in str(told.value)
+    assert "hunter2" not in str(told.value) and told.value.__cause__ is None
 
 
-def test_no_module_prints_an_error_of_the_parser_itself() -> None:
-    """Whoever catches a YAMLError and says why uses `sanitize.yaml_problem`: the error's own text holds the line."""
-    wrong = []
+@pytest.mark.parametrize("value", ["!!int hunter2", "!!int ''", "!!float ''", "2024-13-45", '"hunter\\UFFFFFFFF"'])
+def test_a_value_that_does_not_fit_is_told_by_its_line(value: str) -> None:
+    text = HEAD + f"  a: b\n  k: {value}\n"
+    for load in (load_documents, sanitize.safe_load_bounded, sanitize.safe_load_all_bounded):
+        with pytest.raises((KubeNoobError, yaml.YAMLError), match=r"\(line 7, column \d+\)") as told:
+            load(text)
+        assert "hunter" not in str(told.value)
+
+
+@pytest.mark.parametrize("name", [".pod.yaml", ".ci/pod.yaml"])
+def test_a_manifest_with_a_date_that_is_none_is_no_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """PyYAML reads `2024-13-45` as a date and stops; kubectl reads a text and applies the file."""
+    (tmp_path / "ok.yaml").write_text("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", encoding="utf-8")
+    pod = tmp_path / name
+    pod.parent.mkdir(exist_ok=True)
+    pod.write_text(
+        "apiVersion: v1\nkind: Pod\nmetadata: {name: p, annotations: {reviewed: 2024-13-45}}\n"
+        "spec: {containers: [{name: c, image: i, securityContext: {privileged: true}}]}\n",
+        encoding="utf-8",
+    )
+    code = main(["gate", "-f", str(tmp_path)])
+    assert code == 5 and Path(name).name in "".join(capsys.readouterr())
+
+
+def test_a_message_quotes_a_token_and_no_tag() -> None:
+    for tag in ("%3Chunter%3E", "%27hunter2%22", "%3Cscalar%3Ehunter"):
+        with pytest.raises(yaml.YAMLError, match=r"could not determine a constructor for the tag \.\.\.") as told:
+            sanitize.safe_load_bounded(f"k: !<{tag}> x\n")
+        assert "hunter" not in str(told.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "stringData: {pin: 48151623}", "stringData: [pin=48151623]", "stringData: 48151623", "data: {pin: 48151623}",
+        "immutable: x48151623",
+    ],
+)  # fmt: skip
+def test_a_finding_about_a_secret_names_no_value(tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str) -> None:
+    file = tmp_path / "secret.yaml"
+    file.write_text(f"apiVersion: v1\nkind: Secret\nmetadata: {{name: a, namespace: b}}\n{text}\n", encoding="utf-8")
+    for form in ([], ["--format", "json"]):
+        main([*form, "audit", "-f", str(file)])
+        out = "".join(capsys.readouterr())
+        assert "KN-V007" in out and "48151623" not in out
+
+
+def test_a_variable_with_a_number_names_no_value(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    file = tmp_path / "pod.yaml"
+    file.write_text(
+        "apiVersion: v1\nkind: Pod\nmetadata: {name: p}\n"
+        "spec: {containers: [{name: c, image: i, env: [{name: PIN, value: 48151623}]}]}\n", encoding="utf-8",
+    )  # fmt: skip
+    main(["audit", "-f", str(file)])
+    out = "".join(capsys.readouterr())
+    assert "the value is a number, and not 'string'" in out and "48151623" not in out
+
+
+#: Files of kube-noob itself, and a reader that says only "not valid YAML"
+OWN = {
+    "demo.py", "signals/ceph.py", "signals/catalogue.py", "knowledge/store.py", "learn/tutor.py", "evals/selftest.py",
+    "evals/reward.py", "mustgather/analyse.py", "containment/tripwires.py", "containment/observed.py", "yamlio.py",
+    "sanitize.py",
+}  # fmt: skip
+
+
+def test_only_the_bounded_loaders_read_what_somebody_gives() -> None:
+    """An error of theirs holds nothing of the text, whoever catches and prints it."""
+    calls = {"safe_load", "safe_load_all", "load", "load_all", "compose", "compose_all", "parse", "scan", "SafeLoader"}
+    found = set()
     for path in sorted(SRC.rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.ExceptHandler) or node.name is None or node.type is None:
-                continue
-            if "YAMLError" not in ast.unparse(node.type) and "YAMLError" not in ast.unparse(node):
-                continue
-            safe = {
-                id(arg)
-                for call in ast.walk(node)
-                if isinstance(call, ast.Call)
-                and ast.unparse(call.func).split(".")[-1] in ("yaml_problem", "isinstance")
-                for arg in call.args
-            }
-            for raised in ast.walk(node):
-                if isinstance(raised, ast.Raise) and raised.cause is not None:
-                    safe.add(id(raised.cause))
-            used = [n for n in ast.walk(node) if isinstance(n, ast.Name) and n.id == node.name and id(n) not in safe]
-            if used:
-                wrong.append(f"{path.relative_to(SRC)}:{used[0].lineno}")
-    assert wrong == []
+            if isinstance(node, ast.Attribute) and node.attr in calls and ast.unparse(node.value) == "yaml":
+                found.add(path.relative_to(SRC).as_posix())
+            if isinstance(node, ast.ImportFrom) and node.module == "yaml":
+                found.add(path.relative_to(SRC).as_posix())
+    assert found - OWN == set()

@@ -122,7 +122,14 @@ def _is_crd_with_schema(d: Document) -> bool:
     )
 
 
-def _message(err: ValidationError) -> str:
+_KINDS = {dict: "a mapping", list: "a list", bool: "true or false", int: "a number", float: "a number"}
+
+
+def _message(err: ValidationError, secret: bool = False) -> str:
+    """What is wrong with a value. In a Secret, and in the value of a variable, the value itself is left out (G669)."""
+    if secret and err.validator not in ("additionalProperties", "required"):
+        wants = f"{err.validator_value!r}" if err.validator == "type" else "what this field takes"
+        return f"the value is {_KINDS.get(type(err.instance), 'a text')}, and not {wants}"
     if err.validator == "additionalProperties":
         return f"unknown field: {err.message.split('(')[-1].rstrip(')')}" if "(" in err.message else err.message
     if err.validator == "oneOf":
@@ -218,6 +225,9 @@ def validate_documents(docs: list[Document]) -> tuple[list[Finding], list[str]]:
         }
         for err in errors[:MAX_ERRORS_PER_DOC]:
             path = tuple(err.absolute_path)
+            secret = (isinstance(d.data, dict) and d.data.get("kind") == "Secret") or (
+                "env" in path and path[-1:] == ("value",)
+            )
             if err.validator == "additionalProperties" and isinstance(err.instance, dict):
                 allowed = set((err.schema.get("properties") or {}).keys())
                 extra = [k for k in err.instance if k not in allowed]
@@ -231,7 +241,7 @@ def validate_documents(docs: list[Document]) -> tuple[list[Finding], list[str]]:
                     stage=Stage.VALIDATE,
                     category="schema",
                     resource=d.ref(),
-                    message=f"{_message(err)} (schema: Kubernetes {SCHEMA_K8S_VERSION} strict)",
+                    message=f"{_message(err, secret)} (schema: Kubernetes {SCHEMA_K8S_VERSION} strict)",
                     remediation="Fix the field name/type; `kubectl explain <kind>.<field>` shows the expected schema.",
                     path=fmt_path(path),
                     line=d.line_for(path),

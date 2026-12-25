@@ -404,7 +404,8 @@ def parse_flags(args: Sequence[str]) -> tuple[dict[str, list[str]], list[str]]:
         if word == "--" and not rest:
             break
         if not word.startswith("-") or word in ("-", "--"):
-            raise NotRead(f"{word!r} on the command line belongs to no flag, and a kubelet does not start with that")
+            nth = len(args) - len(rest)
+            raise NotRead(f"word {nth} of the command line belongs to no flag, and a kubelet does not start with that")
         if not word.startswith("--"):
             if word[1] != "v" or (word == "-v" and not rest):
                 raise NotRead(f"the short flag {word!r} is not known here, or has no value")

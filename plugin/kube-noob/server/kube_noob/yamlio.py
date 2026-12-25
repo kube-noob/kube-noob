@@ -214,9 +214,9 @@ def load_documents(text: str) -> list[Document]:
     counting = limits.current_budget() is not None
     expected = 0
     try:
-        while loader.check_node():
+        while sanitize.yaml_step(loader.check_node, loader):
             limits.check_time("parsing the manifests")
-            node = loader.get_node()
+            node = sanitize.yaml_step(loader.get_node, loader)
             if node is None:
                 continue
             if counting:
@@ -226,8 +226,7 @@ def load_documents(text: str) -> list[Document]:
             lines: dict[PathT, int] = {}
             dups: list[tuple[PathT, int]] = []
             _walk(node, (), lines, budget, None, dups)
-            with sanitize.yaml_values():
-                data = loader.construct_document(node)
+            data = sanitize.yaml_construct(loader, node)
             if data is None:
                 continue
             if len(docs) >= cap:
