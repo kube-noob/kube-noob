@@ -56,6 +56,11 @@ def test_no_loader_raises_what_it_could_not_read(text: str) -> None:
     with pytest.raises(KubeNoobError) as told:
         load_documents(text)
     assert "hunter" not in str(told.value) and told.value.__cause__ is None
+    # kubectl's own reading takes some of these for what they are, and then there is no error to look at.
+    try:
+        load_documents(text, as_kubectl=True)
+    except KubeNoobError as exc:
+        assert "hunter" not in str(exc) and exc.__cause__ is None
     for load in (sanitize.safe_load_bounded, sanitize.safe_load_all_bounded):
         with pytest.raises(yaml.YAMLError) as raised:
             load(text)
@@ -84,12 +89,13 @@ def test_secrets_broken_at_random_stay_secret() -> None:
         for _ in range(r.randint(1, 4)):
             at = r.randrange(len(text))
             text = text[:at] + r.choice(signs) + text[at + r.randint(0, 1) :]
-        try:
-            load_documents(text)
-        except KubeNoobError as exc:
-            broken += 1
-            assert not any(w in str(exc) for w in ("zqx", "wvk", "jjx")), text
-    assert broken > 1000
+        for as_kubectl in (False, True):
+            try:
+                load_documents(text, as_kubectl=as_kubectl)
+            except KubeNoobError as exc:
+                broken += 1
+                assert not any(w in str(exc) for w in ("zqx", "wvk", "jjx")), text
+    assert broken > 2000
 
 
 @pytest.mark.parametrize(
@@ -195,6 +201,7 @@ OWN = {
     "demo.py", "signals/ceph.py", "signals/catalogue.py", "knowledge/store.py", "learn/tutor.py", "evals/selftest.py",
     "evals/reward.py", "mustgather/analyse.py", "containment/tripwires.py", "containment/observed.py", "yamlio.py",
     "sanitize.py",
+    "goyaml.py",  # a loader that only yamlio.py starts
 }  # fmt: skip
 
 
