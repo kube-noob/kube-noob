@@ -272,3 +272,17 @@ def test_the_block_is_one_of_three_answers() -> None:
     made = cond.conditions(_one("{{ request.object.a }}", "Equals", "x"), kj.World(), kc._Names())
     answers = [cel.evaluate(made, {"object": o, "oldObject": None, "request": {}}) for o in ({"a": "x"}, {"a": 1}, {})]
     assert answers == [cond.TRUE, cond.FALSE, cond.ERROR]
+
+
+def test_a_list_the_writer_makes_has_one_type() -> None:
+    # The API server checks types when it stores a policy, and a list of a dyn and an int is no list to it. Five
+    # objects of Kyverno's library were refused for `[dyn(null), 1]` before this.
+    rule = {"name": "r", "match": PROBE, "validate": {"message": "no", "deny": {"conditions": {"all": [
+        {"key": "{{ length(request.object.a) }}", "operator": "Equals", "value": 2},
+        {"key": "{{ contains(request.object.b, 'x') }}", "operator": "Equals", "value": True},
+    ]}}}}  # fmt: skip
+    c = kc.compile_policy(_policy(rule))[0]
+    assert c.objects, c.refused
+    written = " ".join(v["expression"] for v in c.objects[0]["spec"].get("variables", []))
+    written += " ".join(v["expression"] for v in c.objects[0]["spec"]["validations"])
+    assert "[dyn(null), dyn(1)]" in written and "[dyn(null), 1]" not in written

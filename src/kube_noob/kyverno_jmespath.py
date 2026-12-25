@@ -691,7 +691,7 @@ class Writer:
             raise Unwritten(f"the function {name}")
         if len(args) != arity[name]:
             raise Unwritten(f"{name} with {len(args)} arguments, which Kyverno does not take")
-        wrong = "[dyn(null), 1]"  # an argument of a type the function does not take: an error, held as a value
+        wrong = "[dyn(null), dyn(1)]"  # an argument of a type the function does not take: an error, held as a value
         if name == "length":
 
             def sized(v: str) -> str:

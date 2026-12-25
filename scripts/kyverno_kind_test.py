@@ -323,6 +323,14 @@ def made_up_conditions(rounds: int, seed: int, t: Counter[str], listed: list[Any
                 continue
             for c in kc.compile_policy(policy, plurals={"Probe": "probes"}):
                 taken[c.rule] = (c, next(r for r in policy["spec"]["rules"] if r["name"] == c.rule))
+                if c.objects:
+                    # The API server checks the types of an expression when it stores it; kube-noob has no such check.
+                    made = json.dumps({"apiVersion": "v1", "kind": "List", "items": c.objects})
+                    code, _, err = kubectl("create", "--dry-run=server", "-f", "-", stdin=made)
+                    t["made-up rules with conditions offered to the API server"] += 1
+                    if code:
+                        t["DIFFERENT from the API server"] += 1
+                        listed.append(["NOT TAKEN BY THE API SERVER", c.rule, json.dumps(taken[c.rule][1]), err[-400:]])
             kubectl("wait", "--for=condition=Ready", f"clusterpolicy/{name}", "--timeout=120s")
         time.sleep(3)
         for o in objects:
