@@ -673,7 +673,13 @@ def test_nothing_fits_an_image_that_was_not_read_whole(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "command", [["init", "--", "caddy"], ["/srv/bin/start.sh", "caddy", "run"], ["sh", "-c", "cd / && caddy run"]]
+    "command",
+    [
+        ["init", "--", "caddy"],
+        ["/srv/bin/start.sh", "caddy", "run"],
+        ["sh", "-c", "cd / && caddy run"],
+        ["sh", "-c", "cd / && 'caddy'>/dev/null"],
+    ],
 )
 def test_a_program_that_another_one_starts(tmp_path: Path, command: list[str]) -> None:
     layer: list[Entry] = [
@@ -682,5 +688,37 @@ def test_a_program_that_another_one_starts(tmp_path: Path, command: list[str]) -
     r = run(tmp_path, pod(command, securityContext={"capabilities": {"drop": ["ALL"]}}), layer)
     assert (r["verdict"], ids(r)) == ("not-determined", []) and "whether it starts /usr/local/bin/caddy" in said(r)
     assert run(tmp_path / "b", pod(command), layer)["verdict"] == "fits"
+    env = [{"name": "BIN", "value": "caddy"}]
+    named = pod(["init", "$(BIN)", "$(NONE)"], env=env, securityContext={"capabilities": {"drop": ["ALL"]}})
+    assert run(tmp_path / "e", named, layer)["verdict"] == "not-determined"
     plain = run(tmp_path / "c", pod(["sh", "-c", "caddy"], securityContext={"capabilities": {"drop": ["ALL"]}}), layer)
     assert ids(plain) == ["command-capability"] and "whether it starts" not in said(plain)
+
+
+def test_a_wrapped_program_that_one_runtime_refuses(tmp_path: Path) -> None:
+    layer: list[Entry] = [("usr/local/bin/init", elf(), 0o755)]
+    for bits, asked in ((RAW, {}), (LOW, {"drop": ["ALL"], "add": ["CAP_NET_BIND_SERVICE"]})):
+        more: list[Entry] = [*layer, ("usr/local/bin/caddy", Capable(elf(), capable(bits)), 0o755)]
+        r = run(tmp_path / str(bits), pod(["init", "caddy"], securityContext={"capabilities": asked}), more)
+        assert r["verdict"] == "not-determined" and "whether it starts" in said(r), said(r)
+
+
+def test_a_script_that_root_can_read_on_one_runtime(tmp_path: Path) -> None:
+    layer: list[Entry] = [("srv/job.sh", "#!/bin/sh\n", 0o711, 1000, 1000)]
+
+    def of(**asked: Any) -> Obj:
+        return run(tmp_path, pod(["/srv/job.sh"], securityContext={"capabilities": asked}), layer)
+
+    assert of(drop=["CAP_DAC_OVERRIDE"])["verdict"] == "not-determined"
+    assert ids(of(drop=["DAC_OVERRIDE"])) == ["command-denied"] and of()["verdict"] == "fits"
+    assert ids(of(drop=["ALL"], add=["CAP_ALL"])) == ["command-denied"]
+
+
+def test_many_programs_with_capabilities_are_not_slow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    layer: list[Entry] = [(f"opt/{n}", Capable(b"x", capable(LOW)), 0o755) for n in range(500)]
+    seen: list[bytes] = []
+    decode = fits.filecaps.decode
+    monkeypatch.setattr(fits.filecaps, "decode", lambda raw: seen.append(raw) or decode(raw))
+    drop = {"capabilities": {"drop": ["ALL"]}}
+    assert run(tmp_path, pod(["web", "a", "b"], securityContext=drop), layer)["verdict"] == "fits"
+    assert len(seen) < 5

@@ -889,6 +889,12 @@ def test_a_repository_left_in_an_image(tmp_path: Path) -> None:
         ("[remote]\n\turl = https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b\n", True),
         ('[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic eDp5\n', True),
         ("[remote]\n\turl = https://me@example.com/a/b\n", False),
+        ("[remote]\n\turl = https://contoso-engineering-platform@dev.azure.com/c/p/_git/r\n", False),
+        (
+            "[remote]\n\turl = https://contosoengineeringplatformteam2024@h.example/contosoengineeringplatformteam2024/p\n",
+            False,
+        ),
+        ("[remote]\n\turl = https://0123456789abcdef0123456789abcdef01234567@example.com/a/b\n", True),
         ("[remote]\n\turl = git@github.com:a/b.git\n", False),
         ("[remote]\n\turl = ssh://git@github.com:22/a/b.git\n", False),
         ("[remote]\n\turl = https://example.com:8443/a@b\n", False),
@@ -996,7 +1002,7 @@ def test_a_library_by_its_name_alone(tmp_path: Path, value: str) -> None:
 
 def test_a_musl_loader_beside_glibc_settles_nothing_for_it(tmp_path: Path) -> None:
     both: list[Entry] = [
-        ("lib/ld-musl-x86_64.so.1", "x", 0o755), ("lib64/ld-linux-x86-64.so.2", "x", 0o755), ("srv", None, 0o777),
+        ("lib/ld-musl-x86_64.so.1", "x", 0o755), ("lib/x86_64-linux-gnu/libc.so.6", "x", 0o755), ("srv", None, 0o777),
         ("usr/lib/hook.so", "x"), ("etc/ld.so.preload", "/usr/lib/hook.so"),
     ]  # fmt: skip
     r = run(tmp_path, SHIPPED, both, Env=["LD_LIBRARY_PATH=/usr/lib;"], WorkingDir="/srv")
@@ -1037,6 +1043,7 @@ def test_a_tool_that_was_cloned_is_no_finding(tmp_path: Path) -> None:
 
     r = clone("https://github.com/nvm-sh/nvm.git")
     assert r["verdict"] == "ok" and "/root/.t/.git" in notes(r)
+    assert clone("https://github.com/rust-lang/crates.io-index")["verdict"] == "ok"
     for url in ("https://github.com/acme/nvm.git", "https://github.com/nvm-sh/nvm.git.evil", "https://a.b/nvm-sh/nvm"):
         assert kinds(clone(url)) == ["git"]
 
@@ -1069,3 +1076,55 @@ def test_a_place_beside_the_program_is_not_the_current_directory(tmp_path: Path)
     config = {"Env": ["LD_LIBRARY_PATH=$ORIGIN/../lib"], "WorkingDir": "/srv"}
     r = run(tmp_path, SHIPPED, [("srv", None, 0o777), ("srv/lib", None, 0o777)], **config)
     assert r["verdict"] == "ok" and "whatever directory" not in notes(r)
+
+
+def test_a_loader_for_glibc_programs_is_no_glibc(tmp_path: Path) -> None:
+    gcompat: list[Entry] = [
+        ("lib/ld-musl-x86_64.so.1", "x", 0o755), ("lib/ld-linux-x86-64.so.2", "-> ld-musl-x86_64.so.1"),
+        ("usr/lib/hook.so", "x"), ("etc/ld.so.preload", "/usr/lib/hook.so"),
+    ]  # fmt: skip
+    assert run(tmp_path, SHIPPED, gcompat)["verdict"] == "ok"
+    stray = [("opt/x/ld-musl-fake", "x"), *gcompat[2:]]
+    assert kinds(run(tmp_path / "b", SHIPPED, stray)) == ["loaded"]
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        "\tpushurl = git@github.com:corp/secret.git\n",
+        '[url "git@corp.example:secret/"]\n\tinsteadOf = https://github.com/nvm-sh/\n',
+        '[remote "corp"] url = git@github.com:corp/secret.git\r\n',
+        "[include]\n\tpath = more\n",
+    ],
+)
+def test_a_tool_with_another_remote_is_no_tool(tmp_path: Path, more: str) -> None:
+    config = f'[remote "origin"]\n\turl = https://github.com/nvm-sh/nvm.git\n{more}'
+    layer: list[Entry] = [("t/.git/objects/pack/p.pack", "x"), ("t/.git/config", config)]
+    assert kinds(run(tmp_path, SHIPPED, layer)) == ["git"]
+
+
+def test_a_bare_repository(tmp_path: Path) -> None:
+    config = "[remote]\n\turl = https://bob:secret@example.com/x\n"
+    layer: list[Entry] = [("srv/project.git/objects/pack/p.pack", "x"), ("srv/project.git/config", config)]
+    assert keys(run(tmp_path, SHIPPED, layer)) == ["git-login:/srv/project.git", "git:/srv/project.git"]
+
+
+def test_a_later_state_and_another_library_were_not_accepted(tmp_path: Path) -> None:
+    def states(n: int) -> list[list[Entry]]:
+        return [[("a.tfstate", f'{{"lineage": "x", "resources": [{{"a": {i}}}]}}')] for i in range(n)]
+
+    done = keys(run(tmp_path / "a", SHIPPED, *states(6)))
+    assert stems(run(tmp_path / "b", SHIPPED, *states(7), accept=done)) == ["state:/a.tfstate"]
+    libs: list[Entry] = [("usr/local/lib/libx.so", "x"), ("opt/evil/libx.so", "x")]
+    done = keys(run(tmp_path / "c", SHIPPED, libs, Env=["LD_PRELOAD=libx.so"]))
+    moved = run(tmp_path / "d", SHIPPED, libs, Env=["LD_PRELOAD=libx.so", "LD_LIBRARY_PATH=/opt/evil"], accept=done)
+    assert keys(moved) == ["loaded:libx.so@LD_PRELOAD=/opt/evil/libx.so"]
+
+
+def test_a_name_that_is_written_again_leaves_the_others_as_they_were(tmp_path: Path) -> None:
+    held = _attribute(SETUID)
+    twin = ("bin/b", "= bin/a")
+    layout = image(tmp_path / "x", [("bin/a", Capable(b"x", held), 0o755)], [twin, ("bin/a", "new", 0o755)])
+    assert next(oci.each(layout, contents._wanted)).caps == {"bin/b": None}
+    layout = image(tmp_path / "y", [("bin/a", "x", 0o755), twin, ("bin/a", Capable(b"x", held), 0o755)])
+    assert next(oci.each(layout, contents._wanted)).caps == {"bin/a": held}

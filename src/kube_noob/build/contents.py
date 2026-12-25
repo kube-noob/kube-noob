@@ -81,6 +81,7 @@ _LIMITS = [
     "It names no vulnerability: run a scanner for that. This says whether one had anything to read.",
     "Programs without a package, such as a compiled application, are not judged, and neither are language packages.",
     "An rpm database in an older format than SQLite (RHEL 8 and before) is found and not read.",
+    "A repository is looked for by the name .git or NAME.git of its directory.",
     "Records that were cut together with every other trace of a package are not noticed.",
     "What the image says of itself in os-release is believed, except a support date later than the published one.",
 ]

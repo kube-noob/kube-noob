@@ -33,15 +33,17 @@ _TESTS = re.compile(r"(?:\A|/)(?:testdata|test-fixtures|fixtures)/")
 #: A repository's own settings with a way in: a password or a token in an address, or the header that GitHub's checkout
 #: action writes there
 _WAY_IN = re.compile(
-    rb"(?i)\bhttps?://(?:[^\s/@:\"']{0,200}:[^\s/@\"']{1,500}|[^\s/@:\"']{20,500})@|"
+    rb"(?i)\bhttps?://(?:[^\s/@:\"']{0,200}:[^\s/@\"']{1,500}|(?:gh[opsur]_|github_pat_|glpat-)[\w-]{10,500}|"
+    rb"(?=[a-z_]{0,99}[0-9])(\w{32,500}))@|"
     rb"\bextraheader\s{0,9}=\s{0,9}[\"']?authorization\s{0,9}:"
 )
-_REMOTE = re.compile(rb"(?im)^[ \t]{0,99}url[ \t]{0,9}=[ \t]{0,9}(\S{1,2000})")
+_ELSEWHERE = re.compile(rb"(?i)pushurl|insteadof|\[include")
+_REMOTE = re.compile(rb"(?i)\burl[ \t]{0,9}=[ \t]{0,9}(\S{1,2000})")
 #: Tools that are installed by cloning them: their history is public already
 _TOOLS = re.compile(
     rb"(?i)(?:https?://|git://|git@)github\.com[/:](?:nvm-sh/nvm|ohmyzsh/ohmyzsh|robbyrussell/oh-my-zsh|zsh-users/[\w.-]+|"
     rb"romkatv/powerlevel10k|pyenv/[\w.-]+|rbenv/[\w.-]+|nodenv/[\w.-]+|asdf-vm/[\w.-]+|junegunn/fzf|homebrew/[\w.-]+|"
-    rb"flutter/flutter|emscripten-core/emsdk|microsoft/vcpkg)(?:\.git)?/?"
+    rb"rust-lang/crates\.io-index|flutter/flutter|emscripten-core/emsdk|microsoft/vcpkg)(?:\.git)?/?"
 )
 _RESOURCES = re.compile(rb'"resources"\s{0,99}:\s{0,99}[\[{]\s{0,999}[^\s\]}]')
 _MOST = 4 << 20
@@ -52,17 +54,20 @@ _LONGEST = 4096
 
 def _repository(path: str) -> tuple[str, str] | None:
     """(the .git directory, the rest of the path) of a file in one."""
-    at = 0 if path.startswith(".git/") else path.find("/.git/") + 1
-    return (path[: at + 4], path[at + 5 :]) if at or path.startswith(".git/") else None
+    at = 0 if path.startswith(".git/") else path.find("/.git/") + 1 or path.find(".git/")  # or a bare NAME.git
+    return (path[: at + 4], path[at + 5 :]) if at >= 0 else None
 
 
 def _settings(file: IO[bytes]) -> bytes:
     """What a repository's settings show, and not the settings: "login", "tool" for a clone of a public one, or ""."""
     held = file.read(_MOST)
     remotes = _REMOTE.findall(held)
-    if _WAY_IN.search(held):
-        return b"login"
-    return b"tool" if remotes and all(_TOOLS.fullmatch(r) for r in remotes) else b""
+    for found in _WAY_IN.finditer(held):
+        # Azure DevOps puts the organisation there: https://ORGANISATION@dev.azure.com/ORGANISATION/...
+        after = held[found.end() : found.end() + 1000].split(b"/", 2)
+        if not found[1] or len(after) < 3 or after[1].lower() != found[1].lower():
+            return b"login"
+    return b"tool" if remotes and not _ELSEWHERE.search(held) and all(_TOOLS.fullmatch(r) for r in remotes) else b""
 
 
 def _state(file: IO[bytes]) -> bytes:
@@ -176,10 +181,11 @@ def _open(fs: oci.ImageFiles, path: str) -> bool:
 
 
 def _musl_only(fs: oci.ImageFiles) -> bool:
-    names = {
-        p.rpartition("/")[2] for p in (*fs.files, *fs.links) if "/ld-" in p or p.endswith(("/libc.so.6", "/ld64.so.1"))
-    }
-    return bool(names) and all(n.startswith("ld-musl-") for n in names)
+    """Whether musl is the only libc: glibc is where its libc.so.6 is, and other libcs bring a loader of its name."""
+    paths = (*fs.files, *fs.links)
+    if not any(re.match(r"(?:usr/)?lib/ld-musl-", p) for p in paths):
+        return False
+    return not any("musl" not in (fs.resolve(p) or "") for p in paths if p.rpartition("/")[2] == "libc.so.6")
 
 
 def _variables(fs: oci.ImageFiles, owned: set[str] | None, out: _Report) -> None:
@@ -270,6 +276,7 @@ def _loaded(
     shown = library if len(library) <= 200 else _cut(library)
     said = f"{where} loads {shown} into every program"
     path = _library(fs, library, dirs, cwd)
+    key = f"{shown}@{where}" + (f"=/{path}" if path != library[1:] else "")
     if path is None and ("$" in library or "/" not in library):
         out.open(f"loaded:{shown}@{where}", f"{said}, and which file that is was not found")
     elif path is None or path not in fs.files:
@@ -277,7 +284,7 @@ def _loaded(
             out.notes.append(f"{where} names {shown}, which is not in the image: every program complains of it")
     elif _open(fs, path) or _open(fs, path.rpartition("/")[0]):
         out.find(
-            f"loaded-open:{shown}@{where}", "high", f"{said}, and anybody may put another file there",
+            f"loaded-open:{key}", "high", f"{said}, and anybody may put another file there",
             "What they put there then runs in every program that is started, with its rights.",
             f"RUN chmod o-w /{path} and its directory",
         )  # fmt: skip
@@ -286,7 +293,7 @@ def _loaded(
         out.notes.append(f"{said}: {whose}")
     else:
         out.find(
-            f"loaded:{shown}@{where}", severity, f"{said}, and no package owns it",
+            f"loaded:{key}", severity, f"{said}, and no package owns it",
             "It sees and can change everything they do. Other memory allocators are brought in like this, and so are "
             "programs that hide themselves.",
             f"Find out who put /{path} there. If it is yours, accept it.",
@@ -307,7 +314,7 @@ def _left_behind(fs: oci.ImageFiles, out: _Report) -> None:
         if git := _repository(path):
             repositories.setdefault(git[0], []).append(path)
     states = {
-        f"/{p}@{b'+'.join(dict.fromkeys(held for _, _, held in rows if held)).decode()[:120]}": p
+        f"/{p}@{hashlib.sha256(b'+'.join(held for _, _, held in rows if held)).hexdigest()[:20]}": p
         for p, rows in sorted(fs.was.items())
         if _STATE.search(p) and any(held for _, _, held in rows)
     }

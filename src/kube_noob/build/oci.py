@@ -627,6 +627,9 @@ def _filesystem(
     return out
 
 
+_NONE: Any = object()
+
+
 def _apply_layer(
     root: Path,
     li: int,
@@ -649,7 +652,8 @@ def _apply_layer(
     meta: dict[str, tuple[int, int, int, int]] = {}
     kept: dict[str, bytes] = {}
     caps: dict[str, bytes | None] = {}
-    roots: dict[str, str] = {}  # a hard link -> the first name of its file
+    links_of: dict[str, int] = {}  # each name of a file with several -> its place in `shared`
+    shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
     with path.open("rb") as fh:
@@ -681,14 +685,17 @@ def _apply_layer(
                 if name in files:
                     held_caps = member.pax_headers.get(RECORD)
                     raw = held_caps.encode("utf-8", "surrogateescape") if held_caps is not None else None
-                    roots.pop(name, None)
+                    links_of.pop(name, None)
                     caps.pop(name, None)
                     if member.islnk():
                         # One file with several names: what a link says is written to all of them.
                         first = _fs_name(member.linkname)
-                        first = roots[name] = roots.get(first, first)
-                        if raw is not None or caps.get(first, out.caps.get(first)) is not None:
-                            caps[first] = raw
+                        if first not in links_of:
+                            links_of[first] = len(shared)
+                            shared.append(caps.get(first, _NONE) if first in files else out.caps.get(first, _NONE))
+                        links_of[name] = links_of[first]
+                        if raw is not None or shared[links_of[first]] is not _NONE:
+                            shared[links_of[first]] = raw
                     elif raw is not None:
                         caps[name] = raw
                 wants = keep(name) if name in files else False
@@ -727,11 +734,7 @@ def _apply_layer(
     for p in files:
         out.kept.pop(p, None)
         out.caps.pop(p, None)
-    linked = {
-        name: caps.get(first, out.caps.get(first))
-        for name, first in roots.items()
-        if first in caps or first in out.caps
-    }
+    linked = {name: held for name, n in links_of.items() if (held := shared[n]) is not _NONE}
     out.caps.update(caps | linked)
     for p in filter(trace, meta.keys() & files.keys()) if trace else ():
         out.was.setdefault(p, []).append((li, meta[p][3], kept.get(p, b"")))

@@ -71,7 +71,7 @@ def _asked(name: object, crio: bool) -> str:
     text = str(name)
     if not text.upper().startswith("CAP_"):
         return text.upper()
-    return text[4:] if crio and text.isupper() else ""
+    return text[4:] if crio and text.isupper() and text != "CAP_ALL" else ""
 
 
 def bounding(box: dict[str, Any], crio: bool = False) -> frozenset[str]:

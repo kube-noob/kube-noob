@@ -71,6 +71,8 @@ _LIMITS = [
     "An admission webhook or OpenShift's SCC can change the pod. OpenShift gives it a user of its own and may drop its "
     "capabilities, and what is said of them here then does not hold.",
     "Only the first program of a sh -c line is looked for, and only where the line is one plain command.",
+    "What a start script runs is not read. A program with capabilities that the arguments name is taken for one it "
+    "may start.",
     "The files' rights are read from the image. Access lists and SELinux are not, nor whether the node starts programs "
     "for another processor by an emulator.",
 ]
@@ -340,6 +342,8 @@ class _Judge:
     def __init__(self, box: _Box, image: _Image) -> None:
         self.box, self.image, self.fs = box, image, image.fs
         self.env = _list(box.spec.get("env"))
+        #: The capabilities it may ever have on containerd, and on CRI-O
+        self.bounds = filecaps.bounding(box.spec), filecaps.bounding(box.spec, True)
         mounts = [m.get("mountPath") for m in _list(box.spec.get("volumeMounts")) if isinstance(m, dict)]
         self.user = _User()
         self._who()
@@ -454,8 +458,16 @@ class _Judge:
                           root and self._has("DAC_READ_SEARCH"), sure)  # fmt: skip
 
     def _has(self, cap: str) -> bool:
-        """Whether root has a capability, on either runtime."""
-        return all(cap in filecaps.bounding(self.box.spec, crio) for crio in (False, True))
+        """Whether root has a capability on both runtimes."""
+        return cap in self.bounds[0] & self.bounds[1]
+
+    def _root_differs(self, what: str, file: str) -> bool:
+        """Whether root may pass over a file's rights on one runtime and not on the other: then nothing is settled."""
+        rights = {"DAC_OVERRIDE", "DAC_READ_SEARCH"}
+        if self.user.uid != 0 or self.bounds[0] & rights == self.bounds[1] & rights:
+            return False
+        self.open(what, f"{what}: whether root may run /{file}: one runtime gives it the capability to, one does not")
+        return True
 
     def _prefixed(self) -> None:
         own = _dict(self.box.spec.get("securityContext"))
@@ -582,15 +594,7 @@ class _Judge:
             why = "because the image's accounts were not read, and one of its groups may"
             self.open(what, f"{what}: whether user {self.user.uid} may run /{file}, {why}")
             return
-        rights = ("DAC_OVERRIDE", "DAC_READ_SEARCH")
-        on = [
-            any(c in filecaps.bounding(self.box.spec, crio) and not self._has(c) for c in rights)
-            for crio in (False, True)
-        ]
-        if self.user.uid == 0 and self.fs.files.get(file) and any(on):
-            self.open(
-                what, f"{what}: whether root may run /{file}: one runtime gives it the capability to, one does not"
-            )
+        if self.fs.files.get(file) and self._root_differs(what, file):
             return
         whom = f"user {self.user.uid} may not run it" if self.fs.files.get(file) else "nobody may run it"
         self.find(
@@ -649,24 +653,28 @@ class _Judge:
             self._needs(what, then, severity, said, file, loader, "is linked against", "another libc")
         self._capabilities(what, then, severity, file, said)
 
-    def _refused(self, file: str) -> frozenset[str]:
-        """What a program's file asks for from its start that the container has on neither runtime."""
-        caps = filecaps.decode(self.fs.caps.get(file) or b"")
-        if caps is None or caps.root or not caps.effective:
-            return frozenset()
-        return caps.permitted - filecaps.bounding(self.box.spec) - filecaps.bounding(self.box.spec, True)
+    def _lacks(self, caps: frozenset[str]) -> tuple[frozenset[str], frozenset[str]]:
+        """What of these the container has not on containerd, and on CRI-O."""
+        return caps - self.bounds[0], caps - self.bounds[1]
 
     def _later(self, what: str, words: list[str]) -> None:
         """A program that another one is given to start, as tini and many start scripts do, and that cannot start."""
-        if not any(self._refused(f) for f in self.fs.caps):
+        if not self.fs.caps:
             return
-        for name in dict.fromkeys(w for word in words for w in re.split(r"[\s;|&()]+", word) if w):
+        given = {str(e.get("name")): e.get("value") for e in self.env if isinstance(e, dict)}
+        words = [re.sub(r"\$\(([\w.-]{1,200})\)", lambda m: str(given.get(m[1]) or m[0]), w) for w in words]
+        for name in dict.fromkeys(w for word in words for w in re.split(r"[\s;|&()<>`\"'{}]+", word) if w):
             got = self.files.search(name, self.path, self.cwd, True)
-            if got.how == "there" and (lacks := self._refused(got.file)):
+            caps = filecaps.decode(self.fs.caps.get(got.file) or b"") if got.how == "there" else None
+            if caps is None or caps.root or not caps.effective:
+                continue
+            here, there = self._lacks(caps.permitted)
+            if here or there:
+                where = "" if here and there else f" on {'containerd' if here else 'CRI-O'}"
                 self.open(
                     f"{what}-later",
                     f"{what}: whether it starts /{got.file}, which it names: the file asks for "
-                    f"{filecaps.named(lacks)}, the container has it not, and the kernel would refuse it",
+                    f"{filecaps.named(here or there)}, the container has it not{where}, and the kernel would refuse it",
                 )
 
     def _capabilities(self, what: str, then: str, severity: str, file: str, said: str) -> None:
@@ -684,7 +692,7 @@ class _Judge:
             return
         if caps.root:
             return  # for another user namespace than any container here has: the kernel passes over them
-        lacks, on_crio = (caps.permitted - filecaps.bounding(self.box.spec, crio) for crio in (False, True))
+        lacks, on_crio = self._lacks(caps.permitted)
         own = _dict(self.box.spec.get("securityContext"))
         if caps.effective and lacks and on_crio:
             names = filecaps.named(lacks)
@@ -715,6 +723,8 @@ class _Judge:
     ) -> None:
         name, argument = found
         if not self.files.may(file, 4):
+            if self._root_differs(what, file):
+                return
             self.find(
                 f"{what}-denied", severity, f"{said}, a script that user {self.user.uid} may not read: {then}",
                 f"The interpreter runs as the same user and has to read /{file}.", "Make it readable (chmod a+rx).",
