@@ -4,11 +4,12 @@ Usage (in CI, with docker and trivy): python scripts/sbom_diff_test.py
 
 Trivy writes an SBOM of two versions of each image, in both formats. What the command says was added, removed, made
 newer or older is held to what the package manager inside each image lists, and for Debian to how dpkg itself orders
-versions.
+versions. npm shows what is made of several versions of one package beside each other.
 """
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -96,7 +97,30 @@ def main() -> int:
                    f"{sorted(older ^ other)}; {[f['title'] for f in back['findings']]}")  # fmt: skip
             expect(f"{told}: with itself", same["verdict"] == "ok" and not any(same["packages"].values()),
                    same["packages"])  # fmt: skip
+    npm()
     return 1 if failed else 0
+
+
+def npm() -> None:
+    """npm keeps several versions of one package beside each other. It says itself which are there."""
+    said = {}
+    for name, wants in (("one", {"debug": "4.3.4"}), ("two", {"debug": "4.3.5", "express": "4.18.2"}),
+                        ("back", {"debug": "4.3.3", "express": "4.18.2"})):  # fmt: skip
+        with tempfile.TemporaryDirectory() as held:
+            package = {"name": "shop", "version": "1.0.0", "dependencies": wants}
+            (Path(held) / "package.json").write_text(json.dumps(package))
+            run("npm", "--prefix", held, "install", "--package-lock-only", "--ignore-scripts")
+            text = run("npm", "--prefix", held, "sbom", "--package-lock-only", "--sbom-format", "cyclonedx")
+            lock = json.loads((Path(held) / "package-lock.json").read_text())
+        said[name] = sbom_diff.read(name, text)
+        there = {v["version"] for k, v in lock["packages"].items() if k.endswith("node_modules/debug")}
+        got = {i.version for i in said[name].items if i.name[2] == "debug"}
+        expect(f"npm {name}: versions of debug", got == there, f"{sorted(got)} and {sorted(there)}")
+    for pair, wanted in ((("one", "two"), "ok"), (("two", "back"), "at-risk")):
+        r = sbom_diff.report(said[pair[0]], said[pair[1]])
+        older = [f"{p['name']} {p['before']} -> {p['after']}" for p in r["packages"].get("older", [])]
+        expect(f"npm {' to '.join(pair)}", r["verdict"] == wanted and len(older) == (wanted == "at-risk"),
+               f"{r['verdict']}; older {older}; {[u['what'] for u in r['notDetermined']]}")  # fmt: skip
 
 
 if __name__ == "__main__":

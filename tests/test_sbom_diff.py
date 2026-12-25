@@ -108,10 +108,13 @@ def test_several_versions_beside_each_other() -> None:
     (["2.6.9", "4.3.5"], ["4.3.5"], "ok"), (["2.6.9", "4.3.5"], ["4.3.4"], "at-risk"),
     (["2.6.9", "4.3.5"], ["2.6.9"], "not-determined"), (["2.6.9", "4.3.5"], ["2.6.8", "4.3.5"], "at-risk"),
     (["2.6.9", "4.3.5"], ["2.6.10", "4.3.4"], "at-risk"), (["4.3.5"], ["4.3.4", "2.6.9"], "at-risk"),
-    (["3.2.7", "4.3.4"], ["2.6.9", "4.3.5"], "ok"), (["4.17.21"], ["4.17.4", "5.0.0"], "not-determined"),
+    (["3.2.7", "4.3.4"], ["2.6.9", "4.3.5"], "not-determined"), (["4.17.21"], ["4.17.4", "5.0.0"], "not-determined"),
     (["2.6.9", "4.3.5"], ["2.6.8", "4.3.5", "5.0.0"], "not-determined"), (["4.3.5"], ["2.6.9"], "at-risk"),
     (["4.3.5", "4.3.4"], ["4.3.3"], "at-risk"), (["4.3.5", "4.3.1"], ["4.3.4", "4.3.2"], "not-determined"),
-    (["0.5.2"], ["0.4.9", "0.5.3"], "ok"),
+    (["0.5.2"], ["0.4.9", "0.5.3"], "ok"), (["5.0.0", "6.0.0"], ["4.0.0", "6.0.0"], "not-determined"),
+    (["3.2.7", "4.3.5"], ["2.6.9", "4.3.5"], "not-determined"),
+    (["0.5.21", "1.0.0"], ["0.4.9", "1.0.0"], "not-determined"),
+    (["2.6.9", "4.3.5"], ["3.2.7", "4.3.5"], "ok"),
 ])  # fmt: skip
 def test_which_copy_became_which(before: list[str], after: list[str], verdict: str) -> None:
     old, new = (cdx(*(f"pkg:npm/debug@{v}" for v in held)) for held in (before, after))
@@ -321,6 +324,35 @@ def test_the_release_itself_with_another_content() -> None:
 
     assert keys(ask(one(A), one(B)), "findings") == {"itself-content"}
     assert ask(one(A), one(B, "1.1"))["verdict"] == ask(one(A), one(A))["verdict"] == "ok"
+    for word in ("latest", "main", "1.0-SNAPSHOT"):
+        r = ask(one(A, word), one(B, word))
+        assert r["verdict"] == "ok" and any("meant to move" in n for n in r["notes"])
+    both = one(A)
+    both["metadata"]["component"]["hashes"].append({"alg": "SHA-256", "content": B})
+    assert keys(ask(one(A), both), "notDetermined") == {"itself-more"}
+
+
+def test_a_swap_under_a_lost_package_url_or_another_processor() -> None:
+    bare = cdx(("pkg:npm/left@1.0.0", B), "pkg:npm/a@1.0.0")
+    del bare["components"][0]["purl"]
+    assert "digests-apart" in keys(ask(cdx(("pkg:npm/left@1.0.0", A), "pkg:npm/a@1.0.0"), bare), "notDetermined")
+    amd, arm, risc = (f"pkg:deb/debian/a@1?arch={x}" for x in ("amd64", "arm64", "riscv64"))
+    assert "digests-apart" in keys(ask(cdx((amd, A), (arm, A)), cdx((amd, A), (risc, B))), "notDetermined")
+    assert ask(cdx((amd, A), (arm, A)), cdx((amd, A)))["verdict"] == "ok"
+
+
+def test_what_is_described_is_not_hidden() -> None:
+    old, new = spdx("pkg:npm/a@1.0.0", "pkg:deb/debian/openssl@3"), spdx("pkg:npm/a@1.0.0", "pkg:deb/debian/openssl@1")
+    old["documentDescribes"], new["documentDescribes"] = ["SPDXRef-0"], ["SPDXRef-1"]
+    assert "described" in keys(ask(old, new), "notDetermined")
+
+
+def test_versions_and_processors_are_shown_as_they_were_written() -> None:
+    r = ask(cdx(("pkg:pypi/requests@2.32.0", A)), cdx(("pkg:pypi/requests@2.32.0", B)))
+    assert "pypi requests 2.32.0 (" in r["findings"][0]["detail"]
+    old = cdx("pkg:rpm/redhat/a@1-1?arch=x86_64", "pkg:rpm/redhat/a@1-1?arch=i686")
+    new = cdx("pkg:rpm/redhat/a@2-1?arch=x86_64", "pkg:rpm/redhat/a@1-1?arch=i686")
+    assert names(ask(old, new), "newer") == ["rpm a:x86_64 1-1>2-1"]
 
 
 def test_the_digest_of_a_licence_is_not_that_of_the_package() -> None:
@@ -437,6 +469,7 @@ def test_a_package_without_a_version() -> None:
 
 
 @pytest.mark.parametrize("spoiled", [
+    {"components": [{"name": "x", "externalReferences": [{"type": ["distribution"], "hashes": []}], "type": [1]}]},
     {"components": 1}, {"components": [1, None, {"name": 1}, {"name": "x", "hashes": 1}, {"name": "x", "hashes": [1]}]},
     {"metadata": 1, "components": []}, {"metadata": {"tools": [1, {"name": None}]}},
 ])  # fmt: skip

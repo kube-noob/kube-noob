@@ -2380,8 +2380,8 @@ MEDIUM 1 package went back to an older version
   them may have gone back, the answer is not determined.
 - **Another content under one version** shows only for packages whose digest is in both lists. The report says for how
   many that is. `npm sbom` writes one for nearly every package, and image scanners for few.
-- **A shorter list is no clean-up.** Where the new one names no package of a kind the old one had, lost most of them, or is
-  declared incomplete, the answer is not determined.
+- **A shorter list is no clean-up.** Where the new one names no package of a kind the old one had, lost most of them (from four
+  on), or is declared incomplete, the answer is not determined.
 - It does not say whether a version has a hole: scan the new image for that. With both images at hand, `build diff` also
   sees changed files, new programs and new rights.
 

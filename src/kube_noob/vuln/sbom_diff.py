@@ -46,6 +46,7 @@ _HASHES = {
 _NO_VERSION = {"", "noassertion", "none", "unknown", "(devel)", "devel", "n/a", "null"}
 #: Debian's names for the processors that others call otherwise
 _ARCH = {"x86_64": "amd64", "aarch64": "arm64", "i686": "i386", "armv7hl": "armhf"}
+_THEIRS = {ours: theirs for theirs, ours in _ARCH.items()}
 #: The references of CycloneDX that lead to the package itself, and not to its licence or its own SBOM
 _ITSELF = {"distribution", "distribution-intake"}
 #: From this many packages of one kind on, a list with less than half of them may be cut short.
@@ -208,7 +209,7 @@ def _cdx(doc: Obj, out: Sbom) -> None:
 
 
 def _hashes(c: Obj) -> list[tuple[str, str]]:
-    links = [x for x in _rows(c.get("externalReferences")) if x.get("type") in _ITSELF]
+    links = [x for x in _rows(c.get("externalReferences")) if _text(x.get("type")) in _ITSELF]
     return [(_text(h.get("alg")), _text(h.get("content"))) for x in (c, *links) for h in _rows(x.get("hashes"))]
 
 
@@ -389,17 +390,22 @@ def _direction(ecosystem: str, before: set[str], after: set[str]) -> str:
     if by_age(max(after, key=order), min(before, key=order)) < 0:
         return "older"  # all there is now is older than all there was
     gone, came = before - after, after - before
+    lines: dict[tuple[str, ...], tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
+    for n, versions in enumerate((gone, came)):
+        for v in versions:
+            lines[_line(ecosystem, v)][n].append(v)
     found = "newer"
-    for c in sorted(came):
-        line = _line(ecosystem, c)
-        left = [g for g in gone if _line(ecosystem, g) == line]
-        if not any(by_age(c, g) < 0 for g in left):
+    for left, new in lines.values():
+        if not left or not new or by_age(min(new, key=order), max(left, key=order)) >= 0:
             continue
         # One copy of this line for another, and no newer one that the old copy may have become
-        alone = len(left) == 1 and sum(_line(ecosystem, x) == line for x in came) == 1
-        if not alone or any(by_age(x, left[0]) > 0 for x in came):
+        if len(left) > 1 or len(new) > 1 or any(by_age(x, left[0]) > 0 for x in came):
             return "unknown"
         found = "older"
+    # Copies that left without one of their own line, beside copies that came without one: newer only if they are.
+    rest = [[v for pair in lines.values() if not pair[1 - n] for v in pair[n]] for n in (0, 1)]
+    if all(rest) and by_age(max(rest[1], key=order), max(rest[0], key=order)) < 0:
+        return "unknown"
     if found == "newer" and by_age(max(after, key=order), max(before, key=order)) < 0:
         return "unknown"  # the newest copy is gone: dropped, or taken back to one that was there
     if found == "newer" and gone and len(gone) == len(came) and all(any(by_age(c, g) == 0 for g in gone) for c in came):
@@ -424,6 +430,8 @@ def _ends(ecosystem: str, versions: set[str], newest: bool) -> str | None:
 
 def _shown(name: Name, arch: str = "") -> str:
     ecosystem, namespace, own = name
+    if ecosystem in ("rpm", "apk"):
+        arch = _THEIRS.get(arch, arch)
     joined = f"{namespace}{':' if ecosystem == 'maven' else '/'}{own}" if namespace else own
     return f"{ecosystem} {joined}{f':{arch}' if arch else ''}"
 
@@ -473,10 +481,13 @@ def _answers(st: _Report, old: Sbom, new: Sbom) -> None:
             st.open(f"system:{ecosystem}@{_digest(names)}", f"whether versions of {ecosystem} packages can be held to "
                     f"each other: the old ones are of {names[0]}, and the new ones of {names[1]}")  # fmt: skip
     for side, one, other in (("old", old, new), ("new", new, old)):
-        listed = {i.name[2] for i in other.items if i.version}
-        if lost := sorted(one.holders & listed):
+        there, here = ({i.name[2] for i in x.items if i.version} for x in (other, one))
+        if lost := sorted((one.holders & there) - here):
             st.open(f"bare:{side}@{_digest(lost)}", f"which version {_some(lost, 5)} has in the {side} one, which "
                     "names none: the other one does")  # fmt: skip
+    if old.form == new.form == "spdx" and (x := _of(old.itself[1])) and (y := _of(new.itself[1])) and x != y:
+        st.open(f"described@{_digest((x, y))}", f"whether both describe the same thing: the old one describes {x}, and "
+                f"the new one {y}. What is described is not in the list of packages")  # fmt: skip
     kind, name, was = old.itself
     now = new.itself[2]
     ecosystem = ECOSYSTEM_BY_PURL.get(kind, "")
@@ -573,16 +584,20 @@ def _packages(st: _Report, old: Versions, new: Versions) -> dict[str, list[Obj]]
 def _contents(st: _Report, old: Sbom, new: Sbom) -> int:
     """How many packages have a digest in both, after those whose content differs under one version were found."""
 
+    written: dict[tuple[Name, str], str] = {}
+
     def by_key(one: Sbom) -> dict[tuple[Name, str, str, str, str], set[str]]:
         out: dict[tuple[Name, str, str, str, str], set[str]] = defaultdict(set)
         for i in one.items:
             for kind, digest in i.digests:
                 if i.version:
                     out[i.name, _spelled(i), i.arch, i.more, kind].add(digest)
+                    written[i.name, _spelled(i)] = i.version
         return out
 
-    def loose(rows: Iterable[tuple[Name, str, str, str, str]]) -> set[tuple[Name, str]]:
-        return {key[:2] for key in rows}
+    def loose(rows: dict[tuple[Name, str, str, str, str], set[str]], met: set[Any]) -> set[tuple[Name, str]]:
+        """The packages with a digest that nothing in the other list was held to."""
+        return {key[:2] for key in rows if key[:4] not in met}
 
     a, b = by_key(old), by_key(new)
     apart: list[str] = []
@@ -593,7 +608,8 @@ def _contents(st: _Report, old: Sbom, new: Sbom) -> int:
         name, version, arch, _, kind = key
         if b[key] <= a[key]:
             continue
-        said = f"{_shown(name, arch)} {version} ({kind} {min(a[key])[:12]}... and now {min(b[key] - a[key])[:12]}...)"
+        now = min(b[key] - a[key])
+        said = f"{_shown(name, arch)} {written[name, version]} ({kind} {min(a[key])[:12]}... and now {now[:12]}...)"
         if name[0] == "maven" and version.upper().endswith("-SNAPSHOT"):
             moving.append(said)
             continue
@@ -608,25 +624,36 @@ def _contents(st: _Report, old: Sbom, new: Sbom) -> int:
         )  # fmt: skip
     if beside:
         st.open(f"content-more@{_digest([f for f in full if set(f[1]) & set(f[2])])}", "where another content under "
-                f"same version comes from, beside the one that was there: {_some(beside, 5)}")  # fmt: skip
+                f"the same version comes from, beside the one that was there: {_some(beside, 5)}")  # fmt: skip
     if moving:
         st.notes.append(f"another content under a version that is meant to move: {_some(moving, 5)}")
-    if missed := sorted((loose(a) & loose(b)) - loose(a.keys() & b.keys())):
-        rows = [f"{_shown(n)} {v}" for n, v in missed]
-        st.open(f"digests-apart@{_digest(rows)}", "whether the content is the same: both lists have a digest, and for "
-                f"another processor, form or algorithm: {_some(rows, 5)}")  # fmt: skip
+    met = {key[:4] for key in a.keys() & b.keys()}
+    sides = loose(a, met), loose(b, met)
+    missed = {f"{_shown(n)} {written[n, v]}" for n, v in sides[0] & sides[1]}
+    bare = [{(n[2].casefold(), v): n for n, v in side if n[0] == "package"} for side in sides]
+    for n, side in enumerate(sides):  # one of them lost its package URL
+        missed |= {f"{_shown(x)} {written[x, v]}" for x, v in side if x[0] != "package" and
+                   (x[2].casefold(), v) in bare[1 - n]}  # fmt: skip
+    if missed:
+        st.open(f"digests-apart@{_digest([sorted(missed), sorted(sides[0]), sorted(sides[1])])}", "whether the content "
+                "is the same: both lists have a digest, and for another processor, form or algorithm, or one of them "
+                f"without a package URL: {_some(missed, 5)}")  # fmt: skip
     mine, its = ({k: {d for x, d in one.own if x == k} for k, _ in one.own} for one in (old, new))
-    if (
-        old.itself[1:] == new.itself[1:]
-        and old.itself[2]
-        and any(not mine[k] & its[k] for k in mine.keys() & its.keys())
-    ):
-        st.find(
-            f"itself-content@{_digest((old.itself, old.own, new.own))}", "high",
-            f"{old.itself[1]} {old.itself[2]} itself has the same version and another content",
-            "A published version does not change: it was built again, or replaced.",
-            "Ask who published it, and compare both files.", "",
-        )  # fmt: skip
+    fresh = [k for k in sorted(mine.keys() & its.keys()) if its[k] - mine[k]]
+    if old.itself[1:] == new.itself[1:] and old.itself[2] and fresh:
+        itself = f"{old.itself[1]} {old.itself[2]}"
+        about = _digest((old.itself, old.own, new.own))
+        if not re.search(r"\d", old.itself[2]) or old.itself[2].upper().endswith("-SNAPSHOT"):
+            st.notes.append(f"{itself} itself has another content, under a version that is meant to move")
+        elif any(not mine[k] & its[k] for k in fresh):
+            st.find(
+                f"itself-content@{about}", "high", f"{itself} itself has the same version and another content",
+                "A published version does not change: it was built again, or replaced.",
+                "Ask who published it, and compare both files.", "",
+            )  # fmt: skip
+        else:
+            st.open(f"itself-more@{about}", f"where another content of {itself} itself comes from, beside "
+                    "the one that was there")  # fmt: skip
     return len({key[:3] for key in a.keys() & b.keys()})
 
 
