@@ -1177,6 +1177,9 @@ def _unsupported(policy: Obj, rule: Obj) -> None:
         raise Refused("a context: a lookup of a ConfigMap, of the API server or of a registry while the rule runs")
     if rule.get("preconditions"):
         raise Refused("preconditions written for Kyverno's JMESPath, which are not compiled yet")
+    given = [k for k in ("pattern", "anyPattern", "deny", "foreach", "cel") if validate.get(k) is not None]
+    if len(given) > 1:
+        raise Refused(f"{given[0]} and {given[1]} in one rule, which Kyverno does not take")
     for word in ("verifyImages", "mutate", "generate"):
         if rule.get(word):
             raise Refused(f"a {word} rule")
@@ -1409,7 +1412,9 @@ LEGACY = ("ClusterPolicy", "Policy")
 
 
 def is_legacy(o: Any) -> bool:
-    return isinstance(o, dict) and o.get("kind") in LEGACY and str(o.get("apiVersion", "")).startswith("kyverno.io/")
+    if not isinstance(o, dict) or o.get("kind") not in LEGACY:
+        return False
+    return str(o.get("apiVersion", "")).partition("/")[0] == "kyverno.io"
 
 
 def with_action(policy: Obj, action: str | None) -> Obj:

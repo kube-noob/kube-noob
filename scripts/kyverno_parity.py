@@ -65,7 +65,8 @@ def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | Non
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
     except subprocess.TimeoutExpired:
         return "kyverno apply did not end"
-    at = p.stdout.find("{")
+    # The report, and not a brace in what Kyverno says of a policy it does not take.
+    at = p.stdout.find('{"kind":')
     if at < 0:
         return f"kyverno apply printed no report: {(p.stderr or p.stdout).strip()[-300:]}"
     try:

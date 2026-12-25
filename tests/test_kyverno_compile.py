@@ -364,6 +364,7 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
         (_rule({"pattern": {"a": 2**60}}), "past what a float holds"),
         # Kyverno's own check of a policy refuses these two, so no cluster ever ran them (validate_pattern.go).
         (_rule({"pattern": {"spec": {"^(containers)": []}}}), "existence anchor"),
+        (_rule({"pattern": {"a": "x"}, "deny": {}}), "pattern and deny in one rule"),
         (_rule({"pattern": {"spec": {"^(containers)": {"image": "x"}}}}), "existence anchor"),
     ],
 )
