@@ -1568,11 +1568,11 @@ def _message(validate: Obj, rule_name: str) -> str:
 
 
 def _objects(
-    c: Compiled, policy: Obj, rule: Obj, spec: Obj, actions: list[str], param_ref: Obj | None = None, suffix: str = ""
+    c: Compiled, policy: Obj, rule: Obj, spec: Obj, actions: list[str], param_ref: Obj | None = None
 ) -> list[Obj]:
     meta = policy.get("metadata") or {}
     kind = str(policy.get("kind") or "ClusterPolicy")
-    name = _name(str(meta.get("namespace") or "") if kind == "Policy" else "", c.policy, c.rule, suffix)
+    name = _name(str(meta.get("namespace") or "") if kind == "Policy" else "", c.policy, c.rule)
     where = f"{meta.get('namespace')}/{c.policy}" if kind == "Policy" else c.policy
     labels = {"app.kubernetes.io/managed-by": "kube-noob"}
     notes = {"kube-noob.com/compiled-from": f"{kind} {where}, rule {c.source}", "kube-noob.com/kyverno-rule": c.rule}
@@ -1604,10 +1604,11 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     except kjmes.NotTaken as exc:
         raise Refused(f"a context with {exc}") from exc
     quirks: list[str] = []
-    # A failure is an error to Kyverno where an anchor's key was in no object it walked. An error refuses whatever
-    # the rule's action is, unless the policy says failurePolicy: Ignore; a failure refuses only when it is enforced.
+    # A failure is an error to Kyverno where an anchor's key was in no object it walked. Of a rule that is enforced an
+    # error refuses the request, unless the policy says failurePolicy: Ignore. The webhook asks the enforced rules of a
+    # policy alone before it answers (`policycache.filterPolicies`), so an error of an audited rule refuses nothing.
     can_error = which == "pattern" and uses(body, "()", "^")
-    errors_refuse = can_error and _errors_block(policy)
+    errors_refuse = can_error and _failure_policy(policy.get("spec") or {}) != "Ignore"
     if can_error and any(isinstance(v, list) for v in _values(body)):
         c.notes.append("needs a Kubernetes whose CEL has comprehensions with an index (transformList): 1.33 or newer")
 
@@ -1659,12 +1660,6 @@ def _compile_pattern(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, 
     if matched == "false":
         raise Refused("a match that no request can meet")
     c.objects = _objects(c, policy, rule, made, ["Deny"] if c.action == "Enforce" else ["Audit"])
-    if errors_refuse and c.action == "Audit":
-        # The rule only reports its failures, and Kyverno still refuses a request the rule ends in an error on.
-        refusing = copy.deepcopy(made)
-        refusing["variables"] = variables[:1]
-        refusing["validations"] = [{"expression": no_error, "message": _message(validate, c.rule)}]
-        c.objects += _objects(c, policy, rule, refusing, ["Deny"], suffix="on-error")
 
 
 SKIPPED = 2  #: a rule whose preconditions are not met, among the ways a pattern does not apply
@@ -1787,7 +1782,7 @@ def _compile_conditional(
         gone = now
     c.notes += dict.fromkeys(quirks)
     can_error = may_error[0]
-    errors_refuse = can_error and _errors_block(policy)
+    errors_refuse = can_error and _failure_policy(policy.get("spec") or {}) != "Ignore"
     if can_error and _failure_policy(policy.get("spec") or {}) == "Ignore":
         c.notes.append(
             "where a rule ends in an error, failurePolicy: Ignore lets the request through: so does this, but for the "
@@ -1815,7 +1810,7 @@ def _compile_conditional(
         variables.insert(0, {"name": kimg.NAME, "expression": kimg.table()})
         c.notes.append(f"an image without a registry is taken to be of {kimg.REGISTRY}, Kyverno's own default")
         c.notes.append("needs a Kubernetes whose CEL can make a map (transformMapEntry): 1.33 or newer")
-    told, so_far = len(variables), len(asked)
+    so_far = len(asked)
     passed = f"variables.status != {FAIL}"
     no_error = f"variables.status != {ERROR}"
     allow_existing = validate.get("allowExistingViolations", True) is not False
@@ -1876,22 +1871,6 @@ def _compile_conditional(
             "rule matches; give the ConfigMap's file with --config-map to have it written into the policy instead"
         )
     c.objects = _objects(c, policy, rule, made, ["Deny"] if c.action == "Enforce" else ["Audit"], ref)
-    if errors_refuse and c.action == "Audit":
-        refusing = copy.deepcopy(made)
-        refusing["variables"] = variables[:told]
-        refusing["validations"] = [{"expression": no_error, "message": _message(validate, c.rule)}]
-        c.objects += _objects(c, policy, rule, refusing, ["Deny"], ref, suffix="on-error")
-
-
-def _errors_block(policy: Obj) -> bool:
-    """Whether Kyverno's webhook refuses a request on which a rule of this policy ends in an error.
-
-    It does so for a policy of its enforcing set, one with a rule that is enforced, and then for each of its rules
-    (``computeEnforcePolicy``, ``BlockRequest``). A policy that audits throughout is asked after the answer is given."""
-    spec = policy.get("spec") or {}
-    rules = [r for r in spec.get("rules") or [] if isinstance(r, dict) and isinstance(r.get("validate"), dict)]
-    said = [spec.get("validationFailureAction"), *(r["validate"].get("failureAction") for r in rules)]
-    return _failure_policy(spec) != "Ignore" and any(str(a or "").lower() == "enforce" for a in said)
 
 
 def _failure_policy(spec: Obj) -> str:
@@ -1973,13 +1952,11 @@ def compile_policy(
     name = str((policy.get("metadata") or {}).get("name") or "")
     out: list[Compiled] = []
     written_rules = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r, dict)]
-    first = str(written_rules[0].get("name")) if written_rules else ""
-    # A rule Kyverno writes for a controller comes after the rules as written. It is the first to look at the
-    # controller only where each of those looks at pods and nothing else.
-    kinds = [
-        _kind_only(str(k)) for r in written_rules for d in _descriptions(r.get("match")) for k in d.get("kinds") or []
-    ]
-    only_pods = all(k == "Pod" for k in kinds)
+    # The webhook asks the validate rules that are enforced apart from those that only audit.
+    beside = {
+        action: [r for r in written_rules if isinstance(r.get("validate"), dict) and _action(policy, r) == action]
+        for action in ("Enforce", "Audit")
+    }
     for rule, source in autogen_rules(policy, cli):
         validate = rule.get("validate")
         if not isinstance(validate, dict):
@@ -2003,7 +1980,12 @@ def compile_policy(
             ):
                 _compile_pattern(c, policy, rule, plurals or {}, cli)
             elif how in {"pattern", "anyPattern", "deny", "foreach"}:
-                leads = source == first and (only_pods or c.rule == source)
+                # A rule Kyverno writes for a controller comes after the rules as written. It is the first to look at
+                # the controller only where each of those looks at pods and nothing else.
+                asked = beside[c.action]
+                only_pods = all(_kind_only(str(k)) == "Pod" for r in asked for d in _descriptions(r.get("match"))
+                                for k in d.get("kinds") or [])  # fmt: skip
+                leads = source == str(asked[0].get("name")) and (only_pods or c.rule == source)
                 _compile_conditional(
                     c, policy, rule, plurals or {}, cli, leads, operation, (values or {}).get(c.rule), config_maps
                 )
