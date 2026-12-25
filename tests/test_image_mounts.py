@@ -277,10 +277,15 @@ def test_no_secret_is_printed(tmp_path: Path) -> None:
 
 
 def test_what_config_maps_and_secrets_hold() -> None:
-    assert contents({"kind": "ConfigMap", "data": {"a": "1", "b": 2}, "binaryData": {"c": "Mg==", "d": "?"}}) == {
-        "a": b"1", "b": None, "c": b"2", "d": None,
-    }  # fmt: skip
-    assert contents({"kind": "Secret", "data": {"a": "MQ=="}, "stringData": {"b": "2"}}) == {"a": None, "b": None}
+    def keys(o: Obj) -> tuple[Obj, bool]:
+        held = contents(o, lambda data: data)
+        return dict(held.keys), held.whole
+
+    assert keys({"kind": "ConfigMap", "data": {"a": "1", "b": 2}, "binaryData": {"c": "Mg==", "d": "?"}}) == (
+        {"a": b"1", "b": None, "c": b"2", "d": None}, True,
+    )  # fmt: skip
+    assert keys({"kind": "Secret", "data": {"a": "MQ=="}, "stringData": {"b": "2"}}) == ({"a": None, "b": None}, True)
+    assert keys({"kind": "ConfigMap"}) == ({}, False), "somebody else fills it, or it is of no use"
 
 
 @pytest.mark.parametrize(
@@ -317,9 +322,11 @@ def test_the_volumes_an_image_declares(tmp_path: Path) -> None:
     app: list[Entry] = [("app/bin/server", elf(), 0o755)]
     assert go(tmp_path, with_volumes(["/app/bin/server"], volumes=[]), app, **volumes)["verdict"] == "fits"
     r = go(tmp_path, with_volumes(["/app/bin/server"], at("/app"), volumes=[EMPTY]), app, **volumes)
-    assert (ids(r), opened(r)) == ([], ["command", "image-volume"]), "containerd puts the image's copy there"
+    assert (ids(r), opened(r)) == ([], ["command"]), "containerd puts the image's copy there"
     r = go(tmp_path, with_volumes(["web"], at("/app"), volumes=[CLAIM]), app, **volumes)
     assert opened(r) == ["image-volume"] and "is gone with the container" in said(r)
+    r = go(tmp_path, with_volumes(["web"], at("/app"), volumes=[EMPTY]), app, **volumes)
+    assert r["verdict"] == "fits" and "a VOLUME of the image in volume v" in notes(r), "both are gone with the pod"
     r = go(tmp_path, with_volumes(["web"], at("/app"), volumes=[CONF]), app, given=(held(a="b"),), **volumes)
     assert opened(r) == ["image-volume"] and "is read-only" in said(r)
     r = go(tmp_path, with_volumes(["web"], at("/app/bin"), volumes=[CLAIM]), app, **volumes)
@@ -384,7 +391,7 @@ def test_a_key_that_is_not_there(tmp_path: Path) -> None:
 def test_a_part_that_is_not_in_the_files_is_open_over_a_file(tmp_path: Path) -> None:
     o = with_volumes(["web"], at("/etc/a.conf", subPath="a.conf"), volumes=[CONF])
     r = go(tmp_path, o, [("etc/a.conf", "x")])
-    assert opened(r) == ["mount-kind"] and "Give it with -f" in notes(r)
+    assert opened(r) == ["mount-kind"] and "ConfigMap conf is held to have what is mounted of it" in notes(r)
     assert go(tmp_path, o)["verdict"] == "fits"
 
 
@@ -430,7 +437,7 @@ def test_the_nodes_own_directories_are_there(tmp_path: Path) -> None:
 def test_what_a_claim_may_hold_is_told(tmp_path: Path) -> None:
     o = with_volumes(["web"], at("/d"), at("/d/x", "more"), volumes=[CLAIM, {"name": "more", "emptyDir": {}}])
     r = go(tmp_path, o)
-    assert r["verdict"] == "fits" and "is held to have no file at /x" in notes(r)
+    assert r["verdict"] == "fits" and "is held to have no file where another volume is mounted in it: /d/x" in notes(r)
 
 
 def test_a_source_that_is_null_is_no_source(tmp_path: Path) -> None:
@@ -453,3 +460,85 @@ def test_paths_that_take_too_long(tmp_path: Path) -> None:
     view = View(fs, {"a"}, [], [100])
     with pytest.raises(oci.LayoutError, match="too long"):
         view.walk("a/../" * 100)
+
+
+@pytest.mark.parametrize("path", ["/etc/x.conf", "/etc/x.conf/y", "/loop", "/", "/proc/x", "/sys/x"])
+def test_a_declared_volume_that_cannot_be(tmp_path: Path, path: str) -> None:
+    more: list[Entry] = [("etc/x.conf", "a"), ("loop", "-> /loop")]
+    declared: Any = {"Volumes": {path: {}}}
+    r = go(tmp_path, with_volumes(["web"], volumes=[]), more, **declared)
+    assert opened(r) == ["image-volume"] and "does not start the container" in said(r)
+
+
+@pytest.mark.parametrize(
+    ("kind", "more"),
+    [
+        ("ConfigMap", {"metadata": {"labels": {"config.openshift.io/inject-trusted-cabundle": "true"}}}),
+        ("ConfigMap", {"metadata": {"annotations": {"service.beta.openshift.io/inject-cabundle": "true"}}}),
+        ("Secret", {"type": "kubernetes.io/service-account-token"}),
+        ("Secret", {"metadata": {"annotations": {"cert-manager.io/certificate-name": "web"}}, "data": {"a": "MQ=="}}),
+    ],
+)
+def test_what_a_controller_fills_in_may_have_more_keys(tmp_path: Path, kind: str, more: Obj) -> None:
+    meta = {"name": "conf", **more.get("metadata", {})}
+    given = ({"apiVersion": "v1", "kind": kind, **more, "metadata": meta},)
+    source: Obj = {"name": "conf"} if kind == "ConfigMap" else {"secretName": "conf"}
+    field = "configMap" if kind == "ConfigMap" else "secret"
+    items = [{"key": "ca.crt", "path": "tls.pem"}]
+    volume: Obj = {"name": "v", field: {**source, "items": items}}
+    assert go(tmp_path, with_volumes(["web"], at("/ca"), volumes=[volume]), given=given)["verdict"] == "fits"
+    part = with_volumes(["web"], at("/etc/ca.crt", subPath="ca.crt"), volumes=[{"name": "v", field: source}])
+    r = go(tmp_path, part, given=given)
+    assert r["verdict"] == "fits" and "is held to have what is mounted of it" in notes(r)
+    assert opened(go(tmp_path, part, [("etc/ca.crt", "x")], given=given)) == ["mount-kind"]
+
+
+def test_two_of_one_name_leave_what_both_say(tmp_path: Path) -> None:
+    volume: Obj = {"name": "v", "configMap": {"name": "conf", "items": [{"key": "a.conf", "path": "a.conf"}]}}
+    o = with_volumes(["/x/a.conf"], at("/x"), volumes=[volume])
+    dev, prod = held(**{"a.conf": "1", "same": "3"}), held(**{"b.conf": "2", "same": "3"})
+    first, second = go(tmp_path, o, given=(dev, prod)), go(tmp_path, o, given=(prod, dev))
+    assert (ids(first), opened(first)) == ([], ["command"]) and said(first) == said(second)
+    assert ids(go(tmp_path, o, given=(prod, prod))) == ["mount-no-such-key"], "the same one twice"
+
+
+def test_the_nodes_root_has_what_is_in_it(tmp_path: Path) -> None:
+    def host(name: str, path: str) -> Obj:
+        return {"name": name, "hostPath": {"path": path, "type": "Directory"}}
+
+    volumes = [host("v", "/"), host("log", "/var/log"), host("sys", "/sys")]
+    o = with_volumes(["web"], at("/host", readOnly=True), at("/host/var/log", "log"), at("/host/sys", "sys"),
+                     volumes=volumes)  # fmt: skip
+    assert go(tmp_path, o)["verdict"] == "fits"
+    logs = [host("v", "/var/log"), host("pods", "/var/log/pods")]
+    o = with_volumes(["web"], at("/var/log", subPathExpr="$(NODE)", readOnly=True), at("/var/log/pods", "pods"),
+                     volumes=logs)  # fmt: skip
+    assert opened(go(tmp_path, o)) == ["mount-in-read-only"]
+
+
+def test_a_volume_is_read_once_for_all_containers(tmp_path: Path) -> None:
+    """Thousands of keys, mounted often: this took minutes when each mount made its own copy."""
+    big = held(**{f"k{i}": "x" for i in range(5_000)})
+    boxes = [
+        {"name": f"c{i}", "image": "registry.example.com/web:1.4", "command": ["web"],
+         "volumeMounts": [at(f"/m{j}", subPath=f"k{j}") for j in range(20)]}
+        for i in range(50)
+    ]  # fmt: skip
+    o = with_volumes(["web"], volumes=[CONF])
+    o["spec"]["containers"] = boxes
+    r = go(tmp_path, o, given=(big,))
+    assert r["verdict"] == "fits" and len(r["containers"]) == 50
+
+
+def test_guesses_are_told_once(tmp_path: Path) -> None:
+    init = [{"name": "copy", "image": "registry.example.com/web:1.4", "command": ["web"],
+             "volumeMounts": [at("/to", subPath="a")]}]  # fmt: skip
+    parts = [at(f"/new/{p}", subPath=p) for p in "abcdefg"]
+    r = go(tmp_path, with_volumes(["web"], *parts, volumes=[EMPTY], spec={"initContainers": init}))
+    said_of = {c["container"].split()[-1]: c["notes"] for c in r["containers"]}
+    assert said_of == {
+        "copy": [],
+        "c": [
+            "volume v is held to have what is mounted of it, from an init container: a, b, c, d, e and 2 more",
+        ],
+    }

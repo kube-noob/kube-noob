@@ -73,7 +73,7 @@ WAITS = ["sleep", "600"]
 EITHER = {
     "cap-of-one-runtime": True, "cap-prefixed": False, "mount-to-nothing": True, "mount-in-proc": False,
     "mount-inside-fixed": False, "mount-fixed-over-etc": False, "mount-filled-by-another": True,
-    "volume-in-fixed": False, "volume-over-the-program": True, "volume-in-empty": True, "volume-behind-a-link": False,
+    "volume-in-fixed": False, "volume-over-the-program": True, "volume-behind-a-link": False,
     "mount-part-of-proc": False, "mount-last-words-in-fixed": False, "mount-written-by-init": True,
     "mount-relative-link": True,
 }  # fmt: skip

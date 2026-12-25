@@ -105,6 +105,8 @@ class _Box:
     pod: Obj
     space: str
     given: mounts.Given  # what each ConfigMap and Secret of the files holds
+    volumes: mounts.Volumes
+    init: bool = False
     findings: list[Obj] = field(default_factory=list)
     unsettled: list[Obj] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -249,7 +251,7 @@ class _Files:
     def may(self, path: str, bit: int) -> bool:
         """Whether the user may run (1) or read (4) a file, or go through a directory (1). Unknown counts as yes."""
         brought = self.view.file(path)
-        if brought is None and self.view.top(path)[0] is not None:
+        if brought is None and self.view.top(path) is not None:
             return True  # a directory of a volume, or one nobody knows
         uid = self.user.uid
         held = (brought.mode, 0, brought.group) if brought else self.fs.meta.get(path, (None,))[:3]
@@ -280,12 +282,14 @@ class _Files:
 
     def _gone(self, path: str, here: str, file: str = "") -> _Look:
         """Nothing is there; and whether it is only hidden."""
-        m, _ = self.view.top(here)
+        m = self.view.top(here)
         hidden = m is not None and not m.own and self.fs.resolve(path) in self.fs.files
         return _Look("gone", file, m.name if m and hidden else "")
 
     def look(self, path: str) -> _Look:
         """Follow ``path`` as the kernel does, link by link."""
+        if len(path) >= mounts.PATH_MAX:
+            return _Look("gone")
         parts = [p for p in path.split("/") if p not in ("", ".")]
         folder = path.endswith(("/", "/."))
         done: list[str] = []
@@ -318,7 +322,7 @@ class _Files:
         found = "/".join(done)
         if what != "file" or folder:
             return self._gone(path, found, found)
-        m, _ = self.view.top(found)
+        m = self.view.top(found)
         if m is not None and self.view.known(m) is None:
             return _Look("covered")
         return _Look("denied" if denied or not self.runs(found) or not self.may(found, 1) else "there", found)
@@ -422,7 +426,9 @@ class _Judge:
                 kind = "ConfigMap" if "configMapRef" in e else "Secret"
                 name = str(_dict(e.get("configMapRef") or e.get("secretRef")).get("name"))
                 held = self.box.given.get((kind, self.box.space, name))
-                out.append((f"{kind} {name}", None if held is None else "PATH"[len(prefix) :] in held))
+                key = "PATH"[len(prefix) :]
+                sure = held is not None and (held.whole or key in held.keys)
+                out.append((f"{kind} {name}", held is not None and key in held.keys if sure else None))
         return out
 
     def _who(self) -> None:
@@ -510,15 +516,13 @@ class _Judge:
 
     def _mounts(self) -> None:
         box = self.box
-        laid, told = mounts.of(
-            box.spec, box.pod, box.space, box.given, lambda data: _facts(io.BytesIO(data)), self.fs.volumes
-        )
+        laid, told = mounts.of(box.spec, box.volumes, self.fs.volumes, box.init)
         mounts.lay(self.files.view, laid, told)
         for row in told.findings:
             self.find(*row)
         for id_, why in told.open:
             self.open(id_, why)
-        box.notes += told.notes
+        box.notes += told.told()
 
     # -- its programs --
 
@@ -649,7 +653,7 @@ class _Judge:
         if self.files.runs(file) and self._root_differs(what, file):
             return
         whom = f"user {self.user.uid} may not run it" if self.files.runs(file) else "nobody may run it"
-        volume, _ = self.files.view.top(file)
+        volume = self.files.view.top(file)
         if volume is not None and (brought := self.files.view.file(file)):
             self.find(
                 f"{what}-denied", severity, f"{said}, a file of {volume.name}, and {whom}: {then}",
@@ -880,12 +884,10 @@ def _shell_line(words: list[str]) -> tuple[str | None, bool]:
 def _boxes(objects: Sequence[Obj], left_out: list[str]) -> Iterator[_Box]:
     from kube_noob.attack_paths import _pod_spec
 
-    given = {}
+    given: mounts.Given = {}
     for o in objects:
         if o.get("kind") in ("ConfigMap", "Secret"):
-            meta = _dict(o.get("metadata"))
-            space, name = str(meta.get("namespace") or "default"), str(meta.get("name"))
-            given[(str(o["kind"]), space, name)] = mounts.contents(o)
+            mounts.add(given, o, lambda data: _facts(io.BytesIO(data)))
     for o in objects:
         spec = _pod_spec(o)
         if o.get("kind") == "PodTemplate":
@@ -896,13 +898,15 @@ def _boxes(objects: Sequence[Obj], left_out: list[str]) -> Iterator[_Box]:
         name = meta.get("name") or meta.get("generateName") or "?"
         space = str(meta.get("namespace") or "default")
         who = f"{o.get('kind')} {space}/{name}"
+        volumes = mounts.Volumes(spec, space, given)
         for kind in ("initContainers", "containers", "ephemeralContainers"):
             for c in _list(spec.get(kind)):
                 if isinstance(c, dict):
                     if _dict(spec.get("os")).get("name") == "windows":
                         left_out.append(who)
                         continue
-                    yield _Box(f"{who} container {c.get('name')}", c, spec, space, given)
+                    init = kind == "initContainers"
+                    yield _Box(f"{who} container {c.get('name')}", c, spec, space, given, volumes, init)
 
 
 def report(
@@ -936,7 +940,7 @@ def report(
             continue
         seen += 1
         for held in mine:
-            one = _Box(box.where, box.spec, box.pod, box.space, box.given)
+            one = _Box(box.where, box.spec, box.pod, box.space, box.given, box.volumes, box.init)
             _Judge(one, held).programs()
             rows.append(
                 {"container": box.where, "image": image, "platform": held.fs.platform, "box": one, "fs": held.fs}

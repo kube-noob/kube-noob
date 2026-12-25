@@ -149,18 +149,18 @@ def differs(seed: int, home: Path, base: Obj, seen: collections.Counter[str]) ->
     fs, _ = files_of(image)
     pod, source = a_pod(r)
     given: mounts.Given = {
-        ("ConfigMap", "default", m["name"]): dict.fromkeys(t, b"v")
+        ("ConfigMap", "default", m["name"]): mounts.Source(dict.fromkeys(t, b"v"))
         for kind, t, m in source.values()
         if kind == "configMap"
     }
-    laid, told = mounts.of(pod["containers"][0], pod, "default", given, lambda data: data)
+    laid, told = mounts.of(pod["containers"][0], mounts.Volumes(pod, "default", given))
     held = fits._Image(fs)
     view = mounts.View(fs, held.tree, held.names)
     mounts.lay(view, laid, told)
     files = fits._Files(held, view, fits._User(uid=0))
     sure, either = {f[0] for f in told.findings}, {o[0] for o in told.open}
     vague = {i for i, why in told.open if ", unless " in why} - sure
-    guessed = any(" is held to have no" in note for note in told.notes)
+    guessed = any(" is held to have no" in note for note in told.told())
     seen.update(sure | either)
     paths = sorted(
         {p + s for p in [*PLACES, *MORE] for s in ("", "/f", "/k", "/x") if p[:4] not in ("proc", "sys/", "dev/")}

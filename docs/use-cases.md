@@ -2420,7 +2420,8 @@ HIGH its readinessProbe runs curl in a shell, and the image has no such file: it
 - Of a `sh -c` line it looks for the program only when the line is one plain command.
 - **Mounts and the image have to go together.** The usual mistakes are a whole ConfigMap mounted at a file, and a
   `subPath` that is no key of it, for which the kubelet makes a directory. Give the ConfigMap with `-f`, and its keys are
-  known.
+  known. One that a controller fills in, such as OpenShift's bundle of certificates, or that is there twice with another
+  content, may have more keys than the file shows, and then a missing one is not called missing.
 - A volume hides what the image has in that directory, and Kubernetes copies nothing into it, unlike Docker. An
   `emptyDir` over the program is a finding when no other container could have filled it. For another volume over it the
   answer is not determined. What else is hidden is only told.
