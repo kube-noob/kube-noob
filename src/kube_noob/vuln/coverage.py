@@ -60,7 +60,7 @@ _LIMITS = [
     "The time of a scan and the image it is of are the report's word, and what runs is the node's.",
     "Trivy and Grype say which platform their image was for. A report that does not, as one of the Trivy Operator or "
     "of RHACS, is taken to be for linux/amd64, which a scanner reads unless it is told. The variant of an Arm "
-    "processor is not compared.",
+    "processor and the version of Windows are not compared.",
     "A Trivy report with a list of packages and no hole looks the same whether its vulnerability scanner ran or not "
     "(--scanners secret --list-all-pkgs).",
     "A Trivy report does not say how old its data were. A scan of today can be held to data of last year when the "

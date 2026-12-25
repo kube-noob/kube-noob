@@ -299,7 +299,13 @@ def _finding(kind: str, severity: str, title: str, detail: str, fix: str, held: 
 
 def boxes(objects: list[Obj], out: _Report) -> tuple[list[Box], int]:
     """Every container of a running pod with the image its status names, and how many pods were read."""
-    nodes = {str(_sub(o, "metadata", "name")): _Node(o) for o in objects if o.get("kind") == "Node"}
+    nodes: dict[str, _Node] = {}
+    for o in objects:
+        if o.get("kind") == "Node":
+            name, node = str(_sub(o, "metadata", "name")), _Node(o)
+            if name in nodes and nodes[name].platform != node.platform:
+                node.platform = ""  # two nodes of one name, from two clusters: which of them is meant is not known
+            nodes[name] = node
     found: list[Box] = []
     pods, seen = 0, set()
     for o in objects:

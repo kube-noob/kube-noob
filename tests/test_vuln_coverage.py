@@ -133,6 +133,12 @@ def test_one_digest_stands_for_an_image_for_each_processor() -> None:
         "manifestDigest": A, "architecture": "arm64"}}))) == {"covered": 1}  # fmt: skip
 
 
+def test_two_nodes_of_one_name_settle_nothing() -> None:
+    twice = [node("n1", "arm64", A), node("n1", "amd64", A)]
+    assert kinds(run([pod(), *twice], trivy())) == kinds(run([pod(), *twice, twice[1]], trivy())) == {"open": 1}
+    assert kinds(run([pod(), twice[1], twice[1]], trivy())) == {"covered": 1}
+
+
 def test_two_images_under_one_index_stay_two() -> None:
     """Both nodes list the digest of the index beside that of their own image."""
     held = [pod(digest=B), {**pod("arm", digest=C), "spec": {**pod()["spec"], "nodeName": "n2"}}]

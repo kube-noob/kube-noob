@@ -1577,7 +1577,7 @@ MEDIUM registry.example.com/web:1.4 was last scanned on 2026-11-02, 53 days ago
   `vulnerabilityreports` beside the pods and leave `-r` out.
 - An image is held to the reports by its digest. A report that names only the tag, or another digest, settles nothing:
   scan by digest, as in `trivy image NAME@sha256:... --platform linux/arm64`.
-- One digest can stand for an image for each platform, and a scanner reads one of them: linux/amd64, unless it is told.
+- One digest can stand for an image for each platform, and a scanner reads one of them: Trivy takes linux/amd64, and Grype that of its own host.
   So the report and the node have to agree on it, and the Node objects belong in the export. The Trivy Operator does not
   say which one it read, so on Arm nodes its reports settle nothing.
 - `--max-age` is how many days old a scan may be, and its data where the report says how old they were. The default is 7.
