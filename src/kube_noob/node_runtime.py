@@ -16,10 +16,12 @@ A configuration file as it lies on the disk is judged for what it says, and what
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import posixpath
 import re
 import shlex
 import tomllib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -46,17 +48,29 @@ _LOOSEN = {
     "io.kubernetes.cri-o.PlatformRuntimePath": "the program that starts it",
 }  # fmt: skip
 #: Settings of containerd that the running one fills in itself where the files leave them empty
-_FILLED_IN = {"sandboxer", "snapshotter", "io_type"}
-_ANYBODYS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/home/")  # noqa: S108
+_FILLED_IN = {"sandboxer", "sandbox_mode", "snapshotter", "io_type"}
+#: Settings of the runtime part that are judged here (_plain): the running one has to show them, or it stays open
+_JUDGED = {
+    "disableapparmor", "enableselinux", "unsetseccompprofile", "defaultruntimename", "runtimetype", "runtimepath",
+    "podannotations", "containerannotations", "baseruntimespec", "cgroupwritable",
+}  # fmt: skip
+_ANYBODYS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/run/user/", "/var/run/user/")  # noqa: S108
 _SECRET = ("password", "auth", "identitytoken")
+_SIGN_IN = {"authorization", "proxy-authorization", "cookie"}
 _MANY = 20
+_POLICY_FILE = "/etc/containers/policy.json"
 
 _LIMITS = [
     "It judges settings, not the runtime's version: `posture nodes` names published holes.",
-    "It says what the files given say. That they are from the node and of the runtime that runs is up to you.",
+    "It says what the files given say. That they are from the node and of the runtime that runs is up to you, and a "
+    "file from the disk that happens to hold every setting is taken for a dump.",
+    "`crictl info` does not show at which TCP address the running containerd takes commands or who owns its socket, "
+    "and since containerd 2.0 not its registries either.",
     "Settings that are not named here are not judged, among them those of other plugins of containerd.",
-    "CRI-O's policy files per namespace (signature_policy_dir) are not read.",
-    "containerd has no signature policy of its own: its verifier programs are named and not judged.",
+    "CRI-O's policy files per namespace (signature_policy_dir) are not read, and the files in registries.conf.d count "
+    "too: an alias there decides which registry a short name means.",
+    "containerd has no signature policy of its own. Programs in its image verifier's directory may refuse an image, "
+    "and whether there are any is not known here.",
 ]
 
 
@@ -69,6 +83,8 @@ class _Report:
     findings: list[Obj] = field(default_factory=list)
     unsettled: list[Obj] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    whole: bool = True  # it is a dump, which names every handler there is
+    short_dump: bool = False  # containerd 2.0 leaves a file of version 2 out of what it prints
 
     def find(self, key: str, severity: str, title: str, detail: str, fix: str, source: str) -> None:
         held = {"key": key, "severity": severity, "title": title, "detail": detail, "fix": fix, "source": source}
@@ -80,12 +96,14 @@ class _Report:
 
 @dataclass
 class Sources:
-    """What was given, each as (its name, its text). ``hosts`` holds every hosts.toml by its path in the directory."""
+    """What was given, each as (its name, its text). ``hosts`` has one entry for each directory that config_path names:
+    the text of every registry's hosts.toml by the name of the registry's directory, None where that has no such file.
+    """
 
     containerd: tuple[str, str] | None = None
     info: tuple[str, str] | None = None
     crio: tuple[str, str] | None = None
-    hosts: Sequence[tuple[str, str]] | None = None
+    hosts: Sequence[Mapping[str, str | None]] = ()
     registries: Sequence[tuple[str, str]] = ()
     policy: tuple[str, str] | None = None
     images: Sequence[str] = ()
@@ -96,9 +114,11 @@ def _digest(v: object) -> str:
 
 
 def _toml(name: str, text: str) -> Obj:
+    if re.search("[\udc80-\udcff]", text):  # how the command hands on bytes that are no UTF-8
+        raise NotRead(f"{name} is not UTF-8")
     try:
         return tomllib.loads(text)
-    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:  # a date or a number there is none of is a plain ValueError
         raise NotRead(f"{name} is not TOML: {str(exc)[:200]}") from exc
 
 
@@ -108,10 +128,10 @@ def _get(o: Any, *path: str, kind: type | tuple[type, ...] = str) -> Any:
         if o is None:
             return None
         if not isinstance(o, dict):
-            raise NotRead(f"{'.'.join(path[:n])} is no table")
+            raise NotRead(f"{_no_login('.'.join(path[:n]))} is no table")
         o = o.get(key)
     if o is not None and (not isinstance(o, kind) or (isinstance(o, bool) and kind is int)):
-        raise NotRead(f"{'.'.join(path)} has a value of another kind than it takes")
+        raise NotRead(f"{_no_login('.'.join(path))} has a value of another kind than it takes")
     return o
 
 
@@ -143,26 +163,82 @@ def _plain_http(url: str) -> bool:
 
 
 def _no_login(url: str) -> str:
-    return re.sub(r"//[^/@]*@", "//(not shown)@", url)
+    """An address without what may be a secret in it: all before the last @, and what follows ? or #."""
+    scheme, sep, rest = url.rpartition("://") if "@" not in url else url.partition("://")
+    if not sep:
+        scheme, rest = "", url
+    rest = re.split(r"[?#]", f"(not shown)@{rest.rpartition('@')[2]}" if "@" in rest else rest, maxsplit=1)[0]
+    return f"{scheme}{sep}{rest}"
+
+
+def _anybodys(path: str) -> bool:
+    """Whether a program, or a directory of programs, lies where others than root usually may write."""
+    return f"{posixpath.normpath('/' + path.lstrip('/'))}/".startswith(_ANYBODYS) if path.startswith("/") else False
 
 
 # -- containerd --------------------------------------------------------------------------------------------------------
 
 
-def _containerd(st: _Report, name: str, d: Obj, hosts: Sequence[tuple[str, str]] | None) -> Obj:
+def _plain(name: str) -> str:
+    """The name of a setting as its file, `crictl info` and the program itself have it, which write it apart."""
+    return name.replace("_", "").casefold()
+
+
+def _effective(runtime: Obj) -> Obj:
+    """The runtime part with its old tables read as containerd 1.x reads them (ValidatePluginConfig)."""
+    held = _table(runtime, "containerd")
+    runtimes = dict(_table(held, "runtimes"))
+    name = _get(held, "default_runtime_name")
+    if _get(old := _table(held, "untrusted_workload_runtime"), "runtime_type"):
+        runtimes["untrusted"] = old
+    if _get(old := _table(held, "default_runtime"), "runtime_type"):
+        name, runtimes["default"] = "default", old
+    named = {"default_runtime_name": name} if name is not None else {}
+    return {**runtime, "containerd": {**held, **named, "runtimes": runtimes}}
+
+
+def _whole(d: Obj) -> bool:
+    """Whether this is all that `containerd config dump` prints, from its first table to its last."""
+    plugins = _table(d, "plugins")
+    old = _table(plugins, _CRI1)
+    if d.get("version") == 4:
+        served = [
+            (_table(plugins, f"io.containerd.server.v1.{k}"), v) for k, v in (("grpc", "uid"), ("grpc-tcp", "address"))
+        ]
+    else:
+        served = [(_table(d, "grpc"), "uid"), (_table(d, "grpc"), "tcp_address")]
+    runtime = _table(plugins, _RUN) or old
+    needed = [
+        *served, *((d, k) for k in ("version", "root", "timeouts", "stream_processors")),
+        (old, "disable_tcp_service"), (old, "stream_server_address"), (runtime, "disable_apparmor"),
+        (_table(runtime, "containerd"), "runtimes"), (_table(_table(plugins, _IMG) or old, "registry"), "config_path"),
+    ]  # fmt: skip
+    return all(k in held for held, k in needed)
+
+
+def _containerd(st: _Report, name: str, d: Obj, hosts: Sequence[Mapping[str, str | None]]) -> Obj:
     """Judge one configuration, and give back the part that ``crictl info`` shows of the running one."""
     plugins = _table(d, "plugins")
     old = _table(plugins, _CRI1)
     runtime, images = (_table(plugins, new) or old for new in (_RUN, _IMG))
     if set(_texts(d, "disabled_plugins")) & {_CRI1, _RUN, _IMG, "cri"}:
         st.open("containerd:no-cri", f"{name} switches off the plugin that serves Kubernetes: is it the node's own?")
-    if "disable_apparmor" not in runtime or "registry" not in images or "root" not in d:
+    st.whole = _whole(d)
+    if not st.whole:
         st.open(
             f"containerd:not-a-dump@{_digest(d)}",
-            f"what {name} leaves out, and what the files say that it imports: give the output of `containerd config "
-            "dump` on the node, which holds every setting",
+            f"what {name} leaves out, and what the files say that it imports: give all of the output of `containerd "
+            "config dump` on the node, which holds every setting",
+        )
+    elif d["version"] == 3 and "use_local_image_pull" not in images:
+        st.short_dump = True
+        st.open(
+            f"containerd:dump-of-2.0@{_digest(d)}",
+            "what a file of version 2 says of pods and images: containerd 2.0 leaves that out of its dump and uses it. "
+            "Look whether the file on the node says version = 3; from 2.1 on the dump holds it",
         )
     _containerd_server(st, d, plugins)
+    runtime = _effective(runtime)
     if _get(runtime, "disable_apparmor", kind=bool):
         st.find(
             "containerd:apparmor", "medium", "containerd puts no container under AppArmor",
@@ -180,12 +256,26 @@ def _containerd(st: _Report, name: str, d: Obj, hosts: Sequence[tuple[str, str]]
     for handler in sorted(runtimes)[:200]:
         _handler(st, handler, _table(runtimes, handler), handler == default)
     _containerd_registries(st, images, hosts)
+    cni = _table(runtime, "cni")
+    for at in filter(None, [_get(cni, "bin_dir"), *_texts(cni, "bin_dirs")]):
+        _program(st, _CTD, "containerd:program:cni", "the network of pods is set up by the programs in", at, False)
+    verifier = _get(plugins, "io.containerd.image-verifier.v1.bindir", "bin_dir")
+    shims = _get(plugins, "io.containerd.internal.v1.opt", "path")
+    for key, what, at in (
+        ("verifier", "whether an image may run is decided by the programs in", verifier),
+        ("opt", "programs that start containers are also looked for in", shims),
+    ):
+        if at:
+            _program(st, _CTD, f"containerd:program:{key}", what, at, False)
     nri = _table(plugins, "io.containerd.nri.v1.nri")
     if nri and not _get(nri, "disable", kind=bool):
-        st.notes.append(
-            f"NRI is on: a program in {_get(nri, 'plugin_path') or 'its plugin directory'} on the node, and one that "
-            f"reaches {_get(nri, 'socket_path') or 'its socket'}, changes every container before it starts"
-        )
+        at = _get(nri, "plugin_path") or ""
+        if not _anybodys(at):
+            st.notes.append(
+                f"NRI is on: a program in {at or 'its plugin directory'} on the node, and one that reaches "
+                f"{_get(nri, 'socket_path') or 'its socket'}, changes every container before it starts"
+            )
+        _program(st, _CTD, "containerd:program:nri", "every container is changed by the programs in", at, False)
     if proxies := _table(d, "proxy_plugins"):
         shown = ", ".join(f"{k} at {_get(v, 'address')}" for k, v in sorted(proxies.items())[:_MANY])
         st.notes.append(f"parts of containerd are other programs (proxy_plugins): {shown}")
@@ -195,18 +285,25 @@ def _containerd(st: _Report, name: str, d: Obj, hosts: Sequence[tuple[str, str]]
 def _containerd_server(st: _Report, d: Obj, plugins: Obj) -> None:
     new = _table(plugins, "io.containerd.server.v1.grpc-tcp")
     old = _table(d, "grpc")
+    cri = _table(plugins, _CRI1)
     tcp = _get(new, "address") or _get(old, "tcp_address")
-    signs_in = _get(new, "tls_ca") or _get(old, "tcp_tls_ca")
-    if tcp and not signs_in:
+    # Without its own certificate and key it speaks plaintext, and the CA does nothing.
+    cert, key, ca = (_get(new, f"tls_{k}") or _get(old, f"tcp_tls_{k}") for k in ("cert", "key", "ca"))
+    if tcp and cert and key and ca:
+        st.notes.append(f"containerd takes commands at {tcp} from holders of a certificate of {ca}")
+    elif tcp and _get(cri, "disable_tcp_service", kind=bool) is False:
+        lacks = ", ".join(k for k, v in (("tls_cert", cert), ("tls_key", key), ("tls_ca", ca)) if not v)
         st.find(
             f"containerd:tcp@{tcp}", "high" if _local(tcp) else "critical",
             f"containerd takes commands at {tcp} from anybody who reaches it",
-            "It asks for no client certificate there (no tls_ca). Whoever can start containers with it is root on the "
-            "node." + (" Pods in the node's own network reach that address." if _local(tcp) else ""),
+            f"disable_tcp_service is false, and it asks for no client certificate there (no {lacks}; it takes all "
+            "three). Whoever can start containers with it is root on the node."
+            + (" Pods in the node's own network reach that address." if _local(tcp) else ""),
             "Take the TCP address out: the kubelet uses the socket.", _CTD,
         )  # fmt: skip
     elif tcp:
-        st.notes.append(f"containerd takes commands at {tcp} from holders of a certificate of {signs_in}")
+        st.notes.append(f"containerd listens at {tcp} without a sign-in, and takes no command there that starts a "
+                        "container as long as disable_tcp_service is true")  # fmt: skip
     for part in ("grpc", "ttrpc"):
         held = _table(plugins, f"io.containerd.server.v1.{part}") or _table(d, part)
         for who in ("uid", "gid"):
@@ -221,34 +318,36 @@ def _containerd_server(st: _Report, d: Obj, plugins: Obj) -> None:
     metrics = _get(_table(plugins, "io.containerd.server.v1.metrics") or _table(d, "metrics"), "address")
     if metrics and not _local(metrics):
         st.notes.append(f"containerd shows its metrics at {metrics} without a sign-in")
-    cri = _table(plugins, _CRI1)
     stream = _get(cri, "stream_server_address")
     if stream is not None and not _local(stream) and not _get(cri, "enable_tls_streaming", kind=bool):
-        st.find(
-            f"containerd:stream@{stream}", "medium", "what kubectl exec sends crosses the network unencrypted",
-            f"containerd serves it at {stream or 'every address of the node'} without TLS. The kubelet asks for "
-            "it from the node itself.",
-            'Set stream_server_address = "127.0.0.1".', _CTD,
-        )  # fmt: skip
+        st.notes.append(_stream("containerd", stream))
 
 
-def _program(st: _Report, runtime: str, handler: str, program: str) -> None:
-    if program.startswith(_ANYBODYS):
+def _stream(runtime: str, at: str) -> str:
+    return (
+        f"{runtime} serves what kubectl exec sends at {at or 'every address of the node'} without TLS. Each session "
+        "needs a token that is good for once, and the kubelet asks for it from the node itself: 127.0.0.1 is enough"
+    )
+
+
+def _program(st: _Report, source: str, key: str, what: str, path: str, tell: bool = True) -> None:
+    """A program that runs as root for containers, or a directory of them, and whether others may put another there."""
+    if _anybodys(path):
         st.find(
-            f"{runtime}:program:{handler}@{program}", "high",
-            f"containers of the handler {handler} are started by {program}",
+            f"{key}@{path}", "high", f"{what} {path}",
             "It runs as root on the node, and lies where others than root usually may write.",
-            "Put the program where only root may write, and check what it is.", _CTD if runtime != "crio" else _CRIO,
+            "Put it where only root may write, and check what is there now.", source,
         )  # fmt: skip
-    else:
-        st.notes.append(f"containers of the handler {handler} are started by {program}")
+    elif tell:
+        st.notes.append(f"{what} {path}")
 
 
 def _handler(st: _Report, handler: str, r: Obj, default: bool) -> None:
     who = f"every container without a runtimeClassName ({handler})" if default else f"a pod with the handler {handler}"
+    at = f"{handler}@default" if default else handler  # what is fine for one kind of pod is not for every one
     if _get(r, "cgroup_writable", kind=bool):
         st.find(
-            f"containerd:cgroups:{handler}", "medium", f"{who} may write to its cgroups",
+            f"containerd:cgroups:{at}", "medium", f"{who} may write to its cgroups",
             "cgroup_writable is true. It can then change its own limits, and more of the kernel is open to it.",
             "Set cgroup_writable = false, or keep it on a handler of its own for the pods that need it.", _CTD,
         )  # fmt: skip
@@ -256,85 +355,143 @@ def _handler(st: _Report, handler: str, r: Obj, default: bool) -> None:
         st.notes.append(f"a privileged container of {handler} may use any device it makes a file for")
     if spec := _get(r, "base_runtime_spec"):
         st.open(
-            f"containerd:base:{handler}@{spec}",
+            f"containerd:base:{at}@{spec}",
             f"what {who} starts with: {spec} on the node takes the place of containerd's own defaults and is not read",
         )
     passed = sorted({*_texts(r, "pod_annotations"), *_texts(r, "container_annotations")})
     if "*" in passed:
         st.find(
-            f"containerd:annotations:{handler}", "medium", f"{who} hands every annotation of its pod to the runtime",
+            f"containerd:annotations:{at}", "medium", f"{who} hands every annotation of its pod to the runtime",
             "Some runtimes take their own settings from annotations, and whoever makes the pod writes them.",
             "Name the annotations that are needed.", _CTD,
         )  # fmt: skip
     elif passed:
         st.notes.append(f"{handler} takes these annotations of a pod: {', '.join(passed[:_MANY])}")
-    program = _get(r, "options", "BinaryName") or _get(r, "runtime_path")
     kind = _get(r, "runtime_type") or ""
-    if program:
-        _program(st, "containerd", handler, program)
-    elif kind and kind != "io.containerd.runc.v2":
+    programs = [_get(r, "options", "BinaryName"), _get(r, "runtime_path"), kind if kind.startswith("/") else ""]
+    for program in dict.fromkeys(filter(None, programs)):
+        _program(st, _CTD, f"containerd:program:{handler}", f"containers of the handler {handler} are started by",
+                 program)  # fmt: skip
+    if kind and kind != "io.containerd.runc.v2" and not kind.startswith("/"):
         st.notes.append(f"containers of the handler {handler} are started by {kind}")
 
 
 def _insecure(st: _Report, key: str, whose: str, why: str, fix: str, source: str) -> None:
     st.find(
-        key, "high", f"images of {whose} are taken from whoever answers",
+        key, "high", f"images of {_no_login(whose)} are taken from whoever answers",
         f"{why} Whoever is on the way to the registry can put another image in. One that is named by digest is safe "
         "from that.",
         fix, source,
     )  # fmt: skip
 
 
-def _containerd_registries(st: _Report, images: Obj, hosts: Sequence[tuple[str, str]] | None) -> None:
+def _containerd_registries(st: _Report, images: Obj, hosts: Sequence[Mapping[str, str | None]]) -> None:
     registry = _table(images, "registry")
     configs, auths = _table(registry, "configs"), _table(registry, "auths")
     logins = [k for k in configs if any(_get(configs, k, "auth", s) for s in _SECRET)]
     logins += [k for k in auths if any(_get(auths, k, s) for s in _SECRET)]
-    if logins:
-        shown = ", ".join(sorted(set(logins))[:_MANY])
-        st.find(
-            f"containerd:login@{_digest(sorted(set(logins)))}", "medium",
-            f"the login to {shown} is in containerd's configuration",
-            "Every pod on the node can then use what it opens, and whoever reads the file has it.",
-            "Give pods an imagePullSecret, or the kubelet a credential provider.", _CTD,
-        )  # fmt: skip
-    path = _get(registry, "config_path")
-    if path:
-        if hosts is None:
-            st.open(f"containerd:hosts@{path}", f"what the hosts.toml files in {path} say: give a copy with --hosts")
-        else:
-            for name, text in hosts:
-                _hosts_file(st, name, text)
+    if any(k.casefold() in _SIGN_IN for k in _table(registry, "headers")):
+        logins.append("every registry (headers)")
+    _logins(st, logins, "containerd's configuration", _CTD)
+    if path := _get(registry, "config_path"):
+        _hosts(st, path, hosts)
         return
     if hosts:
         st.notes.append("containerd does not read the hosts.toml files: its config_path is empty")
-    for host in configs:
-        if _get(configs, host, "tls", "insecure_skip_verify", kind=bool):
-            _insecure(st, f"containerd:unchecked:{host}", host, "insecure_skip_verify is true: the "
-                      "registry's certificate is not checked.", "Give it the registry's CA with ca_file.",
-                      _CTD)  # fmt: skip
-    mirrors = _table(registry, "mirrors")
-    for host in mirrors:
-        for url in _texts(mirrors, host, "endpoint"):
-            if _plain_http(url):
-                whose = "every registry without a mirror of its own" if host == "*" else host
-                _insecure(st, f"containerd:http:{host}@{_no_login(url)}", whose, f"They come from {_no_login(url)}, "
-                          "without TLS.", "Use an address with https.", _CTD)  # fmt: skip
+    unchecked, plain = _old_registries(registry)
+    for host in unchecked:
+        _insecure(st, f"containerd:unchecked:{_no_login(host)}", host, "insecure_skip_verify is true: the registry's "
+                  "certificate is not checked.", "Give it the registry's CA with ca_file.", _CTD)  # fmt: skip
+    for host, url in plain:
+        whose = "every registry without a mirror of its own" if host == "*" else host
+        _insecure(st, f"containerd:http:{_no_login(host)}@{_no_login(url)}", whose, f"They come from {_no_login(url)}, "
+                  "without TLS.", "Use an address with https.", _CTD)  # fmt: skip
 
 
-def _hosts_file(st: _Report, name: str, text: str) -> None:
-    """One hosts.toml, for the registry its directory is named after (core/remotes/docker/config/hosts.go)."""
-    folder = name.rpartition("/")[0].rpartition("/")[2]
-    with_port = re.fullmatch(r"(.+)_(\d{1,5})_", folder)
-    whose = f"{with_port[1]}:{with_port[2]}" if with_port else folder
-    whose = "every registry without a file of its own" if folder == "_default" else whose or "?"
+def _logins(st: _Report, whose: Iterable[str], where: str, source: str) -> None:
+    if names := sorted({_no_login(k) for k in whose}):
+        st.find(
+            f"containerd:login@{_digest([where, names])}", "medium",
+            f"the login to {', '.join(names[:_MANY])} is in {where}",
+            "Every pod on the node can then use what it opens, and whoever reads the file has it.",
+            "Give pods an imagePullSecret, or the kubelet a credential provider.", source,
+        )  # fmt: skip
+
+
+def _old_registries(registry: Obj) -> tuple[list[str], list[tuple[str, str]]]:
+    """(the registries whose certificate is not checked, those with a mirror over plain HTTP) in the older tables."""
+    configs, mirrors = _table(registry, "configs"), _table(registry, "mirrors")
+    unchecked = [h for h in configs if _get(configs, h, "tls", "insecure_skip_verify", kind=bool)]
+    return unchecked, [(h, u) for h in mirrors for u in _texts(mirrors, h, "endpoint") if _plain_http(u)]
+
+
+# -- the hosts.toml files ----------------------------------------------------------------------------------------------
+
+
+def _hosts(st: _Report, path: str, given: Sequence[Mapping[str, str | None]]) -> None:
+    """The directories of config_path, the first of which with one for a registry, or a _default, decides on it."""
+    roots = [p for p in path.split(":") if p]
+    for root in roots[len(given) :]:
+        st.open(f"containerd:hosts@{root}", f"what the hosts.toml files in {root} say: give a copy with --hosts, an "
+                "empty directory where the node has none")  # fmt: skip
+    if len(given) > len(roots):
+        st.open(f"containerd:hosts-more@{path}", f"which directory each --hosts is a copy of: config_path is {path}")
+        return
+    seen: set[str] = set()
+    for root, held in zip(roots, given, strict=False):
+        names = {folder: _registry_of(folder) for folder in held}
+        for folder, whose in names.items():
+            written_so = whose != folder  # r_5000_ is looked for before r:5000
+            if whose in seen or "_default" in seen or (not written_so and whose in {
+                w for f, w in names.items() if f != folder}):  # fmt: skip
+                continue
+            if text := held[folder]:
+                _hosts_file(st, f"{root}/{folder}/hosts.toml", whose, text)
+        seen |= set(names.values())
+
+
+def _registry_of(folder: str) -> str:
+    """The registry a directory is for: r_5000_ is r:5000."""
+    with_port = re.fullmatch(r"(.+)_(\d{1,5})_", folder, re.ASCII)
+    return f"{with_port[1]}:{with_port[2]}" if with_port else folder
+
+
+def _strings(v: Any) -> bool:
+    return isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+
+
+def _takes(held: Obj) -> None:
+    """Refuse what containerd refuses in one host of a hosts.toml, which makes it pass over the whole file."""
+    for one in _texts(held, "capabilities"):
+        if one.lower() not in ("pull", "resolve", "push", "referrers"):
+            raise NotRead(f"there is no capability {one[:40]}")
+    _get(held, "override_path", kind=bool)
+    client = held.get("client", "")
+    pairs = client if isinstance(client, list) else [client]
+    if not all(isinstance(p, str) or (_strings(p) and len(p) == 2) for p in pairs):
+        raise NotRead("client is no file and no pair of files")
+    if not _strings(held.get("ca", "")):
+        raise NotRead("ca is no file and no list of files")
+    if not all(_strings(v) for v in _table(held, "header").values()):
+        raise NotRead("a header has a value that is no text")
+    wait = _get(held, "dial_timeout") or "0"
+    if not re.fullmatch(r"[-+]?(0|((\d+\.?\d*|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h))+)", wait, re.ASCII):
+        raise NotRead("dial_timeout is no length of time")
+
+
+def _hosts_file(st: _Report, name: str, whose: str, text: str) -> None:
+    """One hosts.toml (core/remotes/docker/config/hosts.go)."""
+    whose = "every registry without a file of its own" if whose == "_default" else whose
+    found, logins = [], []
     try:
         d = _toml(name, text)
-        found = []
         for url, held in [*_table(d, "host").items(), (_get(d, "server") or "", d)]:
-            if not isinstance(held, dict):
-                raise NotRead(f"host.{url} is no table")
             shown = _no_login(url) or "the registry itself"
+            if not isinstance(held, dict):
+                raise NotRead(f"what it says of {shown} is no table")
+            _takes(held)
+            if any(k.casefold() in _SIGN_IN for k in _table(held, "header")) or "@" in url:
+                logins.append(whose if not url else shown.replace("(not shown)@", ""))
             if _get(held, "skip_verify", kind=bool):
                 found.append((f"containerd:unchecked:{whose}@{shown}", f"skip_verify is true for {shown} in {name}: "
                               "its certificate is not checked."))  # fmt: skip
@@ -343,59 +500,114 @@ def _hosts_file(st: _Report, name: str, text: str) -> None:
     except NotRead as exc:
         st.find(
             f"containerd:unused:{name}@{_digest(text)}", "medium", f"containerd passes over {name}",
-            f"It cannot read it ({exc}), writes that to its log, and goes to {whose} as if the file were not there.",
+            f"It cannot use it ({exc}), writes that to its log, and goes to {whose} as if the file were not there.",
             "Correct the file.", _HOSTS,
         )  # fmt: skip
         return
+    _logins(st, logins, name, _HOSTS)
     for key, why in found:
         _insecure(st, key, whose, why, "Use https, and give the registry's CA with ca.", _HOSTS)
 
 
-def _camel(name: str) -> str:
-    head, *rest = name.split("_")
-    return head + "".join(w.capitalize() for w in rest)
+# -- the running containerd --------------------------------------------------------------------------------------------
 
 
-def _started_since(st: _Report, files: Obj, info: Obj) -> None:
+def _started_since(st: _Report, runtime: Obj, info: Obj) -> None:
     """Hold what the files say to what ``crictl info`` says of the running containerd, setting by setting."""
     running = _get(info, "config", kind=dict)
-    if not running or "containerd" not in running:
-        raise NotRead("it has no config.containerd, as containerd's `crictl info` has")
+    held = {_plain(k) for k in _table(running, "containerd")} if running else set()
+    if not {"defaultruntimename", "runtimes"} <= held:
+        raise NotRead("it has no config.containerd with its handlers, as containerd's `crictl info` has")
+    cni = _table(runtime, "cni")
+    if _get(cni, "bin_dir") and "bin_dirs" in cni:  # containerd 2.1 and later moves the older one over
+        runtime = {**runtime, "cni": {**cni, "bin_dir": "", "bin_dirs": [cni["bin_dir"]]}}
+    unseen: set[str] = set()
 
     def walk(a: Obj, b: Obj, at: str) -> Iterable[tuple[str, Any, Any]]:
+        named = at == "containerd.runtimes."  # the names of handlers are no settings
+        theirs = b if named else {_plain(k): v for k, v in b.items()}
         for key, value in a.items():
-            other = key if at.endswith(("runtimes.", "options.")) else _camel(key)
-            if other not in b or (key in _FILLED_IN and not value):
+            other = key if named else _plain(key)
+            if at == "" and key == "registry":
                 continue
-            if isinstance(value, dict) and isinstance(b[other], dict):
-                yield from walk(value, b[other], f"{at}{key}.")
-            elif (value or None) != (b[other] or None) and not isinstance(value, dict):
-                yield f"{at}{key}", value, b[other]
-        if at.endswith("runtimes."):
+            if other not in theirs:
+                if named:
+                    yield f"{at}{key}", "a handler", "none"
+                elif other in _JUDGED or (key == "BinaryName" and value):
+                    unseen.add(key)
+                continue
+            now = theirs[other]
+            if isinstance(value, dict):
+                if now is None or isinstance(now, dict):
+                    yield from walk(value, now or {}, f"{at}{key}.")
+                else:
+                    unseen.add(key)
+            elif not (key in _FILLED_IN and not value) and (value or None) != (now or None):
+                yield f"{at}{key}", value, now
+        if named and st.whole:
             yield from ((f"{at}{key}", "none", "a handler") for key in b if key not in a)
 
-    apart = sorted((k, repr(x), repr(y)) for k, x, y in walk(files, running, "") if not k.startswith("registry."))
+    apart = sorted((k, repr(x), repr(y)) for k, x, y in walk(runtime, running or {}, ""))
+    if "registry" in (running or {}) and _reg(runtime.get("registry")) != _reg((running or {})["registry"]):
+        apart.append(("registry", "something else", "something else"))
     if apart:
-        shown = "; ".join(f"{k} is {y[:60]} in the running one and {x[:60]} in the files" for k, x, y in apart[:5])
+        shown = "; ".join(
+            "the registries differ" if k == "registry" else
+            f"{k} is {y[:60]} in the running one and {x[:60]} in the files" for k, x, y in apart[:5]
+        )  # fmt: skip
         st.find(
             f"containerd:running@{_digest(apart)}", "medium",
             "the running containerd uses other settings than its files",
-            f"{shown}{f'; and {len(apart) - 5} more' if len(apart) > 5 else ''}. It reads them when it starts.",
+            f"{shown}{f'; and {len(apart) - 5} more' if len(apart) > 5 else ''}. It reads them when it starts"
+            + (", and the dump of containerd 2.0 leaves out what a file of version 2 says." if st.short_dump else "."),
             "Look into which of the two is meant, and start containerd again.", _CTD,
         )  # fmt: skip
+    if unseen:
+        named = ", ".join(sorted(unseen)[:_MANY])
+        st.open(
+            f"containerd:unseen@{_digest(sorted(unseen))}",
+            f"whether the running containerd uses the same {named}: its `crictl info` does not show that",
+        )
+
+
+def _reg(registry: Any) -> Any:
+    """What is judged of the registries, under the names that both the files and containerd 1.x's `crictl info` have."""
+
+    def plain(o: Any) -> Any:
+        return {_plain(str(k)): v for k, v in o.items()} if isinstance(o, dict) else {}
+
+    held = plain(registry)
+    configs, mirrors = held.get("configs") or {}, held.get("mirrors") or {}
+    if not isinstance(configs, dict) or not isinstance(mirrors, dict):
+        raise NotRead("its registry has a value of another kind than it takes")
+    return (
+        held.get("configpath") or "",
+        sorted(h for h, v in configs.items() if plain(plain(v).get("tls")).get("insecureskipverify")),
+        sorted((h, tuple(map(str, plain(v).get("endpoint") or []))) for h, v in mirrors.items()),
+    )
 
 
 # -- CRI-O -------------------------------------------------------------------------------------------------------------
 
 
-def _crio(st: _Report, name: str, d: Obj) -> None:
+def _crio(st: _Report, name: str, d: Obj, policy: tuple[str, str] | None) -> None:
     run, image, api = (_table(d, "crio", k) for k in ("runtime", "image", "api"))
-    if "default_capabilities" not in run or "default_transport" not in image or "stream_address" not in api:
+    crio = _table(d, "crio")
+    needed = [(run, "default_capabilities"), (run, "runtimes"), (run, "allowed_devices"), (api, "stream_address"),
+              (image, "default_transport"), (image, "insecure_registries"), (crio, "stats")]  # fmt: skip
+    if not all(k in held for held, k in needed):
         st.open(
             f"crio:not-a-dump@{_digest(d)}",
-            f"what {name} leaves out, and what the files beside it say: give the output of `crio status config` on the "
-            "node, which holds every setting of the running CRI-O",
+            f"what {name} leaves out, and what the files beside it say: give all of the output of `crio status config` "
+            "on the node, which holds every setting of the running CRI-O",
         )
+    own = _get(image, "signature_policy") or _POLICY_FILE
+    if own != _POLICY_FILE:
+        st.open(
+            f"crio:signature-policy@{own}",
+            f"whether {policy[0]} is a copy of {own}: that is the policy CRI-O uses (signature_policy)" if policy else
+            f"what {own} asks for: that is the policy CRI-O uses (signature_policy). Give it with --signature-policy",
+        )  # fmt: skip
     given = {c.upper().removeprefix("CAP_") for c in _texts(run, "default_capabilities")}
     if more := given - DEFAULT_CAPS:
         named = ", ".join(sorted(more))
@@ -430,7 +642,8 @@ def _crio(st: _Report, name: str, d: Obj) -> None:
     allowed = [x for x in _texts(run, "allowed_devices") if x.partition(":")[0] not in _DEVICES]
     if allowed and _ASK in asks:
         st.find(
-            f"crio:asked-devices@{_digest(sorted(allowed))}", "high", "an annotation gives a pod devices of the node",
+            f"crio:asked-devices@{_digest([sorted(allowed), sorted(asks[_ASK])])}", "high",
+            "an annotation gives a pod devices of the node",
             f"allowed_devices: {', '.join(allowed[:_MANY])}. A pod gets them with the annotation {_ASK}, on "
             f"{', '.join(sorted(asks[_ASK])[:5])}, and no policy on its securityContext sees that.",
             "Take them out of allowed_devices, and give devices with a device plugin.", _CRIO,
@@ -465,49 +678,101 @@ def _crio(st: _Report, name: str, d: Obj) -> None:
             "a pod in the node's own network runs without SELinux confinement (hostnetwork_disable_selinux)"
         )
     for handler in sorted(handlers)[:200]:
-        if program := _get(handlers, handler, "runtime_path"):
-            _program(st, "crio", handler, program)
-    if hooks := _texts(run, "hooks_dir"):
+        r = _table(handlers, handler)
+        others = _table(r, "platform_runtime_paths")
+        programs = [_get(r, "runtime_path"), _get(r, "monitor_path"), *(_get(others, k) for k in others)]
+        for program in dict.fromkeys(filter(None, programs)):
+            _program(st, _CRIO, f"crio:program:{handler}", f"containers of the handler {handler} are started by",
+                     program, program == programs[0])  # fmt: skip
+    network, nri = _table(crio, "network"), _table(crio, "nri")
+    hooks = _texts(run, "hooks_dir")
+    for key, what, places in (
+        ("conmon", "containers are watched over by", [_get(run, "conmon")]),
+        ("pinns", "the namespaces of pods are made by", [_get(run, "pinns_path")]),
+        ("cni", "the network of pods is set up by the programs in",
+         [_get(network, "plugin_dir"), *_texts(network, "plugin_dirs")]),
+        ("hooks", "what runs as root for each container is named by the files in", hooks),
+        ("nri", "every container is changed by the programs in",
+         [_get(nri, "nri_plugin_dir") if _get(nri, "enable_nri", kind=bool) else ""]),
+    ):  # fmt: skip
+        for at in dict.fromkeys(filter(None, places)):
+            _program(st, _CRIO, f"crio:program:{key}", what, at, False)
+    if hooks:
         st.notes.append(f"CRI-O runs what the files in {', '.join(hooks[:_MANY])} name, as root and for each container")
     stream = _get(api, "stream_address")
     if stream is not None and not _local(stream) and not _get(api, "stream_enable_tls", kind=bool):
-        st.find(
-            f"crio:stream@{stream}", "medium", "what kubectl exec sends crosses the network unencrypted",
-            f"CRI-O serves it at {stream or 'every address of the node'} without TLS.",
-            'Set stream_address = "127.0.0.1".', _CRIO,
-        )  # fmt: skip
+        st.notes.append(_stream("CRI-O", stream))
     for host in dict.fromkeys(_texts(image, "insecure_registries")):
-        if _local(host.partition("/")[0]):
+        if _only_local(host):
             continue  # CRI-O brings 127.0.0.0/8 along
-        _insecure(st, f"crio:unchecked:{host}", host, "It is in insecure_registries: CRI-O checks no certificate and "
-                  "also takes plain HTTP.", "Take it out, and put the registry's CA in /etc/containers/certs.d.",
-                  _CRIO)  # fmt: skip
+        _insecure(st, f"crio:unchecked:{_no_login(host)}", host, "It is in insecure_registries: CRI-O checks no "
+                  "certificate and also takes plain HTTP.", "Take it out, and put the registry's CA in "
+                  "/etc/containers/certs.d.", _CRIO)  # fmt: skip
 
 
-def _registries(st: _Report, name: str, d: Obj) -> None:
+def _only_local(host: str) -> bool:
+    """Whether an entry of insecure_registries, a host or a range of addresses, is the node itself."""
+    try:
+        return ipaddress.ip_network(host, strict=False).is_loopback
+    except ValueError:
+        return _local(host)
+
+
+@dataclass
+class _Search:
+    """Where CRI-O looks for an image without a registry in its name; ``hosts`` is None when that is not known."""
+
+    hosts: list[str] | None = None
+    aliases: dict[str, str] = field(default_factory=dict)
+
+
+_REG_KEYS = {
+    "unqualified-search-registries", "registry", "registries", "credential-helpers", "short-name-mode", "aliases",
+    "additional-layer-store-auth-helper",
+}  # fmt: skip
+
+
+def _registries_file(name: str, text: str) -> Obj:
+    d = _toml(name, text)
+    if odd := sorted(set(d) - _REG_KEYS):
+        raise NotRead(f"it has {', '.join(odd[:5])}, which no registries.conf has")
+    if not all(isinstance(r, dict) for r in _get(d, "registry", kind=list) or []):
+        raise NotRead("registry is no list of tables")
+    return d
+
+
+def _registries(st: _Report, files: Sequence[tuple[str, Obj]]) -> _Search:
+    """All files in the order CRI-O reads them: a later entry takes the place of one with the same prefix."""
     fix = "Take insecure out, and put the registry's CA in /etc/containers/certs.d."
     why = "insecure is true in {}: no certificate is checked, and plain HTTP is taken too."
-    for r in _get(d, "registry", kind=list) or []:
-        whose = _get(r, "prefix") or _get(r, "location") or "?"
-        if _get(r, "blocked", kind=bool):
-            continue
-        for held, at in [(r, ""), *((m, _get(m, "location") or "?") for m in _get(r, "mirror", kind=list) or [])]:
-            if _get(held, "insecure", kind=bool):
-                key = f"registries:unchecked:{whose}" + (f"@{at}" if at else "")
-                _insecure(
-                    st,
-                    key,
-                    whose,
-                    (f"They may come from the mirror {at}. " if at else "") + why.format(name),
-                    fix,
-                    _REG,
-                )
-    for host in _texts(d, "registries", "insecure", "registries"):
-        _insecure(st, f"registries:unchecked:{host}", host, why.format(name), fix, _REG)
-    search = _texts(d, "unqualified-search-registries") or _texts(d, "registries", "search", "registries")
-    if len(search) > 1:
-        st.notes.append(f"an image without a registry in its name is looked for at {', '.join(search[:_MANY])}, one "
-                        "after the other")  # fmt: skip
+    entries: dict[str, list[tuple[str, Obj]]] = {}
+    search = _Search()
+    for name, d in files:
+        own: dict[str, list[tuple[str, Obj]]] = {}
+        for r in _get(d, "registry", kind=list) or []:
+            own.setdefault(_get(r, "prefix") or _get(r, "location") or "?", []).append((name, r))
+        for host in _texts(d, "registries", "insecure", "registries"):
+            own.setdefault(host, []).append((name, {"insecure": True}))
+        entries.update(own)
+        for path in (("unqualified-search-registries",), ("registries", "search", "registries")):
+            if _get(d, *path, kind=list) is not None:
+                search.hosts = _texts(d, *path)
+        search.aliases.update({k: _get(d, "aliases", k) or "" for k in _table(d, "aliases")})
+    for whose, held_in in entries.items():
+        for name, r in held_in:
+            if _get(r, "blocked", kind=bool):
+                continue
+            mirrors = [(m, _no_login(_get(m, "location") or "?")) for m in _get(r, "mirror", kind=list) or []]
+            for held, at in [(r, ""), *mirrors]:
+                if _get(held, "insecure", kind=bool):
+                    key = f"registries:unchecked:{_no_login(whose)}" + (f"@{at}" if at else "")
+                    how = (f"They may come from the mirror {at}. " if at else "") + why.format(name)
+                    _insecure(st, key, whose, how, fix, _REG)
+    search.hosts = search.hosts or []
+    if len(search.hosts) > 1:
+        st.notes.append(f"an image without a registry in its name is looked for at {', '.join(search.hosts[:_MANY])}, "
+                        "one after the other")  # fmt: skip
+    return search
 
 
 # -- the signature policy ----------------------------------------------------------------------------------------------
@@ -520,25 +785,44 @@ def _pairs(pairs: list[tuple[str, Any]]) -> Obj:
     return out
 
 
+def _qualified(image: str) -> bool:
+    """Whether an image's name says which registry it is from."""
+    host, slash, _ = image.partition("@")[0].partition("/")
+    return bool(slash) and (host == "localhost" or "." in host or ":" in host)
+
+
 def reference(image: str) -> tuple[str, str]:
-    """(the repository, ":tag" or "@digest") of an image's name with what it leaves out filled in."""
+    """(the repository, ":tag" or "@digest") of an image's full name, with what it leaves out filled in."""
     name, at, digest = image.strip().partition("@")
-    host, slash, rest = name.partition("/")
-    if not slash or not (host == "localhost" or "." in host or ":" in host):
-        host, rest = "docker.io", name if slash else f"library/{name}"
+    host, _, rest = name.partition("/")
     path, colon, tag = rest.partition(":")
+    host = "docker.io" if host == "index.docker.io" else host
+    if host == "docker.io" and "/" not in path:
+        path = f"library/{path}"
     return f"{host}/{path}", f"@{digest}" if at else f":{tag if colon else 'latest'}"
 
 
-def _scopes(image: str) -> list[str]:
-    """The scopes of ``transports.docker`` that an image is looked for under, the closest first
-    (signature/policy_eval.go, docker/policyconfiguration/naming.go)."""
-    name, tail = reference(image)
-    out = [name + tail]
-    parts = name.split("/")
-    out += ["/".join(parts[:n]) for n in range(len(parts), 0, -1)]
-    labels = parts[0].partition(":")[0].split(".")
+def _wider(scope: str) -> list[str]:
+    """The scopes of ``transports.docker`` around one, the closest first (docker/policyconfiguration/naming.go)."""
+    if not scope:
+        return []
+    if scope.startswith("*."):
+        labels, out = scope[2:].split("."), []
+    else:
+        name = scope.partition("@")[0]
+        head, slash, last = name.rpartition("/")
+        name = f"{head}/{last.partition(':')[0]}" if slash else name
+        parts = name.split("/")
+        out = ["/".join(parts[:n]) for n in range(len(parts), 0, -1)]
+        out = [x for x in out if x != scope]
+        labels = parts[0].partition(":")[0].split(".")
     return [*out, *(f"*.{'.'.join(labels[n:])}" for n in range(1, len(labels))), ""]
+
+
+def _scopes(image: str) -> list[str]:
+    """The scopes that an image is looked for under, the closest first (signature/policy_eval.go)."""
+    whole = "".join(reference(image))
+    return [whole, *_wider(whole)]
 
 
 def _asks(rules: Any) -> str:
@@ -550,7 +834,7 @@ def _asks(rules: Any) -> str:
     return "reject" if "reject" in kinds else "any" if set(kinds) == {"insecureAcceptAnything"} else "signed"
 
 
-def _signatures(st: _Report, name: str, text: str, images: Sequence[str]) -> None:
+def _signatures(st: _Report, name: str, text: str, images: Sequence[str], search: _Search) -> None:
     try:
         d = loads_bounded(text, object_pairs_hook=_pairs)
     except (ValueError, RecursionError) as exc:
@@ -562,7 +846,7 @@ def _signatures(st: _Report, name: str, text: str, images: Sequence[str]) -> Non
 
     def around(scope: str) -> tuple[str, str]:
         """The next wider scope there is, and what it asks."""
-        wider = [s for s in _scopes(scope)[2:] if s in scopes and s != scope] if scope else []
+        wider = [s for s in _wider(scope) if s in scopes]
         return (wider[0] or "every other registry", scopes[wider[0]]) if wider else ("everything else", default)
 
     for scope, asks in sorted(scopes.items()):
@@ -581,10 +865,29 @@ def _signatures(st: _Report, name: str, text: str, images: Sequence[str]) -> Non
         st.notes.append(f"{name} accepts an image without a signature{only}. Name your images with --image or -f to "
                         "see which are checked")  # fmt: skip
     unchecked: dict[str, str] = {}
+    short: list[str] = []
     for image in dict.fromkeys(images):
-        hit = next((s for s in _scopes(image) if s in scopes), None)
-        if (default if hit is None else scopes[hit]) == "any":
-            unchecked[image] = f"the entry {hit}" if hit else "the default"
+        full = [image]
+        if not _qualified(image):
+            bare = re.sub(r"(:[^:/@]*)?(@.*)?$", "", image)
+            if search.aliases.get(bare):
+                full = [search.aliases[bare] + image[len(bare) :]]
+            elif search.hosts is None:
+                short.append(image)
+                continue
+            else:
+                full = [f"{host}/{image}" for host in search.hosts]
+        for one in full:
+            hit = next((s for s in _scopes(one) if s in scopes), None)
+            if (default if hit is None else scopes[hit]) == "any":
+                unchecked[image] = (f"the entry {hit}" if hit else "the default") + (f", as {one}," * (one != image))
+                break
+    if short:
+        st.open(
+            f"policy:short-names@{_digest(sorted(short))}",
+            f"from which registry these come, and so whether a signature is asked: {', '.join(short[:_MANY])}. Give "
+            "registries.conf with --registries, or name the registry in the image",
+        )
     rows = sorted(unchecked.items())
     for image, rule in rows[:_MANY]:
         st.find(
@@ -612,6 +915,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
             st.open(f"{key}@{_digest(held[1])}", f"{held[0]} is not judged whole: {exc}")
 
     runtime: Obj = {}
+    search = _Search()
 
     def containerd() -> None:
         if given.containerd is not None:
@@ -625,7 +929,7 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
                 "whether the containerd that runs uses this: it reads its files when it starts. Give the output of "
                 "`crictl info` with --crictl-info",
             )
-    if (info := given.info) is not None and given.containerd is not None:
+    if (info := given.info) is not None and runtime:
 
         def since() -> None:
             try:
@@ -636,14 +940,23 @@ def report(given: Sources, accepted: Iterable[str] = ()) -> Obj:
 
         part("containerd:running", info, since)
     if (crio := given.crio) is not None:
-        part("crio", crio, lambda: _crio(st, crio[0], _toml(*crio)))
+        part("crio", crio, lambda: _crio(st, crio[0], _toml(*crio), given.policy))
         if not given.registries:
             st.open("crio:registries", "whether CRI-O checks the certificate of each registry: /etc/containers/"
                     "registries.conf says so too. Give it with --registries")  # fmt: skip
+    files: list[tuple[str, Obj]] = []
     for one in given.registries:
-        part(f"registries:{one[0]}", one, lambda one=one: _registries(st, one[0], _toml(*one)))  # type: ignore[misc]
+        part(f"registries:{one[0]}", one, lambda one=one: files.append((one[0], _registries_file(*one))))  # type: ignore[misc]
+    if files:
+
+        def registries() -> None:
+            found = _registries(st, files)
+            if len(files) == len(given.registries):
+                search.hosts, search.aliases = found.hosts, found.aliases
+
+        part("registries", ("the registries' files", repr(files)), registries)
     if (policy := given.policy) is not None:
-        part("policy", policy, lambda: _signatures(st, policy[0], policy[1], given.images))
+        part("policy", policy, lambda: _signatures(st, policy[0], policy[1], given.images, search))
     elif given.images or given.crio is not None:
         why = "whether CRI-O asks for a signature: give /etc/containers/policy.json with --signature-policy"
         st.notes.append(why) if not given.images else st.open("policy", why)

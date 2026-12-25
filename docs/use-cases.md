@@ -2228,19 +2228,24 @@ HIGH images of registry.example.com:5000 are taken from whoever answers
 MEDIUM quay.io/acme/shop:1.4 runs without anybody having signed it
 ```
 
-- **Who may give it commands:** a TCP address that asks for no client certificate, and a socket that belongs to another
-  user or group. Whoever can start containers is root on the node.
+- **Who may give it commands:** a TCP address where it answers without asking for a client certificate, and a socket that
+  belongs to another user or group. Whoever can start containers is root on the node.
 - **What every container gets:** devices, capabilities and cgroups to write to. The parts of the runtime that change
-  containers before they start, such as NRI plugins and hooks, are named.
+  containers before they start, such as NRI plugins and hooks, are named, and one that lies where others than root may
+  write is a finding.
 - **Where images come from:** a registry whose certificate is not checked or that is reached by plain HTTP, and a
-  `hosts.toml` that containerd cannot read and passes over with no more than a line in its log.
+  `hosts.toml` that containerd cannot use and passes over with no more than a line in its log. Give `--hosts` once for
+  each directory that `config_path` names.
 - **Which images nobody signed:** CRI-O reads `policy.json`, where the closest entry decides alone. Give your images with
-  `--image` or `-f`. containerd has no such file.
+  `--image` or `-f`. For an image without a registry in its name, `--registries` says where it is looked for. containerd
+  has no such file.
 - `containerd config dump` shows its files, and the running one may have been started before they were changed.
-  `crictl info` shows that one, and without it the answer is not determined.
+  `crictl info` shows that one, and without it the answer is not determined. It leaves out the running one's TCP address
+  and who owns its socket, and from containerd 2.0 on its registries.
 
 It exits 0 when nothing was found, 1 for a finding and 5 when something was not settled. CI changes the settings of a real
-containerd and a real CRI-O and holds the answers to them, and each rule about signatures to what `skopeo` does.
+containerd and a real CRI-O and holds the answers to them, asks containerd 1.6 to 2.x at its TCP address, and holds each
+rule about signatures to what `skopeo` does.
 
 ### Does this image have what the pod asks it to run?
 

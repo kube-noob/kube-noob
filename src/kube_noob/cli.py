@@ -3857,7 +3857,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="the output of `crictl info` there: what containerd now uses",
     )
     prt.add_argument(
-        "--hosts", default=None, metavar="DIR", help="a copy of the directory containerd's config_path names (certs.d)"
+        "--hosts",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="a copy of the directory containerd's config_path names (certs.d); repeat, in its order, where it names "
+        "more than one",
     )
     prt.add_argument("--crio", default=None, metavar="FILE", help="the output of `crio status config` on the node")
     prt.add_argument(
@@ -3865,7 +3870,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="FILE",
-        help="CRI-O's /etc/containers/registries.conf, and each file of registries.conf.d; repeat",
+        help="CRI-O's /etc/containers/registries.conf, then each file of registries.conf.d in the order of their "
+        "names; repeat",
     )
     prt.add_argument("--signature-policy", default=None, metavar="FILE", help="CRI-O's /etc/containers/policy.json")
     prt.add_argument(
@@ -8414,21 +8420,40 @@ def _posture_runtime(a: argparse.Namespace, fmt: str) -> int:
             for kind in ("initContainers", "containers", "ephemeralContainers"):
                 boxes = (spec or {}).get(kind)
                 images += [str(c.get("image")) for c in boxes or [] if isinstance(c, dict) and c.get("image")]
-    hosts = None
-    if a.hosts:
-        root = Path(a.hosts)
+    if a.file and len(images) == len(a.image):
+        raise ConfigError("there is no image in what -f names")
+
+    def hosts(given: str) -> dict[str, str | None]:
+        """One copy of a directory of containerd's config_path: each registry's hosts.toml, None where it has none."""
+        root = Path(given)
         if not root.is_dir():
-            raise ConfigError(f"{a.hosts} is not a directory")
-        files = sorted(root.glob("*/hosts.toml"))
-        if len(files) > 1000:
-            raise ConfigError(f"{a.hosts} holds more than 1000 registries")
-        hosts = [(p.relative_to(root).as_posix(), held[1]) for p in files if (held := text(str(p)))]
+            raise ConfigError(f"{given} is not a directory")
+        folders = sorted(p for p in root.iterdir() if p.is_dir())
+        if len(folders) > 1000:
+            raise ConfigError(f"{given} holds more than 1000 registries")
+        held: dict[str, str | None] = {}
+        for folder in folders:
+            at = folder / "hosts.toml"
+            if not at.is_file():
+                if at.is_symlink() or at.exists():
+                    raise ConfigError(f"{at} is no file that can be read")
+                held[folder.name] = None
+                continue
+            if at.stat().st_size > 8_000_000:
+                raise ConfigError(f"{at} is larger than 8 MB")
+            # containerd passes over a file that is not UTF-8, and so does the report
+            held[folder.name] = at.read_bytes().decode("utf-8", "surrogateescape")
+        if (root / "hosts.toml").exists() or (not any(held.values()) and any(root.glob("*/*/hosts.toml"))):
+            raise ConfigError(f"{given} is not the directory config_path names: that one holds a directory for each "
+                              "registry, and hosts.toml in there")  # fmt: skip
+        return held
+
     report = node_runtime.report(
         node_runtime.Sources(
             containerd=text(a.containerd),
             info=text(a.crictl_info),
             crio=text(a.crio),
-            hosts=hosts,
+            hosts=[hosts(f) for f in a.hosts],
             registries=[held for f in a.registries if (held := text(f))],
             policy=text(a.signature_policy),
             images=images,

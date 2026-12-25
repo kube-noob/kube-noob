@@ -46,6 +46,33 @@ jobs:
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
       - run: python scripts/runtime_node_test.py kind
+  containerd-releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Fetch the releases of containerd that nodes still run, and crictl
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ctd && cd /tmp/ctd
+          get() { curl -fsSL --retry 5 -o "$2" "https://github.com/$1" && echo "$3  $2" | sha256sum -c -; }
+          get containerd/containerd/releases/download/v1.6.39/containerd-1.6.39-linux-amd64.tar.gz 16.tgz \
+            7a2d3ed18e3735b9c0ac87b6b05fcfc6001261f81361100f2b4ca6c9f407ab9a
+          get containerd/containerd/releases/download/v1.7.29/containerd-1.7.29-linux-amd64.tar.gz 17.tgz \
+            71d9f6e4ea4a9e108e2172b0e7f6fa137e086808db3e6874dbdb91c01102d3d4
+          get containerd/containerd/releases/download/v2.0.5/containerd-2.0.5-linux-amd64.tar.gz 20.tgz \
+            88ab31f3e78e4d2fa12dcb933032122d11d441c83b79a89c6c8076f871e50df8
+          get kubernetes-sigs/cri-tools/releases/download/v1.34.0/crictl-v1.34.0-linux-amd64.tar.gz crictl.tgz \
+            a8ff2a3edb37a98daf3aba7c3b284fe0aa5bff24166d896ab9ef64c8913c9f51
+          for v in 16 17 20; do mkdir "$v" && tar -xzf "$v.tgz" -C "$v"; done
+          tar -xzf crictl.tgz
+      - run: sudo "$(which python)" scripts/runtime_node_test.py releases /tmp/ctd
   crio-and-policy:
     runs-on: ubuntu-latest
     timeout-minutes: 20
