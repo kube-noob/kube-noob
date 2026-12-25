@@ -1,13 +1,15 @@
 name: scanner-compare
 
-# Real scans by two scanners, for `vuln compare` (G621). It is its own workflow because it needs their vulnerability
+# Real scans by two scanners, for `vuln compare` (G621) and `vuln coverage` (G651). It is its own workflow because it needs their vulnerability
 # databases from the internet, and only a change to how reports are read can break it. The weekly run is for a change of
 # theirs.
 on:
   push:
     paths:
       - "src/kube_noob/vuln/**"
+      - "src/kube_noob/running.py"
       - "scripts/scanner_compare_test.py"
+      - "scripts/coverage_kind_test.py"
       - ".github/workflows/scanner-compare.yml"
   schedule:
     - cron: "17 5 * * 3"
@@ -25,7 +27,7 @@ jobs:
     # `vuln compare` against what the scanners really write (G621). Each release is pinned by the hash of its archive, or
     # of its list of hashes: Trivy's v0.69.4 archives and images were replaced with malware in March 2026.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       GRYPE: "0.121.0"
       GRYPE_SHA256: 64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519
@@ -57,3 +59,13 @@ jobs:
         run: |
           python scripts/scanner_compare_test.py public.ecr.aws/docker/library/debian:12.5-slim \
             public.ecr.aws/docker/library/node:20.10-alpine registry.access.redhat.com/ubi9/python-311:latest
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        if: always()
+        with:
+          cluster_name: kn
+          version: v0.33.0
+          node_image: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+          kubectl_version: v1.37.1
+      - name: Which of the images that run were scanned (G651)
+        if: always()
+        run: python scripts/coverage_kind_test.py
