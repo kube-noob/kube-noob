@@ -135,6 +135,7 @@ def test_who_is_there_and_who_belongs_there() -> None:
         (("ReplicaSet", "web-7dc84"), {}, "ReplicaSet/shop/web-7dc84"),
         (("Job", "web-29384756"), {}, "CronJob/shop/web"),
         (("Job", "web"), {}, "Job/shop/web"),
+        (("Job", "web-20250101"), {}, "Job/shop/web-20250101"),
         (
             ("ReplicationController", "web-3"),
             {"openshift.io/deployment-config.name": "web"},
@@ -233,7 +234,7 @@ def test_what_a_label_does_not_decide() -> None:
     broad = ask(deploy(tolerations=ANY[:], nodeSelector=chosen), nodes=nodes)
     assert "label:Deployment/shop/web" in keys(broad)
     gone = ask(deploy(tolerations=TOLERATES, nodeSelector=chosen))  # its nodes are scaled to none
-    assert keys(gone) == ["label:Deployment/shop/web"] and "none now" in str(gone["findings"])
+    assert keys(gone) == ["label:Deployment/shop/web"] and "not in the files now" in str(gone["findings"])
     named = affinity({"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["pay"]}]})
     assert ask(deploy(tolerations=TOLERATES, **named), nodes=nodes)["verdict"] == "ok"
     closed = [node("w1", taints=[{"key": "x", "effect": "NoSchedule"}]), node("pay", {"team": "pay"}, [TAINT])]
@@ -245,14 +246,33 @@ def test_what_a_label_does_not_decide() -> None:
     [
         ("nvidia.com/gpu.deploy.driver", "nvidia.com/gpu"), ("kubernetes.io/os", "os"), ("kubernetes.io/arch", "team"),
         ("kubernetes.azure.com/scalesetpriority", "kubernetes.azure.com/scalesetpriority"), ("pool", "example.com/gpu"),
-        ("pool", "spot"),
+        ("pool", "spot"), ("pool", "cloud.google.com/gke-spot"), ("pool", "karpenter.sh/capacity-type"),
     ],
 )  # fmt: skip
 def test_a_label_that_says_what_a_node_is(label: str, taint: str) -> None:
     held = {"key": taint, "value": "x", "effect": "NoSchedule"}
     nodes = [*NODES, node("special", {label: "x"}, [held])]
     asks = deploy(tolerations=[{"key": taint, "operator": "Exists"}], nodeSelector={label: "x"})
-    assert ask(asks, nodes=nodes)["verdict"] == "ok"
+    r = ask(asks, nodes=nodes)
+    assert r["verdict"] == "ok" and "choose their nodes by a label" in str(r["notes"])
+
+
+@pytest.mark.parametrize(
+    "taint", ["node-role.kubernetes.io/pay", "pay.k8s.io/dedicated", "cloud.google.com/tenant",
+              "eks.amazonaws.com/team",
+              "nvidia.com/tenant", "tenant_spot", "node-restriction.kubernetes.io/team"],
+)  # fmt: skip
+def test_a_taint_of_a_team_in_somebody_elses_domain(taint: str) -> None:
+    nodes = [*NODES, node("pay", {"pool": "pay"}, [{"key": taint, "effect": "NoSchedule"}])]
+    asks = deploy(tolerations=[{"key": taint, "operator": "Exists"}], nodeSelector={"pool": "pay"})
+    assert keys(ask(asks, nodes=nodes)) == ["label:Deployment/shop/web"]
+
+
+def test_a_label_that_no_node_has() -> None:
+    addon = deploy(tolerations=[{"key": "CriticalAddonsOnly", "operator": "Exists"}], nodeSelector={"disk": "ssd"})
+    assert ask(addon)["verdict"] == "ok"
+    never = affinity(has("team"))
+    assert ask(deploy(tolerations=TOLERATES, **never))["verdict"] == "ok"  # one of no values cannot be met
 
 
 # -- runtime classes ---------------------------------------------------------------------------------------------------
@@ -343,6 +363,8 @@ def test_static_pods() -> None:
     assert keys(ask(over)) == ["static:default/miner"]
     for name, ns in (("etcd-miner", "kube-system"), ("etcd", "default")):
         assert keys(ask(static(name, "cp", ns))) == [f"static:{ns}/{name}"]
+    for name in ("kube-rbac-proxy-crio", "apiserver-watcher"):
+        assert ask(static(name, "cp", "openshift-machine-config-operator"))["verdict"] == "ok"
     windows = node("win", {"kubernetes.io/os": "windows"})
     virtual = node("virtual", {"type": "virtual-kubelet"})
     assert ask(*everywhere, nodes=[*NODES, windows, virtual])["verdict"] == "ok"
@@ -399,6 +421,7 @@ def test_what_is_missing_leaves_it_open() -> None:
     "spec",
     [{"tolerations": 5}, {"tolerations": [5]}, {"nodeSelector": 5}, affinity(5), {"tolerations": [{"operator": "Gt"}]},
      affinity({"matchExpressions": [{"key": "a", "operator": "Maybe"}]}), {"tolerations": [{"operator": ["Exists"]}]},
+     affinity({"matchExpressions": [{"key": "a", "operator": ["In"]}]}),
      affinity({"matchExpressions": [{"key": "n", "operator": "Gt", "values": [None]}]})],
 )  # fmt: skip
 def test_a_pod_that_cannot_be_read_is_open(spec: Obj) -> None:
@@ -434,6 +457,7 @@ def test_nothing_odd_crashes_it() -> None:
     for n in odd:
         placement.text(ask(deploy(runtimeClassName="k"), service("NodePort"), nodes=[n, NODES[0]]))
     others = [
+        pod("x", "w1", hostNetwork=True) | {"spec": {"nodeName": ["w1"], "hostNetwork": True, "containers": []}},
         pod("x", "w1") | {"spec": 5}, service("NodePort") | {"spec": 5}, runtime_class("k", "k") | {"scheduling": 5},
         service("NodePort") | {"spec": {"type": "NodePort", "ports": 5}}, runtime_class("k", "k") | {"handler": 5},
     ]  # fmt: skip

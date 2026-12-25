@@ -164,7 +164,7 @@ def _taint_in_the_way(pod: Obj, node: Obj) -> Obj | None:
 def _requirement(r: Obj, have: dict[str, str]) -> bool:
     """One NodeSelectorRequirement. A label that is not there satisfies NotIn, as in apimachinery."""
     key, how, values = str(r.get("key")), r.get("operator"), r.get("values") or []
-    if not isinstance(values, list):
+    if not isinstance(values, list) or not isinstance(how, str):
         raise Unknown("a node affinity cannot be read")
     if how == "In":
         return have.get(key) in values

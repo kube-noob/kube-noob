@@ -57,10 +57,13 @@ _ORDINARY = re.compile(
 _SANDBOXES = re.compile(
     r"runsc|gvisor|kata|firecracker|qemu|cloud-hypervisor|virtual machine|quark|wasm", re.IGNORECASE
 )
-#: Taints and labels that say what a node is, and not whom it is for
+#: Taints that say what a node is or how it is, each by its own name: a team may put its own into any domain
 _HARDWARE = re.compile(
-    r"(?!(.*\.)?node-restriction\.)(.*[./])?(kubernetes\.io|k8s\.io|azure\.com|cloud\.google\.com|gke\.io|amazonaws\.com|"
-    r"karpenter\.sh|nvidia\.com|amd\.com|intel\.com|habana\.ai|virtual-kubelet\.io)/.*|(.*[./_-])?(os|arch|gpus?|spot|preemptible|windows|arm64|accelerator)"
+    r"([^/]+/)?(gpus?|spot|preemptible|accelerator|tpu|neuron|gaudi)|os|arch|windows|arm64|sku|kubernetes\.io/(os|arch)|"
+    r"nvidia\.com/gpu\..+|cloud\.google\.com/(gke-accelerator|gke-spot|gke-preemptible|gke-provisioning|gke-tpu.*)|"
+    r"kubernetes\.azure\.com/scalesetpriority|eks\.amazonaws\.com/(capacityType|compute-type)|"
+    r"karpenter\.sh/(capacity-type|disrupted|disruption|unregistered)|virtual-kubelet\.io/provider|CriticalAddonsOnly|"
+    r"(ToBeDeletedBy|DeletionCandidateOf)ClusterAutoscaler|.+/agent-not-ready"
 )
 _WHAT_IT_IS = re.compile(r"(beta\.)?kubernetes\.io/(os|arch)")
 _SANDBOX = re.compile(
@@ -69,7 +72,7 @@ _SANDBOX = re.compile(
 #: Static pods of the usual ways to set a cluster up
 _USUAL = re.compile(
     r"(openshift-)?kube-(apiserver|controller-manager|scheduler|proxy|vip)|cloud-controller-manager|"
-    r"etcd(-manager-(main|events)|-member|-server(-events)?)?|haproxy|keepalived|coredns|nginx-proxy"
+    r"kube-rbac-proxy-crio|apiserver-watcher|etcd(-manager-(main|events)|-member|-server(-events)?)?|haproxy|keepalived|coredns|nginx-proxy"
 )
 _MIRROR, _SOURCE = "kubernetes.io/config.mirror", "kubernetes.io/config.source"
 _MANY = 10
@@ -158,8 +161,8 @@ def _above(kind: str, name: str, labels: dict[str, str]) -> tuple[str, str]:
                 return up, name.removesuffix(tail)
     if kind == "ReplicationController" and (config := labels.get("openshift.io/deployment-config.name")):
         return "DeploymentConfig", config
-    if kind == "Job" and (cron := re.fullmatch(r"(.+)-\d{8,10}", name)):
-        return "CronJob", cron[1]
+    if kind == "Job" and (cron := re.fullmatch(r"(.+)-([23]\d{7})", name)) and int(cron[2]) > 25_000_000:
+        return "CronJob", cron[1]  # the minutes since 1970, which are 29 million in 2026; 20250101 is somebody's date
     return kind, name
 
 
@@ -300,7 +303,9 @@ def _control_plane(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable
             now = f"It runs on {_some(there)} now. " if there else "None of its pods is there now. "
             named = all(room._get(p, "spec", "nodeName") for p in site.asked)
             how = (
-                "It names its node, which passes the scheduler and the taints by" if named else "Its tolerations let it"
+                "It names its node, which passes the scheduler and the taints by"
+                if named
+                else "Its tolerations let it onto them"
             )
             fix = "Take the toleration out, or name the taints it needs in place of tolerating all of them."
             if site.kind == "DaemonSet":
@@ -339,7 +344,9 @@ def _drawn(pod: Obj, node: Obj) -> list[str] | None:
             fields = room._dicts(t.get("matchFields"), "a node affinity")
             by_name = {"metadata.name": room._name(node)}
             if (held or fields) and all(room._requirement(f, by_name) for f in fields):
-                ways.append({str(r.get("key")) for r in held if not room._requirement(r, have)})
+                unmet = [r for r in held if not room._requirement(r, have)]
+                if not any(r.get("operator") == "In" and not r.get("values") for r in unmet):
+                    ways.append({str(r.get("key")) for r in unmet})
         ways = [w for w in ways if all(map(forgeable, w))]
         if not ways:
             return None
@@ -370,9 +377,11 @@ def _labels(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[], No
                 for n in workers:
                     (own if room._wants_node(pod, n) else others).append(n)
                 drawn = {room._name(n): d for n in others if c.tolerated(pod, n) and (d := _drawn(pod, n))}
-                if not drawn or all(_WHAT_IT_IS.fullmatch(x) for d in drawn.values() for x in d):
+                if not drawn:
                     continue
                 kept = _kept(c, pod, own)
+                if all(_WHAT_IT_IS.fullmatch(x) for d in drawn.values() for x in d):
+                    kept = set()  # a pod for another system or processor does not run there
                 if not kept or _asks_for_a_device(pod) or _system(site.namespace):
                     steered.append(site.ref)
                     return
@@ -380,7 +389,7 @@ def _labels(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[], No
                 st.find(
                     f"label:{site.ref}@{'+'.join(named)}", "medium",
                     f"another node can have {site.ref} sent to it",
-                    f"It has nodes of its own (taint {_some(kept)}{'' if own else ', none now'}) and finds them by the "
+                    f"{_kept_text(kept, bool(own))} and finds them by the "
                     f"label {_some(named)}, which a node may set on itself. Whoever holds one of {_some(drawn)} can do "
                     "that, and gets its next "
                     "pod with its Secrets.",
@@ -396,11 +405,19 @@ def _labels(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[], No
         )
 
 
+def _kept_text(kept: set[str], now: bool) -> str:
+    if now:
+        return f"It has nodes of its own (taint {_some(kept)})"
+    return f"It tolerates the taint {_some(kept)}, as for nodes of its own, which are not in the files now,"
+
+
 def _kept(c: _Cluster, pod: Obj, own: list[Obj]) -> set[str]:
     """The taints that keep every node of a workload for it. Where it has no node now, those it tolerates by name."""
     if not own:
         held = room._dicts(room._get(pod, "spec", "tolerations"), "its tolerations")
-        return {k for t in held if (k := str(t.get("key") or "")) and not _HARDWARE.fullmatch(k)}
+        named = {str(t.get("key") or "") for t in held}
+        return {k for k in named if k and not _HARDWARE.fullmatch(k) and not k.startswith("node.kubernetes.io/")
+                and k not in _CONTROL_PLANE}  # fmt: skip
     each = []
     for n in own:
         each.append({str(t.get("key")) for t in c.taints(n) if not _HARDWARE.fullmatch(str(t.get("key")))
@@ -657,7 +674,7 @@ def _addresses(st: nr._Report, c: _Cluster, judge: Callable[[_Site, Callable[[],
 
         def one(site: _Site = site) -> None:
             for p in site.live:
-                beside = room._get(p, "spec", "hostNetwork") is True and room._get(p, "spec", "nodeName") in public
+                beside = room._get(p, "spec", "hostNetwork") is True and str(p["spec"].get("nodeName")) in public
                 if beside and not _ports(p):
                     silent.append(site.ref)
             found = [(ports, str(room._get(p, "spec", "nodeName"))) for p in site.live if (ports := _ports(p))]
