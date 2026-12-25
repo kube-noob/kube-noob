@@ -830,6 +830,9 @@ NOT_DRIVEN: dict[str, str] = {
         "answer in the agent's hook protocol, before the boundary is in place: nothing, or one JSON document whose "
         "text went through sanitize.one_line and which is ASCII; held in tests/test_hook_proof.py",
     ),
+    "respond": "needs the name of one pod and what is around it; it writes through _tprint and _emit, and scripts "
+    "whose hostile names are quoted for a shell, held in "
+    "tests/test_respond.py::test_the_scripts_are_ones_a_shell_reads_whatever_the_names_hold",
     "undo": "reads a live cluster and a change kept from one; it writes through _tprint and _emit, and a script whose "
     "hostile names are quoted for a shell, held in "
     "tests/test_undo.py::test_the_script_is_one_a_shell_reads_whatever_the_names_hold",

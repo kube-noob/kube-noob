@@ -419,10 +419,13 @@ def account_of(spec: Any, space: str) -> Account:
 def holds_token(pod: Obj) -> bool:
     """Whether a token of its account is mounted. Admission writes the volume into the pod where it is not turned off,
     and an older cluster mounts a Secret, whose kind is not read here: that counts as one."""
-    for v in _sub(pod, "spec", "volumes") or []:
-        for s in _sub(v, "projected", "sources") or []:
-            if isinstance(s, dict) and "serviceAccountToken" in s:
-                return True
+    volumes = _sub(pod, "spec", "volumes")
+    for v in volumes if isinstance(volumes, list) else []:
+        sources = _sub(v, "projected", "sources")
+        if any(
+            isinstance(s, dict) and "serviceAccountToken" in s for s in (sources if isinstance(sources, list) else [])
+        ):
+            return True
         if "-token-" in str(_sub(v, "secret", "secretName") or ""):
             return True
     return False

@@ -1898,6 +1898,48 @@ It exits 0 when everything is as asked, 1 when something is not and 5 when it co
 gVisor or Kata sandbox. The node's own kernel is the witness, so this does not prove that a node is clean. CI makes the
 pods, changes three of them on the node, starts a container without a pod, and compares what the script reads with what the kernel says inside.
 
+### Somebody may be in this pod. What do I do, and is it over?
+
+The usual answer is a NetworkPolicy that denies everything and then `kubectl delete pod`. Each half can fail without a
+word. Policies add up, so one that allows traffic in the namespace keeps the pod connected. A token that was made from
+inside the pod goes on working after it is deleted. And deleting it first throws the evidence away.
+
+```bash
+kube-noob --cluster-enabled respond web-7d9f -n shop --audit-log audit.log
+```
+
+It says which way out stays open whatever you do, such as the node when the pod is privileged. Then it lists what the
+account may do and who shares it, what its token did, what it left behind, and which Secrets to change, the surest first:
+read by the log, in the pod, on the same node, or only within reach. It gives their names and reads none of them.
+
+Each step is a script. Read it, then run it, in this order:
+
+```bash
+kube-noob --cluster-enabled respond web-7d9f -n shop --script cut > cut.sh
+kube-noob --cluster-enabled respond web-7d9f -n shop --script rights > rights.sh
+kube-noob --cluster-enabled respond web-7d9f -n shop --script keep > keep.sh
+kube-noob --cluster-enabled respond web-7d9f -n shop --script end > end.sh
+```
+
+`cut` keeps the pod running, so its memory and files stay until `keep` has saved what goes with it. `account` makes the
+account again, which is the only thing that ends a token that names no pod. `restore` undoes `cut` after a false alarm.
+
+An hour later, ask with a newer audit log whether it worked:
+
+```bash
+kube-noob --cluster-enabled respond web-7d9f -n shop --audit-log newer.log --after 2026-12-24T22:43:00Z
+```
+
+It names anybody who still acts with those tokens. A dead token that is still tried shows the address it comes from. If
+the log covers less than ten minutes after that time or has a gap, the answer is not determined and never quiet. For a pod that was ended, add
+`--pod-file evidence-shop-web-7d9f-ID/pod.yaml`, which `keep` saved.
+
+It exits 0 when the steps close every way known here, 1 when one stays open or somebody still acts, and 5 when it could
+not be told. A cluster with Cilium or Calico gets 5 until you have looked at the policies of the plugin's own kind,
+which `respond` names but does not judge. It cannot say whether somebody is in the pod: `posture contain` reads the
+evidence for that. CI cuts off pods on a real cluster, tries the usual advice first to see it fail, and checks which
+tokens the API server still takes.
+
 ### If somebody takes one node, what else do they get?
 
 Whoever escapes a container onto its node can read the token of every pod there. So one escape costs every account that
