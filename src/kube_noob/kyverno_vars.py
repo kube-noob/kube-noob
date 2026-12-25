@@ -1486,6 +1486,10 @@ class Deferred:
         """The context as it is once everything the text names is there; an error of a name is one of the query."""
         raise NotImplementedError
 
+    def element(self, element: Any, index: int, nesting: int, context: Any) -> Any:
+        """The context inside a foreach: with the element, its index, and the entries of the foreach itself."""
+        raise NotImplementedError
+
 
 def elements(text: str, context: Any, now: str | None = None) -> list[Any]:
     """Kyverno's ``EvaluateList`` for a foreach: what the expression finds, as a list (one value is a list of one).

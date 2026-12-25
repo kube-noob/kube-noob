@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hold `kube-noob policy scan` to Kyverno's own command line (G662).
 
+- `--library DIR`: the validate policies of kyverno/policies on the objects of their own tests.
 - `--by-hand N`: rounds of 30 made-up rules with conditions, loops, contexts and exceptions on 40 made-up objects.
   Each is worked out by Kyverno's expressions in Python, also where it compiles to an admission policy, and held to
   `kyverno apply`. So the two ways `policy scan` has of deciding a rule are held to one thing.
@@ -123,6 +124,63 @@ def by_hand(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: list[
                 theirs = told.get((name, rule, "Probe", "default", o["metadata"]["name"]), "not matched")
                 kept[-1]["answers"].append(theirs)
                 hold(policy, o, theirs, source, options, t, listed, f"seed {seed + n}")
+
+
+def library(kyverno: str, root: Path, t: Counter[str], listed: list[Any]) -> None:
+    """The validate policies of kyverno/policies on the objects of their own tests: what `policy scan` says of each
+    pair, and what the expressions say of it where an admission policy decided."""
+    p = parity()
+    for test in sorted(root.glob("**/.kyverno-test/kyverno-test.yaml")):
+        spec = (p.load(test) or [{}])[0]
+        if spec.get("variables"):
+            t["test files with values, which `kyverno apply` is not given"] += 1
+            continue
+        files = [test.parent / str(r) for r in spec.get("resources") or []]
+        objects = [o for f in files for o in p.load(f) if o.get("kind") and (o.get("metadata") or {}).get("name")]
+        seen = Counter((o["kind"], p.space_of(o), o["metadata"]["name"]) for o in objects)
+        spaces = {(o["kind"], o["metadata"]["name"]): p.space_of(o) for o in objects}
+        for path in ((test.parent / str(said)).resolve() for said in spec.get("policies") or []):
+            for policy in p.load(path):
+                if not ks.kc.is_legacy(policy):
+                    continue
+                told = p.oracle(kyverno, path, files, None)
+                if isinstance(told, str):
+                    t["policies Kyverno gave no report for"] += 1
+                    continue
+                source, options = kg.FileSource(objects, "default"), ks.Options(cli=True, complete=True)
+                name = policy["metadata"]["name"]
+                said_of = {(n, r, k, spaces.get((k, x), s) if s == "default" else s, x): w
+                           for (n, r, k, s, x), w in told.items()}  # fmt: skip
+                for r in ks._rules([policy], options, {}):
+                    t["rules"] += 1
+                    for o in source.objects:
+                        key = (o["kind"], p.space_of(o), o["metadata"]["name"])
+                        if seen[key] > 1:
+                            continue
+                        theirs = said_of.get((name, r.compiled.rule, *key), "not matched")
+                        for way in ("scan", "expressions"):
+                            if way == "expressions" and (not r.compiled.objects or r.compiled.how == "cel"):
+                                continue
+                            try:
+                                if way == "scan":
+                                    mine = ks._decide(r, o, source, options)[0].word
+                                elif ks.matches(r.rule, o, source):
+                                    mine = ks.worked_out(policy, r.rule, o, source, options).word
+                                else:
+                                    continue
+                            except ks.Unsettled as exc:
+                                t[f"{way}: not determined"] += 1
+                                t[f"{way}: not determined: {str(exc)[:80]}"] += 1
+                                continue
+                            t["same" if mine == theirs else "DIFFERS"] += 1
+                            t[f"{way}: {'same' if mine == theirs else 'DIFFERS'}"] += 1
+                            t[f"Kyverno said {theirs}"] += 1
+                            if mine != theirs:
+                                listed.append(
+                                    [str(path.relative_to(root.resolve())), r.compiled.rule, key, way, mine, theirs]
+                                )
+                            elif way == "scan" and not r.compiled.objects and theirs != "not matched":
+                                t["decided by the expressions, for a rule that does not compile"] += 1
 
 
 # -- lookups -----------------------------------------------------------------------------------------------------------
@@ -413,6 +471,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--kyverno", required=True, help="the kyverno command line, version 1.19")
     ap.add_argument("--kubectl", default="kubectl")
+    ap.add_argument("--library", type=Path, help="a clone of kyverno/policies, branch release-1.19")
     ap.add_argument("--by-hand", type=int, default=0, help="rounds of 30 made-up rules on 40 made-up objects each")
     ap.add_argument("--config-maps", type=int, default=0, help="rounds of 24 made-up rules that read ConfigMaps")
     ap.add_argument("--lookups", type=int, default=0, help="rounds of 24 rules that look objects up in a cluster")
@@ -423,12 +482,19 @@ def main() -> int:
     a = ap.parse_args()
     failed = False
     every: Obj = {}
-    for what, rounds in (("by hand", a.by_hand), ("ConfigMaps", a.config_maps), ("lookups", a.lookups)):
+    for what, rounds in (
+        ("library", int(a.library is not None)),
+        ("by hand", a.by_hand),
+        ("ConfigMaps", a.config_maps),
+        ("lookups", a.lookups),
+    ):
         if not rounds:
             continue
         t: Counter[str] = Counter()
         listed: list[Any] = []
-        if what == "by hand":
+        if what == "library":
+            library(a.kyverno, a.library, t, listed)
+        elif what == "by hand":
             by_hand(a.kyverno, rounds, a.seed, t, listed)
         elif what == "ConfigMaps":
             config_maps(a.kyverno, rounds, a.seed, t, listed)
@@ -441,14 +507,16 @@ def main() -> int:
             print("DIFFERS", *row)
         every[what] = {"totals": t, "listed": listed}
         decided = t["same"] + t["DIFFERS"]
-        seen = {w for w in ("pass", "fail", "error") if t[f"Kyverno said {w}"]}
-        if t["DIFFERS"] or len(seen) < 3 or decided < a.least_decided * (decided + t["not determined"]):
+        t["not determined"] += t["scan: not determined"] + t["expressions: not determined"]
+        wanted = {"pass", "fail"} if what == "library" else {"pass", "fail", "error"}
+        seen = {w for w in wanted if t[f"Kyverno said {w}"]}
+        if t["DIFFERS"] or seen != wanted or decided < a.least_decided * (decided + t["not determined"]):
             print(
                 f"FAILED: {t['DIFFERS']} differ, {decided} decided, answers seen: {', '.join(sorted(seen)) or 'none'}"
             )
             failed = True
     if not every:
-        ap.error("--by-hand, --config-maps or --lookups is needed")
+        ap.error("--library, --by-hand, --config-maps or --lookups is needed")
     if a.json:
         a.json.write_text(json.dumps(every, indent=1) + "\n", encoding="utf-8")
     if a.record and not failed:

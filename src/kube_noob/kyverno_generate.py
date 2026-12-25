@@ -255,6 +255,8 @@ class Options:
     now: str | None = None
     #: Namespaces Kyverno is configured not to look at (its resourceFilters), whose triggers generate nothing.
     skip_namespaces: tuple[str, ...] = ()
+    #: The objects given are all there are of the kinds a rule looks up.
+    complete: bool = False
 
 
 @dataclass
@@ -349,9 +351,10 @@ def static_refusal(policy: Obj, rule: Obj, exceptions: Iterable[Obj] = ()) -> st
     for entry in entries:
         kind = next((k for k in ("apiCall", "configMap", "imageRegistry", "globalReference", "variable") if k in entry),
                     "of no known kind")  # fmt: skip
-        told = {"apiCall": "which asks the cluster's API", "configMap": "which reads a ConfigMap of the cluster",
-                "imageRegistry": "which asks an image registry", "globalReference": "which reads Kyverno's cache",
-                "variable": "which is not followed yet"}.get(kind, "")  # fmt: skip
+        if kind in {"apiCall", "configMap", "variable"}:
+            continue  # looked up among the objects given, when an expression names it (`kyverno_lookup`)
+        told = {"imageRegistry": "which asks an image registry",
+                "globalReference": "which reads Kyverno's cache"}.get(kind, "")  # fmt: skip
         return f"the context entry {str(entry.get('name'))[:40]!r} ({kind}), {told}".rstrip(", ")
     if rule.get("celPreconditions"):
         return "celPreconditions"
@@ -623,6 +626,12 @@ class _Reading:
             "target": "the target variable",
         }
         self.context: Any = kv.Partial({"request": kv.Partial(request, hidden, "request")}, root_hidden, "the context")
+        each = rule["generate"].get("foreach") or []
+        if rule.get("context") or any(part.get("context") for part in each):
+            from kube_noob import kyverno_lookup as kl
+
+            lookup = kl.Lookup(source, options.complete, options.now)
+            self.context = kl.Names.of(self.context, lookup, rule.get("context"))
 
     # -- Kyverno's steps -----------------------------------------------------------------------------------------------
 
@@ -647,7 +656,7 @@ class _Reading:
                     if element is None:
                         continue
                     self.spend(1)
-                    inner = element_context(self.context, element, index)
+                    inner = self.element(element, index, part.get("context"))
                     try:
                         made += self.one(part, inner, part.get("preconditions"))
                     except kv.KyvernoError as exc:
@@ -661,6 +670,12 @@ class _Reading:
         if errors:
             return "error", "; ".join(errors)[:600], made
         return ("generated", "", made) if made or self.secrets else ("nothing", "the rule makes no resource here", [])
+
+    def element(self, element: Any, index: int, context: Any) -> Any:
+        """The context of one element of a foreach, with the entries of the foreach itself."""
+        if isinstance(self.context, kv.Deferred):
+            return self.context.element(element, index, 0, context)
+        return element_context(self.context, element, index)
 
     def settled(self, made: list[Obj]) -> list[Obj]:
         """One trigger that makes the same resource twice (two elements of a foreach with one name). Kyverno makes

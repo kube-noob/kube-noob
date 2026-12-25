@@ -3820,6 +3820,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="put Kyverno's labels on what is generated (app.kubernetes.io/managed-by: kyverno and "
         "generate.kyverno.io/*); a Kyverno that still runs then takes the resource for its own",
     )
+    pma.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the kinds the rules look up, so what is not there does not exist",
+    )
     pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc(), as RFC 3339")
     pma.add_argument(
         "-n", "--namespace", default="", help="with -f: the namespace of objects that name none, as kubectl apply -n"
@@ -7659,7 +7664,9 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob.yamlio import dump_yaml
 
     policies, source, skipped, now = _kyverno_inputs(a, s)
-    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped)
+    if a.complete and not a.file:
+        raise ConfigError("--complete is about files (-f): a cluster holds all it has")
+    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped, complete=a.complete)
     report = kg.materialize(policies, source, options)
     if not report["summary"]["rules"]:
         raise ConfigError("no generate rule of a kyverno.io ClusterPolicy or Policy among the policy files")

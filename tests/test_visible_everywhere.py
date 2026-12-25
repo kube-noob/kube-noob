@@ -862,6 +862,11 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["-p", "KM", "-f", "M", "-o", "OUTY"],
     ],
     "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
+    "policy scan": [
+        ["-p", "KP", "-f", "M"],
+        ["--format", "json", "-p", "KP", "-f", "M", "--complete"],
+        ["-p", "KP", "-f", "M", "--report", "OUTY"],
+    ],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
         ["--format", "json", "-p", "KG", "-f", "ON"],

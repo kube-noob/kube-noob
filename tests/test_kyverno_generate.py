@@ -198,9 +198,8 @@ def test_the_index_of_an_element_is_an_integer_that_jmespath_takes_for_no_number
 @pytest.mark.parametrize(
     ("rule", "word"),
     [
-        ({"context": [{"name": "c", "apiCall": {"urlPath": "/api/v1/namespaces"}}]}, "apiCall"),
-        ({"context": [{"name": "c", "configMap": {"name": "x", "namespace": "y"}}]}, "configMap"),
-        ({"context": [{"name": "c", "variable": {"value": 1}}]}, "variable"),
+        ({"context": [{"name": "c", "imageRegistry": {"reference": "nginx"}}]}, "imageRegistry"),
+        ({"context": [{"name": "c", "globalReference": {"name": "x"}}]}, "globalReference"),
         ({"skipBackgroundRequests": False}, "skipBackgroundRequests"),
         ({"celPreconditions": [{"expression": "true"}]}, "celPreconditions"),
         ({"match": {"any": [{"resources": {"kinds": ["Namespace"], "operations": ["DELETE"]}}]}}, "DELETE"),
@@ -212,6 +211,33 @@ def test_what_is_not_followed_is_refused_with_its_name_and_is_not_nothing_to_do(
         assert row.outcome == "refused" and word in row.reason and row.objects == []
     assert word in report["rules"][0]["refused"] and kg.exit_code(report) == 5
     assert report["summary"]["objects"] == 0 and report["summary"]["notDetermined"] >= 1
+
+
+def test_an_entry_of_a_context_is_worked_out_and_a_lookup_is_answered_by_what_is_there() -> None:
+    entries = [
+        {"name": "size", "variable": {"value": "{{ request.object.metadata.labels.env }}-size"}},
+        {"name": "limits", "configMap": {"name": "base", "namespace": "default"}},
+        {"name": "others", "apiCall": {"urlPath": "/api/v1/namespaces", "jmesPath": "items[].metadata.name"}},
+    ]
+    made = config_map(data={"data": {"a": "{{ size }}", "b": "{{ limits.data.k }}"}})
+    row = only(run(made, [SPACE, BASE], context=entries))
+    assert row.objects[0]["data"] == {"a": "dev-size", "b": "v"}
+    # What is not among the files may be in the cluster; a list is all there is only where that is said.
+    lost = only(run(made, [SPACE], context=entries))
+    assert lost.outcome == "refused" and "ConfigMap default/base" in lost.reason
+    listing = config_map(data={"data": {"n": "{{ join(',', others) }}"}})
+    assert only(run(listing, [SPACE], context=entries)).outcome == "refused"
+    whole = run(listing, [SPACE], options=kg.Options(complete=True), context=entries)
+    assert only(whole).objects[0]["data"] == {"n": "team-a"}
+    assert only(run(made, [SPACE], options=kg.Options(complete=True), context=entries)).outcome == "error"
+
+
+def test_the_entries_of_a_foreach_are_worked_out_for_each_element() -> None:
+    each = {"list": "request.object.metadata.annotations.csv | split(@, ',')", "apiVersion": "v1",
+            "kind": "ConfigMap", "name": "{{ called }}", "namespace": "shop", "data": {},
+            "context": [{"name": "called", "variable": {"value": "cm-{{ element }}-{{ elementIndex }}"}}]}  # fmt: skip
+    row = only(run({"foreach": [each]}, [WEB], ["Deployment"]))
+    assert [o["metadata"]["name"] for o in row.objects] == ["cm-a-0", "cm-b-1"]
 
 
 def test_a_namespaced_policy_and_two_patterns_in_one_rule_are_refused() -> None:

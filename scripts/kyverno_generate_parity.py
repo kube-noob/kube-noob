@@ -303,6 +303,28 @@ def pattern(rnd: random.Random, values: list[Any], names: list[str]) -> Obj:
     return made
 
 
+def entries(rnd: random.Random, prefix: str, base: str, before: list[str]) -> tuple[list[Obj], list[Any]]:
+    """Some variables for a context, and texts that read them."""
+    out: list[Obj] = []
+    for i in range(rnd.choice([1, 1, 2, 3])):
+        name = f"{prefix}{i}"
+        said: Obj = {}
+        if rnd.random() < 0.5:
+            held: Obj = {"k": "{{ " + base + " }}", "l": ["a", "b"]}
+            said["value"] = rnd.choice(["a-{{ " + base + " }}", "{{ " + base + " }}", "x", held, ["a", 3], 3,
+                                        *(f"{{{{ {b} }}}}" for b in before)])  # fmt: skip
+        if "value" not in said or rnd.random() < 0.4:
+            said["jmesPath"] = rnd.choice(["k", "l[0]", "@", "length(@)", "[0]"] if "value" in said else [
+                base, "request.object.metadata.labels", "request.object.metadata.labels.none",
+                "request.object.metadata.name | length(@)", "request.object.spec", *before])  # fmt: skip
+        if rnd.random() < 0.4:
+            said["default"] = rnd.choice(["d", "{{ request.object.metadata.name }}", ["d"], "", 0])
+        out.append({"name": name, "variable": said})
+        before.append(name)
+    texts: list[Any] = [f"{{{{ {n}{tail} }}}}" for n in before for tail in ("", "", ".k", ".l[1]", " || 'none'")]
+    return out, [*texts, *(f"t-{t}" for t in texts[:3])]
+
+
 def policy(rnd: random.Random, i: int, kind: str) -> Obj:
     match: Obj = {"resources": {"kinds": [kind]}}
     roll = rnd.random()
@@ -318,10 +340,23 @@ def policy(rnd: random.Random, i: int, kind: str) -> Obj:
     if rnd.random() < 0.3:
         block = rnd.choice(["all", "any"])
         rule["preconditions"] = {block: [condition(rnd) for _ in range(rnd.randint(1, 2))]}
+    named: list[str] = []
+    more: list[Any] = []
+    if rnd.random() < 0.35:
+        rule["context"], more = entries(rnd, "v", "request.object.metadata.name", named)
+        if "preconditions" in rule and rnd.random() < 0.4:
+            asked = {"key": rnd.choice(more), "operator": rnd.choice(["Equals", "NotEquals", "AnyIn"]), "value": "web"}
+            rule["preconditions"] = {"all": [asked]}
     if rnd.random() < 0.3:
+        own: list[Obj] = []
+        if rnd.random() < 0.35:
+            own, more = entries(rnd, "w", rnd.choice(["element", "elementIndex", "element.nm"]), named)
         each = pattern(
-            rnd, ELEMENT_VALUES + VALUES[:6], ["e-{{ elementIndex }}", "e-{{ element }}", "e-{{ element.nm }}"]
-        )
+            rnd, ELEMENT_VALUES + VALUES[:6] + more * 2,
+            ["e-{{ elementIndex }}", "e-{{ element }}", "e-{{ element.nm }}"],
+        )  # fmt: skip
+        if own:
+            each["context"] = own
         each["list"] = rnd.choice(LISTS)
         if rnd.random() < 0.2:
             word = rnd.choice(["Equals", "NotEquals"])
@@ -329,7 +364,7 @@ def policy(rnd: random.Random, i: int, kind: str) -> Obj:
                                               "value": rnd.choice([0, "0", 1])}]}  # fmt: skip
         rule["generate"] = {"foreach": [each]}
     else:
-        rule["generate"] = pattern(rnd, VALUES, NAME_TEXTS)
+        rule["generate"] = pattern(rnd, VALUES + more * 2, NAME_TEXTS)
     rule["generate"]["synchronize"] = rnd.random() < 0.5
     if rnd.random() < 0.3:
         rule["generate"]["generateExisting"] = True
