@@ -11,7 +11,7 @@ import pytest
 
 from kube_noob.build import fits, oci
 from kube_noob.cli import main
-from tests.test_image_contents import Entry, image
+from tests.test_image_contents import Capable, Entry, image
 
 Obj = dict[str, Any]
 
@@ -551,3 +551,93 @@ def test_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert main([*given, "--image", "registry.example.com/web:1.4"]) == 1
     assert "HIGH its command is gone, and the image has no such file: it never starts" in capsys.readouterr().out
     assert main(given) == 2
+
+
+# -- capabilities of the program's file ------------------------------------------------------------------------------
+
+
+def capable(bits: int, effective: bool = True, root: int | None = None) -> bytes:
+    """The attribute security.capability, as setcap writes it."""
+    magic = (0x02000000 if root is None else 0x03000000) | effective
+    held = struct.pack("<5I", magic, bits & 0xFFFFFFFF, 0, bits >> 32, 0)
+    return held if root is None else held + struct.pack("<I", root)
+
+
+LOW, RAW, LOCK = 1 << 10, 1 << 13, 1 << 14  # NET_BIND_SERVICE, NET_RAW, IPC_LOCK
+
+
+def _caps(tmp_path: Path, raw: bytes, spec: Any = None, **own: Any) -> Obj:
+    layer: list[Entry] = [("usr/local/bin/caddy", Capable(elf(), raw), 0o755)]
+    return run(tmp_path, pod(["caddy"], spec=spec, securityContext=own), layer)
+
+
+@pytest.mark.parametrize(
+    ("bits", "own", "fits_"),
+    [
+        (LOW, {}, True),
+        (LOW, {"capabilities": {"drop": ["ALL"]}}, False),
+        (LOW, {"capabilities": {"drop": ["all"]}, "runAsUser": 1000}, False),
+        (LOW, {"capabilities": {"drop": ["CAP_NET_BIND_SERVICE"]}}, False),
+        (LOW, {"capabilities": {"drop": ["CHOWN"]}}, True),
+        (LOW, {"capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}}, True),
+        (LOW, {"capabilities": {"drop": ["ALL"], "add": ["ALL"]}}, False),
+        (LOW | LOCK, {}, False),
+        (LOCK, {"capabilities": {"add": ["IPC_LOCK"]}}, True),
+        (LOCK, {"capabilities": {"add": ["ALL"]}}, True),
+        (LOCK, {"capabilities": {"add": ["ALL"], "drop": ["IPC_LOCK"]}}, False),
+        (LOCK, {"privileged": True, "capabilities": {"drop": ["ALL"]}}, True),
+        (1 << 39, {}, False),  # BPF, in the second half of the attribute
+        (RAW, {"capabilities": {"add": ["NET_RAW"]}}, True),
+    ],
+)
+def test_a_program_that_asks_for_a_capability_the_container_may_not_have(
+    tmp_path: Path, bits: int, own: Obj, fits_: bool
+) -> None:
+    r = _caps(tmp_path, capable(bits), **own)
+    assert ids(r) == ([] if fits_ else ["command-capability"]), said(r)
+    assert r["verdict"] == ("fits" if fits_ else "does-not-fit")
+
+
+def test_what_the_two_runtimes_differ_on_is_open(tmp_path: Path) -> None:
+    r = _caps(tmp_path, capable(RAW))
+    assert (r["verdict"], ids(r)) == ("not-determined", []) and "CRI-O" in said(r)
+    assert ids(_caps(tmp_path / "b", capable(RAW), capabilities={"drop": ["ALL"]})) == ["command-capability"]
+
+
+def test_only_from_its_start_does_it_need_them(tmp_path: Path) -> None:
+    drop: Obj = {"capabilities": {"drop": ["ALL"]}}
+    assert _caps(tmp_path, capable(LOW, effective=False), **drop)["verdict"] == "fits"
+    assert _caps(tmp_path / "none", capable(0), **drop)["verdict"] == "fits"
+    r = _caps(tmp_path / "b", capable(LOW), runAsUser=1000, allowPrivilegeEscalation=False)
+    assert r["verdict"] == "fits" and "starts without the capabilities of its file (NET_BIND_SERVICE)" in said(r)
+
+
+def test_capabilities_for_another_user_namespace(tmp_path: Path) -> None:
+    drop: Obj = {"capabilities": {"drop": ["ALL"]}}
+    assert _caps(tmp_path, capable(LOW, root=100000), **drop)["verdict"] == "fits"
+    assert _caps(tmp_path / "b", capable(LOW, root=100000), {"hostUsers": False}, **drop)["verdict"] == "not-determined"
+    assert ids(_caps(tmp_path / "c", capable(LOW, root=0), **drop)) == ["command-capability"]
+
+
+@pytest.mark.parametrize(
+    "raw", [b"", b"\x01", capable(LOW)[:-1], b"\x00\x00\x00\x04" + bytes(16), capable(LOW) + b"\0"]
+)
+def test_a_form_no_kernel_stores_is_open(tmp_path: Path, raw: bytes) -> None:
+    r = _caps(tmp_path, raw)
+    assert (r["verdict"], ids(r)) == ("not-determined", []), said(r)
+
+
+def test_the_file_that_counts(tmp_path: Path) -> None:
+    """The last layer's file, both names of one file, and of a script its interpreter."""
+    first: list[Entry] = [("usr/local/bin/caddy", Capable(elf(), capable(LOW)), 0o755)]
+    p = pod(["caddy"], securityContext={"capabilities": {"drop": ["ALL"]}})
+    assert run(tmp_path / "a", p, first, [("usr/local/bin/caddy", elf(), 0o755)])["verdict"] == "fits"
+    assert (
+        run(tmp_path / "b", p, first, [("usr/local/bin/other", "= usr/local/bin/caddy")])["verdict"] == "not-determined"
+    )
+    assert run(tmp_path / "c", p, first, [("usr/local/bin/.wh.caddy", "")], [first[0]])["verdict"] == "does-not-fit"
+    script: list[Entry] = [("usr/local/bin/job", "#!/usr/local/bin/caddy\n", 0o755)]
+    p["spec"]["containers"][0]["command"] = ["job"]
+    assert ids(run(tmp_path / "d", p, first, script)) == ["command-capability"]
+    own: list[Entry] = [("usr/local/bin/job", Capable(b"#!/bin/sh\n", capable(LOW)), 0o755)]
+    assert run(tmp_path / "e", p, own)["verdict"] == "fits"

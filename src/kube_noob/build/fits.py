@@ -8,6 +8,8 @@ reads the image from an OCI layout on disk, the pods from manifests, and says fo
   and working directory), and may be run by the container's user;
 - whether what that program needs to start is there: the interpreter of a script's first line, a binary's dynamic
   loader, and a binary for the node's processor;
+- whether the container may hold every capability that the program's file asks for (G652): the kernel does not start
+  one that asks for more;
 - the same for the programs of its exec probes and lifecycle hooks, and for the one program that a ``sh -c`` line runs;
 - whether the user it runs as exists, and whether ``runAsNonRoot`` can be shown for it as the kubelet asks.
 
@@ -26,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-from kube_noob.build import oci
+from kube_noob.build import filecaps, oci
 
 Obj = dict[str, Any]
 
@@ -616,6 +618,49 @@ class _Judge:
             self.open(what, f"{what}: which loader /{file} asks for, because the file does not show it")
         elif loader:
             self._needs(what, then, severity, said, file, loader, "is linked against", "another libc")
+        self._capabilities(what, then, severity, file, said)
+
+    def _capabilities(self, what: str, then: str, severity: str, file: str, said: str) -> None:
+        """Whether the kernel starts a program whose file has capabilities (``bprm_caps_from_vfs_caps``)."""
+        if file not in self.fs.caps:
+            return
+        raw = self.fs.caps[file]
+        caps = filecaps.decode(raw) if raw is not None else None
+        if caps is None or (caps.root and self.box.pod.get("hostUsers") is False):
+            why = (
+                "in a form that not every node takes" if raw is not None and caps is None else
+                "which a second name of the file may have cost it" if caps is None else
+                "which are for one user namespace")  # fmt: skip
+            self.open(what, f"{what}: whether /{file} starts, because its file has capabilities, {why}")
+            return
+        if caps.root:
+            return  # for another user namespace than any container here has: the kernel passes over them
+        lacks, on_crio = (
+            caps.permitted - filecaps.bounding(self.box.spec, d) for d in (filecaps.CONTAINERD_CAPS, filecaps.CRIO_CAPS)
+        )
+        own = _dict(self.box.spec.get("securityContext"))
+        if caps.effective and lacks:
+            names = filecaps.named(lacks)
+            port = " A program that needs it only for a port below 1024 can listen on a higher one instead." * (
+                "NET_BIND_SERVICE" in lacks
+            )
+            self.find(
+                f"{what}-capability", severity, f"{said}, which needs {names}, and the container has it not: {then}",
+                f"The file /{file} has the capabilities {filecaps.named(caps.permitted)} and asks for them from its "
+                "start. The kernel does not start it without them: operation not permitted.",
+                f"Put {names} under capabilities.add, or take it off the file in the image (setcap -r /{file}).{port}",
+            )  # fmt: skip
+        elif caps.effective and on_crio:
+            self.open(
+                what,
+                f"{what}: whether /{file} starts: its file asks for {filecaps.named(on_crio)}, which containerd gives "
+                "every container and CRI-O, the runtime of OpenShift, does not",
+            )
+        elif own.get("allowPrivilegeEscalation") is False and self.user.uid and caps.permitted:
+            self.box.notes.append(
+                f"/{file} starts without the capabilities of its file ({filecaps.named(caps.permitted)}), because "
+                "allowPrivilegeEscalation is false"
+            )
 
     def _script(
         self, what: str, then: str, severity: str, file: str, said: str, found: tuple[str, str], depth: int

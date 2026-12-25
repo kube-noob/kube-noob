@@ -38,9 +38,20 @@ def _blob(root: Path, data: bytes) -> str:
     return f"sha256:{name}"
 
 
+class Capable(bytes):
+    """A program whose file carries capabilities: the bytes of the program, and the attribute as a layer holds it."""
+
+    raw: bytes
+
+    def __new__(cls, data: bytes, raw: bytes) -> Capable:
+        made = super().__new__(cls, data)
+        made.raw = raw
+        return made
+
+
 def _tar(entries: list[Entry]) -> bytes:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
+    with tarfile.open(fileobj=buf, mode="w", errors="surrogateescape") as tar:
         for name, held, *more in entries:
             info = tarfile.TarInfo(name)
             info.mode, info.uid, info.gid = (*more, 0, 0)[:3] if more else (0o644, 0, 0)
@@ -54,6 +65,8 @@ def _tar(entries: list[Entry]) -> bytes:
             else:
                 data = held.encode() if isinstance(held, str) else held
                 info.size = len(data)
+            if isinstance(held, Capable):
+                info.pax_headers = {"SCHILY.xattr.security.capability": held.raw.decode("utf-8", "surrogateescape")}
             tar.addfile(info, io.BytesIO(data))
     return gzip.compress(buf.getvalue(), mtime=0)
 
@@ -752,3 +765,176 @@ def test_a_checkpoint_is_not_an_image(tmp_path: Path, where: str, key: str) -> N
 
 def test_other_annotations_say_nothing(tmp_path: Path) -> None:
     assert keys(contents.report(annotated(tmp_path, "manifest", "org.opencontainers.image.created"), today=TODAY)) == []
+
+
+# -- what was put in, and what was left behind (G652) ----------------------------------------------
+
+
+def _attribute(bits: int, effective: bool = True, root: int = -1) -> bytes:
+    held = struct.pack("<5I", (0x02000000 if root < 0 else 0x03000000) | effective, bits & 0xFFFFFFFF, 0, bits >> 32, 0)
+    return held if root < 0 else held + struct.pack("<I", root)
+
+
+SHIPPED: list[Entry] = [DEBIAN, STATUS, *LISTS]
+CHOWN, SETUID, RAW, LOCK = 1, 1 << 7, 1 << 13, 1 << 14
+
+
+def capable(path: str, bits: int, **more: Any) -> Entry:
+    return (path, Capable(b"\x7fELF", _attribute(bits, **more)), 0o755)
+
+
+def test_a_program_that_makes_its_caller_root_by_a_capability(tmp_path: Path) -> None:
+    r = run(tmp_path, SHIPPED, [capable("usr/bin/python3", SETUID | RAW)])
+    assert keys(r) == ["file-caps:/usr/bin/python3@SETUID"]
+    f = r["images"][0]["findings"][0]
+    assert f["severity"] == "high" and "NET_RAW, SETUID" in f["detail"] and "No package owns it" in f["detail"]
+    assert run(tmp_path / "b", SHIPPED, [capable("usr/bin/python3", SETUID)], accept=keys(r))["verdict"] == "ok"
+    more = run(tmp_path / "c", SHIPPED, [capable("usr/bin/python3", SETUID | CHOWN)], accept=keys(r))
+    assert keys(more) == ["file-caps:/usr/bin/python3@CHOWN+SETUID"]  # what was accepted was less
+    later = run(tmp_path / "d", SHIPPED, [capable("usr/bin/python3", SETUID, effective=False)])
+    assert kinds(later) == ["file-caps"]  # whoever runs an interpreter can raise it
+    packaged = run(tmp_path / "e", SHIPPED, [capable("bin/su", SETUID)])
+    assert "nothing here says that it gave it this" in packaged["images"][0]["findings"][0]["detail"]
+
+
+def test_capabilities_that_give_no_power_are_told(tmp_path: Path) -> None:
+    given = [capable("bin/ping", RAW), capable("bin/vault", LOCK), capable("bin/odd", SETUID, root=100000)]
+    r = run(tmp_path, SHIPPED, given, [("bin/not-run", Capable(b"x", _attribute(SETUID)), 0o644)])
+    assert r["verdict"] == "ok", keys(r)
+    assert "1 program(s) with capabilities of their own: /bin/ping (NET_RAW)" in notes(r)
+    assert "runs only in a pod that adds what it asks for from its start: /bin/vault (IPC_LOCK)" in notes(r)
+    assert "the capabilities of /bin/odd" in notes(r) and "not-run" not in notes(r)
+    odd = run(tmp_path / "b", SHIPPED, [("bin/x", Capable(b"x", b"\x01\x02"), 0o755)])
+    assert "may not take the capabilities of /bin/x" in notes(odd)
+
+
+def test_what_a_package_gives_its_own_program_is_no_finding(tmp_path: Path) -> None:
+    uidmap = ("var/lib/dpkg/info/uidmap.list", "/usr/bin/newuidmap\n")
+    status = ("var/lib/dpkg/status", str(STATUS[1]) + "\n" + STANZA.format("uidmap"))
+    r = run(tmp_path, SHIPPED, [uidmap, status, capable("usr/bin/newuidmap", SETUID)])
+    assert r["verdict"] == "ok" and "newuidmap (SETUID)" in notes(r)
+    assert kinds(run(tmp_path / "b", SHIPPED, [capable("usr/bin/newuidmap", SETUID)])) == ["file-caps"]
+
+
+@pytest.mark.parametrize("name", ["PATH", "LD_LIBRARY_PATH"])
+@pytest.mark.parametrize("value", ["/usr/bin:", ":/usr/bin", "/usr/bin::/bin", "/usr/bin:.", "/usr/bin:sub/.."])
+def test_a_place_that_is_the_current_directory(tmp_path: Path, name: str, value: str) -> None:
+    env = {"Env": [f"{name}={value}"], "WorkingDir": "/srv"}
+    r = run(tmp_path, SHIPPED, [("srv", None, 0o777), ("srv/sub", None)], **env)
+    assert keys(r) == [f"relative:{name}"]
+    closed = run(tmp_path / "b", SHIPPED, [("srv", None, 0o755), ("srv/sub", None)], **env)
+    assert closed["verdict"] == "ok" and "whatever directory" in notes(closed)
+    absolute = run(tmp_path / "c", SHIPPED, [("srv", None, 0o777)], Env=[f"{name}=/usr/bin:/bin"], WorkingDir="/srv")
+    assert absolute["verdict"] == "ok" and "whatever directory" not in notes(absolute)
+
+
+def test_musl_takes_no_library_from_the_current_directory(tmp_path: Path) -> None:
+    env = {"Env": ["LD_LIBRARY_PATH=/x:"], "WorkingDir": "/srv"}
+    musl: list[Entry] = [("srv", None, 0o777), ("lib/ld-musl-x86_64.so.1", "x", 0o755)]
+    assert run(tmp_path, SHIPPED, musl, **env)["verdict"] == "ok"
+    r = run(tmp_path / "b", SHIPPED, [*musl, ("etc/ld.so.preload", "/usr/lib/x.so\n")])
+    assert r["verdict"] == "ok" and "its libc does not read" in notes(r)
+
+
+def test_libraries_from_a_directory_open_to_all(tmp_path: Path) -> None:
+    r = run(tmp_path, SHIPPED, [("opt/lib", None, 0o777)], Env=["LD_LIBRARY_PATH=/opt/lib:/usr/lib"])
+    assert keys(r) == ["library-path:/opt/lib"]
+
+
+def test_a_library_loaded_into_every_program(tmp_path: Path) -> None:
+    lib: Entry = ("usr/lib/hook.so", "x", 0o755)
+    r = run(tmp_path, SHIPPED, [lib, ("etc/ld.so.preload", "# note\n/usr/lib/hook.so\n")])
+    assert keys(r) == ["loaded:/usr/lib/hook.so"] and r["images"][0]["findings"][0]["severity"] == "high"
+    by_env = run(tmp_path / "b", SHIPPED, [lib], Env=["LD_PRELOAD=/usr/lib/hook.so"])
+    assert [f["severity"] for f in by_env["images"][0]["findings"]] == ["medium"]
+    loose = run(tmp_path / "c", SHIPPED, [("tmp", None, 0o1777), ("tmp/a.so", "x")], Env=["LD_PRELOAD=/tmp/a.so"])
+    assert [f["severity"] for f in loose["images"][0]["findings"]] == ["high"]
+    owned = run(tmp_path / "d", SHIPPED, [("lib/libc.so.6", "x")], Env=["LD_PRELOAD=/lib/libc.so.6"])
+    assert owned["verdict"] == "ok" and "a package owns it" in notes(owned)
+    gone = run(tmp_path / "e", SHIPPED, Env=["LD_PRELOAD=/none.so libx.so"])
+    assert gone["verdict"] == "ok" and "/none.so, which is not in the image" in notes(gone) and "libx.so" in notes(gone)
+    taken_back = run(
+        tmp_path / "f", SHIPPED, [lib, ("etc/ld.so.preload", "/usr/lib/hook.so")], [("etc/.wh.ld.so.preload", "")]
+    )
+    assert taken_back["verdict"] == "ok"
+
+
+GIT: list[Entry] = [
+    ("app/.git", None), ("app/.git/HEAD", "ref: refs/heads/main\n"), ("app/.git/objects/ab/cdef", "x"),
+    ("app/.git/config", '[remote "origin"]\n\turl = https://github.com/acme/app\n'),
+]  # fmt: skip
+
+
+def test_a_repository_left_in_an_image(tmp_path: Path) -> None:
+    r = run(tmp_path, SHIPPED, GIT)
+    assert keys(r) == ["git:/app/.git"] and "later layer" not in r["images"][0]["findings"][0]["detail"]
+    hidden = run(tmp_path / "b", SHIPPED, GIT, [("app/.wh..git", "")])
+    assert keys(hidden) == ["git:/app/.git"]
+    assert "whoever pulls the image can still read it" in hidden["images"][0]["findings"][0]["detail"]
+    head = run(tmp_path / "c", SHIPPED, [GIT[1], ("app/.git/refs/heads/main", "x"), ("app/.gitignore", "x")])
+    assert head["verdict"] == "ok"  # the name of the commit, for a version string
+
+
+@pytest.mark.parametrize(
+    ("config", "held"),
+    [
+        ("[remote]\n\turl = https://x-access-token:ghs_abcdefabcdef@github.com/a/b\n", True),
+        ("[remote]\n\turl = https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b\n", True),
+        ('[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic eDp5\n', True),
+        ("[remote]\n\turl = https://me@example.com/a/b\n", False),
+        ("[remote]\n\turl = git@github.com:a/b.git\n", False),
+        ("[remote]\n\turl = ssh://git@github.com:22/a/b.git\n", False),
+        ("[remote]\n\turl = https://example.com:8443/a@b\n", False),
+    ],
+)
+def test_the_login_in_a_repositorys_settings(tmp_path: Path, config: str, held: bool) -> None:
+    for n, path in enumerate(("app/.git/config", "app/.git/modules/lib/config")):
+        r = run(tmp_path / str(n), SHIPPED, [(path, config)], [("app/.wh..git", "")])
+        assert keys(r) == (["git-login:/app/.git"] if held else [])
+        assert "ghs_" not in json.dumps(r) and "ghp_" not in json.dumps(r) and "eDp5" not in json.dumps(r)
+
+
+def test_the_state_of_terraform(tmp_path: Path) -> None:
+    state = '{"version": 4, "lineage": "x", "resources": [{"type": "aws_db_instance"}]}'
+    r = run(tmp_path, SHIPPED, [("infra/terraform.tfstate", state)], [("infra/.wh.terraform.tfstate", "")])
+    assert keys(r) == ["state:/infra/terraform.tfstate"] and "still read it" in r["images"][0]["findings"][0]["detail"]
+    over = run(tmp_path / "b", SHIPPED, [("infra/terraform.tfstate", state)], [("infra/terraform.tfstate", "")])
+    assert keys(over) == ["state:/infra/terraform.tfstate"]
+    assert "deletes or replaces" in over["images"][0]["findings"][0]["detail"]
+    for n, (path, held) in enumerate(
+        {
+            "infra/terraform.tfstate": '{"version": 4, "lineage": "x", "resources": []}',
+            "infra/a.tfstate": '{"lineage": "x", "encrypted_data": "eA==", "resources": [1]}',
+            "src/testdata/a.tfstate": state,
+        }.items()
+    ):
+        assert run(tmp_path / f"c{n}", SHIPPED, [(path, held)])["verdict"] == "ok"
+
+
+def test_what_somebody_typed_is_told(tmp_path: Path) -> None:
+    r = run(tmp_path, SHIPPED, [("root/.bash_history", "mysql -pX\n"), ("home/a/.ash_history", "")])
+    assert r["verdict"] == "ok" and "what somebody typed is in it: /root/.bash_history" in notes(r)
+
+
+def test_many_left_behind_are_told_and_accepted_as_they_are(tmp_path: Path) -> None:
+    def of(n: int, name: str = "m", accept: Any = ()) -> dict[str, Any]:
+        login = "[remote]\n\turl = https://a:bcdefgh@example.com/x\n"
+        layer: list[Entry] = [(f"m/{i:02}/.git/objects/ab/c", "x") for i in range(n)]
+        layer += [(f"{name}/{i:02}/.git/config", login) for i in range(n)]
+        layer += [capable(f"bin/{name}{i:02}", SETUID) for i in range(n)]
+        return run(tmp_path / f"{name}{n}{bool(accept)}", SHIPPED, layer, accept=accept)
+
+    r = of(30)
+    assert len(keys(r)) == 63 and len([k for k in keys(r) if ":more@" in k]) == 3
+    assert of(30, accept=keys(r))["verdict"] == "ok"
+    assert [k.partition("@")[0] for k in keys(of(31, accept=keys(r)))] == [
+        "file-caps:more",
+        "git-login:more",
+        "git:more",
+    ]
+
+
+def test_a_name_that_is_no_text(tmp_path: Path) -> None:
+    layer: list[Entry] = [(f"m/\udcff{i}/.git/objects/ab/c", "x") for i in range(30)]
+    r = run(tmp_path, SHIPPED, [*layer, *(capable(f"bin/\udcff{i}", SETUID) for i in range(30))])
+    assert len(keys(r)) == 42 and json.dumps(r).encode()

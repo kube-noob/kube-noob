@@ -5,8 +5,8 @@ Usage (in CI, with Docker): python scripts/image_contents_test.py IMAGE...
 Each image is saved to disk and read there. Then it answers for itself: how many packages its own package manager lists,
 and which setuid and setgid programs are in the filesystem Docker makes of it (`docker export`). The two must agree, and
 nothing may be found in an image as its distribution ships it. From each image with a shell it then builds one whose
-package records a later layer removes, and one with a setuid program nobody packaged: the command must exit 1 and name
-exactly that. The results are GitHub annotations.
+package records a later layer removes, one with a setuid program nobody packaged, and one with a repository that a later
+layer deletes: the command must exit 1 and name exactly that. The results are GitHub annotations.
 """
 
 from __future__ import annotations
@@ -22,7 +22,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from kube_noob.build import contents, oci
+from kube_noob.build import baked, contents, oci
+from kube_noob.build.filecaps import RECORD
 from kube_noob.cli import main as kube_noob
 
 DOCKER = shutil.which("docker") or "docker"
@@ -62,18 +63,17 @@ def ask(layout: Path) -> tuple[int, dict[str, Any]]:
     return code, json.loads(said.getvalue())
 
 
-def raised(image: str) -> set[str]:
-    """The setuid and setgid programs of the filesystem Docker makes of the image."""
+def raised(image: str) -> tuple[set[str], set[str]]:
+    """The setuid and setgid programs of the filesystem Docker makes of the image, and its files with capabilities."""
     box = docker("create", image, "none").strip()
     with (
         subprocess.Popen([DOCKER, "export", box], stdout=subprocess.PIPE) as sent,
         tarfile.open(fileobj=sent.stdout, mode="r|") as tar,
     ):
-        out = {
-            "/" + m.name.lstrip("./") for m in tar if (m.isfile() or m.islnk()) and m.mode & 0o6000 and m.mode & 0o111
-        }
+        files = [m for m in tar if m.isfile() or m.islnk()]
     docker("rm", box)
-    return out
+    up = {"/" + m.name.lstrip("./") for m in files if m.mode & 0o6000 and m.mode & 0o111}
+    return up, {"/" + m.name.lstrip("./") for m in files if RECORD in m.pax_headers}
 
 
 def main(images: list[str]) -> int:
@@ -90,14 +90,16 @@ def main(images: list[str]) -> int:
         for n, image in enumerate(images):
             layout = save(image, folder)
             code, report = ask(layout)
-            one, fs = report["images"][0], next(oci.each(layout, contents._wanted))
+            one, fs = report["images"][0], next(oci.each(layout, contents._wanted, trace=baked.followed))
             packages = one["packages"]
             shown = f"exit {code}, {one['system']}, {packages}, findings {[f['acceptAs'] for f in one['findings']]}"
             open_ = [u["what"] for u in one["notDetermined"]]
             expect(image, "as shipped", code == 0, f"{shown}, not determined {open_}, not read {fs.not_read}")
             read = {f"/{p}" for p, runs in fs.files.items() if runs and fs.meta[p][0] & 0o6000}
-            real = raised(image)
+            real, capable = raised(image)
             expect(image, "setuid", read == real, f"read {sorted(read)}, it has {sorted(real)}")
+            carried = {f"/{p}" for p in fs.caps if p in fs.files}
+            expect(image, "capabilities", carried == capable, f"read {sorted(carried)}, it has {sorted(capable)}")
             if not fs.has_shell:
                 expect(image, "packages", bool(packages["count"]), f"read {packages['count']}; it has no shell to ask")
                 continue
@@ -107,6 +109,11 @@ def main(images: list[str]) -> int:
             for title, step, wanted in (
                 ("records removed", f"rm -rf {RECORDS}", "no-records"),
                 ("setuid added", f"cp /bin/cat {UP} && chmod 4755 {UP}", f"raised:{UP}"),
+                (
+                    "history left behind",
+                    "mkdir -p /app/.git/objects/ab && echo x > /app/.git/objects/ab/c\nRUN rm -rf /app",
+                    "git:/app/.git",
+                ),
             ):
                 name = f"kn-contents-{n}-{wanted.partition(':')[0]}"
                 docker("build", "-q", "-t", name, "-", stdin=f"FROM {image}\nUSER 0\nRUN {step}\n")

@@ -34,8 +34,22 @@ RUN adduser -D -u 1000 app && addgroup -g 2000 more && addgroup app more \\
  && cp /srv/bin/static /app/shut && chmod 0644 /app/shut && chmod 0711 /srv/bin/unread \\
  && cp /srv/bin/ok /srv/bin/zero && chmod 0750 /srv/bin/zero && ln -s /app/static /srv/bin/link \\
  && ln -s /nowhere /srv/bin/broken
+RUN cd /srv/bin && for f in low later far; do cp static caps-$f; done && cp /bin/busybox caps-sh \
+ && ./give caps-low 1 10 && ./give caps-later 0 10 && ./give caps-far 1 14 && ./give caps-sh 1 0 \
+ && ln caps-low caps-twin && rm give
 ENV PATH=/srv/bin:/bin:/usr/bin
 WORKDIR /srv
+"""
+#: What setcap does, for an image that has none: give a file one capability, from its start (1) or not (0)
+GIVE = """#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/xattr.h>
+int main(int n, char **a) {
+  uint32_t v[5] = {0x02000000u | (n > 3 && atoi(a[2])), n > 3 ? 1u << atoi(a[3]) : 0, 0, 0, 0};
+  if (n < 4 || setxattr(a[1], "security.capability", v, sizeof v, 0)) { perror("give"); return 1; }
+  return 0;
+}
 """
 #: What each image adds to the first one
 IMAGES = {
@@ -66,6 +80,8 @@ def files(home: Path) -> None:
     at = home / "files"
     at.mkdir()
     (home / "ok.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    (home / "give.c").write_text(GIVE, encoding="utf-8")
+    run("gcc", "-static", "-o", str(at / "give"), "give.c", cwd=home)
     run("gcc", "-static", "-o", str(at / "static"), "ok.c", cwd=home)
     run("gcc", "-o", str(at / "linked"), "ok.c", cwd=home)
     other = bytearray((at / "static").read_bytes())
@@ -81,6 +97,7 @@ def files(home: Path) -> None:
         "empty": "",
     }
     texts |= {"by-shut": "#!/app/shut\n", "by-linked": "#!/app/linked\n", "by-other": "#!/srv/bin/other\n"}
+    texts |= {"by-caps": "#!/srv/bin/caps-sh sh\nexit 0\n"}
     texts |= {"env-more": "#!/usr/bin/env sh -e\nexit 0\n", "env-linked": "#!/usr/bin/env linked\n"}
     texts |= {"by-self": "#!/srv/bin/by-self\n", "no-name": "#!\n", "tab": "#!/bin/sh\x0b-e\nexit 0\n"}
     for name, text in texts.items():
@@ -92,6 +109,9 @@ def cases() -> dict[str, tuple[str, Obj]]:
 
     def user(uid: int, **more: Any) -> Obj:
         return {"securityContext": {"runAsUser": uid, **more}}
+
+    def caps(uid: int | None = None, **asked: list[str]) -> Obj:
+        return {"securityContext": {"capabilities": asked, **({} if uid is None else {"runAsUser": uid})}}
 
     def ready(*command: str, probe: str = "readinessProbe") -> Obj:
         return {"command": WAITS, probe: {"exec": {"command": list(command)}, "periodSeconds": 1}}
@@ -114,6 +134,22 @@ def cases() -> dict[str, tuple[str, Obj]]:
     }  # fmt: skip
     out: dict[str, tuple[str, Obj]] = {k: ("base", {"command": v}) for k, v in commands.items()}
     out |= {
+        "cap": ("base", {"command": ["caps-low"]}),
+        "cap-dropped": ("base", {"command": ["caps-low"], **caps(drop=["ALL"])}),
+        "cap-dropped-alone": ("base", {"command": ["caps-low"], **caps(drop=["NET_BIND_SERVICE"])}),
+        "cap-dropped-another": ("base", {"command": ["caps-low"], **caps(drop=["CHOWN"])}),
+        "cap-given-back": ("base", {"command": ["caps-low"], **caps(drop=["ALL"], add=["NET_BIND_SERVICE"])}),
+        "cap-by-user": ("base", {"command": ["caps-low"], **user(1000)}),
+        "cap-by-user-dropped": ("base", {"command": ["caps-low"], **caps(1000, drop=["ALL"])}),
+        "cap-no-new-rights": ("base", {"command": ["caps-low"], **user(1000, allowPrivilegeEscalation=False)}),
+        "cap-not-from-start": ("base", {"command": ["caps-later"], **caps(drop=["ALL"])}),
+        "cap-not-by-default": ("base", {"command": ["caps-far"]}),
+        "cap-added": ("base", {"command": ["caps-far"], **caps(add=["IPC_LOCK"])}),
+        "cap-privileged": ("base", {"command": ["caps-far"], "securityContext": {"privileged": True}}),
+        "cap-other-name": ("base", {"command": ["caps-twin"], **caps(drop=["ALL"])}),
+        "cap-in-shell": ("base", {"command": ["sh", "-c", "caps-low"], **caps(drop=["ALL"])}),
+        "cap-interpreter": ("base", {"command": ["by-caps"]}),
+        "cap-interpreter-dropped": ("base", {"command": ["by-caps"], **caps(drop=["ALL"])}),
         "own-path": ("base", {"command": ["ok"], "env": path}),
         "own-path-found": ("base", {"command": ["true"], "env": path}),
         "mine": ("base", {"command": ["mine"], **user(1000)}),

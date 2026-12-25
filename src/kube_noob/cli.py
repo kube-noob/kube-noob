@@ -2897,9 +2897,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "contents",
         help="What is in an image on disk, and whether a scanner that calls it clean had anything to read",
         description="Reads the final filesystem of a built image: whether its package records are there, whether its "
-        "operating system still gets security updates, which setuid programs no package owns, and which programs "
-        "anybody in the container may rewrite. It names no CVE and runs nothing of the image. Get the layout with "
-        "skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | tar -x -C DIR. Exit codes: 0 nothing found, 1 at "
+        "operating system still gets security updates, which programs have more rights than their caller, what the "
+        "build left behind in any layer, and which programs anybody in the container may rewrite. It names no CVE and "
+        "runs nothing of the image. Get the layout with skopeo copy docker://IMAGE oci:DIR, or docker save IMAGE | "
+        "tar -x -C DIR. Exit codes: 0 nothing found, 1 at "
         "least one finding, 2 a usage error, 5 not determined. Example: kube-noob build contents --image-layout img/",
     )
     bco.add_argument("--image-layout", required=True, help="an OCI image layout directory of the built image")

@@ -11,7 +11,9 @@ layout on disk and says:
 - which programs run with more rights than whoever starts them (setuid and setgid) and belong to no package;
 - which programs, and directories on PATH, anybody in the container may rewrite;
 - whether it carries something the node's runtime acts on: a label in the names containerd keeps for itself, or the
-  annotation of a checkpoint (G641).
+  annotation of a checkpoint (G641);
+- which programs carry capabilities, what its variables load into every program, and what the build left behind, in the
+  layers under the last one too (G652, `baked`).
 
 It is not a vulnerability scanner and names no CVE. Nothing is extracted, and nothing in the image is run.
 """
@@ -21,11 +23,11 @@ from __future__ import annotations
 import hashlib
 import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from kube_noob.build import oci, rpmdb
 from kube_noob.build.os_support import ROLLING, SOURCES, SUPPORT, release
@@ -98,9 +100,11 @@ class _Report:
         self.unsettled.append({"key": key, "what": what})
 
 
-def _wanted(path: str) -> bool:
-    return (
-        path in {_DPKG, _DIVERSIONS, "etc/passwd", *_APK, *_RPM, *_OS_RELEASE}
+def _wanted(path: str) -> bool | Callable[[IO[bytes]], bytes]:
+    from kube_noob.build.baked import PRELOAD, reader
+
+    return reader(path) or (
+        path in {_DPKG, _DIVERSIONS, "etc/passwd", PRELOAD, *_APK, *_RPM, *_OS_RELEASE}
         or path.startswith(_DPKG_D)
         or (path.startswith(_DPKG_LISTS) and path.endswith(".list"))
     )
@@ -242,7 +246,8 @@ def _named(names: list[str]) -> str:
     """A list as part of a key: whole when it is short, else its first names and a digest of them all."""
     if len(names) <= 3:
         return ", ".join(names)
-    return f"{names[0]} and {len(names) - 1} more ({hashlib.sha256(chr(10).join(names).encode()).hexdigest()[:8]})"
+    held = "\n".join(names).encode("utf-8", "surrogatepass")
+    return f"{names[0]} and {len(names) - 1} more ({hashlib.sha256(held).hexdigest()[:8]})"
 
 
 def _family(system: dict[str, str]) -> str:
@@ -519,13 +524,14 @@ def report(
 ) -> dict[str, Any]:
     """Every image a pod could run from this layout, or the one of ``platform``. ``accepted`` is what somebody looked
     into, exactly as the report prints it."""
+    from kube_noob.build.baked import VARIABLES, followed
     from kube_noob.sanitize import visible
 
     today = today or datetime.now(UTC).date()
     absent: list[str] = []
     others: list[str] = []
     rows = []
-    for fs in oci.each(layout, _wanted, platform, absent, others):
+    for fs in oci.each(layout, _wanted, platform, absent, others, VARIABLES, followed):
         out = _Report()
         facts = _examine(fs, out, today)
         rows.append((fs.manifest, fs.platform, out, facts))
@@ -579,6 +585,8 @@ def report(
 
 
 def _examine(fs: oci.ImageFiles, out: _Report, today: date) -> dict[str, Any]:
+    from kube_noob.build import baked
+
     system = _os(fs)
     held = None
     if fs.not_read:
@@ -590,6 +598,7 @@ def _examine(fs: oci.ImageFiles, out: _Report, today: date) -> dict[str, Any]:
     _judge_support(system, held, out, today)
     _judge_files(fs, held, out)
     _judge_runtime(fs, out)
+    baked.judge(fs, held.owned if held else None, out)
     if tools := _tools(fs):
         out.notes.append(f"ready for whoever gets in: {'; '.join(tools)}")
     steps = [str(n) for n, h in enumerate(fs.history, 1) if _PIPED.search(h)]
