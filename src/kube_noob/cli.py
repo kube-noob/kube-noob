@@ -6992,6 +6992,7 @@ def _policy_verify_images(a: argparse.Namespace, fmt: str) -> int:
     if a.format != "text":
         _emit(rep, fmt)
         return ki.exit_code(rep)
+    noted: set[str] = set()
     for row in rep["rules"]:
         name = f"{row['policy']} / {row['rule']}"
         if "notCompiled" in row:
@@ -6999,7 +7000,11 @@ def _policy_verify_images(a: argparse.Namespace, fmt: str) -> int:
         elif "notWritten" in row:
             _tprint(sanitize.one_line(f"not written: {name}: {row['notWritten']}"))
         for note in row.get("notes", []):
-            _tprint("    " + sanitize.one_line(f"note: {note}"))
+            # The rule Kyverno writes for a controller has the notes of the rule it is written from: once is enough.
+            line = f"note ({row['policy']} / {row.get('for', row['rule'])}): {note}"
+            if line not in noted:
+                noted.add(line)
+                _tprint(sanitize.one_line(line))
     for r in rep["images"]:
         what = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
         line = f"{r['status']}: {r['image']} of {what} ({r['policy']} / {r['rule']})"

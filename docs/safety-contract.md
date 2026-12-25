@@ -324,6 +324,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_policy_admit` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_policy_compile` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_policy_test` calls `sanitize.one_line`
+- `kube_noob/cli.py` `_policy_verify_images` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_posture_drift` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_vuln_cmd` calls `sanitize.one_line`
@@ -343,6 +344,9 @@ Where it is applied (found in the code):
 - `kube_noob/containment/syscalls.py` `table` calls `sanitize.loads_bounded`
 - `kube_noob/containment/tripwires.py` `_holds_only_the_policies` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/containment/tripwires.py` `_schema` calls `sanitize.loads_bounded`
+- `kube_noob/cosign_verify.py` `_json` calls `sanitize.loads_bounded`
+- `kube_noob/cosign_verify.py` `_json.pairs` calls `sanitize.DuplicateKey`
+- `kube_noob/cosign_verify.py` `_json.pairs` calls `sanitize.unique_keys`
 - `kube_noob/debug/diagnose.py` `_selector` calls `sanitize.loads_bounded`
 - `kube_noob/debug/diagnose.py` `bundle_markdown` calls `sanitize.visible_lines`
 - `kube_noob/debug/diagnose.py` `render_text.shown` calls `sanitize.one_line`

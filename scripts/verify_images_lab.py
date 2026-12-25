@@ -1619,16 +1619,26 @@ def certificate_bundle_cases(lab: Lab, reg: Registry) -> None:
 
 def record(lab: Lab, out: Path) -> None:
     """The layouts the tests read, the public keys and certificates, and what each party said of each case."""
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "layouts").mkdir(parents=True)
-    (out / "trust").mkdir()
+    for part in ("layouts.json", "cases.json", "trust"):
+        if (out / part).is_dir():
+            shutil.rmtree(out / part)
+        elif (out / part).exists():
+            (out / part).unlink()
+    (out / "trust").mkdir(parents=True)
     gone = ("fuzz-", "cfuzz-", "bfuzz-", "bc-fuzz-")
     keep = sorted({c["layout"] for c in lab.cases if not c["layout"].startswith(gone)})
-    for label in keep:
-        shutil.copytree(lab.layouts / label, out / "layouts" / label)
+    # One file for all layouts: each is what cosign save wrote (or a damaged copy), file by file, as text.
+    packed = {
+        label: {
+            str(path.relative_to(lab.layouts / label)): path.read_text()
+            for path in sorted((lab.layouts / label).rglob("*"))
+            if path.is_file()
+        }
+        for label in keep
+    }
+    (out / "layouts.json").write_text(json.dumps(packed, separators=(",", ":"), sort_keys=True) + "\n")
     for label, path in lab.files.items():
-        if label.endswith((".pub", ".crt", ".json")):
+        if label.endswith((".pub", ".crt", ".json")) and not label.startswith("cosign-"):
             shutil.copy(path, out / "trust" / label)
     cases = []
     for c in lab.cases:

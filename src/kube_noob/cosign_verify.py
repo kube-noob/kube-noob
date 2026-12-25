@@ -162,12 +162,19 @@ class ImageEvidence:
     referrers: int = 0
 
 
+_REPOSITORY = re.compile(r"[a-z0-9_./-]{2,255}\Z")
+_REGISTRY = re.compile(r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?\Z")
+
+
 def canonical_repository(text: str) -> str:
-    """A repository as go-containerregistry names it, which is where cosign looks: Docker Hub is
-    ``index.docker.io`` and its one-word images are under ``library/``."""
+    """A repository as go-containerregistry names it (``name.NewRepository``), which is where cosign looks: the
+    first part is a registry if it is ``localhost`` or has a dot or a colon, Docker Hub is ``index.docker.io``, and
+    its one-word images are under ``library/``. A name cosign cannot read is a ValueError."""
     first, slash, rest = text.partition("/")
     if not slash or not ("." in first or ":" in first or first == "localhost"):
         first, rest = "index.docker.io", text
+    if not _REPOSITORY.match(rest) or not _REGISTRY.match(first):
+        raise ValueError("a repository name cosign cannot read")
     if first == "docker.io":
         first = "index.docker.io"
     if first == "index.docker.io" and "/" not in rest:
@@ -200,6 +207,7 @@ class Evidence:
                 self.problems.append(f"{shown}: {exc if isinstance(exc, (Unreadable, ValueError)) else 'unreadable'}")
 
     def get(self, repository: str, digest: str) -> ImageEvidence | None:
+        """The evidence of one image. A repository cosign cannot read is a ValueError."""
         return self.images.get((canonical_repository(repository), digest))
 
     def _blob(self, layout: Path, digest: Any) -> bytes:

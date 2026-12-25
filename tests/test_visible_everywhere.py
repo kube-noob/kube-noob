@@ -766,6 +766,14 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     legacy = {**policy, "spec": {"validationFailureAction": "Enforce", "rules": [held_to]}}
     compiled_from = tmp_path / "legacy.json"
     compiled_from.write_text(json.dumps(legacy))
+    signer = {"keys": {"publicKeys": f"-----BEGIN PUBLIC KEY-----\n{HOSTILE}\n-----END PUBLIC KEY-----"}}
+    images_rule = {"name": HOSTILE, "match": held_to["match"],
+                   "verifyImages": [{"imageReferences": ["*"], "mutateDigest": False,
+                                     "attestors": [{"entries": [signer]}]}]}  # fmt: skip
+    verified_from = tmp_path / "verify-images.json"
+    verified_from.write_text(
+        json.dumps({**policy, "spec": {"validationFailureAction": "Enforce", "rules": [images_rule]}})
+    )
     tested = tmp_path / "kyverno-tests"
     tested.mkdir()
     (tested / "policy.yaml").write_text(json.dumps(legacy))
@@ -777,6 +785,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     )
     return {
         "KP": str(compiled_from),
+        "KV": str(verified_from),
         "KT": str(tested),
         "AW": str(down),
         "AL": str(touched),
@@ -809,6 +818,11 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
 DRIVEN: dict[str, list[list[str]]] = {
     "policy compile": [["-f", "KP"], ["--format", "json", "-f", "KP"], ["-f", "KP", "-o", "OUTY"]],
     "policy admit": [["-p", "KP", "-f", "M"], ["--format", "json", "-p", "KP", "-f", "M"]],
+    "policy verify-images": [
+        ["-p", "KV", "-f", "M"],
+        ["--format", "json", "-p", "KV", "-f", "M"],
+        ["-p", "KV", "-f", "M", "-o", "OUTY"],
+    ],
     "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
     "posture lowered": [["--audit-log", "AW"], ["--format", "json", "--audit-log", "AW"]],
     "decoy check": [["shop/deployer", "--audit-log", "AL"], ["--format", "json", "shop/deployer", "--audit-log", "AL"]],

@@ -88,6 +88,10 @@ def parse_image(text: str) -> Image:
     if digest and not _VALID_DIGEST.match(digest):
         raise BadImage("invalid or unsupported digest")
     tag = found.group(2) or ""
+    first, slash, rest = path.partition("/")
+    if slash and not registry and "_" in first:
+        # A first part with an underscore is no domain to the grammar, and Kyverno calls it the registry all the same.
+        registry, path = first, rest
     return Image(registry, path, tag or ("" if digest else "latest"), digest)
 
 
@@ -337,7 +341,10 @@ def _attestor_set(s: Any, entry: Mapping[str, Any], path: str, attestation: bool
     return AttestorSet(wanted, made)
 
 
-_REQUEST_WORDS = re.compile(r"\b(request|images|serviceAccountName|serviceAccountNamespace|element|target)\b")
+#: A name Kyverno's context holds beside the predicate, at the start of a path (``source.target`` is the predicate's).
+_REQUEST_WORDS = re.compile(
+    r"(?<![\w.])(request|images|serviceAccountName|serviceAccountNamespace|element|elementIndex|target)\b"
+)
 
 
 def _entry(raw: Any, index: int, action: str) -> Entry:
@@ -571,7 +578,9 @@ def _conditions(a: Attestation, statements: list[dict[str, Any]], ctx: Context) 
             return cv.Outcome(UNDETERMINED, cv.PAYLOAD, "a statement of cosign's own first type, which Kyverno "
                                                         "unpacks in a way that is not followed")  # fmt: skip
         try:
-            if not kv.holds(a.conditions, kv.read(predicate), now=now):
+            # ``conditions`` is a list of any/all blocks, and each of them has to hold.
+            blocks = a.conditions if isinstance(a.conditions, list) else [a.conditions]
+            if not all(kv.holds(block, kv.read(predicate), now=now) for block in blocks):
                 return cv.Outcome(FAILED, cv.CONDITION_FALSE, f"attestation checks failed for predicate {a.kind}: a "
                                                               "condition of the rule does not hold")  # fmt: skip
         except kv.NotFollowed as exc:
@@ -588,7 +597,10 @@ def verify_entry(e: Entry, image: Image, digest: str, ctx: Context) -> cv.Outcom
         return cv.Outcome(UNDETERMINED, cv.EVIDENCE, "no evidence directory was given (--evidence)")
     if not digest.startswith("sha256:"):
         return cv.Outcome(UNDETERMINED, cv.EVIDENCE, "a digest that is not sha256, which is not followed")
-    found = ctx.evidence.get(e.repository or image.repository, digest)
+    try:
+        found = ctx.evidence.get(e.repository or image.repository, digest)
+    except ValueError:
+        return cv.Outcome(FAILED, "image reference", f"failed to parse image {image}: cosign cannot read the name")
 
     for s in e.attestors:
         got = _set_outcome(s, lambda a: cv.verify_signatures(found, digest, _run(a.options, ctx)))
@@ -731,7 +743,7 @@ def _images_expression(kinds: Iterable[str]) -> str:
     list is turned into texts before the lists are joined, since their elements are of three types."""
     parts = []
     for path in dict.fromkeys(_spec_path(k) for k in kinds):
-        parts += [f"{path}.?{g}.orValue([]).filter(c, has(c.image)).map(c, c.image)" for g in _GROUPS]
+        parts += [f"{path}.?{g}.orValue([]).filter(c, has(c.image)).map(c, string(c.image))" for g in _GROUPS]
     return f'({" + ".join(parts)}).filter(i, i.trim() != "")'
 
 
@@ -748,9 +760,10 @@ def _reference_expression() -> str:
             '((p + r).startsWith("index.docker.io/") ? (p + r).substring(16) : "")')  # fmt: skip
     canon = ('(p + r).startsWith("docker.io/") || (p + r).startsWith("index.docker.io/") ? '
              '"index.docker.io/" + (h.contains("/") ? h : "library/" + h) : p + r')  # fmt: skip
-    made = ('{"image": i, "name": p + (d != "" ? r + "@" + d : (r == n ? n + ":latest" : n)), "digest": d, '
-            f'"key": ({canon}) + "@" + d, "valid": (p + i).matches({kc.q(REFERENCE)}) && size(p + r) <= {MAX_PATH} && '
-            f'(d == "" || d.matches({kc.q(DIGEST)}))}}')  # fmt: skip
+    # A map of one type of value, which is what the API server's check of an expression asks of a map: ``dyn``.
+    made = ('{"image": dyn(i), "name": dyn(p + (d != "" ? r + "@" + d : (r == n ? n + ":latest" : n))), '
+            f'"digest": dyn(d), "key": dyn(({canon}) + "@" + d), "valid": dyn((p + i).matches({kc.q(REFERENCE)}) && '
+            f'size(p + r) <= {MAX_PATH} && (d == "" || d.matches({kc.q(DIGEST)})))}}')  # fmt: skip
     body = made
     for name, value in (("h", rest), ("r", r), ("p", p), ("f", f), ("d", d), ("n", n)):
         body = kc.let(name, value, body)
@@ -863,7 +876,7 @@ def admission(
         if in_map:
             notes.append(f"entry {e.index}: the {len(listed)} digests are in the ConfigMap {namespace}/"
                          f"{made[0]['metadata']['name']}; whoever may change it decides which images are admitted, "
-                         "and without it every covered image is refused")  # fmt: skip
+                         "and without it every object the rule looks at is refused, whatever its images")  # fmt: skip
         if e.verifies and not e.verify_digest:
             notes.append(f"entry {e.index}: the rule says verifyDigest: false, so Kyverno admits a tag after asking "
                          "the registry what it points to. An API server cannot ask, so the written policy refuses "
