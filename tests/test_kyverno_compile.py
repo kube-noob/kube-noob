@@ -836,3 +836,13 @@ def test_a_new_object_with_the_words_kyverno_reads_its_errors_by_is_refused_on_p
         kc.status(_one(_policy(_rule({"pattern": {"a": "*anchor*"}}))), vap.Request(_probe(a="anchor mismatch")))[0]
         == "pass"
     )
+
+
+def test_a_rule_that_also_mutates_or_asks_for_background_requests_is_refused() -> None:
+    # These refusals once stood behind the return of another function, where nothing reached them.
+    for more, why in (({"mutate": {"patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}}, "a mutate rule"),
+                      ({"generate": {"kind": "ConfigMap"}}, "a generate rule"),
+                      ({"verifyImages": [{"imageReferences": ["*"]}]}, "a verifyImages rule"),
+                      ({"skipBackgroundRequests": False}, "skipBackgroundRequests: false")):  # fmt: skip
+        c = kc.compile_policy(_policy(_rule({"pattern": {"a": "x"}}, **more)))[0]
+        assert not c.objects and c.refused == why, c.refused

@@ -1347,6 +1347,11 @@ def _unsupported(policy: Obj, rule: Obj) -> None:
         raise Refused(f"{given[0]} and {given[1]} in one rule, which Kyverno does not take")
     if validate.get("assert") is not None:
         raise Refused("an assert, which is not compiled")
+    for word in ("verifyImages", "mutate", "generate"):
+        if rule.get(word):
+            raise Refused(f"a {word} rule")
+    if rule.get("skipBackgroundRequests") is False:
+        raise Refused("skipBackgroundRequests: false")
     _kyverno_takes(policy, rule)
 
 
@@ -1429,11 +1434,6 @@ def _matches_nothing(rule: Obj) -> bool:
                 return False
     ours, theirs = wanted.get("annotations"), taken.get("annotations")
     return (ours is None) == (theirs is None) and (ours is None or ours == theirs)
-    for word in ("verifyImages", "mutate", "generate"):
-        if rule.get(word):
-            raise Refused(f"a {word} rule")
-    if rule.get("skipBackgroundRequests") is False:
-        raise Refused("skipBackgroundRequests: false")
 
 
 def _has_variables(value: Any) -> bool:
