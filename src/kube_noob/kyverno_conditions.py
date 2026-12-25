@@ -68,8 +68,46 @@ def _kind(value: Any) -> str:
     return "map" if isinstance(value, dict) else "list"
 
 
-def _go_text(value: Any) -> str | None:
-    """Go's ``fmt.Sprint`` of a text, a number held as a float, or a bool; None for what Kyverno cannot compare."""
+def _is_int64(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and -(2**63) <= value < 2**63
+
+
+def _held(value: Any) -> Any:
+    """What Kyverno makes of a list or a map written in a policy: its whole numbers are integers.
+
+    A single number goes through JSON once more on the way and is a float. A list or a map does not
+    (``DocumentToUntyped``), and keeps the integers Kubernetes' reader of JSON made of it."""
+    if isinstance(value, list):
+        return [_held(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _held(v) for k, v in value.items()}
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2**63 and str(value) != "-0.0":
+        return int(value)
+    return value
+
+
+def _whole_number_in(value: Any) -> bool:
+    if isinstance(value, list | dict):
+        return any(_whole_number_in(v) for v in (value.values() if isinstance(value, dict) else value))
+    return _is_int64(value)
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Go's ``reflect.DeepEqual`` of two literals, to which 1 as an integer is not 1 as a float."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(v, b[k]) for k, v in a.items())
+    return bool(a == b)
+
+
+def _go_text(value: Any, inside: bool = False) -> str | None:
+    """Go's ``fmt.Sprint`` of a text, a number or a bool; None for what Kyverno cannot compare. A number is held as a
+    float, and one ``inside`` a list as `_held` has it."""
+    if inside and _is_int64(value):
+        return str(value)
     if isinstance(value, str):
         return value
     if isinstance(value, bool):
@@ -115,6 +153,11 @@ class Operand:
 
     def surely(self, test: Any) -> bool:
         return self.texts is not None and all(test(t) for t in self.texts)
+
+
+def _no_list(side: Operand) -> bool:
+    """Whether it is surely no list of two or more, so that the order of what it is held to is no matter."""
+    return side.known and (side.lit is None or isinstance(side.lit, bool | int | float) or side.lit in ([], ""))
 
 
 def _is(kind: str, v: str) -> str:
@@ -198,7 +241,9 @@ class _Operators:
         """A number against a text: Kyverno reads the text as a number, as a float where the key is one."""
         k, v = key.cel, value.cel
         sure = self.world.ints == "float" or not key.objnum
-        whole = f"(double({k}) == double(int({k})))" if not sure else ""
+        # As an integer it is whole; as a float it is where it fits one, and past that Kyverno holds the float.
+        fits = f"double({k}) >= -9223372036854775808.0 && double({k}) < 9223372036854775808.0"
+        whole = f"({fits} && double({k}) == double(int({k})))" if not sure else ""
         if value.known:
             text = str(value.lit)
             try:
@@ -266,8 +311,6 @@ class _Operators:
 
     def _no_numbers(self, op: Operand, depth: int = 3) -> str:
         """Whether a map or a list holds no number down to a depth; past it, it is not known and so is no."""
-        if op.known:
-            return "true" if '"n"' not in json.dumps(_shape(op.lit, depth)) else "false"
         return self._numberless(op.cel, depth)
 
     def _numberless(self, v: str, depth: int) -> str:
@@ -285,6 +328,15 @@ class _Operators:
         """Two maps or two lists. Kyverno compares them as Go does, where 1 as an integer is not 1 as a float, and
         where two whole numbers past what a float holds are the same number. Without a number in them it is plain."""
         k, v = key.cel, value.cel
+        if key.known and value.known:
+            return "true" if _same(key.lit, value.lit) else "false"
+        if key.known or value.known:
+            other = value if key.known else key
+            if not _whole_number_in(key.lit if key.known else value.lit):
+                return f"{k} == {v}"
+            # The whole number of the policy is an integer. What it is held to is a float, but for one of the object
+            # after the first rule has run.
+            return "false" if self.world.ints == "float" or not other.objnum else f"({k} == {v} ? {UNDECIDED} : false)"
         plain = f"{self._no_numbers(key)} && {self._no_numbers(value)}"
         if self.world.ints != "float" and (key.objnum or value.objnum):
             return f"({plain} ? {k} == {v} : {UNDECIDED})"
@@ -307,7 +359,7 @@ class _Operators:
         """The texts a literal value stands for as a set, and whether one of them matches anything at all.
         None where Kyverno finds the value to be of a type it cannot use."""
         if isinstance(value, list):
-            texts = [t for t in (_go_text(v) for v in value) if t is not None]
+            texts = [t for t in (_go_text(v, inside=True) for v in value) if t is not None]
         elif isinstance(value, str):
             try:
                 parsed = json.loads(value, parse_constant=_no_constant)
@@ -348,7 +400,7 @@ class _Operators:
                 return found(f"{text} == {other}")
             if vk == "list":
                 if value.known:
-                    texts = [t for t in (_go_text(x) for x in value.lit) if t is not None]
+                    texts = [t for t in (_go_text(x, inside=True) for x in value.lit) if t is not None]
                     # An element that is a map, a list or null is matched only by a key that is all stars: guarded.
                     return found(guard(_or([kc.wildcard(t, text) for t in dict.fromkeys(texts)])))
                 e = self.names.new("e")
@@ -366,7 +418,7 @@ class _Operators:
             raw = str(value.lit)
             first = kc.wildcard(raw, text)
             if kc._operator(raw) == "-":
-                return found(_or([first, kc.leaf(raw, text)]))
+                return found(_or([first, kc.leaf(raw, f"dyn({text})")]))
             usable = self._as_patterns(raw)
             if usable is None:
                 return f"({first} ? 2 : 0)"
@@ -377,6 +429,8 @@ class _Operators:
     def _set_in(self, key: Operand, value: Operand, negated: bool) -> str:
         """``anySetExistsInArray``: a key that is a list, against the value as a set."""
         k, v = key.cel, value.cel
+        if key.known:  # only the texts of its elements are looked at
+            k = "dyn([" + ", ".join(f"dyn({kj.literal(_go_text(x, inside=True))})" for x in key.lit) + "])"
         e = self.names.new("e")
         text = self._text_of(e, key.objnum)
         wild_key = f'{k}.exists({e}, type({e}) == string && ({e}.contains("*") || {e}.contains("?")))'
@@ -454,28 +508,29 @@ def _no_constant(text: str) -> Any:
     raise ValueError(text)
 
 
-def _shape(value: Any, depth: int) -> Any:
-    """A literal with its numbers marked, and whatever lies past the depth marked as one too."""
-    if isinstance(value, bool) or value is None or isinstance(value, str):
-        return ""
-    if isinstance(value, int | float) or depth == 0:
-        return "n"
-    if isinstance(value, list):
-        return [_shape(v, depth - 1) for v in value]
-    return [_shape(v, depth - 1) for v in value.values()]
-
-
+#: By the names Kyverno's own check of a policy takes: it looks at the case, as the operators themselves do not.
 _OPERATORS = {
-    "equals": "equals", "equal": "equals", "notequals": "not_equals", "notequal": "not_equals",
-    "anyin": "any_in", "anynotin": "any_not_in",
+    "Equals": "equals", "Equal": "equals", "NotEquals": "not_equals", "NotEqual": "not_equals",
+    "AnyIn": "any_in", "AnyNotIn": "any_not_in",
 }  # fmt: skip
+_REQUEST_OPERATIONS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
 
 
 class _Conditions:
-    def __init__(self, world: World, names: Any, delete: bool) -> None:
+    def __init__(
+        self,
+        world: World,
+        names: Any,
+        delete: bool,
+        asked: list[tuple[str, str]] | None = None,
+        quirks: list[str] | None = None,
+    ) -> None:
         self.world = world
         self.names = names
         self.delete = delete
+        #: Where each condition is kept as a variable of the policy, by name; None to write them in place.
+        self.asked = asked
+        self.quirks = quirks
         self.ops = _Operators(world, names)
         #: Whether some variable can be a field that is not there, which is an error of the rule.
         self.can_error = False
@@ -483,7 +538,12 @@ class _Conditions:
     def operand(self, raw: Any) -> Operand | Val:
         """A side of a condition: a literal, or the value of the one ``{{ }}`` it is."""
         if not has_variables(raw):
-            return Operand(f"dyn({kj.literal(raw)})", lit=raw, texts=(raw,) if isinstance(raw, str) else None)
+            raw = _held(raw) if isinstance(raw, list | dict) else raw
+            return Operand(
+                f"dyn({kj.literal(raw, whole=isinstance(raw, list | dict))})",
+                lit=raw,
+                texts=(raw,) if isinstance(raw, str) else None,
+            )
         if not isinstance(raw, str) or not _WHOLE.match(raw) or "$(" in raw:
             raise Unwritten("a value with a variable inside a longer text, or inside a list or a map")
         text = raw.replace("{{", "").replace("}}", "").strip(kc._GO_SPACE)
@@ -498,36 +558,85 @@ class _Conditions:
         except kj.JmesSyntaxError as exc:
             raise Unwritten(f"a variable that is no JMESPath Kyverno takes: {exc}") from exc
 
+    def _quirk(self, key: Operand, value: Operand, method: str) -> None:
+        """Say so where a literal can never be found equal to what the object holds, for how Kyverno holds the two."""
+        lit = key.lit if key.known else value.lit
+        if not isinstance(lit, list | dict) or self.world.ints == "int" or self.quirks is None:
+            return
+        if method in {"equals", "not_equals"}:
+            hit = _whole_number_in(lit)
+        else:
+            hit = isinstance(lit, list) and any(_is_int64(v) and abs(v) >= 1_000_000 for v in lit)
+        if hit:
+            shown = json.dumps(lit)
+            self.quirks.append(
+                f"in the first rule it runs, Kyverno 1.19 finds no number of an object equal to one of "
+                f"{shown if len(shown) < 60 else shown[:57] + '...'}, which it holds as integers and not as floats; "
+                "so does this"
+            )
+
+    def _operations(self, key: Any, value: Any) -> None:
+        """Kyverno's check of a policy: the operation of a request is held to operations and to nothing else."""
+        if not isinstance(key, str) or key.replace(" ", "") != "{{request.operation}}":
+            return
+        if isinstance(value, str) and len(value) >= 4 and value.startswith("{{") and value.endswith("}}"):
+            return
+        given = value if isinstance(value, list) else [value]
+        if any(v not in _REQUEST_OPERATIONS for v in given if isinstance(v, str)) or any(
+            not isinstance(v, str) for v in given
+        ):
+            raise Unwritten("request.operation held to what is no operation, which Kyverno does not take")
+
     def one(self, condition: Any) -> str:
         if not isinstance(condition, dict) or set(condition) - {"key", "operator", "value", "message"}:
             raise Unwritten("a condition that is no key, operator and value")
         word = str(condition.get("operator") or "")
         if condition.get("key") is None or condition.get("value") is None or not word:
             raise Unwritten("a condition without a key, an operator or a value, which Kyverno does not take")
-        method = _OPERATORS.get(word.lower())
+        method = _OPERATORS.get(word)
         if method is None:
             raise Unwritten(f"the operator {word or 'that is missing'}")
+        self._operations(condition.get("key"), condition.get("value"))
         # Each side is worked out once and in Kyverno's order: the key, and only then the value.
         sides: list[Operand] = []
         held: list[tuple[str, Val]] = []
+        unordered = False
         for raw in (condition.get("key"), condition.get("value")):
             made = self.operand(raw)
             if isinstance(made, Val):
                 n = self.names.new("c")
                 held.append((n, made))
-                self.can_error = self.can_error or made.miss
+                self.can_error = self.can_error or made.miss or made.fails
+                unordered = unordered or made.unordered
                 made = Operand(f"{n}[0]" if made.miss else n, objnum=made.objnum, texts=made.texts)
             sides.append(made)
         key, value = sides
+        if unordered and method in {"equals", "not_equals"} and not any(_no_list(s) for s in sides):
+            raise Unwritten("the keys or values of a map held to a list, whose order Kyverno leaves to chance")
         if method == "any_not_in":
             body = self.ops.any_in(key, value, negated=True)
         else:
             body = getattr(self.ops, method)(key, value)
+        if key.known and value.known:
+            # Two literals have one answer, and the API server works out what is constant when it stores a policy: an
+            # expression that would never be reached, such as duration("a"), is then an error all the same.
+            try:
+                return str(TRUE if cel.evaluate(body, {}) else FALSE)
+            except cel.CelError as exc:
+                raise Unwritten(f"two literals whose answer cannot be told: {exc}") from exc
+        self._quirk(key, value, method)
         out = f"({body} ? {TRUE} : {FALSE})"
         for n, val in reversed(held):
             inner = f"(size({n}) != 1 ? {ERROR} : {out})" if val.miss else out
             out = f"[{val.cel}].map({n}, {inner})[0]"
-        return out
+        if self.asked is None or not held:
+            return out
+        for name, same in self.asked:
+            if same == out:
+                return f"variables.{name}"
+        name = f"cond{len(self.asked) + 1}"
+        self.asked.append((name, out))
+        return f"variables.{name}"
 
     def block(self, conditions: Any) -> str:
         """A block's answer: 1 where it holds, 0 where it does not, 2 where Kyverno has an error."""
@@ -577,9 +686,18 @@ def conditions(raw: Any, world: World, names: Any, delete: bool = False) -> str:
     return _Conditions(world, names, delete).block(raw)
 
 
-def written(raw: Any, world: World, names: Any, delete: bool = False) -> tuple[str, bool]:
-    """`conditions`, and whether the block can end in an error at all."""
-    made = _Conditions(world, names, delete)
+def written(
+    raw: Any,
+    world: World,
+    names: Any,
+    delete: bool = False,
+    asked: list[tuple[str, str]] | None = None,
+    quirks: list[str] | None = None,
+) -> tuple[str, bool]:
+    """`conditions`, and whether the block can end in an error at all. With ``asked`` each condition that reads the
+    request is put there under a name of its own, and the block refers to it as ``variables.<name>``. ``quirks`` is
+    given what a reader of the policy would not expect."""
+    made = _Conditions(world, names, delete, asked, quirks)
     return made.block(raw), made.can_error
 
 

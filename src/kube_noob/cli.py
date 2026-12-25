@@ -6809,7 +6809,7 @@ def _yaml_files(paths: list[str]) -> list[tuple[str, str]]:
 def _objects_of(files: list[tuple[str, str]]) -> list[Any]:
     from kube_noob.yamlio import load_documents
 
-    return [d.data for _, text in files for d in load_documents(text)]
+    return [d.data for _, text in files for d in load_documents(text, as_kubectl=True)]
 
 
 def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
@@ -6878,7 +6878,12 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     for test, root in tests:
         try:
             spec = next(
-                (d.data for d in load_documents(test.read_text(encoding="utf-8")) if isinstance(d.data, dict)), {}
+                (
+                    d.data
+                    for d in load_documents(test.read_text(encoding="utf-8"), as_kubectl=True)
+                    if isinstance(d.data, dict)
+                ),
+                {},
             )
 
             def beside(names: Any, here: Path = test.parent, root: Path = root) -> list[Any]:

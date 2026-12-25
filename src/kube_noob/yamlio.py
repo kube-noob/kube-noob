@@ -18,6 +18,7 @@ import yaml
 
 from kube_noob import limits
 from kube_noob.errors import ManifestError
+from kube_noob.goyaml import GoLoader, scalar
 from kube_noob.sanitize import has_invisible, replace_surrogates
 
 #: The most text one call parses. It is the command line's limit, and a request is far under it by the time it
@@ -154,8 +155,8 @@ def _walk(
             _walk(child, (*path, i), out, budget, None, dups)
 
 
-class _TimedLoader(yaml.SafeLoader):
-    """SafeLoader that reads the run's deadline every 1,024 nodes it composes. Only under a run's budget
+class _Timed:
+    """A loader that reads the run's deadline every 1,024 nodes it composes. Only under a run's budget
     (``limits.budget``): one `kind: List` of a whole cluster is ONE document, composed in one call that took 35 s of
     a 5,000-object review (G524), so a check between documents would come too late."""
 
@@ -165,7 +166,15 @@ class _TimedLoader(yaml.SafeLoader):
         self._composed += 1
         if not self._composed & 1023:
             limits.check_time("parsing the manifests")
-        return super().compose_node(parent, index)
+        return super().compose_node(parent, index)  # type: ignore[misc]
+
+
+class _TimedLoader(_Timed, yaml.SafeLoader):
+    pass
+
+
+class _TimedGoLoader(_Timed, GoLoader):
+    pass
 
 
 def _objects_in(node: yaml.Node) -> int:
@@ -192,8 +201,12 @@ def _objects_in(node: yaml.Node) -> int:
     return 1
 
 
-def load_documents(text: str) -> list[Document]:
-    """Parse one or more YAML documents. Empty documents are skipped. ``List`` kinds are flattened."""
+def load_documents(text: str, *, as_kubectl: bool = False) -> list[Document]:
+    """Parse one or more YAML documents. Empty documents are skipped. ``List`` kinds are flattened.
+
+    ``as_kubectl`` gives a scalar without quotes the type kubectl and Kyverno give it (`goyaml`): ``1e3`` and ``Y``
+    are a number and a truth value to them and texts to PyYAML, and ``1:30`` is the other way round. A policy has to
+    be read so, since the type of a value decides what it is compared as."""
     # Read from `limits` at the call, not from the constant above, so the two cannot drift apart.
     # The run's own byte budget when it set one (`posture contain`, G528), else the cap every command shares.
     cap = limits.local_bytes()
@@ -204,7 +217,11 @@ def load_documents(text: str) -> list[Document]:
         # raises ReaderError from the constructor, and with this line outside the handler that YAMLError escaped
         # as an unhandled exception -- which the MCP server turns into a 500 "internal error" for what is simply
         # input it cannot parse. A caller cannot act on a 500.
-        loader = (_TimedLoader if limits.current_budget() is not None else yaml.SafeLoader)(text)
+        timed = limits.current_budget() is not None
+        made: Any = (
+            (_TimedGoLoader if timed else GoLoader) if as_kubectl else _TimedLoader if timed else yaml.SafeLoader
+        )
+        loader = made(text)
     except yaml.YAMLError as exc:
         raise ManifestError(f"Invalid YAML: {exc}") from exc
     docs: list[Document] = []
@@ -569,8 +586,9 @@ class TerminalSafeDumper(yaml.SafeDumper):
     A string holding a character ``sanitize.visible`` would change -- an escape sequence, a control, a bidi
     override, a format character -- is written double-quoted with every non-ASCII character escaped, so the bytes
     carry no such character and load back to exactly the same string. A string that could put a GitHub workflow
-    command in a log (``##[``, ``::``) is written double-quoted on one line, ``[`` after ``##`` as ``\\x5B``. Every
-    other string is written as before, Unicode included, so output without those characters is byte-identical."""
+    command in a log (``##[``, ``::``) is written double-quoted on one line, ``[`` after ``##`` as ``\\x5B``. A string
+    that kubectl would read as a number or a truth value without its quotes (``1e3``, ``0o17``, ``y``) has them. Every
+    other string is written as before, Unicode included, so output without those is byte-identical."""
 
     def analyze_scalar(self, scalar: str) -> Any:
         analysis = super().analyze_scalar(scalar)
@@ -615,6 +633,15 @@ class TerminalSafeDumper(yaml.SafeDumper):
         self.write_indicator('"', False)
 
 
+def _text(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    """A text in the quotes it needs to be a text to kubectl as well, whose reader has other numbers than PyYAML's."""
+    style = None if isinstance(scalar(data), str) else "'"
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+
+
+TerminalSafeDumper.add_representer(str, _text)
+
+
 def dump_yaml(obj: Any, **kwargs: Any) -> str:
     """``yaml.safe_dump`` through :class:`TerminalSafeDumper`: the YAML kube-noob prints and writes."""
     return str(yaml.dump(obj, Dumper=TerminalSafeDumper, **kwargs))
@@ -627,7 +654,7 @@ class _Dumper(TerminalSafeDumper):
 def _str_presenter(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
     if "\n" in data:
         return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
-    return dumper.represent_scalar("tag:yaml.org,2002:str", data)
+    return _text(dumper, data)
 
 
 _Dumper.add_representer(str, _str_presenter)
