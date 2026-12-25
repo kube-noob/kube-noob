@@ -432,7 +432,8 @@ class _Judge:
                 )
         pod = _dict(self.box.pod.get("securityContext"))
         group = _number(self._asks("runAsGroup"))
-        held = {group if group is not None else row.gid if row else 0}
+        first = group if group is not None else row.gid if row else 0 if users is not None else None
+        held = set() if first is None else {first}
         held |= {g for g in (_number(x) for x in _list(pod.get("supplementalGroups"))) if g is not None}
         held |= {g for g in [_number(pod.get("fsGroup"))] if g is not None}
         sure = group is not None or users is not None
@@ -519,7 +520,10 @@ class _Judge:
             self.box.notes.append(f"{name} is looked for in the image's PATH, and {whole} could set another one")
         plain = plain and self.path_known and not whole and self._keeps_path(shell)
         if got.how != "there" and "/" not in name and not plain:
-            self.open(what, f"{what}: whether {name} is found, because PATH can be set by what is not in the files")
+            self.open(
+                what,
+                f"{what}: whether {name} is found, because its PATH is not known: a ConfigMap, a variable or a file that a shell reads can set it",
+            )
         elif got.how == "covered":
             self.open(what, f"{what}: whether {name} is there, because a volume is mounted where it would be")
         elif got.how != "there" and not self.fs.complete:
