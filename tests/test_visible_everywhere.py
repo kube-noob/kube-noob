@@ -1087,6 +1087,7 @@ NOT_DRIVEN: dict[str, str] = {
             "posture diff",
             "posture report",
             "rhacs compare",
+            "vuln affected",
             "vuln compare",
             "vuln coverage",
             "vuln report",

@@ -1607,6 +1607,37 @@ does not say what the scans found: `vuln report` does.
 
 CI runs six public images on a cluster, scans some of them with both scanners, and compares.
 
+### Are we affected by this CVE?
+
+It is in the news, and the scanner's search finds two images. That is two of those it looked at, when it looked.
+
+```bash
+kubectl get pods,nodes -A -o yaml > export.yaml
+kube-noob vuln affected CVE-2026-1234 --known-since 2026-12-20 --unfiltered -f export.yaml -r scans/
+```
+
+```text
+CVE-2026-1234: of 41 images in 160 pods, 2 have it, 1 have it set aside, 30 do not, 8 not determined
+HIGH registry.example.com/web:1.4 has CVE-2026-1234
+  workloads: shop/web, shop/worker
+```
+
+- An image has it when a report of that very image lists it, however old the report is. One that the report sets aside,
+  by an ignore rule or VEX, is a finding of its own: a rule is no patch.
+- An image does not have it only when a report could have listed it and does not. No report says since when a hole is
+  known, so you do, with `--known-since`: data of that day or before cannot say no. Most do not say what they were told
+  to leave out, so you do that as well, with `--unfiltered`: Trivy without `--severity`, `--ignore-unfixed`, `--skip-dirs`
+  or `.trivyignore`, and RHACS images fetched with `includeSnoozed=true`. A Grype report that has its configuration
+  in it says so itself, unless it was made from an SBOM.
+- Everything else is not determined, exit 5, with the reason for each image: nobody scanned it, the scan is older than
+  the hole, a report says that its system gets no more advisories, or the report lists holes under a vendor's own name
+  without the CVE, as Trivy does for SUSE. Grype's report does not say that a system has ended.
+- On the first day no scanner knows it. Ask for the package then, also in SBOMs:
+  `kube-noob vuln affected --package log4j-core --below 2.17.1 --unfiltered -f export.yaml -r scans/`. Repeat `--below`
+  for each line of versions the fix went into, as with Go's `--below 1.24.8 --below 1.25.2`. A distribution takes a fix
+  into an older version, so an older version of one of its packages is not determined and no finding. Where a gem and a
+  package of the distribution have one name, `--ecosystem gem` or `--ecosystem distribution` says which you mean.
+
 ### Two scanners disagree. Which one is right?
 
 Usually neither is wrong. One did not see a package, read another version of it, counts the source package where the

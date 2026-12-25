@@ -1934,26 +1934,41 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
 
             if not 1 <= a.max_age <= 3650:
                 raise ConfigError("--max-age is a number of days, from 1 to 3650")
-            scans: list[tuple[str, rep.ScanReport | Exception]] = []
-            for given in a.report:
-                inside = [given]
-                if given != "-" and Path(given).is_dir():
-                    inside = [str(p) for p in sorted(Path(given).rglob("*.json")) if p.is_file()]
-                    if not inside:
-                        raise ConfigError(f"{given} holds no *.json file")
-                for name in inside:
-                    try:
-                        scans.append((name, parse_reports([name])[0]))
-                    except (rep.ReportError, ConfigError, OSError, UnicodeDecodeError) as exc:
-                        if name == given:
-                            raise
-                        scans.append((name, exc))
+            scans = _scan_files(a.report, lambda name: parse_reports([name])[0])
             with _whole_cluster("vuln coverage"):
                 read = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
                 refuse_if_no_objects([d for _, docs in read for d in docs])
                 covered = coverage.report(read, scans, a.accept, a.max_age)
             _tprint(coverage.text(covered)) if a.format == "text" else _emit(covered, fmt)
             return coverage.exit_code(covered)
+        if a.vuln_cmd == "affected":
+            from kube_noob.attack_paths import refuse_if_no_objects
+            from kube_noob.vuln import affected
+
+            if not a.id and not a.package:
+                raise ConfigError("name a hole (CVE-2026-1234), a package (--package log4j-core), or both")
+            if a.id and not rep._VULN_ID.match(a.id):
+                raise ConfigError(f"{a.id[:60]!r} is no id of a hole, such as CVE-2026-1234")
+            if a.known_since and not a.id:
+                raise ConfigError("--known-since goes with the id of a hole")
+            if (a.below or a.ecosystem) and not a.package:
+                raise ConfigError("--below and --ecosystem go with --package")
+            if a.ecosystem in ("deb", "rpm", "apk"):
+                raise ConfigError("--ecosystem distribution is for deb, rpm and apk together")
+            try:
+                known_since = affected.since(a.known_since) if a.known_since else None
+            except ValueError as exc:
+                raise ConfigError(f"--known-since: {exc}") from exc
+            question = affected.Asked(
+                (a.id or "").upper(), known_since, a.package, tuple(a.below), a.unfiltered, a.ecosystem.lower()
+            )
+            scans = _scan_files(a.report, lambda name: parse_reports([name])[0])
+            with _whole_cluster("vuln affected"):
+                read = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+                refuse_if_no_objects([d for _, docs in read for d in docs])
+                answer = affected.report(read, scans, question, a.accept)
+            _tprint(affected.text(answer)) if a.format == "text" else _emit(answer, fmt)
+            return affected.exit_code(answer)
         if a.vuln_cmd == "threat":
             text = "\n---\n".join(_read(f) for f in a.file)
             vulnerable = None
@@ -3177,6 +3192,67 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=[],
         metavar="ID",
         help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
+    )
+    va = vu_sub.add_parser(
+        "affected",
+        help="Which running workloads have one hole or one package, and for which nobody can say",
+        description="Holds one CVE, or one package, to every image that runs. An image has it where a report of that "
+        "very image lists it, also where the report sets it aside. It does not have it only where a report could have "
+        "listed it: you say since when it is known (--known-since) and that the reports left nothing out "
+        "(--unfiltered). Everything else is not determined, with the reason. Offline: it scans nothing. Exit codes: "
+        "0 no running image has it, 1 at least one has, 2 a usage error, 4 refused, such as more than 20,000 objects, "
+        "5 not determined. Example: kubectl get pods,nodes -A -o yaml > export.yaml && kube-noob vuln affected "
+        "CVE-2026-1234 --known-since 2026-12-20 --unfiltered -f export.yaml -r scans/",
+    )
+    va.add_argument("id", nargs="?", default="", metavar="CVE", help="the hole, such as CVE-2026-1234")
+    va.add_argument(
+        "-f", "--file", action="append", required=True, help="exported pods and nodes: file, directory or '-'"
+    )
+    va.add_argument(
+        "-r",
+        "--report",
+        action="append",
+        default=[],
+        help="a Trivy or Grype JSON report, an SBOM, or an RHACS image; a directory gives its *.json files; repeat",
+    )
+    va.add_argument(
+        "--known-since",
+        default="",
+        metavar="DAY",
+        help="the day it got known (2026-12-20): data of that day or before cannot say no",
+    )
+    va.add_argument(
+        "--unfiltered",
+        action="store_true",
+        help="the reports left nothing out: Trivy without --severity, --ignore-unfixed, --ignore-status, "
+        "--ignore-policy, --pkg-types, --skip-*, --vex, .trivyignore or --scanners without vuln, Syft and Grype "
+        "without --exclude, RHACS images with includeSnoozed=true",
+    )
+    va.add_argument(
+        "--package", default="", metavar="NAME", help="look for this package too, as on the day no scanner knows it"
+    )
+    va.add_argument(
+        "--below",
+        action="append",
+        default=[],
+        metavar="VERSION",
+        help="with --package: only what is older than this version, which has the fix; repeat for each line of "
+        "versions it went into",
+    )
+    va.add_argument(
+        "--ecosystem",
+        default="",
+        metavar="KIND",
+        help="with --package: only a package of this kind, where several have the name: npm, pypi, maven, golang, gem "
+        "or another one the reports name, and distribution for deb, rpm and apk",
+    )
+    va.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: that image with what it has, wherever it runs; "
+        "shown and not counted; repeat",
     )
     vt = vu_sub.add_parser(
         "threat",
@@ -7616,6 +7692,27 @@ def _is_an_input(target: Path, inputs: list[str]) -> bool:
         if p == real or (p.is_dir() and p in real.parents):
             return True
     return False
+
+
+def _scan_files(given: list[str], parse: Callable[[str], Any]) -> list[tuple[str, Any]]:
+    """The reports by file. One of a directory that cannot be read is the reason, and one that was named is an error."""
+    from kube_noob.vuln.reports import ReportError
+
+    out: list[tuple[str, Any]] = []
+    for one in given:
+        inside = [one]
+        if one != "-" and Path(one).is_dir():
+            inside = [str(p) for p in sorted(Path(one).rglob("*.json")) if p.is_file()]
+            if not inside:
+                raise ConfigError(f"{one} holds no *.json file")
+        for name in inside:
+            try:
+                out.append((name, parse(name)))
+            except (ReportError, ConfigError, OSError, UnicodeDecodeError) as exc:
+                if name == one:
+                    raise
+                out.append((name, exc))
+    return out
 
 
 def _workload_places(files: list[str]) -> dict[str, dict[str, Any]]:
