@@ -652,9 +652,11 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     waits = {mco + "currentConfig": HOSTILE, mco + "desiredConfig": HOSTILE, mco + "state": "Done"}
     pool_spec = {"configuration": {"name": "new"}, "paused": True, "nodeSelector": {"matchLabels": {"a": "b"}}}
     pool = {"apiVersion": mco + "v1", "kind": "MachineConfigPool", "metadata": {"name": HOSTILE}, "spec": pool_spec}
-    pod_meta = {"name": HOSTILE, "namespace": "a"}
+    pod_meta: dict[str, Any] = {"name": HOSTILE, "namespace": "a"}
     port = {"containerPort": 80, "hostPort": 80}
-    pod_spec = {"nodeName": HOSTILE, "containers": [{"name": "c", "image": "x", "ports": [port]}]}
+    pod_spec: dict[str, Any] = {"nodeName": HOSTILE, "containers": [{"name": "c", "image": "x", "ports": [port]}]}
+    pod_spec["volumes"] = [{"name": "v", "gitRepo": {"repository": f"/{HOSTILE}"}}]
+    pod_meta["annotations"] = {f"org.systemd.property.{HOSTILE}": "x"}
     export = [
         node,
         {**node, "metadata": {"name": HOSTILE + "2", "annotations": failed}},
@@ -759,7 +761,10 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     evidence.write_text("\n".join(rows) + "\n", encoding="utf-8")
     wants = {"runAsNonRoot": True, "allowPrivilegeEscalation": False}
     runs = {"name": HOSTILE, "containerID": f"containerd://{ident}", "state": {"running": {}}}
-    pod_spec = {"nodeName": HOSTILE, "containers": [{"name": HOSTILE, "image": "x", "securityContext": wants}]}
+    pod_spec: dict[str, Any] = {
+        "nodeName": HOSTILE,
+        "containers": [{"name": HOSTILE, "image": "x", "securityContext": wants}],
+    }
     one = {"apiVersion": "v1", "kind": "Pod", "metadata": mine, "spec": pod_spec}
     asked.write_text(json.dumps({**one, "status": {"containerStatuses": [runs]}}))
     touched = tmp_path / "audit.log"
