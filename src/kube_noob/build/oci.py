@@ -351,6 +351,8 @@ def _scan_layer(
 MAX_PATHS = 500_000
 #: Symbolic links followed while resolving one path, as the kernel's own limit (path_resolution(7): 40).
 MAX_HOPS = 40
+MAX_LINK = 4096  # bytes of a link's target that Linux takes (PATH_MAX)
+MAX_FOLLOWED = 10_000_000  # parts of paths looked at to follow the links of one layer
 MAX_UNPACK_HOPS = 255  # the same while a layer is unpacked (containerd/continuity, fs/path.go)
 #: Bytes of the files a reader asks for by name, for one image.
 MAX_KEPT = 64 * 1_048_576
@@ -433,12 +435,18 @@ class ImageFiles:
         return any(self.has_file(p) for p in SHELL_PATHS)
 
 
-def _follow(path: str, link: Callable[[str], str | None], most: int = 0) -> str | None:
-    parts = [p for p in path.split("/") if p not in {"", "."}]
+def _follow(path: str, link: Callable[[str], str | None], most: int = 0, work: list[int] | None = None) -> str | None:
+    """``path`` with every link in it followed, or None past ``most`` of them. ``work`` is what is left to do for all
+    calls that share it: a small layer can hold links that take hours."""
+    parts = [p for p in path.split("/") if p not in {"", "."}][::-1]
     done: list[str] = []
     hops = 0
     while parts:
-        part = parts.pop(0)
+        if work is not None:
+            work[0] -= 1 + len(done) // 16
+            if work[0] < 0:
+                raise LayoutError("its links take too long to follow")
+        part = parts.pop()
         if part == "..":
             if done:
                 done.pop()
@@ -452,7 +460,7 @@ def _follow(path: str, link: Callable[[str], str | None], most: int = 0) -> str 
             return None
         if target.startswith("/"):
             done = []
-        parts = [p for p in target.split("/") if p not in {"", "."}] + parts
+        parts += [p for p in target.split("/") if p not in {"", "."}][::-1]
     return "/".join(done)
 
 
@@ -674,6 +682,7 @@ def _apply_layer(
     shared: list[Any] = []  # what such a file has: its capabilities, None where they may be lost, or nothing
     room = MAX_KEPT - sum(len(v) for v in out.kept.values())
     too_large: list[str] = []
+    work = [MAX_FOLLOWED]
     lost: list[str] = []  # what a runtime would refuse, or do in an order this does not follow
     placed: dict[str, str] = {}  # a folder as a member names it -> where it is, until a link comes or goes
 
@@ -695,7 +704,7 @@ def _apply_layer(
         if not folder:
             return p
         if folder not in placed:
-            at = _follow(folder, link, MAX_UNPACK_HOPS)
+            at = _follow(folder, link, MAX_UNPACK_HOPS, work)
             if at is None:
                 lost.append(f"layer {li}: the links in the folder of /{p} have no end")
             placed[folder] = folder if at is None else at
@@ -727,6 +736,9 @@ def _apply_layer(
                     dirs.add(name)
                 elif member.issym():
                     files.pop(name, None)
+                    if len(member.linkname) >= MAX_LINK:
+                        lost.append(f"layer {li}: the link /{name} is longer than a path can be")
+                        continue
                     links[name] = member.linkname
                 elif member.isfile() or member.islnk():
                     links.pop(name, None)

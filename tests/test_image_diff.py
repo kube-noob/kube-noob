@@ -126,6 +126,24 @@ def test_a_member_goes_where_the_links_of_its_folder_lead(tmp_path: Path) -> Non
     assert "then something else" in str(fs.not_read)
 
 
+def test_links_that_take_long_to_follow(tmp_path: Path) -> None:
+    chain: list[Entry] = [(f"c{n}", "-> " + "z/../" * 800 + f"c{n + 1}") for n in range(250)]
+    through: list[Entry] = [(f"c0/x{n}", "-> y") for n in range(2000)]
+    fs = next(oci.each(image(tmp_path / "1", [("c250", None), *chain, *through]), lambda p: True))
+    assert "take too long to follow" in str(fs.not_read)
+    fs = next(oci.each(image(tmp_path / "2", [("a", "-> " + "z/../" * 900 + "b")]), lambda p: True))
+    assert "longer than a path can be" in str(fs.not_read) and not fs.links
+
+
+def test_a_file_of_two_packages(tmp_path: Path) -> None:
+    def of(version: str, content: str) -> list[list[Entry]]:
+        held = dpkg(("a", version, ["/usr/bin/x"]), ("b", "1", ["/usr/bin/x"]))
+        return [[SYSTEM, *held, ("usr/bin/x", content, 0o755), BASE[-1]]]
+
+    assert ask(tmp_path, of("1", "old"), of("2", "new"))["verdict"] == "ok"
+    assert keys(ask(tmp_path / "2", of("1", "old"), of("1", "new"))) == ["changed"]
+
+
 def test_a_folder_that_now_leads_elsewhere(tmp_path: Path) -> None:
     for n, (folder, name) in enumerate((("usr/lib", "libssl.so.3"), ("usr/bin", "curl"))):
         moved: list[Entry] = [(f"opt/e/{name}", "bad", 0o755), (folder, "-> /opt/e")]

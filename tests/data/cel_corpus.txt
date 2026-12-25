@@ -1,0 +1,867 @@
+# One CEL expression per line, each a validation over object.spec (see cel_corpus_object.json). `# ` starts a comment.
+# literals and arithmetic
+1 + 2 == 3
+7 / 2 == 3
+-7 / 2 == -3
+7 % 3 == 1
+-7 % 3 == -1
+object.spec.i / object.spec.zero == 0
+object.spec.i % object.spec.zero == 0
+object.spec.max + object.spec.i > 0
+object.spec.max * 2 > 0
+-object.spec.max - 2 < 0
+object.spec.f / 0.0 > 1.0
+1.5 + 1.5 == 3.0
+2 * 3.0 == 6.0
+object.spec.i + object.spec.f == 2.5
+object.spec.i + 1 == 2
+1u + 2u == 3u
+1u - 2u == 0u
+object.spec.i == 1u
+object.spec.i < 2u
+object.spec.f < 2
+object.spec.f > 1u
+object.spec.i == 1.0
+object.spec.whole == 3
+object.spec.big > 2147483647
+"a" + "b" == "ab"
+[1] + [2] == [1, 2]
+object.spec.s + 1 == "abc1"
+object.spec.s * 2 == "abcabc"
+-object.spec.s == "x"
+!object.spec.i
+!object.spec.b == false
+!!object.spec.b
+# equality and ordering
+object.spec.s == "abc"
+object.spec.s != "abc"
+object.spec.s == 1
+object.spec.s != 1
+object.spec.n == null
+object.spec.s == null
+object.spec.n != null
+object.spec.m == {"x": {"y": 1}, "a": 1, "b": "two", "empty": {}, "nul": null}
+object.spec.l == ["a", "b", "c"]
+object.spec.l == ["c", "b", "a"]
+object.spec.nums == [3, 1, 2]
+object.spec.nums == [3.0, 1.0, 2.0]
+object.spec.b == true
+object.spec.b == "true"
+object.spec.i == true
+object.spec.s < "abd"
+object.spec.s < "ab"
+object.spec.s < 5
+object.spec.b < true
+object.spec.no < object.spec.b
+object.spec.l < object.spec.l
+object.spec.n < 1
+object.spec.i <= 1
+object.spec.i >= 2
+"a" < "B"
+"é" > "z"
+# logic and error absorption
+true || object.spec.nope
+object.spec.nope || true
+false || object.spec.nope
+false && object.spec.nope
+object.spec.nope && false
+true && object.spec.nope
+object.spec.nope == 1 || object.spec.i == 1
+object.spec.nope == 1 && object.spec.i == 2
+object.spec.b ? true : object.spec.nope
+object.spec.no ? object.spec.nope : true
+object.spec.nope ? true : true
+object.spec.i ? true : false
+object.spec.b ? 1 == 1 : "a" == "a"
+(object.spec.b ? 1 : "a") == 1
+(object.spec.no ? 1 : "a") == "a"
+# has
+has(object.spec.s)
+has(object.spec.nope)
+has(object.spec.n)
+has(object.spec.m.x)
+has(object.spec.m.x.y)
+has(object.spec.m.zz)
+has(object.spec.m.nul)
+has(object.spec.nope.deeper)
+has(object.spec.s.field)
+has(object.spec.l.field)
+has(object.spec.i.field)
+has(object.spec.n.field)
+!has(object.spec.nope) || object.spec.nope == 1
+has(object.spec.labels.app)
+has(object.metadata.name)
+has(object.metadata.labels)
+has(object.status)
+# select and index
+object.spec.m.x.y == 1
+object.spec.m["x"]["y"] == 1
+object.spec.m["zz"] == 1
+object.spec.m.zz == 1
+object.spec.l[0] == "a"
+object.spec.l[2] == "c"
+object.spec.l[3] == "c"
+object.spec.l[-1] == "c"
+object.spec.l[1.0] == "b"
+object.spec.l["0"] == "a"
+object.spec.l[1u] == "b"
+object.spec.m[1] == 1
+object.spec.s[0] == "a"
+object.spec.n.x == 1
+object.spec.i.x == 1
+object.spec.labels["app.kubernetes.io/name"] == "shop"
+object.spec.objs[1].name == "b"
+object.spec.objs[1].on == true
+object.spec.nested[1][0] == 3
+# in
+"a" in object.spec.l
+"z" in object.spec.l
+1 in object.spec.nums
+1.0 in object.spec.nums
+"1" in object.spec.nums
+null in object.spec.mixed
+"x" in object.spec.m
+"y" in object.spec.m
+1 in object.spec.m
+"a" in object.spec.s
+"a" in object.spec.n
+"a" in object.spec.nolist
+# size
+size(object.spec.l) == 3
+object.spec.l.size() == 3
+size(object.spec.s) == 3
+size(object.spec.uni) == 13
+size(object.spec.m) == 5
+size(object.spec.nolist) == 0
+size(object.spec.i) == 1
+size(object.spec.n) == 0
+size(object.spec.empty) == 0
+# macros
+object.spec.l.all(x, x != "z")
+object.spec.l.all(x, x == "a")
+object.spec.nolist.all(x, x == "a")
+object.spec.l.exists(x, x == "b")
+object.spec.l.exists(x, x == "z")
+object.spec.nolist.exists(x, true)
+object.spec.l.exists_one(x, x == "b")
+object.spec.dups.exists_one(x, x == "a")
+object.spec.l.existsOne(x, x == "b")
+object.spec.l.map(x, x + "!") == ["a!", "b!", "c!"]
+object.spec.nums.map(x, x > 1, x * 10) == [30, 20]
+object.spec.nums.filter(x, x > 1) == [3, 2]
+object.spec.m.all(k, k != "")
+object.spec.m.exists(k, k == "a")
+object.spec.m.map(k, k).size() == 5
+object.spec.m.filter(k, k == "a") == ["a"]
+object.spec.labels.all(k, object.spec.labels[k] != "")
+object.spec.mixed.all(x, x == 1)
+object.spec.mixed.exists(x, x == 1.5)
+object.spec.mixed.all(x, x > 0)
+object.spec.mixed.exists(x, x > 1)
+object.spec.mixed.exists(x, x.startsWith("a"))
+object.spec.mixed.all(x, x.startsWith("a"))
+object.spec.mixed.exists_one(x, x == 1)
+object.spec.mixed.exists_one(x, x > 0)
+object.spec.mixed.map(x, type(x) == int).size() == 5
+object.spec.mixed.filter(x, x > 0).size() == 2
+object.spec.objs.all(o, has(o.name))
+object.spec.objs.all(o, has(o.on))
+object.spec.objs.all(o, o.on)
+object.spec.objs.exists(o, o.on)
+object.spec.objs.all(o, !has(o.on) || o.on)
+object.spec.objs.filter(o, has(o.on)).map(o, o.name) == ["a", "c"]
+object.spec.objs.map(o, o.v).exists(v, v == 3)
+object.spec.nested.all(inner, inner.all(x, x > 0))
+object.spec.nested.map(inner, inner.size()) == [2, 1]
+object.spec.s.all(c, c == "a")
+object.spec.i.all(c, c == 1)
+object.spec.n.all(c, c == 1)
+object.spec.l.all(x, y, x >= 0 && y != "")
+object.spec.l.exists(i, v, i == 2 && v == "c")
+object.spec.m.all(k, v, k != "" && v != "zz")
+object.spec.l.transformList(i, v, v + string(i)) == ["a0", "b1", "c2"]
+object.spec.l.transformList(i, v, i > 0, v) == ["b", "c"]
+object.spec.labels.transformMap(k, v, v + "!")["app"] == "web!"
+object.spec.l.transformMap(i, v, v)[0] == "a"
+object.spec.labels.transformMapEntry(k, v, {v: k})["web"] == "app"
+[1, 2, 3].all(x, x > 0)
+[1, 2, 3].exists(x, x / 0 == 1 || x == 2)
+[1, 2, 3].all(x, x / 0 == 1 && x == 5)
+[1, 2, 3].exists(x, x / (x - 1) == 2)
+[1, 2, 3].all(x, x / (x - 1) > 0)
+[1, 2, 3].exists_one(x, x / (x - 1) == 2)
+# type
+type(object.spec.i) == int
+type(object.spec.f) == double
+type(object.spec.whole) == double
+type(object.spec.s) == string
+type(object.spec.b) == bool
+type(object.spec.n) == null_type
+type(object.spec.l) == list
+type(object.spec.m) == map
+type(object.spec.big) == int
+type(1u) == uint
+type(type(1)) == type
+type(object.spec.i) == type(object.spec.big)
+type(object.spec.i) == type(object.spec.f)
+type(object.spec.i) == "int"
+string(type(object.spec.i)) == "int"
+type(object) == map
+type(duration("1s")) == google.protobuf.Duration
+type(timestamp("2026-01-01T00:00:00Z")) == google.protobuf.Timestamp
+type(optional.none()) == optional_type
+type(quantity("1")) == type(quantity("2"))
+# conversions
+int("42") == 42
+int(object.spec.numstr) == 42
+int(" 42") == 42
+int("4.5") == 4
+int("0x1F") == 31
+int("+5") == 5
+int("-5") == -5
+int("") == 0
+int(object.spec.f) == 1
+int(-1.5) == -1
+int(1e30) == 0
+int(object.spec.b) == 1
+int(object.spec.n) == 0
+int(1u) == 1
+int(timestamp("1970-01-01T00:01:00Z")) == 60
+uint(5) == 5u
+uint(-5) == 5u
+uint("7") == 7u
+double("4.5") == 4.5
+double(object.spec.floatstr) == 4.5
+double("1e400") > 1.0
+double("abc") == 0.0
+double("inf") > 1.0
+double("NaN") == double("NaN")
+double("NaN") != double("NaN")
+double("0x1p4") == 16.0
+double(" 1") == 1.0
+double("1_000") == 1000.0
+double("1.") == 1.0
+double(".5") == 0.5
+double("+.5e1") == 5.0
+double(1) == 1.0
+double(1u) == 1.0
+double(object.spec.b) == 1.0
+string(1) == "1"
+string(-7) == "-7"
+string(1.5) == "1.5"
+string(object.spec.whole) == "3"
+string(object.spec.tiny) == "1e-07"
+string(object.spec.huge) == "1e+21"
+string(object.spec.million) == "1.0000005e+06"
+string(100000.0) == "100000"
+string(1000000.0) == "1e+06"
+string(123456.75) == "123456.75"
+string(0.0001) == "0.0001"
+string(0.00001) == "1e-05"
+string(-0.5) == "-0.5"
+string(1e100) == "1e+100"
+string(0.1 + 0.2) == "0.30000000000000004"
+string(true) == "true"
+string(object.spec.n) == "null"
+string(1u) == "1"
+string("x") == "x"
+string(object.spec.l) == "x"
+string(duration("90s")) == "90s"
+string(duration("1h30m")) == "5400s"
+string(duration("1500ms")) == "1.5s"
+string(timestamp("2026-12-25T02:30:00Z")) == "2026-12-25T02:30:00Z"
+bool("true") == true
+bool("TRUE") == true
+bool("True") == true
+bool("t") == true
+bool("1") == true
+bool("yes") == true
+bool("false") == false
+bool(object.spec.b)
+bool(1)
+dyn(object.spec.i) == 1
+dyn(object.spec.s) < 5
+# strings
+object.spec.s.contains("b")
+object.spec.s.contains("")
+object.spec.s.startsWith("ab")
+object.spec.s.endsWith("bc")
+object.spec.i.startsWith("1")
+object.spec.n.startsWith("1")
+object.spec.s.startsWith(1)
+object.spec.s.matches("^a.c$")
+object.spec.s.matches("b")
+object.spec.s.matches("^b")
+object.spec.s.matches("")
+object.spec.s.matches("[")
+object.spec.s.matches("(?i)ABC")
+object.spec.multi.matches("^line one$")
+object.spec.multi.matches("(?m)^line one$")
+object.spec.multi.matches("one.line")
+object.spec.multi.matches("(?s)one.line")
+object.spec.multi.matches("two$")
+object.spec.multi.matches("^line")
+object.spec.multi.matches("\\s")
+object.spec.uni.matches("^h.llo")
+object.spec.uni.matches("\\w+ \\w+")
+object.spec.uni.matches("^\\w+ ")
+object.spec.uni.matches("h\\wllo")
+object.spec.uni.matches("\\bllo\\b")
+object.spec.uni.matches("[[:alpha:]]+")
+object.spec.uni.matches("\\pL+ \\pL+")
+object.spec.image.matches("^[a-z0-9.]+/[a-z]+/[a-z]+:[0-9.]+$")
+object.spec.image.matches("^(registry\\.io|docker\\.io)/")
+object.spec.image.matches(":latest$|:[^:]*$")
+object.spec.s.matches("a{1,2}b+c?")
+object.spec.s.matches("(?P<first>a)bc")
+object.spec.s.matches("(a)\\1")
+object.spec.s.matches("a(?=b)")
+object.spec.s.matches("\\Aabc\\z")
+object.spec.s.matches("\\Aabc\\Z")
+object.spec.s.matches("^\\x61bc$")
+object.spec.s.matches("^[\\d\\D]+$")
+object.spec.numstr.matches("^\\d+$")
+object.spec.s.matches("a.c") && matches(object.spec.s, "a.c")
+object.spec.s.find("b.") == "bc"
+object.spec.s.find("z") == ""
+object.spec.csv.findAll("[a-z]") == ["a", "b", "c"]
+object.spec.csv.findAll("[a-z]", 2) == ["a", "b"]
+object.spec.csv.split(",") == ["a", "b", "", "c"]
+object.spec.csv.split(",", 2) == ["a", "b,,c"]
+object.spec.csv.split(",", 0) == []
+object.spec.csv.split(",", -1).size() == 4
+object.spec.s.split("") == ["a", "b", "c"]
+object.spec.image.split("/")[0] == "registry.io"
+object.spec.image.split(":")[1] == "1.2.3"
+object.spec.l.join(",") == "a,b,c"
+object.spec.l.join() == "abc"
+object.spec.nums.join(",") == "3,1,2"
+object.spec.s.indexOf("c") == 2
+object.spec.s.indexOf("z") == -1
+object.spec.s.indexOf("a", 1) == -1
+object.spec.s.indexOf("") == 0
+object.spec.dups.join("").lastIndexOf("a") == 2
+object.spec.uni.indexOf("w") == 6
+object.spec.s.charAt(1) == "b"
+object.spec.s.charAt(3) == ""
+object.spec.s.charAt(4) == ""
+object.spec.s.substring(1) == "bc"
+object.spec.s.substring(1, 2) == "b"
+object.spec.s.substring(2, 1) == ""
+object.spec.s.substring(0, 9) == "abc"
+object.spec.uni.substring(1, 5) == "éllo"
+object.spec.upper.lowerAscii() == "mixed"
+object.spec.upper.upperAscii() == "MIXED"
+object.spec.uni.upperAscii() == "HéLLO WöRLD ✓"
+object.spec.spaces.trim() == "padded"
+object.spec.s.replace("b", "XX") == "aXXc"
+object.spec.dups.join("").replace("a", "z", 1) == "zba"
+object.spec.s.replace("", "-") == "-a-b-c-"
+object.spec.s.reverse() == "cba"
+strings.quote(object.spec.multi) == "\"line one\\nline two\""
+"%s is %d".format([object.spec.s, object.spec.i]) == "abc is 1"
+"%.2f".format([object.spec.f]) == "1.50"
+"%f".format([object.spec.f]) == "1.500000"
+"%f".format([object.spec.tiny]) == "0.000000"
+"%e".format([object.spec.f]) == "1.500000e+00"
+"%s".format([object.spec.l]) == "[a, b, c]"
+"%s".format([object.spec.f]) == "1.5"
+"%s".format([object.spec.n]) == "null"
+"%d".format([object.spec.s]) == "abc"
+"%x".format([255]) == "ff"
+"%b".format([5]) == "101"
+"%5d".format([5]) == "    5"
+"%%".format([]) == "%"
+"%s %s".format([1]) == "1"
+# lists
+object.spec.nums.sort() == [1, 2, 3]
+object.spec.l.sort() == ["a", "b", "c"]
+object.spec.mixed.sort().size() == 5
+object.spec.objs.sortBy(o, o.v).map(o, o.name) == ["a", "b", "c"]
+object.spec.nums.isSorted()
+[1, 2, 2].isSorted()
+object.spec.nums.min() == 1
+object.spec.nums.max() == 3
+object.spec.nums.sum() == 6
+object.spec.nolist.sum() == 0
+object.spec.nolist.min() == 0
+object.spec.l.indexOf("b") == 1
+object.spec.dups.lastIndexOf("a") == 2
+object.spec.l.reverse() == ["c", "b", "a"]
+object.spec.dups.distinct() == ["a", "b"]
+object.spec.nested.flatten() == [1, 2, 3]
+object.spec.l.slice(1, 3) == ["b", "c"]
+object.spec.l.slice(2, 1) == []
+object.spec.l.slice(0, 9) == ["a"]
+object.spec.l.first().value() == "a"
+object.spec.nolist.first().hasValue()
+object.spec.l.last().value() == "c"
+lists.range(3) == [0, 1, 2]
+sets.contains(object.spec.l, ["a", "c"])
+sets.contains(object.spec.l, ["a", "z"])
+sets.intersects(object.spec.l, ["z", "c"])
+sets.equivalent(object.spec.dups, ["b", "a"])
+math.greatest(1, 2.5, 2) == 2.5
+math.least([3, 1, 2]) == 1
+math.greatest(object.spec.nums) == 3
+math.ceil(1.2) == 2.0
+math.floor(1.8) == 1.0
+math.round(2.5) == 3.0
+math.abs(-3) == 3
+math.sign(-2.5) == -1.0
+math.isNaN(0.0 / 0.0)
+math.bitAnd(6, 3) == 2
+# optionals
+object.spec.?s.orValue("d") == "abc"
+object.spec.?nope.orValue("d") == "d"
+object.spec.?nope.?deeper.orValue("d") == "d"
+object.spec.?m.?zz.orValue("d") == "d"
+object.spec.?m.x.y.orValue(0) == 1
+object.spec.?nope.deeper.orValue(0) == 0
+object.spec.?n.orValue("d") == "d"
+object.spec.?n.orValue("d") == null
+object.spec.?n.?deeper.orValue("d") == "d"
+object.spec.?s.hasValue()
+object.spec.?nope.hasValue()
+object.spec.?n.hasValue()
+object.spec.?s.value() == "abc"
+object.spec.?nope.value() == "abc"
+object.spec.l[?0].orValue("z") == "a"
+object.spec.l[?9].orValue("z") == "z"
+object.spec.m[?"zz"].orValue("z") == "z"
+object.spec.m[?"b"].orValue("z") == "two"
+object.spec.?l[0].orValue("z") == "a"
+object.spec.?l[9].orValue("z") == "z"
+object.spec.?nope[0].orValue("z") == "z"
+optional.of(1).hasValue()
+optional.none().hasValue()
+optional.ofNonZeroValue("").hasValue()
+optional.ofNonZeroValue(object.spec.zero).hasValue()
+optional.ofNonZeroValue(object.spec.nolist).hasValue()
+optional.ofNonZeroValue(object.spec.n).hasValue()
+optional.ofNonZeroValue(object.spec.s).hasValue()
+optional.of(1).or(optional.of(2)).value() == 1
+optional.none().or(optional.of(2)).value() == 2
+optional.none().orValue(3) == 3
+object.spec.?s.optMap(v, v + "!").orValue("") == "abc!"
+object.spec.?nope.optMap(v, v + "!").orValue("none") == "none"
+object.spec.?s.optFlatMap(v, optional.of(v.size())).value() == 3
+[object.spec.?s, object.spec.?nope].size() == 2
+[?object.spec.?s, ?object.spec.?nope].size() == 1
+{?"k": object.spec.?nope}.size() == 0
+{?"k": object.spec.?s}["k"] == "abc"
+object.spec.?s == optional.of("abc")
+object.spec.?nope == optional.none()
+has(object.spec.?s)
+object.spec.?labels.?app.orValue("") == "web"
+object.metadata.?annotations[?"x"].orValue("none") == "none"
+object.metadata.?labels.orValue({}).size() == 0
+# quantity
+isQuantity(object.spec.q)
+isQuantity(object.spec.s)
+isQuantity(object.spec.cpu)
+isQuantity("1.5")
+isQuantity("1e3")
+isQuantity("1E3")
+isQuantity("1e+21")
+isQuantity("1e-07")
+isQuantity("-1")
+isQuantity("+1")
+isQuantity("")
+isQuantity(" 1")
+isQuantity("1 ")
+isQuantity("1.")
+isQuantity(".5")
+isQuantity("1m")
+isQuantity("1M")
+isQuantity("1Mi")
+isQuantity("1mi")
+isQuantity("1k")
+isQuantity("1K")
+isQuantity("1Ki")
+isQuantity("1ki")
+isQuantity("1G")
+isQuantity("1T")
+isQuantity("1P")
+isQuantity("1E")
+isQuantity("1Ei")
+isQuantity("1n")
+isQuantity("1u")
+isQuantity("1µ")
+isQuantity("0.000000")
+isQuantity("1000000000000000000000.000000")
+isQuantity("0x10")
+isQuantity("1,000")
+isQuantity("1_000")
+isQuantity("1e")
+isQuantity("1Gi5")
+isQuantity("12e6")
+isQuantity("1.5.2")
+isQuantity("--1")
+isQuantity("1e3Ki")
+isQuantity("100e-3m")
+isQuantity(object.spec.i)
+quantity(object.spec.q).isGreaterThan(quantity("1G"))
+quantity(object.spec.q).isLessThan(quantity("1G"))
+quantity(object.spec.cpu).isLessThan(quantity("1"))
+quantity("1").compareTo(quantity("1000m")) == 0
+quantity("1.5").compareTo(quantity("1")) == 1
+quantity("0").compareTo(quantity("1")) == -1
+quantity("1Ki") == quantity("1024")
+quantity("1Ki").compareTo(quantity("1024")) == 0
+quantity("1e3") == quantity("1k")
+quantity("1e-07").compareTo(quantity("0")) == 1
+quantity("0.0000000001").compareTo(quantity("1n")) == 0
+quantity("-0.0000000001").compareTo(quantity("0")) == 0
+quantity("1").add(quantity("500m")).compareTo(quantity("1500m")) == 0
+quantity("1").add(1).compareTo(quantity("2")) == 0
+quantity("1").sub(quantity("500m")).isLessThan(quantity("1"))
+quantity("1500m").asInteger() == 2
+quantity("1500m").isInteger()
+quantity("2").isInteger()
+quantity("2").asInteger() == 2
+quantity("1500m").asApproximateFloat() == 1.5
+quantity("-1").sign() == -1
+quantity("abc").sign() == 0
+quantity(object.spec.s).isLessThan(quantity("1"))
+quantity(string(object.spec.i)).isLessThan(quantity("2"))
+quantity("9223372036854775807").asInteger() > 0
+quantity("9223372036854775808").asInteger() > 0
+quantity("1Ei").isGreaterThan(quantity("1E"))
+quantity("1000000000000000000000.000000").isGreaterThan(quantity("1E"))
+quantity("1.0000005e+06").compareTo(quantity("1000000500m")) == 0
+# duration and timestamp
+duration(object.spec.dur) == duration("90m")
+duration("1h30m") > duration("5s")
+duration("0") == duration("0s")
+duration("+0") == duration("0s")
+duration("-1.5h") < duration("0s")
+duration("1.h") == duration("1h")
+duration(".5s") == duration("500ms")
+duration("1µs") == duration("1us")
+duration("1μs") == duration("1000ns")
+duration("5") == duration("5s")
+duration("1d") == duration("24h")
+duration("") == duration("0s")
+duration(" 1s") == duration("1s")
+duration("1s ") == duration("1s")
+duration("1h1") == duration("1h")
+duration(".") == duration("0s")
+duration("s") == duration("0s")
+duration("1e3s") == duration("1000s")
+duration("9223372036s") > duration("0s")
+duration("9223372037s") > duration("0s")
+duration("2540400h") > duration("0s")
+duration("2562048h") > duration("0s")
+duration(object.spec.i) == duration("1s")
+duration("1h").getHours() == 1
+duration("90m").getMinutes() == 90
+duration("1500ms").getSeconds() == 1
+duration("1500ms").getMilliseconds() == 500
+duration("1h") + duration("30m") == duration("90m")
+timestamp(object.spec.ts) > timestamp("2026-01-01T00:00:00Z")
+timestamp(object.spec.ts).getFullYear() == 2026
+timestamp(object.spec.ts).getMonth() == 11
+timestamp(object.spec.ts).getDayOfMonth() == 24
+timestamp(object.spec.ts).getDate() == 25
+timestamp(object.spec.ts).getDayOfWeek() == 5
+timestamp(object.spec.ts).getHours() == 2
+timestamp(object.spec.ts).getHours("America/New_York") == 21
+timestamp(object.spec.ts) + duration("1h") == timestamp("2026-12-25T03:30:00Z")
+timestamp(object.spec.ts) - timestamp("2026-12-25T00:00:00Z") == duration("2h30m")
+timestamp("2026-12-25") > timestamp("2026-01-01T00:00:00Z")
+timestamp("2026-12-25T02:30:00+05:30") < timestamp(object.spec.ts)
+timestamp("2026-12-25T02:30:00.5Z") > timestamp(object.spec.ts)
+timestamp(object.spec.s) > timestamp("2026-01-01T00:00:00Z")
+# url
+isURL(object.spec.url)
+isURL(object.spec.s)
+isURL("/relative/path")
+isURL("https://")
+isURL("example.com/x")
+isURL("mailto:a@b.c")
+url(object.spec.url).getScheme() == "https"
+url(object.spec.url).getHost() == "example.com:8443"
+url(object.spec.url).getHostname() == "example.com"
+url(object.spec.url).getPort() == "8443"
+url(object.spec.url).getEscapedPath() == "/a%20b/c"
+url(object.spec.url).getQuery() == {"x": ["1"], "y": ["2"]}
+url("https://[::1]:80/").getHostname() == "::1"
+url("https://example.com").getPort() == ""
+# other libraries of the API server
+isIP("10.0.0.1")
+isIP("10.0.0.256")
+ip("10.0.0.1").family() == 4
+isCIDR("10.0.0.0/8")
+cidr("10.0.0.0/8").containsIP("10.1.2.3")
+semver("1.2.3").isGreaterThan(semver("1.2.0"))
+isSemver("1.2")
+"aGVsbG8=".size() == 8
+base64.decode("aGVsbG8=") == b"hello"
+b"abc".size() == 3
+bytes("abc") == b"abc"
+string(b"abc") == "abc"
+# names an admission policy has
+object.kind == "Probe"
+object.apiVersion == "kn.test/v1"
+object.metadata.name.startsWith("p")
+object.metadata.namespace == "default"
+oldObject == null
+has(oldObject.spec)
+request.operation == "CREATE"
+request.kind.kind == "Probe"
+request.kind.group == "kn.test"
+request.resource.resource == "probes"
+request.namespace == "default"
+request.name.startsWith("p")
+request.dryRun == true
+request.subResource == ""
+has(request.subResource)
+has(request.oldObject)
+request.userInfo.username != ""
+namespaceObject.metadata.name == "default"
+has(namespaceObject.metadata.labels)
+namespaceObject.metadata.labels["kubernetes.io/metadata.name"] == "default"
+params == null
+variables.nope == 1
+authorizer.group("").resource("pods").namespace("default").check("get").allowed()
+# shapes a compiler writes
+[object.spec.i].map(x, x + 1)[0] == 2
+[object.spec.?nope.orValue(null)].map(v, v == null ? 0 : 1)[0] == 0
+[1, 2, 3].map(x, x == 2 ? 1 : 0).sum() == 1
+[0, 2, 3].map(x, x).max() == 3
+[[1, 2], [3]].map(p, p.size()).sum() == 3
+[object.spec.l].map(v, type(v) == list ? v.map(e, e == "a" ? 0 : 1) : [1])[0] == [0, 1, 1]
+{}["kube-noob cannot decide this value"] == true
+[object.spec.s].map(v, v == "abc" ? {}["undecided"] : 0)[0] == 0
+[object.spec.s].map(v, v == "zzz" ? {}["undecided"] : 0)[0] == 0
+object.spec.l.map(e, e == "b" ? {}["undecided"] : 0).sum() == 0
+(object.spec.b ? 0 : {}["undecided"]) == 0
+(object.spec.no ? 0 : {}["undecided"]) == 0
+(type(object.spec.i) == int || type(object.spec.i) == double) ? object.spec.i == 1 : false
+(type(object.spec.s) == int || type(object.spec.s) == double) ? object.spec.s == 1 : false
+type(object.spec.numstr) == string && object.spec.numstr.matches("^[+-]?[0-9]{1,18}$") ? int(object.spec.numstr) == 42 : false
+"labels" in object.metadata
+"zz" in object.spec && object.spec.zz == 1
+"m" in object.spec && type(object.spec.m) == map && "x" in object.spec.m
+object.spec.s.size() >= 2 && object.spec.s.startsWith("a") && object.spec.s.endsWith("c")
+object.spec.uni.matches("^(?s:h.llo.*)$")
+object.spec.multi.matches("^(?s:line.*two)$")
+object.spec.multi.matches("^(?s:line.*one)$")
+# values the API server was asked for, so that they stay what they were
+string(123456789.0) == "1.23456789e+08"
+string(1234567.0) == "1.234567e+06"
+string(999999.5) == "999999.5"
+string(5e-324) == "5e-324"
+string(-0.0) == "-0"
+string(duration("1ns")) == "0.000000001s"
+string(duration("-1.5h")) == "-5400s"
+string(duration("1h0m0.000000001s")) == "3600.000000001s"
+duration("1500ms").getMilliseconds() == 1500
+duration("-90m").getHours() == -1
+"%.0f".format([2.5]) == "2"
+"%.0f".format([3.5]) == "4"
+"%.1f".format([0.25]) == "0.2"
+"%.2f".format([1.005]) == "1.00"
+"%e".format([1.5]) == "1.500000e+00"
+"%s".format([["a", "b"]]) == "[a, b]"
+isURL("mailto:")
+isURL(":")
+isURL("http:")
+isURL("HTTP://HOST")
+isURL("1http://host")
+isURL("*")
+isURL("?q")
+isURL("#f")
+isURL("/a#f")
+isURL("http://h/%zz")
+isURL("http://h/a b")
+isURL("/a b")
+isURL("h-t+t.p://x")
+isURL("ht_tp://x")
+isURL("http://user:pa ss@h/")
+isURL("http://h:65536/")
+isURL("http://h:/")
+isURL("http://h:-1/")
+isURL("http:///path")
+isURL("http://a b")
+isURL("http://[::1")
+isURL("http://host:port/")
+isURL("//host/path")
+isURL("urn:isbn:123")
+url("HTTP://HOST/x").getScheme() == "http"
+url("HTTP://HOST/x").getHost() == "HOST"
+url("/just/a/path").getHost() == ""
+url("mailto:a@b.c").getEscapedPath() == ""
+quantity("1e3").asInteger() == 1000
+quantity("1.0").isInteger()
+quantity("1000m").isInteger()
+quantity("1e18").asInteger() == 1000000000000000000
+quantity("1e19").isInteger()
+quantity("123456789012345678").asInteger() == 123456789012345678
+quantity("1234567890123456789").isInteger()
+quantity("8Ei").isInteger()
+quantity("7Ei").isInteger()
+quantity("1Ki").asInteger() == 1024
+quantity("0.5Gi").isInteger()
+quantity("1").add(quantity("1")).asInteger() == 2
+quantity("1").add(quantity("500m")).isInteger()
+quantity("1500m").add(quantity("500m")).isInteger()
+quantity("1500m").add(quantity("500m")).compareTo(quantity("2")) == 0
+quantity("2").sub(quantity("2")).isInteger()
+quantity("2").sub(1).asInteger() == 1
+quantity("100000000000000000000Ki").compareTo(quantity("8Ei")) == 0
+quantity("9Ei").compareTo(quantity("8Ei")) == 0
+quantity("1e30").compareTo(quantity("9Ei")) == 1
+quantity("0.0000000004").compareTo(quantity("1n")) == 0
+quantity("1.0000000001").compareTo(quantity("1000000001n")) == 0
+quantity("1.5n").compareTo(quantity("2n")) == 0
+quantity("0.0000000001Ki").compareTo(quantity("103n")) == 0
+quantity("-1e-10").compareTo(quantity("-1n")) == 0
+quantity("1.0000000000000000001").compareTo(quantity("1")) == 1
+quantity("123456789012345678901234567890").compareTo(quantity("1e29")) == 1
+quantity("Ki").compareTo(quantity("0")) == 0
+quantity("-0").compareTo(quantity("0")) == 0
+isQuantity("+")
+isQuantity("-")
+isQuantity(".")
+isQuantity("-.5")
+isQuantity("1e+")
+isQuantity("1ee3")
+isQuantity("1Ee3")
+isQuantity("1Mi3")
+isQuantity("1E+3")
+isQuantity("1nm")
+isQuantity("0000")
+isQuantity("00.00")
+isQuantity("1.G")
+isQuantity("1e9223372036854775808")
+isQuantity("e3")
+isQuantity("Ki")
+isQuantity("１")
+isQuantity("1\n")
+isQuantity("0.000000001234567890123456789")
+double("1e-400") == 0.0
+double("Infinity") > 1.0
+double("-inf") < 1.0
+double("+Inf") > 1.0
+double("iNf") > 1.0
+double("infinit") > 1.0
+double("+nan") > 1.0
+double("0x_1p4") == 16.0
+double("0x1p") == 1.0
+double("0x1") == 1.0
+double("0X1P4") == 16.0
+double("0x1.8p1") == 3.0
+double("2.4e-324") == 0.0
+double("1e309") > 1.0
+double("1__0") == 10.0
+double("_1") == 1.0
+double("1_") == 1.0
+double("1_.5") == 1.5
+double("1e1_0") == 1e10
+double("1_e5") == 1e5
+double("017") == 17.0
+double(".e1") == 0.0
+double("1e") == 1.0
+double("+") == 0.0
+double("") == 0.0
+int("00012") == 12
+int("9223372036854775807") > 0
+int("9223372036854775808") > 0
+int("-9223372036854775808") < 0
+int("1_0") == 10
+int("１２") == 12
+int("+") == 0
+uint("+7") == 7u
+uint("-0") == 0u
+# what a compiled pattern asks: a value of any type against one pattern, with no error to hide in
+object.spec.mixed.map(v, type(v) == bool ? (v == true ? 0 : 1) : 1) == [1, 1, 0, 1, 1]
+object.spec.mixed.map(v, (type(v) == int || type(v) == double) ? (v == 1 ? 0 : 1) : 1) == [0, 1, 1, 1, 1]
+object.spec.mixed.map(v, v == null || v == 0 || v == "" || v == false ? 0 : 1) == [1, 1, 1, 0, 1]
+[object.spec.zero, object.spec.empty, object.spec.no, object.spec.n, 0.0].map(v, v == null || v == 0 || v == "" || v == false ? 0 : 1).sum() == 0
+[object.spec.nolist, object.spec.m].map(v, v == null || v == 0 || v == "" || v == false ? 0 : 1).sum() == 2
+[object.spec.numstr, "42x", "4_2", "0x2A", " 42", "+42", "4.2e1", "42."].map(v, v.matches("^[+-]?[0-9]{1,18}$") ? (int(v) == 42 ? 0 : 1) : 1) == [0, 1, 1, 1, 1, 0, 1, 1]
+["42", "4.2e1", "42.", ".42e2", "+42.0", "4_2", "0x2A", "inf", " 42", "42 ", "1e400", "abc", ""].map(v, v.matches("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$") ? 0 : 1) == [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1]
+["42", "4.2e1", "42.", ".42e2", "+42.0"].all(v, double(v) == 42.0)
+["1h", "90m", "1h30m", "0", "+0", "-0", "1.5h", ".5s", "1.h", "1us", "1µs", "1μs", "1ns", "100ms"].all(v, v.matches("^[+-]?(0|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$"))
+["", "1", "1d", "h", ".s", " 1s", "1s ", "1e3s", "1 h", "00", "0.0", "1hh"].exists(v, v.matches("^[+-]?(0|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$"))
+["1h", "90m", "1h30m", "0", "+0", "-0", "1.5h", ".5s", "1.h", "1us", "1µs", "1μs", "1ns", "100ms"].map(v, duration(v) > duration("1m") ? 1 : 0) == [1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0]
+[1, 1000, 0, -5].map(v, quantity(string(v)).compareTo(quantity("1")) ) == [0, 1, -1, -1]
+[1.5, 0.25, 123456.789, 0.000001].map(v, string(v).matches("^-?[0-9]+([.][0-9]{1,6})?$") ? quantity(string(v)).compareTo(quantity("1")) : 9) == [1, -1, 1, -1]
+[0.0000001, 1e21, 1234567.5].map(v, string(v).matches("^-?[0-9]+([.][0-9]{1,6})?$") ? 0 : 9) == [9, 9, 9]
+[2.0, -3.0, 1e15].map(v, double(int(v)) == v ? quantity(string(int(v))).compareTo(quantity("1")) : 9) == [1, -1, 1]
+[1e19, 2.5].map(v, double(int(v)) == v ? 0 : 9) == [9, 9]
+["1Gi", "500Mi", "1", "x"].map(v, isQuantity(v) ? quantity(v).compareTo(quantity("1Gi")) : 9) == [0, -1, -1, 9]
+["nginx:latest", "nginx", "a:b:latest", "latest"].map(v, v.endsWith(":latest") ? 1 : 0) == [1, 0, 1, 0]
+["registry.io/a", "registry.io/", "x/registry.io/a"].map(v, v.size() >= 12 && v.startsWith("registry.io/") ? 1 : 0) == [1, 1, 0]
+["abc", "a\nc", "ac", "abbc", "xabc"].map(v, v.matches("^(?s:a.c)$") ? 1 : 0) == [1, 1, 0, 0, 0]
+["abc", "a\nb\nc", "ac", "abc\n"].map(v, v.matches("^(?s:a.*c)$") ? 1 : 0) == [1, 1, 1, 0]
+["a.c", "abc", "a+c"].map(v, v.matches("^(?s:a\\.c)$") ? 1 : 0) == [1, 0, 0]
+["a[c", "a]c", "a^c", "a$c", "a{c", "a|c", "a(c", "a\\c"].all(v, v.matches("^(?s:a[\\[\\]^$\\{|(\\\\]c)$"))
+["héllo", "h✓llo", "hllo", "heello"].map(v, v.matches("^(?s:h.llo)$") ? 1 : 0) == [1, 1, 0, 0]
+"metadata" in object && type(object.metadata) == map && "name" in object.metadata
+[object.spec].map(m, "s" in m ? m["s"] : null)[0] == "abc"
+[object.spec].map(m, "nope" in m ? m["nope"] : null)[0] == null
+[object.spec.l].map(v, type(v) == list ? (v.map(e, e == "a" ? 0 : 1).max()) : 1)[0] == 1
+[object.spec.nolist].map(v, type(v) == list ? (v.size() == 0 ? 0 : v.map(e, 1).max()) : 1)[0] == 0
+object.spec.nolist.map(e, 1).max() == 0
+[[0, 0], [0, 2], [2, 2], [1, 2], []].map(r, 1 in r ? 1 : (r.size() > 0 && !(0 in r) ? 3 : 0)) == [0, 0, 3, 1, 0]
+object.spec.labels.map(k, k).filter(k, k.matches("^(?s:app.*)$")).size() == 2
+object.spec.labels.map(k, k).filter(k, k.matches("^(?s:app.*)$")).map(k, object.spec.labels[k] == "web" ? 0 : 1).max() == 1
+type(object.spec.labels) == map && object.spec.labels.all(k, type(object.spec.labels[k]) == string)
+(object.spec.i == 1 ? 0 : 1) == 0
+[1, 2, 3][object.spec.i] == 2
+{"a": 1}[object.spec.s] == 1
+# what an independent review found: Go's regular expressions are not Python's, and other places Python has its own mind
+object.spec.rt.kelvin.matches(object.spec.rt.re_si)
+object.spec.rt.one.matches(object.spec.rt.re_N)
+object.spec.rt.A.matches(object.spec.rt.re_u)
+object.spec.rt.a.matches(object.spec.rt.re_a)
+object.spec.rt.a.matches(object.spec.rt.re_c)
+object.spec.rt.lit.matches(object.spec.rt.re_c)
+object.spec.rt.a.matches(object.spec.rt.re_oct)
+object.spec.rt.a.matches(object.spec.rt.re_x)
+object.spec.rt.x.matches(object.spec.rt.re_rep)
+object.spec.rt.x.matches(object.spec.rt.re_brace)
+object.spec.rt.bs.matches(object.spec.rt.re_10)
+object.spec.rt.long.matches(object.spec.rt.re_redos)
+object.spec.rt.long.matches(object.spec.rt.re_alt)
+object.spec.rt.baac.findAll(object.spec.rt.re_star) == ["", "aa", ""]
+object.spec.rt.baac.findAll(object.spec.rt.re_star).size() == 4
+object.spec.rt.baac.find(object.spec.rt.re_lazy) == "a"
+object.spec.rt.baac.findAll(object.spec.rt.re_U) == ["a", "a"]
+object.spec.rt.a.matches(object.spec.rt.re_dup)
+object.spec.rt.a.find(object.spec.rt.re_named) == "aa"
+object.spec.rt.abc.matches(object.spec.rt.re_q)
+object.spec.rt.a.matches(object.spec.rt.re_nest)
+object.spec.rt.ts1.find(object.spec.rt.re_class) == "2024-01-01"
+object.spec.rt.lines.matches(object.spec.rt.re_m)
+object.spec.rt.lines.matches(object.spec.rt.re_end)
+object.spec.rt.eacute.matches(object.spec.rt.re_w)
+object.spec.rt.eacute.matches(object.spec.rt.re_b)
+object.spec.rt.min % object.spec.rt.m1 == 0
+object.spec.rt.min / object.spec.rt.m1 == 0
+object.spec.rt.ctl.trim() == "a"
+"%.2f".format([object.spec.rt.f]) == "2.68"
+"%.2f".format([object.spec.rt.f]) == "2.67"
+"%.1f".format([object.spec.f]) == "1.5"
+uint(object.spec.rt.arab) == uint(123)
+int(object.spec.rt.arab) == 123
+bool(object.spec.rt.T)
+timestamp(object.spec.rt.ts1) == timestamp(object.spec.rt.ts2)
+int(timestamp(object.spec.rt.tsneg)) == -1
+int(timestamp(object.spec.rt.tsneg)) == 0
+string(timestamp(object.spec.rt.tshalf)) == "2024-01-01T00:00:00.5Z"
+dyn({true: "x"}) == dyn({1: "x"})
+object.spec.rt.abc.split("", 2) == ["a", "bc"]
+object.spec.rt.abc.split("", 1) == ["abc"]
+object.spec.rt.abc.split("", 0).size() == 0
+object.spec.rt.abc.split("", 7) == ["a", "b", "c"]
+object.spec.rt.abc.indexOf("b", 10) == -1
+object.spec.rt.abc.lastIndexOf("c", 1) == -1
+object.spec.rt.abc.lastIndexOf("c", 10) == -1
+object.spec.rt.abc.indexOf("", 3) == 3
+object.spec.rt.abc.indexOf("", 9) == 9
+object.spec.rt.abc.indexOf("c", 3) == -1
+dyn(object.spec.rt.abc).reverse() == "cba"

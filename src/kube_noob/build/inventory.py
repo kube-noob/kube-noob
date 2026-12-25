@@ -35,8 +35,9 @@ class Inventory:
     owner: dict[str, Package] | None
     #: The packages of dpkg whose files are named nowhere: each has a list, an empty package too
     silent: list[str] = field(default_factory=list)
-    #: Each file as the records name it -> its package. The folder may be a link in the image, and another one later.
-    recorded: dict[str, Package] = field(default_factory=dict)
+    #: Each file as the records name it -> its packages, which may be several. The folder may be a link in the image,
+    #: and another one later.
+    recorded: dict[str, frozenset[Package]] = field(default_factory=dict)
 
     def named(self) -> dict[tuple[str, str], list[Package]]:
         """By name and architecture. Several versions of one package may be installed beside each other with rpm."""
@@ -80,8 +81,14 @@ def _owners(
     return out
 
 
-def _recorded(rows: list[tuple[Package, list[str]]]) -> dict[str, Package]:
-    return {at: p for p, paths in rows for x in paths if (at := x.strip("/")) not in ("", ".")}
+def _recorded(rows: list[tuple[Package, list[str]]]) -> dict[str, frozenset[Package]]:
+    out: dict[str, frozenset[Package]] = {}
+    for p, paths in rows:
+        one = frozenset({p})
+        for x in paths:
+            if (at := x.strip("/")) not in ("", "."):
+                out[at] = out[at] | one if at in out else one
+    return out
 
 
 def _dpkg(fs: oci.ImageFiles) -> Inventory | None:

@@ -1,0 +1,142 @@
+{
+ "m": {
+  "x": {
+   "y": 1
+  },
+  "a": 1,
+  "b": "two",
+  "empty": {},
+  "nul": null
+ },
+ "l": [
+  "a",
+  "b",
+  "c"
+ ],
+ "nums": [
+  3,
+  1,
+  2
+ ],
+ "mixed": [
+  1,
+  "a",
+  true,
+  null,
+  1.5
+ ],
+ "nolist": [],
+ "dups": [
+  "a",
+  "b",
+  "a"
+ ],
+ "nested": [
+  [
+   1,
+   2
+  ],
+  [
+   3
+  ]
+ ],
+ "objs": [
+  {
+   "name": "a",
+   "v": 1,
+   "on": true
+  },
+  {
+   "name": "b",
+   "v": 2
+  },
+  {
+   "name": "c",
+   "v": 3,
+   "on": false
+  }
+ ],
+ "n": null,
+ "s": "abc",
+ "empty": "",
+ "i": 1,
+ "zero": 0,
+ "neg": -7,
+ "f": 1.5,
+ "b": true,
+ "no": false,
+ "big": 5000000000,
+ "max": 9223372036854775807,
+ "whole": 3.0,
+ "tiny": 1e-07,
+ "huge": 1e+21,
+ "million": 1000000.5,
+ "q": "1Gi",
+ "cpu": "250m",
+ "dur": "1h30m",
+ "ts": "2026-12-25T02:30:00Z",
+ "url": "https://user@example.com:8443/a%20b/c?x=1&y=2",
+ "image": "registry.io/team/app:1.2.3",
+ "multi": "line one\nline two",
+ "uni": "h\u00e9llo w\u00f6rld \u2713",
+ "spaces": "  padded  ",
+ "numstr": "42",
+ "floatstr": "4.5",
+ "hex": "0x1F",
+ "exp": "1e400",
+ "upper": "MiXeD",
+ "csv": "a,b,,c",
+ "labels": {
+  "app": "web",
+  "tier": "front",
+  "app.kubernetes.io/name": "shop"
+ },
+ "rt": {
+  "kelvin": "\u212a",
+  "a": "aa",
+  "min": -9223372036854775808,
+  "m1": -1,
+  "ctl": "\u001fa",
+  "f": 2.675,
+  "arab": "\u0661\u0662\u0663",
+  "T": "T",
+  "ts1": "2024-01-01T00:00:00.0000001Z",
+  "ts2": "2024-01-01T00:00:00.0000002Z",
+  "tsneg": "1969-12-31T23:59:59.5Z",
+  "tshalf": "2024-01-01T00:00:00.5Z",
+  "re_si": "(?si)k",
+  "re_N": "\\N{DIGIT ONE}",
+  "re_u": "\\u0041",
+  "re_a": "(?a)a",
+  "re_c": "^a{,3}$",
+  "re_oct": "\\141",
+  "re_x": "\\x{61}",
+  "re_rep": "(a{2}){600}|x",
+  "abc": "abc",
+  "one": "1",
+  "A": "A",
+  "x": "x",
+  "re_brace": "{1}",
+  "lit": "a{,3}",
+  "re_10": "\\10",
+  "bs": "\b",
+  "long": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+  "re_redos": "^(a+)+$",
+  "re_alt": "^(a|aa)+$",
+  "baac": "baac",
+  "re_star": "a*",
+  "re_lazy": "a+?",
+  "re_dup": "(?P<n>a)(?P<n>a)",
+  "re_named": "(?<n>a)+",
+  "re_q": "\\Qa.c\\E|b",
+  "re_nest": "a**",
+  "re_class": "[[:^alpha:]\\d-]+",
+  "lines": "x\nab\n",
+  "re_m": "(?m)^ab$",
+  "re_end": "ab$",
+  "re_U": "(?U)a+",
+  "re_w": "^\\w+$",
+  "eacute": "\u00e9t\u00e9",
+  "re_b": "\\bt\\b"
+ }
+}

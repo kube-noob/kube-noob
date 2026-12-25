@@ -249,8 +249,8 @@ def _changed_files(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
         return
     held, gone, unread = [], 0, []
     a_place, b_place = _Places(old.fs), _Places(new.fs)
-    for named, package in now.recorded.items():
-        if was.recorded.get(named) != package or named.startswith("etc/"):
+    for named, owners in now.recorded.items():
+        if was.recorded.get(named) != owners or named.startswith("etc/"):
             continue
         before, path = a_place.of(named), b_place.of(named)
         x, y = _held(old.fs, before), _held(new.fs, path)
@@ -265,7 +265,7 @@ def _changed_files(out: _Out, old: _Side, new: _Side, origin: _Origin) -> None:
         elif "?" in (x, y):
             unread.append(path)
         else:
-            held.append((path, package, y))
+            held.append((path, min(owners, key=lambda p: (p.name, p.arch)), y))
     if gone:
         out.notes.append(f"{gone} programs or libraries of packages are no longer there, and the packages still are")
     if unread:
