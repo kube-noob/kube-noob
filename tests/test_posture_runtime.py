@@ -201,6 +201,7 @@ def test_a_containerd_that_was_not_started_since() -> None:
 def test_crio_as_it_comes_is_ok() -> None:
     r = ask(crio=crio())
     assert r["verdict"] == "ok" and "/usr/share/h" in str(r["notes"]), r
+    assert ask(crio=crio(image={"insecure_registries": ["127.0.0.0/8", "localhost:5000"]}))["verdict"] == "ok"
     assert open_(ask(crio=crio(), registries=[])) == ["crio:registries"]
     assert open_(ask(crio=toml({"crio": {"runtime": {}}}))) == ["crio:not-a-dump"]
 

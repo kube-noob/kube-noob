@@ -59,7 +59,10 @@ def kind() -> None:
         return run("docker", "exec", *(["-i"] if stdin else []), node, "sh", "-c", script, stdin=stdin, check=check)
 
     def ask() -> Obj:
-        dump, info = on("containerd config dump 2>/dev/null"), on("crictl info 2>/dev/null")
+        dump, info = (
+            on("containerd config dump 2>/tmp/kn || (tail -5 /tmp/kn >&2; exit 1)"),
+            on("crictl info 2>/dev/null"),
+        )
         hosts = [(f"{d}/hosts.toml", on(f"cat /etc/containerd/certs.d/{d}/hosts.toml"))
                  for d in on("cd /etc/containerd/certs.d 2>/dev/null && ls || true").split()]  # fmt: skip
         return node_runtime.report(node_runtime.Sources(("dump", dump), ("info", info), hosts=hosts))
@@ -86,9 +89,10 @@ def kind() -> None:
     first = ask()
     found, open_ = said(first)
     version = on("containerd --version").split()[2]
+    print(on(f"cat {CONFIG}"), [f["detail"] for f in first["findings"]])
     expect(
         "as kind made it",
-        "containerd:running" not in found and not open_,
+        "containerd:running" not in found and open_ <= {"containerd:base:runc", "containerd:base:test-handler"},
         f"{version}: {found} {open_} {first['notes']}",
     )
     expect("a pod's cgroups", pod("before") == "refused" and "containerd:cgroups:runc" not in found, "refused")

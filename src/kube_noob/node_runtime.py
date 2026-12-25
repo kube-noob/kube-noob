@@ -475,6 +475,8 @@ def _crio(st: _Report, name: str, d: Obj) -> None:
             'Set stream_address = "127.0.0.1".', _CRIO,
         )  # fmt: skip
     for host in dict.fromkeys(_texts(image, "insecure_registries")):
+        if _local(host.partition("/")[0]):
+            continue  # CRI-O brings 127.0.0.0/8 along
         _insecure(st, f"crio:unchecked:{host}", host, "It is in insecure_registries: CRI-O checks no certificate and "
                   "also takes plain HTTP.", "Take it out, and put the registry's CA in /etc/containers/certs.d.",
                   _CRIO)  # fmt: skip
