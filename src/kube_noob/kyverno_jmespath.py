@@ -1,0 +1,641 @@
+"""Kyverno's JMESPath, read as Kyverno 1.19 reads it and written as CEL (G653).
+
+Kyverno's preconditions and ``deny`` conditions hold their values in ``{{ }}``, in the JMESPath of
+``github.com/kyverno/go-jmespath`` at 95e59c16. This is that library's lexer and parser, kept to its order of
+binding and to its oddities, and a writer that turns the tree into CEL for an admission policy.
+
+The library has one thing its specification does not: a field that is not in a map is a ``NotFoundError``, not null.
+Most of the tree takes that for null and goes on; a path of fields hands it up, and at the top Kyverno makes an error
+of the rule out of it. The CEL written here keeps the two apart: a value that may be missing is a list of one, or the
+empty list.
+
+What is written is exact or it is refused (`Unwritten`). Nothing here guesses.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from typing import Any
+
+__all__ = ["JmesSyntaxError", "Node", "Unwritten", "parse"]
+
+
+class JmesSyntaxError(ValueError):
+    """An expression Kyverno's JMESPath does not take."""
+
+
+class Unwritten(Exception):
+    """An expression that is JMESPath and that is not written as CEL here, and why."""
+
+
+@dataclass(frozen=True)
+class Node:
+    kind: str
+    value: Any = None
+    children: tuple[Node, ...] = ()
+
+
+# -- the lexer (lexer.go) ----------------------------------------------------------------------------------------------
+
+_BASIC = {".": "dot", "*": "star", ",": "comma", ":": "colon", "{": "lbrace", "}": "rbrace", "]": "rbracket",
+          "(": "lparen", ")": "rparen", "@": "current"}  # fmt: skip
+_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_TRAIL = _START | frozenset("0123456789")
+_SPACE = frozenset(" \t\n\r")
+#: How strongly each token binds to what is left of it (parser.go).
+_POWER = {"eof": 0, "unquoted": 0, "quoted": 0, "rbracket": 0, "rparen": 0, "comma": 0, "rbrace": 0, "number": 0,
+          "current": 0, "expref": 0, "colon": 0, "pipe": 1, "or": 2, "and": 3, "eq": 5, "lt": 5, "lte": 5, "gt": 5,
+          "gte": 5, "ne": 5, "flatten": 9, "star": 20, "filter": 21, "dot": 40, "not": 45, "lbrace": 50,
+          "lbracket": 55, "lparen": 60}  # fmt: skip
+
+
+def _tokens(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    i, n = 0, len(text)
+
+    def until(end: str, start: int) -> tuple[str, int]:
+        """The text up to the closing mark, a backslash taking the character after it along."""
+        j = start
+        while j < n and text[j] != end:
+            j += 2 if text[j] == "\\" and j + 1 < n else 1
+        if j >= n:
+            raise JmesSyntaxError(f"unclosed {end} in {text[:60]!r}")
+        return text[start:j], j + 1
+
+    while i < n:
+        c = text[i]
+        if ord(c) > 127:
+            raise JmesSyntaxError(f"the character {c!r} outside a text in {text[:60]!r}")
+        if c in _START:
+            j = i + 1
+            while j < n and text[j] in _TRAIL:
+                j += 1
+            out.append(("unquoted", text[i:j]))
+            i = j
+        elif c in _BASIC:
+            out.append((_BASIC[c], c))
+            i += 1
+        elif c == "-" or c.isdigit():
+            j = i + 1
+            while j < n and text[j] in "0123456789":
+                j += 1
+            out.append(("number", text[i:j]))
+            i = j
+        elif c == "[":
+            if text[i + 1 : i + 2] == "?":
+                out.append(("filter", "[?"))
+                i += 2
+            elif text[i + 1 : i + 2] == "]":
+                out.append(("flatten", "[]"))
+                i += 2
+            else:
+                out.append(("lbracket", "["))
+                i += 1
+        elif c == '"':
+            body, i = until('"', i + 1)
+            try:
+                decoded = json.loads('"' + body + '"')
+            except ValueError as exc:
+                raise JmesSyntaxError(f"a quoted name that is no JSON text: {body[:40]!r}") from exc
+            out.append(("quoted", decoded))
+        elif c == "'":
+            # Only \' is an escape in a raw text; every other backslash stays.
+            j, parts = i + 1, []
+            while j < n and text[j] != "'":
+                if text[j] == "\\" and text[j + 1 : j + 2] == "'":
+                    parts.append("'")
+                    j += 2
+                else:
+                    parts.append(text[j])
+                    j += 1
+            if j >= n:
+                raise JmesSyntaxError(f"unclosed ' in {text[:60]!r}")
+            out.append(("string", "".join(parts)))
+            i = j + 1
+        elif c == "`":
+            body, i = until("`", i + 1)
+            out.append(("literal", body.replace("\\`", "`")))
+        elif c in "|<>!=&":
+            second = {"|": "|", "<": "=", ">": "=", "!": "=", "=": "=", "&": "&"}[c]
+            two = {"|": "or", "<": "lte", ">": "gte", "!": "ne", "=": "eq", "&": "and"}[c]
+            one = {"|": "pipe", "<": "lt", ">": "gt", "!": "not", "=": "unknown", "&": "expref"}[c]
+            if text[i + 1 : i + 2] == second:
+                out.append((two, c + second))
+                i += 2
+            else:
+                out.append((one, c))
+                i += 1
+        elif c in _SPACE:
+            i += 1
+        else:
+            raise JmesSyntaxError(f"the character {c!r} in {text[:60]!r}")
+    out.append(("eof", ""))
+    return out
+
+
+# -- the parser (parser.go) --------------------------------------------------------------------------------------------
+
+_IDENTITY = Node("identity")
+
+
+class _Parser:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.tokens = _tokens(text)
+        self.at = 0
+
+    def wrong(self, what: str) -> JmesSyntaxError:
+        return JmesSyntaxError(f"{what} in {self.text[:80]!r}")
+
+    def current(self, ahead: int = 0) -> str:
+        return self.tokens[min(self.at + ahead, len(self.tokens) - 1)][0]
+
+    def advance(self) -> tuple[str, str]:
+        token = self.tokens[min(self.at, len(self.tokens) - 1)]
+        self.at += 1
+        return token
+
+    def match(self, kind: str) -> None:
+        if self.current() != kind:
+            raise self.wrong(f"expected {kind}, found {self.current()}")
+        self.at += 1
+
+    def expression(self, power: int) -> Node:
+        left = self.nud(self.advance())
+        while power < _POWER.get(self.current(), 0):
+            left = self.led(self.advance()[0], left)
+        return left
+
+    def number(self) -> int:
+        kind, text = self.advance()
+        if kind != "number" or text in {"", "-"}:
+            raise self.wrong("expected a number")
+        return int(text)
+
+    def index(self) -> Node:
+        if self.current() == "colon" or self.current(1) == "colon":
+            parts: list[int | None] = [None, None, None]
+            i = 0
+            while self.current() != "rbracket" and i < 3:
+                if self.current() == "colon":
+                    i += 1
+                    self.at += 1
+                elif self.current() == "number":
+                    if i >= 3:
+                        raise self.wrong("a slice of more than three parts")
+                    parts[i] = self.number()
+                else:
+                    raise self.wrong("expected a colon or a number in a slice")
+            self.match("rbracket")
+            return Node("slice", tuple(parts))
+        node = Node("index", self.number())
+        self.match("rbracket")
+        return node
+
+    def project_if_slice(self, left: Node, right: Node) -> Node:
+        made = Node("indexexpr", None, (left, right))
+        if right.kind == "slice":
+            return Node("projection", None, (made, self.projection_rhs(_POWER["star"])))
+        return made
+
+    def led(self, kind: str, node: Node) -> Node:
+        if kind == "dot":
+            if self.current() != "star":
+                return Node("sub", None, (node, self.dot_rhs(_POWER["dot"])))
+            self.at += 1
+            return Node("valueprojection", None, (node, self.projection_rhs(_POWER["dot"])))
+        if kind == "pipe":
+            return Node("pipe", None, (node, self.expression(_POWER["pipe"])))
+        if kind == "or":
+            return Node("or", None, (node, self.expression(_POWER["or"])))
+        if kind == "and":
+            return Node("and", None, (node, self.expression(_POWER["and"])))
+        if kind == "lparen":
+            if node.kind != "field" or not isinstance(node.value, tuple) or node.value[1]:
+                raise self.wrong("a call of what is no plain name")
+            args = []
+            while self.current() != "rparen":
+                if self.current() == "eof":
+                    raise self.wrong("an unclosed call")
+                args.append(self.expression(0))
+                if self.current() == "comma":
+                    self.at += 1
+            self.match("rparen")
+            return Node("function", node.value[0], tuple(args))
+        if kind == "filter":
+            return self.filter(node)
+        if kind == "flatten":
+            return Node("projection", None, (Node("flatten", None, (node,)), self.projection_rhs(_POWER["flatten"])))
+        if kind in {"eq", "ne", "gt", "gte", "lt", "lte"}:
+            return Node("compare", kind, (node, self.expression(_POWER[kind])))
+        if kind == "lbracket":
+            if self.current() in {"number", "colon"}:
+                return self.project_if_slice(node, self.index())
+            self.match("star")
+            self.match("rbracket")
+            return Node("projection", None, (node, self.projection_rhs(_POWER["star"])))
+        raise self.wrong(f"unexpected {kind}")
+
+    def nud(self, token: tuple[str, str]) -> Node:
+        kind, text = token
+        if kind == "literal":
+            try:
+                return Node("literal", json.loads(text, parse_constant=_no_constant))
+            except ValueError as exc:
+                raise self.wrong(f"a literal that is no JSON: {text[:40]!r}") from exc
+        if kind == "string":
+            return Node("literal", text)
+        if kind == "unquoted":
+            return Node("field", (text, False))
+        if kind == "quoted":
+            if self.current() == "lparen":
+                raise self.wrong("a quoted name as the name of a function")
+            return Node("field", (text, True))
+        if kind == "star":
+            right = _IDENTITY if self.current() == "rbracket" else self.projection_rhs(_POWER["star"])
+            return Node("valueprojection", None, (_IDENTITY, right))
+        if kind == "filter":
+            return self.filter(_IDENTITY)
+        if kind == "lbrace":
+            return self.multi_hash()
+        if kind == "flatten":
+            return Node("projection", None, (Node("flatten", None, (_IDENTITY,)),
+                                               self.projection_rhs(_POWER["flatten"])))  # fmt: skip
+        if kind == "lbracket":
+            if self.current() in {"number", "colon"}:
+                return self.project_if_slice(_IDENTITY, self.index())
+            if self.current() == "star" and self.current(1) == "rbracket":
+                self.at += 2
+                return Node("projection", None, (_IDENTITY, self.projection_rhs(_POWER["star"])))
+            return self.multi_list()
+        if kind == "current":
+            return Node("current")
+        if kind == "expref":
+            return Node("expref", None, (self.expression(_POWER["expref"]),))
+        if kind == "not":
+            return Node("not", None, (self.expression(_POWER["not"]),))
+        if kind == "lparen":
+            inner = self.expression(0)
+            self.match("rparen")
+            return inner
+        raise self.wrong("an expression that ends too soon" if kind == "eof" else f"unexpected {kind}")
+
+    def multi_list(self) -> Node:
+        items = []
+        while True:
+            items.append(self.expression(0))
+            if self.current() == "rbracket":
+                break
+            self.match("comma")
+        self.match("rbracket")
+        return Node("multilist", None, tuple(items))
+
+    def multi_hash(self) -> Node:
+        pairs = []
+        while True:
+            kind, name = self.advance()
+            if kind not in {"unquoted", "quoted"}:
+                raise self.wrong("expected a name in a hash")
+            self.match("colon")
+            pairs.append(Node("pair", name, (self.expression(0),)))
+            if self.current() == "comma":
+                self.at += 1
+            elif self.current() == "rbrace":
+                self.at += 1
+                break
+            else:
+                raise self.wrong("expected a comma or a closing brace in a hash")
+        return Node("multihash", None, tuple(pairs))
+
+    def filter(self, node: Node) -> Node:
+        condition = self.expression(0)
+        self.match("rbracket")
+        right = _IDENTITY if self.current() == "flatten" else self.projection_rhs(_POWER["filter"])
+        return Node("filter", None, (node, right, condition))
+
+    def dot_rhs(self, power: int) -> Node:
+        if self.current() in {"quoted", "unquoted", "star"}:
+            return self.expression(power)
+        if self.current() == "lbracket":
+            self.at += 1
+            return self.multi_list()
+        if self.current() == "lbrace":
+            self.at += 1
+            return self.multi_hash()
+        raise self.wrong("expected a name, a list or a hash after a dot")
+
+    def projection_rhs(self, power: int) -> Node:
+        if _POWER.get(self.current(), 0) < 10:
+            return _IDENTITY
+        if self.current() in {"lbracket", "filter"}:
+            return self.expression(power)
+        if self.current() == "dot":
+            self.at += 1
+            return self.dot_rhs(power)
+        raise self.wrong("unexpected text after a projection")
+
+
+def _no_constant(text: str) -> Any:
+    raise ValueError(f"{text} is no JSON")
+
+
+def parse(text: str) -> Node:
+    """The tree of one expression, as Kyverno's JMESPath builds it."""
+    p = _Parser(text)
+    node = p.expression(0)
+    if p.current() != "eof":
+        raise p.wrong(f"unexpected {p.current()}")
+    return node
+
+
+# -- written as CEL (interpreter.go) -----------------------------------------------------------------------------------
+
+#: The expression that fails on purpose where Kyverno's answer cannot be followed; a failing policy refuses.
+UNDECIDED = '{}["kube-noob cannot tell how Kyverno 1.19 reads this value, so it is refused"]'
+_OPERATIONS = ("CREATE", "UPDATE", "DELETE", "CONNECT")
+
+
+@dataclass(frozen=True)
+class World:
+    """What ``request`` holds where an expression is read.
+
+    Kyverno reads a rule a second time for an update, with the old object as the object and the operation as CREATE,
+    to see whether the object failed before. And how a whole number of the object is held is not the same in both:
+    a float in what the webhook was sent (``float``), an integer after Kyverno has put the object back in (``int``),
+    and after the first rule of a policy has run it is the one or the other (``either``).
+    """
+
+    #: CEL for ``request.object`` and ``request.oldObject``: None where what it holds cannot be told here.
+    obj: str | None = "object"
+    old: str | None = "oldObject"
+    #: Whether each is surely a map, or may be null.
+    obj_null: bool = False
+    old_null: bool = True
+    operation: str = "dyn(request.operation)"
+    ints: str = "float"
+    #: Kyverno's command line has no old object at all, and a path into it is a field that is not there.
+    old_absent: bool = False
+
+
+@dataclass(frozen=True)
+class Val:
+    """A value written as CEL: plain, or where ``miss`` a list of one that is empty for a field that is not there."""
+
+    cel: str
+    miss: bool = False
+    #: It may hold a number that comes from the object, so that how numbers are held can matter.
+    objnum: bool = False
+    #: Every text it can be, where that is known.
+    texts: tuple[str, ...] | None = None
+    #: "root" and "request" are not values: only a name can follow them.
+    where: str = ""
+    #: "map" where it is surely a map, "map?" where it is that or null.
+    shape: str = ""
+
+
+def _q(text: str) -> str:
+    from kube_noob import kyverno_compile
+
+    return kyverno_compile.q(text)
+
+
+def literal(value: Any) -> str:
+    """A JSON value as CEL. Kyverno's JMESPath holds every number as a float."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        number = float(value)
+        if not math.isfinite(number):
+            raise Unwritten("a number that is past what a float holds")
+        text = repr(number)
+        return text if "e" in text or "." in text else text + ".0"
+    if isinstance(value, str):
+        return _q(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(f"dyn({literal(v)})" for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_q(str(k))}: dyn({literal(v)})" for k, v in value.items()) + "}"
+    raise Unwritten(f"a literal of type {type(value).__name__}")
+
+
+def falsey(v: str) -> str:
+    """JMESPath's ``isFalse``: null, false, and a text, a list or a map that is empty."""
+    return (
+        f'({v} == null || {v} == false || {v} == "" || (type({v}) == list && size({v}) == 0) || '
+        f"(type({v}) == map && size({v}) == 0))"
+    )
+
+
+def is_number(v: str) -> str:
+    return f"(type({v}) == int || type({v}) == double)"
+
+
+class Writer:
+    """Writes the tree of one expression as CEL, in one world."""
+
+    def __init__(self, world: World, names: Any) -> None:
+        self.world = world
+        self.names = names
+
+    def let(self, value: str, body: Any, hint: str = "j") -> str:
+        """``body(name)`` with the name standing for the value, worked out once."""
+        if value.isidentifier() or value in {"null", "true", "false"}:
+            return str(body(value))
+        name = self.names.new(hint)
+        return f"[{value}].map({name}, {body(name)})[0]"
+
+    def plain(self, val: Val) -> str:
+        """The value, a field that is not there read as null: what most of the tree does with it."""
+        if val.where:
+            raise Unwritten("request as a value, with all that Kyverno puts in it")
+        if not val.miss:
+            return val.cel
+        return self.let(val.cel, lambda o: f"(size({o}) == 0 ? dyn(null) : {o}[0])", "o")
+
+    def unsure(self, vals: tuple[Val, ...], names: tuple[str, ...], then: str) -> str:
+        """``then``, unless a number of the object is in it where Kyverno holds such numbers in more ways than one."""
+        if self.world.ints == "float":
+            return then
+        held = [n for val, n in zip(vals, names, strict=True) if val.objnum]
+        if not held:
+            return then
+        odd = " || ".join(f"{is_number(n)} || type({n}) == list || type({n}) == map" for n in held)
+        return f"({odd} ? {UNDECIDED} : {then})"
+
+    def write(self, node: Node, cur: Val) -> Val:
+        made = getattr(self, "_" + node.kind, None)
+        if made is None:
+            words = {"valueprojection": "a projection over the values of a map, whose order Kyverno leaves to chance",
+                     "slice": "a slice", "expref": "an expression handed to a function", "function": "a function",
+                     "multihash": "a hash", "pair": "a hash"}  # fmt: skip
+            raise Unwritten(words.get(node.kind, node.kind))
+        return made(node, cur)  # type: ignore[no-any-return]
+
+    def _field(self, node: Node, cur: Val) -> Val:
+        from kube_noob import kyverno_compile as kc
+
+        name = str(node.value[0])
+        if cur.where == "root":
+            if name != "request":
+                raise Unwritten(f"{name}, which is not part of the request")
+            return Val("", where="request")
+        if cur.where == "request":
+            w = self.world
+            if name == "operation":
+                return Val(w.operation, texts=_OPERATIONS)
+            if name not in {"object", "oldObject"}:
+                raise Unwritten(f"request.{name}")
+            if name == "oldObject" and w.old_absent:
+                return Val("[]", miss=True)
+            cel, null = (w.obj, w.obj_null) if name == "object" else (w.old, w.old_null)
+            if cel is None:
+                raise Unwritten(f"request.{name}, where Kyverno reads the rule again for the object as it was")
+            return Val(cel, objnum=True, shape="map?" if null else "map")
+        c = cur.cel
+        there = f"({kc.has(c, name)} ? [{kc.at(c, name)}] : [])"
+        if cur.shape == "map":
+            return Val(there, miss=True, objnum=cur.objnum)
+        if cur.shape == "map?":
+            return Val(f"({c} == null ? [dyn(null)] : {there})", miss=True, objnum=cur.objnum)
+        return Val(f"(type({c}) == map ? {there} : [dyn(null)])", miss=True, objnum=cur.objnum)
+
+    def _chain(self, left: Val, right: Node) -> Val:
+        """The right of a path, read on what its left gave. A field that was not there on the left stays so."""
+        if left.where:
+            return self.write(right, left)
+        if not left.miss:
+            if left.cel.isidentifier():
+                return self.write(right, left)
+            name = self.names.new("j")
+            made = self.write(right, Val(name, objnum=left.objnum, shape=left.shape))
+            return Val(f"[{left.cel}].map({name}, {made.cel})[0]", made.miss, made.objnum, made.texts)
+        o, name = self.names.new("o"), self.names.new("j")
+        made = self.write(right, Val(name, objnum=left.objnum))
+        inner = made.cel if made.miss else f"[{made.cel}]"
+        cel = f"[{left.cel}].map({o}, size({o}) == 0 ? [] : [{o}[0]].map({name}, {inner})[0])[0]"
+        return Val(cel, True, made.objnum)
+
+    def _sub(self, node: Node, cur: Val) -> Val:
+        return self._chain(self.write(node.children[0], cur), node.children[1])
+
+    _indexexpr = _sub
+
+    def _value(self, cur: Val) -> Val:
+        if cur.where:
+            raise Unwritten("request as a value, with all that Kyverno puts in it")
+        return cur
+
+    def _identity(self, node: Node, cur: Val) -> Val:
+        return self._value(cur)
+
+    _current = _identity
+
+    def _index(self, node: Node, cur: Val) -> Val:
+        c, n = self._value(cur).cel, int(node.value)
+        found = (
+            f"(size({c}) > {n} ? {c}[{n}] : dyn(null))"
+            if n >= 0
+            else f"(size({c}) >= {-n} ? {c}[size({c}) - {-n}] : dyn(null))"
+        )
+        return Val(f"(type({c}) == list ? {found} : dyn(null))", objnum=cur.objnum)
+
+    def _literal(self, node: Node, cur: Val) -> Val:
+        texts = (node.value,) if isinstance(node.value, str) else None
+        return Val(f"dyn({literal(node.value)})", texts=texts)
+
+    def _or(self, node: Node, cur: Val) -> Val:
+        left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
+        rest = self.plain(right)
+        cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {rest} : {v})")
+        texts = None
+        if left.texts is not None and right.texts is not None:
+            texts = tuple(dict.fromkeys([*(t for t in left.texts if t), *right.texts]))
+        return Val(cel, objnum=left.objnum or right.objnum, texts=texts)
+
+    def _and(self, node: Node, cur: Val) -> Val:
+        left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
+        if right.where:
+            raise Unwritten("request as a value, with all that Kyverno puts in it")
+        if right.miss:
+            cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? [{v}] : {right.cel})")
+        else:
+            cel = self.let(self.plain(left), lambda v: f"({falsey(v)} ? {v} : {right.cel})")
+        return Val(cel, right.miss, left.objnum or right.objnum)
+
+    def _not(self, node: Node, cur: Val) -> Val:
+        inner = self.write(node.children[0], cur)
+        return Val(self.let(self.plain(inner), lambda v: f"dyn({falsey(v)})"))
+
+    def _compare(self, node: Node, cur: Val) -> Val:
+        left, right = self.write(node.children[0], cur), self.write(node.children[1], cur)
+        op = {"eq": "==", "ne": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[str(node.value)]
+
+        def both(a: str, b: str) -> str:
+            if op in {"==", "!="}:
+                made = f"dyn({a} {op} {b})"
+            else:
+                made = f"({is_number(a)} && {is_number(b)} ? dyn({a} {op} {b}) : dyn(null))"
+            return self.unsure((left, right), (a, b), made)
+
+        return Val(self.let(self.plain(left), lambda a: self.let(self.plain(right), lambda b: both(a, b))))
+
+    def _pipe(self, node: Node, cur: Val) -> Val:
+        left = self.write(node.children[0], cur)
+        name = self.names.new("j")
+        made = self.write(node.children[1], Val(name, objnum=left.objnum))
+        return Val(f"[{self.plain(left)}].map({name}, {self.plain(made)})[0]", objnum=made.objnum)
+
+    def _flatten(self, node: Node, cur: Val) -> Val:
+        inner = self.write(node.children[0], cur)
+        e = self.names.new("e")
+        cel = self.let(
+            self.plain(inner),
+            lambda v: f"(type({v}) == list ? dyn({v}.map({e}, type({e}) == list ? {e} : [{e}]).flatten()) : dyn(null))",
+        )
+        return Val(cel, objnum=inner.objnum)
+
+    def _each(self, source: str, e: str, made: Val, keep: str = "") -> str:
+        """Every element's value, those that are null or not there left out, as a projection gathers them."""
+        value = self.plain(made)
+        picked = f"{source}.filter({e}, {keep})" if keep else source
+        if value == e:
+            return f"{picked}.filter({e}, {e} != null)"
+        r = self.names.new("r")
+        return f"{picked}.map({e}, [{value}]).filter({r}, {r}[0] != null).map({r}, {r}[0])"
+
+    def _projection(self, node: Node, cur: Val) -> Val:
+        left = self.write(node.children[0], cur)
+        e = self.names.new("e")
+        made = self.write(node.children[1], Val(e, objnum=left.objnum))
+        cel = self.let(self.plain(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made)}) : dyn(null))")
+        return Val(cel, objnum=left.objnum or made.objnum)
+
+    def _filter(self, node: Node, cur: Val) -> Val:
+        left = self.write(node.children[0], cur)
+        e = self.names.new("e")
+        element = Val(e, objnum=left.objnum)
+        made, test = self.write(node.children[1], element), self.write(node.children[2], element)
+        keep = self.let(self.plain(test), lambda t: f"!{falsey(t)}")
+        cel = self.let(
+            self.plain(left), lambda v: f"(type({v}) == list ? dyn({self._each(v, e, made, keep)}) : dyn(null))"
+        )
+        return Val(cel, objnum=left.objnum or made.objnum)
+
+    def _multilist(self, node: Node, cur: Val) -> Val:
+        c = self._value(cur)
+        items = [self.write(child, c) for child in node.children]
+        body = "[" + ", ".join(f"dyn({self.plain(i)})" for i in items) + "]"
+        cel = body if c.shape == "map" else f"({c.cel} == null ? dyn(null) : dyn({body}))"
+        return Val(cel, objnum=any(i.objnum for i in items))
+
+
+def write(text: str, world: World, names: Any) -> Val:
+    """One expression of a ``{{ }}``, as CEL: plain, or a list that is empty where Kyverno finds a field missing."""
+    made = Writer(world, names).write(parse(text), Val("", where="root"))
+    if made.where:
+        raise Unwritten("request as a value, with all that Kyverno puts in it")
+    return made

@@ -65,7 +65,8 @@ def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | Non
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
     except subprocess.TimeoutExpired:
         return "kyverno apply did not end"
-    at = p.stdout.find("{")
+    # The report, and not a brace in what Kyverno says of a policy it does not take.
+    at = p.stdout.find('{"kind":')
     if at < 0:
         return f"kyverno apply printed no report: {(p.stderr or p.stdout).strip()[-300:]}"
     try:
@@ -81,7 +82,7 @@ def oracle(kyverno: str, policy: Path, resources: list[Path], values: Path | Non
     return out
 
 
-def request(o: Obj, labels: dict[str, dict[str, str]]) -> vap.Request:
+def request(o: Obj, labels: dict[str, dict[str, str]], operation: str = "CREATE") -> vap.Request:
     """The request `kyverno apply` makes of an object: a creation, in the namespace it names, by nobody."""
     ns = space_of(o)
     if ns and not (o.get("metadata") or {}).get("namespace"):
@@ -91,7 +92,7 @@ def request(o: Obj, labels: dict[str, dict[str, str]]) -> vap.Request:
         if ns
         else None
     )
-    return vap.Request(o, namespace=space)
+    return vap.Request(o, operation=operation, namespace=space)
 
 
 def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, list[Any]], only: str) -> None:
@@ -139,7 +140,12 @@ def run_test(kyverno: str, test: Path, totals: Counter[str], listed: dict[str, l
                         totals["pairs of a rule that is not compiled"] += 1
                         said_here[c.source].append("not compiled")
                         continue
-                    mine, why = kc.status(c, request(o, labels))
+                    given = kc.test_values(values, name, c.rule, ident[2])
+                    operation = str(given.pop("request.operation", "CREATE"))
+                    if given and c.conditional:
+                        totals["pairs where a values file sets what is not followed"] += 1
+                        continue
+                    mine, why = kc.status(c, request(o, labels, operation))
                     totals["pairs compared"] += 1
                     totals[f"pairs where Kyverno said {theirs}"] += 1
                     row = [name, c.rule, "/".join(ident), theirs, mine, why[:300]]

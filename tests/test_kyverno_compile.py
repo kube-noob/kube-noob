@@ -343,8 +343,26 @@ def test_a_pattern_is_not_held_to_an_object_that_is_deleted() -> None:
     ("rule", "reason"),
     [
         (
-            _rule({"deny": {"conditions": {"any": [{"key": "a", "operator": "Equals", "value": "a"}]}}}),
-            "deny conditions",
+            _rule(
+                {
+                    "deny": {
+                        "conditions": {"any": [{"key": "{{ images.containers }}", "operator": "Equals", "value": "a"}]}
+                    }
+                }
+            ),
+            "deny conditions with images",
+        ),
+        (
+            _rule(
+                {
+                    "deny": {
+                        "conditions": {
+                            "any": [{"key": "{{ request.object.a }}", "operator": "GreaterThan", "value": 1}]
+                        }
+                    }
+                }
+            ),
+            "the operator GreaterThan",
         ),
         (_rule({"foreach": [{"list": "request.object.spec.containers", "pattern": {"image": "x"}}]}), "foreach"),
         (_rule({"podSecurity": {"level": "baseline"}}), "podSecurity"),
