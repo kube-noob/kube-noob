@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -114,10 +113,11 @@ def test_matches_one_after_another_are_gos() -> None:
 
 
 def test_work_grows_with_the_text_and_is_counted() -> None:
-    started = time.monotonic()
-    assert re2.matches("^(a+)+$", "a" * 5000 + "!") is False
-    assert re2.matches("(?s)^" + ".*a" * 16 + ".*b$", "a" * 3000) is False
-    assert time.monotonic() - started < 20
+    # Python's re would still be at these two when the sun goes out. Here the steps are counted, not the seconds.
+    meter = re2.Meter(2_000_000)
+    assert re2.matches("^(a+)+$", "a" * 5000 + "!", meter) is False
+    assert re2.matches("(?s)^" + ".*a" * 16 + ".*b$", "a" * 3000, meter) is False
+    assert meter.left > 0
     with pytest.raises(re2.Re2Unsupported, match="more work"):
         re2.matches("(x+x+)+y", "x" * 4000, re2.Meter(5_000))
     shared = re2.Meter(3_000)

@@ -227,7 +227,7 @@ class _Parser:
             if named and len(p) > self.i + named:
                 end = p.find(">", self.i + named)
                 name = p[self.i + named : end] if end >= 0 else ""
-                if not name or not all(c == "_" or (c.isascii() and c.isalnum()) for c in name):
+                if not name or any(c != "_" and not (c.isascii() and c.isalnum()) for c in name):
                     raise Re2Error("invalid named capture")
                 self.i = end + 1
             elif not self.group_flags():
