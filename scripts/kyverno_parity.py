@@ -31,8 +31,8 @@ from typing import Any
 
 import yaml
 
+from kube_noob import cel, vap
 from kube_noob import kyverno_compile as kc
-from kube_noob import vap
 from kube_noob.goyaml import GoLoader
 
 Obj = dict[str, Any]
@@ -1256,6 +1256,11 @@ def reasons_of(rule: Obj, message: str, whole: kc.Compiled, req: vap.Request, to
     reasons = re.findall(r"\(Forbidden reason: ([^,]+), field error list", message)
     named = {name for reason in reasons for name in REASON_OF[reason]}
     without = vap.variables(whole.objects[0], req)
+    try:
+        if not without.get("typed"):
+            return
+    except cel.CelError:  # an item that is null: the policy refuses it on purpose, and reads no control
+        return
     given = {v["name"] for v in whole.objects[0]["spec"]["variables"]}
     for name in sorted({name for names in REASON_OF.values() for name in names}):
         broken = name in given and bool(without.get(name))
