@@ -536,8 +536,8 @@ def scan(policies: Iterable[Any], source: kg.Source, options: Options | None = N
             "rulesWithoutAnObject": sum(1 for r in listed if not r["objects"] and "notRead" not in r),
             "rulesNotRead": len(unread), "source": source.described,
         },
-        "results": results, "rules": listed, "unread": unread, "policies": {_policy_name(r.policy): r.policy
-                                                                             for r in rules},
+        "results": results, "rules": listed, "unread": unread, "missed": list(source.missed),
+        "policies": {_policy_name(r.policy): r.policy for r in rules},
     }  # fmt: skip
 
 

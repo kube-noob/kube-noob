@@ -302,3 +302,19 @@ def test_a_key_that_is_null_in_a_pattern_has_an_answer_only_where_it_makes_no_di
     assert _words(policy, apart, crd) == ["undetermined"]
     assert "kubectl apply" in _scan(policy, apart, crd)["results"][0].message
     assert _words(policy, _of("Probe", "x", "kn.test/v1", c=[{"b": "x"}]), crd) == ["pass"]
+
+
+def test_namespaces_that_may_not_be_read_are_said_and_a_rule_that_asks_about_them_is_not_determined() -> None:
+    class Forbidden:
+        source = "a cluster"
+        unread = {"namespaces": "namespaces is forbidden (status 403)"}  # noqa: RUF012
+
+        def items(self, plural: str, _namespace: str | None = None) -> list[Obj] | None:
+            return None if plural == "namespaces" else [_of("ConfigMap", "a", metadata={"labels": {"team": "a"}})]
+
+    asks = _policy(TEAM)
+    asks["spec"]["rules"][0]["match"]["any"][0]["resources"]["namespaceSelector"] = {"matchLabels": {"env": "x"}}
+    for policy, words in ((_policy(TEAM), ["pass"]), (asks, ["undetermined"])):
+        report = ks.scan([policy], kg.LiveSource(Forbidden()), ks.Options())
+        assert [r.word for r in report["results"]] == words
+        assert len(report["missed"]) == 1 and "403" in report["missed"][0]

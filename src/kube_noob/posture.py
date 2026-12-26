@@ -80,8 +80,10 @@ def crypto_posture() -> dict[str, Any]:
             "for sealing a Jira snapshot through the cryptography package, whose wheel carries its own OpenSSL "
             "build; Ed25519 file signatures through the same package (the public key only is shipped); "
             "UUIDv5 (SHA-1, an identifier and not a security use) for OSCAL ids and UUIDv4 for a file "
-            "suffix; salts, nonces and approval ids from the kernel's CSPRNG through the secrets module; no MD5 "
-            "and no custom crypto"
+            "suffix; salts, nonces and approval ids from the kernel's CSPRNG through the secrets module; no MD5. "
+            "One part is kube-noob's own code and no cryptographic module: `policy verify-images` verifies "
+            "signatures others made (ECDSA P-256 and P-384, Ed25519, RSA, over SHA-2 from hashlib); it signs "
+            "nothing and holds no secret key"
         ),
         **({"fipsNote": note} if note else {}),
         **({"kernelFipsNote": kernel_note} if kernel_note else {}),

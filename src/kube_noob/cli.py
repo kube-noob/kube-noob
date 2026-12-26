@@ -7960,6 +7960,7 @@ def _policy_scan(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         made = ks.policy_reports(report, a.report_api, seconds)
         Path(a.report).write_bytes("".join("---\n" + dump_yaml(r) for r in made).encode("utf-8"))
     summary = report["summary"]
+    notes = [*notes, *report["missed"]]
     limits = ["asked as Kyverno's background scan asks: each object as one that is made now, by nobody"]
     if not source.live:
         limits.append("decided on each object as written: the API server fills in defaults before anybody asks")

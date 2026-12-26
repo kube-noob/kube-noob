@@ -65,6 +65,8 @@ class Source(Protocol):
     live: bool
     described: str
     passed: list[str]
+    #: What a rule may want to know beside its objects and could not be read: no answer turns on it unsaid.
+    missed: list[str]
 
     def namespaced(self, o: Obj) -> bool | None: ...
 
@@ -179,6 +181,7 @@ class FileSource:
         self.objects: list[Obj] = []
         #: The documents that are no object, each with why: nothing is asked about them, and that has to be said.
         self.passed: list[str] = []
+        self.missed: list[str] = []
         for n, o in enumerate(given, 1):
             why = _no_object(o)
             if why:
@@ -239,6 +242,7 @@ class LiveSource:
         self.world = world
         self.described = str(world.source)
         self.passed: list[str] = []
+        self.missed: list[str] = []
 
     @staticmethod
     def namespaced(o: Obj) -> bool | None:
@@ -298,7 +302,9 @@ class LiveSource:
     def space(self, name: str) -> Obj | None:
         try:
             return self.find("v1", "Namespace", "", name)
-        except Unread:
+        except Unread as exc:
+            told = f"{exc}; a rule that asks about the labels of a namespace is not determined"
+            self.missed += [] if told in self.missed else [told]
             return None
 
 
