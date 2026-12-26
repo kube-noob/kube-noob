@@ -328,6 +328,12 @@ def test_a_name_with_dots_in_the_mapping_and_a_field_that_a_script_makes() -> No
     assert "is a runtime field" in report["findings"][0]["title"]
 
 
+def test_an_index_that_is_switched_off_as_a_whole() -> None:
+    held = {"mappings": {"enabled": False, "properties": {"verb": KEYWORD}}}
+    report, _ = queries.report(files({"verb": "get"}), "elasticsearch", held=held)
+    assert "can never fire on this index: verb is kept and not indexed" in report["findings"][0]["title"]
+
+
 def test_an_alias_is_followed_and_a_ring_of_them_ends() -> None:
     fields = {"verb": {"type": "alias", "path": "action"}, "action": KEYWORD}
     assert queries.report(files({"verb": "get"}), "elasticsearch", held=index(**fields))[0]["verdict"] == "ok"

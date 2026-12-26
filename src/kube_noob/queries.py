@@ -619,8 +619,9 @@ class Index:
 
         def said(which: str, name: str, why: str) -> None:
             key = f"refused-events={sigma._digest(name, why)}"
-            f = out.setdefault((name, why), {"id": "refused-events", "severity": "medium", "objects": [], "acceptAs": key,
-                                             "title": f"{name} {why}, and no rule sees it"})  # fmt: skip
+            title = f"{name} {why}, and no rule sees it"
+            new: Obj = {"id": "refused-events", "severity": "medium", "objects": [], "title": title, "acceptAs": key}
+            f = out.setdefault((name, why), new)
             f["objects"] += [which] if which not in f["objects"] else []
 
         held: set[tuple[str, str]] = set()
@@ -658,6 +659,8 @@ class Index:
 
     def look(self, top: Obj, name: str, depth: int) -> _Kept:
         """A field of one index. A name with dots in it is a way through objects to Elasticsearch, or one name."""
+        if top.get("enabled") is False:
+            return _Kept(name, "", why="is kept and not indexed (enabled: false)")
         made = top.get("runtime")
         if isinstance(made, dict) and any(name == x or name.startswith(f"{x}.") for x in made):
             return _Kept(name, "runtime", why="is a runtime field, which a script makes when it is asked for")
