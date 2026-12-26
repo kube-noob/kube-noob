@@ -65,6 +65,8 @@ NONE = [*held([], "x", "nobody"), *held([], "", "nobody")]
 KINDS = ["pods", "secrets", "configmaps", "nodes", "events", "deployments.apps", "leases.coordination.k8s.io",
          "services", "shops.example.com"]  # fmt: skip
 USUAL = [ev("watch", k, who="system:kube-controller-manager") for k in KINDS]
+USUAL += [ev("create", "events", "x", "e", who=KUBELET, code=201),
+          ev("update", "leases.coordination.k8s.io", "x", "l", who=KUBELET)]  # fmt: skip
 
 
 def made(log: list[Obj], objects: list[Obj], accepted: tuple[str, ...] = (), whole: bool = True, days: float = 0,
@@ -160,7 +162,8 @@ def test_what_no_request_shows_is_kept_or_added() -> None:
 def test_an_owner_that_may_not_go_first() -> None:
     owner = {"apiVersion": "example.com/v1", "kind": "Shop", "name": "s", "blockOwnerDeletion": True}
     made = {"kind": "ConfigMap", "metadata": {"name": "x", "ownerReferences": [owner]}}
-    log = [ev("create", "configmaps", "work", "x", code=201, requestObject=made)]
+    route = ev("list", "routes.route.openshift.io", who="alice")
+    log = [ev("create", "configmaps", "work", "x", code=201, requestObject=made), route]
     r = told(log, held([rule("*", "*"), rule("*", "*", "example.com")], "work"))
     assert ("work", "example.com", ("shops/finalizers",), ("update",), ()) in new(r)
     owner["blockOwnerDeletion"] = False
@@ -247,7 +250,9 @@ def test_what_the_log_cannot_say() -> None:
              ev("list", "secrets", "work")]  # fmt: skip
     r = told(whole, objects)
     assert (
-        r["verdict"] == "ok" and r["accounts"][0]["state"] == "small" and "used all that they hold" in smallest.text(r)
+        r["verdict"] == "ok"
+        and r["accounts"][0]["state"] == "small"
+        and "nothing to take away from: work/app" in smallest.text(r)
     )
 
 
@@ -471,6 +476,45 @@ def test_what_is_kept_is_said() -> None:
     assert told(log, [*objects, *held([bind])], (key,))["findings"][0]["accepted"] is False
 
 
+def test_a_question_is_no_use() -> None:
+    """`kubectl auth can-i '*' '*'` in a pod does not show that it needs everything."""
+    log = [ev("list", "pods", "work")]
+    every = {"resourceAttributes": {"verb": "*", "group": "*", "resource": "*"}}
+    secrets = {"resourceAttributes": {"verb": "get", "group": "", "resource": "secrets", "namespace": "work"}}
+    ask = {**ev("create", "selfsubjectaccessreviews.authorization.k8s.io", code=201), "requestObject": {"spec": every}}
+    objects = held([rule("*", "*", "*")])
+    for asked in (ask, {**review("app", **every), "user": {"username": "alice"}}):
+        r = told([*log, asked], objects)
+        assert r["findings"][0]["severity"] == "high" and "do anything" in r["findings"][0]["why"]
+    for asked in (
+        {**ask, "requestObject": {"spec": secrets}},
+        {**review("app", **secrets), "user": {"username": "alice"}},
+    ):
+        r = told([*log, asked], held([rule("pods", "list"), rule("secrets", "get")], "work"))
+        assert r["accounts"][0]["state"] == "kept" and "read every Secret" in str(r["notDetermined"])
+
+
+def test_a_dangerous_one_among_many_that_are_kept() -> None:
+    names = "pods configmaps endpoints nodes nodes/metrics nodes/proxy services namespaces"
+    objects = held(
+        [{"apiGroups": ["", "apps", "extensions"], "resources": names.split(), "verbs": ["get", "list", "watch"]}]
+    )
+    r = told([ev("list", "pods"), review("app", "Metadata")], objects)
+    f = r["findings"][0]
+    assert f["severity"] == "high" and r["accounts"][0]["state"] == "ready"
+    assert "whether it uses them: reach every kubelet in the whole cluster, by " in smallest.text(r)
+    # To give away one role by name can be as much as any.
+    objects = held([rule("pods", "list"), rule("clusterroles", "bind", RBAC, "cluster-admin")])
+    assert "give rights it does not have" in str(told([ev("list", "pods")], objects)["notDetermined"])
+
+
+def test_leases_that_somebody_only_watches() -> None:
+    objects = held([rule("leases", "get update", "coordination.k8s.io"), rule("pods", "list")], "work")
+    seen = [x for x in USUAL if x["objectRef"]["resource"] != "leases" or x["verb"] == "watch"]
+    kept = new(told([*seen, ev("list", "pods", "work")], objects, usual=False))
+    assert ("work", "coordination.k8s.io", ("leases",), ("get", "update"), ()) in kept
+
+
 def test_the_way_back_of_a_second_run() -> None:
     log = [ev("list", "pods", "work"), ev("get", "configmaps", "work", "a")]
     _, files = made(log, held([rule("*", "*")], "work"))
@@ -625,12 +669,16 @@ def test_other_rights_that_the_api_server_asks_for() -> None:
     owner = {"metadata": {"ownerReferences": [{"apiVersion": "example.com/v1", "kind": "Ingress", "name": "i",
                                                "blockOwnerDeletion": True}]}}  # fmt: skip
     r = told([ev("update", "configmaps", "work", "x", requestObject=owner)], objects)
-    assert ("", "example.com", ("ingresses/finalizers",), ("update",), ()) in new(r)
-    assert ("", "", ("configmaps",), ("update",), ()) in new(r)
+    assert new(r) == [("", "", ("configmaps",), ("update",), ())]
+    # Who may not write it there is not one who did more than the files allow.
+    r = told([ev("update", "configmaps", "work", "x", requestObject=owner)], held([rule("configmaps", "update")]))
+    assert "the files do not allow" not in str(r["accounts"])
     route = ev("list", "routes.route.openshift.io", who="alice")
     for log in ([route, ev("update", "configmaps", "work", "x", requestObject=owner)],
                 [ev("update", "configmaps", "work", "x", requestObject=owner), route]):  # fmt: skip
-        assert ("", "", ("configmaps",), ("update", "delete"), ()) in new(told(log, objects))
+        r = told(log, objects)
+        assert ("", "", ("configmaps",), ("update", "delete"), ()) in new(r)
+        assert ("", "example.com", ("ingresses/finalizers",), ("update",), ()) in new(r)
     # A quota refuses what the authorizer allowed.
     yes = {"annotations": {"authorization.k8s.io/decision": "allow"}}
     assert ("", "", ("pods",), ("create",), ()) in new(
