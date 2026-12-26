@@ -366,6 +366,10 @@ ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
     ("src/kube_noob/build/containerfile.py", 'text.removeprefix("\\ufeff")'): (
         "drops a byte-order mark at the start of a Containerfile before it is parsed; one character, not a list"
     ),
+    ("src/kube_noob/kyverno_jmespath.py", "'[\"\\\\x00-\\\\x1f]'"): (
+        "what a JSON text cannot hold as it is, written into the policy's own expression: such a name is an error to "
+        "Kyverno and is refused, never shown"
+    ),
     ("src/kube_noob/cli.py", '_read(f).removeprefix("\\ufeff")'): (
         "drops a byte-order mark at the start of each manifest before the files are joined; one character, not a list"
     ),
