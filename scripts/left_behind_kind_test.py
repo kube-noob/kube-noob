@@ -191,8 +191,9 @@ def main() -> int:
                      "configmaps shop/short-lived: he removed it"):  # fmt: skip
             say(f"gone: {name}", name in gone, r["gone"])
         logins = {x["login"].split("=")[0]: x for x in r["logins"] if x["requests"]}
+        web = f"pod shop/{lab.pod('web')}"
         for what, sure in (("token JTI", True), ("certificate X509SHA256", True),
-                           ("the pods of kube-system/cleanup", True), (f"pod shop/{lab.pod('web')}", False)):  # fmt: skip
+                           ("the pods of kube-system/cleanup", True), (web, False)):  # fmt: skip
             say(f"followed: {what}", what in logins and logins[what]["surelyHis"] is sure, r["logins"])
         lasts = sorted(f["title"].partition("=")[0] for f in r["findings"] if f["id"] == "login-lasts")
         say("the logins that last are named", lasts == ["certificate X509SHA256", "token JTI"], r["findings"])

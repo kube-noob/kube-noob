@@ -650,7 +650,7 @@ def test_times_that_no_calendar_has() -> None:
 
 
 def test_a_name_with_an_at_is_a_name() -> None:
-    assert leftbehind.start("bob@fab.de") == leftbehind.Login("user", "bob@fab.de")
+    assert leftbehind.start("bob@fade") == leftbehind.Login("user", "bob@fade")
     assert leftbehind.start("bob@10.1") == leftbehind.Login("user", "bob@10.1")
 
 
