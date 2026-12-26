@@ -334,6 +334,7 @@ Turn audit rules into admission policies. Generate ValidatingAdmissionPolicy (wi
 - `mode` (string): audit warns and records; enforce refuses
 - `platform` (string)
 - `rules` (array): Rule ids such as KN-S001 (default: every rule).
+- `spare_existing` (boolean): Let an object that broke a rule before still be updated, and its Pods be made again; only what a change adds is refused
 - `version` (null/string): OpenShift (4.20) or Kubernetes (1.33)
 
 ## policy_migrate_check
