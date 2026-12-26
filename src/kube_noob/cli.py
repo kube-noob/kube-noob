@@ -3845,7 +3845,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "a usage error, 4 refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
         "validatingadmissionpolicies,validatingadmissionpolicybindings,namespaces,deployments,statefulsets,daemonsets,"
         "jobs,cronjobs,replicasets,pods -A -o yaml --show-managed-fields > export.yaml && kube-noob policy ready -f "
-        "export.yaml --audit-log audit.log --every-api-server",
+        "export.yaml --audit-log audit.log --every-api-server --complete",
     )
     prd.add_argument(
         "-f", "--file", action="append", required=True, help="exported policies, bindings and what they look at"

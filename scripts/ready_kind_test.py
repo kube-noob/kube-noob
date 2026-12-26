@@ -130,19 +130,19 @@ def main() -> int:
         got = ask(home)
         expect("quiet again", got[QUIET]["state"] == "ready", got[QUIET])
 
-        # One request that breaks both policies: the API server writes only one of them.
+        # One request that breaks both policies: 1.33 writes only the first of them, 1.37 writes both.
         expect("both at once", *apply(deployment("two", privileged=True, path="/var/log")))
         time.sleep(3)
         lines = run(DOCKER, "exec", f"{CLUSTER}-control-plane", "cat", LOG).split("\n")
         held = [json.loads(x) for x in lines if '"name":"two"' in x and '"verb":"create"' in x]
         notes = [e["annotations"].get(ANNOTATION, "") for e in held if e.get("annotations")]
         rows = [r for n in notes if n for r in json.loads(n)]
-        expect("the log names one policy of the two", len(rows) == 1, notes)
+        print(f"the log names {len(rows)} of the two policies")
+        expect("the log names a policy", rows, notes)
         said = ask(home)
         named = {b["policy"] for b in said.values() if (b["finding"] or {}).get("tried")}
-        expect(
-            "the other is not called ready", said[QUIET]["state"] != "ready" and len(rows) == 1, (named, said[QUIET])
-        )
+        expect("those that the log names were tried", named >= {r["policy"] for r in rows}, (named, rows))
+        expect("neither is called ready", "ready" not in (said[QUIET]["state"], said[OLD]["state"]), said)
         run(KUBECTL, "-n", "shop", "delete", "deploy/two", "--wait=true")
 
         # What it printed, word for word. The switch itself is a change of the binding.

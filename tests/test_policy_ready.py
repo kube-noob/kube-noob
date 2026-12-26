@@ -34,6 +34,16 @@ def workload(name: str = "web", privileged: bool = False, kind: str = "Deploymen
             "spec": {"replicas": 1, "template": {"metadata": {}, "spec": {"containers": [box]}}}}  # fmt: skip
 
 
+def by(kind: str, name: str = "web") -> list[Obj]:
+    api = {
+        "Job": "batch/v1",
+        "CronJob": "batch/v1",
+        "Rollout": "argoproj.io/v1alpha1",
+        "ClusterPolicy": "nvidia.com/v1",
+    }
+    return [{"apiVersion": api.get(kind, "apps/v1"), "kind": kind, "name": name, "controller": True}]
+
+
 SPACE = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "shop"}}
 
 
@@ -88,7 +98,7 @@ def test_a_policy_that_spares_what_is_there_is_ready_with_it() -> None:
 
 
 def test_a_set_that_belongs_to_a_deployment_is_not_told_twice() -> None:
-    owner = [{"kind": "Deployment", "name": "web", "controller": True}]
+    owner = by("Deployment", "web")
     r = ask([*policy(), SPACE, workload(privileged=True), workload("web-1", True, "ReplicaSet", ownerReferences=owner)])
     assert r["findings"][0]["made"] == ["Deployment shop/web"]
 
@@ -122,7 +132,7 @@ def test_a_request_that_changed_nothing_here_does_not_count(line: str) -> None:
         ({"log": [*quiet(), "no json"]}, "could not be read"),
         ({"log": [*quiet(), event(200, [])]}, "and not which"),
         ({"complete": False}, "--complete"),
-        ({"log": [*quiet(), event(200, ["another"])]}, "writes only the first one"),
+        ({"log": [*quiet(), event(200, ["another"])]}, "write only the first one"),
         ({"days": 30}, "30 days are asked for"),
     ],
 )  # fmt: skip
@@ -167,22 +177,197 @@ def found(r: Obj) -> list[str]:
 
 
 def test_what_an_operator_made_is_asked_about() -> None:
-    owner = [{"kind": "ClusterPolicy", "name": "gpu", "controller": True}]
+    owner = by("ClusterPolicy", "gpu")
     r = ask([*policy(), SPACE, workload(), workload("driver", True, "DaemonSet", ownerReferences=owner)])
     assert set(found(r)) == {"DaemonSet shop/driver"}
 
 
 def running(name: str = "web-1-x", owner: str = "Deployment", **spec: Any) -> Obj:
-    ref = [{"kind": owner, "name": "web", "controller": True}]
+    ref = by(owner, "web")
     box = {"name": "a", "image": "registry.example.com/a:1"}
     return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "shop", "ownerReferences": ref},
             "spec": {"containers": [box], **spec}, "status": {"phase": "Running"}}  # fmt: skip
 
 
-def test_a_pod_that_runs_is_taken_as_it_is() -> None:
-    bad = {"name": "i", "image": "registry.example.com/i:1", "securityContext": {"privileged": True}}
-    r = ask([*policy(), SPACE, workload(), running(initContainers=[bad])])
-    assert r["findings"][0]["made"] == ["Deployment shop/web"]
+OURS = by("Deployment", "web")
+BAD = {"name": "i", "image": "registry.example.com/i:1", "securityContext": {"privileged": True}}
+
+
+def rollout(now: bool, was: bool, *pods: Obj, old: int = 0) -> list[Obj]:
+    """A Deployment, its set of today and the one before, which is kept at no replicas."""
+    first = workload("web-1", was, "ReplicaSet", ownerReferences=OURS)
+    first["spec"]["replicas"] = old
+    first["spec"]["template"]["metadata"] = {"labels": {"pod-template-hash": "1"}, "annotations": {"restarted": "no"}}
+    second = workload("web-2", now, "ReplicaSet", ownerReferences=OURS)
+    second["spec"]["template"]["metadata"] = {"labels": {"pod-template-hash": "2"}, "creationTimestamp": None}
+    return [workload("web", now), first, second, *pods]
+
+
+def of(set_: str, **spec: Any) -> Obj:
+    pod = running(f"{set_}-x", **spec)
+    pod["metadata"]["ownerReferences"] = by("ReplicaSet", set_)
+    return pod
+
+
+def wrote(*resources: str) -> list[str]:
+    """A quiet log in which somebody also wrote these."""
+    ref = {"namespace": "shop", "name": "x"}
+    return [*quiet(), *(event(3, objectRef={**ref, "resource": r}, user=r) for r in resources)]
+
+
+def test_a_repaired_workload_is_not_held_to_what_is_left_of_it() -> None:
+    assert ask([*policy(), SPACE, *rollout(False, True)])["verdict"] == "ready"
+    assert (
+        ask([*policy(), SPACE, *rollout(False, True, of("web-1", initContainers=[BAD]))], wrote("pods"))["verdict"]
+        == "ready"
+    )
+    kept = workload("old", True, "ReplicaSet", ownerReferences=by("Rollout", "r"))
+    kept["spec"]["replicas"] = 0
+    assert ask([*policy(), SPACE, workload(), kept])["verdict"] == "ready"
+    done = workload("migrate", True, "Job") | {"apiVersion": "batch/v1"}
+    done["status"] = {"conditions": [{"type": "Complete", "status": "True"}]}
+    assert ask([*policy(), SPACE, workload(), done], wrote("jobs"))["verdict"] == "ready"
+
+
+def test_a_pod_of_today_is_taken_as_it_is() -> None:
+    r = ask([*policy(), SPACE, *rollout(False, False, of("web-2", initContainers=[BAD]))])
+    assert found(r) == ["Deployment shop/web"] and r["findings"][0]["severity"] == "high"
+    debugged = of("web-2", ephemeralContainers=[BAD])
+    assert ask([*policy(), SPACE, *rollout(False, False, debugged)], wrote("pods"))["verdict"] == "ready"
+
+
+def test_an_older_pod_does_not_hide_the_template() -> None:
+    number = {"deprecated.daemonset.template.generation": "3"}
+    agent = workload("agent", True, "DaemonSet", generation=8, annotations=number)
+    pod = running("agent-x")
+    pod["metadata"] |= {"labels": {"pod-template-generation": "2"},
+                        "ownerReferences": by("DaemonSet", "agent")}  # fmt: skip
+    assert "DaemonSet shop/agent" in found(ask([*policy(), SPACE, workload(), agent, pod]))
+    fixed = workload("agent", False, "DaemonSet", generation=8, annotations=number)
+    pod["spec"]["initContainers"] = [BAD]
+    assert ask([*policy(), SPACE, workload(), fixed, pod], wrote("pods", "daemonsets"))["verdict"] == "ready"
+    pod["metadata"]["labels"]["pod-template-generation"] = "3"
+    assert found(ask([*policy(), SPACE, workload(), fixed, pod])) == ["DaemonSet shop/agent"]
+    del pod["metadata"]["labels"]
+    r = ask([*policy(), SPACE, workload(), fixed, pod], wrote("pods", "daemonsets"))
+    assert r["verdict"] == "not-determined" and "answered in another way than its template" in why(r)
+
+
+def test_an_old_version_that_still_runs_is_asked_about() -> None:
+    r = ask([*policy(), SPACE, *rollout(False, True, old=3)])
+    assert r["findings"][0]["made"] == ["ReplicaSet shop/web-1 of Deployment shop/web"]
+    r = ask([*policy(), SPACE, *rollout(False, False, of("web-1", initContainers=[BAD]), old=3)])
+    assert found(r) == ["ReplicaSet shop/web-1 of Deployment shop/web"]
+    r = ask([*policy(), SPACE, *rollout(True, True, old=3)])
+    assert r["findings"][0]["made"] == r["findings"][0]["changes"] == ["Deployment shop/web"]
+    job = workload("n-1", True, "Job", ownerReferences=by("CronJob", "nightly")) | {"apiVersion": "batch/v1"}
+    nightly = workload("nightly", kind="CronJob") | {"apiVersion": "batch/v1"}
+    nightly["spec"] = {"jobTemplate": {"spec": {"template": workload()["spec"]["template"]}}}
+    r = ask([*policy(), SPACE, nightly, job])
+    assert r["findings"][0]["made"] == ["Job shop/n-1 of CronJob shop/nightly"]
+
+
+def test_a_stateful_set_makes_older_pods_again() -> None:
+    db = workload("db", kind="StatefulSet", generation=4)
+    db["spec"]["updateStrategy"] = {"type": "RollingUpdate", "rollingUpdate": {"partition": 2}}
+    db["status"] = {"observedGeneration": 4, "updateRevision": "db-2"}
+    pod = running("db-0", initContainers=[BAD])
+    pod["metadata"] |= {"labels": {"controller-revision-hash": "db-1"}, "ownerReferences": by("StatefulSet", "db")}
+    logs = wrote("pods", "statefulsets")
+    assert found(ask([*policy(), SPACE, workload(), db, pod], logs)) == ["StatefulSet shop/db"]
+    db["spec"]["updateStrategy"] = {"type": "OnDelete"}
+    assert ask([*policy(), SPACE, workload(), db, pod], logs)["verdict"] == "ready"
+    db["status"]["observedGeneration"] = 3
+    assert ask([*policy(), SPACE, workload(), db, pod], logs)["verdict"] == "not-determined"
+
+
+def test_a_paused_deployment_is_held_to_its_new_template() -> None:
+    docs = rollout(False, False, of("web-2"))
+    docs[0] = workload("web", True)
+    docs[0]["spec"]["paused"] = True
+    assert ask([*policy(), SPACE, *docs])["findings"][0]["made"] == ["Deployment shop/web"]
+
+
+def test_what_an_owner_does_not_answer_for_is_asked_about() -> None:
+    p = cel_policy("object.spec.type != 'LoadBalancer'", "services", ops=("CREATE", "UPDATE"))
+    service = {"apiVersion": "v1", "kind": "Service", "spec": {"type": "LoadBalancer"}, "metadata": {
+        "name": "s", "namespace": "shop", "ownerReferences": OURS}}  # fmt: skip
+    r = ask([*p, SPACE, workload(), service], wrote("services"))
+    assert r["verdict"] == "not-ready" and r["findings"][0]["changes"] == ["Service shop/s"]
+    ref = by("Job", "train")
+    ref[0]["apiVersion"] = "batch.volcano.sh/v1alpha1"
+    train = {"apiVersion": "batch.volcano.sh/v1alpha1", "kind": "Job", "spec": {}, "metadata": {
+        "name": "train", "namespace": "shop"}}  # fmt: skip
+    pod = running("train-0", initContainers=[BAD])
+    pod["metadata"]["ownerReferences"] = ref
+    assert found(ask([*policy(), SPACE, workload(), train, pod], wrote("pods", "jobs"))) == ["Pod shop/train-0"]
+
+
+def test_what_the_controllers_copy() -> None:
+    both = cel_policy(
+        "has(object.metadata.annotations) && 'owner' in object.metadata.annotations", "replicasets", "apps"
+    )
+    assert ask([*both, SPACE, workload(annotations={"owner": "a"})])["verdict"] != "not-ready"
+    assert found(ask([*both, SPACE, workload()])) == ["Deployment shop/web"]
+    db = workload("db", kind="StatefulSet")
+    db["spec"] |= {"selector": {"matchLabels": {"app": "db"}}, "volumeClaimTemplates": [
+        {"metadata": {"name": "data"}, "spec": {}}]}  # fmt: skip
+    named = cel_policy("has(object.metadata.labels) && 'app' in object.metadata.labels", "persistentvolumeclaims")
+    assert not found(ask([*named, SPACE, db]))
+    db["spec"]["selector"] = {}
+    r = ask([*named, SPACE, db])
+    assert "could not grow" in r["findings"][0]["detail"] and r["findings"][0]["severity"] == "medium"
+
+
+def test_who_asks_does_not_matter_where_every_answer_is_the_same() -> None:
+    p = cel_policy("object.spec.replicas < 5", "deployments", "apps", ops=("CREATE", "UPDATE"))
+    condition = {"name": "no-nodes", "expression": "!('system:nodes' in request.userInfo.groups)"}
+    p[0]["spec"]["matchConditions"] = [condition]
+    assert ask([*p, SPACE, workload(), workload("b")])["verdict"] == "ready"
+    many = [workload(n) for n in ("a", "b", "c")]
+    for w in many:
+        w["spec"]["replicas"] = 9
+    r = ask([*p, SPACE, *many])
+    assert r["verdict"] == "not-determined" and len(r["notDetermined"]) == 1
+
+
+def test_a_condition_that_fails_is_not_forgotten() -> None:
+    p = cel_policy("object.spec.replicas < 5", "deployments", "apps", ops=("CREATE", "UPDATE"))
+    user = {"name": "no-nodes", "expression": "!('system:nodes' in request.userInfo.groups)"}
+    fails = {"name": "skip", "expression": "object.metadata.labels['skip'] != 'true'"}
+    p[0]["spec"] |= {"failurePolicy": "Fail", "matchConditions": [user, fails]}
+    assert ask([*p, SPACE, workload()])["verdict"] == "not-determined"
+    assert ask([*p, SPACE, workload(labels={"skip": "no"})])["verdict"] == "ready"
+    p[0]["spec"]["failurePolicy"] = "Ignore"
+    assert ask([*p, SPACE, workload()])["verdict"] == "ready"
+
+
+def test_another_object_of_the_kind_of_a_parameter_is_no_change() -> None:
+    p = cel_policy("true", "deployments", "apps")
+    p[0]["spec"]["paramKind"] = {"apiVersion": "v1", "kind": "ConfigMap"}
+    p[1]["spec"]["paramRef"] = {"name": "limit", "namespace": "shop", "parameterNotFoundAction": "Deny"}
+    limit = {"apiVersion": "v1", "kind": "ConfigMap", "data": {}, "metadata": {
+        "name": "limit", "namespace": "shop", **MADE}}  # fmt: skip
+
+    def write(name: str) -> str:
+        ref = {"resource": "configmaps", "namespace": "shop", "name": name}
+        return event(24 * 8, objectRef=ref)
+
+    assert ask([*p, SPACE, workload(), limit], [*quiet(), write("status")])["verdict"] == "ready"
+    assert "2026-12-09 00:00" in why(ask([*p, SPACE, workload(), limit], [*quiet(), write("limit")]))
+
+
+def test_a_namespace_that_came_into_the_scope() -> None:
+    docs = policy()
+    docs[1]["spec"]["matchResources"] = {"namespaceSelector": {"matchLabels": {"team": "a"}}}
+    space = {**SPACE, "metadata": {"name": "shop", "labels": {"team": "a"}}}
+    ref = {"resource": "namespaces", "name": "shop"}
+    assert ask([*docs, space, workload()])["verdict"] == "ready"
+    patched = why(ask([*docs, space, workload()], [*quiet(), event(24 * 8, verb="patch", objectRef=ref)]))
+    assert "a namespace was changed" in patched and "2026-12-09" in patched
+    for passing in ({"verb": "create"}, {"objectRef": {**ref, "subresource": "finalize"}}):
+        log = [*quiet(), event(24 * 8, **{"objectRef": ref, **passing})]
+        assert ask([*docs, space, workload()], log)["verdict"] == "ready"
 
 
 def test_the_account_and_the_owner_of_a_pod_are_filled_in() -> None:
@@ -251,6 +436,12 @@ def test_a_binding_of_another_form_is_no_crash(spoil: Obj) -> None:
     docs = policy()
     docs[0]["spec"]["matchConstraints"]["resourceRules"][0]["resources"] = [{"a": 1}]
     ask([*docs, SPACE, workload()])
+    docs = policy()
+    docs[0]["spec"]["validations"] = [{"message": "m"}]
+    assert "could not be read" in why(ask([*docs, SPACE, workload()]))
+    docs = policy()
+    docs[1]["spec"]["matchResources"] = {"namespaceSelector": {"matchExpressions": 5}}
+    ask([*docs, SPACE, workload(annotations=[1]), running()])
 
 
 def test_a_log_without_a_write_of_what_it_looks_at() -> None:
@@ -303,3 +494,10 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     assert main([*given, "--format", "json"]) == 5
     assert json.loads(capsys.readouterr().out)["bindings"][0]["state"] == "not determined"
     assert main([*given, "--days", "0"]) == 2
+
+
+def test_a_server_that_writes_every_policy_leaves_no_doubt() -> None:
+    of_two = event(200, ["another", "third"], objectRef={"resource": "deployments", "namespace": "shop", "name": "x"})
+    assert ask([*policy(), SPACE, workload()], [*quiet(), of_two])["verdict"] == "ready"
+    twice = event(200, ["another", "another"], objectRef={"resource": "deployments", "namespace": "shop", "name": "x"})
+    assert ask([*policy(), SPACE, workload()], [*quiet(), twice])["verdict"] == "not-determined"

@@ -4,9 +4,9 @@ Most admission policies start on Warn and Audit, and stay there, because nobody 
 together answer it:
 
 - **What was tried.** Under ``Audit`` the API server writes a request that a ValidatingAdmissionPolicy would refuse into
-  its audit log. It writes one policy per request, the first that fails, so a request that broke another policy may have
-  broken this one as well. No such line in a week is worth something only when the log is known to be whole, and when
-  the week began after the policy, its binding and its parameters were last changed.
+  its audit log. Many versions write one policy per request, the first that fails, so a request that broke another
+  policy may have broken this one as well. No such line in a week is worth something only when the log is known to be
+  whole, and when the week began after the policy, its binding and its parameters were last changed.
 - **What is there.** A workload that nobody touched in that week leaves no line. On the day after the switch it can no
   longer be scaled, and when its node is drained its Pods are not made again. So each object in the files is asked
   about: as an update that changes nothing, and as what its controller makes, asked by that controller's own account.
@@ -19,12 +19,13 @@ from __future__ import annotations
 import json
 import shlex
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
-from kube_noob import accounts, running, vap
+from kube_noob import accounts, cel, running, vap
 from kube_noob.containment import runtime
 from kube_noob.receipt import digest_of
 from kube_noob.sanitize import loads_bounded
@@ -46,6 +47,13 @@ _MAKERS = {
     "CronJob": "job-controller",
     "ReplicationController": "replication-controller",
 }
+#: The workloads whose controllers are known here, by API group and kind, and what they make
+_WORKLOADS = {
+    *(("apps", k) for k in ("Deployment", "ReplicaSet", "StatefulSet", "DaemonSet")),
+    ("batch", "Job"), ("batch", "CronJob"), ("", "ReplicationController"),
+}  # fmt: skip
+_MADE = {("", "Pod"), ("apps", "ReplicaSet"), ("batch", "Job")}
+_THEIR_NOTES = {"kubectl.kubernetes.io/last-applied-configuration", "deployment.kubernetes.io/revision"}
 _ABOVE = {"Deployment": "deployment-controller", "CronJob": "cronjob-controller"}
 _NOTES = {
     "page": "an export of the log is one page of more",
@@ -62,8 +70,10 @@ _LIMITS = [
     "What is there is asked about as an update that changes nothing and as what its controller makes. A delete, a "
     "connect and a subresource such as scale are only seen in the log, and so is what an operator makes of an object "
     "of its own.",
-    "A Pod that runs is taken as it is. For a workload without one, only the account and the owner are filled in, and "
-    "not what else the API server or a webhook writes into a Pod.",
+    "A Pod that runs and is of the template of today is taken as it is. Where none is there, only the account and the "
+    "owner are filled in, and not what else the API server or a webhook writes into a Pod.",
+    "A ReplicaSet at no replicas that something made is taken for an old version, and not asked about. That of a "
+    "rollout tool that is scaled to none looks the same.",
 ]
 
 
@@ -74,6 +84,7 @@ class _Failure:
     what: str  # resource namespace/name
     resource: str
     binding: str
+    alone: bool = True  # the only binding that its line names
 
 
 @dataclass
@@ -82,7 +93,7 @@ class _Seen:
     failed: list[_Failure] = field(default_factory=list)
     nameless: int = 0  # annotations that do not say which binding
     written: dict[str, datetime] = field(default_factory=dict)  # the last write of a resource that went through
-    touched: dict[tuple[str, str], datetime] = field(default_factory=dict)  # the same by resource and name
+    touched: dict[tuple[str, str, str], datetime] = field(default_factory=dict)  # by resource, namespace and name
 
 
 def read_log(lines: Iterable[str]) -> _Seen:
@@ -94,8 +105,10 @@ def read_log(lines: Iterable[str]) -> _Seen:
         # Before the answer is there, a line holds no annotation of a policy.
         if e.verb in _WRITES and e.code and item.get("stage") in (None, "ResponseComplete") and "dryRun" not in e.uri:
             seen.written[e.resource] = max(seen.written.get(e.resource, e.when), e.when)
-            if e.sub != "status":
-                at = e.resource, e.name
+            # A new namespace holds nothing yet, and one that goes away holds nothing any more.
+            passing = e.resource == "namespaces" and (e.verb == "create" or e.sub == "finalize")
+            if e.sub != "status" and not passing:
+                at = _where(e.resource, e.ns, e.name)
                 seen.touched[at] = max(seen.touched.get(at, e.when), e.when)
         notes = item.get("annotations")
         if not isinstance(notes, dict) or runtime._VAP_FAILURE not in notes:
@@ -105,14 +118,16 @@ def read_log(lines: Iterable[str]) -> _Seen:
             rows = loads_bounded(value) if isinstance(value, str) else None
         except (ValueError, RecursionError):
             rows = None
-        for row in rows if isinstance(rows, list) and rows else [None]:
+        rows = rows if isinstance(rows, list) and rows else [None]
+        alone = len({str(r.get("binding")) for r in rows if isinstance(r, dict)}) < 2
+        for row in rows:
             binding = row.get("binding") if isinstance(row, dict) else None
             if not isinstance(binding, str) or not binding:
                 seen.nameless += 1
                 continue
             name = e.name or _made(item) or "(no name)"
             what = f"{e.verb} {e.resource}{f'/{e.sub}' if e.sub else ''} {f'{e.ns}/' if e.ns else ''}{name}"
-            seen.failed.append(_Failure(e.when, e.user, what, e.resource, binding))
+            seen.failed.append(_Failure(e.when, e.user, what, e.resource, binding, alone))
 
     seen.log = accounts.read_log(lines, each)
     return seen
@@ -124,15 +139,19 @@ def _made(item: Obj) -> str:
     return name if isinstance(name, str) else ""
 
 
+def _fields(o: Obj) -> list[Obj]:
+    held = vap.meta(o).get("managedFields")
+    return [m for m in held if isinstance(m, dict)] if isinstance(held, list) else []
+
+
 def _changed(o: Obj) -> datetime | None:
     """When somebody last wrote it, None where the file does not say. Its status is no change. An export without
     managedFields says only when it was made, which is enough for the first generation of it."""
     meta = vap.meta(o)
     made = _time(meta.get("creationTimestamp"))
-    fields = meta.get("managedFields")
-    if not isinstance(fields, list) or not fields:
+    if not _fields(o):
         return made if meta.get("generation") == 1 else None
-    times = [_time(m.get("time")) for m in fields if isinstance(m, dict) and m.get("subresource") != "status"]
+    times = [_time(m.get("time")) for m in _fields(o) if m.get("subresource") != "status"]
     return max((t for t in [made, *times] if t), default=None)
 
 
@@ -149,22 +168,46 @@ def _resources(policy: Obj) -> set[str]:
     return out
 
 
-def _parameters(policy: Obj, objects: Sequence[Obj]) -> list[Obj]:
-    kind = running._sub(policy, "spec", "paramKind")
-    if not isinstance(kind, dict):
+def _parameters(policy: Obj, binding: Obj, objects: Sequence[Obj]) -> list[Obj]:
+    """The parameter objects that the binding names or selects, among the files."""
+    kind, ref = running._sub(policy, "spec", "paramKind"), running._sub(binding, "spec", "paramRef")
+    if not isinstance(kind, dict) or not isinstance(ref, dict):
         return []
-    return [o for o in objects if o.get("kind") == kind.get("kind") and o.get("apiVersion") == kind.get("apiVersion")]
+    held = [o for o in objects if o.get("kind") == kind.get("kind") and o.get("apiVersion") == kind.get("apiVersion")]
+    if space := ref.get("namespace"):
+        held = [o for o in held if (vap.meta(o).get("namespace") or space) == space]
+    if name := ref.get("name"):
+        return [o for o in held if vap.meta(o).get("name") == name]
+    return [o for o in held if vap.selects(ref.get("selector") or {}, vap.meta(o).get("labels") or {})]
+
+
+def _where(resource: str, space: Any, name: Any) -> tuple[str, str, str]:
+    return resource, str(space or ""), str(name or "")
 
 
 @dataclass
 class _Answer:
     """What is known of one binding."""
 
-    made: dict[str, str] = field(default_factory=dict)  # what would not be made again, with what the policy says
-    change: dict[str, str] = field(default_factory=dict)  # what could no longer be changed
+    made: dict[str, dict[str, str]] = field(default_factory=dict)  # what makes them -> the kinds refused, and why
+    change: dict[str, str] = field(default_factory=dict)  # what could no longer be changed, and why
     why: dict[str, str] = field(default_factory=dict)  # what is not known, with what has to stay so to be accepted
+    untold: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # a reason -> the objects
     asked: int = 0
     first: datetime | None = None
+
+    def say(self, what: str, made: str, answer: tuple[str, str], above: str = "", kind: str = "") -> None:
+        """Keep an answer for what a workload makes, or for a change of ``what`` itself where ``made`` is empty. What is
+        said of the workload ``above`` it in the same words is not said again."""
+        said, why = answer
+        if said == "denied" and made:
+            if self.made.get(above, {}).get(made) != why:
+                self.made.setdefault(what, {}).setdefault(made, why)
+        elif said == "denied":
+            if why not in (self.change.get(above), self.made.get(above, {}).get(kind)):
+                self.change[what] = why
+        elif said and above not in self.untold.get(why, ()):
+            self.untold[why].add(what)
 
 
 def _name(o: Obj) -> str:
@@ -191,13 +234,16 @@ def _child(owner: Obj, kind: str, api: str, spec: Obj, about: Any = None, name: 
     meta = vap.meta(owner)
     ref = {"apiVersion": owner.get("apiVersion"), "kind": owner.get("kind"), "name": meta.get("name"),
            "uid": meta.get("uid") or "0", "controller": True, "blockOwnerDeletion": True}  # fmt: skip
-    held = {k: v for k, v in about.items() if k in ("labels", "annotations")} if isinstance(about, dict) else {}
+    held: Obj = {}
+    for k in ("labels", "annotations"):
+        if isinstance(about, dict) and isinstance(about.get(k), dict):
+            held[k] = dict(about[k])
     held |= {"name": name or f"{meta.get('name')}-0", "namespace": meta.get("namespace") or "default"}
     return {"apiVersion": api, "kind": kind, "metadata": {**held, "ownerReferences": [ref]}, "spec": spec}
 
 
-def _made_by(o: Obj, runs: bool) -> list[tuple[Obj, str]]:
-    """What the controllers make of a workload, each with the account that asks. The Pod only where none runs."""
+def _made_by(o: Obj) -> list[tuple[Obj, str]]:
+    """What the controllers make of a workload, each with the account that asks."""
     kind, spec = str(o.get("kind")), o.get("spec")
     if not isinstance(spec, dict):
         return []
@@ -205,7 +251,12 @@ def _made_by(o: Obj, runs: bool) -> list[tuple[Obj, str]]:
     template = spec.get("template")
     if kind == "Deployment" and isinstance(template, dict):
         held = {k: spec[k] for k in ("replicas", "selector", "template") if k in spec}
-        out.append((_child(o, "ReplicaSet", "apps/v1", held, template.get("metadata")), _ABOVE[kind]))
+        child = _child(o, "ReplicaSet", "apps/v1", held, template.get("metadata"))
+        # The controller copies what is written on the Deployment, but for what kubectl and itself write there.
+        notes = vap.meta(o).get("annotations")
+        kept = {k: v for k, v in notes.items() if k not in _THEIR_NOTES} if isinstance(notes, dict) else {}
+        child["metadata"]["annotations"] = kept
+        out.append((child, _ABOVE[kind]))
     if kind == "CronJob" and isinstance(job := spec.get("jobTemplate"), dict) and isinstance(job.get("spec"), dict):
         out.append((_child(o, "Job", "batch/v1", job["spec"], job.get("metadata")), _ABOVE[kind]))
     claims = spec.get("volumeClaimTemplates") if kind == "StatefulSet" else None
@@ -214,8 +265,11 @@ def _made_by(o: Obj, runs: bool) -> list[tuple[Obj, str]]:
             claim = _child(o, "PersistentVolumeClaim", "v1", c["spec"], c.get("metadata"),
                            f"{vap.meta(c).get('name')}-{vap.meta(o).get('name')}-0")  # fmt: skip
             del claim["metadata"]["ownerReferences"]
+            chosen = running._sub(spec, "selector", "matchLabels")
+            claim["metadata"]["labels"] = {**(claim["metadata"].get("labels") or {}),
+                                           **(chosen if isinstance(chosen, dict) else {})}  # fmt: skip
             out.append((claim, _MAKERS[kind]))
-    pod = vap.pod_of(o) if not runs else None
+    pod = vap.pod_of(o)
     if pod is not None:
         inside = {"serviceAccountName": "default", "serviceAccount": "default", **pod["spec"]}
         out.append((_child(o, "Pod", "v1", inside, pod["metadata"]), _MAKERS[kind]))
@@ -234,76 +288,169 @@ def _over(o: Obj) -> bool:
 
 
 class _World:
-    """The objects, by who owns them."""
+    """The objects, with who made them."""
 
     def __init__(self, objects: Sequence[Obj]) -> None:
         self.objects = [o for o in objects if o.get("kind") not in (_POLICY, _BINDING)]
         self.spaces = {str(vap.meta(o).get("name")): o for o in objects if o.get("kind") == "Namespace"}
-        self.at = {(str(o.get("kind")), str(vap.meta(o).get("namespace") or "default"), str(vap.meta(o).get("name"))): o
-                   for o in self.objects}  # fmt: skip
-        self.pods: dict[int, list[Obj]] = defaultdict(list)  # by the workload at the top
-        self.top: dict[int, Obj | None] = {}
+        at = {(_kind(o), *_place(o)): o for o in self.objects}
+        self.maker: dict[int, Obj | None] = {}
+        self.made: dict[int, list[Obj]] = defaultdict(list)  # what a workload made, and nobody is done with
         for o in self.objects:
-            top = self.above(o)
-            self.top[id(o)] = top
-            if o.get("kind") == "Pod" and top is not None and not _over(o):
-                self.pods[id(top)].append(o)
+            owner, maker = _owner(o), None
+            if owner and _kind(o) in _MADE and _kind(owner) in _WORKLOADS:
+                maker = at.get((_kind(owner), _place(o)[0], str(owner.get("name"))))
+            self.maker[id(o)] = maker
+            if maker is not None and not _over(o):
+                self.made[id(maker)].append(o)
+        # A workload with an owner comes after it, so what was said of the owner is not said again.
+        self.objects.sort(key=lambda o: self.maker[id(o)] is not None)
 
-    def above(self, o: Obj) -> Obj | None:
-        """The workload that made it, where the files hold it and it is of a kind whose Pods are asked about."""
-        at, seen = o, 0
-        while (owner := _owner(at)) and seen < 5:
-            space = str(vap.meta(at).get("namespace") or "default")
-            held = self.at.get((str(owner.get("kind")), space, str(owner.get("name"))))
-            if held is None or held.get("kind") not in vap.POD_OWNERS:
-                return None if at is o else at
-            at, seen = held, seen + 1
-        return None if at is o else at
+    def pods(self, o: Obj) -> list[tuple[Obj, bool | None]]:
+        """The Pods that run of a workload, each with whether it is of the template that the workload has now. None
+        where the files do not say."""
+        kind = o.get("kind")
+        out: list[tuple[Obj, bool | None]] = []
+        for x in self.made[id(o)]:
+            if x.get("kind") != "Pod":
+                # An older set makes its Pods again by its own template, and is asked about by itself.
+                same = _template(x) == _template(o) if kind == "Deployment" else None
+                out += [(p, same) for p in self.made[id(x)] if same is not False and p.get("kind") == "Pod"]
+            else:
+                out.append((x, _current(x, o, self.maker[id(o)] is not None)))
+        return out
+
+
+def _kind(o: Obj) -> tuple[str, str]:
+    return str(o.get("apiVersion") or "").rpartition("/")[0], str(o.get("kind"))
+
+
+def _place(o: Obj) -> tuple[str, str]:
+    meta = vap.meta(o)
+    return str(meta.get("namespace") or "default"), str(meta.get("name"))
+
+
+def _template(o: Obj) -> Obj:
+    """The template of a set, without the label that its Deployment adds: how the controller finds the set of today."""
+    held = running._sub(o, "spec", "template")
+    held = dict(held) if isinstance(held, dict) else {}
+    about = dict(held["metadata"]) if isinstance(held.get("metadata"), dict) else {}
+    if isinstance(about.get("labels"), dict):
+        about["labels"] = {k: v for k, v in about["labels"].items() if k != "pod-template-hash"}
+    about.pop("creationTimestamp", None)
+    return {**held, "metadata": {k: v for k, v in about.items() if v}}
+
+
+def _current(pod: Obj, o: Obj, owned: bool) -> bool | None:
+    """Whether a Pod is of the template that the workload which made it has now."""
+    kind = o.get("kind")
+    if kind == "Job" or (kind == "ReplicaSet" and owned):
+        return True  # nobody changes the template of these
+    now = his = None
+    if kind == "StatefulSet" and running._sub(o, "status", "observedGeneration") == vap.meta(o).get("generation"):
+        now = running._sub(o, "status", "updateRevision")
+        his = running._sub(pod, "metadata", "labels", "controller-revision-hash")
+    if kind == "DaemonSet":  # its own generation also counts what is not in the template
+        now = running._sub(o, "metadata", "annotations", "deprecated.daemonset.template.generation")
+        his = running._sub(pod, "metadata", "labels", "pod-template-generation")
+    return str(now) == str(his) if now and his else None
 
 
 def _ask(policy: Obj, binding: Obj, world: _World, parameters: Sequence[Obj], out: _Answer) -> None:
     """What the binding would do with what is there, if it refused."""
     strict = {**binding, "spec": {**binding["spec"], "validationActions": ["Deny"]}}
 
-    def decide(o: Obj, told: dict[str, str], what: str, user: Obj | None, old: Obj | None = None) -> None:
-        space = world.spaces.get(str(vap.meta(o).get("namespace") or "default"))
+    def outcome(o: Obj, user: Obj | None, old: Obj | None) -> vap.Decision:
+        space = world.spaces.get(_place(o)[0])
         req = vap.Request(o, old=old, operation="UPDATE" if old else "CREATE", namespace=space, user=user)
+        d = vap.decide(policy, [strict], req, parameters)
+        conditions = policy["spec"].get("matchConditions")
+        if d.outcome != "undetermined" or not conditions:
+            return d
+
+        def with_(some: list[Any], **more: Any) -> vap.Decision:
+            spec = {**policy["spec"], "matchConditions": some, **more}
+            return vap.decide({**policy, "spec": spec}, [strict], req, parameters)
+
+        # Who asks is not known, so whether it looks is not. That is no matter where it allows the object either way.
+        always: dict[str, Any] = {"validations": [{"expression": "true"}]}
+        told = [c for c in conditions if with_([c], **always).outcome != "undetermined"]
+        if len(told) < len(conditions) and (least := with_(told)).outcome in ("allowed", "not-matched"):
+            return least
+        return d
+
+    def decide(o: Obj, user: Obj | None, old: Obj | None = None) -> tuple[str, str]:
+        """What it does with one request: "" where it does not look or allows it, denied with the message, or why
+        that is not known."""
         try:
-            d = vap.decide(policy, [strict], req, parameters)
-        except (TypeError, AttributeError, KeyError, ValueError, IndexError) as exc:
-            out.why[f"it could not be read ({type(exc).__name__}), or {what} could not"] = ""
-            return
+            d = outcome(o, user, old)
+        except (TypeError, AttributeError, KeyError, ValueError, IndexError, cel.CelError, cel.CelSyntaxError) as exc:
+            return "unknown", f"the policy or the object could not be read ({type(exc).__name__})"
         if d.outcome == "not-matched":
-            return
+            return "", ""
         out.asked += 1
         if d.outcome == "denied":
-            told.setdefault(what, d.violations[0].message)
-        elif d.outcome == "undetermined":
-            for u in dict.fromkeys(d.unknown):
-                out.why.setdefault(f"whether it refuses {what}: {u.partition(': ')[2] or u}", "")
+            return "denied", d.violations[0].message
+        if d.outcome == "undetermined":
+            return "unknown", "; ".join(dict.fromkeys(u.partition(": ")[2] or u for u in d.unknown))
+        return "", ""
+
+    def running_pod(user: Obj | None, pod: Obj) -> tuple[str, str]:
+        return decide(_fresh(pod), user)
 
     for o in world.objects:
-        if vap.meta(o).get("deletionTimestamp"):
+        kind, owner, maker = str(o.get("kind")), _owner(o), world.maker[id(o)]
+        # What is done, or kept at no replicas for a rollback, is written by nobody any more. A Pod is asked about with
+        # the workload that made it.
+        if _over(o) or (kind == "Pod" and maker is not None):
             continue
-        kind, top = str(o.get("kind")), world.top[id(o)]
-        owner = _owner(o)
+        if owner and kind == "ReplicaSet" and running._sub(o, "spec", "replicas") == 0:
+            continue
         if kind == "Pod" and owner:
-            if _over(o):
-                continue
-            # As its controller made it, before it had a node.
-            fresh = {**o, "metadata": {k: v for k, v in vap.meta(o).items() if k not in ("uid", "resourceVersion")}}
-            fresh = {k: v for k, v in fresh.items() if k != "status"}
-            if isinstance(o.get("spec"), dict):
-                fresh["spec"] = {k: v for k, v in o["spec"].items() if k != "nodeName"}
-            maker = _MAKERS.get(str(owner.get("kind")))
-            decide(fresh, out.made, _name(top or o), _by(maker) if maker else None)
+            account = _MAKERS.get(str(owner.get("kind"))) if _kind(owner) in _WORKLOADS else None
+            out.say(_name(o), "Pod", running_pod(_by(account) if account else None, o))
             continue
-        # Who changes it is not known, but for what a controller of Kubernetes made.
-        by = _ABOVE.get(str(owner.get("kind"))) if owner else None
-        decide(o, out.change, _name(top or o), _by(by) if by else None, old=o)
-        if top is None and not _over(o):
-            for child, account in _made_by(o, bool(world.pods.get(id(o)))):
-                decide(child, out.made, _name(o), _by(account))
+        above = _name(maker) if maker is not None else ""
+        what = f"{_name(o)} of {above}" if above else _name(o)
+        out.say(what, "", decide(o, None, old=o), above, kind)
+        for child, account in _made_by(o):
+            of, answer = str(child["kind"]), decide(child, _by(account))
+            if of == "Pod":
+                answer = _with_what_runs(o, answer, world.pods(o), partial(running_pod, _by(account)))
+            out.say(what, of, answer, above)
+
+
+def _fresh(pod: Obj) -> Obj:
+    """A Pod as its controller made it: before it had a node, and before somebody debugged it."""
+    out = {k: v for k, v in pod.items() if k != "status"}
+    out["metadata"] = {k: v for k, v in vap.meta(pod).items() if k not in ("uid", "resourceVersion")}
+    if isinstance(pod.get("spec"), dict):
+        out["spec"] = {k: v for k, v in pod["spec"].items() if k not in ("nodeName", "ephemeralContainers")}
+    return out
+
+
+def _with_what_runs(
+    o: Obj, answer: tuple[str, str], pods: Sequence[tuple[Obj, bool | None]], ask: Callable[[Obj], tuple[str, str]]
+) -> tuple[str, str]:
+    """The answer for the Pod of a template, held to the Pods that run. One of the same template is what the API server
+    made of it, with what a webhook wrote into it, and counts before the template."""
+    held: dict[bool | None, list[tuple[str, str]]] = {True: [], False: [], None: []}
+    for pod, current in pods:
+        held[current].append(ask(pod))
+    if held[True]:
+        answer = next((a for a in held[True] if a[0] == "denied"), next((a for a in held[True] if a[0]), ("", "")))
+    # Below its partition, and while it rolls out, a StatefulSet makes a Pod of the older template again. With OnDelete
+    # it does not, and a DaemonSet never does.
+    rolls = running._sub(o, "spec", "updateStrategy", "type") != "OnDelete"
+    if o.get("kind") == "StatefulSet" and rolls and answer[0] != "denied":
+        answer = next((a for a in held[False] if a[0] == "denied"), answer)
+    if not held[True] and (differ := [a for a in held[None] if a[0] != answer[0]]):
+        runs = differ[0][1] or "that one passes"
+        return "unknown", (
+            "a Pod of it that runs is answered in another way than its template, and the files do not say whether it "
+            f"is of that template ({answer[1] or 'the template passes'}; {runs})"
+        )
+    return answer
 
 
 def _watched(
@@ -331,12 +478,21 @@ def _watched(
         ] = ""
         return []
     # A field that is taken away leaves no time in the object, and the log has the request.
-    touched = [at for (what, name), at in seen.touched.items() if name == names.get(_THEIRS.get(what, ""))]
-    touched += [at for (what, _), at in seen.touched.items() if what in {vap.resource_of(p)[2] for p in parameters}]
-    since = max([t for t in changed if t] + touched)
+    own = {_where(what, "", names[kind]) for what, kind in _THEIRS.items()}
+    own |= {_where(vap.resource_of(p)[2], vap.meta(p).get("namespace"), vap.meta(p).get("name")) for p in parameters}
+    by_label = [x for x in (running._sub(policy, "spec", "matchConstraints", "namespaceSelector"),
+                            running._sub(binding, "spec", "matchResources", "namespaceSelector"))
+                if x and vap._by_name_only(x) is None]  # fmt: skip
+    since = max([t for t in changed if t] + [at for what, at in seen.touched.items() if what in own])
+    spaces = [at for what, at in seen.touched.items() if by_label and what[0] == "namespaces"]
+    cause = "the last change of it"
+    if spaces and max(spaces) > since:
+        since, cause = max(spaces), "a namespace was changed, which may have come into its scope"
     looked = _resources(policy)
     failed = [f for f in seen.failed if f.binding == bname and f.when >= since]
-    behind = [f for f in seen.failed if f.binding != bname and f.when >= since and looked & {f.resource, "*"}]
+    # A line that names two bindings is of an API server that writes all of them.
+    others = [f for f in seen.failed if f.binding != bname and f.alone]
+    behind = [f for f in others if f.when >= since and looked & {f.resource, "*"}]
     log = seen.log
     if not every:
         out.why["each API server writes a log of its own: are these the logs of every one (--every-api-server)?"] = ""
@@ -356,12 +512,12 @@ def _watched(
     if short and behind and max(f.when for f in behind) > max([since, *(f.when for f in failed)]):
         last = max(behind, key=lambda f: f.when)
         out.why[
-            f"{len(behind)} requests broke another policy, last {last.what} on {last.when:%Y-%m-%d %H:%M} UTC, and the "
-            f"API server writes only the first one that a request breaks. {days} days without one are asked for"
+            f"{len(behind)} requests broke another policy, last {last.what} on {last.when:%Y-%m-%d %H:%M} UTC, and "
+            f"many API servers write only the first one that a request breaks. {days} days without one are asked for"
         ] = last.what
     elif short and not failed:
         out.why[
-            f"the log ends with {_long(held)} without an hour missing since it was last changed "
+            f"the log ends with {_long(held)} without an hour missing since {cause} "
             f"({start:%Y-%m-%d %H:%M} UTC), and {days} days are asked for (--days)"
         ] = ""
     ends = max((b for _, b in log.stretches()), default=None)
@@ -388,15 +544,20 @@ def _tried(failed: Sequence[_Failure]) -> list[str]:
 
 def _finding(name: str, bname: str, a: _Answer, tried: list[str], spec: Any) -> Obj:
     made, change = sorted(a.made), sorted(a.change)
+    down = [w for w in made if "Pod" in a.made[w] or "ReplicaSet" in a.made[w] or "Job" in a.made[w]]
     parts = []
-    if made:
-        parts.append(f"What the controllers make for {running._some(made)}, its Pods among it, would be refused, so it "
-                     "would not come back after a drain or a restart.")  # fmt: skip
+    if down:
+        parts.append(f"What the controllers make for {running._some(down)} would be refused "
+                     f"({', '.join(sorted({k for w in down for k in a.made[w]}))}), so it would not come back after a "
+                     "drain, a restart or its next run.")  # fmt: skip
+    if rest := [w for w in made if w not in down]:
+        parts.append(f"New {', '.join(sorted({k for w in rest for k in a.made[w]}))} objects of {running._some(rest)} "
+                     "would be refused, so it could not grow.")  # fmt: skip
     if change:
         parts.append(f"{running._some(change)} could no longer be changed, scaled or patched.")
     if tried:
         parts.append(f"It would have refused {running._some(tried)}.")
-    says = sorted({*a.made.values(), *a.change.values()})
+    says = sorted({m for held in a.made.values() for m in held.values()} | {*a.change.values()})
     if says:
         parts.append(f"It says: {says[0][:200]}")
     fix = "Repair them, or exempt them by name in the policy, and ask again."
@@ -410,7 +571,7 @@ def _finding(name: str, bname: str, a: _Answer, tried: list[str], spec: Any) -> 
         title += f" and {len(tried)} that somebody tried"
     seen = [a.made, a.change, sorted(t.partition(" (")[0] for t in tried), spec]
     key = f"stops={bname}@{digest_of(seen)[7:19]}"
-    return running._finding("stops", "high" if made else "medium", title, " ".join(parts), fix, [], key) | {
+    return running._finding("stops", "high" if down else "medium", title, " ".join(parts), fix, [], key) | {
         "policy": name, "binding": bname, "made": made, "changes": change, "tried": tried,
     }  # fmt: skip
 
@@ -431,6 +592,7 @@ def report(
     world = _World(objects)
     held = {vap.resource_of(o)[2] for o in world.objects}
     stamps = [_time(vap.meta(o).get("creationTimestamp")) for o in objects]
+    stamps += [_time(m.get("time")) for o in objects for m in _fields(o)]
     newest = max((t for t in stamps if t), default=None)
     rows, found, notes = [], [], []
     bound = set()
@@ -449,10 +611,15 @@ def report(
         if "Deny" in (actions or ["Deny"]):
             rows.append({"policy": name, "binding": bname, "state": "refuses already"})
             continue
-        a, parameters, looked = _Answer(), _parameters(policy, world.objects), _resources(policy)
+        a, parameters, looked = _Answer(), _parameters(policy, b, world.objects), _resources(policy)
         failed = _watched(policy, b, parameters, seen, newest, days, every, a)
         _ask(policy, b, world, parameters, a)
+        for reason, who in sorted(a.untold.items()):
+            some = running._some(sorted(who))
+            a.why[f"whether it refuses {some}: {reason}"] = ",".join(sorted(who))
         here = held if "*" in looked else looked & held
+        if here and not a.asked:
+            notes.append(f"nothing in the files is in the scope of {name}, so nothing was asked about")
         if not here:
             a.why["the files hold nothing it looks at, so what is there is not known: export "
                   f"{','.join(sorted(looked))} too"] = ""  # fmt: skip

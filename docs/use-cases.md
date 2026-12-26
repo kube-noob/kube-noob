@@ -2924,18 +2924,20 @@ ready: kube-noob-kn-s010
   switch it on: kubectl patch validatingadmissionpolicybinding kube-noob-kn-s010 --type merge -p '{"spec":{"validationActions":["Deny","Audit"]}}'
 not ready: kube-noob-kn-s001
 HIGH kube-noob-kn-s001 is not ready to refuse: it would stop 1 objects that are there
-  What the controllers make for Deployment shop/old, its Pods among it, would be refused, so it would not come back
-  after a drain or a restart. Deployment shop/old could no longer be changed, scaled or patched.
+  What the controllers make for Deployment shop/old would be refused (Pod, ReplicaSet), so it would not come back after
+  a drain, a restart or its next run. Deployment shop/old could no longer be changed, scaled or patched.
 ```
 
 - A policy is ready when the log ends with a week (`--days`) in which it would have refused nothing, and nothing in the
   files breaks it. The week begins after the policy, its binding or its parameters were last changed, and anew after each
   request it would have refused.
-- The API server writes one policy per request, the first one that fails. So a request that broke another policy may have
-  broken this one too, and the week begins anew after it. Where several policies audit at once, repair what the first one
-  names and the others come to light.
+- Many API servers write one policy per request, the first one that fails (1.33 does, 1.37 writes all of them). So a
+  request that broke another policy may have broken this one too, and the week begins anew after it, unless its line names
+  several. Where policies audit together, repair what the first one names and the others come to light.
 - What is there is asked about as an update that changes nothing, and as what its controllers make: the Pods, the
-  ReplicaSet of a Deployment, the Job of a CronJob, the claims of a StatefulSet. A Pod that runs is taken as it is.
+  ReplicaSet of a Deployment, the Job of a CronJob, the claims of a StatefulSet. A Pod that runs and is of the template
+  of today is taken as it is, with what a webhook wrote into it. What is done, and an old ReplicaSet at no replicas, is
+  not asked about; an older one that still has replicas is, because it makes its Pods again.
 - A quiet log counts only when it is whole: no hour is missing at its end, it is as new as the files, it holds writes of
   what the policy looks at, and it is from every API server, which is your word (`--every-api-server`). `--complete` is
   your word that the files hold every object, of every namespace.
