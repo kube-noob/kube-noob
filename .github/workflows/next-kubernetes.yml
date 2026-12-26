@@ -1,0 +1,73 @@
+name: next-kubernetes
+
+# What kube-noob says a change does, held to the Kubernetes that is not out yet (G681): the suites of `ci`, on a node
+# image that is built here from the published binaries of the newest candidate, beta or alpha. It is no part of `ci`,
+# because a pull request is not at fault for what a coming version changes. Red here means: look before that version is
+# out. With no newer version there is nothing to do, and it says so.
+on:
+  schedule:
+    - cron: "41 3 * * 0"
+  push:
+    paths:
+      - "scripts/next_kubernetes.py"
+      - ".github/workflows/next-kubernetes.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-kubernetes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  which:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      versions: ${{ steps.ask.outputs.versions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - id: ask
+        run: |
+          versions="$(python scripts/next_kubernetes.py --versions)"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+          echo "Newer than what ci covers: $versions" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  hold:
+    name: ${{ matrix.job }} on ${{ matrix.version }}
+    needs: [which]
+    if: needs.which.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.which.outputs.versions) }}
+        job: [predict-kind, change-kind]
+    env:
+      VERSION: ${{ matrix.version }}
+      JOB: ${{ matrix.job }}
+      IMAGE: kindest/node:next
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          version: v0.33.0
+          kubectl_version: ${{ matrix.version }}
+      - run: pip install -e .
+      - run: kind build node-image --type release "$VERSION" --image "$IMAGE"
+      - run: kind create cluster --name kn --image "$IMAGE" --wait 180s
+      - run: python scripts/next_kubernetes.py --run "$JOB" --image "$IMAGE" --version "$VERSION"
