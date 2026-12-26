@@ -386,15 +386,16 @@ def _of_template(item: Obj) -> bool:
 
 
 def _lives(made: list[tuple[datetime, Entry | None]], bound: list[datetime]) -> list[tuple[datetime, Entry | None]]:
-    """When the pods of one name were made. Each gets its node once, and may wait for one for hours: a second time is
-    that of another pod, which was made without a name in the log."""
+    """When the pods of one name were made. Each gets its node once, and may wait for one for hours. A second time, long
+    after the first, is that of another pod, which was made without a name in the log. Soon after it, it is the
+    scheduler that tries again, a line that was sent twice, or a pod that was made anew at once."""
     out: list[tuple[datetime, Entry | None]] = []
-    waits = False
+    waits, last = False, None
     steps = [(t, 0, x) for t, x in made] + [(t + _BEFORE, 1, None) for t in bound]
     for when, binds, who in sorted(steps, key=lambda x: x[:2]):
-        if not binds or not waits:
+        if not binds or not (waits or (last is not None and when - last <= _POD_START)):
             out.append((when - _BEFORE if binds else when, who))
-        waits = not binds
+        waits, last = not binds, when
     return out
 
 

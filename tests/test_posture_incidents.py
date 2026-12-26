@@ -857,3 +857,20 @@ def test_a_read_is_done_whatever_its_query_says() -> None:
     ref = {"resource": "secrets", "namespace": "build", "name": "ci-token"}
     lab.request(5, "eve", "get", "/api/v1/namespaces/build/secrets/ci-token?dryRun=All", ref)
     assert joined.read_log(lab.log).lines == lab.log
+
+
+@pytest.mark.parametrize("case", ["made anew at once", "sent twice", "bound again"])
+def test_a_second_node_soon_after_the_first_is_no_other_pod(case: str) -> None:
+    lab = Lab()
+    ref = {"resource": "pods", "subresource": "binding", "namespace": "shop", "name": "evil"}
+    times: list[tuple[float, float, int]] = [(0, 0.1, 500 if case == "bound again" else 201)]
+    times += [(2, 2.1, 201)] if case == "made anew at once" else []
+    for made, bound, code in times:
+        lab.make(made, "eve", "shop", "evil", source="203.0.113.5")
+        lab.request(bound, "system:kube-scheduler", "create", "/x", ref, code)
+    if case == "bound again":
+        lab.request(1.5, "system:kube-scheduler", "create", "/x", ref, 201)
+    lab.log *= 2 if case == "sent twice" else 1
+    lab.cat(4, "shop", "evil", "/host/etc/shadow")
+    f = one(lab.report())
+    assert "which eve from 203.0.113.5 made" in f["title"] and f["severity"] == "medium"
