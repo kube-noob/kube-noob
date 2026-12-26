@@ -179,8 +179,9 @@ def main() -> int:
         must("delete", "-f", str(out), "--wait=true")
         wait("the policies are gone", lambda: not refused(deployment("new")))
         wait("all pods are back", lambda: len(pods()) >= 1, 300)
-    must("delete", "namespace", SPACE, "--wait=false")
+    # Whatever runs on this cluster next would find a workload that breaks rules on purpose.
     must("delete", "clusterrolebinding", SPACE)
+    must("delete", "namespace", SPACE, "--wait=true", "--timeout=240s")
     for p in problems:
         print(f"::error title=policy generate --spare-existing ({engine})::{p}")
     return 1 if problems else 0
