@@ -2330,6 +2330,40 @@ It exits 0 when every attack is seen by a rule and every rule can fire, 1 when n
 `--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests
 hold that to the reference implementation, pySigma.
 
+### Falco and Tetragon wrote twenty alerts. How many incidents is that?
+
+A sensor tells of processes. It does not know who had them started, so one intruder looks like twenty problems in four
+pods. The API server's audit log knows it:
+
+```bash
+kube-noob posture incidents --alerts tetragon.log --audit-log audit.log     # or Falco's alerts with json_output
+```
+
+```text
+  17 alerts, 4 incidents
+HIGH it began in the program of build/runner and went on from there: 2 alerts in 2 pods
+    2026-12-26T21:32:19Z sensitive-files in build/runner-85c7554bf8-h6jwj: /bin/cat /var/run/secrets/kubernetes.io/serviceaccount/token
+    2026-12-26T21:32:19Z system:serviceaccount:build:ci with the token of pod build/runner-85c7554bf8-h6jwj from 172.18.0.1 runs in shop/web-668555ff96-xvxtt: cat /etc/shadow
+    2026-12-26T21:32:19Z sensitive-files in shop/web-668555ff96-xvxtt: /bin/cat /etc/shadow
+  one incident, because shop/web-668555ff96-xvxtt was entered with pod build/runner-85c7554bf8-h6jwj
+LOW the program of shop/nosy does this since it was started: 12 alerts in 2 pods
+```
+
+- Each alert is followed to its way in: a command that somebody ran through the API server, somebody who went into the
+  container on its node and past the API server, or the container's own program. From there the audit log is followed, as
+  `posture left-behind` does, to the tokens that he could read and the pods that he made or went into.
+- Nothing is dropped, and nothing is joined because it happened at about the same time. What is only likely is under `maybe`.
+- What a workload does since it was started is one entry, whatever number of pods and alerts it has. Accept it once: more of
+  the same stays accepted, and a new command or another rule comes up again. A visit of a person is accepted for that one time.
+- Tetragon says whether a process was put into a running container from outside, and which process came from which. Falco's
+  alerts say less of that, so more stays under `maybe`, or in an incident of its own.
+- Without `--audit-log` it cannot say who went in, and exits 5 where it would exit 0.
+
+CI does five things at once on a real cluster with a real Tetragon: a stolen CI token in three pods, an administrator who
+looks at a file, a noisy program, a hole in a program, and somebody on the node. The report has to have these five
+incidents, each with its own pods, and nothing else. Falco is read as its documentation has it: no version of it from 0.42
+to 0.45 starts with its eBPF probe on the kernels that CI has.
+
 ### Can it tell me while it happens?
 
 Yes, without anything installed in the cluster. It reads the audit log as the API server writes it:
