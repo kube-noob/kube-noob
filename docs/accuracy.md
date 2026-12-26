@@ -6,6 +6,8 @@ kube-noob says what a command will break before it runs, so it has to be right. 
 
 **138 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 552 of 552 hold today. The record covers 17 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
+Every week the same predictions are made on the Kubernetes that is not out yet, where there is a candidate, beta or alpha of it: [the latest runs](https://github.com/kube-noob/kube-noob/actions/workflows/next-kubernetes.yml).
+
 ## `kube-noob plan`: what a command does
 
 | Prediction | 1.33 | 1.34 | 1.35 | 1.37 |

@@ -284,6 +284,9 @@ def page(record: list[dict[str, Any]]) -> str:
         f"{held} of {len(latest)} hold today. The record covers {runs} CI runs. Making the same prediction again "
         "guards against a regression; it is not evidence that other commands are predicted right.",
         "",
+        "Every week the same predictions are made on the Kubernetes that is not out yet, where there is a candidate, "
+        f"beta or alpha of it: [the latest runs](https://github.com/{REPO}/actions/workflows/next-kubernetes.yml).",
+        "",
     ]
     for _, title, cases in KINDS:
         if not any(c in cases for c, _ in latest):
