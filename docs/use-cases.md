@@ -2236,6 +2236,26 @@ wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note
 the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 
+**Who used this token, and from where?** Whoever reads a Pod's token can use it from anywhere until it runs out. Since
+Kubernetes 1.32 the audit log gives each token a number, when it is made and with every request that shows it:
+
+```bash
+kube-noob posture tokens -f export.yaml --audit-log audit-1.log --audit-log audit-2.log --every-api-server
+```
+
+```text
+HIGH the token of Pod shop/web was used from 203.0.113.9 (no Pod and no node of the files)
+  Token JTI=80351fa5-e0d7-400b-9189-776d6d77fe64 of account shop/web, held by shop/web on node worker-2. 14 from 203.0.113.9 ...
+  fix: Take it for stolen until you know better: delete Pod shop/web, which ends the token, ...
+```
+
+- It finds a Pod's token used from another Pod, another node or an address that is neither; a node's credential that made
+  tokens from elsewhere; tokens somebody made by hand, with who made them; and tokens of the old kind, by their Secret.
+- `--token JTI=...` prints the whole way of one: who made it, and each address it was used from. No token is printed.
+- The address of the Pod's own node counts as the Pod's. Where most Pods' tokens come from one address that is nothing in
+  the files, something stands before the API server, and the answer is not determined.
+- It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
+
 ### What does this node's kubelet really run with?
 
 The benchmark read `/var/lib/kubelet/config.yaml` and was happy. A flag in a systemd file sets the read-only port, a

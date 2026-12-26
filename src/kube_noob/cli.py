@@ -4496,6 +4496,42 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "'waiting=shop/deployer@1f0c55ab90de': shown and not counted, until the bindings change; repeat",
     )
 
+    ptk = posub.add_parser(
+        "tokens",
+        help="Who made each API token, who used it and from where, from the audit log",
+        description="The API server gives each token a number and writes it into its audit log when the token is made "
+        "and with every request that shows it (Kubernetes 1.32 and later). This follows the numbers: a Pod's token "
+        "that was used from another Pod, another node or an address that is neither; a node's credential that "
+        "made tokens from elsewhere; tokens that somebody made by hand; and tokens of the old kind, which never "
+        "run out. --token prints the whole way of one. No token is read or printed, only its number. Offline: it "
+        "reads files only. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 4 refused, such "
+        "as more than 20,000 objects, 5 not determined. Example: kubectl get "
+        "nodes,pods,replicasets,deployments,serviceaccounts,clusterroles,roles,clusterrolebindings,rolebindings "
+        "-A -o yaml > export.yaml && kube-noob posture tokens -f export.yaml --audit-log audit.log "
+        "--every-api-server",
+    )
+    ptk.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    ptk.add_argument(
+        "--audit-log",
+        action="append",
+        required=True,
+        metavar="FILE",
+        help="the API server's audit log, one event a line; repeat for several",
+    )
+    ptk.add_argument(
+        "--every-api-server",
+        action="store_true",
+        help="you checked that the logs hold the requests of every API server; each writes its own",
+    )
+    ptk.add_argument("--token", default="", metavar="ID", help="print all that is known of this one: JTI=...")
+    ptk.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
+    )
+
     psc = posub.add_parser(
         "seccomp",
         help="What a seccomp profile lets through, as containerd and CRI-O read it",
@@ -9955,6 +9991,20 @@ def _posture_accounts(a: argparse.Namespace, fmt: str) -> int:
     return accounts.exit_code(report)
 
 
+def _posture_tokens(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture tokens` (G677)."""
+    from kube_noob import tokens
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    trail = tokens.read_log(line for f in a.audit_log for line in _lines(f))
+    report = tokens.report(files, trail, a.every_api_server, a.accept, a.token)
+    _tprint(tokens.text(report)) if a.format == "text" else _emit(report, fmt)
+    return tokens.exit_code(report)
+
+
 def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture applied` (G634)."""
     from kube_noob import applied
@@ -10049,6 +10099,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "applied": _posture_applied,
         "images": _posture_images,
         "accounts": _posture_accounts,
+        "tokens": _posture_tokens,
         "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):

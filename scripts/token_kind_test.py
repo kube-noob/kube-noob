@@ -23,9 +23,15 @@ from typing import Any
 import unseen_kind_test as base
 from unseen_kind_test import CLUSTER, DOCKER, KIND, KUBECTL, LOG, run
 
+from kube_noob import tokens
+from kube_noob.yamlio import load_documents
+
 Obj = dict[str, Any]
 IMAGE = "registry.k8s.io/e2e-test-images/agnhost:2.53"
 AT = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+KINDS = (
+    "nodes,pods,replicasets.apps,deployments.apps,serviceaccounts,clusterroles,roles,clusterrolebindings,rolebindings"
+)
 URL = "https://kubernetes.default.svc/api/v1/namespaces/shop/pods"
 
 
@@ -63,15 +69,24 @@ def curl(token: str, url: str = URL) -> list[str]:
     return ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-H", f"Authorization: Bearer {token}", url]
 
 
-def shape(item: Obj) -> str:
-    """What an event says of the credential, without its value."""
-    user, ref = item.get("user") or {}, item.get("objectRef") or {}
-    extra = {k: v if "credential" not in k else [str(x)[:12] for x in v] for k, v in (user.get("extra") or {}).items()}
-    notes = {k: str(v)[:60] for k, v in (item.get("annotations") or {}).items() if "authorization" not in k}
-    return json.dumps({"verb": item["verb"], "what": f"{ref.get('resource')}/{ref.get('subresource')}",
-                       "of": f"{ref.get('namespace')}/{ref.get('name')}", "user": user.get("username"), "extra": extra,
-                       "notes": notes, "from": item.get("sourceIPs"), "agent": item.get("userAgent"),
-                       "code": (item.get("responseStatus") or {}).get("code")})  # fmt: skip
+def ask(home: Path) -> Obj:
+    export = run(KUBECTL, "get", KINDS, "-A", "-o", "json")
+    (home / "export.json").write_text(export, encoding="utf-8")
+    trail = tokens.read_log(run(DOCKER, "exec", f"{CLUSTER}-control-plane", "cat", LOG).split("\n"))
+    r = tokens.report([("export.json", load_documents(export))], trail, every=True)
+    print(tokens.text(r), flush=True)
+    return r
+
+
+def as_a_kubelet(home: Path, node: str, uid: str, server: str) -> list[str]:
+    """What somebody does who took the credential of a node: ask for the token of a Pod on it."""
+    pem = home / "kubelet.pem"
+    pem.write_text(run(DOCKER, "exec", node, "cat", "/var/lib/kubelet/pki/kubelet-client-current.pem"))
+    spec = {"boundObjectRef": {"kind": "Pod", "apiVersion": "v1", "name": "quiet", "uid": uid}}
+    body = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": spec}
+    return ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "--cert", str(pem), "-X", "POST",
+            "-H", "Content-Type: application/json", "-d", json.dumps(body),
+            f"{server}/api/v1/namespaces/shop/serviceaccounts/web/token"]  # fmt: skip
 
 
 def main() -> int:
@@ -80,6 +95,12 @@ def main() -> int:
     a = parser.parse_args()
     home = Path(tempfile.mkdtemp(prefix="token-kind-"))
     os.environ["KUBECONFIG"] = str(home / "admin")
+    problems: list[str] = []
+
+    def expect(what: str, ok: bool, detail: object = "") -> None:
+        print(f"{'ok  ' if ok else 'FAIL'} {what} {'' if ok else detail}", flush=True)
+        problems.extend([] if ok else [f"{what}: {detail}"])
+
     base.CONFIG += "- role: worker\n- role: worker\n"
     try:
         base.cluster(home, a.image)
@@ -91,39 +112,61 @@ def main() -> int:
         server = run(KUBECTL, "config", "view", "--minify", "-o", "jsonpath={.clusters[0].cluster.server}")
         outside = f"{server}/api/v1/namespaces/shop/pods"
         stolen = inside("shop", "web", "cat", AT)
+        for name in ("web", "quiet"):
+            own = f'curl -sk -o /dev/null -w "%{{http_code}}" -H "Authorization: Bearer $(cat {AT})" {URL}'
+            said = inside("shop", name, "sh", "-c", own)
+            expect(f"{name} asks with its own token", said == "200", said)
+        time.sleep(3)
+        r = ask(home)
+        expect("nothing is found while each token is where it belongs", r["verdict"] == "ok", r)
         made = run(KUBECTL, "-n", "shop", "create", "token", "reader").strip()
         kept = run(KUBECTL, "-n", "shop", "get", "secret", "old", "-o", "go-template={{.data.token | base64decode}}")
-        ask = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {}}
+        request = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {}}
         url = "https://kubernetes.default.svc/api/v1/namespaces/shop/serviceaccounts/reader/token"
-        for what, words in {
-            "by its own Pod": [KUBECTL, "-n", "shop", "exec", "web", "--", *curl(stolen)],
-            "from outside": curl(stolen, outside),
-            "from another Pod": [KUBECTL, "-n", "other", "exec", "thief", "--", *curl(stolen)],
-            "from the host's network": [KUBECTL, "-n", "other", "exec", "host", "--", *curl(stolen)],
-            "made by hand": curl(made, outside),
-            "the old kind": curl(kept, outside),
-            "a program makes one": [KUBECTL, "-n", "shop", "exec", "maker", "--", "sh", "-c",
+        there, uid = run(KUBECTL, "-n", "shop", "get", "pod", "quiet", "-o",
+                         "jsonpath={.spec.nodeName} {.metadata.uid}").split()  # fmt: skip
+        for what, words, code in (
+            ("its own Pod", [KUBECTL, "-n", "shop", "exec", "web", "--", *curl(stolen)], "200"),
+            ("from outside", curl(stolen, outside), "200"),
+            ("from another Pod", [KUBECTL, "-n", "other", "exec", "thief", "--", *curl(stolen)], "200"),
+            ("from the host's network", [KUBECTL, "-n", "other", "exec", "host", "--", *curl(stolen)], "200"),
+            ("made by hand", curl(made, outside), "200"),
+            ("the old kind", curl(kept, outside), "200"),
+            ("a program makes one", [KUBECTL, "-n", "shop", "exec", "maker", "--", "sh", "-c",
                 f"curl -sk -X POST -H 'Content-Type: application/json' -H \"Authorization: Bearer $(cat {AT})\" "
-                f"-d '{json.dumps(ask)}' -o /dev/null -w '%{{http_code}}' {url}"],
-        }.items():  # fmt: skip
-            print(f"{what}: {run(*words)}", flush=True)
+                f"-d '{json.dumps(request)}' -o /dev/null -w '%{{http_code}}' {url}"], "201"),
+            ("with a kubelet's credential", as_a_kubelet(home, there, uid, server), "201"),
+        ):  # fmt: skip
+            got = run(*words)
+            expect(f"it can be done: {what}", got == code, got)
         time.sleep(3)
-        print(run(KUBECTL, "get", "pods", "-A", "-o", "wide"))
-        print(run(KUBECTL, "get", "nodes", "-o", "wide"))
-        seen = set()
-        for line in run(DOCKER, "exec", f"{CLUSTER}-control-plane", "cat", LOG).split("\n"):
-            if not line.strip():
-                continue
-            item = json.loads(line)
-            ref = item.get("objectRef") or {}
-            who = str((item.get("user") or {}).get("username"))
-            if ref.get("subresource") == "token" or "serviceaccount:shop" in who or "serviceaccount:other" in who:
-                if (text := shape(item)) not in seen:
-                    print(text)
-                seen.add(text)
+        r = ask(home)
+        found = {(f["id"], *f["objects"]): f for f in r["findings"]}
+        gate = run(DOCKER, "network", "inspect", "kind", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}").split()
+        outer = next(x for x in gate if ":" not in x)
+        where = json.loads(run(KUBECTL, "-n", "other", "get", "pod", "host", "-o", "json"))
+        its = json.loads(run(KUBECTL, "-n", "shop", "get", "pod", "web", "-o", "json"))["spec"]["nodeName"]
+        web = found.pop(("used-elsewhere", "Pod shop/web"), None)
+        expect("the stolen token is found, and from outside", web is not None and outer in web["title"], r["findings"])
+        if where["spec"]["nodeName"] != its:
+            expect("and from the other node", web is not None and where["status"]["hostIP"] in web["title"], web)
+        hand = [f for k, f in found.items() if k[0] == "made-by-hand"]
+        says = " ".join(f["title"] for f in hand)
+        expect("who made a token by hand", "kubernetes-admin made" in says and "shop:maker made" in says, says)
+        old = [f for k, f in found.items() if k[0] == "old-token"]
+        expect("the token of the old kind, by its Secret", len(old) == 1 and "Secret shop/old" in old[0]["title"], old)
+        expect("each of them once", len(hand) == 2, says)
+        node = found.get(("kubelet-elsewhere", f"Node {there}"))
+        expect("the kubelet's credential from outside", node is not None and outer in node["title"], r["findings"])
+        rest = [
+            f["title"] for k, f in found.items() if k[0] in ("used-elsewhere", "kubelet-elsewhere") and f is not node
+        ]
+        expect("and nobody else is accused", not rest, rest)
     finally:
         subprocess.run([KIND, "delete", "cluster", "--name", CLUSTER], capture_output=True, check=False, timeout=180)
-    return 0
+    for x in problems:
+        print(f"::error title=posture tokens::{x[:900]}")
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
