@@ -2282,13 +2282,14 @@ MEDIUM Deployment/shop/ci, reached by internet (public load balancer): no guard 
   OPEN: create or change workloads (run as any ServiceAccount of the namespace) in build
     a pod with full privileges in an init container is let in
   refused: create or change workloads (run as any ServiceAccount of the namespace) in shop
-    all 41 pods that were tried refused by Pod Security (enforce baseline)
+    all 51 pods that were tried refused by Pod Security (enforce baseline)
 ```
 
 - It writes the requests that somebody there would make, as far as the account's roles allow: pods that take their node in
-  some forty ways, alone and through each controller, an ordinary pod that runs as an account that takes the cluster, a
-  binding to cluster-admin and to the strongest other roles in the files, a command in a pod with a terminal and without
-  one, a token, a volume of the node, a webhook, a guard that is taken away. A guard has to refuse all of a kind.
+  some fifty ways, alone and through each controller, an ordinary pod that runs as an account that takes the cluster or
+  gets past a guard, a binding to cluster-admin and to the strongest other roles in the files, a command in a pod with a
+  terminal and without one, a token, a volume of the node, a webhook, a guard that is taken away. A guard has to refuse
+  all of a kind.
 - A refusal that goes by labels, names or images goes by what the attacker writes himself, so it is not determined.
 - `ONLY REPORTED` names the guard that sees it and lets it in. `kube-noob policy ready` says what stops when it refuses.
 - `RUNS ON` is a workload that a guard would refuse today and that runs from before it.

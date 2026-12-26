@@ -124,6 +124,7 @@ def guards() -> list[Obj]:
     free = "!c.?securityContext.?privileged.orValue(false)"
     small = "size(c.?securityContext.?capabilities.?add.orValue([])) == 0"
     paths = "!object.spec.?volumes.orValue([]).exists(v, has(v.hostPath))"
+    host = " && ".join(f"!object.spec.?{x}.orValue(false)" for x in ("hostPID", "hostNetwork", "hostIPC"))
     people = "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
     tied = "request.userInfo.username.startsWith('system:serviceaccount:shop:tied-')"
     full, gaps = {"guard": "full"}, {"guard": "gaps"}
@@ -134,6 +135,8 @@ def guards() -> list[Obj]:
         *policy("gaps-capabilities", ["pods"], f"object.spec.containers.all(c, {small})", space=gaps),
         *policy("full-privileged", pods, f"({every}).all(c, {free})", space=full),
         *policy("full-capabilities", pods, f"({every}).all(c, {small})", space=full),
+        *policy("gaps-host", ["pods"], host, space=gaps),
+        *policy("full-host", pods, host, space=full),
         # It leaves out the controllers of the cluster, and so all that a Deployment makes.
         *policy("full-paths", ["pods"], paths, space=full, skip=people),
         *policy("no-shell", ["pods/exec"], "'kube-noob' in object.command", operations=("CONNECT",), space=full),
@@ -145,7 +148,7 @@ def guards() -> list[Obj]:
         *policy("no-address", ["mutatingwebhookconfigurations"], "object.webhooks.all(w, !has(w.clientConfig.url))",
                 group=ADMISSION),
         *policy("tied-binding", ["clusterrolebindings"], "object.roleRef.name == 'view'", group=RBAC, skip=tied),
-        *policy("tied-role", ["clusterroles"], "size(object.rules) == 1 && size(object.rules[0].resources) == 1",
+        *policy("tied-role", ["clusterroles"], "object.rules.all(r, size(r.resources) == 1)",
                 group=RBAC, skip=tied),
         # It selects by a label, and what is sent to open a terminal has none.
         *by_label(policy("no-terminal", ["pods/attach"], "false", operations=("CONNECT",))),
