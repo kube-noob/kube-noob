@@ -4684,6 +4684,41 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
 
+    plb = posub.add_parser(
+        "left-behind",
+        help="What an intruder made, what he can still get in with, and what is still there, from the audit log",
+        description="The stolen token is revoked and he comes back, through an account that he made with it or a "
+        "CronJob that this one started. This follows him through the audit log, from login to login: tokens that he "
+        "had made, accounts, certificates, Secrets with a token, pods that he started or entered. It says by an export "
+        "of today what of theirs is still there, which logins still last, in which pods he may still be, which Secrets "
+        "he read, and which guards he took away that nobody put back. What may be somebody else's doing is told as "
+        "maybe, and what cannot be followed is named. Offline: it reads files only, and prints no value of a Secret. "
+        "Exit codes: 0 nothing of his is left, 1 something is, 2 a usage error, 4 refused, 5 not determined. Example: "
+        "kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 --since 2026-12-26T10:00:00Z "
+        "--audit-log audit.log -f today.yaml",
+    )
+    plb.add_argument(
+        "--who",
+        action="append",
+        required=True,
+        metavar="LOGIN",
+        help="whom to follow: an account, account@address, or the number of a token (JTI=...); repeat",
+    )
+    plb.add_argument("--audit-log", action="append", required=True, metavar="FILE", help="the audit log; repeat")
+    plb.add_argument(
+        "--since",
+        default="",
+        metavar="TIME",
+        help="when he got in: 2026-12-26T00:00:00Z. Without it all that the account did in the log is his, "
+        "also after it was made again",
+    )
+    plb.add_argument(
+        "-f", "--file", action="append", default=[], help="an export of today: file, directory or '-'; repeat"
+    )
+    plb.add_argument("--taken", default="", metavar="TIME", help="when the export was made, if it does not show")
+    plb.add_argument(
+        "--accept", action="append", default=[], metavar="KEY", help="a finding that is no harm, as printed; repeat"
+    )
     pfs = posub.add_parser(
         "first-seen",
         help="What an account did that it never did before, from the audit log",
@@ -10470,6 +10505,29 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     return detections.exit_code(report)
 
 
+def _posture_left_behind(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture left-behind` (G682)."""
+    from kube_noob import leftbehind, tokens
+    from kube_noob.containment.runtime import parse_time
+    from kube_noob.yamlio import load_documents
+
+    who = [leftbehind.start(w) for w in a.who]
+    since = parse_time(a.since) if a.since else None
+    if "-" in a.audit_log:
+        raise ConfigError("the log is read more than once, which standard input cannot be: give a file")
+    lists: dict[tuple[int, int], list[Any]] = {}  # each list as it was exported, since one of all namespaces shows it
+    for i, (_, text) in enumerate(_yaml_files(a.file) if a.file else ()):
+        for d in load_documents(text):
+            lists.setdefault((i, d.list_of if d.list_of >= 0 else -1 - d.index), []).append(d.data)
+    now = leftbehind.Now([{"items": held} for held in lists.values()]) if a.file else None
+    if now is not None:
+        now.taken = parse_time(a.taken) if a.taken else tokens._taken(list(now.held.values()))
+    trail = leftbehind.follow(who, lambda: (line for f in a.audit_log for line in _lines(f)), since, now)
+    report = leftbehind.report(trail, now, a.accept)
+    _tprint(leftbehind.text(report)) if a.format == "text" else _emit(report, fmt)
+    return leftbehind.exit_code(report)
+
+
 def _posture_first_seen(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture first-seen` (G680)."""
     from kube_noob import firstseen
@@ -10599,6 +10657,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "unguarded": _posture_unguarded,
         "detections": _posture_detections,
         "first-seen": _posture_first_seen,
+        "left-behind": _posture_left_behind,
         "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):

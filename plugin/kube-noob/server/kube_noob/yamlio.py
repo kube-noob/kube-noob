@@ -45,6 +45,8 @@ class Document:
     #: A reader that counts what a typed list held (the operators inventory) needs to know which list an item
     #: that was not an object came from (G272).
     from_list: str = field(default="", repr=False, compare=False)
+    #: Which list of the text this document was opened out of, as a number, or -1 for a document of its own (G682).
+    list_of: int = field(default=-1, repr=False, compare=False)
     #: Duplicate keys of a LIST WRAPPER this document was opened out of (`items` twice, `kind` twice), as
     #: `(path, line, wrapper kind, note)`, carried by the first document opened from it so `KN-V018` still fires
     #: with the wrapper's line and names the wrapper that has the key twice. PyYAML keeps the last value silently
@@ -530,6 +532,8 @@ def _flatten_lists(docs: list[Document]) -> list[Document]:
     out: list[Document] = []
     cap = limits.max_objects(MAX_DOCUMENTS)
     queue = list(docs)
+    for i, d in enumerate(queue):
+        d.list_of = i if is_list_kind(d.data) else -1
     while queue:
         d = queue.pop(0)
         if (
@@ -541,6 +545,8 @@ def _flatten_lists(docs: list[Document]) -> list[Document]:
             opened = _open_list(d, len(out))
             if len(out) + len(opened) > cap:
                 raise limits.too_many_objects(MAX_DOCUMENTS, len(out) + len(opened))
+            for o in opened:
+                o.list_of = d.list_of
             # Nested lists open in place, ahead of what follows; a list item of a list goes back to the front.
             queue[0:0] = opened
             continue
