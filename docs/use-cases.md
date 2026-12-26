@@ -2363,20 +2363,27 @@ kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 -
 ```text
 how he got from login to login:
   system:serviceaccount:build:ci from 203.0.113.7, 9 requests
-  token JTI=…: system:serviceaccount:build:ci had a token made for account kube-system/helper at …, 6 requests
+  token JTI=…: system:serviceaccount:build:ci had a token made for account kube-system/helper, …, 6 requests
 HIGH cronjobs.batch kube-system/cleanup is still there: made by token JTI=…
     take it away: kubectl delete cronjobs.batch cleanup -n kube-system
-he read these Secrets, so change what is in them:
+HIGH certificate X509SHA256=… for backup lasts until 2027-12-26T10:01:16Z
+MEDIUM pods shop/web-0 still runs, and he was inside
+not determined:
+  - he read these Secrets or gave them to a pod of his, and whether what is in them was changed since is not known: …
 ```
 
 - `--who` is an account, an account from one address, or one token by its number, as `posture tokens` prints it. Give the
-  address where the account also has honest work.
-- From there on he is also whoever uses a token that he had made, an account that he made, a certificate that he approved,
-  or a pod that he started. What they do is followed again.
-- A pod that he ran a command in goes on with its own work beside him. What comes from there is told as "maybe".
-- An object is gone when the log says who removed it, or when it is not in the export and others of its kind are.
-- Tokens that he had made and that still last are findings of their own. They end with their account.
-- It does not see what he did on a node, in a database or in a cloud, and says so where he reached a kubelet.
+  address where the account also has honest work: its requests from elsewhere are then counted and not taken for his.
+- From there on he is also whoever uses a token that he had made, an account that he made, a certificate that he asked for
+  or approved, a token from a Secret that he read, or a pod that he started. What they do is followed again.
+- Some of these have other users: a pod that he only ran a command in, a certificate that the log shows by its name alone.
+  What comes from there is told as "maybe", a step lower and without a command.
+- An object is gone when it is not in an export that is newer than what he did and holds others of its kind. An export of
+  one namespace says nothing about another. A pod, Job or ReplicaSet that outlived what he had made is named too.
+- Guards, grants and workloads that he removed are findings until somebody put them back.
+- What nobody can follow from an audit log is named one by one: rights that he gave to somebody else (ask again with
+  `--who`), a rule that has a controller make objects, a node that a pod of his took, a port that he opened, hours that
+  the log leaves out. Each has a key for `--accept` once you looked into it.
 - The log is read again for each step, so give a file. No value of a Secret is printed.
 
 It exits 0 when nothing of his is left, 1 when something is, and 5 when it could not be told. CI sends an intruder through a

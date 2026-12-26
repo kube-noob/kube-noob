@@ -4689,12 +4689,13 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="What an intruder made, what he can still get in with, and what is still there, from the audit log",
         description="The stolen token is revoked and he comes back, through an account that he made with it or a "
         "CronJob that this one started. This follows him through the audit log, from login to login: tokens that he "
-        "had made, accounts, certificates, pods that he started or entered. It lists what they made, says by an export "
-        "of today what is still there with the command that takes it away, which logins still last, which Secrets he "
-        "read and what he removed. What may be somebody else's doing is said to be so. Offline: it reads files only, "
-        "and no value of a Secret. Exit codes: 0 nothing of his is left, 1 something is, 2 a usage error, 4 refused, 5 "
-        "not determined. Example: kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 "
-        "--since 2026-12-26T10:00:00Z --audit-log audit.log -f today.yaml",
+        "had made, accounts, certificates, Secrets with a token, pods that he started or entered. It says by an export "
+        "of today what of theirs is still there, which logins still last, in which pods he may still be, which Secrets "
+        "he read, and which guards he took away that nobody put back. What may be somebody else's doing is told as "
+        "maybe, and what cannot be followed is named. Offline: it reads files only, and prints no value of a Secret. "
+        "Exit codes: 0 nothing of his is left, 1 something is, 2 a usage error, 4 refused, 5 not determined. Example: "
+        "kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 --since 2026-12-26T10:00:00Z "
+        "--audit-log audit.log -f today.yaml",
     )
     plb.add_argument(
         "--who",
@@ -10510,9 +10511,10 @@ def _posture_left_behind(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("the log is read more than once, which standard input cannot be: give a file")
     objects = [d.data for _, text in _yaml_files(a.file) for d in load_documents(text)] if a.file else []
     now = leftbehind.Now(objects) if a.file else None
-    taken = parse_time(a.taken) if a.taken else tokens._taken(list(now.held.values())) if now else None
+    if now is not None:
+        now.taken = parse_time(a.taken) if a.taken else tokens._taken(list(now.held.values()))
     trail = leftbehind.follow(who, lambda: (line for f in a.audit_log for line in _lines(f)), since)
-    report = leftbehind.report(trail, now, taken, a.accept)
+    report = leftbehind.report(trail, now, a.accept)
     _tprint(leftbehind.text(report)) if a.format == "text" else _emit(report, fmt)
     return leftbehind.exit_code(report)
 

@@ -108,6 +108,7 @@ def intruder(lab: Lab) -> None:
     web = lab.pod("web")
     token = as_(ci, "-n", "shop", "exec", web, "--", "cat", AT).strip()
     as_(lab.login("web", token), "-n", "shop", "create", "configmap", "from-web")
+    as_(ci, "apply", "--server-side", "-f", "-", stdin=_yaml(obj("v1", "ConfigMap", "settings-2", "shop")))
     # Something that he removes himself
     as_(ci, "-n", "shop", "create", "configmap", "short-lived")
     as_(ci, "-n", "shop", "delete", "configmap", "short-lived")
@@ -161,6 +162,7 @@ def main() -> int:
         # The first cleaning up, which forgets something
         run(KUBECTL, "delete", "clusterrolebinding", "helper")
         run(KUBECTL, "-n", "kube-system", "delete", "daemonset", "node-agent")
+        run(KUBECTL, "-n", "shop", "delete", "deployment", "metrics", "--cascade=orphan")  # and its pods go on
         time.sleep(3)
         after = everything()
         time.sleep(4)
@@ -173,8 +175,8 @@ def main() -> int:
         print(f"new in the cluster, and his: {want}", flush=True)
         say("what he made is there to be found", len(want) >= 8, want)
         trail = leftbehind.follow([leftbehind.Login("user", CI)], lambda: iter(lines), since)
-        now = leftbehind.Now(list(after.values()))
-        r = leftbehind.report(trail, now, datetime.now(UTC))
+        now = leftbehind.Now(list(after.values()), datetime.now(UTC))
+        r = leftbehind.report(trail, now)
         print(leftbehind.text(r), flush=True)
         named = {f["objects"][0]: f for f in r["findings"] if f["id"] == "still-there"}
         got = sorted(key(o) for (g, kind, ns, name), o in now.held.items() if any(
@@ -184,15 +186,18 @@ def main() -> int:
             "missed": [k for k in want if k not in got], "too much": [k for k in got if k not in want]})  # fmt: skip
         say("each is told once", len(named) == len(want), sorted(named))
         gone = " ".join(r["gone"])
-        for name in ("clusterrolebindings.rbac.authorization.k8s.io helper: removed by",
-                     "daemonsets.apps kube-system/node-agent: removed by",
-                     "configmaps shop/short-lived: he removed it himself"):  # fmt: skip
+        for name in ("clusterrolebindings.rbac.authorization.k8s.io helper: kubernetes-admin removed it",
+                     "daemonsets.apps kube-system/node-agent: kubernetes-admin removed it",
+                     "configmaps shop/short-lived: he removed it"):  # fmt: skip
             say(f"gone: {name}", name in gone, r["gone"])
         logins = {x["login"].split("=")[0]: x for x in r["logins"] if x["requests"]}
-        for what, sure in (("token JTI", True), ("backup", True), ("the pods of kube-system/cleanup-", True),
-                           (f"pod shop/{lab.pod('web')}", False)):  # fmt: skip
+        for what, sure in (("token JTI", True), ("certificate X509SHA256", True),
+                           ("the pods of kube-system/cleanup", True), (f"pod shop/{lab.pod('web')}", False)):  # fmt: skip
             say(f"followed: {what}", what in logins and logins[what]["surelyHis"] is sure, r["logins"])
-        say("the token that lasts is named", any(f["id"] == "login-lasts" for f in r["findings"]), r["findings"])
+        lasts = sorted(f["title"].partition("=")[0] for f in r["findings"] if f["id"] == "login-lasts")
+        say("the logins that last are named", lasts == ["certificate X509SHA256", "token JTI"], r["findings"])
+        inside = [f["objects"] for f in r["findings"] if f["id"] == "still-inside"]
+        say("the pod that he was in is named", inside == [[f"pods shop/{lab.pod('web')}"]], inside)
         say(
             "the Secret that he read is named",
             "shop/db-login" in {x["what"] for x in r["readSecrets"]},
@@ -206,11 +211,15 @@ def main() -> int:
                 run(*f["remove"].replace("kubectl", KUBECTL, 1).split(), check=False)
         time.sleep(5)
         last = everything()
-        left = sorted(key(o) for u, o in last.items() if u in new and not o["metadata"].get("ownerReferences"))
-        say("nothing of his is left after the commands of the report", set(left) <= admins, left)
+        left = {key(o) for u, o in last.items() if u in new and not o["metadata"].get("ownerReferences")}
+        # What may be somebody else's is told without a command: what the pod made, and what a Deployment left.
+        maybe = {k for k in left if k[2] == "from-web" or (k[0] == "ReplicaSet" and k[2].startswith("metrics-"))}
+        say("what the report has a command for is gone", left <= admins | maybe and len(maybe) == 2, sorted(left))
         trail = leftbehind.follow([leftbehind.Login("user", CI)], lambda: iter(log()), since)
-        r = leftbehind.report(trail, leftbehind.Now(list(last.values())), datetime.now(UTC))
-        say("and the report finds nothing any more", not r["findings"], r["findings"])
+        r = leftbehind.report(trail, leftbehind.Now(list(last.values()), datetime.now(UTC)))
+        ids = sorted(f["id"] for f in r["findings"])
+        say("and the report still has what no command ends", ids == [
+            "login-lasts", "still-inside", "still-there", "still-there"], r["findings"])  # fmt: skip
     finally:
         with contextlib.suppress(Exception):
             run(KIND, "delete", "cluster", "--name", CLUSTER, check=False)
